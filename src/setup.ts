@@ -1022,7 +1022,9 @@ const parseObj = (cur: string | null): Record<string, unknown> => {
 /** [CLI event, `agentmbx hook` subcommand]. PermissionRequest is YOLO (docs/POLICY.md §5): it answers only under an active policy. */
 const HOOK_EVENTS: [string, string][] = [["SessionStart", "session-start"], ["UserPromptSubmit", "prompt"], ["PermissionRequest", "permission"]];
 /** Claude and Codex also take a Stop hook that can keep the turn going ({"decision":"block"}) when mail arrived mid-turn. */
-const STOP_EVENTS: [string, string][] = [...HOOK_EVENTS, ["Stop", "stop"]];
+export const STOP_EVENTS: [string, string][] = [...HOOK_EVENTS, ["Stop", "stop"]];
+
+export const SETUP_HOOK_TIMEOUT_SEC = 10;
 
 type HookGroup = { matcher?: string; hooks?: { type?: string; command?: string; timeout?: number }[] };
 
@@ -1037,7 +1039,7 @@ function jsonHooks(events: [string, string][], cli: string, cmd: string[], comma
       const want = commandFor?.(sub) ?? hookCommand(cmd, sub, cli);
       const groups = (hooks[ev] ??= []);
       const ours = groups.flatMap((g) => (g.hooks ?? []).filter((h) => isOurHook(h.command ?? "", sub, cli, cmd)));
-      if (!ours.length) { groups.push({ hooks: [{ type: "command", command: want, timeout: 10 }] }); changed = true; continue; }
+      if (!ours.length) { groups.push({ hooks: [{ type: "command", command: want, timeout: SETUP_HOOK_TIMEOUT_SEC }] }); changed = true; continue; }
       // T533/T654: [another node that meets the engines floor, this install's entry] is current,
       // including Claude's post-tool sh wrapper. Never rewritten to this shell's node path.
       if (ours[0].command !== want && !hookCommandCurrent(ours[0].command ?? "", sub, cli, home, cmd)) { ours[0].command = want; changed = true; }
@@ -2721,7 +2723,7 @@ export function runSetup(ctx: SetupCtx, o: RunOpts): Row[] {
       rows.push(row);
     }
     if (d.cli === "codex" && o.mode === "install" && rows.some((r) => r.cli === "codex" && r.item.startsWith("hooks") && r.action !== "unchanged"))
-      rows.push({ cli: "codex", item: "note", path: "-", action: "manual", note: "Codex may ask you to review/trust the new hooks on next start" });
+      rows.push({ cli: "codex", item: "note", path: "-", action: "manual", note: "Review and trust hooks in Codex or use agentmbx codex-hooks inspect followed by explicit enrollment" });
     // T460: Hermes registers shell hooks when it builds a session's agent, so a session that is already running keeps what it had.
     if (d.cli === "hermes" && o.mode === "install" && rows.some((r) => r.cli === "hermes" && r.item.startsWith("hooks") && (r.action === "added" || r.action === "updated")))
       rows.push({ cli: "hermes", item: "note", path: "-", action: "manual", note: "Hermes reads hooks when a session starts: they apply to sessions started after this" });

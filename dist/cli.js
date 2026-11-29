@@ -72,6 +72,8 @@ import { isSlotName } from "./project-slot.js";
 const HELP = `agentmbx (AgentMBX) — signed messages between AI coding agents, on this machine and across paired machines
 
 Start here
+  agentmbx codex-hooks inspect   print a redacted native hook review manifest
+  agentmbx codex-hooks enroll --manifest <file> --sha256 <digest>   enroll four reviewed AgentMBX hooks
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
                   init this host, install the daemon, wire every detected agent CLI (MCP + hooks + skill), create the owner key
   agentmbx doctor [--fix] [--processes]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix)
@@ -384,6 +386,24 @@ async function run(argv) {
     const [cmd, ...rest] = argv;
     if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h")
         return console.log(HELP);
+    if (cmd === "codex-hooks") {
+        const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: {
+                help: { type: "boolean", short: "h" }, manifest: { type: "string" }, sha256: { type: "string" },
+            } });
+        if (values.help)
+            return console.log(commandHelp(cmd));
+        const { codexHooks } = await import("./codex-hook-trust.js");
+        if (positionals.length === 1 && positionals[0] === "inspect" && !values.manifest && !values.sha256)
+            return console.log(JSON.stringify(await codexHooks({ inspect: true }), null, 2));
+        if (positionals.length !== 1 || positionals[0] !== "enroll" || !values.manifest || !values.sha256)
+            return die("Use codex-hooks inspect or codex-hooks enroll --manifest <file> --sha256 <digest>");
+        const result = await codexHooks({ manifest: values.manifest, sha256: values.sha256 });
+        console.log(JSON.stringify(result, null, 2));
+        if ("status" in result && (result.status !== "verified" ||
+            ("concurrentDrift" in result && result.concurrentDrift)))
+            process.exitCode = 1;
+        return;
+    }
     if (cmd === "claude")
         return launchClaude(rest); // every argument belongs to Claude Code: parse nothing here
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
