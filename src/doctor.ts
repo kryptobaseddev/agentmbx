@@ -570,7 +570,7 @@ export async function opencodePluginChecks(ctx: SetupCtx, node: MbxNode, options
 export function codexHooksChecks(ctx: SetupCtx): Check[] {
   const hooks = edits(ctx, "codex").find((e) => e.kind === "hooks");
   if (!hooks || !wired(hooks)) return [];
-  const fix = "Review Codex's native hook settings and normal trust prompts; if hooks are unavailable, use MCP mbx_whoami then mbx_catchup";
+  const fix = "Run agentmbx codex-hooks inspect or review Codex’s normal trust prompts. If hooks are unavailable, use MCP mbx_whoami then mbx_catchup";
   let features: unknown;
   try { features = parseToml(readFileSync(join(ctx.home, ".codex", "config.toml"), "utf8")).features; }
   catch {

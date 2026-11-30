@@ -1,0 +1,462 @@
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { clearTimeout, setTimeout } from "node:timers";
+import { hookCommand, resolveCommand, SETUP_HOOK_TIMEOUT_SEC, STOP_EVENTS } from "./setup.js";
+import { version } from "./version.js";
+const CODEX_VERSION = "0.172.0";
+const MAX_FRAME = 8 * 1024 * 1024;
+const MAX_MANIFEST = 64 * 1024;
+const MAX_AGE = 30 * 60 * 1000;
+const MANUAL = "Review hooks in Codex's native UI. Where native hooks are unavailable, use MCP mbx_whoami and mbx_catchup.";
+const NATIVE_HASH = /^sha256:[a-f0-9]{64}$/;
+const TRUST = ["managed", "untrusted", "trusted", "modified"];
+const object = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+const sha = (value) => createHash("sha256").update(value).digest("hex");
+const canonical = (value) => JSON.stringify(value, (_, item) => object(item) ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+const digest = (value) => sha(canonical(value));
+class NativeError extends Error {
+    conflict;
+    constructor(method, error) {
+        const conflict = error.code === -32600 && object(error.data) &&
+            error.data.config_write_error_code === "configVersionConflict";
+        const code = Number.isSafeInteger(error.code) ? String(error.code) : "unknown";
+        super(`Codex ${method} rejected the request (RPC ${code}${conflict ? ", configVersionConflict" : ""}).${code === "-32601" ? ` ${MANUAL}` : ""}`);
+        this.conflict = conflict;
+    }
+}
+/** Requests are serial, with a byte limit, a deadline and bounded child cleanup. */
+async function withServer(options, use) {
+    const child = spawn(options.bin, ["app-server", "--listen", "stdio://"], {
+        cwd: options.cwd, env: { ...process.env, CODEX_HOME: options.home }, stdio: ["pipe", "pipe", "ignore"],
+    });
+    const closed = new Promise(done => child.once("close", done));
+    const decoder = new StringDecoder("utf8");
+    let buffer = "";
+    let nextId = 0;
+    let failure;
+    let pending;
+    const fail = (message) => {
+        failure ??= new Error(message);
+        pending?.reject(failure);
+    };
+    child.on("error", () => fail("Could not launch Codex app-server."));
+    child.stdin.on("error", () => fail("Codex app-server input closed."));
+    child.stdout.on("error", () => fail("Codex app-server output failed."));
+    child.stdout.on("end", () => { if (pending)
+        fail("Codex app-server closed before replying (EOF)."); });
+    child.stdout.on("data", (chunk) => {
+        if (failure)
+            return;
+        buffer += decoder.write(chunk);
+        if (Buffer.byteLength(buffer) > MAX_FRAME)
+            return fail("Codex app-server response exceeded the size limit.");
+        let end;
+        while ((end = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, end);
+            buffer = buffer.slice(end + 1);
+            if (!line.trim())
+                continue;
+            let message;
+            try {
+                message = JSON.parse(line);
+            }
+            catch {
+                return fail("Invalid JSON from Codex app-server.");
+            }
+            if (!object(message))
+                return fail("Invalid Codex app-server message.");
+            if (typeof message.method === "string" && !("id" in message))
+                continue;
+            if (!pending || message.id !== pending.id)
+                return fail("Unexpected Codex app-server message.");
+            const request = pending;
+            pending = undefined;
+            if (object(message.error) && Number.isSafeInteger(message.error.code) && !("result" in message))
+                request.reject(new NativeError(request.method, message.error));
+            else if (object(message.result) && !("error" in message))
+                request.resolve(message.result);
+            else
+                request.reject(new Error("Malformed Codex app-server reply."));
+        }
+    });
+    const timeout = options.timeoutMs;
+    const rpc = async (method, params) => {
+        if (failure)
+            throw failure;
+        const id = ++nextId;
+        const timer = setTimeout(() => fail(`Codex ${method} timed out.`), timeout);
+        try {
+            return await new Promise((resolve, reject) => {
+                pending = { id, method, resolve, reject };
+                child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+            });
+        }
+        finally {
+            clearTimeout(timer);
+            pending = undefined;
+        }
+    };
+    try {
+        const init = await rpc("initialize", {
+            clientInfo: { name: "agentmbx", version: version() }, capabilities: { experimentalApi: true },
+        });
+        if (init.codexHome !== options.home || typeof init.userAgent !== "string" ||
+            !init.userAgent.startsWith(`agentmbx/${CODEX_VERSION} `)) {
+            throw new Error(`Unsupported Codex version or Codex home mismatch. Native enrollment supports Codex ${CODEX_VERSION}. ${MANUAL}`);
+        }
+        child.stdin.write('{"method":"initialized"}\n');
+        const result = await use(rpc);
+        if (failure)
+            throw failure;
+        child.stdin.end();
+        const code = await new Promise(done => {
+            const timer = setTimeout(() => done(undefined), timeout);
+            void closed.then(code => { clearTimeout(timer); done(code); });
+        });
+        if (code !== 0 || failure)
+            throw new Error("Codex app-server did not close cleanly.");
+        return result;
+    }
+    finally {
+        if (child.exitCode === null && child.signalCode === null)
+            child.kill("SIGKILL");
+        child.stdin.destroy();
+        child.stdout.destroy();
+    }
+}
+function definition(hook) {
+    const { trustStatus: _trustStatus, ...rest } = hook;
+    return rest;
+}
+async function inventory(rpc, options) {
+    const { home, cwd, command } = options;
+    const configPath = join(home, "config.toml");
+    const sourcePath = join(home, "hooks.json");
+    const config = await rpc("config/read", { cwd, includeLayers: true });
+    const listed = await rpc("hooks/list", { cwds: [cwd] });
+    if (!object(config.config) || !Array.isArray(config.layers) || !Array.isArray(listed.data) || listed.data.length !== 1)
+        throw new Error(`Unsupported Codex inventory response. ${MANUAL}`);
+    if (object(config.config.features) && config.config.features.hooks === false)
+        throw new Error(`Native hooks are disabled. ${MANUAL}`);
+    const entry = listed.data[0];
+    if (!object(entry) || entry.cwd !== cwd || !Array.isArray(entry.hooks) ||
+        !Array.isArray(entry.errors) || entry.errors.length || !Array.isArray(entry.warnings) || entry.warnings.length)
+        throw new Error(`Codex hook inventory is incomplete or reported diagnostics. ${MANUAL}`);
+    const layers = config.layers;
+    const validated = layers.map(layer => {
+        if (!object(layer) || !object(layer.name) || typeof layer.name.type !== "string" ||
+            typeof layer.version !== "string" || !object(layer.config))
+            throw new Error(`Unsupported Codex config layer. ${MANUAL}`);
+        return { name: layer.name, version: layer.version, disabledReason: layer.disabledReason, config: layer.config };
+    });
+    const userLayers = validated.filter(layer => layer.name.type === "user");
+    const user = userLayers[0];
+    if (userLayers.length !== 1 || user.name.file !== configPath || user.name.profile != null ||
+        user.disabledReason != null || !NATIVE_HASH.test(user.version) || realpathSync(configPath) !== configPath ||
+        realpathSync(sourcePath) !== sourcePath)
+        throw new Error(`Codex inventory is outside the base user config and hooks scope. ${MANUAL}`);
+    const keys = new Set();
+    const rows = entry.hooks.map(row => {
+        if (!object(row) || typeof row.key !== "string" || keys.has(row.key) ||
+            typeof row.currentHash !== "string" || !row.currentHash ||
+            typeof row.trustStatus !== "string" || !TRUST.includes(row.trustStatus))
+            throw new Error(`Malformed Codex hook metadata. ${MANUAL}`);
+        keys.add(row.key);
+        return { ...row, key: row.key, currentHash: row.currentHash, trustStatus: row.trustStatus };
+    });
+    const hooks = STOP_EVENTS.map(([event, subcommand]) => {
+        const eventName = event[0].toLowerCase() + event.slice(1);
+        const expected = hookCommand(command, subcommand, "codex");
+        const matching = rows.filter(row => Reflect.get(row, "eventName") === eventName && Reflect.get(row, "command") === expected);
+        const row = matching[0];
+        const nativeEvent = eventName.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
+        const prefix = `${sourcePath}:${nativeEvent}:`;
+        if (matching.length !== 1 || row.source !== "user" || row.sourcePath !== sourcePath ||
+            !row.key.startsWith(prefix) || !/^\d+:\d+$/.test(row.key.slice(prefix.length)) ||
+            row.handlerType !== "command" || row.matcher !== null || row.async !== false || row.enabled !== true ||
+            row.isManaged !== false || row.pluginId !== null || row.environmentId !== null ||
+            row.statusMessage !== null || row.additionalContextLimit !== null ||
+            row.timeoutSec !== SETUP_HOOK_TIMEOUT_SEC || !NATIVE_HASH.test(row.currentHash) || row.trustStatus === "managed")
+            throw new Error(`Expected one unchanged AgentMBX ${event} definition in the Codex user hooks file. ${MANUAL}`);
+        return {
+            key: row.key, eventName, source: "user", sourcePath, handlerType: "command", command: expected,
+            timeoutSec: SETUP_HOOK_TIMEOUT_SEC, matcher: null, async: false, enabled: true, isManaged: false,
+            currentHash: row.currentHash, trustStatus: row.trustStatus,
+        };
+    });
+    const selected = new Set(hooks.map(hook => hook.key));
+    const other = rows.filter(row => !selected.has(row.key));
+    const otherHooksNeedingReview = other.filter(row => row.trustStatus === "untrusted" || row.trustStatus === "modified").length;
+    const edits = Object.fromEntries(hooks.map(hook => [hook.key, { trusted_hash: hook.currentHash }]));
+    const hookConfig = user.config.hooks ?? {};
+    const state = object(hookConfig) ? hookConfig.state ?? {} : undefined;
+    if (!object(hookConfig) || !object(state))
+        throw new Error("Unexpected shape for native hooks.state.");
+    const nextState = { ...state };
+    for (const [key, value] of Object.entries(edits)) {
+        if (key in state && !object(state[key]))
+            throw new Error("Unexpected shape for a selected native hooks.state entry.");
+        nextState[key] = { ...(object(state[key]) ? state[key] : {}), ...value };
+    }
+    const layerDigest = (next) => digest(validated.map(layer => layer === user
+        ? { ...layer, version: undefined, config: next ? { ...user.config, hooks: { ...hookConfig, state: nextState } } : user.config }
+        : layer));
+    return {
+        hooks, configVersion: user.version, otherHooksNeedingReview, edits,
+        otherDigest: digest(other), configDigest: layerDigest(false), expectedConfigDigest: layerDigest(true),
+        trusted: hooks.every(hook => hook.trustStatus === "trusted"),
+        // Codex 0.172.0 splits legacy composite hashes anywhere in the table on write.
+        wouldMigrateHookState: Object.values(state).some(entry => object(entry) && typeof entry.trusted_hash === "string" && entry.trusted_hash.includes("/")),
+        persisted: hooks.every(hook => {
+            const entry = state[hook.key];
+            return object(entry) && entry.trusted_hash === hook.currentHash;
+        }),
+    };
+}
+function manifestFor(options, current) {
+    return {
+        schema: 1, reviewedProtocol: "codex-app-server-experimental", codexVersion: CODEX_VERSION,
+        agentmbxVersion: version(), codexHome: options.home, cwd: options.cwd, inspectedAt: new Date().toISOString(),
+        configVersion: current.configVersion, hooks: current.hooks,
+        manualReviewRequired: !current.trusted || current.otherHooksNeedingReview > 0,
+        otherHooksNeedingReview: current.otherHooksNeedingReview,
+    };
+}
+function readJson(path, privateFile = false) {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (privateFile ? constants.O_NOFOLLOW : 0));
+    try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.size > MAX_MANIFEST || (privateFile && (stat.mode & 0o077 || stat.uid !== process.getuid?.())))
+            throw new Error("Expected a regular, bounded manifest or private receipt file.");
+        const raw = Buffer.alloc(MAX_MANIFEST + 1);
+        let size = 0;
+        while (size < raw.length) {
+            const count = readSync(fd, raw, size, raw.length - size, null);
+            if (!count)
+                break;
+            size += count;
+        }
+        if (size > MAX_MANIFEST)
+            throw new Error("Manifest or receipt exceeded the size limit.");
+        const bytes = raw.subarray(0, size);
+        let value;
+        try {
+            value = JSON.parse(bytes.toString("utf8"));
+        }
+        catch {
+            throw new Error("Invalid manifest or receipt JSON.");
+        }
+        if (!object(value))
+            throw new Error("Invalid manifest or receipt object.");
+        return { bytes, value };
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+function syncDir(path) {
+    const fd = openSync(path, "r");
+    try {
+        fsyncSync(fd);
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+function saveReceipt(dir, receipt, first = false) {
+    const pending = join(dir, "pending.json");
+    const file = first ? pending : join(dir, `${randomUUID()}.tmp`);
+    const fd = openSync(file, "wx", 0o600);
+    try {
+        writeFileSync(fd, JSON.stringify(receipt, null, 2) + "\n");
+        fsyncSync(fd);
+    }
+    finally {
+        closeSync(fd);
+    }
+    if (!first)
+        renameSync(file, pending);
+    syncDir(dir);
+}
+function finishReceipt(dir, receipt) {
+    saveReceipt(dir, receipt);
+    const path = join(dir, `${receipt.id}.json`);
+    renameSync(join(dir, "pending.json"), path);
+    syncDir(dir);
+    return path;
+}
+function priorReceipt(dir) {
+    try {
+        return readJson(join(dir, "pending.json"), true).value;
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+}
+function verifyPrivateDir(dir, create = false) {
+    if (create) {
+        try {
+            mkdirSync(dir, { mode: 0o700 });
+        }
+        catch (error) {
+            if (error.code !== "EEXIST")
+                throw error;
+        }
+    }
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && (!stat.isDirectory() || stat.mode & 0o077 || stat.uid !== process.getuid?.()))
+        throw new Error("Expected a private, user-owned Codex enrollment receipt directory.");
+}
+function matchesManifest(reviewed, current, options) {
+    const { schema, reviewedProtocol, codexVersion, agentmbxVersion, codexHome, cwd } = manifestFor(options, current);
+    if (reviewed.schema !== schema || reviewed.reviewedProtocol !== reviewedProtocol ||
+        reviewed.codexVersion !== codexVersion || reviewed.agentmbxVersion !== agentmbxVersion ||
+        reviewed.codexHome !== codexHome || reviewed.cwd !== cwd ||
+        typeof reviewed.configVersion !== "string" || !NATIVE_HASH.test(reviewed.configVersion) ||
+        typeof reviewed.inspectedAt !== "string" || !Number.isFinite(Date.parse(reviewed.inspectedAt)) ||
+        !Array.isArray(reviewed.hooks) || reviewed.hooks.length !== current.hooks.length)
+        return false;
+    return current.hooks.every((hook, i) => {
+        const row = reviewed.hooks[i];
+        if (!object(row) || typeof row.trustStatus !== "string" || !TRUST.includes(row.trustStatus) || row.trustStatus === "managed")
+            return false;
+        const { trustStatus: _trustStatus, ...rest } = row;
+        return digest(rest) === digest(definition(hook));
+    });
+}
+function readiness(current) {
+    return {
+        agentmbxHooksTrusted: current.trusted,
+        manualReviewRequired: !current.trusted || current.otherHooksNeedingReview > 0,
+        otherHooksNeedingReview: current.otherHooksNeedingReview,
+    };
+}
+function preservation(current, expected, uncertain = false) {
+    return {
+        otherHooksChanged: current.otherDigest !== expected.otherDigest,
+        configChanged: (current.configDigest !== expected.expectedConfigDigest &&
+            !(uncertain && current.configDigest === expected.configDigest)) ||
+            (!uncertain && expected.nativeVersion !== undefined && expected.nativeVersion !== current.configVersion),
+    };
+}
+/** Inspect or enroll exactly the four AgentMBX user hooks through native Codex RPC. */
+export async function codexHooks(action, overrides = {}) {
+    const reviewed = "manifest" in action ? readJson(action.manifest) : undefined;
+    const reviewedHash = reviewed && sha(reviewed.bytes);
+    if ("sha256" in action && (!/^[a-f0-9]{64}$/.test(action.sha256) || action.sha256 !== reviewedHash))
+        throw new Error("Reviewed manifest SHA-256 does not match.");
+    const options = {
+        bin: "codex", home: process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
+        cwd: process.cwd(), command: resolveCommand(), timeoutMs: 5000, ...overrides,
+    };
+    if (!isAbsolute(options.home))
+        throw new Error("CODEX_HOME must be absolute for native hook review.");
+    options.home = realpathSync(options.home);
+    options.cwd = realpathSync(resolve(options.cwd));
+    const scan = () => withServer(options, rpc => inventory(rpc, options));
+    const dir = join(options.home, "agentmbx-hook-enrollment");
+    const pending = join(dir, "pending.json");
+    if (!reviewed || !reviewedHash)
+        return manifestFor(options, await scan());
+    verifyPrivateDir(dir);
+    let receipt;
+    let nativeRefusal;
+    try {
+        const result = await withServer(options, async (rpc) => {
+            const prior = priorReceipt(dir);
+            let current;
+            try {
+                current = await inventory(rpc, options);
+            }
+            catch (error) {
+                if (!prior)
+                    throw error;
+                return {
+                    status: "outcome-unknown", operation: "read-only-reconciliation", receipt: pending,
+                    detail: `The pending receipt was retained because fresh inventory failed. ${error.message}`,
+                };
+            }
+            if (prior) {
+                const sameReview = prior.manifestSha256 === reviewedHash && matchesManifest(reviewed.value, current, options);
+                const status = sameReview && current.trusted && current.persisted ? "verified" : "outcome-unknown";
+                const changes = sameReview ? preservation(current, prior, status !== "verified") : undefined;
+                return {
+                    status, operation: "read-only-reconciliation", receipt: pending, ...readiness(current),
+                    ...changes, concurrentDrift: !!(changes?.otherHooksChanged || changes?.configChanged),
+                    detail: "The pending receipt was retained. Review it before further enrollment.",
+                };
+            }
+            if (!matchesManifest(reviewed.value, current, options))
+                throw new Error("Reviewed manifest identity or exact hook definitions changed. Inspect and review again.");
+            if (current.trusted)
+                return { status: "verified", operation: "no-op", ...readiness(current) };
+            if (current.wouldMigrateHookState)
+                throw new Error(`Codex would also migrate existing hook state during the write. ${MANUAL}`);
+            const age = Date.now() - Date.parse(String(reviewed.value.inspectedAt));
+            if (age < 0 || age > MAX_AGE || current.configVersion !== reviewed.value.configVersion ||
+                digest(current.hooks) !== digest(reviewed.value.hooks))
+                throw new Error("Reviewed inventory is stale. Inspect and review again.");
+            verifyPrivateDir(dir, true);
+            syncDir(options.home);
+            const prepared = {
+                schema: 1, id: randomUUID(), state: "prepared", at: new Date().toISOString(),
+                manifestSha256: reviewedHash, configVersion: current.configVersion,
+                expectedConfigDigest: current.expectedConfigDigest, configDigest: current.configDigest, otherDigest: current.otherDigest,
+            };
+            saveReceipt(dir, prepared, true);
+            receipt = prepared;
+            let native;
+            try {
+                native = await rpc("config/batchWrite", {
+                    edits: [{ keyPath: "hooks.state", value: current.edits, mergeStrategy: "upsert" }],
+                    filePath: null, expectedVersion: current.configVersion, reloadUserConfig: true,
+                });
+            }
+            catch (error) {
+                if (error instanceof NativeError && error.conflict)
+                    nativeRefusal = error;
+                throw error;
+            }
+            if ((native.status !== "ok" && native.status !== "okOverridden") ||
+                native.filePath !== join(options.home, "config.toml") ||
+                typeof native.version !== "string" || !NATIVE_HASH.test(native.version))
+                throw new Error("Malformed Codex config/batchWrite acknowledgement.");
+            receipt = { ...receipt, state: "applied", nativeVersion: native.version };
+            saveReceipt(dir, receipt);
+        });
+        if (result)
+            return result;
+        if (!receipt)
+            throw new Error("Missing enrollment receipt.");
+        const fresh = await scan();
+        if (!matchesManifest(reviewed.value, fresh, options) || !fresh.trusted || !fresh.persisted)
+            throw new Error("Fresh Codex inventory could not verify the reviewed hooks as trusted.");
+        const changes = preservation(fresh, { ...receipt });
+        const concurrentDrift = changes.otherHooksChanged || changes.configChanged;
+        const path = finishReceipt(dir, { ...receipt, state: "verified", concurrentDrift });
+        return { status: "verified", operation: "enrolled", receipt: path, ...readiness(fresh), ...changes, concurrentDrift };
+    }
+    catch (error) {
+        if (!receipt)
+            throw error;
+        const reason = error instanceof Error ? error.message : "Unknown enrollment failure.";
+        if (nativeRefusal) {
+            const path = finishReceipt(dir, { ...receipt, state: "refused", error: nativeRefusal.message });
+            return { status: "refused", receipt: path, detail: nativeRefusal.message };
+        }
+        // A failed receipt update leaves the earlier durable receipt in place.
+        try {
+            saveReceipt(dir, { ...receipt, state: "outcome-unknown", error: reason });
+        }
+        catch { /* preserve the durable prepared or applied receipt */ }
+        return {
+            status: "outcome-unknown", receipt: pending,
+            detail: `${reason} Run enrollment with the original reviewed manifest for read-only reconciliation.`,
+        };
+    }
+}

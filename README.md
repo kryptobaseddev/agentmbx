@@ -255,6 +255,24 @@ Kimi) with no mbx call for 10 minutes becomes claimable; a dedicated session is 
 
 Restart your agent sessions and they have the `mbx_*` tools. `agentmbx setup --dry-run` previews, `--only codex` limits it, `--uninstall` undoes it. What it writes for each CLI (and how to do it by hand): [docs/INSTALL.md](docs/INSTALL.md).
 
+### Review and enroll Codex hooks
+
+After setup, trust the hooks in Codex's native UI or use the explicit enrollment command with Codex 0.172.0. Setup and `setup --yes` leave native trust decisions to you. Run both commands from the same directory with the same `CODEX_HOME` (default `~/.codex`).
+
+```sh
+(umask 077; agentmbx codex-hooks inspect > codex-hooks.review.json)
+cat codex-hooks.review.json
+shasum -a 256 codex-hooks.review.json
+agentmbx codex-hooks enroll --manifest codex-hooks.review.json --sha256 "PASTE_REVIEWED_DIGEST_HERE"
+```
+
+Review the four commands, source, timeout, and native hashes before passing the printed 64-character digest. Inspection starts a short-lived Codex app-server and lists hook metadata without starting a thread. The manifest includes the Codex and AgentMBX versions and omits unrelated hook commands and config values. Native hashes cover hook definitions, including the command string. They do not attest to the executable bytes at that path.
+
+Enrollment requires the same definitions and a manifest inspected within 30 minutes for changes to trust. It uses the reviewed user config version to guard the write, then starts a fresh app-server to verify trust and check preservation. If the reviewed hooks are already trusted, enrollment returns a verified no-op even after unrelated config changes. `manualReviewRequired` flags outstanding review. Foreign hook trust stays as configured. If Codex would migrate existing hook state during the write, use its native UI. Avoid editing Codex config during enrollment. A report of concurrent drift means the fresh read differed from the expected config or other hook inventory. Enrollment verifies native hook trust only. Idle wake and delegated actions have separate requirements.
+
+Private receipts are stored in `$CODEX_HOME/agentmbx-hook-enrollment` with config and hook digests. If a write might have happened and verification could not finish, rerun the same enrollment command with the original manifest and digest. With `pending.json` present this is a read-only reconciliation, even if trust is still missing. The pending receipt stays in place to prevent automatic retries. After confirming the original process has stopped and reviewing the outcome, keep the receipt private and move it out of the way before starting a new review. For unsupported Codex versions, review hooks in the native UI. When native hooks are unavailable, use the MCP tools `mbx_whoami` and `mbx_catchup`.
+
+
 Pair a second machine:
 
 ```sh
