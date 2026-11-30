@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [macos-14, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
         shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -41,7 +41,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { os: macos-14, platform: darwin-arm64 }
+          - { os: macos-15, platform: darwin-arm64 }
           # GitHub retired the macos-13 image; macos-15-intel is the x64 macOS runner
           - { os: macos-15-intel, platform: darwin-x64 }
           - { os: ubuntu-24.04, platform: linux-x64 }
