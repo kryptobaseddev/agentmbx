@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,7 +15,7 @@ const events = [
 ];
 
 function fixture(t: TestContext) {
-  const home = mkdtempSync(join(tmpdir(), "mbx-hook-trust-"));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "mbx-hook-trust-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const path = join(home, "hooks.json");
   const config = join(home, "config.toml");

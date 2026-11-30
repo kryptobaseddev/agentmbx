@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         # T013: pull requests run Linux only; macOS runs on main runs (workflow changes, manual) and on release tags (release.yml).
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["macos-14", "ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
         shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -59,7 +59,7 @@ jobs:
     if: always()
     strategy:
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["macos-14", "ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
