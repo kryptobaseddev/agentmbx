@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.59 (2026-11-30)
+
+- **Explicit enrollment for AgentMBX's native Codex hooks (T770, PR #406).** Run `agentmbx codex-hooks inspect` to review the four known AgentMBX hook definitions and their native hashes. Run `agentmbx codex-hooks enroll --manifest <file> --sha256 <digest>` with the reviewed manifest and its SHA-256 digest. Enrollment validates all four definitions and native hashes against the verified Codex 0.172.0 CLI interface. Both `agentmbx setup` and `agentmbx setup --yes` leave foreign hook trust decisions to you.
+  - Enrollment saves a private receipt before writing and uses compare-and-swap against the reviewed Codex config version. A fresh app-server verifies trust after the write. An exact match that is already trusted returns a verified no-op. If the write outcome is uncertain, rerunning with the original manifest and digest performs read-only reconciliation.
+  - Native hashes identify hook definitions. Executable bytes are outside their scope. Enrollment grants only native hook trust. Signed owner policy, delegated edits, and native idle wake have separate requirements.
+
 ## 0.5.58 (2026-11-03)
 
 - **`agentmbx send --to a --to b` delivers to everyone (T769).** A repeated `--to` kept only the last value: the send exited 0, printed one delivery and silently dropped the other recipients. axiom-lead lost five owner-priority tasks this way on 2026-11-02. Every `--to` now counts, alone or mixed with comma lists.
