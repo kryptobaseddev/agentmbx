@@ -195,7 +195,7 @@ current identity lease. In a shared provider process supply `--cli` and
 `send --reply-to`: there is no `agentmbx reply` subcommand. Catch-up, saved
 handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI commands.
 One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
-`receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`.
+`receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`. Receipt tokens are issued only by the CLI `send`; MCP `mbx_send` never issues one, and an MCP duplicate answer (`duplicate: true`) carries no token.
 
 `policy wake <recipients> --from-agents <a,b>|* [--from-hosts …] [--unverified]
 [--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching

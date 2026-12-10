@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Review nits.** README says 19 MCP tools (the 19 unique tools; `mbx_guide` is a prompt). The `receipts` help now says `--wait-ms` defaults to 60000 and that a caller killed by its adapter at 3 s should pass `--wait-ms` under 2500, matching the earlier CHANGELOG note. SPEC says receipt tokens come only from the CLI `send`: MCP `mbx_send` never issues one.
+
 - **Review follow-ups for delivery receipts (#419), relay pacing (#414) and busy retries (#415).**
   - A repeated `send` with the same `--idempotency-key` now returns a receipt token when the original send had one. Only the token's hash is stored, so the token is rotated: the JSON gets `receipt_token` and `receipt_token_reissued: true`, and the earlier token stops working.
   - `receipts --token --wait` polls in a read snapshot (`readTx`) instead of taking the writer slot. The help says the default `--wait-ms` is 60000 and that a caller the adapter kills at 3 s should pass `--wait-ms` under 2500.
