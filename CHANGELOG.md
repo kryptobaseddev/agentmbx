@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.60 (2026-12-10)
+
 - **Hooks can no longer hang or fail a prompt because the store is busy (fix/prompt-hook-fail-fast).** On a Mac with ~100 agentmbx processes, `agentmbx hook prompt --cli claude` took 11.8 s and exited 1 with "database is locked" (Claude gives a hook 10 s). Every hook took the store's write lock (`BEGIN IMMEDIATE`) and waited up to 5 s for it, while every Claude MCP server did the same several times per 1.5 s tick.
   - **Every hook runs under a supervisor** (`src/hook-entry.ts`): the real hook is a child process with a 150 ms store wait and a hard deadline (prompt 1.5 s, other events 3 s; `MBX_HOOK_DEADLINE_MS` overrides). On a deadline or a busy store the hook exits 0 with no output and appends one line to `hook-skips.log` in the AgentMBX home. Other results (Kimi's exit 2, Hermes's empty-stdin exit 1, normal output) pass through unchanged.
   - **The Claude prompt hook is read-only.** It opens the store read-only (WAL readers do not wait for writers), starts no process inspection, lease, relay or network work, and answers in about 0.1 s. Its "already told you about these ids" memory moved from store rows to a private per-session file (`hook-state/`), marked only after the notice is printed: a skipped hook loses nothing and a repeat is at worst once. The owner-prompt and activity timestamps are one zero-wait best-effort write per prompt, retried on the next one. Cases it cannot decide exactly (session not bound yet, resume notice or unanswered-mail reminder due, unknown schema) run the full hook, still under the deadline. `MBX_HOOK_FASTPATH=0` turns the fast path off.
