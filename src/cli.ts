@@ -173,7 +173,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
-  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let these mailboxes be read without a lease (read-only)
+  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let any process on this host read these mailboxes without a lease (read-only; default ttl 7d)
   agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
@@ -808,6 +808,7 @@ async function run(argv: string[]) {
     if (cmd !== "inbox" && cmd !== "read") die("--owner-grant is for inbox and read only (it never acks, replies or marks mail read)");
     if (str("cli") || str("session")) die("--owner-grant reads without a lease: drop --cli/--session (or read through your session's lease instead)");
     const agent = str("as") ?? die("--owner-grant needs --as <mailbox>: the grant names the mailbox, not a session");
+    if (str("limit") !== undefined && !/^[1-9][0-9]*$/.test(str("limit")!.trim())) die("--limit must be a whole number of 1 or more");
     const mode = str("mode");
     if (mode !== undefined && (cmd !== "read" || !(INBOX_READ_MODES as readonly string[]).includes(mode))) die("with --owner-grant, --mode metadata|full is for read only");
     try {

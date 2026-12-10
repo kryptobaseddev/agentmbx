@@ -128,7 +128,7 @@ export function policySummary(r) {
     if (r.type === "revocation")
         return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
     if (r.cap === "inbox-read")
-        return `Allow ${list(r.to.agents)} on ${list(r.to.hosts)} to read ${r.to.agents.length === 1 ? "its own inbox" : "their own inboxes"}`
+        return `Allow any process on ${list(r.to.hosts)} to read the inbox of ${list(r.to.agents)}`
             + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
             + `${r.projects?.length ? ` from within ${r.projects.join(", ")}` : ""} ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
     if (r.cap === "wake" && r.effect === "deny")
