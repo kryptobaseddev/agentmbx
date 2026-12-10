@@ -1,0 +1,42 @@
+name: baseline-owner-dry-run
+
+# Dry run of the release test matrix on the macOS runners that the pull-request CI (Linux only) never uses. It runs the same
+# scripts/test-shard.sh as release.yml, at the production hook deadlines, and prints how long every supervised hook took.
+# It builds nothing, publishes nothing and needs no secret or OIDC: permissions are read-only.
+# Runs by hand (gh workflow run release-test-dry-run.yml --ref <branch>) and on pull requests that change the hook supervisor,
+# the shard script or this file.
+on:
+  push:
+    branches: ["ci/dry-run-baseline-owner"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: dry run ${{ matrix.os }} ${{ matrix.shard }}/4
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+        shard: [3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Test shard (production hook deadlines; MBX_HOOK_DEADLINE_MS is not set)
+        run: |
+          [ -z "${MBX_HOOK_DEADLINE_MS:-}" ] || { echo "MBX_HOOK_DEADLINE_MS must be unset"; exit 1; }
+          sh scripts/test-shard.sh
+        env:
+          SHARD: ${{ matrix.shard }}/4
+          
