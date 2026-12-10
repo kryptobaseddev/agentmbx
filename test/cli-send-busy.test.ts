@@ -184,3 +184,17 @@ test("TBD-SEND a write transaction held past MBX_SLOW_TX_MS is logged with its p
   assert.ok(detail.held_ms >= 100, "held " + detail.held_ms + " ms");
   assert.equal(stderr.filter((l) => l.includes("[mbx] slow write transaction")).length, 1);
 });
+
+test("TBD-SEND the busy retry is for mail writes only: a provider hook under a held lock never enters it", async (t) => {
+  // fix/prompt-hook-fail-fast owns the hook's own behaviour (read-only, fail open); this branch must not make it wait longer.
+  const home = setup(t);
+  const lock = await holdWriteLock(home, 15_000);
+  t.after(() => { lock.child.kill(); });
+  const started = Date.now();
+  const r = spawnSync(process.execPath, [CLI, "hook", "prompt", "--cli", "claude"], { encoding: "utf8", input: "{}",
+    env: env(home, { MBX_BUSY_TIMEOUT_MS: "300", MBX_BUSY_DEADLINE_MS: "30000" }) });
+  const ms = Date.now() - started;
+  assert.ok(ms < 8000, "hook returned in " + ms + " ms (a retried open would wait toward the 30 s deadline)");
+  // a busy error still maps to the distinct exit code; the hook branch catches it before it gets here (fail open)
+  assert.ok(r.status === 0 || r.status === 5, "exit " + r.status + ": " + r.stderr);
+});

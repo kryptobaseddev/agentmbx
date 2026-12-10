@@ -799,9 +799,13 @@ async function run(argv) {
     // A relay box needs no host identity: serving, keys, backups and restores work on the relay store alone.
     if (cmd === "relay" && (pos[0] === undefined || RELAY_SERVER_COMMANDS.includes(pos[0])))
         return relayServerCommand(pos, o, str);
-    // TBD-SEND: opening the store retries a busy store (jittered backoff, overall MBX_BUSY_DEADLINE_MS) instead of failing at the first 5 s wait.
-    const node = withBusyRetry(left => withStoreBusyTimeout(Math.min(busyTimeoutMs(), left), () => new MbxNode()));
-    node.store.setBusyTimeout(busyTimeoutMs());
+    // TBD-SEND: the mail-writing commands (send, ack) open the store with a busy retry (jittered backoff, overall
+    // MBX_BUSY_DEADLINE_MS) instead of failing at the first 5 s wait. Every other command opens it exactly as before; the
+    // provider hooks in particular must stay read-only and fail open under contention (fix/prompt-hook-fail-fast), never retry.
+    const retryOpen = cmd === "send" || cmd === "ack";
+    const node = retryOpen ? withBusyRetry(left => withStoreBusyTimeout(Math.min(busyTimeoutMs(), left), () => new MbxNode())) : new MbxNode();
+    if (retryOpen)
+        node.store.setBusyTimeout(busyTimeoutMs());
     // Inside an agent session (a hook-bound or MCP-bound CLI up the process tree) the session's own name is the default,
     // but a shell sender name alone conveys no lease or mailbox access.
     const as = () => {
