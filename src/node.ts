@@ -16,7 +16,7 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
-import { CLASSES, effectivePolicy, policyLine } from "./policy.ts";
+import { CLASSES, depthExceededNote, effectivePolicy, policyLine, wakePolicyFor } from "./policy.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
@@ -1282,12 +1282,49 @@ export class MbxNode {
 
   /** The owner policy that applies to `agent` acting on this message (computed now: expiry/revocation count). */
   policyFor(m: MessageRow, agent: string) {
+    const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
+    const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
+    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, lead });
+  }
+
+  /** The sender's claimed address and whether this host can verify the envelope's host signature for it. */
+  private senderEvidence(m: MessageRow) {
     const [fromAgent, fromHost] = m.from_addr.split("@");
     const envelope = JSON.parse(m.envelope) as Envelope;
     const keys = (m.origin === "local" && fromHost === this.host) || (m.origin === fromHost && m.trust === "verified") ? this.hostKeys(fromHost) : [];
     const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
-    const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
-    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, lead });
+    return { fromAgent, fromHost, envelope, senderVerified };
+  }
+
+  /**
+   * TBD-WAKE: may this message wake `agent`, and exactly why (or why not). Wake authority is, in order: an owner policy or
+   * lead grant above ask, a verified owner-authority claim, or an owner-signed wake-only policy for this sender within its
+   * per-sender rate. A wake-only admission changes nothing else: the message still reads at its own (ask) level.
+   */
+  wakeDecision(m: MessageRow, agent: string): WakeDecision {
+    const p = this.policyFor(m, agent);
+    if (p.level !== "ask") return { allowed: true, via: p.lead && !p.ids.length ? "lead-grant" : "policy", reason: `owner policy ${p.level}${p.lead && !p.ids.length ? " (project lead grant)" : ""} lets this sender wake ${agent}`, ...(p.ids.length ? { policy: p.ids[0] } : {}) };
+    if (this.authorityFor(m)?.ok === true) return { allowed: true, via: "owner-authority", reason: "the message carries verified owner authority" };
+    const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
+    const unverified = envelope.meta.sender_verification !== "leased" || !senderVerified;
+    const hint = `; the owner can allow it once: agentmbx policy wake ${agent} --from-agents ${fromAgent}${fromHost !== this.host ? ` --from-hosts ${fromHost}` : ""}${unverified ? " --unverified" : ""}`;
+    if (p.depthSuppressed) return { allowed: false, via: null, reason: depthExceededNote(p.hop ?? 0, "ask") };
+    const w = wakePolicyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified });
+    if (!w.ok) {
+      const base = unverified
+        ? `the sender has no verified identity lease (unverified-sender), and no owner wake policy admits unverified ${fromAgent}@${fromHost} to wake ${agent}; send from a leased session`
+        : `no owner policy, project lead grant or wake policy lets ${fromAgent}@${fromHost} wake ${agent}`;
+      return { allowed: false, via: null, reason: /malformed|relay depth/.test(w.reason) ? w.reason : base + hint };
+    }
+    const until = m.received_at, since = new Date(Date.parse(until) - w.rate.window_s * 1000).toISOString();
+    const used = (this.store.db.prepare(`SELECT count(*) c FROM messages m JOIN deliveries d ON d.msg_id=m.id
+      WHERE d.agent=? AND m.from_addr=? AND m.received_at>? AND (m.received_at<? OR (m.received_at=? AND m.id<=?))`)
+      .get(agent, m.from_addr, since, until, until, m.id) as { c: number }).c;
+    const rate = { used, limit: w.rate.per_sender, window_s: w.rate.window_s };
+    if (used > w.rate.per_sender) return { allowed: false, via: null, policy: w.id, rate,
+      reason: `wake policy ${w.id} admits ${fromAgent}@${fromHost}, but this is message ${used} from it in ${w.rate.window_s} s and the policy's rate limit is ${w.rate.per_sender}; it is seen on the next prompt` };
+    return { allowed: true, via: "wake-policy", policy: w.id, rate,
+      reason: `owner wake policy ${w.id} lets ${fromAgent}@${fromHost}${w.unverifiedSender ? " (unverified sender, opted in)" : ""} wake ${agent} (message ${used} of ${w.rate.per_sender} per ${w.rate.window_s} s); it grants no other authority` };
   }
 
   /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */
@@ -1350,6 +1387,15 @@ export class MbxNode {
 /** Explicit full body, sender-text-free metadata, or an untrusted bounded derived summary. */
 export type MessageReadMode = "full" | "metadata" | "quarantine";
 /** Only allowlisted identifiers/enums/counts and verified root digests leave a metadata-only read. */
+/** TBD-WAKE: the dispatcher's wake-authority answer with its reason, shared by wakes, send receipts and `doctor wake`. */
+export interface WakeDecision {
+  allowed: boolean;
+  via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | null;
+  reason: string;
+  policy?: string;
+  rate?: { used: number; limit: number; window_s: number };
+}
+
 export interface MessageReadView {
   mode: "metadata" | "quarantine"; id: string | null; thread: string | null; reply_to: string | null; at: string | null;
   sender: { agent: string | null; host: string | null; verified: boolean }; kind: string;

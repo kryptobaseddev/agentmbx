@@ -195,6 +195,12 @@ current identity lease. In a shared provider process supply `--cli` and
 `send --reply-to`: there is no `agentmbx reply` subcommand. Catch-up, saved
 handoff, sent receipts, and own delivery detail are MCP tools, not CLI commands.
 
+`policy wake <recipients> --from-agents <a,b>|* [--from-hosts …] [--unverified]
+[--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching
+mail may wake the recipient on any provider within the per-sender rate, and
+grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
+decision read-only.
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`

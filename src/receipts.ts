@@ -125,7 +125,7 @@ export function recipientReceipts(node: MbxNode, msgId: string, targets: RouteTa
       const mode = node.deliveryMode(name);
       const why = !m ? "message not found" : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
         : !live.wakeable ? "the session is running without a wake path proven from this process"
-        : !hasWakeAuthority(node, name, m) ? "no owner policy lets this sender wake it" : null;
+        : wakeGap(node, name, m);
       state = why ? "live-next-prompt" : "live-wake";
       detail = why ? `${live.detail}; seen on its next prompt: ${why}`
         : `${live.detail}; eligible for wake (${mode}); the turn re-claims the mailbox; dispatcher admission pending`;
@@ -149,7 +149,7 @@ export function recipientReceipts(node: MbxNode, msgId: string, targets: RouteTa
       const why = !m ? "message not found" : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
         : !watcher && sessions.length && !verified.length ? "the current lease or session binding could not be verified"
         : !mode.startsWith("push") && !rearming ? (mode === GROK_NO_PUSH ? GROK_NO_PUSH : "the session has no push path")
-        : !hasWakeAuthority(node, name, m) ? "no owner policy lets this sender wake it" : null;
+        : wakeGap(node, name, m);
       state = why ? "live-next-prompt" : "live-wake";
       detail = why ? `${live.detail}; seen on its next prompt: ${why}`
         : rearming && !watcher ? `${live.detail}; eligible for wake (mbx watcher: its exit starts your next turn); watcher re-arm pending, dispatcher admission pending`
@@ -159,6 +159,12 @@ export function recipientReceipts(node: MbxNode, msgId: string, targets: RouteTa
     out.push({ to: t.to, address, state, detail });
   }
   return out;
+}
+
+/** TBD-WAKE: the exact reason this sender cannot wake `name` (unverified sender, no policy, rate limit, relay depth), or null. */
+function wakeGap(node: MbxNode, name: string, m: MessageRow): string | null {
+  const d = node.wakeDecision(m, name);
+  return d.allowed ? null : d.reason;
 }
 
 /** T642: what an OpenCode recipient in the middle of a turn sees, and when. */

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The owner can let named teammates wake a lead, once, on any provider (TBD-WAKE).** A send from an agent without an identity lease was marked unverified and could never wake anyone, and no owner policy could change that; every such send said "no owner policy lets this sender wake it", even when the real gap was the missing lease. Vida's P0 fixes sat until the owner happened to prompt the lead. Now:
+  - `agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]` (owner key: Touch ID or passphrase) signs a **wake-only** policy. Matching mail may wake the recipient through whatever wake path its session has (Claude channel, Codex queue, OpenCode service, Kimi, the Grok/Hermes/Antigravity watcher), because it answers only the dispatcher's authority question. The message still reads at level `ask` with no classes, and the wake text still carries no body: it grants no other authority.
+  - `--unverified` also admits senders with no lease; it needs named senders (`*` is refused). Wake policies never extend a chain past relay depth 6.
+  - **Per-sender rate limit.** At most `--rate` messages from one sender may wake the recipient in any window (default 12 per hour; 1-120 per 60 s-24 h). Later ones wait for the next prompt and say so.
+  - The record is an ordinary signed policy (level `ask`, no classes, `cap: "wake"`): listed, renewed, pushed to paired hosts, revoked and killed by `policy revoke --all` like any policy. It never changes a level or a class, and builds before this one read it as an empty ask policy.
+  - **Honest receipts.** A sender's receipt now names the real gap: no verified lease (with the exact `policy wake … --unverified` command for the owner), no policy for this sender, the rate limit, or relay depth.
+  - **`agentmbx doctor wake <recipient> [--from <sender>[@host]] [--json]`** explains, read-only, whether mail from that sender would wake the recipient from a leased session and from an unleased one, the recipient's live session and push path, each unacked message's decision, and the wake policies that name it.
+
 ## 0.5.60 (2026-12-10)
 
 - **Hooks can no longer hang or fail a prompt because the store is busy (fix/prompt-hook-fail-fast).** On a Mac with ~100 agentmbx processes, `agentmbx hook prompt --cli claude` took 11.8 s and exited 1 with "database is locked" (Claude gives a hook 10 s). Every hook took the store's write lock (`BEGIN IMMEDIATE`) and waited up to 5 s for it, while every Claude MCP server did the same several times per 1.5 s tick.

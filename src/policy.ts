@@ -25,7 +25,16 @@ export interface PolicyRecord {
   to: { agents: string[]; hosts: string[] };          // receiving agents and hosts ("*" = any)
   from: { hosts: string[]; agents: string[] };        // senders: "local" = the receiving host itself
   projects?: string[]; iat: string; exp: string | null; owner_fp: string;
+  /** TBD-WAKE: a capability record grants exactly this one capability. Its level is always ask with no classes, so a
+   *  build that predates the field reads it as an empty ask policy (a no-op). */
+  cap?: "wake";
+  /** wake only: also admit senders without a verified identity lease (the owner opted in; named senders only). */
+  unverified?: true;
+  /** wake only: at most `per_sender` messages from one sender may wake the recipient in any `window_s` seconds. */
+  rate?: WakeRate;
 }
+export interface WakeRate { per_sender: number; window_s: number }
+export const DEFAULT_WAKE_RATE: WakeRate = { per_sender: 12, window_s: 3600 };
 export interface Revocation { v: 1; type: "revocation"; id: string; target: string /* policy id or "*" */; all?: true; iat: string; owner_fp: string }
 /** The owner certifies a machine as theirs (signed on the owner's machine, Touch ID): that machine then takes the owner's policies. */
 export interface DeviceRecord { v: 1; type: "device"; id: string; host: string; host_pub: string; iat: string; owner_fp: string }
@@ -43,7 +52,7 @@ export const parsePolicyTtl = (s: string): number | null => s.trim().toLowerCase
 export const policyUnexpired = (exp: string | null, now = Date.now()): boolean => exp === null || Date.parse(exp) > now;
 
 type PolicyOptions = { level: Level; classes?: PolicyClass[]; agents: string[]; hosts: string[]; from?: string[]; fromAgents?: string[];
-  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date };
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; cap?: "wake"; unverified?: boolean; rate?: WakeRate };
 export function makePolicy(o: PolicyOptions & { ttlMs: null }): PolicyRecord & { exp: null };
 export function makePolicy(o: PolicyOptions & { ttlMs?: number }): PolicyRecord & { exp: string };
 export function makePolicy(o: PolicyOptions): PolicyRecord;
@@ -56,6 +65,12 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
   if (o.classes !== undefined && !Array.isArray(o.classes)) throw new Error("bad classes");
   const classes = [...new Set(o.classes ?? LEVEL_CLASSES[o.level])].sort((a, b) => CLASSES.indexOf(a) - CLASSES.indexOf(b));
   const bad = classes.filter((c) => !CLASSES.includes(c));
+  if (o.cap !== undefined && (o.level !== "ask" || classes.length)) throw new Error("a capability policy grants only its capability: level ask, no classes");
+  if (o.cap === "wake") {
+    const rateError = badRate(o.rate ?? DEFAULT_WAKE_RATE);
+    if (rateError) throw new Error(rateError);
+    if (o.unverified && (o.fromAgents ?? ["*"]).includes("*")) throw new Error("waking from unverified senders needs named senders (--from-agents a,b), never '*'");
+  }
   if (bad.length) throw new Error(`unknown classes: ${bad.join(", ")} (known: ${CLASSES.join(", ")})`);
   if (classes.includes("permissions") && o.level !== "yolo") throw new Error("the permissions class is only granted by the yolo level");
   // D045: a non-expiring yolo grant (agents approving their own permission prompts, forever) is refused;
@@ -73,7 +88,26 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
     to: { agents: [...new Set(o.agents)], hosts: [...new Set(o.hosts)] },
     from: { hosts: [...new Set(o.from ?? ["local"])], agents: [...new Set(o.fromAgents ?? ["*"])] },
     ...(o.projects?.length ? { projects: o.projects } : {}),
-    iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub) };
+    iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub),
+    ...(o.cap === "wake" ? { cap: "wake" as const, ...(o.unverified ? { unverified: true as const } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}) };
+}
+
+const badRate = (r: unknown): string | null => {
+  const x = r as WakeRate | undefined;
+  return !x || !Number.isInteger(x.per_sender) || x.per_sender < 1 || x.per_sender > 120 || !Number.isInteger(x.window_s) || x.window_s < 60 || x.window_s > 86_400
+    ? "bad wake rate (1-120 messages per sender per 60-86400 s)" : null;
+};
+
+/**
+ * TBD-WAKE: the owner lets `fromAgents` on `fromHosts` wake `agents` on `hosts` and nothing more: the message still
+ * reads at level ask with no classes (no delegated authority), and the wake text still carries no body. Works for every
+ * provider wake path (Claude channel, Codex queue, OpenCode service, Kimi, watchers), because it only answers the
+ * dispatcher's authority question. `unverified` also admits senders with no identity lease (named senders only).
+ */
+export function makeWakePolicy(o: { agents: string[]; hosts: string[]; fromAgents: string[]; fromHosts?: string[]; unverified?: boolean; rate?: WakeRate;
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date }): PolicyRecord {
+  return makePolicy({ level: "ask", classes: [], agents: o.agents, hosts: o.hosts, from: o.fromHosts ?? ["local"], fromAgents: o.fromAgents, projects: o.projects,
+    ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "wake", unverified: o.unverified, rate: o.rate });
 }
 
 export function makeRevocation(target: string, ownerPub: string, now = new Date()): Revocation {
@@ -91,6 +125,9 @@ const list = (xs: string[]) => xs.map((x) => (x === "*" ? "any" : x)).join(", ")
 export function policySummary(r: AnyRecord): string {
   if (r.type === "device") return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
   if (r.type === "revocation") return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
+  if (r.cap === "wake") return `Allow ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any paired machine" : h)).join(", ")}`
+    + `${r.unverified ? " (including senders with no identity lease)" : ""} to wake ${list(r.to.agents)} on ${list(r.to.hosts)}, at most ${r.rate?.per_sender} per sender per ${dur((r.rate?.window_s ?? 0) * 1000)};`
+    + ` wake only, no other authority ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   const name = r.level === "yolo" ? "YOLO (agents approve their own permission prompts)" : r.level;
   return `Allow ${name} [${r.classes.join(", ") || "reply only"}] for agent ${list(r.to.agents)} on ${list(r.to.hosts)}`
     + ` on requests from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any paired machine" : h)).join(", ")}`
@@ -109,6 +146,12 @@ function checkRecord(r: PolicyRecord): string | null {
   if (r.classes.includes("permissions") && r.level !== "yolo") return "permissions class outside yolo";
   if (![r.to?.agents, r.to?.hosts, r.from?.hosts, r.from?.agents].every(xs => selectors(xs))) return "bad scope";
   if (r.projects !== undefined && !selectors(r.projects, true)) return "bad projects";
+  if (r.cap !== undefined) {
+    if (r.cap !== "wake") return "unknown capability";
+    if (r.level !== "ask" || r.classes.length) return "capability policy with level or classes";
+    if (badRate(r.rate)) return "bad wake rate";
+    if (r.unverified !== undefined && (r.unverified !== true || r.from.agents.includes("*"))) return "unverified wake needs named senders";
+  } else if (r.unverified !== undefined || r.rate !== undefined) return "wake fields outside a wake capability";
   if (typeof r.iat !== "string" || (r.exp !== null && typeof r.exp !== "string")) return "bad lifetime";
   const iat = Date.parse(r.iat);
   if (!Number.isFinite(iat)) return "bad lifetime";
@@ -260,12 +303,42 @@ export function storedPolicies(db: DatabaseSync): {
   return { valid, invalid };
 }
 
-/** Unrevoked, unexpired policies from a current owner key that cover `agent` on `host`. */
+/** Unrevoked, unexpired policies from a current owner key that cover `agent` on `host`. Capability records (`cap`) are
+ *  never action policies: they are left out here, so they cannot change a level or a class. */
 export function activePolicies(db: DatabaseSync, agent: string, host: string, now = new Date()): (PolicyRecord & { sig: string })[] {
+  return activeRecords(db, agent, host, now).filter(p => p.cap === undefined);
+}
+function activeRecords(db: DatabaseSync, agent: string, host: string, now: Date): (PolicyRecord & { sig: string })[] {
   return storedPolicies(db).valid
     .filter(p => p.currentOwner && !p.revoked && policyUnexpired(p.rec.exp, now.getTime())
       && matches(p.rec.to.agents, agent) && matches(p.rec.to.hosts, host))
     .map(p => ({ ...p.rec, sig: p.sig }));
+}
+
+/** Why a wake policy did or did not admit a sender (TBD-WAKE). `rate` is applied by the caller, which can count mail. */
+export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverifiedSender: boolean } | { ok: false; reason: string };
+
+/**
+ * TBD-WAKE: the owner-signed wake-only policy that admits this sender to wake `agent`, before the rate limit. Same evidence
+ * rules as every policy (current owner key, signature, expiry, revocation, kill switch). A malformed envelope or a relay
+ * depth over MAX_HOP never wakes. An unverified sender needs a policy that opted in (`unverified`) and names it.
+ */
+export function wakePolicyFor(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; now?: Date }): WakePolicyMatch {
+  if (o.envelope && checkShape(o.envelope)) return { ok: false, reason: "the stored message is malformed" };
+  const hop = (o.envelope?.meta as { hop?: number } | undefined)?.hop ?? 0;
+  if (hop > MAX_HOP) return { ok: false, reason: `relay depth ${hop} exceeds ${MAX_HOP}; a wake policy never extends an agent-to-agent chain past it` };
+  const isLocal = o.fromHost === o.host;
+  // Without an envelope (doctor wake's what-if) the caller states the sender's verification; it defaults to verified.
+  const verified = o.envelope ? o.envelope.meta.sender_verification === "leased" && o.senderVerified === true : o.senderVerified !== false;
+  const wakes = activeRecords(db, o.agent, o.host, o.now ?? new Date()).filter(p => p.cap === "wake");
+  if (!wakes.length) return { ok: false, reason: `no owner wake policy names ${o.agent}` };
+  const fromHere = wakes.filter(p => matches(p.from.agents, o.fromAgent)
+    && (p.from.hosts.includes("*") || (isLocal ? p.from.hosts.includes("local") || p.from.hosts.includes(o.host) : p.from.hosts.includes(o.fromHost))));
+  if (!fromHere.length) return { ok: false, reason: `no owner wake policy for ${o.agent} names ${o.fromAgent}@${o.fromHost}` };
+  const fits = verified ? fromHere : fromHere.filter(p => p.unverified === true && p.from.agents.includes(o.fromAgent));
+  if (!fits.length) return { ok: false, reason: `the sender has no verified identity lease, and no owner wake policy for ${o.agent} admits unverified senders` };
+  const best = fits.reduce((a, p) => ((p.rate?.per_sender ?? 0) / (p.rate?.window_s ?? 1) > (a.rate?.per_sender ?? 0) / (a.rate?.window_s ?? 1) ? p : a));
+  return { ok: true, id: best.id, rate: best.rate ?? DEFAULT_WAKE_RATE, unverifiedSender: !verified };
 }
 
 /**

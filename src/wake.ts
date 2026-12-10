@@ -48,9 +48,9 @@ const timedOut = (e: unknown) => /TimeoutError|AbortError/.test((e as Error)?.na
 type Fetch = typeof fetch;
 const isRetry = (r: WakeResult): boolean => !r.ok && r.retry === true;
 
-/** A wake starts agent work, so a downgraded message cannot borrow the mailbox's broad policy. */
-export const hasWakeAuthority = (node: MbxNode, agent: string, message: MessageRow): boolean =>
-  node.policyFor(message, agent).level !== "ask" || node.authorityFor(message)?.ok === true;
+/** A wake starts agent work, so a downgraded message cannot borrow the mailbox's broad policy. An owner wake-only policy
+ *  (TBD-WAKE) admits named senders within its rate without raising the message's level. */
+export const hasWakeAuthority = (node: MbxNode, agent: string, message: MessageRow): boolean => node.wakeDecision(message, agent).allowed;
 
 /** kv key: when the owner last typed a prompt in a session holding `agent` (hook "prompt"; ends relay chains, T104). */
 export const humanPromptKey = (agent: string) => `human-prompt:${agent}`;
