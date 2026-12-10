@@ -791,8 +791,14 @@ export class MbxNode {
     return this.send({ ...d, to, from: "owner" }, undefined, undefined, withOwnerSig(req.envelope, (await sign(req.payload)).sig));
   }
 
-  send(d: Draft & { from: string }, session?: Session, owner?: { pub: string; priv: string }, prebuilt?: Envelope, scope?: SendProvenanceScope) {
+  /**
+   * `once`: an idempotency key (T735). The key is checked and recorded inside the transaction that stores the message
+   * (TBD-SEND), so the message and its key commit together or not at all: a send retried after any failure is either the
+   * first copy or answered as IDEMPOTENT_DUPLICATE with the original id, never sent twice.
+   */
+  send(d: Draft & { from: string }, session?: Session, owner?: { pub: string; priv: string }, prebuilt?: Envelope, scope?: SendProvenanceScope, once?: { key: string }) {
     const fromName = d.from.includes("@") ? d.from.split("@")[0] : d.from;
+    if (once && (!once.key || once.key.length > 100)) throw Object.assign(new Error("idempotency key must be 1-100 characters"), { code: "USAGE_ERROR" });
     if (!NAME_RE.test(fromName) && fromName !== "owner") throw new Error(`invalid sender name "${fromName}"`);
     // T726: an empty body is a client that dropped its text (agy did), never a message; refuse it rather than store it.
     if (!(prebuilt?.body ?? d.body ?? "").trim() && !prebuilt?.enc) throw Object.assign(new Error("message body is empty: pass the text in `body` (nothing was sent)"), { code: "EMPTY_BODY" });
@@ -853,7 +859,13 @@ export class MbxNode {
     e = signEnvelope(e, this.host, this.key.publicKey, this.key.privateKey);
     const auth = e.authority ? checkAuthority(e, this.ownerPub, this.revoked()) : null;
     this.store.tx(() => {
+      if (once) {
+        const prior = this.store.get(idempotencyKvKey(fromName, once.key));
+        if (prior) throw Object.assign(new Error(`already sent as ${prior} (same idempotency key)`), { code: "IDEMPOTENT_DUPLICATE", id: prior });
+      }
       this.store.insertMessage(e, "local", "local", auth);
+      // Plain INSERT: a key that appeared since the check above aborts the whole send instead of overwriting it.
+      if (once) this.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?)").run(idempotencyKvKey(fromName, once.key), e.id);
       if (scope && provenance && (provenance.record.kind === "firsthand-outside" || (provenance.record.kind === "unknown"
         && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
         this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
@@ -1362,6 +1374,9 @@ export interface MessageReadView {
 }
 
 /** Build the metadata/quarantine DTO without copying subjects, refs, tags, project paths or receipt notes. */
+/** The kv key that records which message a sender's idempotency key produced (T735). */
+export const idempotencyKvKey = (sender: string, key: string) => `idem:${sender.split("@")[0]}:${key}`;
+
 export function messageReadView(node: MbxNode, row: MessageRow, agent: string, mode: "metadata" | "quarantine", now = Date.now(), scope?: Pick<SendProvenanceScope, "cli" | "session_id">): MessageReadView {
   const id = (x: unknown) => typeof x === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(x) ? x : null;
   let e: Envelope | null = null;

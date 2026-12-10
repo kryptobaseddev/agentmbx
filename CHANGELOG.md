@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **"database is locked" no longer drops a send, and a retried send is never sent twice (TBD-SEND).** On a busy host (daemon, several MCP servers and hooks writing at once) a CLI `send` waited SQLite's 5 s busy timeout once and then failed with `agentmbx: database is locked` (exit 1). CLEO's adapter turned that into a lost worker report. Now:
+  - **Retry with a deadline.** One-shot CLI commands open the store, and `send` runs its whole attempt, under a bounded retry: jittered exponential backoff (50 ms doubling to 2 s, each wait drawn from the upper half of its window) inside an overall deadline, `MBX_BUSY_DEADLINE_MS` (default 30000). Callers with their own timeout (CLEO's adapter uses 15 s) should set the deadline below it. Each SQLite wait is cut to the time left, so the deadline is a real bound. `MBX_BUSY_TIMEOUT_MS` sets the per-wait timeout (default 5000).
+  - **A distinct exit code.** Past the deadline the command exits **5** with `STORE_BUSY` (`agentmbx: STORE_BUSY: …`, or a JSON `{"error":{"code":"STORE_BUSY","retryable":true,…}}` line on stderr with `--json`). Nothing it started was committed, so it is always safe to retry. Any other command that hits a busy store now also exits 5 instead of 1.
+  - **Send and key in one transaction.** `agentmbx send --idempotency-key` and `mbx_send idempotency_key` (including its reply form) record the key inside the same transaction that stores the message (`MbxNode.send` `once`), checked again under the write lock. The message and its key commit together or not at all, so a retry after any failure returns the original id (`duplicate: true`) instead of sending again.
+  - **Slow transactions are logged.** A write transaction that holds the store's write lock for `MBX_SLOW_TX_MS` (default 1000; `off` disables) writes one line to stderr and to `<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms; capped at 256 KiB), so the process behind the contention can be found.
+  - The MCP server's tool calls are unchanged apart from the atomic key: they keep the 5 s SQLite wait and do not sleep-retry inside a tool call.
+
 ## 0.5.60 (2026-12-10)
 
 - **Hooks can no longer hang or fail a prompt because the store is busy (fix/prompt-hook-fail-fast).** On a Mac with ~100 agentmbx processes, `agentmbx hook prompt --cli claude` took 11.8 s and exited 1 with "database is locked" (Claude gives a hook 10 s). Every hook took the store's write lock (`BEGIN IMMEDIATE`) and waited up to 5 s for it, while every Claude MCP server did the same several times per 1.5 s tick.
