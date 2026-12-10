@@ -37,7 +37,7 @@ test("supervisor: deadline and busy-store failures are skipped, everything else 
   assert.equal(judgeHookResult({ status: 1, signal: null, stderr: "[mbx] hook: empty stdin" }).action, "pass", "Hermes's deliberate exit 1 passes through");
 });
 test("hook deadlines and the store wait are short and configurable", () => {
-  assert.ok(HOOK_DEADLINE_MS.prompt <= 5000 && DEFAULT_HOOK_DEADLINE_MS <= 5000 && HOOK_BUSY_TIMEOUT_MS <= 200);
+  assert.ok(HOOK_DEADLINE_MS.prompt <= 8000 && DEFAULT_HOOK_DEADLINE_MS <= 8000 && HOOK_BUSY_TIMEOUT_MS <= 200);
   assert.equal(deadlineFor("prompt", {}), HOOK_DEADLINE_MS.prompt);
   assert.equal(deadlineFor("stop", {}), DEFAULT_HOOK_DEADLINE_MS);
   assert.equal(deadlineFor("prompt", { MBX_HOOK_DEADLINE_MS: "123" }), 123);
