@@ -71,7 +71,7 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
   const { c: a } = await client(home, "planner");
   const { c: b } = await client(home, "builder");
   const tools = (await a.listTools()).tools.map((t) => t.name).sort();
-  assert.deepEqual(tools, ["mbx_ack", "mbx_agents", "mbx_catchup", "mbx_delivery", "mbx_forward", "mbx_handoff", "mbx_identity", "mbx_inbox", "mbx_project", "mbx_read", "mbx_replay", "mbx_reply", "mbx_search", "mbx_send", "mbx_sent", "mbx_thread", "mbx_whoami"]);
+  assert.deepEqual(tools, ["mbx_ack", "mbx_agents", "mbx_catchup", "mbx_delivery", "mbx_forward", "mbx_handoff", "mbx_identity", "mbx_inbox", "mbx_project", "mbx_read", "mbx_receipts", "mbx_replay", "mbx_reply", "mbx_search", "mbx_send", "mbx_sent", "mbx_thread", "mbx_whoami"]);
   const listed = (await a.listTools()).tools;
   assert.match(listed.find((t) => t.name === "mbx_inbox")!.description!, /^Start here:.*Needs an identity: a session without one gets \{agent: null, unbound: true, messages: \[\], next\} \(not an error\)/);
   for (const t of listed) assert.match(t.description!, /Next:/, `${t.name} should name the next step`);
@@ -110,7 +110,8 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
 test("channel mode: a new request pushes a notifications/claude/channel wake without the message body", async () => {
   const home = mkdtempSync(join(tmpdir(), "mbx-mcp-"));
   new MbxNode(home, { host: "alpha" }).close();
-  const { c, notes } = await client(home, "sleeper", { MBX_CHANNEL: "1" });
+  // This test pins the owner-policy gate; TBD-WAKE's same-owner default is covered in test/wake-policy.test.ts.
+  const { c, notes } = await client(home, "sleeper", { MBX_CHANNEL: "1", MBX_SAME_OWNER_WAKE: "off" });
   assert.ok(c.getServerCapabilities()?.experimental?.["claude/channel"]);
   const n = new MbxNode(home);
   delegateWake(n, "sleeper");

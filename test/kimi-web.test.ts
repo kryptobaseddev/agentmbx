@@ -1,4 +1,4 @@
-import { generateKeyPair } from "../src/crypto.ts";
+import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
 import { makeGrant } from "../src/envelope.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { AddressInfo, Server } from "node:net";
 import { kimiHostedServer, kimiServer } from "../src/kimi-web.ts";
 import { bindWakeLease, delegateWake } from "./helpers/wake-lease.ts";
+import { acceptSigned, makeWakePolicy } from "../src/policy.ts";
 import { MbxNode } from "../src/node.ts";
 import { dispatchWakes, wakeKimi, type WakeResult } from "../src/wake.ts";
 
@@ -373,10 +374,17 @@ for (const change of ["release-before-post", "policy-before-post", "ack-before-p
     const key = generateKeyPair(), owner = unlockOwnerKey(n.home, "test-only-passphrase");
     const grant = makeGrant(owner.publicKey, owner.privateKey, key.publicKey, "boss", n.host, ["task.assign"]);
     id = change.startsWith("grant") ? n.send(draft, { pub: key.publicKey, priv: key.privateKey, grant }).envelope.id : sendLeased(n, draft).envelope.id;
+    // Review of #413 (B3): under the same-owner default, revoking a policy or a grant no longer removes wake authority for a
+    // same-host sender, so the policy/grant cases also sign the owner opt-out, which must still cancel the wake in flight.
+    const denyAll = () => {
+      const rec = makeWakePolicy({ agents: ["web"], hosts: ["alpha"], fromAgents: ["*"], fromHosts: ["*"], deny: true, ownerPub: owner.publicKey });
+      const err = acceptSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, "alpha");
+      assert.equal(err, null);
+    };
     const mutate = () => {
-      if (change.startsWith("grant")) n.store.db.prepare("INSERT INTO grants VALUES (?,?,?,?,1)").run(grant.id, grant.sub, JSON.stringify(grant), grant.exp);
+      if (change.startsWith("grant")) { n.store.db.prepare("INSERT INTO grants VALUES (?,?,?,?,1)").run(grant.id, grant.sub, JSON.stringify(grant), grant.exp); denyAll(); }
       else if (change.startsWith("release")) holder.release();
-      else if (change.startsWith("policy")) n.store.db.prepare("UPDATE policies SET revoked=1").run();
+      else if (change.startsWith("policy")) { n.store.db.prepare("UPDATE policies SET revoked=1").run(); denyAll(); }
       else n.ack(id, "web");
     };
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
@@ -398,7 +406,10 @@ for (const change of ["release-before-post", "policy-before-post", "ack-before-p
   });
 });
 
-for (const downgrade of ["unverified", "no-policy"]) test(`daemon never submits automatic prompts for ${downgrade} mail`, async t => {
+for (const downgrade of ["unverified", "no-policy"]) test(`daemon never submits automatic prompts for ${downgrade} mail (same-owner default off)`, async t => {
+  // Review of #413 (B3): this pins the old owner-policy gate; the same-owner default is covered by the positive test below.
+  const prevSameOwner = process.env.MBX_SAME_OWNER_WAKE; process.env.MBX_SAME_OWNER_WAKE = "off";
+  t.after(() => { if (prevSameOwner === undefined) delete process.env.MBX_SAME_OWNER_WAKE; else process.env.MBX_SAME_OWNER_WAKE = prevSameOwner; });
   const n = new MbxNode(tmp(), { host: "alpha" }); t.after(() => n.close());
   await withKimiHome(kimiHomeWithInstance(12345), async () => {
     bindWakeLease(n, { agent: "web", cli: "kimi", session_id: "session_policy", pid: process.pid });
@@ -409,5 +420,21 @@ for (const downgrade of ["unverified", "no-policy"]) test(`daemon never submits 
     await dispatchWakes(n);
     assert.equal(calls, 0); assert.equal(n.unreadCount("web"), 1);
     assert.equal(n.store.db.prepare("SELECT note FROM deliveries WHERE msg_id=?").get(id)!.note, "stalled");
+  });
+});
+
+for (const downgrade of ["unverified", "no-policy"]) test("review #413: same-owner default wakes the hosted kimi session for " + downgrade + " mail from the same host", async t => {
+  const n = new MbxNode(tmp(), { host: "alpha" }); t.after(() => n.close());
+  await withKimiHome(kimiHomeWithInstance(12345), async () => {
+    bindWakeLease(n, { agent: "web", cli: "kimi", session_id: "session_policy", pid: process.pid });
+    if (downgrade === "no-policy") n.store.db.prepare("UPDATE policies SET revoked=1").run();
+    sendLeased(n, { from: "claimed", to: ["web"], subject: "ask", body: "private", kind: "request",
+      unverifiedSender: downgrade === "unverified" });
+    let calls = 0; t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      if (String(input).endsWith("/status")) return Response.json({ code: 0, data: { busy: false, model: "m" } });
+      calls++; return Response.json({ code: 0, data: { prompt_id: "p" } });
+    });
+    await dispatchWakes(n);
+    assert.ok(calls >= 1, "the same-owner default submits the wake");
   });
 });

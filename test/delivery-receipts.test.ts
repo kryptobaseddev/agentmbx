@@ -1,0 +1,146 @@
+// TBD-RCPT: a sender queries one message's receipts (delivered, read, acked) from the CLI or MCP, each recipient row signed
+// by the recipient's host; a lease-free sender gets a per-message receipt token instead of a lease.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { MbxNode } from "../src/node.ts";
+import { canonical, verifyData } from "../src/crypto.ts";
+import { flushOutbox, flushReceipts, startServer } from "../src/http.ts";
+import { messageReceipts, type MessageReceipts } from "../src/receipt-query.ts";
+
+process.env.MBX_NO_DESKTOP = "1";
+const CLI = resolve("bin/agentmbx.js");
+
+function fixture(t: { after: (fn: () => void) => void }) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-rcptq-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  { const n0 = new MbxNode(home, { host: "alpha" }); n0.registerAgent("drum", { cli: "cli" }); n0.registerAgent("bass", { cli: "cli" }); n0.close(); }
+  const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1" };
+  const cli = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env, input: "" });
+  return { home, cli };
+}
+const sendFree = (cli: (...a: string[]) => ReturnType<typeof spawnSync>, to = "drum") => {
+  const r = cli("send", "--as", "orca-worker", "--to", to, "--subject", "worker report", "-m", "done", "--json");
+  assert.equal(r.status, 0, String(r.stderr));
+  return JSON.parse(String(r.stdout)) as { id: string; receipt_token?: string };
+};
+
+test("TBD-RCPT AC1 a lease-free send returns a receipt token; receipts --token shows delivered, read and acked with a verified host signature", (t) => {
+  const { home, cli } = fixture(t);
+  const sent = sendFree(cli, "drum,bass");
+  assert.match(sent.receipt_token ?? "", /^rt_[A-Za-z0-9_-]{32}$/);
+  const look = () => { const r = cli("receipts", sent.id, "--token", sent.receipt_token!, "--json"); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout) as MessageReceipts; };
+  let x = look();
+  assert.deepEqual(x.recipients.map((r) => [r.address, r.state]), [["bass@alpha", "delivered"], ["drum@alpha", "delivered"]]);
+  assert.deepEqual(x.summary, { total: 2, delivered: 2, read: 0, acked: 0 });
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  n.setDelivery(sent.id, "drum", "read");
+  n.ack(sent.id, "bass", "on it", "fixed and pushed 1a2b3c");
+  x = look();
+  assert.deepEqual(x.recipients.map((r) => [r.address, r.state, r.did]), [["bass@alpha", "acked", "fixed and pushed 1a2b3c"], ["drum@alpha", "read", null]]);
+  assert.deepEqual(x.summary, { total: 2, delivered: 2, read: 2, acked: 1 });
+  for (const r of x.recipients) {
+    const a = r.attestation!;
+    assert.equal(a.signer, "host:alpha");
+    assert.equal(a.record.state, r.state);
+    assert.ok(verifyData(n.key.publicKey, canonical(a.record), a.sig), "signed by this host's key");
+  }
+  const text = cli("receipts", sent.id, "--token", sent.receipt_token!);
+  assert.match(text.stdout, /2\/2 delivered, 2 read, 1 acked/);
+  assert.match(text.stdout, /bass@alpha: acked .*did: fixed and pushed 1a2b3c.*\[signed by host:alpha\]/);
+  // only the hash is stored
+  const kv = n.store.get("receipt-token:" + sent.id)!;
+  assert.match(kv, /^[0-9a-f]{64}$/);
+  assert.ok(!JSON.stringify(n.store.db.prepare("SELECT * FROM kv").all()).includes(sent.receipt_token!));
+});
+
+test("TBD-RCPT AC2 a wrong, foreign or malformed token and an unleased --as get NOT_FOUND (exit 3) and leak nothing", (t) => {
+  const { cli } = fixture(t);
+  const a = sendFree(cli), b = sendFree(cli);
+  for (const [id, token] of [[a.id, b.receipt_token!], [a.id, "rt_" + "x".repeat(32)], [a.id, "nope"], ["01ZZZZZZZZZZZZZZZZZZZZZZZZ", a.receipt_token!]]) {
+    const r = cli("receipts", id, "--token", token, "--json");
+    assert.equal(r.status, 3, r.stderr);
+    assert.equal(r.stdout, "");
+    assert.doesNotMatch(r.stderr, /drum/);
+  }
+  const unleased = cli("receipts", a.id, "--as", "orca-worker", "--json");
+  assert.notEqual(unleased.status, 0);
+  assert.equal(unleased.stdout, "");
+  assert.equal(cli("receipts", a.id, "--token", a.receipt_token!, "--as", "x").status, 2);
+});
+
+test("TBD-RCPT AC3 --wait acked exits 7 on timeout and 0 once every recipient acked", (t) => {
+  const { home, cli } = fixture(t);
+  const s = sendFree(cli);
+  const timeout = cli("receipts", s.id, "--token", s.receipt_token!, "--wait", "acked", "--wait-ms", "300", "--json");
+  assert.equal(timeout.status, 7, timeout.stderr);
+  assert.deepEqual((JSON.parse(timeout.stdout) as { wait: unknown }).wait, { state: "acked", reached: false });
+  const delivered = cli("receipts", s.id, "--token", s.receipt_token!, "--wait", "delivered", "--json");
+  assert.equal(delivered.status, 0, delivered.stderr);
+  const n = new MbxNode(home);
+  n.ack(s.id, "drum");
+  n.close();
+  const done = cli("receipts", s.id, "--token", s.receipt_token!, "--wait", "acked", "--wait-ms", "2000", "--json");
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual((JSON.parse(done.stdout) as { wait: unknown }).wait, { state: "acked", reached: true });
+  assert.equal(cli("receipts", s.id, "--token", s.receipt_token!, "--wait", "seen").status, 2);
+});
+
+test("TBD-RCPT AC4 a paired host's signed receipt is shown with its own signature, re-verified; a tampered record is NOT VERIFIED", async (t) => {
+  const up = async (host: string) => {
+    const home = mkdtempSync(join(tmpdir(), "mbx-rcptq-"));
+    const n = new MbxNode(home, { host, bind: "127.0.0.1", port: 0 });
+    const s: Server = await startServer(n, 0, "127.0.0.1");
+    t.after(async () => { await new Promise<void>((r) => s.close(() => r())); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+    return { n, addr: "127.0.0.1:" + (s.address() as AddressInfo).port };
+  };
+  const A = await up("alpha"), B = await up("beta");
+  A.n.addApprovedPeer({ host: "beta", pubkey: B.n.key.publicKey, owner_pubkey: null, addr: B.addr }, "fixture");
+  B.n.addApprovedPeer({ host: "alpha", pubkey: A.n.key.publicKey, owner_pubkey: null, addr: A.addr }, "fixture");
+  B.n.registerAgent("worker");
+  const id = A.n.send({ from: "boss", to: ["worker@beta"], kind: "task", subject: "fix it", body: "please" }).envelope.id;
+  assert.deepEqual(await flushOutbox(A.n), { sent: 1, failed: 0 });
+  B.n.ack(id, "worker", "merged", "pushed 9f9f");
+  await flushReceipts(B.n);
+  let x = messageReceipts(A.n, id, { sender: "boss" });
+  const row = x.recipients.find((r) => r.address === "worker@beta")!;
+  assert.equal(row.state, "acked");
+  assert.deepEqual([row.attestation!.signer, row.attestation!.verified, row.attestation!.record.type], ["host:beta", true, "receipt"]);
+  assert.ok(verifyData(B.n.key.publicKey, canonical(row.attestation!.record), row.attestation!.sig));
+  A.n.store.db.prepare("UPDATE remote_receipts SET record=replace(record,'pushed 9f9f','pushed nothing') WHERE msg_id=?").run(id);
+  x = messageReceipts(A.n, id, { sender: "boss" });
+  assert.equal(x.recipients.find((r) => r.address === "worker@beta")!.attestation!.verified, false);
+  assert.throws(() => messageReceipts(A.n, id, { sender: "someone-else" }), /NOT_FOUND|no message/);
+});
+
+test("TBD-RCPT AC5 MCP mbx_receipts answers for the leased sender only", async (t) => {
+  const { home } = fixture(t);
+  const connect = async (agent: string) => {
+    const c = new Client({ name: "test", version: "1" });
+    await c.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, "mcp"],
+      env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_AGENT: agent, MBX_CLI: "claude", MBX_NO_DESKTOP: "1" } as Record<string, string> }));
+    await c.callTool({ name: "mbx_whoami", arguments: {} });
+    t.after(() => c.close());
+    return c;
+  };
+  const boss = await connect("boss");
+  const sent = (await boss.callTool({ name: "mbx_send", arguments: { to: ["drum"], subject: "ping", body: "b" } })).structuredContent as { id: string };
+  assert.ok(sent?.id, "mbx_send returned an id");
+  const n = new MbxNode(home);
+  n.setDelivery(sent.id, "drum", "read");
+  n.close();
+  const got = (await boss.callTool({ name: "mbx_receipts", arguments: { id: sent.id } }));
+  const view = got.structuredContent as unknown as MessageReceipts;
+  assert.deepEqual(view.recipients.map((r) => [r.address, r.state, r.attestation?.signer]), [["drum@alpha", "read", "host:alpha"]]);
+  const other = await connect("snoop");
+  const refused = await other.callTool({ name: "mbx_receipts", arguments: { id: sent.id } });
+  assert.equal(refused.isError, true);
+});

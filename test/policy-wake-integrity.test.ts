@@ -10,6 +10,9 @@ import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
 for (const defect of ["json", "signature", "expiry-cache"]) test(`valid lease cannot wake through a policy with corrupt ${defect}`, async t => {
+  // This test pins the owner-policy gate; TBD-WAKE's same-owner default is covered in test/wake-policy.test.ts.
+  const prevSameOwner = process.env.MBX_SAME_OWNER_WAKE; process.env.MBX_SAME_OWNER_WAKE = "off";
+  t.after(() => { if (prevSameOwner === undefined) delete process.env.MBX_SAME_OWNER_WAKE; else process.env.MBX_SAME_OWNER_WAKE = prevSameOwner; });
   const home = mkdtempSync(join(tmpdir(), "mbx-policy-wake-")), n = new MbxNode(home, { host: "alpha" });
   const log = join(home, "calls"), bin = join(home, "codex");
   writeCodexQueueStub(bin);

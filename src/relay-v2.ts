@@ -18,10 +18,11 @@ import { rotationLog } from "./key-rotation.ts";
 import type { MbxNode } from "./node.ts";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.ts";
 import { createHash } from "node:crypto";
+import { rememberMinPoll } from "./relay-pace.ts";
 
 export interface RelayInfo {
   v: number; relay_pubkey: string; epoch: string;
-  limits: { max_batch: number; max_pull: number; retention_days: number; max_item_bytes: number };
+  limits: { max_batch: number; max_pull: number; retention_days: number; max_item_bytes: number; /** H1: the relay's poll floor, when advertised. */ min_poll_ms?: number };
   /** Present only for a signed request from a host the relay's store has enrolled: what that store holds for it. A relay
    *  older than T168 omits `enc_ad`. */
   you?: { host: string; pubkey: string; enc_ad?: { enc_pub: string | null; exp: string | null; v1: string | null } | null };
@@ -183,6 +184,7 @@ export async function relayOpen(node: MbxNode, relay: string, f: typeof fetch = 
   const info = given ?? (await fetchInfo(relay, f, node)).info;
   if (!info) return null;
   if (!checkRelayKey(node, relay, info.relay_pubkey)) return null;
+  rememberMinPoll(node, relay, info.limits.min_poll_ms); // H1: the daemon paces its relay pass by this floor
   const s: RelaySession = { relay, info, f };
   const known = kv(node, `relay-epoch:${relay}`);
   if (known !== info.epoch) {

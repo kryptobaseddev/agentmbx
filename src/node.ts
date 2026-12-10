@@ -16,7 +16,7 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
-import { CLASSES, effectivePolicy, policyLine } from "./policy.ts";
+import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
@@ -791,8 +791,14 @@ export class MbxNode {
     return this.send({ ...d, to, from: "owner" }, undefined, undefined, withOwnerSig(req.envelope, (await sign(req.payload)).sig));
   }
 
-  send(d: Draft & { from: string }, session?: Session, owner?: { pub: string; priv: string }, prebuilt?: Envelope, scope?: SendProvenanceScope) {
+  /**
+   * `once`: an idempotency key (T735). The key is checked and recorded inside the transaction that stores the message
+   * (TBD-SEND), so the message and its key commit together or not at all: a send retried after any failure is either the
+   * first copy or answered as IDEMPOTENT_DUPLICATE with the original id, never sent twice.
+   */
+  send(d: Draft & { from: string }, session?: Session, owner?: { pub: string; priv: string }, prebuilt?: Envelope, scope?: SendProvenanceScope, once?: { key: string }) {
     const fromName = d.from.includes("@") ? d.from.split("@")[0] : d.from;
+    if (once && (!once.key || once.key.length > 100)) throw Object.assign(new Error("idempotency key must be 1-100 characters"), { code: "USAGE_ERROR" });
     if (!NAME_RE.test(fromName) && fromName !== "owner") throw new Error(`invalid sender name "${fromName}"`);
     // T726: an empty body is a client that dropped its text (agy did), never a message; refuse it rather than store it.
     if (!(prebuilt?.body ?? d.body ?? "").trim() && !prebuilt?.enc) throw Object.assign(new Error("message body is empty: pass the text in `body` (nothing was sent)"), { code: "EMPTY_BODY" });
@@ -853,7 +859,13 @@ export class MbxNode {
     e = signEnvelope(e, this.host, this.key.publicKey, this.key.privateKey);
     const auth = e.authority ? checkAuthority(e, this.ownerPub, this.revoked()) : null;
     this.store.tx(() => {
+      if (once) {
+        const prior = this.store.get(idempotencyKvKey(fromName, once.key));
+        if (prior) throw Object.assign(new Error(`already sent as ${prior} (same idempotency key)`), { code: "IDEMPOTENT_DUPLICATE", id: prior });
+      }
       this.store.insertMessage(e, "local", "local", auth);
+      // Plain INSERT: a key that appeared since the check above aborts the whole send instead of overwriting it.
+      if (once) this.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?)").run(idempotencyKvKey(fromName, once.key), e.id);
       if (scope && provenance && (provenance.record.kind === "firsthand-outside" || (provenance.record.kind === "unknown"
         && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
         this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
@@ -1282,12 +1294,98 @@ export class MbxNode {
 
   /** The owner policy that applies to `agent` acting on this message (computed now: expiry/revocation count). */
   policyFor(m: MessageRow, agent: string) {
+    const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
+    const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
+    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, lead });
+  }
+
+  /** The sender's claimed address and whether this host can verify the envelope's host signature for it. */
+  private senderEvidence(m: MessageRow) {
     const [fromAgent, fromHost] = m.from_addr.split("@");
     const envelope = JSON.parse(m.envelope) as Envelope;
     const keys = (m.origin === "local" && fromHost === this.host) || (m.origin === fromHost && m.trust === "verified") ? this.hostKeys(fromHost) : [];
     const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
-    const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
-    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, lead });
+    return { fromAgent, fromHost, envelope, senderVerified };
+  }
+
+  /**
+   * TBD-WAKE (owner direction 2026-12-10): may this message wake `agent`, and exactly why (or why not). Wake is a signal only:
+   * it never copies or moves mail (the message is already in this store), and it grants no authority. In order:
+   *  1. verified owner authority on the message: wake;
+   *  2. relay depth over MAX_HOP: no wake;
+   *  3. an owner-signed wake deny (deny list, or opt-out with from "*"): no wake;
+   *  4. an owner policy or lead grant above ask: wake;
+   *  5. an owner-signed wake-only policy for this sender, within its rate: wake;
+   *  6. SAME OWNER BY DEFAULT: the sending host is this host, or a paired host whose pinned owner key is this host's owner
+   *     (own or adopted), and the envelope's host signature verifies: wake within the default per-sender rate. A local
+   *     identity lease is not required (it proves the session, not the owner); cross-host, relay and cross-project mail all count;
+   *  7. otherwise (foreign owner, no owner key to compare, unverifiable host): ask.
+   */
+  wakeDecision(m: MessageRow, agent: string): WakeDecision {
+    if (this.authorityFor(m)?.ok === true) return { allowed: true, via: "owner-authority", reason: "the message carries verified owner authority" };
+    const p = this.policyFor(m, agent);
+    if (p.depthSuppressed) return { allowed: false, via: null, reason: depthExceededNote(p.hop ?? 0, "ask") };
+    const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
+    if (checkShape(envelope)) return { allowed: false, via: null, reason: "the stored message is malformed" };
+    const deny = wakeDenyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost });
+    if (deny) return { allowed: false, via: null, policy: deny, reason: `owner wake deny ${deny} stops ${fromAgent}@${fromHost} from waking ${agent}; it is seen on the next prompt` };
+    if (p.level !== "ask") return { allowed: true, via: p.lead && !p.ids.length ? "lead-grant" : "policy", reason: `owner policy ${p.level}${p.lead && !p.ids.length ? " (project lead grant)" : ""} lets this sender wake ${agent}`, ...(p.ids.length ? { policy: p.ids[0] } : {}) };
+    const unverified = envelope.meta.sender_verification !== "leased" || !senderVerified;
+    const w = wakePolicyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified });
+    if (w.ok) {
+      const rate = this.wakeRateUse(m, agent, w.rate);
+      if (rate.used > rate.limit) return { allowed: false, via: null, policy: w.id, rate,
+        reason: `wake policy ${w.id} admits ${fromAgent}@${fromHost}, but this is message ${rate.used} from it in ${rate.window_s} s and the policy's rate limit is ${rate.limit}; it is seen on the next prompt` };
+      return { allowed: true, via: "wake-policy", policy: w.id, rate,
+        reason: `owner wake policy ${w.id} lets ${fromAgent}@${fromHost}${w.unverifiedSender ? " (unverified sender, opted in)" : ""} wake ${agent} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); it grants no other authority` };
+    }
+    // B1 (review of #413): the same-owner default is bounded by relay depth like the wake-policy path (src/policy.ts wakePolicyFor).
+    const hop = Math.max(0, (envelope.meta as { hop?: number }).hop ?? 0);
+    if (hop > MAX_HOP) return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it" };
+    const same = this.sameOwner(fromHost, { hostSigned: senderVerified, origin: m.origin, trust: m.trust });
+    if (same.ok) {
+      const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
+      if (rate.used > rate.limit) return { allowed: false, via: null, rate,
+        reason: `same owner (${same.evidence}), but this is message ${rate.used} from ${fromAgent}@${fromHost} in ${rate.window_s} s and the same-owner rate limit is ${rate.limit}; it is seen on the next prompt` };
+      return { allowed: true, via: "same-owner", evidence: same.evidence, rate,
+        reason: `same owner by default (${same.evidence}): ${fromAgent}@${fromHost}${unverified ? " (no identity lease needed)" : ""} may wake ${agent} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); a signal only, it grants no other authority` };
+    }
+    const hint = `; the owner can allow it: agentmbx policy wake ${agent} --from-agents ${fromAgent}${fromHost !== this.host ? ` --from-hosts ${fromHost}` : ""}${unverified ? " --unverified" : ""}`;
+    return { allowed: false, via: null, reason: `not the same owner (${same.reason}), and no owner policy, lead grant or wake policy lets ${fromAgent}@${fromHost} wake ${agent}${hint}` };
+  }
+
+  /** Messages from this sender delivered to `agent` within the window, up to and including this one. */
+  private wakeRateUse(m: MessageRow, agent: string, r: { per_sender: number; window_s: number }) {
+    const until = m.received_at, since = new Date(Date.parse(until) - r.window_s * 1000).toISOString();
+    const used = (this.store.db.prepare(`SELECT count(*) c FROM messages m JOIN deliveries d ON d.msg_id=m.id
+      WHERE d.agent=? AND m.from_addr=? AND m.received_at>? AND (m.received_at<? OR (m.received_at=? AND m.id<=?))`)
+      .get(agent, m.from_addr, since, until, until, m.id) as { c: number }).c;
+    return { used, limit: r.per_sender, window_s: r.window_s };
+  }
+
+  /**
+   * TBD-WAKE: is `fromHost` under this host's owner, on verifiable evidence? This host itself (one machine, one owner), or an
+   * approved peer whose pinned owner key is this host's owner key or the owner it adopted. With message evidence, the
+   * envelope's host signature must verify and remote mail must have arrived verified from that host (LAN or relay).
+   * Relay-issued agent leases (feat/relay-leases) add a third path: lease.owner_fp equal to one of these owner keys.
+   */
+  sameOwner(fromHost: string, msg?: { hostSigned: boolean; origin: string; trust: string }): { ok: true; evidence: string } | { ok: false; reason: string } {
+    if (msg && !msg.hostSigned) return { ok: false, reason: `the envelope's host signature from ${fromHost} does not verify here` };
+    // A host-local rollback that needs no owner ceremony; it can only remove wakes, never add one.
+    if (/^(0|off|false|no)$/i.test(process.env.MBX_SAME_OWNER_WAKE ?? "")) return { ok: false, reason: "MBX_SAME_OWNER_WAKE is off on this host" };
+    // Evidence is the owner key, never a sender's local lease: a host with no owner key has no owner to share.
+    const mine = [...new Set([...(this.ownerPub ? [this.ownerPub] : []), ...ownerKeys(this.store.db)])];
+    if (!mine.length) return { ok: false, reason: "this host has no owner key to compare (run 'agentmbx owner init', or 'agentmbx owner adopt <host>')" };
+    if (fromHost === this.host) {
+      if (msg && msg.origin !== "local") return { ok: false, reason: "a message naming this host did not originate here" };
+      return { ok: true, evidence: `same host ${this.host} under owner ${fingerprint(mine[0])}` };
+    }
+    const peer = this.approvedPeer(fromHost);
+    if (!peer) return { ok: false, reason: `${fromHost} is not a paired host` };
+    if (msg && (msg.origin !== fromHost || msg.trust !== "verified")) return { ok: false, reason: `the message did not arrive verified from ${fromHost}` };
+    if (!peer.owner_pubkey) return { ok: false, reason: `paired host ${fromHost} has no owner key` };
+    if (!mine.includes(peer.owner_pubkey)) return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+    return { ok: true, evidence: `paired host ${fromHost} under owner ${fingerprint(peer.owner_pubkey)}` };
   }
 
   /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */
@@ -1350,6 +1448,17 @@ export class MbxNode {
 /** Explicit full body, sender-text-free metadata, or an untrusted bounded derived summary. */
 export type MessageReadMode = "full" | "metadata" | "quarantine";
 /** Only allowlisted identifiers/enums/counts and verified root digests leave a metadata-only read. */
+/** TBD-WAKE: the dispatcher's wake-authority answer with its reason, shared by wakes, send receipts and `doctor wake`. */
+export interface WakeDecision {
+  allowed: boolean;
+  via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | null;
+  reason: string;
+  policy?: string;
+  /** same-owner: the evidence (same host, or paired host under the same owner key). */
+  evidence?: string;
+  rate?: { used: number; limit: number; window_s: number };
+}
+
 export interface MessageReadView {
   mode: "metadata" | "quarantine"; id: string | null; thread: string | null; reply_to: string | null; at: string | null;
   sender: { agent: string | null; host: string | null; verified: boolean }; kind: string;
@@ -1362,6 +1471,9 @@ export interface MessageReadView {
 }
 
 /** Build the metadata/quarantine DTO without copying subjects, refs, tags, project paths or receipt notes. */
+/** The kv key that records which message a sender's idempotency key produced (T735). */
+export const idempotencyKvKey = (sender: string, key: string) => `idem:${sender.split("@")[0]}:${key}`;
+
 export function messageReadView(node: MbxNode, row: MessageRow, agent: string, mode: "metadata" | "quarantine", now = Date.now(), scope?: Pick<SendProvenanceScope, "cli" | "session_id">): MessageReadView {
   const id = (x: unknown) => typeof x === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(x) ? x : null;
   let e: Envelope | null = null;
