@@ -237,6 +237,10 @@ The grant authorizes a mailbox name, not a caller: any local process or MCP sess
 mailbox can read it. A `--project` scope only checks the caller's working directory, so it is advisory, not a
 security boundary. Default ttl is 7 days.
 
+Known gap: each lease-free read writes one audit row, but if another writer holds the store the
+audit write gives up after 150 ms. The read still succeeds, with a stderr warning that it was not
+audited, so a read under contention can go unaudited.
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`
