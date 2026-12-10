@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { MbxNode } from "../src/node.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
-import { housekeep, storeFootprint, HOT_INDEXES } from "../src/housekeeping.ts";
+import { housekeep, storeFootprint, HOT_INDEXES, HOUSEKEEPING_DEFAULTS } from "../src/housekeeping.ts";
 import { prune, pruneBatched } from "../src/retention.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
@@ -157,7 +157,7 @@ test("agentmbx maintenance reports, trims and builds indexes; --dry-run changes 
 
 // ---- PR #409 review follow-up: B1 (short busy wait), N1 (kept audit kinds), N3 (tombstone sweep), N4 (holds, cutoff) ----
 
-test("B1: with the default 5 s busy timeout, a pass behind another writer returns busy in well under 500 ms and restores the timeout", (t) => {
+test("B1: with the default 5 s busy timeout, a pass behind another writer returns busy within about one short (150 ms) busy wait, calibrated on this runner, and restores the timeout", (t) => {
   const f = fixture(t);
   f.seed([[200, 40 * DAY]], [[50, 3 * DAY]]);
   const timeoutOf = () => Number((f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout);
@@ -165,14 +165,28 @@ test("B1: with the default 5 s busy timeout, a pass behind another writer return
   const holder = new DatabaseSync(join(f.home, "mbx.db"));
   t.after(() => { try { holder.exec("ROLLBACK"); } catch { /* done */ } holder.close(); });
   holder.exec("BEGIN IMMEDIATE");
+  // Runner calibration: one bare BEGIN IMMEDIATE on a separate connection with the same 150 ms busy timeout.
+  // SQLite's default busy handler sleeps in growing steps and can overshoot the configured timeout, more so on a slow or
+  // loaded runner (macos-15-intel: pruneBatched 528 ms in dry run 48633430507). The passes are timed against this
+  // calibration instead of a fixed 500 ms, so the test still fails if a pass waits like the old 5 s default.
+  const cal = new DatabaseSync(join(f.home, "mbx.db"));
+  t.after(() => { try { cal.close(); } catch { /* closed */ } });
+  cal.exec(`PRAGMA busy_timeout=${HOUSEKEEPING_DEFAULTS.busyTimeoutMs}`);
+  const cal0 = performance.now();
+  assert.throws(() => cal.exec("BEGIN IMMEDIATE"), "the holder owns the writer slot");
+  const calMs = performance.now() - cal0;
   const hk0 = performance.now(); const h = housekeep(f.node.store);
   const hkMs = performance.now() - hk0;
   const pb0 = performance.now(); const p = pruneBatched(f.node.store, 30);
   const pbMs = performance.now() - pb0;
+  // One short busy wait per pass: allow twice the calibrated wait plus 100 ms of fixed overhead.
+  const bound = 2 * calMs + 100;
+  const detail = (name: string, ms: number) => `${name} took ${ms.toFixed(0)} ms; one calibrated 150 ms busy wait took ${calMs.toFixed(0)} ms, bound ${bound.toFixed(0)} ms`;
   assert.equal(h.busy, true); assert.equal(h.more, true);
-  assert.ok(hkMs < 500, "housekeep took " + hkMs.toFixed(0) + " ms");
+  assert.ok(hkMs < bound, detail("housekeep", hkMs));
   assert.equal(p.busy, true);
-  assert.ok(pbMs < 500, "pruneBatched took " + pbMs.toFixed(0) + " ms");
+  assert.ok(pbMs < bound, detail("pruneBatched", pbMs));
+  assert.ok(pbMs < 2500 && hkMs < 2500, "a busy pass must stay far below the connection's 5 s default wait");
   assert.equal(timeoutOf(), 5000, "the connection's own busy timeout is restored");
   holder.exec("ROLLBACK");
   assert.equal(housekeep(f.node.store).audit.deleted, 200);
