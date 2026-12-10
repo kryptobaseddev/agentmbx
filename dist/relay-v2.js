@@ -17,6 +17,7 @@ import { sealEnvelope } from "./envelope.js";
 import { rotationLog } from "./key-rotation.js";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.js";
 import { createHash } from "node:crypto";
+import { rememberMinPoll } from "./relay-pace.js";
 /** A LAN row moves to the relay after this many failed LAN attempts (spec §10). */
 export const RELAY_AFTER_ATTEMPTS = 2;
 /** Sender-side grace after the relay's retention before an unconfirmed relay delivery is reported (spec §3). */
@@ -175,6 +176,7 @@ export async function relayOpen(node, relay, f = fetch, given) {
         return null;
     if (!checkRelayKey(node, relay, info.relay_pubkey))
         return null;
+    rememberMinPoll(node, relay, info.limits.min_poll_ms); // H1: the daemon paces its relay pass by this floor
     const s = { relay, info, f };
     const known = kv(node, `relay-epoch:${relay}`);
     if (known !== info.epoch) {

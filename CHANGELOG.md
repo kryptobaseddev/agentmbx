@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The daemon paces its relay pass by the relay's advertised poll floor (H1, TBD-POLL).** A 0.5.59 daemon called the relay on every 2 s tick (a signed `GET /v2/relay/info` and `GET /v2/relay/items`, about 88k requests a day per host). The relay pass now runs when the interval is up: the larger of `MBX_RELAY_POLL_MS` (default 2000, so a relay that advertises nothing keeps today's pace) and the relay's `limits.min_poll_ms` (kept in kv `relay-min-poll:<relay>` when the session opens). After each idle pass (nothing pushed or received) the interval doubles, up to `MBX_RELAY_IDLE_FACTOR` × the floor (default 4; 1 turns it off). Due outbound mail or receipts skip the wait and go on the next tick. A 429 holds every relay request until its `Retry-After`, capped at 1 h. `relaySettle` still runs on every tick because it is local. With the Cloudflare relay's 30 s floor, an idle host makes at most about 2 requests a minute (fewer once the backoff kicks in) instead of about 60.
+
 ## 0.5.60 (2026-12-10)
 
 - **Hooks can no longer hang or fail a prompt because the store is busy (fix/prompt-hook-fail-fast).** On a Mac with ~100 agentmbx processes, `agentmbx hook prompt --cli claude` took 11.8 s and exited 1 with "database is locked" (Claude gives a hook 10 s). Every hook took the store's write lock (`BEGIN IMMEDIATE`) and waited up to 5 s for it, while every Claude MCP server did the same several times per 1.5 s tick.
