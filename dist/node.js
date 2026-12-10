@@ -1523,7 +1523,7 @@ export class MbxNode {
         return this.store.tx(() => {
             const since = (ms) => new Date(now - ms).toISOString();
             const q = (sql, ...a) => this.store.db.prepare(sql).get(...a).n;
-            if (q("SELECT count(*) n FROM wakes WHERE agent=? AND at>?", agent, since(WAKE_LIMITS.perAgentSeconds * 1000)))
+            if (q("SELECT EXISTS(SELECT 1 FROM wakes WHERE agent=? AND at>?) n", agent, since(WAKE_LIMITS.perAgentSeconds * 1000)))
                 return { brake: "batched (woke recently)" };
             const at = new Date(now).toISOString();
             const { lastInsertRowid } = this.store.db.prepare("INSERT INTO wakes (agent,thread,at) VALUES (?,?,?)").run(agent, thread, at);
