@@ -28,6 +28,7 @@ import { resolveStatusIdentity } from "./status-identity.ts";
 import { readStdin, stdinIsTTY } from "./stdin.ts";
 import { runStatuslineSuggest } from "./statusline-suggest.ts";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.ts";
+import { issueReceiptToken, messageReceipts, reached, receiptsText, type MessageReceipts, type WaitState } from "./receipt-query.ts";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./stranded.ts";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
@@ -87,10 +88,13 @@ Start here
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
-  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--json]
+  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
            [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
+  agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+           sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
+           a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
@@ -195,7 +199,7 @@ Env: MBX_HOME (default ~/.local/share/agentmbx), MBX_AGENT (agent name for mcp/h
 const die = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 
 /** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
-const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5 } as const;
+const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, WAIT_TIMEOUT: 7 } as const;
 // T313: every CLI with a statusline adapter. Session files are namespaced by these names, so a
 // statusline can never read another CLI's snapshot.
 const STATUSLINE_CLIS = ["claude", "codex", "kimi", "opencode", "grok", "copilot", "cursor", "gemini", "agy"] as const;
@@ -400,7 +404,7 @@ async function run(argv: string[]) {
     project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
     "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-    "base-url": { type: "string" }, "no-browser": { type: "boolean" } } });
+    "base-url": { type: "string" }, "no-browser": { type: "boolean" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" } } });
   if (o.help) return console.log(commandHelp(cmd));
   // T769: a repeated --to used to keep only the last value (exit 0, other recipients silently dropped). Every --to
   // counts: they join into the documented comma list that the rest of the CLI reads.
@@ -912,6 +916,7 @@ async function run(argv: string[]) {
         const dup = error as { code?: string; id?: string };
         return dup?.code === "IDEMPOTENT_DUPLICATE" && dup.id ? dup.id : null;
       };
+      let receiptToken: string | undefined;
       const attempt = (): { duplicate: string } | { sent: ReturnType<MbxNode["send"]> } => {
         let entered = false;
         try {
@@ -919,8 +924,10 @@ async function run(argv: string[]) {
             entered = true;
             duplicateOf(me);
             const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
-            return noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
+            const sent = noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
               context: str("context"), payload, sources: o.source as string[] | undefined }), taint);
+            if (o["receipt-token"]) receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
+            return sent;
           }) };
         } catch (error) {
           const dup = duplicateId(error);
@@ -938,7 +945,10 @@ async function run(argv: string[]) {
                 throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
               if (!node.agents().some(a => a.name === name && a.host === node.host)) node.registerAgent(name, { cli: "cli" });
               duplicateOf(sender);
-              return noteOrigin(send(sender, true, null), null);
+              const sent = noteOrigin(send(sender, true, null), null);
+              // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
+              receiptToken = issueReceiptToken(node, sent.envelope.id);
+              return sent;
             });
             sent.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
             return { sent };
@@ -955,9 +965,37 @@ async function run(argv: string[]) {
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
       r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!o.urgent), ...urgentWarnings(r.targets, !!o.urgent));
       r.warnings.forEach((w) => process.stderr.write(`warning: ${w}\n`));
-      if (o.json) return console.log(JSON.stringify({ id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}) }));
+      if (o.json) return console.log(JSON.stringify({ id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) }));
       console.log(r.envelope.id);
+      if (receiptToken) process.stderr.write(`receipt token: ${receiptToken} (agentmbx receipts ${r.envelope.id} --token <token>)\n`);
       for (const x of recipients) process.stderr.write(`  ${x.address}: ${x.state} (${x.detail})\n`);
+      return;
+    }
+    case "receipts": {
+      // TBD-RCPT: one message's receipts for its sender (lease) or the holder of its receipt token (lease-free sends).
+      const id = pos[0] ?? die("receipts needs a message id");
+      if (pos.length > 1) die("receipts takes one message id");
+      const token = str("token"), wait = str("wait") as WaitState | undefined;
+      if (wait !== undefined && !["delivered", "read", "acked"].includes(wait)) die("--wait must be delivered, read or acked");
+      if (token !== undefined && (str("as") || str("cli") || str("session"))) die("--token replaces --as/--cli/--session");
+      const waitMs = Number(str("wait-ms") ?? 60000);
+      if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 3_600_000) die("--wait-ms must be 0-3600000");
+      const look = (): MessageReceipts => token !== undefined
+        ? node.store.tx(() => messageReceipts(node, id, { token }))
+        : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true },
+          (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
+      let x = look();
+      const until = Date.now() + waitMs;
+      while (wait && !reached(x, wait) && Date.now() < until) {
+        await new Promise((ok) => setTimeout(ok, Math.min(1000, Math.max(0, until - Date.now()))));
+        x = look();
+      }
+      const done = !wait || reached(x, wait);
+      console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
+      if (!done) {
+        process.stderr.write(`agentmbx: not every recipient reached ${wait} within ${waitMs} ms\n`);
+        process.exitCode = EXIT.WAIT_TIMEOUT;
+      }
       return;
     }
     case "whoami": {
