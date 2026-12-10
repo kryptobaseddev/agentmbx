@@ -197,6 +197,16 @@ handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI comm
 One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
 `receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`.
 
+A one-shot CLI command whose store stays locked by another process past
+`MBX_BUSY_DEADLINE_MS` (default 30000 ms, retried with jittered backoff; each
+wait is bounded by `MBX_BUSY_TIMEOUT_MS`, default 5000) exits 5 with code
+`STORE_BUSY` (a JSON `{"error":{"code":"STORE_BUSY","retryable":true,...}}`
+line on stderr with `--json`); nothing it started was committed. A send stores
+its message and idempotency key in one transaction, so retrying with the same
+`--idempotency-key` never sends twice. Write transactions that hold the lock for
+`MBX_SLOW_TX_MS` (default 1000; `off` disables) are logged to stderr and to
+`<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms).
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`
@@ -300,6 +310,12 @@ contract. Backup/restore receipts, epoch recovery, signed expiry notices, and
 14-day retention for v2 items shipped in 0.5.7. See the
 [durable relay protocol and runbook](spec/relay-durability.md) for the complete
 v2 endpoint schemas and recovery requirements.
+
+Poll pacing: the daemon's relay pass (info, push, pull) runs at the larger of
+`MBX_RELAY_POLL_MS` (default 2000 ms) and the relay's advertised
+`limits.min_poll_ms`. The interval doubles after each idle pass, up to
+`MBX_RELAY_IDLE_FACTOR` (default 4) × that floor. Due outbound rows run on the
+next tick, and a 429 holds the relay until its `Retry-After` (at most 1 h).
 - **What it is:** a third transport for when LAN cannot reach a paired host. The relay holds its own signing key, holds no host decryption keys, decides no agent authorization, and **never carries plaintext bodies** — only envelopes whose `enc` field seals the body for the recipient (see Envelope). Tamper and sender enforcement stay receiver-side, exactly like LAN.
 - **Enrolment:** `POST /v1/relay/challenge` → single-use nonce; `POST /v1/relay/enrol` with `{host, pubkey, owner_fp, sig}` where sig is the host key over the challenge, then the relay's enrolment authority decides (host-key challenge on a self-hosted relay). No anonymous or bearer registration. Enrolment publishes the host's signed enc-key advertisement: the expiring v2 record (`POST /v2/relay/enc-key`, T168) and the v1 pair for older senders (`POST /v1/relay/enc-key`), readable by any enrolled host (`GET /v2/relay/enc-key?pubkey=…`, `GET /v1/relay/enc-key?host=…`). A sender seals for a relayed key only when the v2 record is signed by the peer's pinned host key, names that key and host, and is inside its validity window. Details: [relay-durability.md §8](spec/relay-durability.md#8-enrolment-and-enc-key-advertisement-recovery-t168).
 - **Push:** `POST /v1/relay/messages` `{envelopes:[…]}` — host-authenticated (same signed-hop shape as LAN). Stored per recipient host queue. Envelopes with no recipient enc key are refused client-side: mail waits in the sender's outbox rather than flow as plaintext.

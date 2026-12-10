@@ -9,7 +9,8 @@ import { buildGrant, CAPS, fitSubject, grantPayload, MAX_SUBJECT_INPUT, NAME_RE 
 import { advertise, browse, lanIPv4 } from "./discovery.js";
 import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.js";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
-import { parseRelayFingerprint, relayPin, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute, relaySettle } from "./relay-v2.js";
+import { parseRelayFingerprint, relayPin, relaySettle } from "./relay-v2.js";
+import { relayTick } from "./relay-pace.js";
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.js";
 import { SqliteRelayStore } from "./relay-store.js";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
@@ -32,7 +33,8 @@ import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./strand
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { leadHistory } from "./lead-record.js";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
+import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary } from "./policy.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
@@ -89,6 +91,7 @@ Messages
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
            sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
+           A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
@@ -186,7 +189,8 @@ Env: MBX_HOME (default ~/.local/share/agentmbx), MBX_AGENT (agent name for mcp/h
      MBX_UPDATE_URL (release download base), MBX_NO_UPDATE_CHECK (daemon skips its daily update check),
      MBX_STOP_DIGEST (1, on, or true: Stop continues only for request, task, decision, and alert; set it in the harness's hook environment)`;
 const die = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
-const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, WAIT_TIMEOUT: 7 };
+/** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
+const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, WAIT_TIMEOUT: 7 };
 // T313: every CLI with a statusline adapter. Session files are namespaced by these names, so a
 // statusline can never read another CLI's snapshot.
 const STATUSLINE_CLIS = ["claude", "codex", "kimi", "opencode", "grok", "copilot", "cursor", "gemini", "agy"];
@@ -250,8 +254,18 @@ async function observeDiagnosticDaemon(home) {
     }
 }
 /** Stable exit codes and one-line diagnostics for both single and batch commands. */
-function cliError(e, cmd) {
+function cliError(e, cmd, json = false) {
     const err = e;
+    if (isStoreBusy(err) || err.code === "STORE_BUSY") {
+        // TBD-SEND: one stable, machine-readable refusal for a busy store, whichever command and retry layer saw it.
+        const message = err.code === "STORE_BUSY" ? err.message : `the mailbox store is locked by another process (${err.message}); nothing was committed. Retry later.`;
+        process.stderr.write(json
+            ? `${JSON.stringify({ error: { code: "STORE_BUSY", retryable: true, exit: EXIT.STORE_BUSY, message, attempts: err.attempts ?? 1, waited_ms: Math.round(err.waitedMs ?? 0) } })}\n`
+            : `agentmbx: STORE_BUSY: ${message}\n`);
+        if (process.env.MBX_DEBUG)
+            process.stderr.write(`${err.stack}\n`);
+        return EXIT.STORE_BUSY;
+    }
     const usage = err.code === "USAGE_ERROR" || err.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION" || err.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" || err.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL";
     const code = usage ? EXIT.USAGE : err.code === "AMBIGUOUS_RECIPIENT" ? EXIT.AMBIGUOUS : EXIT[err.code ?? ""] ?? 1;
     const hint = code === EXIT.USAGE || code === EXIT.NOT_FOUND || code === EXIT.AMBIGUOUS ? ` (see: agentmbx ${cmd} --help)` : "";
@@ -265,7 +279,7 @@ export async function main(argv = process.argv.slice(2)) {
         await run(argv);
     }
     catch (e) {
-        process.exitCode = cliError(e, argv[0] ?? "");
+        process.exitCode = cliError(e, argv[0] ?? "", argv.includes("--json"));
     }
 }
 /** Claude Code arguments with the mbx channel enabled (T044). Claude has no persistent setting for this; a flag is the only way. */
@@ -792,7 +806,13 @@ async function run(argv) {
     // A relay box needs no host identity: serving, keys, backups and restores work on the relay store alone.
     if (cmd === "relay" && (pos[0] === undefined || RELAY_SERVER_COMMANDS.includes(pos[0])))
         return relayServerCommand(pos, o, str);
-    const node = new MbxNode();
+    // TBD-SEND: the mail-writing commands (send, ack) open the store with a busy retry (jittered backoff, overall
+    // MBX_BUSY_DEADLINE_MS) instead of failing at the first 5 s wait. Every other command opens it exactly as before; the
+    // provider hooks in particular must stay read-only and fail open under contention (fix/prompt-hook-fail-fast), never retry.
+    const retryOpen = cmd === "send" || cmd === "ack";
+    const node = retryOpen ? withBusyRetry(left => withStoreBusyTimeout(Math.min(busyTimeoutMs(), left), () => new MbxNode())) : new MbxNode();
+    if (retryOpen)
+        node.store.setBusyTimeout(busyTimeoutMs());
     // Inside an agent session (a hook-bound or MCP-bound CLI up the process tree) the session's own name is the default,
     // but a shell sender name alone conveys no lease or mailbox access.
     const as = () => {
@@ -1028,7 +1048,7 @@ async function run(argv) {
                     body, kind: (str("kind") ?? "message"), reply_to: reply?.id ?? null, thread: reply?.thread,
                     needs_reply: !!o["needs-reply"], urgent: !!o.urgent, ...(str("on-behalf-of") ? { onBehalfOf: str("on-behalf-of") } : {}), refs: o.ref ?? [], unverifiedSender: unverified,
                     ...(declared || taint ? { origin: "external" } : originArg === "agent" ? { origin: originArg } : {}),
-                    ...(!declared && taint ? { external_since: new Date(taint.root).toISOString() } : {}) }, undefined, undefined, undefined, scope);
+                    ...(!declared && taint ? { external_since: new Date(taint.root).toISOString() } : {}) }, undefined, undefined, undefined, scope, idemKey ? { key: idemKey } : undefined);
                 if (fit.warning)
                     sent.warnings.unshift(fit.warning);
                 if (originArg === "external" && !declared)
@@ -1046,7 +1066,7 @@ async function run(argv) {
             const idemKey = str("idempotency-key");
             if (idemKey !== undefined && (!idemKey || idemKey.length > 100))
                 die("--idempotency-key must be 1-100 characters");
-            const idemOf = (sender) => `idem:${sender.split("@")[0]}:${idemKey}`;
+            const idemOf = (sender) => idempotencyKvKey(sender, idemKey);
             const duplicateOf = (sender) => {
                 const prev = idemKey ? node.store.get(idemOf(sender)) : undefined;
                 if (prev)
@@ -1059,47 +1079,68 @@ async function run(argv) {
                     return console.log(JSON.stringify({ id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, duplicate: true, recipients: [], warnings: ["duplicate: same idempotency key"] }));
                 return console.log(id);
             };
-            const remember = (sender, sent) => { if (idemKey)
-                node.store.set(idemOf(sender), sent.envelope.id); return sent; };
-            let entered = false, r, receiptToken;
-            try {
-                r = withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") }, (me, descriptor) => {
-                    entered = true;
-                    duplicateOf(me);
-                    const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
-                    const sent = remember(me, noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
-                        context: str("context"), payload, sources: o.source }), taint));
-                    if (o["receipt-token"])
-                        receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
-                    return sent;
-                });
-            }
-            catch (error) {
+            // TBD-SEND: the message and its idempotency key are stored in one transaction (node.send's `once`), and the whole
+            // attempt is retried while the store is busy. A busy error rolls the attempt back, so a retry starts clean and a
+            // key that already committed answers as a duplicate: the same key is never sent twice.
+            const duplicateId = (error) => {
                 const dup = error;
-                if (dup.code === "IDEMPOTENT_DUPLICATE" && dup.id)
-                    return printDuplicate(dup.id);
-                // Never replay a failed operation or downgrade a reply / explicitly selected session.
-                if (entered || str("reply-to") || str("cli") || str("session") || str("context") || payload !== undefined || o.source
-                    || error.code !== "IDENTITY_NO_CALLER_LEASE")
-                    throw error;
-                const sender = as();
-                const prior = idemKey ? node.store.get(idemOf(sender)) : undefined;
-                if (prior)
-                    return printDuplicate(prior);
-                r = node.store.tx(() => {
-                    const name = sender.split("@")[0];
-                    if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(name))
-                        throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
-                    if (!node.agents().some(a => a.name === name && a.host === node.host))
-                        node.registerAgent(name, { cli: "cli" });
-                    duplicateOf(sender);
-                    const sent = remember(sender, noteOrigin(send(sender, true, null), null));
-                    // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
-                    receiptToken = issueReceiptToken(node, sent.envelope.id);
-                    return sent;
-                });
-                r.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
-            }
+                return dup?.code === "IDEMPOTENT_DUPLICATE" && dup.id ? dup.id : null;
+            };
+            let receiptToken;
+            const attempt = () => {
+                let entered = false;
+                try {
+                    return { sent: withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") }, (me, descriptor) => {
+                            entered = true;
+                            duplicateOf(me);
+                            const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
+                            const sent = noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
+                                context: str("context"), payload, sources: o.source }), taint);
+                            if (o["receipt-token"])
+                                receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
+                            return sent;
+                        }) };
+                }
+                catch (error) {
+                    const dup = duplicateId(error);
+                    if (dup)
+                        return { duplicate: dup };
+                    // Never replay a failed operation or downgrade a reply / explicitly selected session.
+                    if (entered || str("reply-to") || str("cli") || str("session") || str("context") || payload !== undefined || o.source
+                        || error.code !== "IDENTITY_NO_CALLER_LEASE")
+                        throw error;
+                    const sender = as();
+                    const prior = idemKey ? node.store.get(idemOf(sender)) : undefined;
+                    if (prior)
+                        return { duplicate: prior };
+                    try {
+                        const sent = node.store.tx(() => {
+                            const name = sender.split("@")[0];
+                            if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(name))
+                                throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
+                            if (!node.agents().some(a => a.name === name && a.host === node.host))
+                                node.registerAgent(name, { cli: "cli" });
+                            duplicateOf(sender);
+                            const sent = noteOrigin(send(sender, true, null), null);
+                            // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
+                            receiptToken = issueReceiptToken(node, sent.envelope.id);
+                            return sent;
+                        });
+                        sent.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
+                        return { sent };
+                    }
+                    catch (fallbackError) {
+                        const again = duplicateId(fallbackError);
+                        if (again)
+                            return { duplicate: again };
+                        throw fallbackError;
+                    }
+                }
+            };
+            const outcome = withBusyRetry(attempt, { store: node.store });
+            if ("duplicate" in outcome)
+                return printDuplicate(outcome.duplicate);
+            const r = outcome.sent;
             const recipients = recipientReceipts(node, r.envelope.id, r.targets);
             r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!o.urgent), ...urgentWarnings(r.targets, !!o.urgent));
             r.warnings.forEach((w) => process.stderr.write(`warning: ${w}\n`));
@@ -1366,20 +1407,14 @@ If the codes differ, do not approve: someone is in the middle.`);
                         process.stderr.write("[mbx] host keys rotated; using the new keys\n");
                     await announceRotations(node);
                     // T166: a v2 relay takes rows the LAN failed twice before the LAN pass (one shared backoff); receive and settle after
+                    // H1: the relay pass runs at the relay's advertised poll floor (backing off while idle), or at once for due outbound work
                     const relay = relayFor(node);
-                    const route = relay ? await relayRoute(node, relay).catch((e) => ({ mode: "skip", why: e.message })) : null;
-                    const v2 = route?.mode === "v2" ? route.session : null;
-                    if (v2) {
-                        await relayPushOutbox(node, v2);
-                        await relayPushReceipts(node, v2);
-                    }
+                    const pass = relay ? await relayTick(node, relay) : null;
                     await flushOutbox(node);
                     await flushReceipts(node);
                     await dispatchWakes(node);
                     await opencodePermissionPass(node, permissionLookup(node), opencodeService);
-                    if (v2)
-                        await relayReceive(node, v2);
-                    else if (relay && route?.mode === "v1") {
+                    if (relay && pass?.ran && pass.mode === "v1") {
                         await relayDrainOutbox(node, relay);
                         await relayPull(node, relay);
                     } // a relay that only speaks v1
