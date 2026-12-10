@@ -317,6 +317,12 @@ contract. Backup/restore receipts, epoch recovery, signed expiry notices, and
 14-day retention for v2 items shipped in 0.5.7. See the
 [durable relay protocol and runbook](spec/relay-durability.md) for the complete
 v2 endpoint schemas and recovery requirements.
+
+Poll pacing: the daemon's relay pass (info, push, pull) runs at the larger of
+`MBX_RELAY_POLL_MS` (default 2000 ms) and the relay's advertised
+`limits.min_poll_ms`. The interval doubles after each idle pass, up to
+`MBX_RELAY_IDLE_FACTOR` (default 4) × that floor. Due outbound rows run on the
+next tick, and a 429 holds the relay until its `Retry-After` (at most 1 h).
 - **What it is:** a third transport for when LAN cannot reach a paired host. The relay holds its own signing key, holds no host decryption keys, decides no agent authorization, and **never carries plaintext bodies** — only envelopes whose `enc` field seals the body for the recipient (see Envelope). Tamper and sender enforcement stay receiver-side, exactly like LAN.
 - **Enrolment:** `POST /v1/relay/challenge` → single-use nonce; `POST /v1/relay/enrol` with `{host, pubkey, owner_fp, sig}` where sig is the host key over the challenge, then the relay's enrolment authority decides (host-key challenge on a self-hosted relay). No anonymous or bearer registration. Enrolment publishes the host's signed enc-key advertisement: the expiring v2 record (`POST /v2/relay/enc-key`, T168) and the v1 pair for older senders (`POST /v1/relay/enc-key`), readable by any enrolled host (`GET /v2/relay/enc-key?pubkey=…`, `GET /v1/relay/enc-key?host=…`). A sender seals for a relayed key only when the v2 record is signed by the peer's pinned host key, names that key and host, and is inside its validity window. Details: [relay-durability.md §8](spec/relay-durability.md#8-enrolment-and-enc-key-advertisement-recovery-t168).
 - **Push:** `POST /v1/relay/messages` `{envelopes:[…]}` — host-authenticated (same signed-hop shape as LAN). Stored per recipient host queue. Envelopes with no recipient enc key are refused client-side: mail waits in the sender's outbox rather than flow as plaintext.
