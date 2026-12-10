@@ -207,8 +207,19 @@ test("completeHookOutput forwards only a whole answer", () => {
   assert.equal(completeHookOutput(Buffer.from(line)), line);
   assert.equal(completeHookOutput(line.slice(0, -8)), undefined, "a torn write is never forwarded");
   assert.equal(completeHookOutput(line.trimEnd()), undefined, "no trailing newline: not complete");
-  assert.equal(completeHookOutput(line + "garbage\n"), undefined);
-  assert.equal(completeHookOutput(""), undefined); assert.equal(completeHookOutput(null), undefined); assert.equal(completeHookOutput("5\n"), undefined);
+  assert.equal(completeHookOutput(""), undefined); assert.equal(completeHookOutput(null), undefined);
+  // not an answer: a torn object, JSON arrays and scalars (a JSON array used to pass the "object" check), NUL bytes, oversize
+  assert.equal(completeHookOutput('{"hookSpecificOutput":{"hookEventName"\n'), undefined);
+  assert.equal(completeHookOutput('["a","b"]\n'), undefined); assert.equal(completeHookOutput("[]\n"), undefined); assert.equal(completeHookOutput("5\n"), undefined); assert.equal(completeHookOutput('"x"\n'), undefined); assert.equal(completeHookOutput("null\n"), undefined);
+  assert.equal(completeHookOutput(line + '["a"]\n'), undefined);
+  assert.equal(completeHookOutput("a\u0000b\n"), undefined);
+  assert.equal(completeHookOutput("x".repeat(1024 * 1024 + 1) + "\n"), undefined);
+  assert.equal(completeHookOutput("\n\n"), undefined, "no content");
+  // plain text (Kimi, OpenCode): whole when it ends in a newline
+  const kimi = "[mbx] 2 unread for builder@alpha: mbx_inbox.\n";
+  assert.equal(completeHookOutput(kimi), kimi); assert.equal(completeHookOutput(kimi + "[mbx] 1 read, not acked.\n"), kimi + "[mbx] 1 read, not acked.\n");
+  assert.equal(completeHookOutput(kimi.trimEnd()), undefined, "plain text without its newline may be torn");
+  assert.equal(completeHookOutput(line + kimi), line + kimi, "JSON and plain lines can mix");
 });
 
 test("N1: a child that printed its notice and then stalls is killed, but the notice is still delivered (never lost)", async t => {

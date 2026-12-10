@@ -4,6 +4,8 @@
 
 ## 0.5.61 (2026-12-10)
 
+- **Hook supervisor, review follow-ups (#412).** A killed hook's finished answer is forwarded for plain-text hooks too (Kimi, OpenCode), not only JSON objects; JSON arrays and scalars are no longer treated as an answer. The hook test suites now run at the production deadline (no global MBX_HOOK_DEADLINE_MS override), `MBX_HOOK_TIMING_LOG=<file>` records how long every supervised hook took (`scripts/hook-timing-summary.mjs` prints p50/p90/p99/max per event), and a new manual/PR workflow, release-test-dry-run, runs the release test shards on macos-15-intel and macos-15 without building or publishing anything.
+
 - **Note:** 0.5.60 was tagged but never published: its 1.5 s / 3 s hook deadlines killed ordinary hooks on the slow macOS-Intel CI runner and failed the release build. 0.5.61 is the same change set with 4 s deadlines, and the test scripts run hooks with MBX_HOOK_DEADLINE_MS=60000 so functional hook tests do not depend on runner speed.
 
 - **Hooks can no longer hang or fail a prompt because the store is busy (fix/prompt-hook-fail-fast).** On a Mac with ~100 agentmbx processes, `agentmbx hook prompt --cli claude` took 11.8 s and exited 1 with "database is locked" (Claude gives a hook 10 s). Every hook took the store's write lock (`BEGIN IMMEDIATE`) and waited up to 5 s for it, while every Claude MCP server did the same several times per 1.5 s tick.
