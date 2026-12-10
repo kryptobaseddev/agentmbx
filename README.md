@@ -139,7 +139,7 @@ AgentMBX gives every agent the same small set of mailbox tools. It delivers mess
 
 ## What you get
 
-- **17 MCP tools:** `mbx_whoami`, `mbx_identity`, `mbx_inbox`, `mbx_read`, `mbx_reply`, `mbx_ack`, `mbx_send`, `mbx_sent`, `mbx_delivery`, `mbx_thread`, `mbx_search`, `mbx_agents`, `mbx_replay`, `mbx_catchup`, `mbx_handoff`, `mbx_project`, and `mbx_forward` (project lead). The version-matched guide is the resource `mbx://guide` and prompt `mbx_guide`; the [MCP reference](docs/SPEC.md#mcp-tools) lists inputs and state changes.
+- **18 MCP tools:** `mbx_whoami`, `mbx_identity`, `mbx_inbox`, `mbx_read`, `mbx_reply`, `mbx_ack`, `mbx_send`, `mbx_sent`, `mbx_receipts`, `mbx_delivery`, `mbx_thread`, `mbx_search`, `mbx_agents`, `mbx_replay`, `mbx_catchup`, `mbx_handoff`, `mbx_project`, and `mbx_forward` (project lead). The version-matched guide is the resource `mbx://guide` and prompt `mbx_guide`; the [MCP reference](docs/SPEC.md#mcp-tools) lists inputs and state changes.
 - **One-command setup:** `agentmbx setup` finds Claude Code, Codex, OpenCode, Kimi, Hermes, Grok, and Antigravity and wires each one (MCP server, hooks, and a bundled skill that teaches agents the mailbox loop). `agentmbx doctor` checks detected CLI wiring and known session-readiness signals. In a new Kimi desktop conversation, confirm that `mbx_whoami` is available and returns that conversation's identity; setup must run with Kimi.app open to install its plugin.
 - **Addressing:** `agent`, `agent@host`, `role:reviewer`, `task:T123`, `lead` or `role:lead` (this project's owner-designated lead), `*` (broadcast), or `owner` (you).
 - **Threads, replies, and requests that need a reply.** `@mentions`, `/claim` / `/done` directives and task refs (`T123`) are parsed from the body.
