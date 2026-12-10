@@ -30,7 +30,8 @@ import { consumeIdentityControl, identityControlAliases, identityControlKey, ide
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
 import { setSessionPresence } from "./presence.ts";
-import { activePolicies, delegationNote, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
+import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
+import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, ownDelivery, receiptLine, recipientReceipts, sentPage, type RecipientReceipt } from "./receipts.ts";
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.ts";
 import { buildRoster, rosterText } from "./roster.ts";
@@ -1349,7 +1350,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const state = contextFor(a[1]);
       followProvider(state);
       // Identity tools work for an unbound session (they are how it gets one); everything else needs this session's own lease.
-      const identityTool = name === "mbx_identity" || name === "mbx_whoami" || name === "mbx_agents";
+      // TBD-READ: mbx_owner_inbox reads under the owner's signed inbox-read grant, so it needs no lease of its own either.
+      const identityTool = name === "mbx_identity" || name === "mbx_whoami" || name === "mbx_agents" || name === "mbx_owner_inbox";
       if (!identityTool) {
         withProcSnapshot(() => ensureLease(state));
         if (!bound(state)) return unboundResult(name, state);
@@ -1972,6 +1974,23 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const { agent } = current();
     const rows = node.search(query, limit, agent);
     return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, { ids: rows.map((r) => r.id) });
+  });
+
+  server.registerTool("mbx_owner_inbox", {
+    title: "Read a mailbox under the owner's inbox-read grant",
+    description: "Read-only, lease-free view of one mailbox, allowed only by an owner-signed inbox-read grant (the owner runs agentmbx policy inbox-read <agent> once; a grant may be limited to a project folder and to metadata). Without id: the mailbox's unacked mail (all:true adds acked). With id: one message. A metadata grant shows ids, senders, kinds, sizes and states, no subjects or bodies; a full grant adds subjects and bodies (declared outside content stays quarantined). Nothing is marked read or acked, it sends nothing and it grants no authority; every call is audited. Without a grant the call is refused with OWNER_GRANT_REQUIRED. If this session can hold the mailbox's lease, use mbx_inbox and mbx_read instead. Next: claim the identity (mbx_identity) to reply or ack.",
+    inputSchema: {
+      agent: z.string().min(2).max(40).describe("the mailbox the owner's grant names"),
+      id: z.string().min(6).optional().describe("one message id (or unique prefix) to read; omit to list the inbox"),
+      mode: z.enum(INBOX_READ_MODES).optional().describe("for id: metadata (no body) or full (needs a full grant); default the grant's mode"),
+      all: z.boolean().optional().describe("include acked mail in the list"),
+      limit: z.number().int().min(1).max(500).optional().describe("at most this many messages (default 200)"),
+    },
+    annotations: { readOnlyHint: true },
+  }, ({ agent, id, mode, all, limit }) => {
+    const out = id ? ownerGrantRead(node, { agent, id, cwd: process.cwd(), via: `mcp:${env.cli}`, mode })
+      : ownerGrantInbox(node, { agent, cwd: process.cwd(), via: `mcp:${env.cli}`, all, limit });
+    return text(`${JSON.stringify(out, null, 2)}\nNext: this view is read-only; claim the identity with mbx_identity to reply or ack.`, out as unknown as Record<string, unknown>);
   });
 
   server.registerTool("mbx_agents", {

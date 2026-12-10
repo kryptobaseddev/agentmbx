@@ -25,7 +25,14 @@ export interface PolicyRecord {
   to: { agents: string[]; hosts: string[] };          // receiving agents and hosts ("*" = any)
   from: { hosts: string[]; agents: string[] };        // senders: "local" = the receiving host itself
   projects?: string[]; iat: string; exp: string | null; owner_fp: string;
+  /** TBD-READ: a capability record grants exactly this one capability and nothing else. Its level is always ask with no
+   *  classes, so a build that predates the field reads it as an empty ask policy (a no-op). */
+  cap?: "inbox-read";
+  /** inbox-read only: metadata (ids, senders, kinds, sizes) or full (subjects and bodies too). Never marks mail read. */
+  read_mode?: InboxReadMode;
 }
+export const INBOX_READ_MODES = ["metadata", "full"] as const;
+export type InboxReadMode = (typeof INBOX_READ_MODES)[number];
 export interface Revocation { v: 1; type: "revocation"; id: string; target: string /* policy id or "*" */; all?: true; iat: string; owner_fp: string }
 /** The owner certifies a machine as theirs (signed on the owner's machine, Touch ID): that machine then takes the owner's policies. */
 export interface DeviceRecord { v: 1; type: "device"; id: string; host: string; host_pub: string; iat: string; owner_fp: string }
@@ -43,7 +50,7 @@ export const parsePolicyTtl = (s: string): number | null => s.trim().toLowerCase
 export const policyUnexpired = (exp: string | null, now = Date.now()): boolean => exp === null || Date.parse(exp) > now;
 
 type PolicyOptions = { level: Level; classes?: PolicyClass[]; agents: string[]; hosts: string[]; from?: string[]; fromAgents?: string[];
-  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date };
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; cap?: "inbox-read"; readMode?: InboxReadMode };
 export function makePolicy(o: PolicyOptions & { ttlMs: null }): PolicyRecord & { exp: null };
 export function makePolicy(o: PolicyOptions & { ttlMs?: number }): PolicyRecord & { exp: string };
 export function makePolicy(o: PolicyOptions): PolicyRecord;
@@ -56,6 +63,7 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
   if (o.classes !== undefined && !Array.isArray(o.classes)) throw new Error("bad classes");
   const classes = [...new Set(o.classes ?? LEVEL_CLASSES[o.level])].sort((a, b) => CLASSES.indexOf(a) - CLASSES.indexOf(b));
   const bad = classes.filter((c) => !CLASSES.includes(c));
+  if (o.cap !== undefined && (o.level !== "ask" || classes.length)) throw new Error("a capability policy grants only its capability: level ask, no classes");
   if (bad.length) throw new Error(`unknown classes: ${bad.join(", ")} (known: ${CLASSES.join(", ")})`);
   if (classes.includes("permissions") && o.level !== "yolo") throw new Error("the permissions class is only granted by the yolo level");
   // D045: a non-expiring yolo grant (agents approving their own permission prompts, forever) is refused;
@@ -73,7 +81,21 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
     to: { agents: [...new Set(o.agents)], hosts: [...new Set(o.hosts)] },
     from: { hosts: [...new Set(o.from ?? ["local"])], agents: [...new Set(o.fromAgents ?? ["*"])] },
     ...(o.projects?.length ? { projects: o.projects } : {}),
-    iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub) };
+    iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub),
+    ...(o.cap ? { cap: o.cap, read_mode: o.readMode ?? "metadata" } : {}) };
+}
+
+/**
+ * TBD-READ: the owner lets `agents` read their own inbox on `hosts` without an identity lease (CLI `--owner-grant`,
+ * MCP mbx_owner_inbox). Read-only: it never marks mail read, acks, replies or sends, and grants no action class.
+ * `projects` limits it to callers whose working directory is inside one of them.
+ */
+export function makeInboxReadGrant(o: { agents: string[]; hosts: string[]; projects?: string[]; mode?: InboxReadMode; ttlMs?: number | null; ownerPub: string; now?: Date }): PolicyRecord {
+  const mode = o.mode ?? "metadata";
+  if (!INBOX_READ_MODES.includes(mode)) throw new Error(`unknown inbox read mode "${mode}" (use ${INBOX_READ_MODES.join(" or ")})`);
+  if (o.agents.includes("*")) throw new Error("an inbox-read grant names its mailboxes; '*' is refused");
+  return makePolicy({ level: "ask", classes: [], agents: o.agents, hosts: o.hosts, from: ["local"], fromAgents: ["*"], projects: o.projects,
+    ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "inbox-read", readMode: mode });
 }
 
 export function makeRevocation(target: string, ownerPub: string, now = new Date()): Revocation {
@@ -91,6 +113,9 @@ const list = (xs: string[]) => xs.map((x) => (x === "*" ? "any" : x)).join(", ")
 export function policySummary(r: AnyRecord): string {
   if (r.type === "device") return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
   if (r.type === "revocation") return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
+  if (r.cap === "inbox-read") return `Allow ${list(r.to.agents)} on ${list(r.to.hosts)} to read ${r.to.agents.length === 1 ? "its own inbox" : "their own inboxes"}`
+    + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
+    + `${r.projects?.length ? ` from within ${r.projects.join(", ")}` : ""} ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   const name = r.level === "yolo" ? "YOLO (agents approve their own permission prompts)" : r.level;
   return `Allow ${name} [${r.classes.join(", ") || "reply only"}] for agent ${list(r.to.agents)} on ${list(r.to.hosts)}`
     + ` on requests from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any paired machine" : h)).join(", ")}`
@@ -109,6 +134,11 @@ function checkRecord(r: PolicyRecord): string | null {
   if (r.classes.includes("permissions") && r.level !== "yolo") return "permissions class outside yolo";
   if (![r.to?.agents, r.to?.hosts, r.from?.hosts, r.from?.agents].every(xs => selectors(xs))) return "bad scope";
   if (r.projects !== undefined && !selectors(r.projects, true)) return "bad projects";
+  if (r.cap !== undefined) {
+    if (r.cap !== "inbox-read") return "unknown capability";
+    if (r.level !== "ask" || r.classes.length) return "capability policy with level or classes";
+    if (!INBOX_READ_MODES.includes(r.read_mode as InboxReadMode) || r.to.agents.includes("*")) return "bad inbox-read scope";
+  } else if (r.read_mode !== undefined) return "read_mode outside an inbox-read capability";
   if (typeof r.iat !== "string" || (r.exp !== null && typeof r.exp !== "string")) return "bad lifetime";
   const iat = Date.parse(r.iat);
   if (!Number.isFinite(iat)) return "bad lifetime";
@@ -260,12 +290,28 @@ export function storedPolicies(db: DatabaseSync): {
   return { valid, invalid };
 }
 
-/** Unrevoked, unexpired policies from a current owner key that cover `agent` on `host`. */
+/** Unrevoked, unexpired policies from a current owner key that cover `agent` on `host`. Capability records (`cap`) are
+ *  never action policies: they are left out here, so they cannot change a level, a class or a wake. */
 export function activePolicies(db: DatabaseSync, agent: string, host: string, now = new Date()): (PolicyRecord & { sig: string })[] {
+  return activeRecords(db, agent, host, now).filter(p => p.cap === undefined);
+}
+function activeRecords(db: DatabaseSync, agent: string, host: string, now: Date): (PolicyRecord & { sig: string })[] {
   return storedPolicies(db).valid
     .filter(p => p.currentOwner && !p.revoked && policyUnexpired(p.rec.exp, now.getTime())
       && matches(p.rec.to.agents, agent) && matches(p.rec.to.hosts, host))
     .map(p => ({ ...p.rec, sig: p.sig }));
+}
+
+/**
+ * TBD-READ: the owner-signed inbox-read grant that lets a caller read `agent`'s inbox on `host` without a lease, or null.
+ * Same evidence rules as every policy (current owner key, signature, expiry, revocation and kill switch). A grant with
+ * projects applies only when `cwd` is inside one of them. With several, full wins over metadata.
+ */
+export function inboxReadGrant(db: DatabaseSync, agent: string, host: string, cwd: string | null, now = new Date()): { id: string; mode: InboxReadMode; exp: string | null } | null {
+  const fits = activeRecords(db, agent, host, now).filter(p => p.cap === "inbox-read" && p.to.agents.includes(agent)
+    && (!p.projects?.length || (!!cwd && within(cwd, p.projects))));
+  const best = fits.find(p => p.read_mode === "full") ?? fits[0];
+  return best ? { id: best.id, mode: best.read_mode === "full" ? "full" : "metadata", exp: best.exp } : null;
 }
 
 /**
