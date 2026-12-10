@@ -8,6 +8,8 @@
 
 - **Note:** 0.5.60 was tagged but never published: its 1.5 s / 3 s hook deadlines killed ordinary hooks on the slow macOS-Intel CI runner and failed the release build. 0.5.61 is the same change set with 6 s deadlines (measured on that runner: hook p50 1.0-1.3 s, p99 3.2 s, max 3.7 s; 4 s was one measurement from failing), and the test scripts run hooks with MBX_HOOK_DEADLINE_MS=60000 so functional hook tests do not depend on runner speed.
 
+- **Review nits.** README says 19 MCP tools (the 19 unique tools; `mbx_guide` is a prompt). The `receipts` help now says `--wait-ms` defaults to 60000 and that a caller killed by its adapter at 3 s should pass `--wait-ms` under 2500, matching the earlier CHANGELOG note. SPEC says receipt tokens come only from the CLI `send`: MCP `mbx_send` never issues one.
+
 - **Relay-issued identity leases for remote agents (H2, TBD-RLEASE).** This follows relay-cf CLIENT-HOOKS.md. An owner-enrolled agent key gets short leases from the relay. Sends attach the lease, and receivers verify it offline. The new commands:
   - `agentmbx agent-key init --as <name>` creates the agent's long-term key in `$MBX_HOME/agent-keys/<name>.key` (0600) and prints only the public key.
   - `agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]` and `owner revoke-agent --relay <url> <enrolment id>` sign through `ownerSignCanonical` (Touch ID or passphrase) and POST `/v2/agents/enrol` or `/v2/agents/revoke`.
