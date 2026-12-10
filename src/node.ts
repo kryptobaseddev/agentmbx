@@ -1307,10 +1307,12 @@ export class MbxNode {
     // B1 (review of #418): a relay lease only stands in for a local lease within its caps. Same rule as a Grant v2
     // (checkAuthority): capsNeeded(e) must be a subset of the lease caps. Plain message/status/reply need no cap.
     const missing = lease?.ok ? capsNeeded(envelope).filter((c) => (CAPS as readonly string[]).includes(c) && !lease.caps.includes(c)) : [];
-    // Review gap (#418): a lease that carries no send authority (for example only inbox.read, or only wake.request) does not
-    // make the sender leased for plain messages either, so the owner's collaborate policy does not apply to them.
-    const sendAuthority = !!lease?.ok && lease.caps.some((c) => (CAPS as readonly string[]).includes(c));
-    const relayLeased = !!lease?.ok && missing.length === 0 && sendAuthority;
+    // Review (#418): a lease counts as leased only for the message kinds its capabilities cover, using the SPEC's
+    // capability table: task.assign covers kind task/request, decision covers decision, alert covers alert, broadcast covers
+    // a recipient of *, role: or task:. No capability covers a plain message, status or reply, so no relay lease makes
+    // those count as leased (they stay ask unless the owner policy says otherwise for unverified senders).
+    const kindCovered = ["task", "request", "decision", "alert"].includes(envelope.kind);
+    const relayLeased = !!lease?.ok && missing.length === 0 && kindCovered;
     const eff = effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, relayLeased, lead });
     if (lease?.ok && missing.length) eff.notes.push("relay-lease-caps: the sender's relay lease lacks " + missing.join(", ") + "; treated as unverified (ask)");
     return eff;

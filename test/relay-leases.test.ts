@@ -55,8 +55,8 @@ async function world(t: { after: (fn: () => unknown) => void }) {
     saveLease(box.home, "vida-dev", s);
     return s;
   };
-  const deliver = async (body: string) => {
-    const sent = box.n.send({ from: "vida-dev", to: ["vida-lead@mac"], subject: "report", body, unverifiedSender: true });
+  const deliver = async (body: string, kind?: "request") => {
+    const sent = box.n.send({ from: "vida-dev", to: ["vida-lead@mac"], subject: "report", body, unverifiedSender: true, ...(kind ? { kind } : {}) });
     assert.deepEqual(await flushOutbox(box.n), { sent: 1, failed: 0 });
     return sent.envelope.id;
   };
@@ -78,7 +78,7 @@ test("H2 AC1 a send with a current relay lease attaches it; the envelope stays w
 test("H2 AC2 the receiver verifies owner -> enrolment -> relay -> lease -> session and treats the sender as verified", async (t) => {
   const { mac, install, deliver } = await world(t);
   install();
-  const id = await deliver("verified report");
+  const id = await deliver("verified report", "request");
   const m = mac.n.message(id)!;
   const sealed = JSON.parse(m.envelope) as Envelope;
   assert.ok(sealed.enc, "cross-host copies are sealed");
@@ -235,7 +235,7 @@ test("review #418 B1 a relay lease only stands in for a local lease within its c
   assert.equal(msg.level, "ask", "an inbox.read-only lease grants nothing on sends, plain messages included: " + JSON.stringify(msg.notes));
 });
 
-test("review #418 gap a lease with send authority still lets the owner's collaborate policy apply to plain messages", async (t) => {
+test("review #418 gap a lease with task.assign lets the owner's collaborate policy apply to a request, but a plain message stays ask", async (t) => {
   const { mac, box, owner, install } = await world(t);
   install(); // enrolment caps: task.assign, wake.request, inbox.read
   const pol = makePolicy({ level: "collaborate", agents: ["vida-lead"], hosts: ["mac"], from: ["*"], ownerPub: owner.publicKey });
@@ -243,5 +243,37 @@ test("review #418 gap a lease with send authority still lets the owner's collabo
   const sent = box.n.send({ from: "vida-dev", to: ["vida-lead@mac"], subject: "s", body: "b", kind: "message", unverifiedSender: true });
   assert.deepEqual(await flushOutbox(box.n), { sent: 1, failed: 0 });
   const msg = mac.n.policyFor(mac.n.message(sent.envelope.id)!, "vida-lead");
-  assert.equal(msg.level, "collaborate", JSON.stringify(msg.notes));
+  assert.equal(msg.level, "ask", "no capability covers a plain message: " + JSON.stringify(msg.notes));
+  const req = box.n.send({ from: "vida-dev", to: ["vida-lead@mac"], subject: "s", body: "b", kind: "request", unverifiedSender: true });
+  assert.deepEqual(await flushOutbox(box.n), { sent: 1, failed: 0 });
+  const rp = mac.n.policyFor(mac.n.message(req.envelope.id)!, "vida-lead");
+  assert.equal(rp.level, "collaborate", "task.assign covers a request: " + JSON.stringify(rp.notes));
+});
+
+test("review #418 kinds a lease counts as leased only for the message kinds its capabilities cover", async (t) => {
+  const cases: { cap: "broadcast" | "alert" | "decision"; own: "alert" | "decision" | null }[] = [
+    { cap: "broadcast", own: null }, { cap: "alert", own: "alert" }, { cap: "decision", own: "decision" },
+  ];
+  for (const c of cases) {
+    const { mac, box, owner, relayKey } = await world(t);
+    const agentPub = agentKeyInit(box.home, "vida-dev").publicKey;
+    const rec = makeEnrolment({ project: "vida", ownerPub: owner.publicKey, agent: "vida-dev", host: "box", agentPub, caps: [c.cap], days: 30, maxLeaseS: 900 });
+    const enr = { rec, sig: signData(owner.privateKey, canonical(rec)) };
+    const session = generateKeyPair();
+    const ml = mintLease(relayKey, enr, session.publicKey);
+    saveLease(box.home, "vida-dev", { relay: RELAY, enrolment: enr, lease: ml.lease, lease_sig: ml.sig, session, renewed_at: new Date().toISOString() });
+    const pol = makePolicy({ level: "collaborate", agents: ["vida-lead"], hosts: ["mac"], from: ["*"], ownerPub: owner.publicKey });
+    assert.equal(acceptSigned(mac.n.store.db, { rec: pol, sig: signData(owner.privateKey, canonical(pol)) }, "mac"), null);
+    const level = async (kind: "message" | "alert" | "decision" | "request", to = "vida-lead@mac") => {
+      const sent = box.n.send({ from: "vida-dev", to: [to], subject: "s", body: "b", kind, unverifiedSender: true });
+      assert.deepEqual(await flushOutbox(box.n), { sent: 1, failed: 0 });
+      return mac.n.policyFor(mac.n.message(sent.envelope.id)!, "vida-lead").level;
+    };
+    assert.equal(await level("message"), "ask", c.cap + "-only lease: a plain message stays ask");
+    if (c.own) assert.equal(await level(c.own), "collaborate", c.cap + "-only lease still covers its own kind " + c.own);
+    else {
+      assert.equal(await level("message", "*"), "ask", "broadcast-only lease: a plain message stays ask even when sent to *");
+    }
+    assert.equal(await level("request"), "ask", c.cap + "-only lease does not cover a request");
+  }
 });
