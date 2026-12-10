@@ -265,7 +265,7 @@ advisory hints, not permissions or promises of zero state changes.
 | `mbx_search` | Required `query` (2–200 characters), `limit:10` (1–50) | FTS5 search of subject/body. No `from`, `to`, `kind`, or `since` input fields |
 | `mbx_agents` | Optional `project` (`"*"` or this session's folder), `all` | Roster with verified liveness, roles, harnesses, project leads, and personas seen in this folder; visibility isn't membership |
 | `mbx_delivery` | No inputs | Own queued outgoing mail and recovery guidance; no foreign message bodies or lease credentials |
-| `mbx_receipts` | `id` (6–40 chars, a prefix works when unique) | One message you sent: per-recipient state, note, did, liveness, and an attestation signed by the recipient's host (paired host's own receipt re-verified, or this host's key); read-only |
+| `mbx_receipts` | `id` (6–40 chars, a prefix works when unique) | One message you sent: per-recipient state, note, did, liveness, and an attestation signed by the recipient's host (paired host's own receipt re-verified, `scope: "recipient-host"`, or this host's key, `scope: "self"`: a self-attestation of this host's own delivery state that proves nothing to a third party); read-only |
 | `mbx_sent` | Optional `cursor`, `limit:20` (1–100) | Sent-message page with per-recipient delivery/read/ACK receipts and `did`; not a task-completion assertion |
 | `mbx_replay` | Optional `cursor`, `limit:50` (1–200), `max_bytes:65536` (2048–262144), `project`, `project_host`, `topic`, `thread`, `project_mailbox` | Bounded acknowledged and unacked history; doesn't mark read, ACK, or save a checkpoint |
 | `mbx_catchup` | Optional `cursor`, `limit`, `max_bytes` (same runtime defaults/ranges as replay), `commit`, `restart:all\|now`, `project_mailbox` | Read from an identity checkpoint; explicitly commit a captured `next_cursor` to advance monotonically. Restart re-anchors after restore/reset. Led project mailboxes use separate checkpoints |
@@ -334,8 +334,12 @@ v2 endpoint schemas and recovery requirements.
 Poll pacing: the daemon's relay pass (info, push, pull) runs at the larger of
 `MBX_RELAY_POLL_MS` (default 2000 ms) and the relay's advertised
 `limits.min_poll_ms`. The interval doubles after each idle pass, up to
-`MBX_RELAY_IDLE_FACTOR` (default 4) × that floor. Due outbound rows run on the
-next tick, and a 429 holds the relay until its `Retry-After` (at most 1 h).
+`MBX_RELAY_IDLE_FACTOR` (default 4) × that floor, and never above
+`MBX_RELAY_IDLE_MAX_MS` (default 60000 ms) unless the floor itself is higher, so a relay
+advertising a very long floor cannot park a host for hours through the backoff. Due outbound
+rows run on the next tick: the floor binds polling, not pushes (a 429's `Retry-After` still holds
+push and pull). A 429 holds the relay until its `Retry-After` (at most 1 h). The last pass, the idle
+count and a 429 hold are kept in the store, so a restarted or crash-looping daemon honours them.
 - **What it is:** a third transport for when LAN cannot reach a paired host. The relay holds its own signing key, holds no host decryption keys, decides no agent authorization, and **never carries plaintext bodies** — only envelopes whose `enc` field seals the body for the recipient (see Envelope). Tamper and sender enforcement stay receiver-side, exactly like LAN.
 - **Enrolment:** `POST /v1/relay/challenge` → single-use nonce; `POST /v1/relay/enrol` with `{host, pubkey, owner_fp, sig}` where sig is the host key over the challenge, then the relay's enrolment authority decides (host-key challenge on a self-hosted relay). No anonymous or bearer registration. Enrolment publishes the host's signed enc-key advertisement: the expiring v2 record (`POST /v2/relay/enc-key`, T168) and the v1 pair for older senders (`POST /v1/relay/enc-key`), readable by any enrolled host (`GET /v2/relay/enc-key?pubkey=…`, `GET /v1/relay/enc-key?host=…`). A sender seals for a relayed key only when the v2 record is signed by the peer's pinned host key, names that key and host, and is inside its validity window. Details: [relay-durability.md §8](spec/relay-durability.md#8-enrolment-and-enc-key-advertisement-recovery-t168).
 - **Push:** `POST /v1/relay/messages` `{envelopes:[…]}` — host-authenticated (same signed-hop shape as LAN). Stored per recipient host queue. Envelopes with no recipient enc key are refused client-side: mail waits in the sender's outbox rather than flow as plaintext.

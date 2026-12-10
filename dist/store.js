@@ -226,6 +226,8 @@ const sleepSync = (ms) => { if (ms > 0)
  * Run a synchronous store operation, retrying while SQLite reports the store busy or locked. The callback must be one
  * transaction (or a sequence that is safe to repeat): a busy error rolls the transaction back, so a retry starts clean.
  * Past the deadline it throws StoreBusyError (code STORE_BUSY, retryable) with the last busy error as its cause.
+ * The default sleep (Atomics.wait) blocks the event loop, so call this only from a one-shot CLI command, never from
+ * the daemon or the MCP server.
  */
 export function withBusyRetry(fn, o = {}) {
     const now = o.now ?? Date.now, sleep = o.sleep ?? sleepSync, random = o.random ?? Math.random;

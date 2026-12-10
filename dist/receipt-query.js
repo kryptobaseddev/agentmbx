@@ -17,6 +17,10 @@ export function issueReceiptToken(node, msgId) {
     node.store.set(tokenKey(msgId), hash(token));
     return token;
 }
+/** True when the message was given a receipt token (the token itself is not recoverable: only its hash is stored). */
+export function hasReceiptToken(node, msgId) {
+    return node.store.get(tokenKey(msgId)) !== undefined;
+}
 function tokenMatches(node, msgId, token) {
     const stored = node.store.get(tokenKey(msgId));
     if (!stored || !/^rt_[A-Za-z0-9_-]{32}$/.test(token))
@@ -27,7 +31,10 @@ function tokenMatches(node, msgId, token) {
 const refused = (code, message) => Object.assign(new Error(message), { code });
 /** Receipts for one message this host sent, for its sender (by lease) or the holder of its receipt token. Unknown or foreign: NOT_FOUND. */
 export function messageReceipts(node, id, access) {
-    const rows = node.store.db.prepare("SELECT * FROM messages WHERE origin='local' AND id LIKE ? LIMIT 2").all(`${id}%`);
+    const exact = node.store.db.prepare("SELECT * FROM messages WHERE origin='local' AND id = ?").get(id);
+    // escape LIKE wildcards so '%' or '_' in the id cannot match other messages
+    const pattern = id.replace(/[%_!]/g, (c) => "!" + c) + "%";
+    const rows = exact ? [exact] : node.store.db.prepare("SELECT * FROM messages WHERE origin='local' AND id LIKE ? ESCAPE '!' LIMIT 2").all(pattern);
     const m = rows.length === 1 ? rows[0] : undefined;
     const allowed = !!m && ("sender" in access ? m.from_addr === `${access.sender}@${node.host}` : tokenMatches(node, m.id, access.token));
     if (!m || !allowed)
@@ -46,7 +53,7 @@ export function messageReceipts(node, id, access) {
                 record = JSON.parse(signed.record);
             }
             catch { /* unverifiable below */ }
-            attestation = { record, sig: signed.sig, signer: `host:${host}`, verified: node.hostKeys(host).some((k) => { try {
+            attestation = { record, sig: signed.sig, signer: `host:${host}`, scope: "recipient-host", verified: node.hostKeys(host).some((k) => { try {
                     return verifyData(k, canonical(record), signed.sig);
                 }
                 catch {
@@ -55,7 +62,7 @@ export function messageReceipts(node, id, access) {
         }
         else if (host === node.host && rank(r.state) >= rank("delivered")) {
             const record = { v: 1, type: "local-receipt-attestation", msg: m.id, recipient: r.address, state: r.state, at: r.updated_at, host: node.host, host_fp: hostFp, issued_at: issued };
-            attestation = { record, sig: signData(node.key.privateKey, canonical(record)), signer: `host:${node.host}`, verified: true };
+            attestation = { record, sig: signData(node.key.privateKey, canonical(record)), signer: `host:${node.host}`, scope: "self", verified: true };
         }
         return { ...r, attestation };
     });
@@ -68,5 +75,5 @@ export const reached = (x, state) => x.recipients.length > 0 && x.recipients.eve
 export function receiptsText(x) {
     return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
         ...x.recipients.map((r) => `  ${r.address}: ${r.state}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
-            + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}]` : ""} (${r.liveness})`)].join("\n");
+            + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`)].join("\n");
 }

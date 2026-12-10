@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Review follow-ups for delivery receipts (#419), relay pacing (#414) and busy retries (#415).**
+  - A repeated `send` with the same `--idempotency-key` now returns a receipt token when the original send had one. Only the token's hash is stored, so the token is rotated: the JSON gets `receipt_token` and `receipt_token_reissued: true`, and the earlier token stops working.
+  - `receipts --token --wait` polls in a read snapshot (`readTx`) instead of taking the writer slot. The help says the default `--wait-ms` is 60000 and that a caller the adapter kills at 3 s should pass `--wait-ms` under 2500.
+  - A message id prefix is matched literally: `%` and `_` are no longer wildcards, and an exact id wins.
+  - Each receipt attestation has `scope`: `recipient-host` (signed by the recipient's own host) or `self` (this host signing its own delivery state; it proves nothing to a third party).
+  - Relay idle backoff has an absolute cap, `MBX_RELAY_IDLE_MAX_MS` (default 60 s), never below the relay's floor. The floor binds polling, not pushes. The pace (last pass, idle count, 429 hold) is kept in the store across daemon restarts.
+  - `withBusyRetry` documents that its sleep blocks the event loop and is for one-shot CLI commands only.
+
 - **The owner can let named teammates wake a lead, once, on any provider (TBD-WAKE).** A send from an agent without an identity lease was marked unverified and could never wake anyone, and no owner policy could change that; every such send said "no owner policy lets this sender wake it", even when the real gap was the missing lease. Vida's P0 fixes sat until the owner happened to prompt the lead. Now:
   - `agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]` (owner key: Touch ID or passphrase) signs a **wake-only** policy. Matching mail may wake the recipient through whatever wake path its session has (Claude channel, Codex queue, OpenCode service, Kimi, the Grok/Hermes/Antigravity watcher), because it answers only the dispatcher's authority question. The message still reads at level `ask` with no classes, and the wake text still carries no body: it grants no other authority.
   - `--unverified` also admits senders with no lease; it needs named senders (`*` is refused). Wake policies never extend a chain past relay depth 6.
