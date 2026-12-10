@@ -2060,7 +2060,7 @@ async function configureMcp(server, node, startupClosed) {
      *  owner's own agents coordinating, in any project), so it starts no fence; only a declared outside source does. */
     const evidencedOrigin = (origin, payload) => origin === "external" && payload !== "firsthand-outside" && payload !== "derived-outside"
         ? { origin: "agent", warnings: [UNEVIDENCED_EXTERNAL] } : { origin, warnings: [] };
-    const sendReply = (id, body, kind, needs_reply, origin, provenance, note, urgent = false, onBehalfOf) => {
+    const sendReply = (id, body, kind, needs_reply, origin, provenance, note, urgent = false, onBehalfOf, once) => {
         const { agent } = current();
         const m = node.read(id, agent);
         assertUrgent(urgent, kind, [m.from_addr]);
@@ -2068,7 +2068,7 @@ async function configureMcp(server, node, startupClosed) {
         const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
         const ev = evidencedOrigin(origin, provenance.payload);
         const rel = relay(ev.origin, [m.from_addr]);
-        const r = node.send({ from: agent, to: [m.from_addr], subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance));
+        const r = node.send({ from: agent, to: [m.from_addr], subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
         return afterLease(() => {
             const recipients = recipientReceipts(node, r.envelope.id, r.targets);
             const out = { id: r.envelope.id, to: m.from_addr, thread: r.envelope.thread, reply_to: m.id, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
@@ -2114,13 +2114,16 @@ async function configureMcp(server, node, startupClosed) {
                 throw new Error("mbx_send needs to and subject; to answer a message use mbx_reply {id, body}");
             if (!body)
                 throw new Error("mbx_send needs a body; to answer a message use mbx_reply {id, body}");
-            const answered = sendReply(target, body, kind ?? "reply", needs_reply, origin, { context, payload, sources }, `treated as a reply to ${target}; mbx_reply is the reply tool`, urgent, on_behalf_of);
-            if (idempotency_key) {
-                const sentId = answered.structuredContent?.id;
-                if (sentId)
-                    node.store.set(`idem:${agent}:${idempotency_key}`, sentId);
+            // TBD-SEND: the key commits with the reply itself (node.send's `once`).
+            try {
+                return sendReply(target, body, kind ?? "reply", needs_reply, origin, { context, payload, sources }, `treated as a reply to ${target}; mbx_reply is the reply tool`, urgent, on_behalf_of, idempotency_key ? { key: idempotency_key } : undefined);
             }
-            return answered;
+            catch (error) {
+                const dup = error;
+                if (dup.code === "IDEMPOTENT_DUPLICATE" && dup.id)
+                    return text(`Already sent as ${dup.id} (same idempotency_key).`, { id: dup.id, duplicate: true });
+                throw error;
+            }
         }
         let thread;
         if (target) {
@@ -2137,9 +2140,17 @@ async function configureMcp(server, node, startupClosed) {
         const ev = evidencedOrigin(origin, payload);
         const rel = relay(ev.origin, to);
         const fit = fitSubject(subject); // T649: truncate a long subject instead of refusing the send
-        const r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }));
-        if (idempotency_key)
-            node.store.set(`idem:${agent}:${idempotency_key}`, r.envelope.id);
+        // TBD-SEND: the key is recorded in the transaction that stores the message (node.send's `once`), never as a later write.
+        let r;
+        try {
+            r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }), idempotency_key ? { key: idempotency_key } : undefined);
+        }
+        catch (error) {
+            const dup = error;
+            if (dup.code === "IDEMPOTENT_DUPLICATE" && dup.id)
+                return text(`Already sent as ${dup.id} (same idempotency_key).`, { id: dup.id, duplicate: true });
+            throw error;
+        }
         return afterLease(() => {
             const recipients = recipientReceipts(node, r.envelope.id, r.targets);
             const out = { id: r.envelope.id, ref: `mbx:${r.envelope.id}@${node.host}`, thread: r.envelope.thread, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,

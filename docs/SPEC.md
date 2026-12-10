@@ -203,6 +203,16 @@ lifetime), and its lease-free sends carry `meta.relay_lease` while
 enrolment → pinned relay → lease → session signature treats the sender as verified
 for owner policy. Older receivers ignore the field.
 
+A one-shot CLI command whose store stays locked by another process past
+`MBX_BUSY_DEADLINE_MS` (default 30000 ms, retried with jittered backoff; each
+wait is bounded by `MBX_BUSY_TIMEOUT_MS`, default 5000) exits 5 with code
+`STORE_BUSY` (a JSON `{"error":{"code":"STORE_BUSY","retryable":true,...}}`
+line on stderr with `--json`); nothing it started was committed. A send stores
+its message and idempotency key in one transaction, so retrying with the same
+`--idempotency-key` never sends twice. Write transactions that hold the lock for
+`MBX_SLOW_TX_MS` (default 1000; `off` disables) are logged to stderr and to
+`<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms).
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`
