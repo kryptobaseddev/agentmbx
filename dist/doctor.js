@@ -981,8 +981,9 @@ function interpreterDrift(ctx, cli) {
         return null;
     return { level: "warn", label: `${cli}: hooks use node ${[...nodes].join(", ")}; this process is ${here}` };
 }
+/** `into`: the caller's own list, filled as doctor goes, so that if the store locks part way through the checks already made are not lost (cli.ts). */
 export async function doctor(ctx, mbxHome, opts = {}) {
-    const out = [];
+    const out = opts.into ?? [];
     const add = (level, label, fix) => out.push({ level, label, fix });
     add("info", `agentmbx ${VERSION} (node ${process.versions.node})`);
     out.push(mcpOrphanCheck(mbxHome));

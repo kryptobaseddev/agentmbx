@@ -8,7 +8,7 @@
 //
 // Only node builtins are imported eagerly, so the supervisor costs one small process start.
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, statSync, truncateSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readStdin, stdinIsTTY } from "./stdin.ts";
@@ -30,7 +30,8 @@ export function logHookSkip(home: string, line: string): void {
   try {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     const file = join(home, "hook-skips.log");
-    try { if (statSync(file).size > LOG_MAX_BYTES) truncateSync(file, 0); } catch { /* no log yet */ }
+    // Rotate instead of truncating: the newest history (hook-skips.log.1) survives the cap, which is what `doctor` and a post-mortem read.
+    try { if (statSync(file).size > LOG_MAX_BYTES) renameSync(file, `${file}.1`); } catch { /* no log yet */ }
     appendFileSync(file, `${new Date().toISOString()} ${line.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`, { mode: 0o600 });
   } catch { /* advisory */ }
 }
@@ -52,23 +53,47 @@ export function judgeHookResult(r: { status: number | null; signal: string | nul
   return { action: "pass" };
 }
 
+/**
+ * N1: a hook child that already printed its complete answer but was then killed (slow exit, a blocked best-effort write) must not
+ * have that answer thrown away: the child marks a notice as told only after printing it, so dropping the output loses the notice for
+ * good. Returns the output when it is whole (ends in a newline and every line is a JSON object), else undefined (a torn write is
+ * never forwarded). At worst the notice is shown twice (the marker had not landed yet); it is never lost.
+ */
+export function completeHookOutput(stdout: Buffer | string | null | undefined): string | undefined {
+  const text = typeof stdout === "string" ? stdout : stdout?.toString("utf8");
+  if (!text || !text.endsWith("\n")) return undefined;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try { const v = JSON.parse(line); if (!v || typeof v !== "object") return undefined; } catch { return undefined; }
+  }
+  return text;
+}
+
 /** Run as the supervisor. Exits the process itself when it supervised the hook; returns "full" when it could not. */
 function supervise(args: string[]): "full" {
   const event = args[1], cliIdx = args.indexOf("--cli"), cli = cliIdx > 0 ? args[cliIdx + 1] : "unknown";
   const home = hookHome(), deadline = deadlineFor(event), started = performance.now();
   const tty = stdinIsTTY();
-  const input = tty ? undefined : Buffer.from(readStdin(), "utf8");
+  // The deadline covers the stdin read too: a provider that is slow to close the pipe uses up its own budget, not extra time.
+  const input = tty ? undefined : Buffer.from(readStdin(0, deadline), "utf8");
+  const remaining = Math.max(1, Math.floor(deadline - (performance.now() - started)));
   const childArgs = isSea() ? process.argv.slice(2) : [...process.execArgv, ...process.argv.slice(1)];
   const r = spawnSync(process.execPath, childArgs, {
     ...(tty ? { stdio: ["inherit", "pipe", "pipe"] as const } : { input }),
-    timeout: deadline, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024, encoding: "buffer",
-    env: { ...process.env, MBX_HOOK_CHILD: "1", MBX_HOOK_PPID: String(process.ppid), MBX_HOOK_DEADLINE_MS: String(deadline),
+    timeout: remaining, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024, encoding: "buffer",
+    env: { ...process.env, MBX_HOOK_CHILD: "1", MBX_HOOK_PPID: String(process.ppid), MBX_HOOK_DEADLINE_MS: String(remaining),
       MBX_BUSY_TIMEOUT_MS: process.env.MBX_BUSY_TIMEOUT_MS ?? String(HOOK_BUSY_TIMEOUT_MS) },
   });
   const stderr = r.stderr?.toString("utf8") ?? "";
   const verdict = judgeHookResult({ status: r.status, signal: r.signal, error: r.error as { code?: string } | null, stderr });
   const ms = Math.round(performance.now() - started);
   if (verdict.action === "skip") {
+    const kept = (r.error as { code?: string } | null)?.code === "ETIMEDOUT" || (r.signal && r.status === null) ? completeHookOutput(r.stdout) : undefined;
+    if (kept) { // killed after answering: forward the answer (N1)
+      logHookSkip(home, `hook ${event ?? "?"} --cli ${cli}: answered, then ${verdict.reason} after ${ms} ms; its output was forwarded (deadline ${deadline} ms, pid ${process.pid})`);
+      process.stdout.write(kept);
+      process.exit(0);
+    }
     logHookSkip(home, `skipped hook ${event ?? "?"} --cli ${cli}: ${verdict.reason} after ${ms} ms (deadline ${deadline} ms, pid ${process.pid})`);
     process.exit(0);
   }
