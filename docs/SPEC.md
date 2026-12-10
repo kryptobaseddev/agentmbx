@@ -201,6 +201,20 @@ mail may wake the recipient on any provider within the per-sender rate, and
 grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
 decision read-only.
 
+Same owner wakes by default (TBD-WAKE). With no wake policy, a sender may wake
+the recipient when it is under this host's owner on verifiable evidence: this
+host itself, when it holds an owner key; or an approved peer that delivered the
+message verified and whose pinned owner key is this host's owner key (relay
+lease `owner_fp` is the third path once relay leases merge). A sender's local
+lease is never the evidence. The wake is a signal only: no mail is copied
+between stores and the message's action policy stays `ask`. Order: owner
+authority, relay depth, malformed, owner-signed deny (`policy wake … --deny`,
+`effect: "deny"`; `--from-agents '*' --from-hosts '*'` opts out), owner
+policy level, wake policy (its own rate wins), same owner within
+`MBX_SAME_OWNER_WAKE_RATE` (default 60 per sender per hour), else denied with
+the reason. A foreign-owner or owner-less peer stays on ask.
+`MBX_SAME_OWNER_WAKE=off` turns the default off on one host.
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`

@@ -161,6 +161,8 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
   agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
+  agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
+           Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
   agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
@@ -379,7 +381,7 @@ async function run(argv: string[]) {
     ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
     cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
     compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-    backend: { type: "string" }, "no-owner": { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
+    backend: { type: "string" }, "no-owner": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
     project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
     "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -1543,7 +1545,7 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     const rate = { per_sender: Number(rm[1]), window_s: Number(rm[2]) * { m: 60, h: 3600, d: 86_400 }[rm[3] as "m" | "h" | "d"] };
     const projects = ((o.project as string[] | undefined) ?? []).map((d) => { try { return realpathSync(resolve(d)); } catch { return die(`--project ${d}: no such directory`); } });
     const rec = makeWakePolicy({ agents, hosts: str("host") ? list(str("host")!) : [node.host], fromAgents, fromHosts: str("from-hosts") ? list(str("from-hosts")!) : ["local"],
-      unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : undefined, ownerPub: ownerPub() });
+      unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : undefined, ownerPub: ownerPub(), deny: !!o.deny });
     const warn = rec.unverified ? "\n!!! Unverified senders: any local process using these names can wake the recipients (never act on their content; it stays ask)." : "";
     await publish(rec, warn);
     console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nCheck it with: agentmbx doctor wake ${agents[0]} --from ${fromAgents[0]}`);
@@ -1556,7 +1558,7 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     const old = candidates[0].rec;
     const rec = makePolicy({ level: old.level, classes: old.classes, agents: old.to.agents, hosts: old.to.hosts, from: old.from.hosts, fromAgents: old.from.agents,
       projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : old.exp === null ? null : undefined, ownerPub: ownerPub(),
-      ...(old.cap === "wake" ? { cap: "wake" as const, unverified: old.unverified === true, rate: old.rate } : {}) }); // a wake policy renews as one
+      ...(old.cap === "wake" ? { cap: "wake" as const, unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : {}) }); // a wake policy renews as one
     await publish(rec);
     await publish(makeRevocation(old.id, ownerPub()));
     return console.log(`renewed as ${rec.id}, ${rec.exp === null ? "never expires" : `expires ${rec.exp}`}`);

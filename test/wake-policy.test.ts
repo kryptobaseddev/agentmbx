@@ -3,7 +3,7 @@
 import { writeCodexQueueStub } from "./helpers/codex-queue.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -37,18 +37,57 @@ function fixture(t: { after: (fn: () => void) => void }) {
   return { home, n, owner, sign, unleased, leased, row, woke };
 }
 
-test("TBD-WAKE AC1 without a wake policy an unverified sender wakes nobody, and the receipt says exactly why", async (t) => {
+function sameOwnerOff(t: { after: (fn: () => void) => void }) {
+  const prev = process.env.MBX_SAME_OWNER_WAKE; process.env.MBX_SAME_OWNER_WAKE = "off";
+  t.after(() => { if (prev === undefined) delete process.env.MBX_SAME_OWNER_WAKE; else process.env.MBX_SAME_OWNER_WAKE = prev; });
+}
+
+/** A second host under `ownerPub` (or none), paired into alpha with that owner key pinned. */
+function peerHost(t: { after: (fn: () => void) => void }, alpha: MbxNode, host: string, ownerPub: string | null) {
+  const home = mkdtempSync(join(tmpdir(), `mbx-wake-peer-${host}-`));
+  if (ownerPub) writeFileSync(join(home, "owner.json"), JSON.stringify({ backend: "keychain", public_key: ownerPub }), { mode: 0o600 });
+  const p = new MbxNode(home, { host });
+  t.after(() => { p.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  alpha.addApprovedPeer({ host, pubkey: p.key.publicKey, owner_pubkey: ownerPub, addr: "unused" } as Parameters<MbxNode["addApprovedPeer"]>[0], "fixture");
+  const deliver = (subject: string, extra: { project?: string } = {}) => {
+    const e = p.send({ from: "vida-dev", to: ["vida-lead@alpha"], subject, body: "P0 fix ready", kind: "request", needs_reply: true, unverifiedSender: true, ...extra }).envelope;
+    assert.equal(alpha.receive(e, host), "accepted");
+    return e.id;
+  };
+  return { p, deliver };
+}
+
+test("TBD-WAKE AC1 same owner by default: with no wake policy a same-host sender wakes the lead once, as a signal only", async (t) => {
   const { n, unleased, row, woke } = fixture(t);
   const sent = unleased("no policy yet");
   assert.equal(sent.envelope.meta.sender_verification, "unverified");
+  const msgs = (n.store.db.prepare("SELECT count(*) c FROM messages").get() as { c: number }).c;
+  const d = n.wakeDecision(row(sent.envelope.id), "vida-lead");
+  assert.equal(d.allowed, true, d.reason);
+  assert.equal(d.via, "same-owner");
+  assert.match(d.evidence ?? "", /^same host alpha under owner /);
+  assert.match(d.reason, /grants no other authority/);
+  await dispatchWakes(n);
+  assert.equal(woke(), "lead-session\n", "exactly one provider prompt");
+  assert.equal((n.store.db.prepare("SELECT count(*) c FROM messages").get() as { c: number }).c, msgs, "a wake copies no mail");
+  const p = n.policyFor(row(sent.envelope.id), "vida-lead");
+  assert.deepEqual([p.level, p.classes], ["ask", []], "the message itself still carries no authority");
+});
+
+test("TBD-WAKE AC1b with the host-local switch off (or no owner key) an unverified sender wakes nobody, and the reason says why", async (t) => {
+  const { n, unleased, row, woke } = fixture(t);
+  const bare = mkdtempSync(join(tmpdir(), "mbx-wake-noowner-")), b = new MbxNode(bare, { host: "solo" });
+  t.after(() => { b.close(); rmSync(bare, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const r = b.sameOwner("solo");
+  assert.equal(r.ok, false); assert.match((r as { reason: string }).reason, /no owner key/, "a host with no owner key has no owner to share");
+  sameOwnerOff(t);
+  const sent = unleased("switch off");
   await dispatchWakes(n);
   assert.equal(woke(), "", "no provider prompt");
   const d = n.wakeDecision(row(sent.envelope.id), "vida-lead");
   assert.equal(d.allowed, false);
-  assert.match(d.reason, /no verified identity lease \(unverified-sender\)/);
+  assert.match(d.reason, /not the same owner \(MBX_SAME_OWNER_WAKE is off on this host\)/);
   assert.match(d.reason, /agentmbx policy wake vida-lead --from-agents vida-dev --unverified/);
-  const detail = recipientReceipts(n, sent.envelope.id, sent.targets).map((r) => r.detail).join("\n");
-  assert.doesNotMatch(detail, /no owner policy lets this sender wake it/);
 });
 
 test("TBD-WAKE AC2 an opted-in wake policy wakes the lead once and grants nothing else", async (t) => {
@@ -78,15 +117,19 @@ test("TBD-WAKE AC3 verified vs unverified senders, other senders, and the per-se
   const limited = n.wakeDecision(row(over.envelope.id), "vida-lead");
   assert.equal(limited.allowed, false);
   assert.match(limited.reason, /rate limit is 2/);
-  const noLease = n.wakeDecision(row(unleased("no lease").envelope.id), "vida-lead");
-  assert.equal(noLease.allowed, false, "unverified senders need the policy's opt-in");
-  assert.match(noLease.reason, /no verified identity lease/);
+  assert.equal(limited.via, null, "a matching wake policy's own rate wins over the same-owner default");
   const stranger = sendLeased(n, { from: "someone", to: ["vida-lead"], subject: "hi", body: "b", kind: "request" });
-  assert.match(n.wakeDecision(row(stranger.envelope.id), "vida-lead").reason, /no owner policy, project lead grant or wake policy lets someone@alpha wake vida-lead/);
+  assert.equal(n.wakeDecision(row(stranger.envelope.id), "vida-lead").via, "same-owner");
+  sameOwnerOff(t);
+  const noLease = n.wakeDecision(row(unleased("no lease").envelope.id), "vida-lead");
+  assert.equal(noLease.allowed, false, "without the same-owner default, unverified senders need the policy's opt-in");
+  assert.match(noLease.reason, /--from-agents vida-dev --unverified/, "the hint names the opt-in the policy lacks");
+  assert.match(n.wakeDecision(row(stranger.envelope.id), "vida-lead").reason, /no owner policy, lead grant or wake policy lets someone@alpha wake vida-lead/);
 });
 
 test("TBD-WAKE AC4 expiry, revocation, kill switch and forged or widened records remove or refuse it", (t) => {
   const { n, owner, sign, unleased, row } = fixture(t);
+  sameOwnerOff(t); // the record lifecycle alone; the default would otherwise still wake this same-host sender
   const rec = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["vida-dev"], unverified: true, ttlMs: 3600_000, ownerPub: owner.publicKey });
   sign(rec);
   const m = row(unleased("x").envelope.id);
@@ -118,16 +161,97 @@ test("TBD-WAKE AC5 doctor wake explains allowed and denied wakes, read-only", (t
   const run = (args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "doctor", "wake", ...args],
     { encoding: "utf8", input: "", env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1" } });
   unleased("pending");
-  const before = run(["vida-lead", "--from", "vida-dev", "--json"]);
+  type X = { same_owner: { ok: boolean }; if_leased: { allowed: boolean; via: string | null; reason: string }; if_unverified: { allowed: boolean; via: string | null; reason: string }; recent: { decision: { allowed: boolean } }[]; wake_policies: unknown[] };
+  const dflt = run(["vida-lead", "--from", "vida-dev", "--json"]);
+  assert.equal(dflt.status, 0, dflt.stderr);
+  const d = JSON.parse(dflt.stdout) as X;
+  assert.deepEqual([d.same_owner.ok, d.if_leased.via, d.if_unverified.via, d.recent[0].decision.allowed], [true, "same-owner", "same-owner", true]);
+  const text = run(["vida-lead", "--from", "vida-dev"]);
+  assert.match(text.stdout, /same owner: yes \(same host alpha under owner /);
+  const off = (args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "doctor", "wake", ...args],
+    { encoding: "utf8", input: "", env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1", MBX_SAME_OWNER_WAKE: "off" } });
+  const before = off(["vida-lead", "--from", "vida-dev", "--json"]);
   assert.equal(before.status, 0, before.stderr);
-  const x = JSON.parse(before.stdout) as { if_leased: { allowed: boolean; reason: string }; if_unverified: { allowed: boolean; reason: string }; recent: { decision: { allowed: boolean } }[]; wake_policies: unknown[] };
+  const x = JSON.parse(before.stdout) as X;
   assert.deepEqual([x.if_leased.allowed, x.if_unverified.allowed, x.recent.length, x.recent[0].decision.allowed, x.wake_policies.length], [false, false, 1, false, 0]);
   assert.match(x.if_unverified.reason, /agentmbx policy wake vida-lead --from-agents vida-dev --unverified/);
   sign(makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["vida-dev"], unverified: true, ownerPub: owner.publicKey }));
-  const after = run(["vida-lead", "--from", "vida-dev"]);
+  const after = off(["vida-lead", "--from", "vida-dev"]);
   assert.equal(after.status, 0, after.stderr);
   assert.match(after.stdout, /sent from a leased session: ✔ would wake/);
   assert.match(after.stdout, /sent with no lease \(unverified\): ✔ would wake/);
-  assert.match(after.stdout, /wake policies: \w{6} Allow vida-dev/);
+  assert.match(after.stdout, /wake policies and denies: \w{6} Allow vida-dev/);
   assert.equal((n.store.db.prepare("SELECT count(*) c FROM wakes").get() as { c: number }).c, 0, "doctor wake reserves no wake");
+});
+
+test("TBD-WAKE AC6 cross-host, same owner key: a paired host's unverified sender wakes the lead by default", async (t) => {
+  const { n, owner, row, woke } = fixture(t);
+  const { deliver } = peerHost(t, n, "beta", owner.publicKey);
+  const id = deliver("from beta");
+  const m = row(id);
+  assert.equal([m.origin, m.trust].join(" "), "beta verified");
+  const d = n.wakeDecision(m, "vida-lead");
+  assert.equal(d.allowed, true, d.reason);
+  assert.equal(d.via, "same-owner");
+  assert.match(d.evidence ?? "", /^paired host beta under owner /);
+  await dispatchWakes(n);
+  assert.equal(woke(), "lead-session\n");
+  assert.deepEqual([n.policyFor(m, "vida-lead").level, n.policyFor(m, "vida-lead").classes], ["ask", []]);
+});
+
+test("TBD-WAKE AC7 cross-project: another project's sender wakes by default, and no mail is copied between stores", async (t) => {
+  const { n, owner, row } = fixture(t);
+  const { p, deliver } = peerHost(t, n, "beta", owner.publicKey);
+  const before = (n.store.db.prepare("SELECT count(*) c FROM messages").get() as { c: number }).c;
+  const id = deliver("from the other project", { project: "/work/other-project" });
+  const m = row(id);
+  assert.equal(JSON.parse(m.envelope).meta.project, "/work/other-project");
+  assert.equal(n.wakeDecision(m, "vida-lead").via, "same-owner");
+  await dispatchWakes(n);
+  assert.equal((n.store.db.prepare("SELECT count(*) c FROM messages").get() as { c: number }).c, before + 1, "only the delivered message itself");
+  assert.equal((p.store.db.prepare("SELECT count(*) c FROM messages WHERE id=?").get(id) as { c: number }).c, 1, "the sender's store keeps only its own copy");
+  assert.equal((n.store.db.prepare("SELECT count(*) c FROM deliveries WHERE msg_id=?").get(id) as { c: number }).c, 1, "one delivery, no fan-out");
+});
+
+test("TBD-WAKE AC8 foreign owner and owner-less peers stay on ask: no wake, and doctor wake says which", async (t) => {
+  const { n, row, woke } = fixture(t);
+  const foreign = peerHost(t, n, "gamma", generateKeyPair().publicKey), bare = peerHost(t, n, "delta", null);
+  const f = n.wakeDecision(row(foreign.deliver("from gamma")), "vida-lead");
+  assert.equal(f.allowed, false);
+  assert.match(f.reason, /not the same owner \(paired host gamma has another owner/);
+  assert.match(f.reason, /--from-hosts gamma --unverified/);
+  const b = n.wakeDecision(row(bare.deliver("from delta")), "vida-lead");
+  assert.equal(b.allowed, false);
+  assert.match(b.reason, /paired host delta has no owner key/);
+  assert.match((n.sameOwner("epsilon") as { reason: string }).reason, /epsilon is not a paired host/);
+  await dispatchWakes(n);
+  assert.equal(woke(), "", "no provider prompt for either");
+});
+
+test("TBD-WAKE AC9 owner-signed deny and opt-out beat the default; the same-owner rate limit applies per sender", (t) => {
+  const { n, owner, sign, unleased, row } = fixture(t);
+  const deny = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["vida-dev"], deny: true, ownerPub: owner.publicKey });
+  assert.deepEqual([deny.effect, deny.level, deny.classes], ["deny", "ask", []]);
+  assert.equal(sign(deny), null);
+  const a = n.wakeDecision(row(unleased("denied").envelope.id), "vida-lead");
+  assert.equal(a.allowed, false);
+  assert.match(a.reason, new RegExp(`owner wake deny ${deny.id} stops vida-dev@alpha`));
+  const other = sendLeased(n, { from: "other", to: ["vida-lead"], subject: "s", body: "b", kind: "request" });
+  assert.equal(n.wakeDecision(row(other.envelope.id), "vida-lead").allowed, true, "a deny names its senders");
+  assert.throws(() => makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["x"], deny: true, unverified: true, ownerPub: owner.publicKey }));
+  const forged = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["other"], deny: true, ownerPub: owner.publicKey });
+  assert.equal(acceptSigned(n.store.db, { rec: forged, sig: signData(generateKeyPair().privateKey, canonical(forged)) }, "alpha"), "bad owner signature", "only the owner can deny");
+  sign(makeRevocation(deny.id, owner.publicKey));
+  const optOut = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], fromHosts: ["*"], deny: true, ownerPub: owner.publicKey });
+  assert.equal(sign(optOut), null);
+  assert.equal(n.wakeDecision(row(other.envelope.id), "vida-lead").allowed, false, "opt-out of the same-owner default");
+  assert.match(policySummary(optOut), /opt-out of the same-owner default/);
+  sign(makeRevocation(optOut.id, owner.publicKey));
+  const prev = process.env.MBX_SAME_OWNER_WAKE_RATE; process.env.MBX_SAME_OWNER_WAKE_RATE = "2/3600";
+  t.after(() => { if (prev === undefined) delete process.env.MBX_SAME_OWNER_WAKE_RATE; else process.env.MBX_SAME_OWNER_WAKE_RATE = prev; });
+  const r = [unleased("r1"), unleased("r2"), unleased("r3")].map((s) => n.wakeDecision(row(s.envelope.id), "vida-lead"));
+  // vida-dev already has one earlier message in the window ("denied"), so r2 is its third.
+  assert.deepEqual(r.map((d) => d.allowed), [true, false, false]);
+  assert.match(r[2].reason, /same-owner rate limit is 2/);
+  assert.equal(n.wakeDecision(row(other.envelope.id), "vida-lead").allowed, true, "the limit is per sender");
 });

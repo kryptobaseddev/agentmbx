@@ -34,7 +34,11 @@ for (const change of ["revoke", "expire", "owner-key", "host-key", "unpair"] as 
     assert.equal(JSON.parse(row.authority!).ok, false);
   assert.deepEqual(b.store.db.prepare("SELECT authority,envelope FROM messages WHERE id=?").get(e.id), stored, "historical receipt and signed bytes remain intact");
   if (change === "revoke" || change === "expire") {
-    assert.equal(hasWakeAuthority(a, "worker", a.read(e.id, "worker")), false);
+    // TBD-WAKE: alpha holds the owner key, so its own agents still wake each other by the same-owner default; the revoked or
+    // expired owner authority is not what lets it.
+    const d = a.wakeDecision(a.read(e.id, "worker"), "worker");
+    assert.equal(d.via, "same-owner", d.reason);
+    assert.equal(hasWakeAuthority(a, "worker", a.read(e.id, "worker")), true);
     assert.doesNotMatch(formatFor(a, a.read(e.id, "worker"), "worker"), /authority: OWNER/);
   }
 });

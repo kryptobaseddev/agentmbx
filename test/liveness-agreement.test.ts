@@ -57,6 +57,9 @@ const EXPECTED: Record<string, "live" | "idle" | "offline" | "unknown"> = {
 };
 
 test("T699: agents, roster and receipt return the same liveness token and reason for held, released+service, released+poller, released+dead and unknown", async (t) => {
+  // This test pins the owner-policy gate; TBD-WAKE's same-owner default is covered in test/wake-policy.test.ts.
+  const prevSameOwner = process.env.MBX_SAME_OWNER_WAKE; process.env.MBX_SAME_OWNER_WAKE = "off";
+  t.after(() => { if (prevSameOwner === undefined) delete process.env.MBX_SAME_OWNER_WAKE; else process.env.MBX_SAME_OWNER_WAKE = prevSameOwner; });
   const home = mkdtempSync(join(tmpdir(), "mbx-t699-"));
   const node = new MbxNode(home, { host: "alpha" });
   const realArgs = opencodeHostSeams.args;
