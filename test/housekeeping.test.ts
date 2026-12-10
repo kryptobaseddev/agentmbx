@@ -12,6 +12,7 @@ import { MbxNode } from "../src/node.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { housekeep, storeFootprint, HOT_INDEXES } from "../src/housekeeping.ts";
 import { prune, pruneBatched } from "../src/retention.ts";
+import { doctor } from "../src/doctor.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 const DAY = 86_400_000, HOUR = 3_600_000;
@@ -273,3 +274,34 @@ test("N4: hot indexes are built at exactly indexMaxRows and deferred one row abo
   const at = housekeep(f.node.store, { indexMaxRows: 100 });
   assert.deepEqual(at.indexes.created.sort(), ["audit_event_at", "wakes_agent_at"]);
 });
+
+test("follow-up (a): an unresolved relay rotation failure older than 30 days keeps doctor's warning through the audit trim", async (t) => {
+  const f = fixture(t);
+  const relay = "https://relay.example.test";
+  const old = process.env.MBX_RELAY_URL; process.env.MBX_RELAY_URL = relay;
+  t.after(() => { if (old === undefined) delete process.env.MBX_RELAY_URL; else process.env.MBX_RELAY_URL = old; });
+  // one rotation on record that the relay has not taken (kv relay-rotations:<relay> stays 0)
+  f.node.rotateKeys();
+  const failedAt = iso(60 * DAY);
+  f.node.store.tx(() => {
+    f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)").run(failedAt, "relay.rotate_failed", JSON.stringify({ relay, status: 503 }));
+    const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,NULL)");
+    for (let i = 0; i < 300; i++) a.run(iso(60 * DAY + i), "wake");
+  });
+  const ctx = { home: f.home, cmd: ["agentmbx"], which: () => null, useClis: false };
+  const warning = async () => (await doctor(ctx, f.home, { peerTimeoutMs: 200 })).map(c => c.label).find(l => l.includes("has not taken this host's key rotation"));
+  const before = await warning();
+  assert.ok(before, "doctor warns before the trim");
+  housekeep(f.node.store);
+  assert.equal(f.n("SELECT count(*) n FROM audit WHERE event='relay.rotate_failed'"), 1, "the trim keeps relay.rotate_failed");
+  assert.equal(f.n("SELECT count(*) n FROM audit WHERE event='wake' AND at < ?", iso(30 * DAY)), 0, "old telemetry is trimmed");
+  assert.equal(await warning(), before, "doctor gives the same warning after the trim");
+});
+
+test("follow-up (a): doctor's latest relay.rotate_failed lookup uses the audit_event_at index", (t) => {
+  const f = fixture(t);
+  housekeep(f.node.store);
+  const plan = (f.db.prepare("EXPLAIN QUERY PLAN SELECT at, detail FROM audit WHERE event='relay.rotate_failed' ORDER BY at DESC LIMIT 1").all() as { detail: string }[]).map(r => r.detail).join(" | ");
+  assert.match(plan, /audit_event_at/, plan);
+});
+
