@@ -197,6 +197,26 @@ handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI comm
 One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
 `receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`.
 
+`policy wake <recipients> --from-agents <a,b>|* [--from-hosts …] [--unverified]
+[--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching
+mail may wake the recipient on any provider within the per-sender rate, and
+grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
+decision read-only.
+
+Same owner wakes by default (TBD-WAKE). With no wake policy, a sender may wake
+the recipient when it is under this host's owner on verifiable evidence: this
+host itself, when it holds an owner key; or an approved peer that delivered the
+message verified and whose pinned owner key is this host's owner key (relay
+lease `owner_fp` is the third path once relay leases merge). A sender's local
+lease is never the evidence. The wake is a signal only: no mail is copied
+between stores and the message's action policy stays `ask`. Order: owner
+authority, relay depth, malformed, owner-signed deny (`policy wake … --deny`,
+`effect: "deny"`; `--from-agents '*' --from-hosts '*'` opts out), owner
+policy level, wake policy (its own rate wins), same owner within
+`MBX_SAME_OWNER_WAKE_RATE` (default 60 per sender per hour), else denied with
+the reason. A foreign-owner or owner-less peer stays on ask.
+`MBX_SAME_OWNER_WAKE=off` turns the default off on one host.
+
 A one-shot CLI command whose store stays locked by another process past
 `MBX_BUSY_DEADLINE_MS` (default 30000 ms, retried with jittered backoff; each
 wait is bounded by `MBX_BUSY_TIMEOUT_MS`, default 5000) exits 5 with code

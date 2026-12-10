@@ -107,6 +107,9 @@ test("unbound SessionEnd hooks cannot release historical mailboxes", t => {
 });
 
 for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} hooks require current leases, bind exact IDs and stop after release`, async t => {
+  // This test pins the owner-policy gate; TBD-WAKE's same-owner default is covered in test/wake-policy.test.ts.
+  const prevSameOwner = process.env.MBX_SAME_OWNER_WAKE; process.env.MBX_SAME_OWNER_WAKE = "off";
+  t.after(() => { if (prevSameOwner === undefined) delete process.env.MBX_SAME_OWNER_WAKE; else process.env.MBX_SAME_OWNER_WAKE = prevSameOwner; });
   const { n, call, agent, sid, run, send } = await holder(t, cli);
   const id = send();
   const prompt = run("prompt"); assert.equal(prompt.status, 0, prompt.stderr);

@@ -110,7 +110,8 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
 test("channel mode: a new request pushes a notifications/claude/channel wake without the message body", async () => {
   const home = mkdtempSync(join(tmpdir(), "mbx-mcp-"));
   new MbxNode(home, { host: "alpha" }).close();
-  const { c, notes } = await client(home, "sleeper", { MBX_CHANNEL: "1" });
+  // This test pins the owner-policy gate; TBD-WAKE's same-owner default is covered in test/wake-policy.test.ts.
+  const { c, notes } = await client(home, "sleeper", { MBX_CHANNEL: "1", MBX_SAME_OWNER_WAKE: "off" });
   assert.ok(c.getServerCapabilities()?.experimental?.["claude/channel"]);
   const n = new MbxNode(home);
   delegateWake(n, "sleeper");

@@ -36,7 +36,8 @@ import { leadHistory } from "./lead-record.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
-import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary } from "./policy.js";
+import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeWakePolicy } from "./policy.js";
+import { explainWake, formatWakeExplanation } from "./wake-explain.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
 import { installKind, version } from "./version.js";
@@ -81,6 +82,7 @@ Start here
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
                   init this host, install the daemon, wire every detected agent CLI (MCP + hooks + skill), create the owner key
   agentmbx doctor [--fix] [--processes]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix)
+  agentmbx doctor wake <recipient> [--from <sender>[@host]] [--json]   why mail from that sender would or would not wake the recipient (read-only)
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
@@ -165,6 +167,9 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
+  agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
+  agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
+           Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
   agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
@@ -436,7 +441,7 @@ async function run(argv) {
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
             cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-            backend: { type: "string" }, "no-owner": { type: "boolean" }, did: { type: "string" }, classes: { type: "string" },
+            backend: { type: "string" }, "no-owner": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -468,6 +473,23 @@ async function run(argv) {
     if (cmd === "setup")
         return setup(o, str);
     if (cmd === "doctor") {
+        if (pos[0] === "wake") {
+            // TBD-WAKE: read-only explanation of one recipient's wake authority and wake path.
+            const recipient = pos[1] ?? die("doctor wake <recipient> [--from <sender>[@host]] [--json]");
+            if (!NAME_RE.test(recipient))
+                die(`"${recipient}" is not a mailbox name`);
+            const from = str("from");
+            if (from !== undefined && !NAME_RE.test(from.split("@")[0]))
+                die(`--from "${from}" is not a sender name`);
+            const wn = new MbxNode();
+            try {
+                const x = explainWake(wn, recipient, from);
+                return console.log(o.json ? JSON.stringify(x, null, 2) : formatWakeExplanation(x));
+            }
+            finally {
+                wn.close();
+            }
+        }
         if (o.processes) {
             if (o.fix)
                 return die("doctor --processes is read-only; omit --fix");
@@ -1272,7 +1294,7 @@ version ${version()} (${installKind()})`);
             if (stored.invalid.length)
                 console.error(`warning: ${stored.invalid.length} invalid stored policies ignored`);
             const all = stored.valid.filter(p => p.currentOwner && !p.revoked && policyUnexpired(p.rec.exp)).map(p => p.rec);
-            console.log(all.length ? `policies ${all.length}: ${all.map((p) => `${p.level === "yolo" ? "YOLO" : p.level}(${p.to.agents.join(",")} ${p.exp === null ? "never expires" : `until ${p.exp.slice(0, 16)}Z`})`).join(" ")}` : "policies none (agents ask before acting on each other's requests)");
+            console.log(all.length ? `policies ${all.length}: ${all.map((p) => `${p.cap ?? (p.level === "yolo" ? "YOLO" : p.level)}(${p.to.agents.join(",")} ${p.exp === null ? "never expires" : `until ${p.exp.slice(0, 16)}Z`})`).join(" ")}` : "policies none (agents ask before acting on each other's requests)");
             if (all.some((p) => p.level === "yolo"))
                 console.log("!!! YOLO is active: those agents approve their own permission prompts. Kill switch: agentmbx policy revoke --all");
             return;
@@ -1984,6 +2006,26 @@ async function policy(node, pos, str, o) {
             await notifyDesktop({ subtitle: "YOLO policy active", body: `${policySummary(rec)}. Revoke: agentmbx policy revoke --all` });
         return;
     }
+    if (sub === "wake") {
+        // TBD-WAKE: wake-only, set once: named senders may wake these recipients (any provider CLI), within a per-sender rate.
+        const agents = list(pos[1] ?? die("policy wake <recipient[,recipient]> --from-agents <a,b> [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h]"));
+        const fromAgents = list(str("from-agents") ?? die("policy wake needs --from-agents <a,b> (or '*' for every verified sender)"));
+        const rateSpec = str("rate") ?? "12/1h";
+        const rm = /^(\d+)\/(\d+)(m|h|d)$/.exec(rateSpec.trim()) ?? die(`--rate "${rateSpec}": use <count>/<window>, e.g. 12/1h or 3/10m`);
+        const rate = { per_sender: Number(rm[1]), window_s: Number(rm[2]) * { m: 60, h: 3600, d: 86_400 }[rm[3]] };
+        const projects = (o.project ?? []).map((d) => { try {
+            return realpathSync(resolve(d));
+        }
+        catch {
+            return die(`--project ${d}: no such directory`);
+        } });
+        const rec = makeWakePolicy({ agents, hosts: str("host") ? list(str("host")) : [node.host], fromAgents, fromHosts: str("from-hosts") ? list(str("from-hosts")) : ["local"],
+            unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : undefined, ownerPub: ownerPub(), deny: !!o.deny });
+        const warn = rec.unverified ? "\n!!! Unverified senders: any local process using these names can wake the recipients (never act on their content; it stays ask)." : "";
+        await publish(rec, warn);
+        console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nCheck it with: agentmbx doctor wake ${agents[0]} --from ${fromAgents[0]}`);
+        return;
+    }
     if (sub === "renew") {
         const id = pos[1] ?? die("policy renew <id> [--ttl 30d|never]");
         const candidates = storedPolicies(node.store.db).valid.filter(p => p.currentOwner && !p.revoked && p.rec.id.endsWith(id));
@@ -1991,7 +2033,8 @@ async function policy(node, pos, str, o) {
             die(`expected one valid owner policy for ${id}, found ${candidates.length}`);
         const old = candidates[0].rec;
         const rec = makePolicy({ level: old.level, classes: old.classes, agents: old.to.agents, hosts: old.to.hosts, from: old.from.hosts, fromAgents: old.from.agents,
-            projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : old.exp === null ? null : undefined, ownerPub: ownerPub() });
+            projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : old.exp === null ? null : undefined, ownerPub: ownerPub(),
+            ...(old.cap === "wake" ? { cap: "wake", unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : {}) }); // a wake policy renews as one
         await publish(rec);
         await publish(makeRevocation(old.id, ownerPub()));
         return console.log(`renewed as ${rec.id}, ${rec.exp === null ? "never expires" : `expires ${rec.exp}`}`);
@@ -2017,7 +2060,7 @@ async function policy(node, pos, str, o) {
             return console.log("no active policies: agents answer each other but ask before acting (set one with: agentmbx policy set <agents> collaborate)");
         return rows.forEach((p) => console.log(`${p.id}${p.revoked ? " (revoked)" : ""}  ${policySummary(p)}  ${p.exp === null ? "never expires" : `expires ${p.exp.slice(0, 16)}Z`}`));
     }
-    die("policy set | list | renew <id> | revoke <id>|--all");
+    die("policy set | wake | list | renew <id> | revoke <id>|--all");
 }
 // ---- hooks -----------------------------------------------------------------------------------
 /** One independently signed grant must cover the requested class and session project (POLICY.md §5). */
