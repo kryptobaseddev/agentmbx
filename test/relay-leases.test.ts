@@ -232,5 +232,16 @@ test("review #418 B1 a relay lease only stands in for a local lease within its c
   assert.equal(req.level, "ask", JSON.stringify(req.notes));
   assert.ok(req.notes.some((x) => /relay-lease-caps: the sender's relay lease lacks task.assign/.test(x)), JSON.stringify(req.notes));
   const msg = await send("message");
-  assert.equal(msg.level, "collaborate", "a plain message needs no cap: " + JSON.stringify(msg.notes));
+  assert.equal(msg.level, "ask", "an inbox.read-only lease grants nothing on sends, plain messages included: " + JSON.stringify(msg.notes));
+});
+
+test("review #418 gap a lease with send authority still lets the owner's collaborate policy apply to plain messages", async (t) => {
+  const { mac, box, owner, install } = await world(t);
+  install(); // enrolment caps: task.assign, wake.request, inbox.read
+  const pol = makePolicy({ level: "collaborate", agents: ["vida-lead"], hosts: ["mac"], from: ["*"], ownerPub: owner.publicKey });
+  assert.equal(acceptSigned(mac.n.store.db, { rec: pol, sig: signData(owner.privateKey, canonical(pol)) }, "mac"), null);
+  const sent = box.n.send({ from: "vida-dev", to: ["vida-lead@mac"], subject: "s", body: "b", kind: "message", unverifiedSender: true });
+  assert.deepEqual(await flushOutbox(box.n), { sent: 1, failed: 0 });
+  const msg = mac.n.policyFor(mac.n.message(sent.envelope.id)!, "vida-lead");
+  assert.equal(msg.level, "collaborate", JSON.stringify(msg.notes));
 });
