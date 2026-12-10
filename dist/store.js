@@ -201,8 +201,8 @@ function envMs(name, fallback, max, zero = false) {
     const n = Number(raw);
     return Number.isInteger(n) && n > 0 && n <= max ? n : fallback;
 }
-/** SQLite's per-statement wait for the write lock (PRAGMA busy_timeout). MBX_BUSY_TIMEOUT_MS overrides 5000. */
-export const busyTimeoutMs = () => envMs("MBX_BUSY_TIMEOUT_MS", 5000, 60_000);
+/** SQLite's per-statement wait for the write lock (PRAGMA busy_timeout). One source of truth with the hook supervisor: MBX_BUSY_TIMEOUT_MS overrides 5000 (defaultBusyTimeoutMs). */
+export const busyTimeoutMs = () => defaultBusyTimeoutMs();
 /** The overall budget a one-shot CLI command spends retrying a busy store. MBX_BUSY_DEADLINE_MS overrides 30000. */
 export const busyDeadlineMs = () => envMs("MBX_BUSY_DEADLINE_MS", 30_000, 600_000);
 /** A write transaction held at least this long is logged (stderr and <home>/slow-tx.log). MBX_SLOW_TX_MS=off disables. */
