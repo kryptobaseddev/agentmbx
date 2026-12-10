@@ -10,10 +10,11 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256 } from "./crypto.js";
 import { generateEncKeyPair, openBody } from "./body-encryption.js";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-rotation.js";
-import { attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
+import { CAPS, capsNeeded, attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
+import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.js";
@@ -944,6 +945,12 @@ export class MbxNode {
             e = ownerSign(e, owner.pub, owner.priv);
         else if (session?.grant)
             e = attachAuthority(e, session.grant, session.priv);
+        else if (!prebuilt && e.meta.sender_verification === "unverified") {
+            // H2: no local lease, but a current relay-issued identity lease for this name on this host proves the sender
+            const rl = currentLease(this.home, fromName, this.host);
+            if (rl)
+                e = attachRelayLease(e, rl);
+        }
         e = signEnvelope(e, this.host, this.key.publicKey, this.key.privateKey);
         const auth = e.authority ? checkAuthority(e, this.ownerPub, this.revoked()) : null;
         this.store.tx(() => {
@@ -1477,7 +1484,21 @@ export class MbxNode {
     policyFor(m, agent) {
         const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
         const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
-        return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, lead });
+        // H2: the session signature covers the pre-sealing form; a sealed copy is checked with its opened body
+        const lease = senderVerified && envelope.meta?.sender_verification !== "leased" ? this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost, Date.parse(m.received_at)) : null;
+        // B1 (review of #418): a relay lease only stands in for a local lease within its caps. Same rule as a Grant v2
+        // (checkAuthority): capsNeeded(e) must be a subset of the lease caps. Plain message/status/reply need no cap.
+        const missing = lease?.ok ? capsNeeded(envelope).filter((c) => CAPS.includes(c) && !lease.caps.includes(c)) : [];
+        // Review (#418): a lease counts as leased only for the message kinds its capabilities cover, using the SPEC's
+        // capability table: task.assign covers kind task/request, decision covers decision, alert covers alert, broadcast covers
+        // a recipient of *, role: or task:. No capability covers a plain message, status or reply, so no relay lease makes
+        // those count as leased (they stay ask unless the owner policy says otherwise for unverified senders).
+        const kindCovered = ["task", "request", "decision", "alert"].includes(envelope.kind);
+        const relayLeased = !!lease?.ok && missing.length === 0 && kindCovered;
+        const eff = effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, relayLeased, lead });
+        if (lease?.ok && missing.length)
+            eff.notes.push("relay-lease-caps: the sender's relay lease lacks " + missing.join(", ") + "; treated as unverified (ask)");
+        return eff;
     }
     /** The sender's claimed address and whether this host can verify the envelope's host signature for it. */
     senderEvidence(m) {
@@ -1486,6 +1507,16 @@ export class MbxNode {
         const keys = (m.origin === "local" && fromHost === this.host) || (m.origin === fromHost && m.trust === "verified") ? this.hostKeys(fromHost) : [];
         const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
         return { fromAgent, fromHost, envelope, senderVerified };
+    }
+    /** H2: verify a relay-issued identity lease on an envelope against this host's pins: the owner key here or the one pinned
+     *  for the sending host, and every relay key this host pinned (relay set --key / first use). */
+    relayLeaseCheck(envelope, fromHost, receivedAtMs) {
+        if (!envelope.meta?.relay_lease)
+            return { ok: false, reason: "no relay lease" };
+        const peerOwner = this.store.db.prepare("SELECT owner_pubkey FROM peers WHERE host=?").get(fromHost)?.owner_pubkey ?? null;
+        const owner_pubs = [...new Set([this.ownerPub, peerOwner].filter((k) => !!k))];
+        const relay_pubs = this.store.db.prepare("SELECT v FROM kv WHERE k LIKE 'relay-key:%'").all().map((r) => r.v);
+        return checkRelayLease(envelope, { owner_pubs, relay_pubs }, receivedAtMs);
     }
     /**
      * TBD-WAKE (owner direction 2026-12-10): may this message wake `agent`, and exactly why (or why not). Wake is a signal only:

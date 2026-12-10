@@ -449,7 +449,7 @@ function leadSegment(o) {
 export function effectivePolicy(db, o) {
     if (o.envelope && checkShape(o.envelope))
         return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["malformed-envelope: stored message structure is invalid"] };
-    if (o.envelope && (o.envelope.meta.sender_verification !== "leased" || o.senderVerified !== true))
+    if (o.envelope && ((o.envelope.meta.sender_verification !== "leased" && o.relayLeased !== true) || o.senderVerified !== true))
         return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["unverified-sender: the claimed identity has no verified lease"] };
     const isLocal = o.fromHost === o.host;
     const principalOk = (selector) => {
