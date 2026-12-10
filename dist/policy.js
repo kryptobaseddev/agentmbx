@@ -128,7 +128,7 @@ export function policySummary(r) {
     if (r.type === "revocation")
         return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
     if (r.cap === "inbox-read")
-        return `Allow ${list(r.to.agents)} on ${list(r.to.hosts)} to read ${r.to.agents.length === 1 ? "its own inbox" : "their own inboxes"}`
+        return `Allow any process on ${list(r.to.hosts)} to read the inbox of ${list(r.to.agents)}`
             + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
             + `${r.projects?.length ? ` from within ${r.projects.join(", ")}` : ""} ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
     if (r.cap === "wake" && r.effect === "deny")
@@ -449,7 +449,7 @@ function leadSegment(o) {
 export function effectivePolicy(db, o) {
     if (o.envelope && checkShape(o.envelope))
         return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["malformed-envelope: stored message structure is invalid"] };
-    if (o.envelope && (o.envelope.meta.sender_verification !== "leased" || o.senderVerified !== true))
+    if (o.envelope && ((o.envelope.meta.sender_verification !== "leased" && o.relayLeased !== true) || o.senderVerified !== true))
         return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["unverified-sender: the claimed identity has no verified lease"] };
     const isLocal = o.fromHost === o.host;
     const principalOk = (selector) => {

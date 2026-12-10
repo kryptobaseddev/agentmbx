@@ -28,7 +28,7 @@ import { resolveStatusIdentity } from "./status-identity.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 import { runStatuslineSuggest } from "./statusline-suggest.js";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.js";
-import { issueReceiptToken, messageReceipts, reached, receiptsText } from "./receipt-query.js";
+import { hasReceiptToken, issueReceiptToken, messageReceipts, reached, receiptsText } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./stranded.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
@@ -38,6 +38,7 @@ import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from 
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
+import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { explainWake, formatWakeExplanation } from "./wake-explain.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
@@ -91,6 +92,11 @@ Messages
            [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
+  agentmbx agent-key init --as <name>          remote agent: create its long-term key (0600) and print the public key for enrolment
+  agentmbx agent-lease renew|show --as <name> [--relay <project url>] [--enrolment <id>] [--ttl 60-3600] [--force]
+           relay-issued identity lease (the daemon renews at 2/3 of its lifetime); sends from <name> on this host attach it
+  agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
+  agentmbx owner revoke-agent --relay <url> <enrolment id>     owner-signed (Touch ID / passphrase)
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
            sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
@@ -170,7 +176,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
-  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let these mailboxes be read without a lease (read-only)
+  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let any process on this host read these mailboxes without a lease (read-only; default ttl 7d)
   agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
@@ -450,7 +456,7 @@ async function run(argv) {
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" }
+            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" }
         } });
     if (o.help)
         return console.log(commandHelp(cmd));
@@ -967,6 +973,8 @@ async function run(argv) {
         if (str("cli") || str("session"))
             die("--owner-grant reads without a lease: drop --cli/--session (or read through your session's lease instead)");
         const agent = str("as") ?? die("--owner-grant needs --as <mailbox>: the grant names the mailbox, not a session");
+        if (str("limit") !== undefined && !/^[1-9][0-9]*$/.test(str("limit").trim()))
+            die("--limit must be a whole number of 1 or more");
         const mode = str("mode");
         if (mode !== undefined && (cmd !== "read" || !INBOX_READ_MODES.includes(mode)))
             die("with --owner-grant, --mode metadata|full is for read only");
@@ -1128,8 +1136,13 @@ async function run(argv) {
             const printDuplicate = (id) => {
                 const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id);
                 process.stderr.write(`warning: already sent as ${id} (same idempotency key); nothing new was sent\n`);
+                // TBD-RCPT: only the token's hash is stored, so the first call's token cannot be shown again. When the original send had a
+                // token, rotate it and return the new one, so a retry after a timeout still gets a usable token (the earlier token stops working).
+                const reissued = hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined;
+                if (reissued)
+                    process.stderr.write(`receipt token: ${reissued} (re-issued for the duplicate; the earlier token no longer works)\n`);
                 if (o.json)
-                    return console.log(JSON.stringify({ id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, duplicate: true, recipients: [], warnings: ["duplicate: same idempotency key"] }));
+                    return console.log(JSON.stringify({ id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, duplicate: true, recipients: [], warnings: ["duplicate: same idempotency key"], ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) }));
                 return console.log(id);
             };
             // TBD-SEND: the message and its idempotency key are stored in one transaction (node.send's `once`), and the whole
@@ -1206,6 +1219,37 @@ async function run(argv) {
                 process.stderr.write(`  ${x.address}: ${x.state} (${x.detail})\n`);
             return;
         }
+        case "agent-key": {
+            // H2: the long-term Ed25519 key a remote agent's enrolment names (0600 under $MBX_HOME/agent-keys); prints the public key only
+            if (pos[0] !== "init")
+                die("usage: agentmbx agent-key init --as <name>");
+            const name = str("as") ?? die("agent-key init needs --as <name>");
+            const k = agentKeyInit(node.home, name);
+            return console.log(o.json ? JSON.stringify({ agent: name, agent_pub: k.publicKey, created: k.created }) : k.publicKey);
+        }
+        case "agent-lease": {
+            // H2: renew (or first fetch) this agent's relay-issued identity lease; show the current one. Never prints private keys.
+            const name = str("as") ?? die("agent-lease needs --as <name>");
+            const show = (s) => {
+                const v = s ? { agent: s.lease.agent, host: s.lease.host, project: s.lease.project, relay: s.relay, enrolment_id: s.lease.enrolment_id, caps: s.lease.caps, iat: s.lease.iat, exp: s.lease.exp,
+                    current: !!currentLease(node.home, name, node.host), renew_due: renewDue(s), ...(s.stopped ? { stopped: s.stopped } : {}) } : null;
+                return console.log(o.json ? JSON.stringify(v) : v ? `${v.agent}@${v.host} lease ${v.current ? "current" : "NOT current"} until ${v.exp} (caps: ${v.caps.join(", ") || "none"}; project ${v.project}; enrolment ${v.enrolment_id})${v.stopped ? ` — stopped: ${v.stopped}` : ""}` : `no relay lease for ${name}`);
+            };
+            if (pos[0] === "show")
+                return show(storedLease(node.home, name));
+            if (pos[0] !== "renew")
+                die("usage: agentmbx agent-lease renew|show --as <name> [--relay <url>] [--enrolment <id>] [--ttl <seconds>]");
+            const prev = storedLease(node.home, name);
+            const relay = str("relay") ?? prev?.relay ?? relayFor(node) ?? die("agent-lease renew needs --relay <project base url>");
+            if (!o.force && prev && !renewDue(prev) && !prev.stopped && !str("enrolment"))
+                return show(prev);
+            const ttl = str("ttl") === undefined ? undefined : Number(str("ttl"));
+            if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 60 || ttl > 3600))
+                die("--ttl must be 60-3600 seconds");
+            const s = await renewLease(node.home, name, { relay, enrolmentId: str("enrolment"), ttlS: ttl, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
+            node.store.audit("relay_lease.renewed", { agent: name, enrolment_id: s.lease.enrolment_id, exp: s.lease.exp });
+            return show(s);
+        }
         case "receipts": {
             // TBD-RCPT: one message's receipts for its sender (lease) or the holder of its receipt token (lease-free sends).
             const id = pos[0] ?? die("receipts needs a message id");
@@ -1220,7 +1264,7 @@ async function run(argv) {
             if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 3_600_000)
                 die("--wait-ms must be 0-3600000");
             const look = () => token !== undefined
-                ? node.store.tx(() => messageReceipts(node, id, { token }))
+                ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
                 : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true }, (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
             let x = look();
             const until = Date.now() + waitMs;
@@ -1472,6 +1516,10 @@ If the codes differ, do not approve: someone is in the middle.`);
                         await relayPull(node, relay);
                     } // a relay that only speaks v1
                     relaySettle(node); // the sender-side deadline runs whatever the relay's state
+                    // H2: keep relay-issued identity leases of agents sending from this host fresh (renew at 2/3 of the lifetime)
+                    const leases = await renewDueLeases(node.home, (r) => node.store.get(`relay-key:${r}`) ?? null);
+                    for (const x of leases.failed)
+                        process.stderr.write(`[mbx] relay lease for ${x.agent}: ${x.error}\n`);
                 }
                 catch (e) {
                     process.stderr.write(`[mbx] ${e.message}\n`);
@@ -1864,6 +1912,29 @@ async function lead(node, pos, str, o) {
 }
 async function owner(node, pos, str, o) {
     const sub = pos[0];
+    if (sub === "enrol-agent" || sub === "revoke-agent") {
+        // H2: owner-signed agent enrolment / revocation at a relay (Touch ID or passphrase via ownerSignCanonical)
+        const relay = str("relay") ?? die(`owner ${sub} needs --relay <project base url, e.g. https://relay.example/p/vida>`);
+        const project = (str("project") ?? relayProjectOf(relay)) || die("--project <id> is required when the relay URL has no /p/<project>");
+        if (relayProjectOf(relay) && relayProjectOf(relay) !== project)
+            die(`--project ${project} does not match the relay URL (/p/${relayProjectOf(relay)})`);
+        const info = ownerInfo(node.home) ?? die("no owner key on this machine: run 'agentmbx owner init'");
+        if (sub === "revoke-agent") {
+            const id = pos[1] ?? die("usage: agentmbx owner revoke-agent --relay <url> [--project <id>] <enrolment id>");
+            const rec = makeEnrolmentRevocation({ project, enrolmentId: id, ownerPub: info.public_key });
+            const { sig } = await ownerSignCanonical(node.home, canonical(rec), `Revoke agent enrolment ${id} at ${relay}`);
+            await postOwnerRecord(relay, "/v2/agents/revoke", rec, sig);
+            node.store.audit("relay_lease.enrolment_revoked", { relay, project, enrolment_id: id });
+            return console.log(o.json ? JSON.stringify({ revoked: id }) : `revoked ${id}: renewals stop now; outstanding leases end at their exp`);
+        }
+        const caps = (str("caps") ?? "").split(",").map((c) => c.trim()).filter(Boolean);
+        const rec = makeEnrolment({ project, ownerPub: info.public_key, agent: str("agent") ?? die("--agent <name> is required"), host: str("host") ?? die("--host <agentmbx host the agent sends from> is required"),
+            agentPub: str("agent-key") ?? die("--agent-key <public key from agent-key init> is required"), caps, days: Number(str("days") ?? 30), maxLeaseS: Number(str("max-lease") ?? 900) });
+        const { sig } = await ownerSignCanonical(node.home, canonical(rec), `Enrol agent ${rec.agent}@${rec.host} at ${relay} (project ${project}) with caps [${rec.caps.join(", ")}] until ${rec.exp}`);
+        await postOwnerRecord(relay, "/v2/agents/enrol", rec, sig);
+        node.store.audit("relay_lease.enrolled", { relay, project, enrolment_id: rec.id, agent: rec.agent, host: rec.host, caps: rec.caps, exp: rec.exp });
+        return console.log(o.json ? JSON.stringify({ enrolment_id: rec.id, agent: rec.agent, host: rec.host, caps: rec.caps, exp: rec.exp }) : rec.id);
+    }
     if (sub === "session") {
         // T760: one approval unlocks routine owner requests for 8 hours on this Mac; high-risk requests always prompt.
         const arg = pos[1] ?? "status";

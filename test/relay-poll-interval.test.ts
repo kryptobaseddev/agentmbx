@@ -55,7 +55,7 @@ test("H1 AC1 idle: 60 ticks over 120 s with min_poll_ms=30000 make at most 8 rel
   let last = 118;
   const later: number[] = [];
   for (let s = 120; s <= 1000; s += 2) { const r = await relayTick(a, relay, { now: t0 + s * 1000, f, env: {} }); if (r.ran) { later.push(s - last); last = s; } }
-  assert.ok(later.length >= 6 && later.slice(2).every((d) => d === 120), "capped at 120 s: " + later.join(","));
+  assert.ok(later.length >= 6 && later.slice(2).every((d) => d === 60), "absolute idle cap 60 s (4x the 30 s floor would be 120 s): " + later.join(","));
 });
 
 test("H1 AC2 a queued outbound row is pushed on the very next tick, inside the idle interval, and the pace resets", async (t) => {
@@ -103,4 +103,22 @@ test("H1 AC4 a 429 holds every relay request, outbound included, until Retry-Aft
   assert.equal(retryAfterMs("120"), 120_000);
   assert.equal(retryAfterMs("99999"), 3_600_000);
   assert.equal(retryAfterMs("soon"), null);
+});
+
+test("review nits: the idle backoff has an absolute cap, and the pace survives a restart", async (t) => {
+  const { a, relay, f } = await world(t, 30_000);
+  const t0 = Date.parse("2026-12-10T16:00:00Z");
+  for (let i = 0; i < 60; i++) await relayTick(a, relay, { now: t0 + i * 2000, f, env: {} });
+  assert.equal(relayDue(a, relay, t0 + 1_000_000, {}).interval_ms, 60_000, "4 x 30 s would be 120 s; the absolute cap is 60 s");
+  assert.equal(relayDue(a, relay, t0 + 1_000_000, { MBX_RELAY_IDLE_MAX_MS: "90000" }).interval_ms, 90_000);
+  // a relay whose floor is above the cap keeps its floor
+  const w2 = await world(t, 300_000);
+  await relayTick(w2.a, w2.relay, { now: t0, f: w2.f, env: {} });
+  assert.equal(relayDue(w2.a, w2.relay, t0 + 1_000_000, {}).interval_ms >= 300_000, true);
+  // restart: forget the in-memory pace; the persisted one still holds the next pass back
+  const before = relayDue(a, relay, t0 + 119_000, {});
+  _resetRelayPaceForTests();
+  const after = relayDue(a, relay, t0 + 119_000, {});
+  assert.deepEqual([after.due, after.why], [before.due, before.why]);
+  assert.notEqual(after.why, "first", "a restarted daemon does not run a pass at once");
 });

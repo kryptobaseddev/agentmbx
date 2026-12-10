@@ -154,7 +154,7 @@ const list = (xs: string[]) => xs.map((x) => (x === "*" ? "any" : x)).join(", ")
 export function policySummary(r: AnyRecord): string {
   if (r.type === "device") return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
   if (r.type === "revocation") return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
-  if (r.cap === "inbox-read") return `Allow ${list(r.to.agents)} on ${list(r.to.hosts)} to read ${r.to.agents.length === 1 ? "its own inbox" : "their own inboxes"}`
+  if (r.cap === "inbox-read") return `Allow any process on ${list(r.to.hosts)} to read the inbox of ${list(r.to.agents)}`
     + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
     + `${r.projects?.length ? ` from within ${r.projects.join(", ")}` : ""} ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   if (r.cap === "wake" && r.effect === "deny") return `Deny wakes from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any host" : h)).join(", ")} to ${list(r.to.agents)} on ${list(r.to.hosts)}`
@@ -447,9 +447,9 @@ function leadSegment(o: { lead?: { classes: readonly string[]; project: string; 
 }
 
 /** What the receiving agent may do for this message's sender. Downgrades apply even under yolo. The lead grant is passed in; this function does not look it up. */
-export function effectivePolicy(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; now?: Date; lead?: { classes: readonly string[]; project: string; record: string; grant: string; exp: string; lead: string } | null }): Effective {
+export function effectivePolicy(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; /** H2: a verified relay-issued identity lease stands in for a local lease. */ relayLeased?: boolean; now?: Date; lead?: { classes: readonly string[]; project: string; record: string; grant: string; exp: string; lead: string } | null }): Effective {
   if (o.envelope && checkShape(o.envelope)) return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["malformed-envelope: stored message structure is invalid"] };
-  if (o.envelope && (o.envelope.meta.sender_verification !== "leased" || o.senderVerified !== true)) return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["unverified-sender: the claimed identity has no verified lease"] };
+  if (o.envelope && ((o.envelope.meta.sender_verification !== "leased" && o.relayLeased !== true) || o.senderVerified !== true)) return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["unverified-sender: the claimed identity has no verified lease"] };
   const isLocal = o.fromHost === o.host;
   const principalOk = (selector: string): boolean => {
     if (!/^principal:[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/.test(selector)) return false;

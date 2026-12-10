@@ -55,7 +55,7 @@ test("TBD-RCPT AC1 a lease-free send returns a receipt token; receipts --token s
   }
   const text = cli("receipts", sent.id, "--token", sent.receipt_token!);
   assert.match(text.stdout, /2\/2 delivered, 2 read, 1 acked/);
-  assert.match(text.stdout, /bass@alpha: acked .*did: fixed and pushed 1a2b3c.*\[signed by host:alpha\]/);
+  assert.match(text.stdout, /bass@alpha: acked .*did: fixed and pushed 1a2b3c.*\[signed by host:alpha, self-attested by this host\]/);
   // only the hash is stored
   const kv = n.store.get("receipt-token:" + sent.id)!;
   assert.match(kv, /^[0-9a-f]{64}$/);
@@ -143,4 +143,24 @@ test("TBD-RCPT AC5 MCP mbx_receipts answers for the leased sender only", async (
   const other = await connect("snoop");
   const refused = await other.callTool({ name: "mbx_receipts", arguments: { id: sent.id } });
   assert.equal(refused.isError, true);
+});
+
+test("review nit 1 a duplicate idempotency send re-issues the receipt token; nit 4 a wildcard id matches nothing", (t) => {
+  const { cli } = fixture(t);
+  const args = ["send", "--as", "orca-worker", "--to", "drum", "--subject", "s", "-m", "b", "--idempotency-key", "k1", "--json"];
+  const first = cli(...args);
+  assert.equal(first.status, 0, first.stderr);
+  const one = JSON.parse(first.stdout) as { id: string; receipt_token?: string };
+  assert.match(one.receipt_token ?? "", /^rt_/);
+  const again = cli(...args);
+  assert.equal(again.status, 0, again.stderr);
+  const dup = JSON.parse(again.stdout) as { id: string; duplicate?: boolean; receipt_token?: string; receipt_token_reissued?: boolean };
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.id, one.id);
+  assert.match(dup.receipt_token ?? "", /^rt_[A-Za-z0-9_-]{32}$/);
+  assert.equal(dup.receipt_token_reissued, true);
+  assert.notEqual(dup.receipt_token, one.receipt_token);
+  assert.equal(cli("receipts", one.id, "--token", dup.receipt_token!, "--json").status, 0, "the re-issued token works");
+  assert.equal(cli("receipts", one.id, "--token", one.receipt_token!, "--json").status, 3, "the earlier token was rotated away");
+  for (const wild of ["%", "_", one.id.slice(0, 4) + "%"]) assert.equal(cli("receipts", wild, "--token", dup.receipt_token!, "--json").status, 3, wild);
 });

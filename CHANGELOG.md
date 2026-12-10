@@ -8,6 +8,35 @@
 
 - **Note:** 0.5.60 was tagged but never published: its 1.5 s / 3 s hook deadlines killed ordinary hooks on the slow macOS-Intel CI runner and failed the release build. 0.5.61 is the same change set with 6 s deadlines (measured on that runner: hook p50 1.0-1.3 s, p99 3.2 s, max 3.7 s; 4 s was one measurement from failing), and the test scripts run hooks with MBX_HOOK_DEADLINE_MS=60000 so functional hook tests do not depend on runner speed.
 
+- **Relay-issued identity leases for remote agents (H2, TBD-RLEASE).** This follows relay-cf CLIENT-HOOKS.md. An owner-enrolled agent key gets short leases from the relay. Sends attach the lease, and receivers verify it offline. The new commands:
+  - `agentmbx agent-key init --as <name>` creates the agent's long-term key in `$MBX_HOME/agent-keys/<name>.key` (0600) and prints only the public key.
+  - `agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]` and `owner revoke-agent --relay <url> <enrolment id>` sign through `ownerSignCanonical` (Touch ID or passphrase) and POST `/v2/agents/enrol` or `/v2/agents/revoke`.
+  - `agentmbx agent-lease renew|show --as <name> [--relay <url>] [--enrolment <id>] [--ttl 60-3600] [--force]` handles renewal. The hop is signed by the agent key, each lease gets a fresh session key, and the lease must be signed by the pinned relay key. The lease is kept 0600 in `$MBX_HOME/agent-leases/<name>.json`. A 403 stops the lease.
+  - The daemon renews stored leases at 2/3 of their lifetime, trying at most once a minute per agent.
+  - **Review fixes (PR #418):** a relay lease only stands in for a local lease within its caps: the caps the message needs (`capsNeeded`) must be in the lease caps, otherwise the sender is treated as unverified (ask), with a note. A plain message, status or reply needs no cap. The receiver also judges the lease at the receive time (stored `received_at`, or now) and refuses an envelope whose `ts` is more than 5 min from receipt, so a backdated `ts` cannot revive an expired lease.
+
+  How sends and receives use it:
+  - **Sending:** when a send from `<name>` has no local lease and there is a current relay lease for that name on this host, the send attaches `meta.relay_lease`: the enrolment, the lease, its signature, and a session signature over the pre-sealing envelope.
+  - **Receiving:** the receiver checks owner → enrolment → relay → lease → session. It uses this host's owner key or the one pinned for the sending host, and the relay keys this host pinned. The lease must match the sender name and host and be valid at the envelope time (±5 min). When the chain holds, the sender counts as verified for owner policy (`effectivePolicy` `relayLeased`). The relay-cf `checkEnrolment` and `verifyLeaseChain` implementations accept this module's records.
+  - **Deviation from CLIENT-HOOKS.md step 4:** `sender_verification` stays `"unverified"` on the wire, because 0.5.59 receivers reject any other value than unverified or leased ("bad sender verification") and would drop the mail. Stock receivers keep seeing honest unverified mail.
+  - **Not in this change:** lease caps are enforced like a Grant v2 (`capsNeeded`): a lease only stands in for a local lease for the caps it carries, and a lease counts as leased only for the message kinds its capabilities cover. Mapping (from the SPEC capability table): `task.assign` covers kind `task`/`request`, `decision` covers `decision`, `alert` covers `alert`; `broadcast` is an extra requirement when a recipient is `*`, `role:` or `task:`. No capability covers a plain `message`, `status` or `reply`, so no relay lease (not even one with `task.assign`, `broadcast`, `alert` or `decision`) makes those count as leased; they stay ask. Inbox reads with a relay lease (step 6, session-key challenge in `withCliIdentity`) are not done yet. `wake.request` is carried in the lease but is not yet required by the wake decision.
+  - No schema change.
+
+- **Review follow-ups for the owner inbox-read grant (#417).**
+  - `inbox --owner-grant --needs-reply/--from` filters before `--limit`, so `--limit 1` no longer hides a matching message further down the list.
+  - `--limit abc` (or 0) is a usage error (exit 2) instead of `datatype mismatch`.
+  - The read runs in a read snapshot (`readTx`) and no longer takes the writer slot. The audit row gets a 150 ms busy timeout; if the store is busy the read still succeeds and warns that it was not audited.
+  - The Touch ID summary now says "Allow any process on <host> to read the inbox of <agent>", and SPEC says the grant authorizes a mailbox name, not a caller, and that a project scope is advisory.
+  - The help says the default ttl of `policy inbox-read` is 7 days.
+
+- **Review follow-ups for delivery receipts (#419), relay pacing (#414) and busy retries (#415).**
+  - A repeated `send` with the same `--idempotency-key` now returns a receipt token when the original send had one. Only the token's hash is stored, so the token is rotated: the JSON gets `receipt_token` and `receipt_token_reissued: true`, and the earlier token stops working.
+  - `receipts --token --wait` polls in a read snapshot (`readTx`) instead of taking the writer slot. The help says the default `--wait-ms` is 60000 and that a caller the adapter kills at 3 s should pass `--wait-ms` under 2500.
+  - A message id prefix is matched literally: `%` and `_` are no longer wildcards, and an exact id wins.
+  - Each receipt attestation has `scope`: `recipient-host` (signed by the recipient's own host) or `self` (this host signing its own delivery state; it proves nothing to a third party).
+  - Relay idle backoff has an absolute cap, `MBX_RELAY_IDLE_MAX_MS` (default 60 s), never below the relay's floor. The floor binds polling, not pushes. The pace (last pass, idle count, 429 hold) is kept in the store across daemon restarts.
+  - `withBusyRetry` documents that its sleep blocks the event loop and is for one-shot CLI commands only.
+
 - **Read your own inbox without a lease, when the owner allows it (TBD-READ).** Reading a mailbox needed that mailbox's live identity lease, so an agent on another machine, or a shell with no session, could not see the replies to its own needs-reply mail. The owner can now sign, once, a read-only capability:
   - `agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]` (owner key: Touch ID or passphrase). `metadata` (default) shows ids, senders, kinds, sizes and states; `full` adds subjects and bodies. A grant names its mailboxes (`*` is refused) and can be limited to callers working inside a project folder.
   - Read with `agentmbx inbox --as <agent> --owner-grant [--json]` and `agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]`, or the new MCP tool `mbx_owner_inbox {agent, id?, mode?, all?, limit?}`, which also works in a session that does not hold the mailbox. Without a covering grant they exit **6** (`OWNER_GRANT_REQUIRED`, or `OWNER_GRANT_SCOPE` for a body under a metadata grant).
