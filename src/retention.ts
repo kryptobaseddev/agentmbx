@@ -6,6 +6,7 @@
 // leaves a tombstone so replay reports the gap (history_pruned) instead of skipping it silently, and each pruned id
 // one so receive() never takes the same message again as new (T167).
 import type { Store } from "./store.ts";
+import { isStoreBusy } from "./store.ts";
 
 export const MAX_RETENTION_DAYS = 36_500;
 /** Pruned message ids are remembered this long (T167): the relay keeps an item 14 days and its dedup row 7 more, and a
@@ -77,4 +78,49 @@ export function prune(store: Store, days: number, o: { dryRun?: boolean; vacuum?
   // VACUUM needs no open transaction; it returns freed pages to the filesystem after a real prune.
   if (o.vacuum && r.messages) { db.exec("VACUUM"); base.vacuumed = true; }
   return { dry_run: false, ...base, ...r };
+}
+
+export interface BatchedPruneResult { older_than_days: number; cutoff: string; messages: number; batches: number; busy: boolean; more: boolean; elapsed_ms: number }
+/** Online retention for the daemon: the same eligibility as prune(), deleted batchRows messages per write transaction,
+ *  stopping at budgetMs or when another writer holds the store. prune() deletes everything in ONE transaction, which on
+ *  a store with 80k settled messages holds the writer slot for seconds and starves every hook and send behind it.
+ *  No VACUUM: new mail reuses freed pages (agentmbx prune, run by hand, VACUUMs). */
+export function pruneBatched(store: Store, days: number, o: { batchRows?: number; budgetMs?: number; now?: number; clock?: () => number } = {}): BatchedPruneResult {
+  const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? Date.now, started = clock();
+  const cutoff = new Date(now - older_than_days * 86_400_000).toISOString(), db = store.db;
+  const batch = Math.max(1, o.batchRows ?? 500), budget = o.budgetMs ?? 2000;
+  const r: BatchedPruneResult = { older_than_days, cutoff, messages: 0, batches: 0, busy: false, more: false, elapsed_ms: 0 };
+  try {
+    store.tx(() => {
+      const keep = new Date(now - PRUNED_ID_KEEP_DAYS * 86_400_000).toISOString();
+      db.prepare("DELETE FROM pruned_ids WHERE pruned_at < ?").run(keep);
+      db.prepare("INSERT OR IGNORE INTO pruned_ids (id, pruned_at) SELECT message_id, MIN(pruned_at) FROM mailbox_pruned WHERE pruned_at >= ? GROUP BY message_id").run(keep);
+    });
+    for (;;) {
+      if (clock() - started >= budget) { r.more = true; break; }
+      const n = store.tx(() => {
+        const at = new Date(now).toISOString();
+        db.exec("CREATE TEMP TABLE IF NOT EXISTS prune_ids (id TEXT PRIMARY KEY); DELETE FROM temp.prune_ids");
+        const got = Number(db.prepare(`INSERT INTO prune_ids (id) SELECT m.id FROM messages m WHERE ${ELIGIBLE} ORDER BY m.received_at LIMIT :limit`).run({ cutoff, limit: batch }).changes);
+        if (got) {
+          const ids = "(SELECT id FROM temp.prune_ids)";
+          db.prepare(`INSERT OR REPLACE INTO pruned_ids (id, pruned_at) SELECT id, ? FROM ${ids}`).run(at);
+          db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
+          db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids};
+            INSERT INTO messages_fts(messages_fts,rowid,subject,body) SELECT 'delete',rowid,subject,body FROM messages WHERE id IN ${ids};
+            DELETE FROM messages WHERE id IN ${ids}`);
+        }
+        db.exec("DROP TABLE temp.prune_ids");
+        return got;
+      });
+      if (n) { r.messages += n; r.batches++; }
+      if (n < batch) break;
+    }
+    if (r.messages) store.tx(() => store.audit("retention.pruned", { older_than_days, cutoff, messages: r.messages, batches: r.batches, online: true }));
+  } catch (e) {
+    if (!isStoreBusy(e)) throw e;
+    r.busy = true; r.more = true;
+  }
+  r.elapsed_ms = clock() - started;
+  return r;
 }

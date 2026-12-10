@@ -52,7 +52,8 @@ import { applyForward, applyPrune, buildForward, leadForward, migrateBasename, p
 import { installDesktopPlugin, kimiDesktop, kimiDesktopDir, removeDesktopPlugin, writeDesktopPlugin } from "./kimi-desktop.js";
 import { approveKimi, decidePermission, opencodePermissionPass } from "./permission.js";
 import { diagnosticSnapshot } from "./diagnostics.js";
-import { configuredRetention, prune, retentionDays } from "./retention.js";
+import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
+import { housekeep, storeFootprint } from "./housekeeping.js";
 import { exportIdentity, identityInitialized, importIdentity } from "./identity-backup.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
@@ -141,6 +142,7 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
 Retention (default off: nothing is deleted until you set it)
   agentmbx retention [set <days> | off]             the daemon prunes settled mail older than <days> every 6 h
   agentmbx prune [--older-than <days>] [--dry-run]  delete acked, settled mail older than the window, then VACUUM
+  agentmbx maintenance [--dry-run] [--json]       store size, then trim old audit/wake rows and build hot indexes (online, bounded)
                   never touches unacked mail or mail still held for delivery (outbox, relay); replay reports pruned history as history_pruned
 
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
@@ -1412,22 +1414,32 @@ If the codes differ, do not approve: someone is in the middle.`);
             const updCheck = () => void periodicUpdateCheck(node.store, (title, text) => notifyDesktop({ subtitle: title, body: text })); // gated to once per 24 h via kv
             setInterval(updCheck, 3600_000).unref();
             updCheck();
-            // Retention is opt-in (config retention_days). No VACUUM here: it would lock out live writers; `agentmbx prune` does it.
+            // Housekeeping (store durability): every 10 min, one bounded pass (2 s budget, 2000-row transactions) trims audit
+            // older than 30 days and wakes older than 24 h, and builds the hot-path indexes once the tables are small enough.
+            // Retention stays opt-in (config retention_days) and now runs online: 500 messages per transaction, 2 s per pass.
+            // No VACUUM here: it would lock out live writers; agentmbx prune does it by hand.
             const retention = configuredRetention(node.config);
-            if (retention) {
-                const sweep = () => {
+            const maintain = () => {
+                try {
+                    const h = housekeep(node.store);
+                    if (h.audit.deleted || h.wakes.deleted || h.indexes.created.length)
+                        process.stderr.write(`[agentmbx] housekeeping: ${h.audit.deleted} audit, ${h.wakes.deleted} wake rows trimmed${h.indexes.created.length ? `, built ${h.indexes.created.join(", ")}` : ""}${h.more ? " (more next pass)" : ""}\n`);
+                }
+                catch (e) {
+                    process.stderr.write(`[agentmbx] housekeeping: ${e.message}\n`);
+                }
+                if (retention)
                     try {
-                        const r = prune(node.store, retention);
+                        const r = pruneBatched(node.store, retention);
                         if (r.messages)
-                            process.stderr.write(`[agentmbx] retention: pruned ${r.messages} settled messages older than ${retention} days\n`);
+                            process.stderr.write(`[agentmbx] retention: pruned ${r.messages} settled messages older than ${retention} days${r.more ? " (more next pass)" : ""}\n`);
                     }
                     catch (e) {
                         process.stderr.write(`[agentmbx] retention: ${e.message}\n`);
                     }
-                };
-                setInterval(sweep, 6 * 3600_000).unref();
-                setTimeout(sweep, 60_000).unref();
-            }
+            };
+            setInterval(maintain, 600_000).unref();
+            setTimeout(maintain, 120_000).unref();
             return;
         }
         case "retention": {
@@ -1446,6 +1458,30 @@ If the codes differ, do not approve: someone is in the middle.`);
                 die("retention [set <days> | off]");
             const days = configuredRetention(c);
             return console.log(days ? `retention: ${days} days (the daemon prunes every 6 h)` : "retention off (default): nothing is pruned automatically");
+        }
+        case "maintenance": {
+            // Store durability: footprint, then one bounded housekeeping pass (and online retention when configured). Safe
+            // while agents run: short transactions, a time budget, and a busy store just stops the pass.
+            if (pos.length)
+                die("maintenance [--dry-run] [--json] [--budget-ms <ms>]");
+            const budgetMs = str("budget-ms") !== undefined ? Number(str("budget-ms")) : 5000;
+            if (!Number.isInteger(budgetMs) || budgetMs < 0 || budgetMs > 600_000)
+                die("--budget-ms must be 0..600000");
+            const before = storeFootprint(node.store);
+            const h = housekeep(node.store, { dryRun: !!o["dry-run"], budgetMs });
+            const days = configuredRetention(node.config);
+            const mail = days && !o["dry-run"] ? pruneBatched(node.store, days, { budgetMs }) : null;
+            const after = storeFootprint(node.store);
+            if (o.json)
+                return console.log(JSON.stringify({ before, housekeeping: h, retention: mail ?? { configured_days: days }, after }, null, 2));
+            const mb = (b) => `${(b / 1048576).toFixed(0)} MB`;
+            console.log(`store ${mb(before.bytes)} (${before.free_pages} free pages); rows: ${Object.entries(before.rows).map(([t, n]) => `${t} ${n}`).join(", ")}`);
+            console.log(`${h.dry_run ? "would trim" : "trimmed"} audit ${h.dry_run ? h.audit.eligible : h.audit.deleted} (older than ${h.audit.cutoff?.slice(0, 10) ?? "never"}), wakes ${h.dry_run ? h.wakes.eligible : h.wakes.deleted}${h.busy ? "; stopped: store busy" : ""}${h.more && !h.dry_run ? "; more left for the next pass" : ""}`);
+            console.log(`indexes: ${[...h.indexes.created.map(n => `${n} (built)`), ...h.indexes.present, ...h.indexes.deferred.map(n => `${n} (deferred)`)].join(", ")}`);
+            console.log(days ? (mail ? `retention ${days} d: pruned ${mail.messages} messages${mail.more ? " (more left)" : ""}` : `retention ${days} d (dry run: not pruned)`) : "retention off: mail is kept (agentmbx retention set <days> turns it on)");
+            if (!h.dry_run)
+                console.log(`free pages now ${after.free_pages}: new mail reuses them; agentmbx prune --older-than <days> also VACUUMs (needs the store to itself)`);
+            return;
         }
         case "prune": {
             if (pos.length)

@@ -204,7 +204,7 @@ export function requeueWatchReported(node: MbxNode, now = Date.now()): void {
     try { map = JSON.parse(v) as Record<string, string>; } catch { node.store.db.prepare("DELETE FROM kv WHERE k=?").run(k); continue; }
     if (liveWatcher(node, mailbox, now)) continue; // the watcher chain re-reports delivered mail itself
     if (wakeMutedUntil(node, mailbox, now)) continue; // no hint and no notice until the mute ends; stays marked
-    if ((node.store.db.prepare("SELECT count(*) n FROM wakes WHERE agent=? AND at>?").get(mailbox, since) as { n: number }).n) continue; // the brake paces the requeue
+    if ((node.store.db.prepare("SELECT EXISTS(SELECT 1 FROM wakes WHERE agent=? AND at>?) n").get(mailbox, since) as { n: number }).n) continue; // the brake paces the requeue
     const delivery = node.store.db.prepare("SELECT state, note FROM deliveries WHERE msg_id=? AND agent=?");
     const requeued: string[] = [];
     node.store.tx(() => {
