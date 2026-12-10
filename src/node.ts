@@ -17,6 +17,7 @@ import {
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
 import { CLASSES, effectivePolicy, policyLine } from "./policy.ts";
+import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
@@ -850,6 +851,11 @@ export class MbxNode {
     }
     if (owner) e = ownerSign(e, owner.pub, owner.priv);
     else if (session?.grant) e = attachAuthority(e, session.grant, session.priv);
+    else if (!prebuilt && e.meta.sender_verification === "unverified") {
+      // H2: no local lease, but a current relay-issued identity lease for this name on this host proves the sender
+      const rl = currentLease(this.home, fromName, this.host);
+      if (rl) e = attachRelayLease(e, rl);
+    }
     e = signEnvelope(e, this.host, this.key.publicKey, this.key.privateKey);
     const auth = e.authority ? checkAuthority(e, this.ownerPub, this.revoked()) : null;
     this.store.tx(() => {
@@ -1287,7 +1293,19 @@ export class MbxNode {
     const keys = (m.origin === "local" && fromHost === this.host) || (m.origin === fromHost && m.trust === "verified") ? this.hostKeys(fromHost) : [];
     const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
     const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
-    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, lead });
+    // H2: the session signature covers the pre-sealing form; a sealed copy is checked with its opened body
+    const relayLeased = senderVerified && envelope.meta?.sender_verification !== "leased" && this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost).ok;
+    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, relayLeased, lead });
+  }
+
+  /** H2: verify a relay-issued identity lease on an envelope against this host's pins: the owner key here or the one pinned
+   *  for the sending host, and every relay key this host pinned (relay set --key / first use). */
+  relayLeaseCheck(envelope: Envelope, fromHost: string): RelayLeaseCheck {
+    if (!(envelope.meta as { relay_lease?: unknown })?.relay_lease) return { ok: false, reason: "no relay lease" };
+    const peerOwner = (this.store.db.prepare("SELECT owner_pubkey FROM peers WHERE host=?").get(fromHost) as { owner_pubkey: string | null } | undefined)?.owner_pubkey ?? null;
+    const owner_pubs = [...new Set([this.ownerPub, peerOwner].filter((k): k is string => !!k))];
+    const relay_pubs = (this.store.db.prepare("SELECT v FROM kv WHERE k LIKE 'relay-key:%'").all() as { v: string }[]).map((r) => r.v);
+    return checkRelayLease(envelope, { owner_pubs, relay_pubs });
   }
 
   /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */

@@ -195,6 +195,14 @@ current identity lease. In a shared provider process supply `--cli` and
 `send --reply-to`: there is no `agentmbx reply` subcommand. Catch-up, saved
 handoff, sent receipts, and own delivery detail are MCP tools, not CLI commands.
 
+Remote agents (box, other clouds) can prove their name with a relay-issued
+identity lease. The owner enrols the agent's key (`owner enrol-agent`), the agent
+renews short leases (`agent-lease renew`, or the daemon does it at 2/3 of the
+lifetime), and its lease-free sends carry `meta.relay_lease` while
+`sender_verification` stays `unverified`. A receiver that verifies owner →
+enrolment → pinned relay → lease → session signature treats the sender as verified
+for owner policy. Older receivers ignore the field.
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`

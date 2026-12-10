@@ -310,9 +310,9 @@ function leadSegment(o: { lead?: { classes: readonly string[]; project: string; 
 }
 
 /** What the receiving agent may do for this message's sender. Downgrades apply even under yolo. The lead grant is passed in; this function does not look it up. */
-export function effectivePolicy(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; now?: Date; lead?: { classes: readonly string[]; project: string; record: string; grant: string; exp: string; lead: string } | null }): Effective {
+export function effectivePolicy(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; /** H2: a verified relay-issued identity lease stands in for a local lease. */ relayLeased?: boolean; now?: Date; lead?: { classes: readonly string[]; project: string; record: string; grant: string; exp: string; lead: string } | null }): Effective {
   if (o.envelope && checkShape(o.envelope)) return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["malformed-envelope: stored message structure is invalid"] };
-  if (o.envelope && (o.envelope.meta.sender_verification !== "leased" || o.senderVerified !== true)) return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["unverified-sender: the claimed identity has no verified lease"] };
+  if (o.envelope && ((o.envelope.meta.sender_verification !== "leased" && o.relayLeased !== true) || o.senderVerified !== true)) return { level: "ask", classes: [], ids: [], exp: null, projects: [], grants: [], notes: ["unverified-sender: the claimed identity has no verified lease"] };
   const isLocal = o.fromHost === o.host;
   const principalOk = (selector: string): boolean => {
     if (!/^principal:[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/.test(selector)) return false;
