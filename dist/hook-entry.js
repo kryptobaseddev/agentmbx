@@ -14,9 +14,10 @@ import { join } from "node:path";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 /** Hard deadline for the whole hook, per event, in ms. MBX_HOOK_DEADLINE_MS overrides it. The provider's own limit is 10 s. */
 // The Claude prompt fast path answers in ~0.1 s; the cap also has to cover the rare fall-back to the full hook (a resume notice,
-// an unbound session), which needs ~0.4 s on a quiet machine. Both are 5-7x under Claude's 10 s.
-export const HOOK_DEADLINE_MS = { prompt: 1500 };
-export const DEFAULT_HOOK_DEADLINE_MS = 3000;
+// an unbound session), which needs ~0.5 s on a quiet Mac and several seconds on a slow, loaded CI runner (0.5.60's 1.5 s / 3 s caps
+// killed ordinary hooks on the macOS-Intel runner and failed its release). 4 s is still under half of Claude's 10 s.
+export const HOOK_DEADLINE_MS = { prompt: 4000 };
+export const DEFAULT_HOOK_DEADLINE_MS = 4000;
 /** How long one statement may wait for another process's write lock inside a hook. */
 export const HOOK_BUSY_TIMEOUT_MS = 150;
 const BUSY = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
