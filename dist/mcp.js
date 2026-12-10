@@ -2420,10 +2420,20 @@ async function configureMcp(server, node, startupClosed) {
                 if (!bound(base) || base.coUse)
                     return; // the holder pushes its own session's wakes (T439)
                 const agent = base.agent;
-                leases.withHeld(agent, base.leaseToken, () => undefined);
+                // Lock hold fix: this tick runs every 1.5 s in every Claude session, and used to take the store's WRITE lock (BEGIN IMMEDIATE)
+                // two to four times per tick even with no mail; with ~100 sessions that was ~100 write transactions a second, which is what
+                // starved hooks and CLI sends ("database is locked"). The common tick (nothing delivered-but-unpushed) is now one read
+                // snapshot that takes no writer slot; the write transactions below only run when there is something to push.
                 // T493: the project mailboxes this session may read right now (inside its own lease) are pushed too. Their rows are the slot's;
                 // policy, mute and the batching window are the lead's.
-                const slots = leases.withHeld(agent, base.leaseToken, () => node.readableSlots(agent));
+                const { slots, pending } = leases.withHeldRead(agent, base.leaseToken, () => {
+                    const slots = node.readableSlots(agent);
+                    const names = [agent, ...node.linkedNames(agent), ...slots];
+                    const pending = node.store.db.prepare(`SELECT 1 FROM deliveries WHERE state='delivered' AND agent IN (${names.map(() => "?").join(",")}) LIMIT 1`).get(...names) !== undefined;
+                    return { slots, pending };
+                });
+                if (!pending)
+                    return;
                 for (const mailbox of [agent, ...node.linkedNames(agent), ...slots]) {
                     const box = isSlotName(mailbox) ? projectMailboxBySlot(node.store, mailbox) : undefined, subject = box ? agent : mailbox;
                     if (wakeMutedUntil(node, subject))

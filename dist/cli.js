@@ -13,7 +13,7 @@ import { parseRelayFingerprint, relayPin, relayPushOutbox, relayPushReceipts, re
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.js";
 import { SqliteRelayStore } from "./relay-store.js";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
-import { daemonReadiness, doctor, failed, formatChecks, processChecks } from "./doctor.js";
+import { daemonReadiness, doctor, failed, formatChecks, looksBusy, processChecks, storeBusyChecks } from "./doctor.js";
 import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatus, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { assertUrgent, detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, urgentWarnings, wakeWarnings, WATCHER_INSTRUCTION } from "./mcp.js";
@@ -429,6 +429,10 @@ async function run(argv) {
     if (Array.isArray(o.to))
         o.to = o.to.join(",");
     const str = (k) => (typeof o[k] === "string" ? o[k] : undefined);
+    // MBX_BUSY_TIMEOUT_MS is for hooks and one-shot CLI commands, which must fail fast. The long-lived processes keep the default wait:
+    // a daemon or MCP server that gave up after 150 ms would drop work it can simply wait for.
+    if (cmd === "mcp" || cmd === "daemon" || cmd === "watch")
+        delete process.env.MBX_BUSY_TIMEOUT_MS;
     if (cmd === "mcp")
         return runMcp();
     if (cmd === "version" || cmd === "--version" || cmd === "-v") {
@@ -459,7 +463,16 @@ async function run(argv) {
                 fixNode.close();
             }
         }
-        const checks = await doctor(setupCtx(), defaultHome());
+        let checks;
+        const done = [];
+        try {
+            checks = await doctor(setupCtx(), defaultHome(), { into: done });
+        }
+        catch (error) { // the store was locked part way through: report that and what we know instead of a stack trace
+            if (!looksBusy(error))
+                throw error;
+            checks = [...done, ...storeBusyChecks(defaultHome(), error)]; // keep every check that finished before the lock appeared
+        }
         console.log(formatChecks(checks));
         if (failed(checks))
             process.exitCode = 1;

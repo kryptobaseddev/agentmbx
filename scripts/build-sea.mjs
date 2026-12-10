@@ -31,8 +31,17 @@ await build({
   stdin: {
     contents: `process.removeAllListeners("warning");
 process.on("warning", (w) => { if (w.name !== "ExperimentalWarning") console.warn(w); });
+if (process.argv[2] === "hook") {
+  try {
+    const { hookEntry } = require("./src/hook-entry.ts");
+    // hookEntry is async; its supervisor branch exits the process itself, its child branch answers "done" or "full".
+    hookEntry(process.argv.slice(2)).then((r) => { if (r === "done") process.exit(process.exitCode ?? 0); else runMain(); }, () => runMain());
+  } catch { runMain(); }
+} else runMain();
+function runMain() {
 const { main } = require("./src/cli.ts");
-main().catch((e) => { process.stderr.write("agentmbx: " + (e && e.stack || e) + "\\n"); process.exit(1); });`,
+main().catch((e) => { process.stderr.write("agentmbx: " + (e && e.stack || e) + "\\n"); process.exit(1); });
+}`,
     resolveDir: root, sourcefile: "sea-entry.cjs", loader: "js",
   },
   bundle: true, platform: "node", target: "node24", format: "cjs", outfile: bundle, minify: false, legalComments: "inline",

@@ -17,7 +17,12 @@ export const STDIN_IDLE_MS = 5_000;
  * EAGAIN (a non-blocking pipe with nothing buffered yet) is retried in 5 ms steps. Bytes are joined before decoding so a
  * multi-byte character split across chunks survives.
  */
+let primed = null;
+/** A caller that already consumed fd 0 (the hook fast path) hands the payload on, so the full hook still sees it. */
+export const primeStdin = (text) => { primed = text; };
 export function readStdin(fd = 0, idleMs = STDIN_IDLE_MS) {
+    if (fd === 0 && primed !== null)
+        return primed;
     const chunks = [], buffer = Buffer.allocUnsafe(CHUNK_BYTES), sleeper = new Int32Array(new SharedArrayBuffer(4));
     let lastProgress = Date.now();
     for (;;) {
