@@ -224,7 +224,7 @@ boundary is the local OS user; it is not a browser console or an agent permissio
 Retention is off by default; nothing is deleted until you choose a window. `agentmbx prune --older-than 90 --dry-run`
 reports what would go; without `--dry-run` it deletes only settled mail (all local deliveries acked, nothing queued in
 the outbox, received and last updated before the window) and runs VACUUM. `agentmbx retention set 90` lets the daemon
-do the same every 6 h. Receive-side dedupe retains pruned message IDs for a 21-day post-prune horizon; after old tombstones are swept, a valid late retry can be treated as new. Replay reports pruned positions as `history_pruned` separately, rather than silently skipping them.
+do the same every 10 min, online in bounded passes. Receive-side dedupe retains pruned message IDs for a 21-day post-prune horizon; after old tombstones are swept, a valid late retry can be treated as new. Replay reports pruned positions as `history_pruned` separately, rather than silently skipping them.
 
 `agentmbx identity export <file>` seals this host's keys, config and paired peers with a passphrase (file mode 600);
 `agentmbx identity import <file>` restores them on a replacement machine so peers keep accepting it. Treat the file as a

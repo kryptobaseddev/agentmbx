@@ -4,8 +4,10 @@ export const HOUSEKEEPING_DEFAULTS = { auditDays: 30, wakesHours: 24, batchRows:
  *  - agent.renamed: registry backfill re-registers every renamed name (src/registry.ts backfillRegistry);
  *  - peer_action: the "did" line of a delivery or remote receipt (src/receipts.ts, src/remote-receipts.ts);
  *  - yolo_allow, policy.*, owner.*, principal.*: what 'agentmbx audit --since' lists (the policy view, src/cli.ts).
+ *  - relay.rotate_failed: doctor warns that the relay has not taken this host's key rotation while the latest such row
+ *    exists and the rotation is still pending (src/doctor.ts); a rotation stuck for over 30 days must keep its warning.
  *  These are rare, small rows; the rows that made the audit table 171 MB are wake, provenance and retry telemetry. */
-export const AUDIT_KEEP_EVENTS = ["agent.renamed", "peer_action", "yolo_allow"];
+export const AUDIT_KEEP_EVENTS = ["agent.renamed", "peer_action", "yolo_allow", "relay.rotate_failed"];
 export const AUDIT_KEEP_PREFIXES = ["policy.", "owner.", "principal."];
 const AUDIT_TRIMMABLE = [...AUDIT_KEEP_EVENTS.map(e => `event <> '${e}'`), ...AUDIT_KEEP_PREFIXES.map(p => `event NOT LIKE '${p}%'`)].join(" AND ");
 /** Run fn with this connection's busy timeout lowered to ms (never raised), then restore it. Housekeeping runs on the
