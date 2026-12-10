@@ -193,7 +193,9 @@ current identity lease. In a shared provider process supply `--cli` and
 `--session`; `--as` only selects the name this session holds. A plain-shell
 `send` can create unverified mail, with no delegated authority. CLI replies use
 `send --reply-to`: there is no `agentmbx reply` subcommand. Catch-up, saved
-handoff, sent receipts, and own delivery detail are MCP tools, not CLI commands.
+handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI commands.
+One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
+`receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`.
 
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
@@ -210,7 +212,7 @@ from that current `exp:null` behavior. See [POLICY.md](POLICY.md#3-the-policy-re
 
 ## MCP tools
 
-The published reference has **17 tools**. Start with `mbx_whoami`; if unbound,
+The published reference has **18 tools**. Start with `mbx_whoami`; if unbound,
 use `mbx_identity` to list, claim, or register before reading mail. Only
 `mbx_whoami`, `mbx_identity`, and `mbx_agents` work without a held identity;
 `mbx_inbox` then returns an unbound hint instead of another mailbox.
@@ -233,6 +235,7 @@ advisory hints, not permissions or promises of zero state changes.
 | `mbx_search` | Required `query` (2–200 characters), `limit:10` (1–50) | FTS5 search of subject/body. No `from`, `to`, `kind`, or `since` input fields |
 | `mbx_agents` | Optional `project` (`"*"` or this session's folder), `all` | Roster with verified liveness, roles, harnesses, project leads, and personas seen in this folder; visibility isn't membership |
 | `mbx_delivery` | No inputs | Own queued outgoing mail and recovery guidance; no foreign message bodies or lease credentials |
+| `mbx_receipts` | `id` (6–40 chars, a prefix works when unique) | One message you sent: per-recipient state, note, did, liveness, and an attestation signed by the recipient's host (paired host's own receipt re-verified, or this host's key); read-only |
 | `mbx_sent` | Optional `cursor`, `limit:20` (1–100) | Sent-message page with per-recipient delivery/read/ACK receipts and `did`; not a task-completion assertion |
 | `mbx_replay` | Optional `cursor`, `limit:50` (1–200), `max_bytes:65536` (2048–262144), `project`, `project_host`, `topic`, `thread`, `project_mailbox` | Bounded acknowledged and unacked history; doesn't mark read, ACK, or save a checkpoint |
 | `mbx_catchup` | Optional `cursor`, `limit`, `max_bytes` (same runtime defaults/ranges as replay), `commit`, `restart:all\|now`, `project_mailbox` | Read from an identity checkpoint; explicitly commit a captured `next_cursor` to advance monotonically. Restart re-anchors after restore/reset. Led project mailboxes use separate checkpoints |

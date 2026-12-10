@@ -31,6 +31,7 @@ import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadVi
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.js";
 import { setSessionPresence } from "./presence.js";
 import { activePolicies, delegationNote, LEVEL_MAX_HOP, MAX_HOP } from "./policy.js";
+import { messageReceipts, receiptsText } from "./receipt-query.js";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.js";
 import { buildRoster, rosterText } from "./roster.js";
@@ -1614,7 +1615,7 @@ async function configureMcp(server, node, startupClosed) {
                 // These handlers only query SQLite. mbx_read advances delivery state despite its
                 // readOnlyHint, and whoami can rename, so neither belongs in this snapshot set.
                 // mbx_read and mbx_thread mark the reader's copies read (T207), so they take the write path.
-                const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_delivery"].includes(name);
+                const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
                 // Replay prepares its own process evidence before taking the held-read snapshot.
                 // Wrapping it again would inspect a fresh lease instance inside an open transaction.
                 // Catch-up pages through replay and takes its own held lease per path (read for fetch,
@@ -2300,6 +2301,16 @@ async function configureMcp(server, node, startupClosed) {
         const page = sentPage(node, agent, { cursor, limit });
         const lines = page.messages.map((m) => [`${m.id}  ${m.ts.slice(0, 19)}Z  [${m.kind}] ${m.subject}  → ${m.to.join(", ")}`, ...m.recipients.map(receiptLine)].join("\n"));
         return text(`${lines.length ? lines.join("\n\n") : "No sent messages on this page."}\n\nnext_cursor: ${page.next_cursor}${page.has_more ? " (more)" : ""}`, page);
+    });
+    server.registerTool("mbx_receipts", {
+        title: "Receipts for one message you sent",
+        description: "Sender receipts for one message id you sent from this host: per recipient delivered → notified → read → acked, the recipient's note and did line, and an attestation signed by the recipient's host (a paired host's own signed receipt, re-verified; for this host, signed now with its host key). summary counts recipients at each state. Next: mbx_thread for the conversation, or mbx_sent to page through everything you sent.",
+        inputSchema: { id: z.string().min(6).max(40) },
+        annotations: { readOnlyHint: true },
+    }, ({ id }) => {
+        const { agent } = current();
+        const view = messageReceipts(node, id, { sender: agent });
+        return text(receiptsText(view), view);
     });
     server.registerTool("mbx_project", {
         title: "Project ledger",
