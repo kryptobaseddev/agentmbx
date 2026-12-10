@@ -9,6 +9,14 @@
   - The Touch ID summary now says "Allow any process on <host> to read the inbox of <agent>", and SPEC says the grant authorizes a mailbox name, not a caller, and that a project scope is advisory.
   - The help says the default ttl of `policy inbox-read` is 7 days.
 
+- **Review follow-ups for delivery receipts (#419), relay pacing (#414) and busy retries (#415).**
+  - A repeated `send` with the same `--idempotency-key` now returns a receipt token when the original send had one. Only the token's hash is stored, so the token is rotated: the JSON gets `receipt_token` and `receipt_token_reissued: true`, and the earlier token stops working.
+  - `receipts --token --wait` polls in a read snapshot (`readTx`) instead of taking the writer slot. The help says the default `--wait-ms` is 60000 and that a caller the adapter kills at 3 s should pass `--wait-ms` under 2500.
+  - A message id prefix is matched literally: `%` and `_` are no longer wildcards, and an exact id wins.
+  - Each receipt attestation has `scope`: `recipient-host` (signed by the recipient's own host) or `self` (this host signing its own delivery state; it proves nothing to a third party).
+  - Relay idle backoff has an absolute cap, `MBX_RELAY_IDLE_MAX_MS` (default 60 s), never below the relay's floor. The floor binds polling, not pushes. The pace (last pass, idle count, 429 hold) is kept in the store across daemon restarts.
+  - `withBusyRetry` documents that its sleep blocks the event loop and is for one-shot CLI commands only.
+
 - **Read your own inbox without a lease, when the owner allows it (TBD-READ).** Reading a mailbox needed that mailbox's live identity lease, so an agent on another machine, or a shell with no session, could not see the replies to its own needs-reply mail. The owner can now sign, once, a read-only capability:
   - `agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]` (owner key: Touch ID or passphrase). `metadata` (default) shows ids, senders, kinds, sizes and states; `full` adds subjects and bodies. A grant names its mailboxes (`*` is refused) and can be limited to callers working inside a project folder.
   - Read with `agentmbx inbox --as <agent> --owner-grant [--json]` and `agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]`, or the new MCP tool `mbx_owner_inbox {agent, id?, mode?, all?, limit?}`, which also works in a session that does not hold the mailbox. Without a covering grant they exit **6** (`OWNER_GRANT_REQUIRED`, or `OWNER_GRANT_SCOPE` for a body under a metadata grant).
