@@ -11,6 +11,7 @@ import { MbxNode } from "../src/node.ts";
 import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { acceptSigned, activePolicies, effectivePolicy, hasClass, inboxReadGrant, makeInboxReadGrant, makePolicy, makeRevocation, policySummary, type AnyRecord } from "../src/policy.ts";
+import { ownerGrantInbox } from "../src/owner-inbox.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
 const CLI = resolve("bin/agentmbx.js");
@@ -118,7 +119,7 @@ test("TBD-READ AC5 a grant is a capability only: no level, no class, no wake, no
   const m = n.read(id, "drum");
   assert.equal(n.policyFor(m, "drum").level, "ask");
   assert.equal(effectivePolicy(n.store.db, { agent: "drum", host: "alpha", fromAgent: "vida-dev", fromHost: "alpha" }).classes.length, 0);
-  assert.match(policySummary(rec), /read its own inbox \(subjects and bodies; never marked read\) without an identity lease/);
+  assert.match(policySummary(rec), /read the inbox of drum \(subjects and bodies; never marked read\) without an identity lease/);
   assert.throws(() => makeInboxReadGrant({ agents: ["*"], hosts: ["alpha"], ownerPub: owner.publicKey }), /names its mailboxes/);
   const widened = { ...makeInboxReadGrant({ agents: ["drum"], hosts: ["alpha"], ownerPub: owner.publicKey }), classes: ["read" as const] };
   assert.equal(sign(widened), "capability policy with level or classes");
@@ -147,4 +148,39 @@ test("TBD-READ AC6 MCP mbx_owner_inbox works for a session that cannot hold the 
   const n = new MbxNode(home);
   t.after(() => n.close());
   assert.equal(state(n, id), "delivered");
+});
+
+test("review #417 nits: --needs-reply/--from filter before --limit; --limit abc is a usage error; a busy writer does not block or fail the read", async (t) => {
+  const { home, n, owner, sign } = fixture(t);
+  assert.equal(sign(makeInboxReadGrant({ agents: ["drum"], hosts: ["alpha"], ownerPub: owner.publicKey })), null);
+  for (let i = 0; i < 4; i++) sendLeased(n, { from: "vida-dev", to: ["drum"], subject: "fyi " + i, body: "b", kind: "message" });
+  const list = (args: string[]) => { const r = cli(home, ["inbox", "--as", "drum", "--owner-grant", "--json", ...args]); return { r, out: r.status === 0 ? JSON.parse(r.stdout) as { messages: { needs_reply: boolean }[] } : null }; };
+  const all = list([]);
+  assert.equal(all.out!.messages.length, 5);
+  const nr = list(["--needs-reply", "--limit", "1"]);
+  assert.equal(nr.r.status, 0, nr.r.stderr);
+  assert.equal(nr.out!.messages.length, 1, "the one needs-reply message is found even with --limit 1");
+  assert.equal(nr.out!.messages[0].needs_reply, true);
+  const bad = cli(home, ["inbox", "--as", "drum", "--owner-grant", "--limit", "abc"]);
+  assert.equal(bad.status, 2, bad.stderr);
+  assert.match(bad.stderr, /--limit must be a whole number/);
+  // another connection holds the writer slot
+  const { DatabaseSync } = await import("node:sqlite");
+  const dbPath = (n.store.db.prepare("PRAGMA database_list").all() as { name: string; file: string }[]).find((d) => d.name === "main")!.file;
+  const other = new DatabaseSync(dbPath);
+  other.exec("BEGIN IMMEDIATE");
+  try {
+    const before = audits(n);
+    // in-process: the read path itself (the CLI's own store open can still be busy, see below)
+    const t0 = Date.now();
+    const busy = ownerGrantInbox(n, { agent: "drum", cwd: null, via: "test" });
+    assert.equal(busy.messages.length, 5);
+    assert.ok(Date.now() - t0 < 2000, "did not wait for the writer: " + (Date.now() - t0) + " ms");
+    assert.equal(audits(n), before, "the audit row was skipped, not waited for");
+    // the CLI as a separate process: opening the store may be busy; then it is exit 5 STORE_BUSY (retryable), never a long wait
+    const t1 = Date.now();
+    const viaCli = list([]);
+    assert.ok(viaCli.r.status === 0 || viaCli.r.status === 5, "cli status " + viaCli.r.status + ": " + viaCli.r.stderr);
+    console.log("cli under a held writer: exit " + viaCli.r.status + " after " + (Date.now() - t1) + " ms");
+  } finally { other.exec("ROLLBACK"); other.close(); }
 });

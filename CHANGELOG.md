@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Review follow-ups for the owner inbox-read grant (#417).**
+  - `inbox --owner-grant --needs-reply/--from` filters before `--limit`, so `--limit 1` no longer hides a matching message further down the list.
+  - `--limit abc` (or 0) is a usage error (exit 2) instead of `datatype mismatch`.
+  - The read runs in a read snapshot (`readTx`) and no longer takes the writer slot. The audit row gets a 150 ms busy timeout; if the store is busy the read still succeeds and warns that it was not audited.
+  - The Touch ID summary now says "Allow any process on <host> to read the inbox of <agent>", and SPEC says the grant authorizes a mailbox name, not a caller, and that a project scope is advisory.
+  - The help says the default ttl of `policy inbox-read` is 7 days.
+
 - **Read your own inbox without a lease, when the owner allows it (TBD-READ).** Reading a mailbox needed that mailbox's live identity lease, so an agent on another machine, or a shell with no session, could not see the replies to its own needs-reply mail. The owner can now sign, once, a read-only capability:
   - `agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]` (owner key: Touch ID or passphrase). `metadata` (default) shows ids, senders, kinds, sizes and states; `full` adds subjects and bodies. A grant names its mailboxes (`*` is refused) and can be limited to callers working inside a project folder.
   - Read with `agentmbx inbox --as <agent> --owner-grant [--json]` and `agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]`, or the new MCP tool `mbx_owner_inbox {agent, id?, mode?, all?, limit?}`, which also works in a session that does not hold the mailbox. Without a covering grant they exit **6** (`OWNER_GRANT_REQUIRED`, or `OWNER_GRANT_SCOPE` for a body under a metadata grant).
