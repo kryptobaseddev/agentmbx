@@ -9,7 +9,8 @@ import { buildGrant, CAPS, fitSubject, grantPayload, MAX_SUBJECT_INPUT, NAME_RE 
 import { advertise, browse, lanIPv4 } from "./discovery.js";
 import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.js";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
-import { parseRelayFingerprint, relayPin, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute, relaySettle } from "./relay-v2.js";
+import { parseRelayFingerprint, relayPin, relaySettle } from "./relay-v2.js";
+import { relayTick } from "./relay-pace.js";
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.js";
 import { SqliteRelayStore } from "./relay-store.js";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
@@ -1361,20 +1362,14 @@ If the codes differ, do not approve: someone is in the middle.`);
                         process.stderr.write("[mbx] host keys rotated; using the new keys\n");
                     await announceRotations(node);
                     // T166: a v2 relay takes rows the LAN failed twice before the LAN pass (one shared backoff); receive and settle after
+                    // H1: the relay pass runs at the relay's advertised poll floor (backing off while idle), or at once for due outbound work
                     const relay = relayFor(node);
-                    const route = relay ? await relayRoute(node, relay).catch((e) => ({ mode: "skip", why: e.message })) : null;
-                    const v2 = route?.mode === "v2" ? route.session : null;
-                    if (v2) {
-                        await relayPushOutbox(node, v2);
-                        await relayPushReceipts(node, v2);
-                    }
+                    const pass = relay ? await relayTick(node, relay) : null;
                     await flushOutbox(node);
                     await flushReceipts(node);
                     await dispatchWakes(node);
                     await opencodePermissionPass(node, permissionLookup(node), opencodeService);
-                    if (v2)
-                        await relayReceive(node, v2);
-                    else if (relay && route?.mode === "v1") {
+                    if (relay && pass?.ran && pass.mode === "v1") {
                         await relayDrainOutbox(node, relay);
                         await relayPull(node, relay);
                     } // a relay that only speaks v1
