@@ -28,7 +28,7 @@ import { resolveStatusIdentity } from "./status-identity.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 import { runStatuslineSuggest } from "./statusline-suggest.js";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.js";
-import { issueReceiptToken, messageReceipts, reached, receiptsText } from "./receipt-query.js";
+import { hasReceiptToken, issueReceiptToken, messageReceipts, reached, receiptsText } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./stranded.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
@@ -176,7 +176,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
-  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let these mailboxes be read without a lease (read-only)
+  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let any process on this host read these mailboxes without a lease (read-only; default ttl 7d)
   agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
@@ -973,6 +973,8 @@ async function run(argv) {
         if (str("cli") || str("session"))
             die("--owner-grant reads without a lease: drop --cli/--session (or read through your session's lease instead)");
         const agent = str("as") ?? die("--owner-grant needs --as <mailbox>: the grant names the mailbox, not a session");
+        if (str("limit") !== undefined && !/^[1-9][0-9]*$/.test(str("limit").trim()))
+            die("--limit must be a whole number of 1 or more");
         const mode = str("mode");
         if (mode !== undefined && (cmd !== "read" || !INBOX_READ_MODES.includes(mode)))
             die("with --owner-grant, --mode metadata|full is for read only");
@@ -1134,8 +1136,13 @@ async function run(argv) {
             const printDuplicate = (id) => {
                 const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id);
                 process.stderr.write(`warning: already sent as ${id} (same idempotency key); nothing new was sent\n`);
+                // TBD-RCPT: only the token's hash is stored, so the first call's token cannot be shown again. When the original send had a
+                // token, rotate it and return the new one, so a retry after a timeout still gets a usable token (the earlier token stops working).
+                const reissued = hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined;
+                if (reissued)
+                    process.stderr.write(`receipt token: ${reissued} (re-issued for the duplicate; the earlier token no longer works)\n`);
                 if (o.json)
-                    return console.log(JSON.stringify({ id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, duplicate: true, recipients: [], warnings: ["duplicate: same idempotency key"] }));
+                    return console.log(JSON.stringify({ id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, duplicate: true, recipients: [], warnings: ["duplicate: same idempotency key"], ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) }));
                 return console.log(id);
             };
             // TBD-SEND: the message and its idempotency key are stored in one transaction (node.send's `once`), and the whole
@@ -1257,7 +1264,7 @@ async function run(argv) {
             if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 3_600_000)
                 die("--wait-ms must be 0-3600000");
             const look = () => token !== undefined
-                ? node.store.tx(() => messageReceipts(node, id, { token }))
+                ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
                 : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true }, (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
             let x = look();
             const until = Date.now() + waitMs;

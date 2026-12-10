@@ -154,7 +154,7 @@ const list = (xs: string[]) => xs.map((x) => (x === "*" ? "any" : x)).join(", ")
 export function policySummary(r: AnyRecord): string {
   if (r.type === "device") return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
   if (r.type === "revocation") return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
-  if (r.cap === "inbox-read") return `Allow ${list(r.to.agents)} on ${list(r.to.hosts)} to read ${r.to.agents.length === 1 ? "its own inbox" : "their own inboxes"}`
+  if (r.cap === "inbox-read") return `Allow any process on ${list(r.to.hosts)} to read the inbox of ${list(r.to.agents)}`
     + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
     + `${r.projects?.length ? ` from within ${r.projects.join(", ")}` : ""} ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   if (r.cap === "wake" && r.effect === "deny") return `Deny wakes from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any host" : h)).join(", ")} to ${list(r.to.agents)} on ${list(r.to.hosts)}`
