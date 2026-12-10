@@ -23,6 +23,7 @@ export function sameOwnerWakeRate(env = process.env) {
     const r = m ? { per_sender: Number(m[1]), window_s: Number(m[2]) } : null;
     return r && !badRate(r) ? r : DEFAULT_SAME_OWNER_WAKE_RATE;
 }
+export const INBOX_READ_MODES = ["metadata", "full"];
 export function parseTtl(s) {
     const m = /^(\d+)\s*(m|h|d)$/.exec(s.trim());
     if (!m)
@@ -80,7 +81,8 @@ export function makePolicy(o) {
         from: { hosts: [...new Set(o.from ?? ["local"])], agents: [...new Set(o.fromAgents ?? ["*"])] },
         ...(o.projects?.length ? { projects: o.projects } : {}),
         iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub),
-        ...(o.cap === "wake" ? { cap: "wake", ...(o.unverified ? { unverified: true } : {}), ...(o.deny ? { effect: "deny" } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}) };
+        ...(o.cap === "wake" ? { cap: "wake", ...(o.unverified ? { unverified: true } : {}), ...(o.deny ? { effect: "deny" } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}),
+        ...(o.cap === "inbox-read" ? { cap: "inbox-read", read_mode: o.readMode ?? "metadata" } : {}) };
 }
 const badRate = (r) => {
     const x = r;
@@ -97,6 +99,20 @@ export function makeWakePolicy(o) {
     return makePolicy({ level: "ask", classes: [], agents: o.agents, hosts: o.hosts, from: o.fromHosts ?? ["local"], fromAgents: o.fromAgents, projects: o.projects,
         ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "wake", unverified: o.unverified, rate: o.rate, deny: o.deny });
 }
+/**
+ * TBD-READ: the owner lets `agents` read their own inbox on `hosts` without an identity lease (CLI `--owner-grant`,
+ * MCP mbx_owner_inbox). Read-only: it never marks mail read, acks, replies or sends, and grants no action class.
+ * `projects` limits it to callers whose working directory is inside one of them.
+ */
+export function makeInboxReadGrant(o) {
+    const mode = o.mode ?? "metadata";
+    if (!INBOX_READ_MODES.includes(mode))
+        throw new Error(`unknown inbox read mode "${mode}" (use ${INBOX_READ_MODES.join(" or ")})`);
+    if (o.agents.includes("*"))
+        throw new Error("an inbox-read grant names its mailboxes; '*' is refused");
+    return makePolicy({ level: "ask", classes: [], agents: o.agents, hosts: o.hosts, from: ["local"], fromAgents: ["*"], projects: o.projects,
+        ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "inbox-read", readMode: mode });
+}
 export function makeRevocation(target, ownerPub, now = new Date()) {
     return { v: 1, type: "revocation", id: ulid(now.getTime()), target, ...(target === "*" ? { all: true } : {}), iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
 }
@@ -111,6 +127,10 @@ export function policySummary(r) {
         return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
     if (r.type === "revocation")
         return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
+    if (r.cap === "inbox-read")
+        return `Allow ${list(r.to.agents)} on ${list(r.to.hosts)} to read ${r.to.agents.length === 1 ? "its own inbox" : "their own inboxes"}`
+            + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
+            + `${r.projects?.length ? ` from within ${r.projects.join(", ")}` : ""} ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
     if (r.cap === "wake" && r.effect === "deny")
         return `Deny wakes from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any host" : h)).join(", ")} to ${list(r.to.agents)} on ${list(r.to.hosts)}`
             + `${r.from.agents.includes("*") && r.from.hosts.includes("*") ? " (opt-out of the same-owner default)" : ""}; mail still arrives and is seen on the next prompt ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
@@ -138,19 +158,23 @@ function checkRecord(r) {
     if (r.projects !== undefined && !selectors(r.projects, true))
         return "bad projects";
     if (r.cap !== undefined) {
-        if (r.cap !== "wake")
+        if (r.cap !== "wake" && r.cap !== "inbox-read")
             return "unknown capability";
         if (r.level !== "ask" || r.classes.length)
             return "capability policy with level or classes";
-        if (badRate(r.rate))
-            return "bad wake rate";
-        if (r.unverified !== undefined && (r.unverified !== true || r.from.agents.includes("*")))
-            return "unverified wake needs named senders";
-        if (r.effect !== undefined && (r.effect !== "deny" || r.unverified !== undefined))
-            return "bad wake effect";
+        if (r.cap === "inbox-read" && (!INBOX_READ_MODES.includes(r.read_mode) || r.to.agents.includes("*")))
+            return "bad inbox-read scope";
+        if (r.cap !== "inbox-read") {
+            if (badRate(r.rate))
+                return "bad wake rate";
+            if (r.unverified !== undefined && (r.unverified !== true || r.from.agents.includes("*")))
+                return "unverified wake needs named senders";
+            if (r.effect !== undefined && (r.effect !== "deny" || r.unverified !== undefined))
+                return "bad wake effect";
+        }
     }
-    else if (r.unverified !== undefined || r.rate !== undefined || r.effect !== undefined)
-        return "wake fields outside a wake capability";
+    else if (r.read_mode !== undefined || r.unverified !== undefined || r.rate !== undefined || r.effect !== undefined)
+        return "capability fields outside a capability record";
     if (typeof r.iat !== "string" || (r.exp !== null && typeof r.exp !== "string"))
         return "bad lifetime";
     const iat = Date.parse(r.iat);
@@ -345,6 +369,12 @@ function activeRecords(db, agent, host, now) {
 /** Why a wake policy did or did not admit a sender (TBD-WAKE). `rate` is applied by the caller, which can count mail. */
 /** TBD-WAKE: the id of an owner-signed wake deny that names this sender for `agent` (or "*"), or null. Same evidence rules as
  *  every policy (current owner key, signature, expiry, revocation, kill switch). A deny with from "*" is the opt-out. */
+export function inboxReadGrant(db, agent, host, cwd, now = new Date()) {
+    const fits = activeRecords(db, agent, host, now).filter(p => p.cap === "inbox-read" && p.to.agents.includes(agent)
+        && (!p.projects?.length || (!!cwd && within(cwd, p.projects))));
+    const best = fits.find(p => p.read_mode === "full") ?? fits[0];
+    return best ? { id: best.id, mode: best.read_mode === "full" ? "full" : "metadata", exp: best.exp } : null;
+}
 export function wakeDenyFor(db, o) {
     const isLocal = o.fromHost === o.host;
     const hit = activeRecords(db, o.agent, o.host, o.now ?? new Date()).find(p => p.cap === "wake" && p.effect === "deny" && matches(p.from.agents, o.fromAgent)
