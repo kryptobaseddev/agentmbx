@@ -1,0 +1,224 @@
+// The Claude UserPromptSubmit hook's fast path (T-hook-fail-fast). It runs on every prompt of every session, so it must never wait
+// for the store and never take its write lock:
+//
+//   * reads: one read-only, query_only connection with a short busy wait. In WAL mode readers do not block on a writer.
+//   * writes: none while it decides. Its "already told this session about these ids" memory is a small private file per
+//     session (hook-state/), not rows in the shared store. After the answer is printed it makes ONE best-effort write of
+//     the owner-prompt and activity timestamps, with a zero busy wait: it either lands at once or is retried on the next prompt.
+//   * no process inspection, no network, no lease, relay or Nexus work.
+//
+// Mail is neither lost nor repeated: nothing is marked as told until its notice has been printed (a crash or a skipped hook
+// leaves the ids unmarked, so the next prompt tells them), and a marker only moves after the print, so at worst a notice is
+// repeated once. Anything this path cannot decide exactly (session not bound yet, a resume notice or an unanswered-mail
+// reminder due, an unexpected schema) returns false and the full hook runs, still under the supervisor's deadline.
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { canonical, fingerprint } from "./crypto.js";
+import { policyBrief } from "./policy.js";
+import { primeStdin, readStdin } from "./stdin.js";
+/** The store layout this path understands (src/store.ts SCHEMA_VERSION). A different version always takes the full path. */
+export const FAST_SCHEMA_VERSION = 3;
+const BUSY_WAIT_MS = 150, SYNC_EVERY_MS = 30_000, FULL_RECHECK_MS = 10 * 60_000, REMIND_AFTER_MS = 30 * 60_000;
+// Mirrors of src/identity-control.ts, src/identity-availability.ts and src/wake.ts (kept free of their heavy imports; test/prompt-hook.test.ts pins them).
+export const controlKey = (cli, session) => `identity-control:${createHash("sha256").update(canonical([cli, session])).digest("hex")}`;
+export const activityKeyOf = (name) => `lease-activity:${name}`;
+export const humanPromptKeyOf = (agent) => `human-prompt:${agent}`;
+export const isHumanPromptText = (prompt) => typeof prompt === "string" && !!prompt.trim() && !/^\s*\[mbx(-watch)?\]/.test(prompt);
+const sha = (s) => createHash("sha256").update(s).digest("hex");
+const statePath = (home, sid) => join(home, "hook-state", `prompt-claude-${sha(sid).slice(0, 32)}.json`);
+/** null when there is no file yet. */
+function readState(file) { try {
+    const s = JSON.parse(readFileSync(file, "utf8"));
+    return s && typeof s === "object" ? s : null;
+}
+catch {
+    return null;
+} }
+const list = (raw) => { try {
+    const v = JSON.parse(raw ?? "null");
+    return Array.isArray(v) && v.every(x => typeof x === "string") ? v : undefined;
+}
+catch {
+    return undefined;
+} };
+function writeState(file, state) {
+    mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+    renameSync(tmp, file);
+}
+/** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
+export function runPromptFastPath(opts) {
+    const started = performance.now(), now = opts.now ?? Date.now(), ppid = opts.ppid ?? process.ppid;
+    const budget = () => Math.max(1, Math.min(BUSY_WAIT_MS, Math.floor(opts.deadlineMs * 0.6 - (performance.now() - started))));
+    let input = opts.input;
+    if (!input) {
+        const text = readStdin();
+        primeStdin(text); // the full hook, if it runs, reads the same payload
+        try {
+            input = JSON.parse(text || "{}");
+        }
+        catch {
+            input = {};
+        }
+    }
+    const raw = input.session_id ?? input.sessionId ?? input.thread_id;
+    const sid = typeof raw === "string" && raw.trim() ? raw : undefined;
+    if (!sid || sid.length > 300 || sid !== sid.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(sid) || sid.startsWith("mcp-"))
+        return false;
+    const dbFile = join(opts.home, "mbx.db");
+    let host;
+    try {
+        host = JSON.parse(readFileSync(join(opts.home, "config.json"), "utf8")).host;
+    }
+    catch {
+        return false;
+    }
+    if (typeof host !== "string" || !host)
+        return false;
+    let db;
+    try {
+        db = new DatabaseSync(dbFile, { readOnly: true });
+    }
+    catch {
+        return false;
+    }
+    let agent = "", brief = "", n = 0;
+    let unacked = [];
+    try {
+        db.exec(`PRAGMA busy_timeout=${budget()}`);
+        db.exec("PRAGMA query_only=ON");
+        if (db.prepare("PRAGMA user_version").get().user_version !== FAST_SCHEMA_VERSION)
+            return false;
+        const kv = (k) => db.prepare("SELECT v FROM kv WHERE k=?").get(k)?.v;
+        const rawControl = kv(controlKey("claude", sid));
+        if (!rawControl)
+            return false; // not bound (yet): the full hook binds it
+        const d = JSON.parse(rawControl);
+        if (d.cli !== "claude" || d.session_id !== sid || !d.agent || d.parent_pid !== ppid)
+            return false;
+        const lease = db.prepare("SELECT token,key_fp,cli,session_id,holder_pid,holder_start,released_at FROM identity_leases WHERE name=?").get(d.agent);
+        if (!lease || lease.released_at !== null || lease.key_fp !== d.control_key || lease.cli !== d.cli || lease.session_id !== d.lease_session_id
+            || lease.holder_pid !== d.mcp_pid || lease.holder_start !== d.mcp_start || (d.generation !== sha(String(lease.token))))
+            return false;
+        const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli='claude' AND session_id=?").get(sid);
+        if (!session || typeof session.session_key !== "string" || fingerprint(session.session_key) !== d.control_key || !session.pid)
+            return false;
+        agent = d.agent;
+        const file = statePath(opts.home, sid), saved = readState(file);
+        // The full hook keeps its dedupe markers in the store. A fresh session (no file yet), or one the full hook has run for since, starts from those,
+        // so moving between the two paths neither repeats a notice nor swallows one.
+        let state = saved ?? {};
+        if (!saved || saved.reseed) {
+            const tail = `claude:${sid}:${agent}`;
+            state = { ...state, reseed: undefined, promptseen: list(kv(`promptseen:${tail}`)), readseen: list(kv(`readseen:${tail}`)), brief: kv(`policy-noticed:${tail}`) };
+        }
+        // The first bound prompt of each entry carries the resume notice and records the entry: that is the full hook's job.
+        if (kv(`resume-entry:claude:${session.pid}`) !== `${session.pid_start ?? "?"} ${sid}`) {
+            markFull(file, saved, now, false);
+            return false;
+        }
+        // Work mail read 30+ min ago with no reply is named by the full hook (and throttled there); look again every 10 minutes.
+        const oldRead = db.prepare("SELECT 1 FROM deliveries WHERE agent=? AND state='read' AND updated_at<=? LIMIT 1").get(agent, new Date(now - REMIND_AFTER_MS).toISOString());
+        if (oldRead && now - (state.fullAt ?? 0) > FULL_RECHECK_MS) {
+            markFull(file, saved, now, true);
+            return false;
+        }
+        db.exec(`PRAGMA busy_timeout=${budget()}`);
+        unacked = db.prepare("SELECT msg_id, state FROM deliveries WHERE agent=? AND state <> 'acked' ORDER BY msg_id").all(agent);
+        brief = policyBrief(db, agent, host);
+        n = unacked.filter(r => r.state !== "read").length;
+        // ---- decide (mirrors cli.ts hook(): event "prompt", not a wake prompt) --------------------------------------------------
+        const prompt = typeof input.prompt === "string" ? input.prompt : undefined;
+        const wakePrompt = typeof prompt === "string" && /\[mbx\] \d+ new message\(s\) for /.test(prompt);
+        const lines = [], next = { ...state };
+        const ids = unacked.filter(r => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+        next.promptseen = ids;
+        if (n && !wakePrompt && ids.some(id => !(state.promptseen ?? []).includes(id))) {
+            const newBrief = brief && state.brief !== brief;
+            lines.push(`[mbx] ${n} unread for ${agent}@${host}: mbx_inbox.${newBrief ? brief : ""}`);
+            if (newBrief)
+                next.brief = brief;
+        }
+        if (!wakePrompt) {
+            const readIds = unacked.filter(r => r.state === "read").map(r => r.msg_id);
+            if (JSON.stringify(readIds) !== JSON.stringify(state.readseen ?? [])) {
+                next.readseen = readIds;
+                if (readIds.length)
+                    lines.push(`[mbx] ${readIds.length} read, not acked: mbx_ack each when done.`);
+            }
+        }
+        if (performance.now() - started > opts.deadlineMs * 0.6)
+            return false; // too slow to trust: let the supervisor's deadline decide
+        // ---- answer first, then mark ------------------------------------------------------------------------------------------
+        const text = lines.length ? JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: lines.join("\n") } }) + "\n" : "";
+        if (text)
+            (opts.out ?? ((t) => writeSync(1, t)))(text);
+        if (performance.now() - started > opts.deadlineMs * 0.7)
+            return true; // answered, but no time left to mark: the next prompt repeats at worst
+        if (isHumanPromptText(prompt))
+            next.human = new Date(now).toISOString(); // pending until the zero-wait write below lands
+        try {
+            writeState(file, next);
+        }
+        catch { /* the next prompt repeats the notice */ }
+        bestEffortActivity(opts.home, agent, file, next, now);
+        return true;
+    }
+    finally {
+        try {
+            db.close();
+        }
+        catch { /* closed */ }
+    }
+}
+/** The full hook is about to run for this session: remember that, and that its markers are the current ones. */
+function markFull(file, saved, now, stamp) {
+    if (!saved)
+        return; // no file: the next fast prompt seeds from the store anyway
+    try {
+        writeState(file, { ...saved, reseed: true, ...(stamp ? { fullAt: now } : {}) });
+    }
+    catch { /* advisory */ }
+}
+/** The full hook records the owner's last prompt and the session's activity; this does the same with ONE zero-wait write that
+ *  is simply retried on a later prompt if another process holds the lock. It never blocks and never fails the hook. */
+function bestEffortActivity(home, agent, file, state, now) {
+    const activityDue = now - (state.syncAt ?? 0) >= SYNC_EVERY_MS;
+    if (!state.human && !activityDue)
+        return;
+    let rw;
+    try {
+        rw = new DatabaseSync(join(home, "mbx.db"));
+        rw.exec("PRAGMA busy_timeout=0");
+        const put = rw.prepare("INSERT INTO kv (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v");
+        rw.exec("BEGIN IMMEDIATE");
+        try {
+            if (state.human)
+                put.run(humanPromptKeyOf(agent), state.human);
+            if (activityDue)
+                put.run(activityKeyOf(agent), JSON.stringify({ at: now, shared: false }));
+            rw.exec("COMMIT");
+        }
+        catch (e) {
+            try {
+                rw.exec("ROLLBACK");
+            }
+            catch { /* none open */ }
+            throw e;
+        }
+        delete state.human;
+        if (activityDue)
+            state.syncAt = now;
+        writeState(file, state);
+    }
+    catch { /* locked right now: state keeps `human` and syncAt, so the next prompt tries again */ }
+    finally {
+        try {
+            rw?.close();
+        }
+        catch { /* closed */ }
+    }
+}

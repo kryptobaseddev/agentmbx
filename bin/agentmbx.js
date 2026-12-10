@@ -21,6 +21,13 @@ if (command === "daemon" && !["install", "uninstall"].includes(process.argv[3]) 
     timestampDaemonOutput();
   } catch { /* Advisory logging cannot block the entrypoint. */ }
 }
+// Hooks run on the provider's critical path: supervise them (hard deadline, short store wait, fail open) before loading the CLI.
+if (command === "hook") {
+  try {
+    const { hookEntry } = await import(useDist ? "../dist/hook-entry.js" : "../src/hook-entry.ts");
+    if (await hookEntry(process.argv.slice(2)) === "done") process.exit(process.exitCode ?? 0);
+  } catch { /* the supervisor itself failed: run the hook directly, as before */ }
+}
 try {
   const { main } = await import(useDist ? "../dist/cli.js" : "../src/cli.ts");
   await main();

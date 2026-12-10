@@ -13,7 +13,7 @@ import { parseRelayFingerprint, relayPin, relayPushOutbox, relayPushReceipts, re
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.ts";
 import { SqliteRelayStore } from "./relay-store.ts";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.ts";
-import { daemonReadiness, doctor, failed, formatChecks, processChecks } from "./doctor.ts";
+import { daemonReadiness, doctor, failed, formatChecks, looksBusy, processChecks, storeBusyChecks } from "./doctor.ts";
 import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatus, hudStatusV2, writeHud, type HudStatus } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import { assertUrgent, detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, urgentWarnings, wakeWarnings, WATCHER_INSTRUCTION } from "./mcp.ts";
@@ -407,7 +407,12 @@ async function run(argv: string[]) {
         console.log(done.length ? done.map((p) => `retired phantom mailbox ${p.name}: ${p.messages.length} message(s), received by ${p.name}@${p.hosts.join(", ")}`).join("\n") : "no phantom mailboxes to retire");
       } finally { fixNode.close(); }
     }
-    const checks = await doctor(setupCtx(), defaultHome());
+    let checks: Awaited<ReturnType<typeof doctor>>;
+    try { checks = await doctor(setupCtx(), defaultHome()); }
+    catch (error) { // the store was locked part way through: report that and what we know instead of a stack trace
+      if (!looksBusy(error)) throw error;
+      checks = storeBusyChecks(defaultHome(), error);
+    }
     console.log(formatChecks(checks));
     if (failed(checks)) process.exitCode = 1;
     return;

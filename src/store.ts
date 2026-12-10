@@ -171,6 +171,11 @@ const SCHEMA_COLUMNS = [["sessions", "pid_start"], ["sessions", "task"], ["sessi
   ["project_leads", "grants"], ["project_leads", "grants_sig"]] as const;
 const SCHEMA_OBJECTS = [...SCHEMA.matchAll(/CREATE\s+(?:VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER)\s+IF NOT EXISTS\s+(\w+)/g)].map(match => match[1]);
 const SCHEMA_DEFINITION = createHash("sha256").update(SCHEMA).update(JSON.stringify(SCHEMA_COLUMNS)).digest("hex");
+/** Store wait for a lock held by another process. Hooks run with MBX_BUSY_TIMEOUT_MS=150 (src/hook-entry.ts); everything else keeps 5 s. */
+export function defaultBusyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.MBX_BUSY_TIMEOUT_MS);
+  return Number.isInteger(n) && n >= 0 && n <= 60_000 && env.MBX_BUSY_TIMEOUT_MS !== "" ? n : 5000;
+}
 const opening = new AsyncLocalStorage<{ busyTimeoutMs: number; stores: Store[] }>();
 
 /** Startup can yield and retry contention without blocking the transport or leaking a partly constructed node. */
@@ -235,7 +240,7 @@ export class Store {
     };
     try {
       // Connection-local only: contention can occur even while reading the compatibility marker.
-      this.db.exec(`PRAGMA busy_timeout=${opening.getStore()?.busyTimeoutMs ?? 5000}`);
+      this.db.exec(`PRAGMA busy_timeout=${opening.getStore()?.busyTimeoutMs ?? defaultBusyTimeoutMs()}`);
       // Read the compatibility marker before any schema, journal-mode or permission changes.
       this.assertCurrent();
       assertMigrationAllowed();

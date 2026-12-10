@@ -1,0 +1,97 @@
+// Provider hooks run on the user's critical path: Claude Code waits for UserPromptSubmit and gives up after 10 s, and one
+// Mac can have a hundred agentmbx processes sharing one SQLite store. A hook therefore never waits for the store:
+//
+//   supervisor (the process the provider starts): spawns this same executable as the real hook with a short store wait and
+//     a hard deadline. On a deadline, or a busy-store failure, it exits 0 with no output and appends one line to
+//     hook-skips.log in the AgentMBX home. Anything else the hook said (stdout, stderr, exit code) is passed through.
+//   child (MBX_HOOK_CHILD=1): the real hook. For a bound Claude "prompt" it takes the read-only fast path (prompt-hook.ts).
+//
+// Only node builtins are imported eagerly, so the supervisor costs one small process start.
+import { spawnSync } from "node:child_process";
+import { appendFileSync, mkdirSync, statSync, truncateSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { readStdin, stdinIsTTY } from "./stdin.ts";
+
+/** Hard deadline for the whole hook, per event, in ms. MBX_HOOK_DEADLINE_MS overrides it. The provider's own limit is 10 s. */
+// The Claude prompt fast path answers in ~0.1 s; the cap also has to cover the rare fall-back to the full hook (a resume notice,
+// an unbound session), which needs ~0.4 s on a quiet machine. Both are 5-7x under Claude's 10 s.
+export const HOOK_DEADLINE_MS: Record<string, number> = { prompt: 1500 };
+export const DEFAULT_HOOK_DEADLINE_MS = 3000;
+/** How long one statement may wait for another process's write lock inside a hook. */
+export const HOOK_BUSY_TIMEOUT_MS = 150;
+const BUSY = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
+const LOG_MAX_BYTES = 256 * 1024;
+
+export const hookHome = (env: NodeJS.ProcessEnv = process.env) => env.MBX_HOME || join(homedir(), ".local", "share", "agentmbx");
+
+/** One line per skipped hook, so a skip is never silent. Best effort: logging must not fail a hook. */
+export function logHookSkip(home: string, line: string): void {
+  try {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const file = join(home, "hook-skips.log");
+    try { if (statSync(file).size > LOG_MAX_BYTES) truncateSync(file, 0); } catch { /* no log yet */ }
+    appendFileSync(file, `${new Date().toISOString()} ${line.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`, { mode: 0o600 });
+  } catch { /* advisory */ }
+}
+
+const isSea = (): boolean => { try { return !!(process.getBuiltinModule("node:sea") as { isSea?: () => boolean } | undefined)?.isSea?.(); } catch { return false; } };
+
+export function deadlineFor(event: string | undefined, env: NodeJS.ProcessEnv = process.env): number {
+  const forced = Number(env.MBX_HOOK_DEADLINE_MS);
+  if (Number.isFinite(forced) && forced > 0) return forced;
+  return HOOK_DEADLINE_MS[event ?? ""] ?? DEFAULT_HOOK_DEADLINE_MS;
+}
+
+/** The outcome of running the hook child. Pure so tests can cover the policy without spawning. */
+export function judgeHookResult(r: { status: number | null; signal: string | null; error?: { code?: string } | null; stderr: string }):
+  { action: "pass" } | { action: "skip"; reason: string } {
+  if (r.error?.code === "ETIMEDOUT" || (r.signal && r.status === null)) return { action: "skip", reason: r.error?.code === "ETIMEDOUT" ? "deadline" : `killed by ${r.signal}` };
+  if (r.error) return { action: "skip", reason: `spawn failed: ${(r.error as Error).message ?? r.error.code}` };
+  if (r.status !== 0 && BUSY.test(r.stderr)) return { action: "skip", reason: "store busy" };
+  return { action: "pass" };
+}
+
+/** Run as the supervisor. Exits the process itself when it supervised the hook; returns "full" when it could not. */
+function supervise(args: string[]): "full" {
+  const event = args[1], cliIdx = args.indexOf("--cli"), cli = cliIdx > 0 ? args[cliIdx + 1] : "unknown";
+  const home = hookHome(), deadline = deadlineFor(event), started = performance.now();
+  const tty = stdinIsTTY();
+  const input = tty ? undefined : Buffer.from(readStdin(), "utf8");
+  const childArgs = isSea() ? process.argv.slice(2) : [...process.execArgv, ...process.argv.slice(1)];
+  const r = spawnSync(process.execPath, childArgs, {
+    ...(tty ? { stdio: ["inherit", "pipe", "pipe"] as const } : { input }),
+    timeout: deadline, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024, encoding: "buffer",
+    env: { ...process.env, MBX_HOOK_CHILD: "1", MBX_HOOK_PPID: String(process.ppid), MBX_HOOK_DEADLINE_MS: String(deadline),
+      MBX_BUSY_TIMEOUT_MS: process.env.MBX_BUSY_TIMEOUT_MS ?? String(HOOK_BUSY_TIMEOUT_MS) },
+  });
+  const stderr = r.stderr?.toString("utf8") ?? "";
+  const verdict = judgeHookResult({ status: r.status, signal: r.signal, error: r.error as { code?: string } | null, stderr });
+  const ms = Math.round(performance.now() - started);
+  if (verdict.action === "skip") {
+    logHookSkip(home, `skipped hook ${event ?? "?"} --cli ${cli}: ${verdict.reason} after ${ms} ms (deadline ${deadline} ms, pid ${process.pid})`);
+    process.exit(0);
+  }
+  if (r.stdout?.length) process.stdout.write(r.stdout);
+  if (stderr) process.stderr.write(stderr);
+  process.exit(r.status ?? 0);
+}
+
+/** Entry for `agentmbx hook …`. "done" = handled, the caller exits; "full" = continue into the normal hook code. */
+export async function hookEntry(args: string[]): Promise<"done" | "full"> {
+  if (args.includes("--help") || args.includes("-h")) return "full";
+  if (!process.env.MBX_HOOK_CHILD) return supervise(args);
+  const forced = Number(process.env.MBX_HOOK_PPID);
+  // The provider is the parent the identity checks look for, not the supervisor between it and this process.
+  if (Number.isInteger(forced) && forced > 0) try { Object.defineProperty(process, "ppid", { value: forced, configurable: true }); } catch { /* keep the real parent */ }
+  if (args[1] === "prompt" && args[args.indexOf("--cli") + 1] === "claude" && process.env.MBX_HOOK_FASTPATH !== "0") {
+    try {
+      const { runPromptFastPath } = await import("./prompt-hook.ts");
+      if (runPromptFastPath({ home: hookHome(), deadlineMs: deadlineFor("prompt") })) return "done";
+    } catch (error) {
+      if (BUSY.test(String((error as Error)?.message))) { logHookSkip(hookHome(), `skipped hook prompt --cli claude: store busy (${(error as Error).message})`); return "done"; }
+      /* anything unexpected: the full path below decides */
+    }
+  }
+  return "full";
+}

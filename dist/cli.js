@@ -13,7 +13,7 @@ import { parseRelayFingerprint, relayPin, relayPushOutbox, relayPushReceipts, re
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.js";
 import { SqliteRelayStore } from "./relay-store.js";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
-import { daemonReadiness, doctor, failed, formatChecks, processChecks } from "./doctor.js";
+import { daemonReadiness, doctor, failed, formatChecks, looksBusy, processChecks, storeBusyChecks } from "./doctor.js";
 import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatus, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { assertUrgent, detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, urgentWarnings, wakeWarnings, WATCHER_INSTRUCTION } from "./mcp.js";
@@ -459,7 +459,15 @@ async function run(argv) {
                 fixNode.close();
             }
         }
-        const checks = await doctor(setupCtx(), defaultHome());
+        let checks;
+        try {
+            checks = await doctor(setupCtx(), defaultHome());
+        }
+        catch (error) { // the store was locked part way through: report that and what we know instead of a stack trace
+            if (!looksBusy(error))
+                throw error;
+            checks = storeBusyChecks(defaultHome(), error);
+        }
         console.log(formatChecks(checks));
         if (failed(checks))
             process.exitCode = 1;

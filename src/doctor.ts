@@ -18,6 +18,9 @@ import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.ts";
 import { version } from "./version.ts";
 import { activeLauncher, readLauncherTarget } from "./launcher.ts";
 import { GROK_NO_PUSH, MbxNode, RETRY_HOURS, staleMcpKvCensus } from "./node.ts";
+import { isStoreBusy, withStoreBusyTimeout } from "./store.ts";
+import { spawnSync } from "node:child_process";
+import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.ts";
 import { claudePluginChecks } from "./claude-plugin.ts";
 import { currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired, type CliId, type SetupCtx } from "./setup.ts";
@@ -38,6 +41,44 @@ import { connectorSkewChecks } from "./connector-skew.ts";
 
 export type Level = "ok" | "fail" | "warn" | "info";
 export interface Check { level: Level; label: string; fix?: string }
+
+/** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
+export const DOCTOR_STORE_WAIT_MS = 1500;
+const BUSY_TEXT = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
+export const looksBusy = (error: unknown): boolean => isStoreBusy(error) || BUSY_TEXT.test(String((error as Error | null)?.message ?? error));
+
+/**
+ * What doctor can still say when the store is locked: that it is busy, who might hold it, and how loaded the machine is.
+ * Reads nothing from the database (it is what is locked); every probe is bounded and best effort.
+ */
+export function storeBusyChecks(home: string, error?: unknown): Check[] {
+  const out: Check[] = [{ level: "fail", label: `store busy: ${join(home, "mbx.db")} is locked by another process${error ? ` (${(error as Error).message})` : ""}; the checks that need the store were skipped`,
+    fix: "retry in a few seconds. If it persists: look for a stuck holder below, then restart the sessions that use it" }];
+  const size = (f: string) => { try { return statSync(f).size; } catch { return null; } };
+  const mb = (n: number | null) => n === null ? "none" : `${(n / 1048576).toFixed(1)} MiB`;
+  out.push({ level: "info", label: `store files: mbx.db ${mb(size(join(home, "mbx.db")))}, mbx.db-wal ${mb(size(join(home, "mbx.db-wal")))} (a large WAL means a long reader or writer is blocking checkpoints)` });
+  try { out.push({ level: "info", label: `load average ${loadavg().map(n => n.toFixed(1)).join(" ")}` }); } catch { /* unavailable */ }
+  try {
+    const ps = spawnSync("ps", ["-A", "-o", "pid=,etime=,args="], { encoding: "utf8", timeout: 1500, env: { ...process.env, LC_ALL: "C" } });
+    const counts = new Map<string, number>(), oldest = new Map<string, string>();
+    for (const line of (ps.stdout ?? "").split("\n")) {
+      const m = /^\s*(\d+)\s+(\S+)\s+.*\bagentmbx(?:\.js)?\s+(mcp|watch|hook|daemon|send|doctor)\b/.exec(line);
+      if (!m || Number(m[1]) === process.pid) continue;
+      counts.set(m[3], (counts.get(m[3]) ?? 0) + 1); if (!oldest.has(m[3])) oldest.set(m[3], `pid ${m[1]} up ${m[2]}`);
+    }
+    const total = [...counts.values()].reduce((a, b) => a + b, 0);
+    out.push({ level: total ? "info" : "warn", label: total ? `${total} other agentmbx process(es): ${[...counts].map(([k, v]) => `${v} ${k}`).join(", ")}` : "no other agentmbx process found by ps (the holder may be a non-agentmbx tool, e.g. sqlite3 or a backup)" });
+    const hooks = counts.get("hook") ?? 0;
+    if (hooks > 2) out.push({ level: "warn", label: `${hooks} hook processes are running right now (oldest ${oldest.get("hook")}): hooks pile up when the store is held` });
+  } catch { out.push({ level: "info", label: "process listing unavailable" }); }
+  try {
+    const l = spawnSync("lsof", ["-t", join(home, "mbx.db")], { encoding: "utf8", timeout: 2000 });
+    const pids = (l.stdout ?? "").split("\n").filter(Boolean);
+    if (!l.error && l.status !== null) out.push({ level: "info", label: `${pids.length} process(es) have mbx.db open${pids.length ? ` (pids ${pids.slice(0, 12).join(", ")}${pids.length > 12 ? ", …" : ""})` : ""}` });
+  } catch { /* no lsof */ }
+  try { const log = readFileSync(join(home, "hook-skips.log"), "utf8").trim().split("\n"); out.push({ level: "info", label: `${log.length} skipped hook(s) logged in ${join(home, "hook-skips.log")}; last: ${log.at(-1)}` }); } catch { /* none */ }
+  return out;
+}
 
 export async function kimiDesktopPluginChecks(desktop = kimiDesktop(), readPlugin = readDesktopPlugin): Promise<Check[]> {
   if (!desktop) return [{ level: "info", label: "kimi desktop: app not running; plugin status unverified" }];
@@ -815,9 +856,12 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
   let node: MbxNode | null = null;
   if (!initialized) add("fail", `host not initialized (${mbxHome})`, "agentmbx setup   (or: agentmbx init --host <name>)");
   else {
-    node = new MbxNode(mbxHome);
-    add("ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
-    out.push(await daemonReadiness(node));
+    try { node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => new MbxNode(mbxHome)); }
+    catch (error) { if (!looksBusy(error)) throw error; out.push(...storeBusyChecks(mbxHome, error)); }
+    if (node) {
+      add("ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
+      out.push(await daemonReadiness(node));
+    }
   }
 
   for (const d of detect(ctx)) {
