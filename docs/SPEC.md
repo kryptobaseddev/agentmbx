@@ -233,6 +233,9 @@ metadata|full] [--project <dir>]`), `inbox --as <agent> --owner-grant` and
 mailbox without a lease. They are read-only (nothing is marked read or acked)
 and audited; without a covering grant they exit 6 (`OWNER_GRANT_REQUIRED` or
 `OWNER_GRANT_SCOPE`).
+The grant authorizes a mailbox name, not a caller: any local process or MCP session that names that
+mailbox can read it. A `--project` scope only checks the caller's working directory, so it is advisory, not a
+security boundary. Default ttl is 7 days.
 
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
