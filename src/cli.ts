@@ -142,10 +142,10 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   passphrase from the terminal, or MBX_IDENTITY_PASSPHRASE; a Keychain owner key is not exported
 
 Retention (default off: nothing is deleted until you set it)
-  agentmbx retention [set <days> | off]             the daemon prunes settled mail older than <days> every 6 h
+  agentmbx retention [set <days> | off]             the daemon prunes settled mail older than <days> every 10 min, online (bounded passes)
   agentmbx prune [--older-than <days>] [--dry-run]  delete acked, settled mail older than the window, then VACUUM
-  agentmbx maintenance [--dry-run] [--json]       store size, then trim old audit/wake rows and build hot indexes (online, bounded)
                   never touches unacked mail or mail still held for delivery (outbox, relay); replay reports pruned history as history_pruned
+  agentmbx maintenance [--dry-run] [--json]       store size, then trim old audit/wake rows and build hot indexes (online, bounded)
 
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
   agentmbx owner init [--backend keychain|file]   agentmbx owner show
@@ -1163,7 +1163,7 @@ If the codes differ, do not approve: someone is in the middle.`);
       }
       if (pos.length) die("retention [set <days> | off]");
       const days = configuredRetention(c);
-      return console.log(days ? `retention: ${days} days (the daemon prunes every 6 h)` : "retention off (default): nothing is pruned automatically");
+      return console.log(days ? `retention: ${days} days (the daemon prunes every 10 min, online in bounded passes)` : "retention off (default): nothing is pruned automatically");
     }
     case "maintenance": {
       // Store durability: footprint, then one bounded housekeeping pass (and online retention when configured). Safe

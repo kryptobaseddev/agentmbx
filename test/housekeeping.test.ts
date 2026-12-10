@@ -154,3 +154,88 @@ test("agentmbx maintenance reports, trims and builds indexes; --dry-run changes 
   assert.equal(real.status, 0, real.stderr);
   assert.match(real.stdout, /trimmed audit 120/); assert.match(real.stdout, /wakes 30/); assert.match(real.stdout, /wakes_agent_at \(built\)/); assert.match(real.stdout, /retention off/);
 });
+
+// ---- PR #409 review follow-up: B1 (short busy wait), N1 (kept audit kinds), N3 (tombstone sweep), N4 (holds, cutoff) ----
+
+test("B1: with the default 5 s busy timeout, a pass behind another writer returns busy in well under 500 ms and restores the timeout", (t) => {
+  const f = fixture(t);
+  f.seed([[200, 40 * DAY]], [[50, 3 * DAY]]);
+  const timeoutOf = () => Number((f.db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout);
+  assert.equal(timeoutOf(), 5000, "the store's default");
+  const holder = new DatabaseSync(join(f.home, "mbx.db"));
+  t.after(() => { try { holder.exec("ROLLBACK"); } catch { /* done */ } holder.close(); });
+  holder.exec("BEGIN IMMEDIATE");
+  const hk0 = performance.now(); const h = housekeep(f.node.store);
+  const hkMs = performance.now() - hk0;
+  const pb0 = performance.now(); const p = pruneBatched(f.node.store, 30);
+  const pbMs = performance.now() - pb0;
+  assert.equal(h.busy, true); assert.equal(h.more, true);
+  assert.ok(hkMs < 500, "housekeep took " + hkMs.toFixed(0) + " ms");
+  assert.equal(p.busy, true);
+  assert.ok(pbMs < 500, "pruneBatched took " + pbMs.toFixed(0) + " ms");
+  assert.equal(timeoutOf(), 5000, "the connection's own busy timeout is restored");
+  holder.exec("ROLLBACK");
+  assert.equal(housekeep(f.node.store).audit.deleted, 200);
+});
+
+test("N1: audit kinds read by rename backfill, receipts and the policy view survive the trim; telemetry is trimmed", (t) => {
+  const f = fixture(t);
+  const old = iso(60 * DAY);
+  const keep = ["agent.renamed", "peer_action", "yolo_allow", "policy.sync", "owner.grant", "principal.owner_adopted"];
+  const trim = ["wake", "wake.attempt", "provenance.exposure_observed", "codex.queue.cleanup_failed", "catchup.advance"];
+  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,NULL)"); for (const e of [...keep, ...trim]) a.run(old, e); });
+  const dry = housekeep(f.node.store, { dryRun: true });
+  assert.equal(dry.audit.eligible, trim.length, "the dry run counts only trimmable rows");
+  const r = housekeep(f.node.store);
+  assert.equal(r.audit.deleted, trim.length);
+  const left = (f.db.prepare("SELECT event FROM audit WHERE at = ? ORDER BY event").all(old) as { event: string }[]).map(x => x.event).sort();
+  assert.deepEqual(left, [...keep].sort());
+});
+
+test("N3: the tombstone sweep takes no write transaction when nothing is eligible", (t) => {
+  const m = mail(t);
+  const id = m.send("recent"); m.ack(id); m.age(id, 2);
+  m.db.exec("CREATE TEMP TABLE writes (n INTEGER); CREATE TEMP TRIGGER main_writes AFTER INSERT ON messages BEGIN INSERT INTO writes VALUES (1); END;");
+  // Count writer-slot acquisitions by the data version seen from another connection.
+  const other = new DatabaseSync(join(m.home, "mbx.db")); t.after(() => other.close());
+  const dv = () => Number((other.prepare("PRAGMA data_version").get() as { data_version: number }).data_version);
+  const before = dv();
+  const r = pruneBatched(m.node.store, 30);
+  assert.equal(r.messages, 0);
+  assert.equal(dv(), before, "no commit on the store when neither tombstones nor mail are eligible");
+  // With an old tombstone to forget, the sweep does write.
+  m.db.prepare("INSERT INTO pruned_ids (id, pruned_at) VALUES ('ancient', ?)").run(iso(40 * DAY));
+  const b2 = dv();
+  pruneBatched(m.node.store, 30);
+  assert.notEqual(dv(), b2);
+  assert.equal(m.n("SELECT count(*) n FROM pruned_ids WHERE id='ancient'"), 0);
+});
+
+test("N4: online retention keeps mail held by the outbox or an unsettled relay row, and keeps mail exactly at the cutoff", (t) => {
+  const m = mail(t);
+  const now = Date.now();
+  const held = m.send("outbox"); m.ack(held); m.age(held, 40);
+  m.db.prepare("INSERT INTO outbox (msg_id, host, attempts, next_at, created_at) VALUES (?, 'beta', 0, ?, ?)").run(held, iso(0), iso(40 * DAY));
+  const relay = m.send("relay"); m.ack(relay); m.age(relay, 40);
+  m.db.prepare("INSERT INTO relay_sent (msg_id, host, relay, target_pubkey, epoch, seq, accept, sig, queued_at, accepted_at, deadline_at, state) VALUES (?, 'beta', 'r', 'pk', 'e', 1, 'a', 's', ?, ?, ?, 'relay-accepted')")
+    .run(relay, iso(40 * DAY), iso(40 * DAY), iso(0));
+  const settledRelay = m.send("relaysettled"); m.ack(settledRelay); m.age(settledRelay, 40);
+  m.db.prepare("INSERT INTO relay_sent (msg_id, host, relay, target_pubkey, epoch, seq, accept, sig, queued_at, accepted_at, deadline_at, state) VALUES (?, 'beta', 'r', 'pk', 'e', 2, 'a', 's', ?, ?, ?, 'settled')")
+    .run(settledRelay, iso(40 * DAY), iso(40 * DAY), iso(0));
+  const edge = m.send("edge"); m.ack(edge);
+  const cutoff = new Date(now - 30 * DAY).toISOString();
+  m.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(cutoff, edge);
+  m.db.prepare("UPDATE deliveries SET updated_at=? WHERE msg_id=?").run(cutoff, edge);
+  const older = m.send("older"); m.ack(older);
+  const justBefore = new Date(now - 30 * DAY - 1000).toISOString();
+  m.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(justBefore, older);
+  m.db.prepare("UPDATE deliveries SET updated_at=? WHERE msg_id=?").run(justBefore, older);
+  const r = pruneBatched(m.node.store, 30, { now });
+  const left = new Set((m.db.prepare("SELECT id FROM messages").all() as { id: string }[]).map(x => x.id));
+  assert.ok(left.has(held), "outbox hold");
+  assert.ok(left.has(relay), "unsettled relay hold");
+  assert.ok(!left.has(settledRelay), "a settled relay row does not hold mail");
+  assert.ok(left.has(edge), "received exactly at the cutoff is kept (< cutoff only)");
+  assert.ok(!left.has(older), "received just before the cutoff is pruned");
+  assert.equal(r.messages, 2);
+});

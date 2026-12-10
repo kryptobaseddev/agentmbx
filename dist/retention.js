@@ -1,4 +1,5 @@
 import { isStoreBusy } from "./store.js";
+import { HOUSEKEEPING_DEFAULTS, withBusyTimeout } from "./housekeeping.js";
 export const MAX_RETENTION_DAYS = 36_500;
 /** Pruned message ids are remembered this long (T167): the relay keeps an item 14 days and its dedup row 7 more, and a
  *  sender re-pushes until its own deadline (14 days + 1), so a restored relay can hand back mail up to 21 days after it
@@ -73,16 +74,23 @@ export function prune(store, days, o = {}) {
  *  a store with 80k settled messages holds the writer slot for seconds and starves every hook and send behind it.
  *  No VACUUM: new mail reuses freed pages (agentmbx prune, run by hand, VACUUMs). */
 export function pruneBatched(store, days, o = {}) {
+    return withBusyTimeout(store.db, o.busyTimeoutMs ?? HOUSEKEEPING_DEFAULTS.busyTimeoutMs, () => pruneBatchedPass(store, days, o));
+}
+function pruneBatchedPass(store, days, o) {
     const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? Date.now, started = clock();
     const cutoff = new Date(now - older_than_days * 86_400_000).toISOString(), db = store.db;
     const batch = Math.max(1, o.batchRows ?? 500), budget = o.budgetMs ?? 2000;
     const r = { older_than_days, cutoff, messages: 0, batches: 0, busy: false, more: false, elapsed_ms: 0 };
     try {
-        store.tx(() => {
-            const keep = new Date(now - PRUNED_ID_KEEP_DAYS * 86_400_000).toISOString();
-            db.prepare("DELETE FROM pruned_ids WHERE pruned_at < ?").run(keep);
-            db.prepare("INSERT OR IGNORE INTO pruned_ids (id, pruned_at) SELECT message_id, MIN(pruned_at) FROM mailbox_pruned WHERE pruned_at >= ? GROUP BY message_id").run(keep);
-        });
+        // The tombstone sweep takes the writer slot only when it has something to change (N3): read first.
+        const keep = new Date(now - PRUNED_ID_KEEP_DAYS * 86_400_000).toISOString();
+        const sweep = store.readTx(() => db.prepare("SELECT 1 FROM pruned_ids WHERE pruned_at < ? LIMIT 1").get(keep) !== undefined
+            || db.prepare("SELECT 1 FROM mailbox_pruned mp WHERE mp.pruned_at >= ? AND NOT EXISTS (SELECT 1 FROM pruned_ids p WHERE p.id = mp.message_id) LIMIT 1").get(keep) !== undefined);
+        if (sweep)
+            store.tx(() => {
+                db.prepare("DELETE FROM pruned_ids WHERE pruned_at < ?").run(keep);
+                db.prepare("INSERT OR IGNORE INTO pruned_ids (id, pruned_at) SELECT message_id, MIN(pruned_at) FROM mailbox_pruned WHERE pruned_at >= ? GROUP BY message_id").run(keep);
+            });
         for (;;) {
             if (clock() - started >= budget) {
                 r.more = true;
