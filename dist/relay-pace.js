@@ -9,8 +9,34 @@ const bounded = (v, lo, hi) => {
 };
 /** Per daemon process, per store and relay URL (module-level, like the tick itself). */
 const paces = new Map();
+/**
+ * The pace is also kept in kv (relay-pace:<relay>: last pass, idle count, 429 hold), so a restarted or crash-looping daemon
+ * still honours the poll floor and a Retry-After instead of running a pass at once. The in-memory copy wins while the process lives.
+ */
+const paceKey = (relay) => 'relay-pace:' + relay;
+function loadPace(node, relay) {
+    const fresh = { last: -Infinity, idle: 0, retryAfter: 0 };
+    const raw = node.store.get(paceKey(relay));
+    if (!raw)
+        return fresh;
+    try {
+        const v = JSON.parse(raw);
+        return { last: typeof v.last === 'number' ? v.last : -Infinity, idle: typeof v.idle === 'number' ? v.idle : 0, retryAfter: typeof v.retryAfter === 'number' ? v.retryAfter : 0 };
+    }
+    catch {
+        return fresh;
+    }
+}
+function savePace(node, relay, p) {
+    const v = JSON.stringify({ last: Number.isFinite(p.last) ? p.last : null, idle: p.idle, retryAfter: p.retryAfter });
+    try {
+        if (node.store.get(paceKey(relay)) !== v)
+            node.store.set(paceKey(relay), v);
+    }
+    catch { /* pacing must never fail a tick */ }
+}
 const paceOf = (node, relay) => { const k = `${node.home}\n${relay}`; let p = paces.get(k); if (!p)
-    paces.set(k, p = { last: -Infinity, idle: 0, retryAfter: 0 }); return p; };
+    paces.set(k, p = loadPace(node, relay)); return p; };
 export const _resetRelayPaceForTests = () => paces.clear();
 /** The relay's advertised floor as relayOpen stored it (0 when it advertises none). */
 export function advertisedMinPoll(node, relay) {
@@ -33,6 +59,9 @@ export function relayPollMs(node, relay, env = process.env) {
     return Math.max(own, advertisedMinPoll(node, relay));
 }
 const idleFactor = (env = process.env) => bounded(env.MBX_RELAY_IDLE_FACTOR, 1, 64) ?? DEFAULT_RELAY_IDLE_FACTOR;
+/** Absolute ceiling on the idle interval (MBX_RELAY_IDLE_MAX_MS, default 60 s). The poll floor itself is never exceeded by this cap. */
+export const DEFAULT_RELAY_IDLE_MAX_MS = 60_000;
+const idleMax = (env = process.env) => bounded(env.MBX_RELAY_IDLE_MAX_MS, 500, 24 * MAX_POLL_MS) ?? DEFAULT_RELAY_IDLE_MAX_MS;
 /** Outbound rows the relay should take now (the same selection relayPushOutbox / relayPushReceipts make). */
 export function relayWorkDue(node, now = Date.now()) {
     const at = iso(now);
@@ -42,7 +71,7 @@ export function relayWorkDue(node, now = Date.now()) {
 export function relayDue(node, relay, now = Date.now(), env = process.env) {
     const p = paceOf(node, relay);
     const base = relayPollMs(node, relay, env);
-    const interval = Math.min(base * 2 ** p.idle, base * idleFactor(env));
+    const interval = Math.min(base * 2 ** p.idle, base * idleFactor(env), Math.max(base, idleMax(env)));
     if (now < p.retryAfter)
         return { due: false, why: "retry-after", interval_ms: interval, next_at: p.retryAfter };
     if (p.last === -Infinity)
@@ -91,5 +120,6 @@ export async function relayTick(node, relay, o = {}) {
         p.retryAfter = now + limited;
     // Idle backoff only for a pass that reached a v2 relay and found nothing; work, errors and v1 keep the base interval.
     p.idle = route.mode === "v2" && moved === 0 ? (first ? 0 : Math.min(p.idle + 1, 16)) : 0;
+    savePace(node, relay, p);
     return { ran: true, due, mode: route.mode, ...(route.mode === "skip" ? { why: route.why } : {}), moved };
 }
