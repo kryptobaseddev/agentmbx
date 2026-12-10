@@ -237,7 +237,7 @@ export function requeueWatchReported(node, now = Date.now()) {
             continue; // the watcher chain re-reports delivered mail itself
         if (wakeMutedUntil(node, mailbox, now))
             continue; // no hint and no notice until the mute ends; stays marked
-        if (node.store.db.prepare("SELECT count(*) n FROM wakes WHERE agent=? AND at>?").get(mailbox, since).n)
+        if (node.store.db.prepare("SELECT EXISTS(SELECT 1 FROM wakes WHERE agent=? AND at>?) n").get(mailbox, since).n)
             continue; // the brake paces the requeue
         const delivery = node.store.db.prepare("SELECT state, note FROM deliveries WHERE msg_id=? AND agent=?");
         const requeued = [];
