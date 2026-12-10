@@ -36,7 +36,8 @@ import { leadHistory } from "./lead-record.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
-import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeWakePolicy } from "./policy.js";
+import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
+import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
 import { explainWake, formatWakeExplanation } from "./wake-explain.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
@@ -97,7 +98,9 @@ Messages
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
-  agentmbx inbox --as <agent> [--all] [--json] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>      agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
+  agentmbx inbox --as <agent> [--all] [--json] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
+  agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
+  agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
   agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status
   agentmbx read|thread <id> --mode metadata|quarantine [--cli <provider> --session <id>]
@@ -167,6 +170,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
+  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let these mailboxes be read without a lease (read-only)
   agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
@@ -194,8 +198,9 @@ Env: MBX_HOME (default ~/.local/share/agentmbx), MBX_AGENT (agent name for mcp/h
      MBX_UPDATE_URL (release download base), MBX_NO_UPDATE_CHECK (daemon skips its daily update check),
      MBX_STOP_DIGEST (1, on, or true: Stop continues only for request, task, decision, and alert; set it in the harness's hook environment)`;
 const die = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
+/** TBD-READ: 6 = no owner inbox-read grant covers this lease-free read (OWNER_GRANT_REQUIRED), or it is metadata-only (OWNER_GRANT_SCOPE). */
 /** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
-const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, WAIT_TIMEOUT: 7 };
+const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6, WAIT_TIMEOUT: 7 };
 // T313: every CLI with a statusline adapter. Session files are namespaced by these names, so a
 // statusline can never read another CLI's snapshot.
 const STATUSLINE_CLIS = ["claude", "codex", "kimi", "opencode", "grok", "copilot", "cursor", "gemini", "agy"];
@@ -441,7 +446,7 @@ async function run(argv) {
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
             cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-            backend: { type: "string" }, "no-owner": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
+            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -955,6 +960,32 @@ async function run(argv) {
     }
     if (cmd === "watch")
         return watch(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") });
+    if (["inbox", "read", "ack", "thread", "search"].includes(cmd) && o["owner-grant"]) {
+        // TBD-READ: a lease-free, read-only view under the owner's signed inbox-read grant. Default behaviour (no flag) is unchanged.
+        if (cmd !== "inbox" && cmd !== "read")
+            die("--owner-grant is for inbox and read only (it never acks, replies or marks mail read)");
+        if (str("cli") || str("session"))
+            die("--owner-grant reads without a lease: drop --cli/--session (or read through your session's lease instead)");
+        const agent = str("as") ?? die("--owner-grant needs --as <mailbox>: the grant names the mailbox, not a session");
+        const mode = str("mode");
+        if (mode !== undefined && (cmd !== "read" || !INBOX_READ_MODES.includes(mode)))
+            die("with --owner-grant, --mode metadata|full is for read only");
+        try {
+            if (cmd === "inbox") {
+                const out = ownerGrantInbox(node, { agent, cwd: process.cwd(), via: "cli", all: !!o.all, needsReply: !!o["needs-reply"], from: str("from"), limit: str("limit") ? Number(str("limit")) : undefined });
+                if (o.json)
+                    return console.log(JSON.stringify(out, null, 2));
+                process.stderr.write(`owner grant ${out.owner_grant.id} (${out.owner_grant.mode}): read-only, nothing is marked read\n`);
+                for (const m of out.messages)
+                    console.log(`${m.id}  ${m.ts.slice(0, 16)}  ${m.from}  ${m.kind}${m.needs_reply ? " needs-reply" : ""}  ${m.state}  ${m.subject !== undefined ? JSON.stringify(m.subject) : `${m.body_bytes} B`}`);
+                return;
+            }
+            return console.log(JSON.stringify(ownerGrantRead(node, { agent, id: pos[0] ?? die("read <id>"), cwd: process.cwd(), via: "cli", mode: mode })));
+        }
+        finally {
+            node.close();
+        }
+    }
     if (["inbox", "read", "ack", "thread", "search"].includes(cmd)) {
         const mode = str("mode") ?? "full";
         if (!["full", "metadata", "quarantine"].includes(mode) || (str("mode") && !["read", "thread"].includes(cmd)))
@@ -2011,6 +2042,21 @@ async function policy(node, pos, str, o) {
             await notifyDesktop({ subtitle: "YOLO policy active", body: `${policySummary(rec)}. Revoke: agentmbx policy revoke --all` });
         return;
     }
+    if (sub === "inbox-read") {
+        // TBD-READ: one owner signature lets the named mailboxes be read without an identity lease (inbox/read --owner-grant, mbx_owner_inbox).
+        const agents = list(pos[1] ?? die("policy inbox-read <agent[,agent]> [--mode metadata|full]"));
+        const projects = (o.project ?? []).map((d) => { try {
+            return realpathSync(resolve(d));
+        }
+        catch {
+            return die(`--project ${d}: no such directory`);
+        } });
+        const rec = makeInboxReadGrant({ agents, hosts: str("host") ? list(str("host")) : [node.host], projects, mode: (str("mode") ?? "metadata"),
+            ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : undefined, ownerPub: ownerPub() });
+        await publish(rec);
+        console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nRead with: agentmbx inbox --as ${agents[0]} --owner-grant (revoke: agentmbx policy revoke ${rec.id.slice(-6)})`);
+        return;
+    }
     if (sub === "wake") {
         // TBD-WAKE: wake-only, set once: named senders may wake these recipients (any provider CLI), within a per-sender rate.
         const agents = list(pos[1] ?? die("policy wake <recipient[,recipient]> --from-agents <a,b> [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h]"));
@@ -2039,7 +2085,7 @@ async function policy(node, pos, str, o) {
         const old = candidates[0].rec;
         const rec = makePolicy({ level: old.level, classes: old.classes, agents: old.to.agents, hosts: old.to.hosts, from: old.from.hosts, fromAgents: old.from.agents,
             projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : old.exp === null ? null : undefined, ownerPub: ownerPub(),
-            ...(old.cap === "wake" ? { cap: "wake", unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : {}) }); // a wake policy renews as one
+            ...(old.cap === "wake" ? { cap: "wake", unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : old.cap === "inbox-read" ? { cap: "inbox-read", readMode: old.read_mode } : {}) }); // a capability record renews as the same capability
         await publish(rec);
         await publish(makeRevocation(old.id, ownerPub()));
         return console.log(`renewed as ${rec.id}, ${rec.exp === null ? "never expires" : `expires ${rec.exp}`}`);
@@ -2065,7 +2111,7 @@ async function policy(node, pos, str, o) {
             return console.log("no active policies: agents answer each other but ask before acting (set one with: agentmbx policy set <agents> collaborate)");
         return rows.forEach((p) => console.log(`${p.id}${p.revoked ? " (revoked)" : ""}  ${policySummary(p)}  ${p.exp === null ? "never expires" : `expires ${p.exp.slice(0, 16)}Z`}`));
     }
-    die("policy set | wake | list | renew <id> | revoke <id>|--all");
+    die("policy set | wake | inbox-read | list | renew <id> | revoke <id>|--all");
 }
 // ---- hooks -----------------------------------------------------------------------------------
 /** One independently signed grant must cover the requested class and session project (POLICY.md §5). */
