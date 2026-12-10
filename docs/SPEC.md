@@ -227,6 +227,13 @@ its message and idempotency key in one transaction, so retrying with the same
 `MBX_SLOW_TX_MS` (default 1000; `off` disables) are logged to stderr and to
 `<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms).
 
+With an owner-signed inbox-read grant (`policy inbox-read <agents> [--mode
+metadata|full] [--project <dir>]`), `inbox --as <agent> --owner-grant` and
+`read <id> --as <agent> --owner-grant` (and MCP `mbx_owner_inbox`) read that
+mailbox without a lease. They are read-only (nothing is marked read or acked)
+and audited; without a covering grant they exit 6 (`OWNER_GRANT_REQUIRED` or
+`OWNER_GRANT_SCOPE`).
+
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
 `identity bindings`, `identity migrate-basename`, and `statusline suggest`
@@ -272,6 +279,7 @@ advisory hints, not permissions or promises of zero state changes.
 | `mbx_handoff` | `action:read` by default, or `save`; optional `note`, `task_refs`, `msg_refs` | Fresh context plus one saved note. Runtime note limit is 4000 characters; retains the newest 20 distinct refs of each kind, reports dropped refs, expires after 30 days |
 | `mbx_project` | Optional `cursor`, `limit:20` (1–100), `project` (must be this session's folder) | Project ledger; own message bodies only, except the owner-designated project lead can read all project bodies |
 | `mbx_forward` | Required `id` and local recipient `to` | Project lead re-delivery; audited, with original-sender policy retained |
+| `mbx_owner_inbox` | Required `agent`; optional `id`, `mode:metadata\|full`, `all`, `limit` (1–500) | Lease-free, read-only view under an owner-signed inbox-read grant; never marks read or acks; audited; refused with `OWNER_GRANT_REQUIRED` without a grant |
 
 Kind values are `message`, `request`, `reply`, `status`, `decision`, `alert`,
 and `task`. Set `origin:"external"` when relaying outside content. A successful
