@@ -443,7 +443,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/identity-status.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "identity listing" },
   "src/loop-detector.ts": { max: 1, category: "per message", why: "the recipient list of one message" },
   "src/mcp.ts": { max: 4, category: "by name (the caller's own mailbox)", why: "handoff counts and the channel loop for the caller's agent; the idle-tick pre-check reads only the caller's own names and the slots readableSlots() returned inside its own read lease" },
-  "src/node.ts": { max: 14, category: "by name (the caller's own mailbox)", why: "inbox/ack/canSee/search and the writers; the project sections, mark-read and ack read only slots readableSlots() returns inside the holder's own lease" },
+  "src/node.ts": { max: 15, category: "by name (the caller's own mailbox)", why: "inbox/ack/canSee/search and the writers; TBD-WAKE's per-sender wake rate counts one sender's deliveries to the named recipient; the project sections, mark-read and ack read only slots readableSlots() returns inside the holder's own lease" },
   "src/prompt-hook.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "the Claude prompt fast path: the bound agent's own unacked deliveries and read-for-30-min check (d.agent=?); counts and ids only" },
   "src/probe.ts": { max: 1, category: "per message", why: "one message and one target" },
   "src/project-ledger.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "members' deliveries, plus the caller-aware exclusion of project-mailbox mail before LIMIT (asserted over MCP in project-mailbox-mcp.test.ts)" },
@@ -456,6 +456,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/stranded.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "established-name gated; a slot is recognised, not claimed" },
   "src/sync-daemon.ts": { max: 2, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "cloud read model" },
   "src/unanswered.ts": { max: 4, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T765: the 2 h sweep lists agents with notSlot(); the auto-ack writer, the per-agent unanswered query and the alert note update work on one named mailbox or one message" },
+  "src/wake-explain.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "TBD-WAKE: doctor wake lists recent mail for the one named recipient (d.agent=?); lists no mailbox names" },
   "src/wake.ts": { max: 8, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "the dispatcher keys a slot row to the project's current lead (T557) and operates on the row's own mailbox; reconcile works per (message, mailbox) pair; T679 keepCodexNotice reads one row by (msg_id, agent) to decide whether an owned Codex queue notice is still due; T667 noteWatchReported/requeueWatchReported read and requeue one row by (msg_id, agent), never enumerate names" },
 };
 

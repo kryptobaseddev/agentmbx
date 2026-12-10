@@ -205,6 +205,26 @@ lifetime), and its lease-free sends carry `meta.relay_lease` while
 enrolment → pinned relay → lease → session signature treats the sender as verified
 for owner policy. Older receivers ignore the field.
 
+`policy wake <recipients> --from-agents <a,b>|* [--from-hosts …] [--unverified]
+[--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching
+mail may wake the recipient on any provider within the per-sender rate, and
+grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
+decision read-only.
+
+Same owner wakes by default (TBD-WAKE). With no wake policy, a sender may wake
+the recipient when it is under this host's owner on verifiable evidence: this
+host itself, when it holds an owner key; or an approved peer that delivered the
+message verified and whose pinned owner key is this host's owner key (relay
+lease `owner_fp` is the third path once relay leases merge). A sender's local
+lease is never the evidence. The wake is a signal only: no mail is copied
+between stores and the message's action policy stays `ask`. Order: owner
+authority, relay depth, malformed, owner-signed deny (`policy wake … --deny`,
+`effect: "deny"`; `--from-agents '*' --from-hosts '*'` opts out), owner
+policy level, wake policy (its own rate wins), same owner within
+`MBX_SAME_OWNER_WAKE_RATE` (default 60 per sender per hour), else denied with
+the reason. A foreign-owner or owner-less peer stays on ask.
+`MBX_SAME_OWNER_WAKE=off` turns the default off on one host.
+
 A one-shot CLI command whose store stays locked by another process past
 `MBX_BUSY_DEADLINE_MS` (default 30000 ms, retried with jittered backoff; each
 wait is bounded by `MBX_BUSY_TIMEOUT_MS`, default 5000) exits 5 with code
@@ -214,6 +234,13 @@ its message and idempotency key in one transaction, so retrying with the same
 `--idempotency-key` never sends twice. Write transactions that hold the lock for
 `MBX_SLOW_TX_MS` (default 1000; `off` disables) are logged to stderr and to
 `<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms).
+
+With an owner-signed inbox-read grant (`policy inbox-read <agents> [--mode
+metadata|full] [--project <dir>]`), `inbox --as <agent> --owner-grant` and
+`read <id> --as <agent> --owner-grant` (and MCP `mbx_owner_inbox`) read that
+mailbox without a lease. They are read-only (nothing is marked read or acked)
+and audited; without a covering grant they exit 6 (`OWNER_GRANT_REQUIRED` or
+`OWNER_GRANT_SCOPE`).
 
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,
@@ -260,6 +287,7 @@ advisory hints, not permissions or promises of zero state changes.
 | `mbx_handoff` | `action:read` by default, or `save`; optional `note`, `task_refs`, `msg_refs` | Fresh context plus one saved note. Runtime note limit is 4000 characters; retains the newest 20 distinct refs of each kind, reports dropped refs, expires after 30 days |
 | `mbx_project` | Optional `cursor`, `limit:20` (1–100), `project` (must be this session's folder) | Project ledger; own message bodies only, except the owner-designated project lead can read all project bodies |
 | `mbx_forward` | Required `id` and local recipient `to` | Project lead re-delivery; audited, with original-sender policy retained |
+| `mbx_owner_inbox` | Required `agent`; optional `id`, `mode:metadata\|full`, `all`, `limit` (1–500) | Lease-free, read-only view under an owner-signed inbox-read grant; never marks read or acks; audited; refused with `OWNER_GRANT_REQUIRED` without a grant |
 
 Kind values are `message`, `request`, `reply`, `status`, `decision`, `alert`,
 and `task`. Set `origin:"external"` when relaying outside content. A successful

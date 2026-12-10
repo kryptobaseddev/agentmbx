@@ -36,9 +36,11 @@ import { leadHistory } from "./lead-record.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS, type SendProvenanceScope } from "./node.ts";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { sessionStartLeadAudit } from "./lead-grants.ts";
+import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
 import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
-  type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
+  makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
+import { explainWake, formatWakeExplanation } from "./wake-explain.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
@@ -84,6 +86,7 @@ Start here
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
                   init this host, install the daemon, wire every detected agent CLI (MCP + hooks + skill), create the owner key
   agentmbx doctor [--fix] [--processes]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix)
+  agentmbx doctor wake <recipient> [--from <sender>[@host]] [--json]   why mail from that sender would or would not wake the recipient (read-only)
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
@@ -103,7 +106,9 @@ Messages
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
-  agentmbx inbox --as <agent> [--all] [--json] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>      agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
+  agentmbx inbox --as <agent> [--all] [--json] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
+  agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
+  agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
   agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status
   agentmbx read|thread <id> --mode metadata|quarantine [--cli <provider> --session <id>]
@@ -173,6 +178,10 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
+  agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let these mailboxes be read without a lease (read-only)
+  agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
+  agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
+           Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
   agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
@@ -199,8 +208,9 @@ Env: MBX_HOME (default ~/.local/share/agentmbx), MBX_AGENT (agent name for mcp/h
 
 const die = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 
+/** TBD-READ: 6 = no owner inbox-read grant covers this lease-free read (OWNER_GRANT_REQUIRED), or it is metadata-only (OWNER_GRANT_SCOPE). */
 /** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
-const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, WAIT_TIMEOUT: 7 } as const;
+const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6, WAIT_TIMEOUT: 7 } as const;
 // T313: every CLI with a statusline adapter. Session files are namespaced by these names, so a
 // statusline can never read another CLI's snapshot.
 const STATUSLINE_CLIS = ["claude", "codex", "kimi", "opencode", "grok", "copilot", "cursor", "gemini", "agy"] as const;
@@ -401,7 +411,7 @@ async function run(argv: string[]) {
     ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
     cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
     compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-    backend: { type: "string" }, "no-owner": { type: "boolean" }, did: { type: "string" }, classes: { type: "string" },
+    backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
     project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
     "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -424,6 +434,18 @@ async function run(argv: string[]) {
   if (cmd === "update") { process.exitCode = await updateCommand({ check: !!o.check, yes: !!o.yes }); return; }
   if (cmd === "setup") return setup(o, str);
   if (cmd === "doctor") {
+    if (pos[0] === "wake") {
+      // TBD-WAKE: read-only explanation of one recipient's wake authority and wake path.
+      const recipient = pos[1] ?? die("doctor wake <recipient> [--from <sender>[@host]] [--json]");
+      if (!NAME_RE.test(recipient)) die(`"${recipient}" is not a mailbox name`);
+      const from = str("from");
+      if (from !== undefined && !NAME_RE.test(from.split("@")[0])) die(`--from "${from}" is not a sender name`);
+      const wn = new MbxNode();
+      try {
+        const x = explainWake(wn, recipient, from);
+        return console.log(o.json ? JSON.stringify(x, null, 2) : formatWakeExplanation(x));
+      } finally { wn.close(); }
+    }
     if (o.processes) {
       if (o.fix) return die("doctor --processes is read-only; omit --fix");
       return console.log(formatChecks(processChecks(defaultHome())));
@@ -786,6 +808,24 @@ async function run(argv: string[]) {
 
   if (cmd === "watch") return watch(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") });
 
+  if (["inbox", "read", "ack", "thread", "search"].includes(cmd) && o["owner-grant"]) {
+    // TBD-READ: a lease-free, read-only view under the owner's signed inbox-read grant. Default behaviour (no flag) is unchanged.
+    if (cmd !== "inbox" && cmd !== "read") die("--owner-grant is for inbox and read only (it never acks, replies or marks mail read)");
+    if (str("cli") || str("session")) die("--owner-grant reads without a lease: drop --cli/--session (or read through your session's lease instead)");
+    const agent = str("as") ?? die("--owner-grant needs --as <mailbox>: the grant names the mailbox, not a session");
+    const mode = str("mode");
+    if (mode !== undefined && (cmd !== "read" || !(INBOX_READ_MODES as readonly string[]).includes(mode))) die("with --owner-grant, --mode metadata|full is for read only");
+    try {
+      if (cmd === "inbox") {
+        const out = ownerGrantInbox(node, { agent, cwd: process.cwd(), via: "cli", all: !!o.all, needsReply: !!o["needs-reply"], from: str("from"), limit: str("limit") ? Number(str("limit")) : undefined });
+        if (o.json) return console.log(JSON.stringify(out, null, 2));
+        process.stderr.write(`owner grant ${out.owner_grant.id} (${out.owner_grant.mode}): read-only, nothing is marked read\n`);
+        for (const m of out.messages) console.log(`${m.id}  ${m.ts.slice(0, 16)}  ${m.from}  ${m.kind}${m.needs_reply ? " needs-reply" : ""}  ${m.state}  ${m.subject !== undefined ? JSON.stringify(m.subject) : `${m.body_bytes} B`}`);
+        return;
+      }
+      return console.log(JSON.stringify(ownerGrantRead(node, { agent, id: pos[0] ?? die("read <id>"), cwd: process.cwd(), via: "cli", mode: mode as InboxReadMode | undefined })));
+    } finally { node.close(); }
+  }
   if (["inbox", "read", "ack", "thread", "search"].includes(cmd)) {
     const mode = str("mode") ?? "full";
     if (!["full", "metadata", "quarantine"].includes(mode) || (str("mode") && !["read", "thread"].includes(cmd))) die("--mode full|metadata|quarantine is for read/thread only");
@@ -1099,7 +1139,7 @@ version ${version()} (${installKind()})`);
       const stored = storedPolicies(node.store.db);
       if (stored.invalid.length) console.error(`warning: ${stored.invalid.length} invalid stored policies ignored`);
       const all = stored.valid.filter(p => p.currentOwner && !p.revoked && policyUnexpired(p.rec.exp)).map(p => p.rec);
-      console.log(all.length ? `policies ${all.length}: ${all.map((p) => `${p.level === "yolo" ? "YOLO" : p.level}(${p.to.agents.join(",")} ${p.exp === null ? "never expires" : `until ${p.exp.slice(0, 16)}Z`})`).join(" ")}` : "policies none (agents ask before acting on each other's requests)");
+      console.log(all.length ? `policies ${all.length}: ${all.map((p) => `${p.cap ?? (p.level === "yolo" ? "YOLO" : p.level)}(${p.to.agents.join(",")} ${p.exp === null ? "never expires" : `until ${p.exp.slice(0, 16)}Z`})`).join(" ")}` : "policies none (agents ask before acting on each other's requests)");
       if (all.some((p) => p.level === "yolo")) console.log("!!! YOLO is active: those agents approve their own permission prompts. Kill switch: agentmbx policy revoke --all");
       return;
     }
@@ -1675,13 +1715,39 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     if (level === "yolo") await notifyDesktop({ subtitle: "YOLO policy active", body: `${policySummary(rec)}. Revoke: agentmbx policy revoke --all` });
     return;
   }
+  if (sub === "inbox-read") {
+    // TBD-READ: one owner signature lets the named mailboxes be read without an identity lease (inbox/read --owner-grant, mbx_owner_inbox).
+    const agents = list(pos[1] ?? die("policy inbox-read <agent[,agent]> [--mode metadata|full]"));
+    const projects = ((o.project as string[] | undefined) ?? []).map((d) => { try { return realpathSync(resolve(d)); } catch { return die(`--project ${d}: no such directory`); } });
+    const rec = makeInboxReadGrant({ agents, hosts: str("host") ? list(str("host")!) : [node.host], projects, mode: (str("mode") ?? "metadata") as InboxReadMode,
+      ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : undefined, ownerPub: ownerPub() });
+    await publish(rec);
+    console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nRead with: agentmbx inbox --as ${agents[0]} --owner-grant (revoke: agentmbx policy revoke ${rec.id.slice(-6)})`);
+    return;
+  }
+  if (sub === "wake") {
+    // TBD-WAKE: wake-only, set once: named senders may wake these recipients (any provider CLI), within a per-sender rate.
+    const agents = list(pos[1] ?? die("policy wake <recipient[,recipient]> --from-agents <a,b> [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h]"));
+    const fromAgents = list(str("from-agents") ?? die("policy wake needs --from-agents <a,b> (or '*' for every verified sender)"));
+    const rateSpec = str("rate") ?? "12/1h";
+    const rm = /^(\d+)\/(\d+)(m|h|d)$/.exec(rateSpec.trim()) ?? die(`--rate "${rateSpec}": use <count>/<window>, e.g. 12/1h or 3/10m`);
+    const rate = { per_sender: Number(rm[1]), window_s: Number(rm[2]) * { m: 60, h: 3600, d: 86_400 }[rm[3] as "m" | "h" | "d"] };
+    const projects = ((o.project as string[] | undefined) ?? []).map((d) => { try { return realpathSync(resolve(d)); } catch { return die(`--project ${d}: no such directory`); } });
+    const rec = makeWakePolicy({ agents, hosts: str("host") ? list(str("host")!) : [node.host], fromAgents, fromHosts: str("from-hosts") ? list(str("from-hosts")!) : ["local"],
+      unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : undefined, ownerPub: ownerPub(), deny: !!o.deny });
+    const warn = rec.unverified ? "\n!!! Unverified senders: any local process using these names can wake the recipients (never act on their content; it stays ask)." : "";
+    await publish(rec, warn);
+    console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nCheck it with: agentmbx doctor wake ${agents[0]} --from ${fromAgents[0]}`);
+    return;
+  }
   if (sub === "renew") {
     const id = pos[1] ?? die("policy renew <id> [--ttl 30d|never]");
     const candidates = storedPolicies(node.store.db).valid.filter(p => p.currentOwner && !p.revoked && p.rec.id.endsWith(id));
     if (candidates.length !== 1) die(`expected one valid owner policy for ${id}, found ${candidates.length}`);
     const old = candidates[0].rec;
     const rec = makePolicy({ level: old.level, classes: old.classes, agents: old.to.agents, hosts: old.to.hosts, from: old.from.hosts, fromAgents: old.from.agents,
-      projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : old.exp === null ? null : undefined, ownerPub: ownerPub() });
+      projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : old.exp === null ? null : undefined, ownerPub: ownerPub(),
+      ...(old.cap === "wake" ? { cap: "wake" as const, unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : old.cap === "inbox-read" ? { cap: "inbox-read" as const, readMode: old.read_mode } : {}) }); // a capability record renews as the same capability
     await publish(rec);
     await publish(makeRevocation(old.id, ownerPub()));
     return console.log(`renewed as ${rec.id}, ${rec.exp === null ? "never expires" : `expires ${rec.exp}`}`);
@@ -1703,7 +1769,7 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     if (!rows.length) return console.log("no active policies: agents answer each other but ask before acting (set one with: agentmbx policy set <agents> collaborate)");
     return rows.forEach((p) => console.log(`${p.id}${p.revoked ? " (revoked)" : ""}  ${policySummary(p)}  ${p.exp === null ? "never expires" : `expires ${p.exp.slice(0, 16)}Z`}`));
   }
-  die("policy set | list | renew <id> | revoke <id>|--all");
+  die("policy set | wake | inbox-read | list | renew <id> | revoke <id>|--all");
 }
 
 // ---- hooks -----------------------------------------------------------------------------------

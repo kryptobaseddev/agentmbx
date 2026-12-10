@@ -13,7 +13,7 @@ import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-ro
 import { CAPS, capsNeeded, attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
-import { CLASSES, effectivePolicy, policyLine } from "./policy.js";
+import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
@@ -1482,10 +1482,7 @@ export class MbxNode {
     }
     /** The owner policy that applies to `agent` acting on this message (computed now: expiry/revocation count). */
     policyFor(m, agent) {
-        const [fromAgent, fromHost] = m.from_addr.split("@");
-        const envelope = JSON.parse(m.envelope);
-        const keys = (m.origin === "local" && fromHost === this.host) || (m.origin === fromHost && m.trust === "verified") ? this.hostKeys(fromHost) : [];
-        const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
+        const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
         const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
         // H2: the session signature covers the pre-sealing form; a sealed copy is checked with its opened body
         const lease = senderVerified && envelope.meta?.sender_verification !== "leased" ? this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost, Date.parse(m.received_at)) : null;
@@ -1501,6 +1498,14 @@ export class MbxNode {
             eff.notes.push("relay-lease-caps: the sender's relay lease lacks " + missing.join(", ") + "; treated as unverified (ask)");
         return eff;
     }
+    /** The sender's claimed address and whether this host can verify the envelope's host signature for it. */
+    senderEvidence(m) {
+        const [fromAgent, fromHost] = m.from_addr.split("@");
+        const envelope = JSON.parse(m.envelope);
+        const keys = (m.origin === "local" && fromHost === this.host) || (m.origin === fromHost && m.trust === "verified") ? this.hostKeys(fromHost) : [];
+        const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
+        return { fromAgent, fromHost, envelope, senderVerified };
+    }
     /** H2: verify a relay-issued identity lease on an envelope against this host's pins: the owner key here or the one pinned
      *  for the sending host, and every relay key this host pinned (relay set --key / first use). */
     relayLeaseCheck(envelope, fromHost, receivedAtMs) {
@@ -1510,6 +1515,99 @@ export class MbxNode {
         const owner_pubs = [...new Set([this.ownerPub, peerOwner].filter((k) => !!k))];
         const relay_pubs = this.store.db.prepare("SELECT v FROM kv WHERE k LIKE 'relay-key:%'").all().map((r) => r.v);
         return checkRelayLease(envelope, { owner_pubs, relay_pubs }, receivedAtMs);
+    }
+    /**
+     * TBD-WAKE (owner direction 2026-12-10): may this message wake `agent`, and exactly why (or why not). Wake is a signal only:
+     * it never copies or moves mail (the message is already in this store), and it grants no authority. In order:
+     *  1. verified owner authority on the message: wake;
+     *  2. relay depth over MAX_HOP: no wake;
+     *  3. an owner-signed wake deny (deny list, or opt-out with from "*"): no wake;
+     *  4. an owner policy or lead grant above ask: wake;
+     *  5. an owner-signed wake-only policy for this sender, within its rate: wake;
+     *  6. SAME OWNER BY DEFAULT: the sending host is this host, or a paired host whose pinned owner key is this host's owner
+     *     (own or adopted), and the envelope's host signature verifies: wake within the default per-sender rate. A local
+     *     identity lease is not required (it proves the session, not the owner); cross-host, relay and cross-project mail all count;
+     *  7. otherwise (foreign owner, no owner key to compare, unverifiable host): ask.
+     */
+    wakeDecision(m, agent) {
+        if (this.authorityFor(m)?.ok === true)
+            return { allowed: true, via: "owner-authority", reason: "the message carries verified owner authority" };
+        const p = this.policyFor(m, agent);
+        if (p.depthSuppressed)
+            return { allowed: false, via: null, reason: depthExceededNote(p.hop ?? 0, "ask") };
+        const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
+        if (checkShape(envelope))
+            return { allowed: false, via: null, reason: "the stored message is malformed" };
+        const deny = wakeDenyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost });
+        if (deny)
+            return { allowed: false, via: null, policy: deny, reason: `owner wake deny ${deny} stops ${fromAgent}@${fromHost} from waking ${agent}; it is seen on the next prompt` };
+        if (p.level !== "ask")
+            return { allowed: true, via: p.lead && !p.ids.length ? "lead-grant" : "policy", reason: `owner policy ${p.level}${p.lead && !p.ids.length ? " (project lead grant)" : ""} lets this sender wake ${agent}`, ...(p.ids.length ? { policy: p.ids[0] } : {}) };
+        const unverified = envelope.meta.sender_verification !== "leased" || !senderVerified;
+        const w = wakePolicyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified });
+        if (w.ok) {
+            const rate = this.wakeRateUse(m, agent, w.rate);
+            if (rate.used > rate.limit)
+                return { allowed: false, via: null, policy: w.id, rate,
+                    reason: `wake policy ${w.id} admits ${fromAgent}@${fromHost}, but this is message ${rate.used} from it in ${rate.window_s} s and the policy's rate limit is ${rate.limit}; it is seen on the next prompt` };
+            return { allowed: true, via: "wake-policy", policy: w.id, rate,
+                reason: `owner wake policy ${w.id} lets ${fromAgent}@${fromHost}${w.unverifiedSender ? " (unverified sender, opted in)" : ""} wake ${agent} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); it grants no other authority` };
+        }
+        // B1 (review of #413): the same-owner default is bounded by relay depth like the wake-policy path (src/policy.ts wakePolicyFor).
+        const hop = Math.max(0, envelope.meta.hop ?? 0);
+        if (hop > MAX_HOP)
+            return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it" };
+        const same = this.sameOwner(fromHost, { hostSigned: senderVerified, origin: m.origin, trust: m.trust });
+        if (same.ok) {
+            const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
+            if (rate.used > rate.limit)
+                return { allowed: false, via: null, rate,
+                    reason: `same owner (${same.evidence}), but this is message ${rate.used} from ${fromAgent}@${fromHost} in ${rate.window_s} s and the same-owner rate limit is ${rate.limit}; it is seen on the next prompt` };
+            return { allowed: true, via: "same-owner", evidence: same.evidence, rate,
+                reason: `same owner by default (${same.evidence}): ${fromAgent}@${fromHost}${unverified ? " (no identity lease needed)" : ""} may wake ${agent} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); a signal only, it grants no other authority` };
+        }
+        const hint = `; the owner can allow it: agentmbx policy wake ${agent} --from-agents ${fromAgent}${fromHost !== this.host ? ` --from-hosts ${fromHost}` : ""}${unverified ? " --unverified" : ""}`;
+        return { allowed: false, via: null, reason: `not the same owner (${same.reason}), and no owner policy, lead grant or wake policy lets ${fromAgent}@${fromHost} wake ${agent}${hint}` };
+    }
+    /** Messages from this sender delivered to `agent` within the window, up to and including this one. */
+    wakeRateUse(m, agent, r) {
+        const until = m.received_at, since = new Date(Date.parse(until) - r.window_s * 1000).toISOString();
+        const used = this.store.db.prepare(`SELECT count(*) c FROM messages m JOIN deliveries d ON d.msg_id=m.id
+      WHERE d.agent=? AND m.from_addr=? AND m.received_at>? AND (m.received_at<? OR (m.received_at=? AND m.id<=?))`)
+            .get(agent, m.from_addr, since, until, until, m.id).c;
+        return { used, limit: r.per_sender, window_s: r.window_s };
+    }
+    /**
+     * TBD-WAKE: is `fromHost` under this host's owner, on verifiable evidence? This host itself (one machine, one owner), or an
+     * approved peer whose pinned owner key is this host's owner key or the owner it adopted. With message evidence, the
+     * envelope's host signature must verify and remote mail must have arrived verified from that host (LAN or relay).
+     * Relay-issued agent leases (feat/relay-leases) add a third path: lease.owner_fp equal to one of these owner keys.
+     */
+    sameOwner(fromHost, msg) {
+        if (msg && !msg.hostSigned)
+            return { ok: false, reason: `the envelope's host signature from ${fromHost} does not verify here` };
+        // A host-local rollback that needs no owner ceremony; it can only remove wakes, never add one.
+        if (/^(0|off|false|no)$/i.test(process.env.MBX_SAME_OWNER_WAKE ?? ""))
+            return { ok: false, reason: "MBX_SAME_OWNER_WAKE is off on this host" };
+        // Evidence is the owner key, never a sender's local lease: a host with no owner key has no owner to share.
+        const mine = [...new Set([...(this.ownerPub ? [this.ownerPub] : []), ...ownerKeys(this.store.db)])];
+        if (!mine.length)
+            return { ok: false, reason: "this host has no owner key to compare (run 'agentmbx owner init', or 'agentmbx owner adopt <host>')" };
+        if (fromHost === this.host) {
+            if (msg && msg.origin !== "local")
+                return { ok: false, reason: "a message naming this host did not originate here" };
+            return { ok: true, evidence: `same host ${this.host} under owner ${fingerprint(mine[0])}` };
+        }
+        const peer = this.approvedPeer(fromHost);
+        if (!peer)
+            return { ok: false, reason: `${fromHost} is not a paired host` };
+        if (msg && (msg.origin !== fromHost || msg.trust !== "verified"))
+            return { ok: false, reason: `the message did not arrive verified from ${fromHost}` };
+        if (!peer.owner_pubkey)
+            return { ok: false, reason: `paired host ${fromHost} has no owner key` };
+        if (!mine.includes(peer.owner_pubkey))
+            return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+        return { ok: true, evidence: `paired host ${fromHost} under owner ${fingerprint(peer.owner_pubkey)}` };
     }
     /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */
     thread(thread, agent) {
