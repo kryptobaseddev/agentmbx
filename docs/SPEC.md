@@ -197,6 +197,14 @@ handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI comm
 One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
 `receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`. Receipt tokens are issued only by the CLI `send`; MCP `mbx_send` never issues one, and an MCP duplicate answer (`duplicate: true`) carries no token.
 
+Remote agents (box, other clouds) can prove their name with a relay-issued
+identity lease. The owner enrols the agent's key (`owner enrol-agent`), the agent
+renews short leases (`agent-lease renew`, or the daemon does it at 2/3 of the
+lifetime), and its lease-free sends carry `meta.relay_lease` while
+`sender_verification` stays `unverified`. A receiver that verifies owner →
+enrolment → pinned relay → lease → session signature treats the sender as verified
+for owner policy. Older receivers ignore the field.
+
 `policy wake <recipients> --from-agents <a,b>|* [--from-hosts …] [--unverified]
 [--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching
 mail may wake the recipient on any provider within the per-sender rate, and
