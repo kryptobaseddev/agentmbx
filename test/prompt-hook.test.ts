@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,8 +13,8 @@ import { Store, SCHEMA_VERSION, defaultBusyTimeoutMs } from "../src/store.ts";
 import { identityControlKey } from "../src/identity-control.ts";
 import { activityKey } from "../src/identity-availability.ts";
 import { humanPromptKey, isHumanPrompt } from "../src/wake.ts";
-import { DEFAULT_HOOK_DEADLINE_MS, HOOK_BUSY_TIMEOUT_MS, HOOK_DEADLINE_MS, deadlineFor, judgeHookResult } from "../src/hook-entry.ts";
-import { FAST_SCHEMA_VERSION, activityKeyOf, controlKey, humanPromptKeyOf, isHumanPromptText } from "../src/prompt-hook.ts";
+import { DEFAULT_HOOK_DEADLINE_MS, HOOK_BUSY_TIMEOUT_MS, HOOK_DEADLINE_MS, completeHookOutput, deadlineFor, judgeHookResult, logHookSkip } from "../src/hook-entry.ts";
+import { STATE_MAX_AGE_MS, pruneHookState, FAST_SCHEMA_VERSION, activityKeyOf, controlKey, humanPromptKeyOf, isHumanPromptText } from "../src/prompt-hook.ts";
 import { storeBusyChecks } from "../src/doctor.ts";
 
 // ---- the pieces the fast path mirrors must not drift -------------------------------------------------------------------------
@@ -197,4 +197,84 @@ test("storeBusyChecks is self-contained (needs no database)", () => {
     assert.equal(checks[0].level, "fail"); assert.match(checks[0].label, /store busy/);
     assert.ok(checks.some(c => /skipped hook\(s\) logged/.test(c.label)));
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+
+// ---- review follow-ups (PR #408): N1 and the cheap nits ----------------------------------------------------------------------------
+test("completeHookOutput forwards only a whole answer", () => {
+  const line = JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "x" } }) + "\n";
+  assert.equal(completeHookOutput(line), line);
+  assert.equal(completeHookOutput(Buffer.from(line)), line);
+  assert.equal(completeHookOutput(line.slice(0, -8)), undefined, "a torn write is never forwarded");
+  assert.equal(completeHookOutput(line.trimEnd()), undefined, "no trailing newline: not complete");
+  assert.equal(completeHookOutput(line + "garbage\n"), undefined);
+  assert.equal(completeHookOutput(""), undefined); assert.equal(completeHookOutput(null), undefined); assert.equal(completeHookOutput("5\n"), undefined);
+});
+
+test("N1: a child that printed its notice and then stalls is killed, but the notice is still delivered (never lost)", async t => {
+  const { run, send, skipLog } = await session(t);
+  assert.equal(run().status, 0); // one-time entry through the full hook
+  send();
+  // The fast path prints the notice, then stalls for 8 s before it can mark it: the supervisor kills it at its 2.5 s deadline.
+  const r = run("prompt", { MBX_TEST_STALL_AFTER_PRINT_MS: "8000", MBX_HOOK_DEADLINE_MS: "2500" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /1 unread for builder@alpha: mbx_inbox/, "the answer that was already printed is forwarded, not thrown away");
+  assert.ok(r.ms < 6000, `took ${r.ms} ms: the stall must have been cut off at the deadline`);
+  assert.match(skipLog(), /answered, then deadline .*its output was forwarded/);
+  // It was not marked as told (the kill came first), so it is told again at worst, never lost.
+  assert.match(run().stdout, /1 unread/);
+  assert.equal(run().stdout, "", "and once marked it is not repeated");
+});
+
+test("a child truly blocked inside SQLite is cut off at the deadline: exit 0, no output, one skip line", async t => {
+  const { run, hold, skipLog } = await session(t);
+  assert.equal(run().status, 0);
+  const lock = await hold();
+  // The full hook with a 60 s store wait sits inside sqlite's busy handler (a synchronous call no timer can interrupt).
+  const r = run("prompt", { MBX_HOOK_FASTPATH: "0", MBX_BUSY_TIMEOUT_MS: "60000", MBX_HOOK_DEADLINE_MS: "1200" }, {}, "claude", "blocked-session");
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, "");
+  assert.ok(r.ms < 4500, `took ${r.ms} ms`);
+  assert.match(skipLog(), /skipped hook prompt --cli claude: deadline/);
+  await lock.release();
+});
+
+test("idle MCP tick: an idle channel-mode server stays responsive while another process holds the write lock (it takes no writer slot)", async t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-idle-tick-"));
+  const client = new Client({ name: "idle-tick", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"],
+    env: { ...process.env, MBX_HOME: home, MBX_AGENT: "idler", MBX_CLI: "claude", MBX_CHANNEL: "1", AGENTMBX_DEV: "1" } as Record<string, string> }));
+  const code = "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN IMMEDIATE');console.log('held');setTimeout(()=>process.exit(0),6000);";
+  let holder: ChildProcess | undefined;
+  t.after(async () => { holder?.kill(); await client.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  await client.callTool({ name: "mbx_whoami", arguments: {} });
+  await new Promise(r => setTimeout(r, 1500)); // settle: startup writes are done
+  holder = spawn(process.execPath, ["-e", code, join(home, "mbx.db")], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise<void>(r => holder!.stdout!.once("data", () => r()));
+  await new Promise(r => setTimeout(r, 1800)); // longer than one 1.5 s channel tick: before the fix the tick sat in BEGIN IMMEDIATE (5 s wait), blocking the whole server
+  const t0 = performance.now();
+  await client.ping();
+  const ms = performance.now() - t0;
+  assert.ok(ms < 1500, `the idle server answered a ping in ${ms} ms`);
+});
+
+test("hook-skips.log rotates to .1 at its cap instead of truncating to nothing", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-skiplog-")); t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, "hook-skips.log"), "old line\n".repeat(40_000)); // > 256 KiB
+  logHookSkip(home, "fresh line");
+  assert.match(readFileSync(join(home, "hook-skips.log"), "utf8"), /^\S+ fresh line\n$/);
+  assert.match(readFileSync(join(home, "hook-skips.log.1"), "utf8"), /^old line/, "the history is kept");
+});
+
+test("hook-state pruning removes only our own stale files", t => {
+  const dir = mkdtempSync(join(tmpdir(), "mbx-prune-")); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const old = new Date(Date.now() - STATE_MAX_AGE_MS - 3600_000), mine = join(dir, "prompt-claude-" + "a".repeat(32) + ".json"), fresh = join(dir, "prompt-claude-" + "b".repeat(32) + ".json"), other = join(dir, "notes.txt");
+  for (const f of [mine, fresh, other]) writeFileSync(f, "{}");
+  utimesSync(mine, old, old); utimesSync(other, old, old);
+  assert.equal(pruneHookState(dir), 1);
+  assert.ok(!existsSync(mine)); assert.ok(existsSync(fresh)); assert.ok(existsSync(other), "never touches files that are not ours");
+});
+
+test("MBX_BUSY_TIMEOUT_MS is not honoured by the daemon or MCP server (hooks and one-shot CLI only)", () => {
+  const src = readFileSync(resolve("src/cli.ts"), "utf8");
+  assert.match(src, /cmd === "mcp" \|\| cmd === "daemon" \|\| cmd === "watch"\) delete process\.env\.MBX_BUSY_TIMEOUT_MS/);
 });

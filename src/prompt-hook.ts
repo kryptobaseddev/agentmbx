@@ -12,7 +12,7 @@
 // repeated once. Anything this path cannot decide exactly (session not bound yet, a resume notice or an unanswered-mail
 // reminder due, an unexpected schema) returns false and the full hook runs, still under the supervisor's deadline.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, fingerprint } from "./crypto.ts";
@@ -39,8 +39,23 @@ const statePath = (home: string, sid: string) => join(home, "hook-state", `promp
 /** null when there is no file yet. */
 function readState(file: string): State | null { try { const s = JSON.parse(readFileSync(file, "utf8")); return s && typeof s === "object" ? s : null; } catch { return null; } }
 const list = (raw: string | undefined): string[] | undefined => { try { const v = JSON.parse(raw ?? "null"); return Array.isArray(v) && v.every(x => typeof x === "string") ? v : undefined; } catch { return undefined; } };
+/** State files of sessions that have not prompted for this long are dead weight (a session id is never reused after it ends). */
+export const STATE_MAX_AGE_MS = 14 * 24 * 3600_000;
+/** Bounded, best effort: runs only when a session creates its file, removes old files, and never throws. */
+export function pruneHookState(dir: string, now = Date.now(), maxFiles = 200): number {
+  let removed = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (removed >= maxFiles) break;
+      if (!/^prompt-claude-[0-9a-f]+\.json(\.\d+\.tmp)?$/.test(name)) continue; // never touch anything that is not ours
+      try { if (now - statSync(join(dir, name)).mtimeMs > STATE_MAX_AGE_MS) { rmSync(join(dir, name), { force: true }); removed++; } } catch { /* raced */ }
+    }
+  } catch { /* no directory yet */ }
+  return removed;
+}
 function writeState(file: string, state: State): void {
   mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
+  if (!existsSync(file)) pruneHookState(join(file, ".."));
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmp, file);
@@ -122,6 +137,8 @@ export function runPromptFastPath(opts: FastOptions): boolean {
     // ---- answer first, then mark ------------------------------------------------------------------------------------------
     const text = lines.length ? JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: lines.join("\n") } }) + "\n" : "";
     if (text) (opts.out ?? ((t: string) => writeSync(1, t)))(text);
+    // Test seam (development builds only): a child that has answered and then stalls, to prove the supervisor still delivers the answer.
+    if (process.env.AGENTMBX_DEV && Number(process.env.MBX_TEST_STALL_AFTER_PRINT_MS) > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.MBX_TEST_STALL_AFTER_PRINT_MS));
     if (performance.now() - started > opts.deadlineMs * 0.7) return true; // answered, but no time left to mark: the next prompt repeats at worst
     if (isHumanPromptText(prompt)) next.human = new Date(now).toISOString(); // pending until the zero-wait write below lands
     try { writeState(file, next); } catch { /* the next prompt repeats the notice */ }

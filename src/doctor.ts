@@ -828,8 +828,9 @@ function interpreterDrift(ctx: SetupCtx, cli: CliId): Check | null {
   return { level: "warn", label: `${cli}: hooks use node ${[...nodes].join(", ")}; this process is ${here}` };
 }
 
-export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeoutMs?: number } = {}): Promise<Check[]> {
-  const out: Check[] = [];
+/** `into`: the caller's own list, filled as doctor goes, so that if the store locks part way through the checks already made are not lost (cli.ts). */
+export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeoutMs?: number; into?: Check[] } = {}): Promise<Check[]> {
+  const out: Check[] = opts.into ?? [];
   const add = (level: Level, label: string, fix?: string) => out.push({ level, label, fix });
   add("info", `agentmbx ${VERSION} (node ${process.versions.node})`);
   out.push(mcpOrphanCheck(mbxHome));
