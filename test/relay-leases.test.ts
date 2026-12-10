@@ -10,10 +10,11 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { MbxNode } from "../src/node.ts";
 import { canonical, generateKeyPair, signData, verifyData, type KeyPair } from "../src/crypto.ts";
-import { checkShape, type Envelope } from "../src/envelope.ts";
+import { acceptSigned, makePolicy } from "../src/policy.ts";
+import { checkShape, signEnvelope, type Envelope } from "../src/envelope.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { flushOutbox, startServer } from "../src/http.ts";
-import { agentKeyInit, checkRelayLease, currentLease, makeEnrolment, renewDueLeases, renewLease, saveLease, storedLease, verifyLeaseChain, type RelayIdentityLease, type StoredLease } from "../src/relay-lease.ts";
+import { agentKeyInit, attachRelayLease, checkRelayLease, currentLease, makeEnrolment, renewDueLeases, renewLease, saveLease, storedLease, verifyLeaseChain, type RelayIdentityLease, type StoredLease } from "../src/relay-lease.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 const CLI = resolve("bin/agentmbx.js");
@@ -189,4 +190,47 @@ test("H2 AC6 the daemon hook renews a stored lease at 2/3 of its lifetime, once 
   await renewDueLeases(home, pin, t0 + 540_000, f);
   assert.match(storedLease(home, "vida-dev")!.stopped ?? "", /revoked/);
   assert.equal((await renewDueLeases(home, pin, t0 + 700_000, f)).failed.length + calls - before, 2, "stopped: no more calls");
+});
+
+test("review #418 B2 a backdated ts cannot revive an expired relay lease", async (t) => {
+  const { mac, box, install, deliver, owner, relayKey, enr } = await world(t);
+  const s = install();
+  const id = await deliver("dated");
+  const m = mac.n.message(id)!;
+  const e = { ...(JSON.parse(m.envelope) as Envelope), body: m.body };
+  const pins = { owner_pubs: [owner.publicKey], relay_pubs: [mac.n.store.get("relay-key:" + RELAY)!] };
+  assert.equal(checkRelayLease(e, pins, Date.parse(m.received_at)).ok, true, "honest message, current lease");
+  // a lease that expired 1 h ago, carried by a message the sender dated inside that lease's window (1.5 h ago)
+  const old = mintLease(relayKey, enr, s.session.publicKey, { iat: Date.now() - 2 * 3600_000, ttlS: 3600 });
+  const backdatedAt = new Date(Date.now() - 1.5 * 3600_000).toISOString();
+  let forged = { ...e, ts: backdatedAt } as Envelope;
+  forged = attachRelayLease(forged, { ...s, lease: old.lease, lease_sig: old.sig });
+  forged = signEnvelope(forged, "box", box.n.key.publicKey, box.n.key.privateKey);
+  const atSend = checkRelayLease(forged, pins, Date.parse(backdatedAt));
+  assert.equal(atSend.ok, false, "judged at receipt = now: " + JSON.stringify(atSend));
+  const live = checkRelayLease(forged, pins);
+  assert.equal(live.ok, false, "live check uses now: " + JSON.stringify(live));
+  assert.match((live as { reason: string }).reason, /more than 5 min from when it was received/);
+});
+
+test("review #418 B1 a relay lease only stands in for a local lease within its caps", async (t) => {
+  const { mac, box, owner, relayKey } = await world(t);
+  const agentPub = agentKeyInit(box.home, "vida-dev").publicKey;
+  const rec = makeEnrolment({ project: "vida", ownerPub: owner.publicKey, agent: "vida-dev", host: "box", agentPub, caps: ["inbox.read"], days: 30, maxLeaseS: 900 });
+  const enr = { rec, sig: signData(owner.privateKey, canonical(rec)) };
+  const session = generateKeyPair();
+  const ml = mintLease(relayKey, enr, session.publicKey);
+  saveLease(box.home, "vida-dev", { relay: RELAY, enrolment: enr, lease: ml.lease, lease_sig: ml.sig, session, renewed_at: new Date().toISOString() });
+  const pol = makePolicy({ level: "collaborate", agents: ["vida-lead"], hosts: ["mac"], from: ["*"], ownerPub: owner.publicKey });
+  assert.equal(acceptSigned(mac.n.store.db, { rec: pol, sig: signData(owner.privateKey, canonical(pol)) }, "mac"), null);
+  const send = async (kind: "request" | "message") => {
+    const sent = box.n.send({ from: "vida-dev", to: ["vida-lead@mac"], subject: "s", body: "b", kind, unverifiedSender: true });
+    assert.deepEqual(await flushOutbox(box.n), { sent: 1, failed: 0 });
+    return mac.n.policyFor(mac.n.message(sent.envelope.id)!, "vida-lead");
+  };
+  const req = await send("request");
+  assert.equal(req.level, "ask", JSON.stringify(req.notes));
+  assert.ok(req.notes.some((x) => /relay-lease-caps: the sender's relay lease lacks task.assign/.test(x)), JSON.stringify(req.notes));
+  const msg = await send("message");
+  assert.equal(msg.level, "collaborate", "a plain message needs no cap: " + JSON.stringify(msg.notes));
 });

@@ -11,7 +11,7 @@ import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sh
 import { generateEncKeyPair, openBody } from "./body-encryption.ts";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys, type RetiredKeys, type SignedRotation } from "./key-rotation.ts";
 import {
-  attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope,
+  CAPS, capsNeeded, attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope,
   createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, type ProvenanceSources, type Draft, type AuthorityCheck, type Envelope, type Grant,
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
@@ -1294,18 +1294,24 @@ export class MbxNode {
     const senderVerified = envelope.from === m.from_addr && envelope.sig?.host === fromHost && keys.some((k) => verifyEnvelope(envelope, k));
     const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
     // H2: the session signature covers the pre-sealing form; a sealed copy is checked with its opened body
-    const relayLeased = senderVerified && envelope.meta?.sender_verification !== "leased" && this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost).ok;
-    return effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, relayLeased, lead });
+    const lease = senderVerified && envelope.meta?.sender_verification !== "leased" ? this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost, Date.parse(m.received_at)) : null;
+    // B1 (review of #418): a relay lease only stands in for a local lease within its caps. Same rule as a Grant v2
+    // (checkAuthority): capsNeeded(e) must be a subset of the lease caps. Plain message/status/reply need no cap.
+    const missing = lease?.ok ? capsNeeded(envelope).filter((c) => (CAPS as readonly string[]).includes(c) && !lease.caps.includes(c)) : [];
+    const relayLeased = !!lease?.ok && missing.length === 0;
+    const eff = effectivePolicy(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified, relayLeased, lead });
+    if (lease?.ok && missing.length) eff.notes.push("relay-lease-caps: the sender's relay lease lacks " + missing.join(", ") + "; treated as unverified (ask)");
+    return eff;
   }
 
   /** H2: verify a relay-issued identity lease on an envelope against this host's pins: the owner key here or the one pinned
    *  for the sending host, and every relay key this host pinned (relay set --key / first use). */
-  relayLeaseCheck(envelope: Envelope, fromHost: string): RelayLeaseCheck {
+  relayLeaseCheck(envelope: Envelope, fromHost: string, receivedAtMs?: number): RelayLeaseCheck {
     if (!(envelope.meta as { relay_lease?: unknown })?.relay_lease) return { ok: false, reason: "no relay lease" };
     const peerOwner = (this.store.db.prepare("SELECT owner_pubkey FROM peers WHERE host=?").get(fromHost) as { owner_pubkey: string | null } | undefined)?.owner_pubkey ?? null;
     const owner_pubs = [...new Set([this.ownerPub, peerOwner].filter((k): k is string => !!k))];
     const relay_pubs = (this.store.db.prepare("SELECT v FROM kv WHERE k LIKE 'relay-key:%'").all() as { v: string }[]).map((r) => r.v);
-    return checkRelayLease(envelope, { owner_pubs, relay_pubs });
+    return checkRelayLease(envelope, { owner_pubs, relay_pubs }, receivedAtMs);
   }
 
   /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */

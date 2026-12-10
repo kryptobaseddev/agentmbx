@@ -7,6 +7,7 @@
   - `agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]` and `owner revoke-agent --relay <url> <enrolment id>` sign through `ownerSignCanonical` (Touch ID or passphrase) and POST `/v2/agents/enrol` or `/v2/agents/revoke`.
   - `agentmbx agent-lease renew|show --as <name> [--relay <url>] [--enrolment <id>] [--ttl 60-3600] [--force]` handles renewal. The hop is signed by the agent key, each lease gets a fresh session key, and the lease must be signed by the pinned relay key. The lease is kept 0600 in `$MBX_HOME/agent-leases/<name>.json`. A 403 stops the lease.
   - The daemon renews stored leases at 2/3 of their lifetime, trying at most once a minute per agent.
+  - **Review fixes (PR #418):** a relay lease only stands in for a local lease within its caps: the caps the message needs (`capsNeeded`) must be in the lease caps, otherwise the sender is treated as unverified (ask), with a note. A plain message, status or reply needs no cap. The receiver also judges the lease at the receive time (stored `received_at`, or now) and refuses an envelope whose `ts` is more than 5 min from receipt, so a backdated `ts` cannot revive an expired lease.
 
   How sends and receives use it:
   - **Sending:** when a send from `<name>` has no local lease and there is a current relay lease for that name on this host, the send attaches `meta.relay_lease`: the enrolment, the lease, its signature, and a session signature over the pre-sealing envelope.

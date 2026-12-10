@@ -162,11 +162,17 @@ export function attachRelayLease(e: Envelope, s: StoredLease): Envelope {
 }
 export type RelayLeaseCheck = { ok: true; caps: string[]; enrolment_id: string; project: string } | { ok: false; reason: string };
 /** Receiver check (CLIENT-HOOKS.md step 5). The caller has already verified the sending host's envelope signature. */
-export function checkRelayLease(e: Envelope, pins: { owner_pubs: string[]; relay_pubs: string[] }): RelayLeaseCheck {
+export function checkRelayLease(e: Envelope, pins: { owner_pubs: string[]; relay_pubs: string[] }, receivedAtMs?: number): RelayLeaseCheck {
   const p = (e.meta as { relay_lease?: RelayLeaseProof }).relay_lease;
   if (!p || typeof p !== "object") return { ok: false, reason: "no relay lease" };
-  const ts = Date.parse(e.ts);
-  if (!Number.isFinite(ts)) return { ok: false, reason: "bad envelope time" };
+  const sent = Date.parse(e.ts);
+  if (!Number.isFinite(sent)) return { ok: false, reason: "bad envelope time" };
+  // B2 (review of #418): the sender picks ts, so the lease is also judged at the receive time (the stored received_at, or now
+  // for a live check), and an envelope dated more than the skew away from receipt is refused. Backdating cannot revive an
+  // expired lease or outlive a revocation.
+  const recv = receivedAtMs !== undefined && Number.isFinite(receivedAtMs) ? receivedAtMs : Date.now();
+  if (Math.abs(sent - recv) > LEASE_SKEW_MS) return { ok: false, reason: "envelope time is more than 5 min from when it was received" };
+  const ts = Math.max(sent, recv);
   const [agent, host] = e.from.split("@");
   // the lease must be valid when the message was sent (+-5 min skew); the enrolment too
   const bad = verifyLeaseChain(p, pins, ts) ?? (Date.parse(p.lease.iat) - LEASE_SKEW_MS > ts ? "lease issued after the message" : null);
