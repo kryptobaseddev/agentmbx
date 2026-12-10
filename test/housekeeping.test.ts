@@ -239,3 +239,37 @@ test("N4: online retention keeps mail held by the outbox or an unsettled relay r
   assert.ok(!left.has(older), "received just before the cutoff is pruned");
   assert.equal(r.messages, 2);
 });
+
+test("elapsed_ms is reported on a successful pass, not only on the busy path (re-review of 51f4236)", (t) => {
+  const f = fixture(t);
+  f.seed([[50, 40 * DAY]], []);
+  let t0 = 0; const clock = () => (t0 += 7); // every read of the budget clock advances 7 ms
+  const r = housekeep(f.node.store, { clock });
+  assert.equal(r.busy, false); assert.equal(r.audit.deleted, 50);
+  assert.ok(r.elapsed_ms > 0, "successful housekeep reported elapsed_ms " + r.elapsed_ms);
+  const dry = housekeep(f.node.store, { dryRun: true, clock });
+  assert.ok(dry.elapsed_ms > 0, "successful dry run reported elapsed_ms " + dry.elapsed_ms);
+});
+
+test("N4: online retention keeps a 'delivered' (not acked) message", (t) => {
+  const m = mail(t);
+  const delivered = m.send("delivered"); m.age(delivered, 40);
+  m.db.prepare("UPDATE deliveries SET state='delivered' WHERE msg_id=?").run(delivered);
+  const acked = m.send("acked"); m.ack(acked); m.age(acked, 40);
+  assert.equal(m.n("SELECT count(*) n FROM deliveries WHERE msg_id=? AND state='delivered'", delivered), 1);
+  const r = pruneBatched(m.node.store, 30);
+  assert.equal(r.messages, 1);
+  const left = (m.db.prepare("SELECT id FROM messages").all() as { id: string }[]).map(x => x.id);
+  assert.ok(left.includes(delivered), "delivered, not acked: kept");
+  assert.ok(!left.includes(acked), "acked and old: pruned");
+});
+
+test("N4: hot indexes are built at exactly indexMaxRows and deferred one row above", (t) => {
+  const f = fixture(t);
+  f.seed([[100, HOUR]], [[100, 10 * 60_000]]);
+  const over = housekeep(f.node.store, { indexMaxRows: 99 });
+  assert.deepEqual(over.indexes.deferred.sort(), ["audit_event_at", "wakes_agent_at"]);
+  assert.deepEqual(over.indexes.created, []);
+  const at = housekeep(f.node.store, { indexMaxRows: 100 });
+  assert.deepEqual(at.indexes.created.sort(), ["audit_event_at", "wakes_agent_at"]);
+});

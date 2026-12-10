@@ -89,6 +89,7 @@ export function housekeep(store, o = {}) {
             }
             if (!o.dryRun && (r.audit.deleted || r.wakes.deleted || r.indexes.created.length))
                 store.audit("housekeeping", { audit_deleted: r.audit.deleted, wakes_deleted: r.wakes.deleted, indexes: r.indexes.created, more: r.more });
+            r.elapsed_ms = clock() - started; // success returns from inside this callback, so set it here (the busy path sets it below)
             return r;
         });
     }
