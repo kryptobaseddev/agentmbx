@@ -13,7 +13,7 @@ import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-ro
 import { attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
-import { CLASSES, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
+import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.js";
@@ -1509,6 +1509,10 @@ export class MbxNode {
             return { allowed: true, via: "wake-policy", policy: w.id, rate,
                 reason: `owner wake policy ${w.id} lets ${fromAgent}@${fromHost}${w.unverifiedSender ? " (unverified sender, opted in)" : ""} wake ${agent} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); it grants no other authority` };
         }
+        // B1 (review of #413): the same-owner default is bounded by relay depth like the wake-policy path (src/policy.ts wakePolicyFor).
+        const hop = Math.max(0, envelope.meta.hop ?? 0);
+        if (hop > MAX_HOP)
+            return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it" };
         const same = this.sameOwner(fromHost, { hostSigned: senderVerified, origin: m.origin, trust: m.trust });
         if (same.ok) {
             const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());

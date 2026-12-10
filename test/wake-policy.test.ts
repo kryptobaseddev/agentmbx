@@ -255,3 +255,30 @@ test("TBD-WAKE AC9 owner-signed deny and opt-out beat the default; the same-owne
   assert.match(r[2].reason, /same-owner rate limit is 2/);
   assert.equal(n.wakeDecision(row(other.envelope.id), "vida-lead").allowed, true, "the limit is per sender");
 });
+
+test("review B1 the same-owner default stops at relay depth MAX_HOP (hop 7, 21 and 500 do not wake; hop 6 does)", (t) => {
+  const { n, row } = fixture(t);
+  const at = (hop: number) => row(n.send({ from: "vida-dev", to: ["vida-lead"], subject: "chain " + hop, body: "x", kind: "request", hop }).envelope.id);
+  assert.equal(n.wakeDecision(at(6), "vida-lead").via, "same-owner");
+  for (const hop of [7, 21, 500]) {
+    const d = n.wakeDecision(at(hop), "vida-lead");
+    assert.equal(d.allowed, false, "hop " + hop);
+    assert.match(d.reason, new RegExp("relay depth " + hop + " exceeds 6"));
+  }
+  const leased = row(sendLeased(n, { from: "vida-dev", to: ["vida-lead"], subject: "leased chain", body: "x", kind: "request", hop: 7 }).envelope.id);
+  assert.equal(n.wakeDecision(leased, "vida-lead").allowed, false, "a leased sender is bounded too");
+});
+
+test("review B2 the kill switch (policy revoke --all) keeps the owner opt-out in force; revoking the opt-out by name removes it", (t) => {
+  const { n, owner, sign, unleased, row } = fixture(t);
+  const optOut = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], fromHosts: ["*"], deny: true, ownerPub: owner.publicKey });
+  assert.equal(sign(optOut), null);
+  const m = row(unleased("x").envelope.id);
+  assert.equal(n.wakeDecision(m, "vida-lead").allowed, false, "opt-out in force");
+  sign(makeRevocation("*", owner.publicKey, new Date(Date.parse(optOut.iat) + 1)));
+  const after = n.wakeDecision(m, "vida-lead");
+  assert.equal(after.allowed, false, "the kill switch does not undo the opt-out");
+  assert.match(after.reason, /owner wake deny/);
+  sign(makeRevocation(optOut.id, owner.publicKey, new Date(Date.parse(optOut.iat) + 2)));
+  assert.equal(n.wakeDecision(m, "vida-lead").via, "same-owner", "revoking the opt-out by name removes it");
+});

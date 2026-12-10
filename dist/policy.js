@@ -186,6 +186,19 @@ function policyWrite(db, write) {
         throw error;
     }
 }
+/** B2 (review of #413): an owner wake deny (a deny list or the opt-out) only removes wakes, so the kill switch
+ *  "policy revoke --all" (target "*") leaves it in force. "policy revoke <id>" still revokes it by name. */
+function isWakeDeny(rec) {
+    return rec.cap === "wake" && rec.effect === "deny";
+}
+function isWakeDenyJson(record) {
+    try {
+        return isWakeDeny(JSON.parse(record));
+    }
+    catch {
+        return false;
+    }
+}
 /**
  * Verify and store a signed policy or revocation. Returns an error string, or null when stored (or already known).
  * `issuer`: the owner's own machine keeps policies it issued for other hosts too, so offline hosts can pull them later
@@ -210,8 +223,8 @@ export function acceptSigned(db, s, host, o = {}) {
             if (db.prepare("SELECT 1 FROM policy_revocations WHERE id=?").get(r.id))
                 return null; // already applied
             const targets = r.target === "*"
-                ? db.prepare("SELECT id,iat FROM policies WHERE revoked=0 AND owner_fp=?").all(r.owner_fp)
-                    .filter(p => Date.parse(p.iat) <= Date.parse(r.iat)).map(p => p.id)
+                ? db.prepare("SELECT id,iat,record FROM policies WHERE revoked=0 AND owner_fp=?").all(r.owner_fp)
+                    .filter(p => Date.parse(p.iat) <= Date.parse(r.iat) && !isWakeDenyJson(p.record)).map(p => p.id)
                 : [r.target];
             const update = db.prepare("UPDATE policies SET revoked=1 WHERE id=? AND owner_fp=?");
             let n = 0;
@@ -307,8 +320,9 @@ export function storedPolicies(db) {
             const key = keys.find(k => fingerprint(k.pub) === rec.owner_fp);
             if (!key || !verifySigned({ rec, sig: row.sig }, key.pub))
                 throw new Error("invalid or unknown owner signature");
+            const deny = isWakeDeny(rec);
             const revoked = !!row.revoked || revocations.some(r => r.owner_fp === rec.owner_fp
-                && (r.target === rec.id || (r.target === "*" && Date.parse(r.iat) >= Date.parse(rec.iat))));
+                && (r.target === rec.id || (!deny && r.target === "*" && Date.parse(r.iat) >= Date.parse(rec.iat))));
             valid.push({ rec, sig: row.sig, revoked, currentOwner: key.role === "owner" });
         }
         catch (e) {
