@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Senders can query delivery receipts for one message from the CLI and MCP (TBD-RCPT).** `agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]` and the MCP tool `mbx_receipts {id}` show each recipient's state (delivered → notified → read → acked) with its note, `did` line, liveness and a summary count. Each row carries an attestation signed by the recipient's host:
+  - For a recipient on a paired host, it is that host's own signed receipt (T218), re-verified against its pinned keys. A record that fails the check shows `verified: false`.
+  - For a recipient on this host, this host signs it with its host key at query time. Recipient sessions hold no key a sender could check, so per-agent signatures are not claimed.
+  - Access goes through the sender's identity lease. A lease-free (unverified) CLI send now also returns a per-message `receipt_token` (JSON field, plus a stderr line in plain mode). Only its SHA-256 is stored. `send --receipt-token` asks for one under a lease too.
+  - A wrong or foreign token or id answers NOT_FOUND (exit 3) and leaks nothing. `--wait` polls once a second and exits 7 (WAIT_TIMEOUT) when not every recipient reached the state in time.
+  - Read-only, with no schema change. `mbx_sent` and `mbx_delivery` are unchanged.
+
 - **"database is locked" no longer drops a send, and a retried send is never sent twice (TBD-SEND).** On a busy host (daemon, several MCP servers and hooks writing at once) a CLI `send` waited SQLite's 5 s busy timeout once and then failed with `agentmbx: database is locked` (exit 1). CLEO's adapter turned that into a lost worker report. Now:
   - **Retry with a deadline.** One-shot CLI commands open the store, and `send` runs its whole attempt, under a bounded retry: jittered exponential backoff (50 ms doubling to 2 s, each wait drawn from the upper half of its window) inside an overall deadline, `MBX_BUSY_DEADLINE_MS` (default 30000). Callers with their own timeout (CLEO's adapter uses 15 s) should set the deadline below it. Each SQLite wait is cut to the time left, so the deadline is a real bound. `MBX_BUSY_TIMEOUT_MS` sets the per-wait timeout (default 5000).
   - **A distinct exit code.** Past the deadline the command exits **5** with `STORE_BUSY` (`agentmbx: STORE_BUSY: …`, or a JSON `{"error":{"code":"STORE_BUSY","retryable":true,…}}` line on stderr with `--json`). Nothing it started was committed, so it is always safe to retry. Any other command that hits a busy store now also exits 5 instead of 1.
