@@ -28,15 +28,18 @@ import { resolveStatusIdentity } from "./status-identity.ts";
 import { readStdin, stdinIsTTY } from "./stdin.ts";
 import { runStatuslineSuggest } from "./statusline-suggest.ts";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.ts";
+import { issueReceiptToken, messageReceipts, reached, receiptsText, type MessageReceipts, type WaitState } from "./receipt-query.ts";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./stranded.ts";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
 import { leadHistory } from "./lead-record.ts";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS, type SendProvenanceScope } from "./node.ts";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS, type SendProvenanceScope } from "./node.ts";
+import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { sessionStartLeadAudit } from "./lead-grants.ts";
-import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
-  makeInboxReadGrant, INBOX_READ_MODES, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
+import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
+  makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
+import { explainWake, formatWakeExplanation } from "./wake-explain.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
@@ -82,13 +85,18 @@ Start here
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
                   init this host, install the daemon, wire every detected agent CLI (MCP + hooks + skill), create the owner key
   agentmbx doctor [--fix] [--processes]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix)
+  agentmbx doctor wake <recipient> [--from <sender>[@host]] [--json]   why mail from that sender would or would not wake the recipient (read-only)
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
-  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--json]
+  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
            [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
+  agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+           sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
+           a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
+           A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
@@ -165,6 +173,9 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
   agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let these mailboxes be read without a lease (read-only)
+  agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
+  agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
+           Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
   agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
@@ -192,7 +203,8 @@ Env: MBX_HOME (default ~/.local/share/agentmbx), MBX_AGENT (agent name for mcp/h
 const die = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 
 /** TBD-READ: 6 = no owner inbox-read grant covers this lease-free read (OWNER_GRANT_REQUIRED), or it is metadata-only (OWNER_GRANT_SCOPE). */
-const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6 } as const;
+/** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
+const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6, WAIT_TIMEOUT: 7 } as const;
 // T313: every CLI with a statusline adapter. Session files are namespaced by these names, so a
 // statusline can never read another CLI's snapshot.
 const STATUSLINE_CLIS = ["claude", "codex", "kimi", "opencode", "grok", "copilot", "cursor", "gemini", "agy"] as const;
@@ -229,8 +241,17 @@ async function observeDiagnosticDaemon(home: string): Promise<{ state: "observed
 }
 
 /** Stable exit codes and one-line diagnostics for both single and batch commands. */
-function cliError(e: unknown, cmd: string): number {
-  const err = e as Error & { code?: string };
+function cliError(e: unknown, cmd: string, json = false): number {
+  const err = e as Error & { code?: string; attempts?: number; waitedMs?: number };
+  if (isStoreBusy(err) || err.code === "STORE_BUSY") {
+    // TBD-SEND: one stable, machine-readable refusal for a busy store, whichever command and retry layer saw it.
+    const message = err.code === "STORE_BUSY" ? err.message : `the mailbox store is locked by another process (${err.message}); nothing was committed. Retry later.`;
+    process.stderr.write(json
+      ? `${JSON.stringify({ error: { code: "STORE_BUSY", retryable: true, exit: EXIT.STORE_BUSY, message, attempts: err.attempts ?? 1, waited_ms: Math.round(err.waitedMs ?? 0) } })}\n`
+      : `agentmbx: STORE_BUSY: ${message}\n`);
+    if (process.env.MBX_DEBUG) process.stderr.write(`${err.stack}\n`);
+    return EXIT.STORE_BUSY;
+  }
   const usage = err.code === "USAGE_ERROR" || err.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION" || err.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" || err.code === "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL";
   const code = usage ? EXIT.USAGE : err.code === "AMBIGUOUS_RECIPIENT" ? EXIT.AMBIGUOUS : (EXIT as Record<string, number>)[err.code ?? ""] ?? 1;
   const hint = code === EXIT.USAGE || code === EXIT.NOT_FOUND || code === EXIT.AMBIGUOUS ? ` (see: agentmbx ${cmd} --help)` : "";
@@ -241,7 +262,7 @@ function cliError(e: unknown, cmd: string): number {
 
 export async function main(argv = process.argv.slice(2)) {
   try { await run(argv); }
-  catch (e) { process.exitCode = cliError(e, argv[0] ?? ""); }
+  catch (e) { process.exitCode = cliError(e, argv[0] ?? "", argv.includes("--json")); }
 }
 
 /** Claude Code arguments with the mbx channel enabled (T044). Claude has no persistent setting for this; a flag is the only way. */
@@ -384,11 +405,11 @@ async function run(argv: string[]) {
     ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
     cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
     compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-    backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, did: { type: "string" }, classes: { type: "string" },
+    backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
     project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
     "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-    "base-url": { type: "string" }, "no-browser": { type: "boolean" } } });
+    "base-url": { type: "string" }, "no-browser": { type: "boolean" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" } } });
   if (o.help) return console.log(commandHelp(cmd));
   // T769: a repeated --to used to keep only the last value (exit 0, other recipients silently dropped). Every --to
   // counts: they join into the documented comma list that the rest of the CLI reads.
@@ -407,6 +428,18 @@ async function run(argv: string[]) {
   if (cmd === "update") { process.exitCode = await updateCommand({ check: !!o.check, yes: !!o.yes }); return; }
   if (cmd === "setup") return setup(o, str);
   if (cmd === "doctor") {
+    if (pos[0] === "wake") {
+      // TBD-WAKE: read-only explanation of one recipient's wake authority and wake path.
+      const recipient = pos[1] ?? die("doctor wake <recipient> [--from <sender>[@host]] [--json]");
+      if (!NAME_RE.test(recipient)) die(`"${recipient}" is not a mailbox name`);
+      const from = str("from");
+      if (from !== undefined && !NAME_RE.test(from.split("@")[0])) die(`--from "${from}" is not a sender name`);
+      const wn = new MbxNode();
+      try {
+        const x = explainWake(wn, recipient, from);
+        return console.log(o.json ? JSON.stringify(x, null, 2) : formatWakeExplanation(x));
+      } finally { wn.close(); }
+    }
     if (o.processes) {
       if (o.fix) return die("doctor --processes is read-only; omit --fix");
       return console.log(formatChecks(processChecks(defaultHome())));
@@ -658,7 +691,12 @@ async function run(argv: string[]) {
   }
   // A relay box needs no host identity: serving, keys, backups and restores work on the relay store alone.
   if (cmd === "relay" && (pos[0] === undefined || RELAY_SERVER_COMMANDS.includes(pos[0]))) return relayServerCommand(pos, o, str);
-  const node = new MbxNode();
+  // TBD-SEND: the mail-writing commands (send, ack) open the store with a busy retry (jittered backoff, overall
+  // MBX_BUSY_DEADLINE_MS) instead of failing at the first 5 s wait. Every other command opens it exactly as before; the
+  // provider hooks in particular must stay read-only and fail open under contention (fix/prompt-hook-fail-fast), never retry.
+  const retryOpen = cmd === "send" || cmd === "ack";
+  const node = retryOpen ? withBusyRetry(left => withStoreBusyTimeout(Math.min(busyTimeoutMs(), left), () => new MbxNode())) : new MbxNode();
+  if (retryOpen) node.store.setBusyTimeout(busyTimeoutMs());
   // Inside an agent session (a hook-bound or MCP-bound CLI up the process tree) the session's own name is the default,
   // but a shell sender name alone conveys no lease or mailbox access.
   const as = () => {
@@ -870,7 +908,7 @@ async function run(argv: string[]) {
           body, kind: (str("kind") ?? "message") as Envelope["kind"], reply_to: reply?.id ?? null, thread: reply?.thread,
           needs_reply: !!o["needs-reply"], urgent: !!o.urgent, ...(str("on-behalf-of") ? { onBehalfOf: str("on-behalf-of") } : {}), refs: (o.ref as string[] | undefined) ?? [], unverifiedSender: unverified,
           ...(declared || taint ? { origin: "external" as const } : originArg === "agent" ? { origin: originArg } : {}),
-          ...(!declared && taint ? { external_since: new Date(taint.root).toISOString() } : {}) }, undefined, undefined, undefined, scope);
+          ...(!declared && taint ? { external_since: new Date(taint.root).toISOString() } : {}) }, undefined, undefined, undefined, scope, idemKey ? { key: idemKey } : undefined);
         if (fit.warning) sent.warnings.unshift(fit.warning);
         if (originArg === "external" && !declared) sent.warnings.push(UNEVIDENCED_EXTERNAL);
         return sent;
@@ -883,7 +921,7 @@ async function run(argv: string[]) {
       // T735: the same sender and key send once; a repeat answers with the original message (as mbx_send idempotency_key does).
       const idemKey = str("idempotency-key");
       if (idemKey !== undefined && (!idemKey || idemKey.length > 100)) die("--idempotency-key must be 1-100 characters");
-      const idemOf = (sender: string) => `idem:${sender.split("@")[0]}:${idemKey}`;
+      const idemOf = (sender: string) => idempotencyKvKey(sender, idemKey!);
       const duplicateOf = (sender: string) => {
         const prev = idemKey ? node.store.get(idemOf(sender)) : undefined;
         if (prev) throw Object.assign(new Error(`already sent as ${prev} (same idempotency key)`), { code: "IDEMPOTENT_DUPLICATE", id: prev });
@@ -894,41 +932,93 @@ async function run(argv: string[]) {
         if (o.json) return console.log(JSON.stringify({ id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, duplicate: true, recipients: [], warnings: ["duplicate: same idempotency key"] }));
         return console.log(id);
       };
-      const remember = (sender: string, sent: ReturnType<MbxNode["send"]>) => { if (idemKey) node.store.set(idemOf(sender), sent.envelope.id); return sent; };
-      let entered = false, r: ReturnType<MbxNode["send"]>;
-      try {
-        r = withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") }, (me, descriptor) => {
-          entered = true;
-          duplicateOf(me);
-          const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
-          return remember(me, noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
-            context: str("context"), payload, sources: o.source as string[] | undefined }), taint));
-        });
-      } catch (error) {
+      // TBD-SEND: the message and its idempotency key are stored in one transaction (node.send's `once`), and the whole
+      // attempt is retried while the store is busy. A busy error rolls the attempt back, so a retry starts clean and a
+      // key that already committed answers as a duplicate: the same key is never sent twice.
+      const duplicateId = (error: unknown) => {
         const dup = error as { code?: string; id?: string };
-        if (dup.code === "IDEMPOTENT_DUPLICATE" && dup.id) return printDuplicate(dup.id);
-        // Never replay a failed operation or downgrade a reply / explicitly selected session.
-        if (entered || str("reply-to") || str("cli") || str("session") || str("context") || payload !== undefined || o.source
-          || (error as { code?: string }).code !== "IDENTITY_NO_CALLER_LEASE") throw error;
-        const sender = as();
-        const prior = idemKey ? node.store.get(idemOf(sender)) : undefined;
-        if (prior) return printDuplicate(prior);
-        r = node.store.tx(() => {
-          const name = sender.split("@")[0];
-          if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(name))
-            throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
-          if (!node.agents().some(a => a.name === name && a.host === node.host)) node.registerAgent(name, { cli: "cli" });
-          duplicateOf(sender);
-          return remember(sender, noteOrigin(send(sender, true, null), null));
-        });
-        r.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
-      }
+        return dup?.code === "IDEMPOTENT_DUPLICATE" && dup.id ? dup.id : null;
+      };
+      let receiptToken: string | undefined;
+      const attempt = (): { duplicate: string } | { sent: ReturnType<MbxNode["send"]> } => {
+        let entered = false;
+        try {
+          return { sent: withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") }, (me, descriptor) => {
+            entered = true;
+            duplicateOf(me);
+            const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
+            const sent = noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
+              context: str("context"), payload, sources: o.source as string[] | undefined }), taint);
+            if (o["receipt-token"]) receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
+            return sent;
+          }) };
+        } catch (error) {
+          const dup = duplicateId(error);
+          if (dup) return { duplicate: dup };
+          // Never replay a failed operation or downgrade a reply / explicitly selected session.
+          if (entered || str("reply-to") || str("cli") || str("session") || str("context") || payload !== undefined || o.source
+            || (error as { code?: string }).code !== "IDENTITY_NO_CALLER_LEASE") throw error;
+          const sender = as();
+          const prior = idemKey ? node.store.get(idemOf(sender)) : undefined;
+          if (prior) return { duplicate: prior };
+          try {
+            const sent = node.store.tx(() => {
+              const name = sender.split("@")[0];
+              if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(name))
+                throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
+              if (!node.agents().some(a => a.name === name && a.host === node.host)) node.registerAgent(name, { cli: "cli" });
+              duplicateOf(sender);
+              const sent = noteOrigin(send(sender, true, null), null);
+              // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
+              receiptToken = issueReceiptToken(node, sent.envelope.id);
+              return sent;
+            });
+            sent.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
+            return { sent };
+          } catch (fallbackError) {
+            const again = duplicateId(fallbackError);
+            if (again) return { duplicate: again };
+            throw fallbackError;
+          }
+        }
+      };
+      const outcome = withBusyRetry(attempt, { store: node.store });
+      if ("duplicate" in outcome) return printDuplicate(outcome.duplicate);
+      const r = outcome.sent;
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
       r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!o.urgent), ...urgentWarnings(r.targets, !!o.urgent));
       r.warnings.forEach((w) => process.stderr.write(`warning: ${w}\n`));
-      if (o.json) return console.log(JSON.stringify({ id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}) }));
+      if (o.json) return console.log(JSON.stringify({ id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) }));
       console.log(r.envelope.id);
+      if (receiptToken) process.stderr.write(`receipt token: ${receiptToken} (agentmbx receipts ${r.envelope.id} --token <token>)\n`);
       for (const x of recipients) process.stderr.write(`  ${x.address}: ${x.state} (${x.detail})\n`);
+      return;
+    }
+    case "receipts": {
+      // TBD-RCPT: one message's receipts for its sender (lease) or the holder of its receipt token (lease-free sends).
+      const id = pos[0] ?? die("receipts needs a message id");
+      if (pos.length > 1) die("receipts takes one message id");
+      const token = str("token"), wait = str("wait") as WaitState | undefined;
+      if (wait !== undefined && !["delivered", "read", "acked"].includes(wait)) die("--wait must be delivered, read or acked");
+      if (token !== undefined && (str("as") || str("cli") || str("session"))) die("--token replaces --as/--cli/--session");
+      const waitMs = Number(str("wait-ms") ?? 60000);
+      if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 3_600_000) die("--wait-ms must be 0-3600000");
+      const look = (): MessageReceipts => token !== undefined
+        ? node.store.tx(() => messageReceipts(node, id, { token }))
+        : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true },
+          (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
+      let x = look();
+      const until = Date.now() + waitMs;
+      while (wait && !reached(x, wait) && Date.now() < until) {
+        await new Promise((ok) => setTimeout(ok, Math.min(1000, Math.max(0, until - Date.now()))));
+        x = look();
+      }
+      const done = !wait || reached(x, wait);
+      console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
+      if (!done) {
+        process.stderr.write(`agentmbx: not every recipient reached ${wait} within ${waitMs} ms\n`);
+        process.exitCode = EXIT.WAIT_TIMEOUT;
+      }
       return;
     }
     case "whoami": {
@@ -1578,6 +1668,21 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nRead with: agentmbx inbox --as ${agents[0]} --owner-grant (revoke: agentmbx policy revoke ${rec.id.slice(-6)})`);
     return;
   }
+  if (sub === "wake") {
+    // TBD-WAKE: wake-only, set once: named senders may wake these recipients (any provider CLI), within a per-sender rate.
+    const agents = list(pos[1] ?? die("policy wake <recipient[,recipient]> --from-agents <a,b> [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h]"));
+    const fromAgents = list(str("from-agents") ?? die("policy wake needs --from-agents <a,b> (or '*' for every verified sender)"));
+    const rateSpec = str("rate") ?? "12/1h";
+    const rm = /^(\d+)\/(\d+)(m|h|d)$/.exec(rateSpec.trim()) ?? die(`--rate "${rateSpec}": use <count>/<window>, e.g. 12/1h or 3/10m`);
+    const rate = { per_sender: Number(rm[1]), window_s: Number(rm[2]) * { m: 60, h: 3600, d: 86_400 }[rm[3] as "m" | "h" | "d"] };
+    const projects = ((o.project as string[] | undefined) ?? []).map((d) => { try { return realpathSync(resolve(d)); } catch { return die(`--project ${d}: no such directory`); } });
+    const rec = makeWakePolicy({ agents, hosts: str("host") ? list(str("host")!) : [node.host], fromAgents, fromHosts: str("from-hosts") ? list(str("from-hosts")!) : ["local"],
+      unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : undefined, ownerPub: ownerPub(), deny: !!o.deny });
+    const warn = rec.unverified ? "\n!!! Unverified senders: any local process using these names can wake the recipients (never act on their content; it stays ask)." : "";
+    await publish(rec, warn);
+    console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nCheck it with: agentmbx doctor wake ${agents[0]} --from ${fromAgents[0]}`);
+    return;
+  }
   if (sub === "renew") {
     const id = pos[1] ?? die("policy renew <id> [--ttl 30d|never]");
     const candidates = storedPolicies(node.store.db).valid.filter(p => p.currentOwner && !p.revoked && p.rec.id.endsWith(id));
@@ -1585,7 +1690,7 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     const old = candidates[0].rec;
     const rec = makePolicy({ level: old.level, classes: old.classes, agents: old.to.agents, hosts: old.to.hosts, from: old.from.hosts, fromAgents: old.from.agents,
       projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")!) : old.exp === null ? null : undefined, ownerPub: ownerPub(),
-      ...(old.cap ? { cap: old.cap, readMode: old.read_mode } : {}) }); // a capability record renews as the same capability
+      ...(old.cap === "wake" ? { cap: "wake" as const, unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : old.cap === "inbox-read" ? { cap: "inbox-read" as const, readMode: old.read_mode } : {}) }); // a capability record renews as the same capability
     await publish(rec);
     await publish(makeRevocation(old.id, ownerPub()));
     return console.log(`renewed as ${rec.id}, ${rec.exp === null ? "never expires" : `expires ${rec.exp}`}`);
@@ -1607,7 +1712,7 @@ async function policy(node: MbxNode, pos: string[], str: (k: string) => string |
     if (!rows.length) return console.log("no active policies: agents answer each other but ask before acting (set one with: agentmbx policy set <agents> collaborate)");
     return rows.forEach((p) => console.log(`${p.id}${p.revoked ? " (revoked)" : ""}  ${policySummary(p)}  ${p.exp === null ? "never expires" : `expires ${p.exp.slice(0, 16)}Z`}`));
   }
-  die("policy set | inbox-read | list | renew <id> | revoke <id>|--all");
+  die("policy set | wake | inbox-read | list | renew <id> | revoke <id>|--all");
 }
 
 // ---- hooks -----------------------------------------------------------------------------------

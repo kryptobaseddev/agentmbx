@@ -2,7 +2,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { Envelope } from "./envelope.ts";
 import { privatePath } from "./private-files.ts";
@@ -194,15 +194,82 @@ export function isStoreBusy(error: unknown): boolean {
   return !!e && (e.code === "SQLITE_BUSY" || e.code === "SQLITE_LOCKED" || (typeof e.errcode === "number" && [5, 6].includes(e.errcode & 255)));
 }
 
+/** A positive integer number of milliseconds from the environment, or the fallback (0 allowed when `zero`). */
+function envMs(name: string, fallback: number, max: number, zero = false): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  if (zero && /^(0|off)$/i.test(raw)) return 0;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 && n <= max ? n : fallback;
+}
+/** SQLite's per-statement wait for the write lock (PRAGMA busy_timeout). One source of truth with the hook supervisor: MBX_BUSY_TIMEOUT_MS overrides 5000 (defaultBusyTimeoutMs). */
+export const busyTimeoutMs = () => defaultBusyTimeoutMs();
+/** The overall budget a one-shot CLI command spends retrying a busy store. MBX_BUSY_DEADLINE_MS overrides 30000. */
+export const busyDeadlineMs = () => envMs("MBX_BUSY_DEADLINE_MS", 30_000, 600_000);
+/** A write transaction held at least this long is logged (stderr and <home>/slow-tx.log). MBX_SLOW_TX_MS=off disables. */
+export const slowTxMs = () => envMs("MBX_SLOW_TX_MS", 1000, 600_000, true);
+export const SLOW_TX_LOG_BYTES = 256 * 1024;
+
+/** The store stayed locked by another process past the retry deadline. Nothing this command started was committed. */
+export class StoreBusyError extends Error {
+  readonly code = "STORE_BUSY";
+  readonly retryable = true;
+  readonly attempts: number;
+  readonly waitedMs: number;
+  constructor(attempts: number, waitedMs: number, cause: unknown) {
+    super(`the mailbox store stayed locked by another process for ${(waitedMs / 1000).toFixed(1)} s (${attempts} attempt${attempts === 1 ? "" : "s"}); nothing was committed. Retry later (a send with the same --idempotency-key is never sent twice). Find the holder with: agentmbx doctor, or <MBX_HOME>/slow-tx.log`, { cause });
+    this.attempts = attempts; this.waitedMs = waitedMs;
+  }
+}
+
+const sleepSync = (ms: number) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+
+export interface BusyRetryOptions {
+  /** Overall budget across attempts, waits included (default busyDeadlineMs()). */
+  deadlineMs?: number;
+  /** First backoff ceiling; each retry doubles it up to maxDelayMs (full jitter: a uniform wait in [ceiling/2, ceiling]). */
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  /** When given, each attempt's SQLite busy_timeout is cut to the time left, so the deadline also bounds SQLite's own wait. */
+  store?: Store;
+  now?: () => number;
+  sleep?: (ms: number) => void;
+  random?: () => number;
+}
+
+/**
+ * Run a synchronous store operation, retrying while SQLite reports the store busy or locked. The callback must be one
+ * transaction (or a sequence that is safe to repeat): a busy error rolls the transaction back, so a retry starts clean.
+ * Past the deadline it throws StoreBusyError (code STORE_BUSY, retryable) with the last busy error as its cause.
+ */
+export function withBusyRetry<T>(fn: (leftMs: number) => T, o: BusyRetryOptions = {}): T {
+  const now = o.now ?? Date.now, sleep = o.sleep ?? sleepSync, random = o.random ?? Math.random;
+  const deadline = o.deadlineMs ?? busyDeadlineMs(), base = Math.max(1, o.baseDelayMs ?? 50), max = Math.max(base, o.maxDelayMs ?? 2000);
+  const started = now(), normal = busyTimeoutMs();
+  for (let attempt = 1, ceiling = base; ; attempt++, ceiling = Math.min(max, ceiling * 2)) {
+    const left = deadline - (now() - started);
+    if (o.store) o.store.setBusyTimeout(Math.max(1, Math.min(normal, left)));
+    try { return fn(Math.max(1, left)); }
+    catch (error) {
+      if (!isStoreBusy(error)) throw error;
+      const wait = Math.round(ceiling / 2 + random() * (ceiling / 2));
+      if (now() - started + wait >= deadline) throw new StoreBusyError(attempt, now() - started, error);
+      sleep(wait);
+    } finally { if (o.store) try { o.store.setBusyTimeout(normal); } catch { /* a closed store keeps its error */ } }
+  }
+}
+
 export class Store {
   db: DatabaseSync;
   #rawDb: DatabaseSync;
   #transactionContext = new AsyncLocalStorage<{ active: boolean }>();
   private localHost: string | null = null;
+  readonly #home: string;
   private txDepth = 0;
   private txFailure: { error: unknown } | null = null;
   constructor(home: string, options: { allowIdentityMigration?: boolean; host?: string } = {}) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
+    this.#home = home;
     const existed = existsSync(join(home, "mbx.db"));
     this.#rawDb = new DatabaseSync(join(home, "mbx.db"));
     // Old retained connections lack this function, including previously prepared statements.
@@ -303,6 +370,8 @@ export class Store {
     opening.getStore()?.stores.push(this);
   }
   close() { this.db.close(); }
+  /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+  setBusyTimeout(ms: number) { this.#rawDb.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(ms))}`); }
 
   schemaVersion(): number { return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version; }
   /** The agentmbx version that migrated this store to its current schema, when it recorded one. */
@@ -346,7 +415,9 @@ export class Store {
     if (this.txFailure) throw this.txFailure.error;
     if (fn.constructor.name === "AsyncFunction") throw new Error("Store.tx requires a synchronous callback");
     const depth = this.txDepth, savepoint = `mbx_tx_${depth}`;
+    const asked = depth || readOnly ? 0 : performance.now();
     this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
+    const locked = depth || readOnly ? 0 : performance.now();
     this.txDepth++;
     try {
       const r = fn();
@@ -370,7 +441,29 @@ export class Store {
         }
       } catch { this.txFailure ??= { error: original }; }
       throw original;
-    } finally { this.txDepth = depth; if (!depth) this.txFailure = null; }
+    } finally {
+      this.txDepth = depth; if (!depth) this.txFailure = null;
+      if (locked) this.noteSlowTransaction(locked - asked, performance.now() - locked);
+    }
+  }
+
+  /** TBD-SEND: one line per write transaction that held the store's write lock for MBX_SLOW_TX_MS or longer (default 1 s), so the
+   *  process behind "database is locked" can be found. Written after the lock is released; it never fails the transaction. */
+  private noteSlowTransaction(waitedMs: number, heldMs: number) {
+    const threshold = slowTxMs();
+    if (!threshold || heldMs < threshold) return;
+    const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs) };
+    try { process.stderr.write(`[mbx] slow write transaction: held the store write lock ${detail.held_ms} ms (pid ${detail.pid}, ${detail.command})\n`); } catch { /* closed stderr */ }
+    let fd: number | undefined;
+    try {
+      const line = `${new Date().toISOString()} ${JSON.stringify(detail)}\n`;
+      fd = openSync(join(this.#home, "slow-tx.log"), constants.O_CREAT | constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
+      if (!fstatSync(fd).isFile()) return;
+      fchmodSync(fd, 0o600);
+      if (fstatSync(fd).size + Buffer.byteLength(line) > SLOW_TX_LOG_BYTES) ftruncateSync(fd, 0);
+      writeSync(fd, line);
+    } catch { /* diagnostics never fail a committed transaction */ }
+    finally { if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ } }
   }
 
   audit(event: string, detail: unknown = null) {

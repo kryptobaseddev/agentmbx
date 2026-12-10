@@ -32,6 +32,7 @@ import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
 import { setSessionPresence } from "./presence.ts";
 import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
+import { messageReceipts, receiptsText } from "./receipt-query.ts";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, ownDelivery, receiptLine, recipientReceipts, sentPage, type RecipientReceipt } from "./receipts.ts";
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.ts";
 import { buildRoster, rosterText } from "./roster.ts";
@@ -1370,7 +1371,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // These handlers only query SQLite. mbx_read advances delivery state despite its
         // readOnlyHint, and whoami can rename, so neither belongs in this snapshot set.
         // mbx_read and mbx_thread mark the reader's copies read (T207), so they take the write path.
-        const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_delivery"].includes(name);
+        const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
         // Replay prepares its own process evidence before taking the held-read snapshot.
         // Wrapping it again would inspect a fresh lease instance inside an open transaction.
         // Catch-up pages through replay and takes its own held lease per path (read for fetch,
@@ -1776,7 +1777,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     origin === "external" && payload !== "firsthand-outside" && payload !== "derived-outside"
       ? { origin: "agent" as const, warnings: [UNEVIDENCED_EXTERNAL] } : { origin, warnings: [] as string[] };
   const sendReply = (id: string, body: string, kind: Envelope["kind"], needs_reply: boolean, origin: "agent" | "external" | undefined,
-    provenance: Omit<SendProvenanceScope, "cli" | "session_id">, note?: string, urgent = false, onBehalfOf?: string) => {
+    provenance: Omit<SendProvenanceScope, "cli" | "session_id">, note?: string, urgent = false, onBehalfOf?: string, once?: { key: string }) => {
     const { agent } = current();
     const m = node.read(id, agent);
     assertUrgent(urgent, kind, [m.from_addr]);
@@ -1784,7 +1785,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
     const ev = evidencedOrigin(origin, provenance.payload);
     const rel = relay(ev.origin, [m.from_addr]);
-    const r = node.send({ from: agent, to: [m.from_addr], subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance));
+    const r = node.send({ from: agent, to: [m.from_addr], subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
     return afterLease(() => {
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
       const out = { id: r.envelope.id, to: m.from_addr, thread: r.envelope.thread, reply_to: m.id, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
@@ -1828,12 +1829,15 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!to?.length) {
       if (!target) throw new Error("mbx_send needs to and subject; to answer a message use mbx_reply {id, body}");
       if (!body) throw new Error("mbx_send needs a body; to answer a message use mbx_reply {id, body}");
-      const answered = sendReply(target, body, kind ?? "reply", needs_reply, origin, { context, payload, sources }, `treated as a reply to ${target}; mbx_reply is the reply tool`, urgent, on_behalf_of);
-      if (idempotency_key) {
-        const sentId = (answered.structuredContent as { id?: string } | undefined)?.id;
-        if (sentId) node.store.set(`idem:${agent}:${idempotency_key}`, sentId);
+      // TBD-SEND: the key commits with the reply itself (node.send's `once`).
+      try {
+        return sendReply(target, body, kind ?? "reply", needs_reply, origin, { context, payload, sources }, `treated as a reply to ${target}; mbx_reply is the reply tool`, urgent, on_behalf_of,
+          idempotency_key ? { key: idempotency_key } : undefined);
+      } catch (error) {
+        const dup = error as { code?: string; id?: string };
+        if (dup.code === "IDEMPOTENT_DUPLICATE" && dup.id) return text(`Already sent as ${dup.id} (same idempotency_key).`, { id: dup.id, duplicate: true });
+        throw error;
       }
-      return answered;
     }
     let thread: string | undefined;
     if (target) {
@@ -1846,8 +1850,15 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const ev = evidencedOrigin(origin, payload);
     const rel = relay(ev.origin, to);
     const fit = fitSubject(subject); // T649: truncate a long subject instead of refusing the send
-    const r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }));
-    if (idempotency_key) node.store.set(`idem:${agent}:${idempotency_key}`, r.envelope.id);
+    // TBD-SEND: the key is recorded in the transaction that stores the message (node.send's `once`), never as a later write.
+    let r: ReturnType<MbxNode["send"]>;
+    try {
+      r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }), idempotency_key ? { key: idempotency_key } : undefined);
+    } catch (error) {
+      const dup = error as { code?: string; id?: string };
+      if (dup.code === "IDEMPOTENT_DUPLICATE" && dup.id) return text(`Already sent as ${dup.id} (same idempotency_key).`, { id: dup.id, duplicate: true });
+      throw error;
+    }
     return afterLease(() => {
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
       const out = { id: r.envelope.id, ref: `mbx:${r.envelope.id}@${node.host}`, thread: r.envelope.thread, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
@@ -2029,6 +2040,17 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const page = sentPage(node, agent, { cursor, limit });
     const lines = page.messages.map((m) => [`${m.id}  ${m.ts.slice(0, 19)}Z  [${m.kind}] ${m.subject}  → ${m.to.join(", ")}`, ...m.recipients.map(receiptLine)].join("\n"));
     return text(`${lines.length ? lines.join("\n\n") : "No sent messages on this page."}\n\nnext_cursor: ${page.next_cursor}${page.has_more ? " (more)" : ""}`, page as unknown as Record<string, unknown>);
+  });
+
+  server.registerTool("mbx_receipts", {
+    title: "Receipts for one message you sent",
+    description: "Sender receipts for one message id you sent from this host: per recipient delivered → notified → read → acked, the recipient's note and did line, and an attestation signed by the recipient's host (a paired host's own signed receipt, re-verified; for this host, signed now with its host key). summary counts recipients at each state. Next: mbx_thread for the conversation, or mbx_sent to page through everything you sent.",
+    inputSchema: { id: z.string().min(6).max(40) },
+    annotations: { readOnlyHint: true },
+  }, ({ id }) => {
+    const { agent } = current();
+    const view = messageReceipts(node, id, { sender: agent });
+    return text(receiptsText(view), view as unknown as Record<string, unknown>);
   });
 
   server.registerTool("mbx_project", {

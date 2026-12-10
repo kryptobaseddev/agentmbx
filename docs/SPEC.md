@@ -193,7 +193,39 @@ current identity lease. In a shared provider process supply `--cli` and
 `--session`; `--as` only selects the name this session holds. A plain-shell
 `send` can create unverified mail, with no delegated authority. CLI replies use
 `send --reply-to`: there is no `agentmbx reply` subcommand. Catch-up, saved
-handoff, sent receipts, and own delivery detail are MCP tools, not CLI commands.
+handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI commands.
+One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
+`receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`.
+
+`policy wake <recipients> --from-agents <a,b>|* [--from-hosts …] [--unverified]
+[--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching
+mail may wake the recipient on any provider within the per-sender rate, and
+grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
+decision read-only.
+
+Same owner wakes by default (TBD-WAKE). With no wake policy, a sender may wake
+the recipient when it is under this host's owner on verifiable evidence: this
+host itself, when it holds an owner key; or an approved peer that delivered the
+message verified and whose pinned owner key is this host's owner key (relay
+lease `owner_fp` is the third path once relay leases merge). A sender's local
+lease is never the evidence. The wake is a signal only: no mail is copied
+between stores and the message's action policy stays `ask`. Order: owner
+authority, relay depth, malformed, owner-signed deny (`policy wake … --deny`,
+`effect: "deny"`; `--from-agents '*' --from-hosts '*'` opts out), owner
+policy level, wake policy (its own rate wins), same owner within
+`MBX_SAME_OWNER_WAKE_RATE` (default 60 per sender per hour), else denied with
+the reason. A foreign-owner or owner-less peer stays on ask.
+`MBX_SAME_OWNER_WAKE=off` turns the default off on one host.
+
+A one-shot CLI command whose store stays locked by another process past
+`MBX_BUSY_DEADLINE_MS` (default 30000 ms, retried with jittered backoff; each
+wait is bounded by `MBX_BUSY_TIMEOUT_MS`, default 5000) exits 5 with code
+`STORE_BUSY` (a JSON `{"error":{"code":"STORE_BUSY","retryable":true,...}}`
+line on stderr with `--json`); nothing it started was committed. A send stores
+its message and idempotency key in one transaction, so retrying with the same
+`--idempotency-key` never sends twice. Write transactions that hold the lock for
+`MBX_SLOW_TX_MS` (default 1000; `off` disables) are logged to stderr and to
+`<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms).
 
 With an owner-signed inbox-read grant (`policy inbox-read <agents> [--mode
 metadata|full] [--project <dir>]`), `inbox --as <agent> --owner-grant` and
@@ -217,7 +249,7 @@ from that current `exp:null` behavior. See [POLICY.md](POLICY.md#3-the-policy-re
 
 ## MCP tools
 
-The published reference has **17 tools**. Start with `mbx_whoami`; if unbound,
+The published reference has **18 tools**. Start with `mbx_whoami`; if unbound,
 use `mbx_identity` to list, claim, or register before reading mail. Only
 `mbx_whoami`, `mbx_identity`, and `mbx_agents` work without a held identity;
 `mbx_inbox` then returns an unbound hint instead of another mailbox.
@@ -240,6 +272,7 @@ advisory hints, not permissions or promises of zero state changes.
 | `mbx_search` | Required `query` (2–200 characters), `limit:10` (1–50) | FTS5 search of subject/body. No `from`, `to`, `kind`, or `since` input fields |
 | `mbx_agents` | Optional `project` (`"*"` or this session's folder), `all` | Roster with verified liveness, roles, harnesses, project leads, and personas seen in this folder; visibility isn't membership |
 | `mbx_delivery` | No inputs | Own queued outgoing mail and recovery guidance; no foreign message bodies or lease credentials |
+| `mbx_receipts` | `id` (6–40 chars, a prefix works when unique) | One message you sent: per-recipient state, note, did, liveness, and an attestation signed by the recipient's host (paired host's own receipt re-verified, or this host's key); read-only |
 | `mbx_sent` | Optional `cursor`, `limit:20` (1–100) | Sent-message page with per-recipient delivery/read/ACK receipts and `did`; not a task-completion assertion |
 | `mbx_replay` | Optional `cursor`, `limit:50` (1–200), `max_bytes:65536` (2048–262144), `project`, `project_host`, `topic`, `thread`, `project_mailbox` | Bounded acknowledged and unacked history; doesn't mark read, ACK, or save a checkpoint |
 | `mbx_catchup` | Optional `cursor`, `limit`, `max_bytes` (same runtime defaults/ranges as replay), `commit`, `restart:all\|now`, `project_mailbox` | Read from an identity checkpoint; explicitly commit a captured `next_cursor` to advance monotonically. Restart re-anchors after restore/reset. Led project mailboxes use separate checkpoints |
