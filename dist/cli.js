@@ -98,6 +98,7 @@ Messages
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
   agentmbx owner revoke-agent --relay <url> <enrolment id>     owner-signed (Touch ID / passphrase)
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+           --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
            sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.

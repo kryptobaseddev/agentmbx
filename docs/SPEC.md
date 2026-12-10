@@ -195,7 +195,7 @@ current identity lease. In a shared provider process supply `--cli` and
 `send --reply-to`: there is no `agentmbx reply` subcommand. Catch-up, saved
 handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI commands.
 One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
-`receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`.
+`receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`. Receipt tokens are issued only by the CLI `send`; MCP `mbx_send` never issues one, and an MCP duplicate answer (`duplicate: true`) carries no token.
 
 Remote agents (box, other clouds) can prove their name with a relay-issued
 identity lease. The owner enrols the agent's key (`owner enrol-agent`), the agent
@@ -244,6 +244,10 @@ and audited; without a covering grant they exit 6 (`OWNER_GRANT_REQUIRED` or
 The grant authorizes a mailbox name, not a caller: any local process or MCP session that names that
 mailbox can read it. A `--project` scope only checks the caller's working directory, so it is advisory, not a
 security boundary. Default ttl is 7 days.
+
+Known gap: each lease-free read writes one audit row, but if another writer holds the store the
+audit write gives up after 150 ms. The read still succeeds, with a stderr warning that it was not
+audited, so a read under contention can go unaudited.
 
 `identity result` can report pending/unknown with exit 75. Inspect that receipt
 before resubmitting an uncertain identity mutation. `identity prune`,

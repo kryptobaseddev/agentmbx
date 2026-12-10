@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Review nits.** README says 19 MCP tools (the 19 unique tools; `mbx_guide` is a prompt). The `receipts` help now says `--wait-ms` defaults to 60000 and that a caller killed by its adapter at 3 s should pass `--wait-ms` under 2500, matching the earlier CHANGELOG note. SPEC says receipt tokens come only from the CLI `send`: MCP `mbx_send` never issues one.
+
 - **Relay-issued identity leases for remote agents (H2, TBD-RLEASE).** This follows relay-cf CLIENT-HOOKS.md. An owner-enrolled agent key gets short leases from the relay. Sends attach the lease, and receivers verify it offline. The new commands:
   - `agentmbx agent-key init --as <name>` creates the agent's long-term key in `$MBX_HOME/agent-keys/<name>.key` (0600) and prints only the public key.
   - `agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]` and `owner revoke-agent --relay <url> <enrolment id>` sign through `ownerSignCanonical` (Touch ID or passphrase) and POST `/v2/agents/enrol` or `/v2/agents/revoke`.
