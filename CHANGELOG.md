@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+## 0.5.63 (2026-12-10)
+
 - **The shared `--budget-ms` test no longer depends on runner speed.** `test/prune-lock-time.test.ts` "agentmbx maintenance shares one --budget-ms deadline between housekeeping and retention" seeded 300,000 old audit rows and assumed housekeeping could not trim them within 200 ms. A fast GitHub runner trimmed them all in 204 ms, so the test failed on main push CI (run 48713803034) and on the v0.5.62 release run (48719369935), which stopped before publishing. New test hook: under `AGENTMBX_DEV=1` (set only by `npm test`), `MBX_TEST_MAINT_BATCH_MS=<n>` puts the maintenance budget clocks (housekeeping, retention and the command's own elapsed-time measurement) on one virtual clock that advances n ms after each housekeeping delete batch and each retention batch that pruned mail. The test now checks both sides of the shared deadline exactly: housekeeping uses up the budget and retention gets nothing, and housekeeping finishes early and retention gets only what is left. Without `AGENTMBX_DEV=1` the hook is ignored and the clocks are the real ones.
 - **Release install check: one 20-minute cap across all retries (PR #427 review nit).** In `release.yml`, the three retried steps allowed about 15 minutes each and the tarball poll up to 30, so a failing release could take over an hour. The "Install the published package and run it" step now has one deadline 20 minutes after it starts: every wait is cut to the time left, each request is limited to the time left, and once the deadline passes the step fails with a message saying the cap is used up.
+
+- **Note:** 0.5.62 was tagged (`v0.5.62` -> d59cf9e) but never published: the shared `--budget-ms` test in `test/prune-lock-time.test.ts` depended on runner speed and failed on the v0.5.62 release run (48719369935), which stopped before publishing. Nothing from 0.5.62 reached npm; npm `latest` stayed 0.5.61. 0.5.63 includes everything listed under 0.5.62 below, plus the fixes above.
 
 ## 0.5.62 (2026-12-10)
 
