@@ -169,7 +169,8 @@ jobs:
           registry="https://registry.npmjs.org"
           # One deadline for the whole check (PR #427 review nit): the three retried steps allow about 15 minutes each and
           # the tarball poll up to 30, so without it a failing release could take over an hour. Every wait below is cut to
-          # the time left, and once 20 minutes have passed the check fails instead of waiting again.
+          # the time left, and once 20 minutes have passed the check fails instead of waiting again. No request starts
+          # once less than 1 s is left (PR #429 review nit), and the tarball poll fails on its own if the cap runs out.
           cap_s=1200
           cap_end=$(( $(date +%s) + cap_s ))
           left() { echo $(( cap_end - $(date +%s) )); }
@@ -179,8 +180,8 @@ jobs:
             [ "$w" -gt "$l" ] && w="$l"
             sleep "$w"
           }
-          capped() { # capped <command...>: never let one request run past the deadline (at least 1 s)
-            local l; l="$(left)"; [ "$l" -lt 1 ] && l=1
+          capped() { # capped <command...>: never let one request start after, or run past, the deadline
+            local l; l="$(left)"; [ "$l" -lt 1 ] && return 1
             if [ "$(type -t "$1")" = function ]; then "$@"; else timeout "$l" "$@"; fi   # timeout cannot exec a shell function
           }
           waits="5 10 15 20 30 45 60 60 60 60 60 60 60 60 60 60 60 60 60"   # 19 waits, 905 s in all
@@ -201,7 +202,20 @@ jobs:
           retry "npm view agentmbx@$v" npm view "agentmbx@$v" version dist.integrity --prefer-online
           # The tarball reaches the CDN minutes after the metadata (v0.5.28: 404 for over 5 minutes).
           url="$registry/agentmbx/-/agentmbx-$v.tgz"
-          for i in $(seq 1 90); do capped curl -sfI "$url" >/dev/null && break; [ "$(left)" -le 0 ] && break; capped_sleep 20; done
+          tarball_ok=""
+          for i in $(seq 1 90); do
+            if capped curl -sfI "$url" >/dev/null; then tarball_ok=1; break; fi
+            [ "$(left)" -le 0 ] && break
+            capped_sleep 20
+          done
+          if [ -z "$tarball_ok" ]; then
+            if [ "$(left)" -le 0 ]; then
+              echo "agentmbx-$v.tgz: not on the registry, and the ${cap_s}s total cap for the install check is used up"
+            else
+              echo "agentmbx-$v.tgz: not on the registry after $i tries"
+            fi
+            exit 1
+          fi
           home="$(mktemp -d)"; prefix="$(mktemp -d)"
           retry "npm install agentmbx@$v" env HOME="$home" npm install -g --prefix "$prefix" "agentmbx@$v" --prefer-online
           installed="$(HOME="$home" "$prefix/bin/agentmbx" --version)" || installed=""
