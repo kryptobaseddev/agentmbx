@@ -30,7 +30,7 @@ import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } fr
 import { resolveStatusIdentity } from "./status-identity.ts";
 import { readStdin, stdinIsTTY } from "./stdin.ts";
 import { runStatuslineSuggest } from "./statusline-suggest.ts";
-import { messageReceipts, reached, receiptsText, type MessageReceipts, type WaitState } from "./receipt-query.ts";
+import { messageReceipts, receiptsText, waitForReceipts, type MessageReceipts, type WaitState } from "./receipt-query.ts";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./stranded.ts";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
@@ -966,13 +966,7 @@ async function run(argv: string[]) {
         ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
         : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true },
           (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
-      let x = look();
-      const until = Date.now() + waitMs;
-      while (wait && !reached(x, wait) && Date.now() < until) {
-        await new Promise((ok) => setTimeout(ok, Math.min(1000, Math.max(0, until - Date.now()))));
-        x = look();
-      }
-      const done = !wait || reached(x, wait);
+      const { receipts: x, done } = await waitForReceipts(look, wait, waitMs, (e) => isStoreBusy(e) || (e as { code?: string }).code === "STORE_BUSY");
       console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
       if (!done) {
         process.stderr.write(`agentmbx: not every recipient reached ${wait} within ${waitMs} ms\n`);

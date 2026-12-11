@@ -1370,7 +1370,8 @@ export class MbxNode {
     }
     // B1 (review of #413): the same-owner default is bounded by relay depth like the wake-policy path (src/policy.ts wakePolicyFor).
     const hop = Math.max(0, (envelope.meta as { hop?: number }).hop ?? 0);
-    if (hop > MAX_HOP) return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it" };
+    if (hop > MAX_HOP) return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it."
+      + " The sender's next typed prompt resets its depth, or the owner can grant " + agent + " a collaborate, autonomous or wake policy (agentmbx policy wake " + agent + ")" };
     const same = this.sameOwner(fromHost, { hostSigned: senderVerified, origin: m.origin, trust: m.trust });
     if (same.ok) {
       const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
