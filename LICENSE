@@ -27,6 +27,35 @@ Additional Use Grant: You may make production use of the Licensed Work to
                       Your organization includes all of its affiliates under
                       common control. Use of the Licensed Work within Your
                       organization is not an offering to third parties.
+
+                      Named-product grant for Cleo Code and Cleo Nexus.
+                      Notwithstanding (a), (b) and (c) above, the following
+                      production uses are permitted without a separate
+                      commercial license:
+                      (i)  Cleo Code (github.com/kryptobaseddev/cleo) and
+                           Cleo Nexus (github.com/kryptobaseddev/cleo-nexus),
+                           each as published by or under the authority of
+                           the Licensor or its affiliates (together, the
+                           "Cleo Products"), may embed, bundle, include,
+                           distribute, and host the Licensed Work, including
+                           its library entry points (such as agentmbx/core)
+                           and its relay software (such as the relay operated
+                           at relay.cleocode.dev), as part of the Cleo
+                           Products, whether offered free of charge or for a
+                           fee;
+                      (ii) anyone who receives a Cleo Product may use the
+                           Licensed Work as embedded in, bundled with, or
+                           hosted by that Cleo Product, in production, solely
+                           as part of and through that Cleo Product.
+                      This grant does not permit anyone to extract the
+                      Licensed Work from a Cleo Product and use, offer, or
+                      distribute it on its own or as part of any other
+                      product or service, and does not extend to forks or
+                      derivative works of the Cleo Products that are not
+                      published by or under the authority of the Licensor
+                      or its affiliates. Such uses remain subject to (a),
+                      (b) and (c) above and to all other terms of this
+                      License.
 Change Date:          2030-09-26
 Change License:       Apache License, Version 2.0
 

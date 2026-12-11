@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **License: named Additional Use Grant for Cleo Code and Cleo Nexus (owner decision 2026-12-11, Option A).** The BUSL-1.1 Additional Use Grant in `LICENSE` now lets Cleo Code and Cleo Nexus, as published by or for CodLuv LLC, embed, bundle, distribute and host AgentMBX (including `agentmbx/core` and the relay behind relay.cleocode.dev), and lets their users run it through those products. Every other BUSL-1.1 term and restriction stays the same for everyone else, including standalone or extracted use.
+
 - **Review nits from PR #429.** The maintenance batch-time test hook (`MBX_TEST_MAINT_BATCH_MS`) now turns on only when `AGENTMBX_DEV` is exactly `1`, the same check `src/setup.ts` and `src/claude-plugin.ts` use, instead of any truthy value. In `release.yml`, the install check no longer starts a request once less than 1 s of its 20-minute cap is left, so no request runs past the cap, and the tarball poll now fails on its own, with a message, when the cap runs out or the tarball never appears.
 
 ## 0.5.63 (2026-12-10)
