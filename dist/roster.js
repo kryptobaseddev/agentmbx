@@ -13,6 +13,7 @@ import { listIdentityStatus } from "./identity-status.js";
 import { activeLeads, projectLeadView } from "./lead-record.js";
 import { cwdInProject } from "./probe.js";
 import { AGENTS_V1_SCHEMA } from "./status-schema.js";
+import { rosterSource } from "./peer-directory.js";
 const STATE_ORDER = { live: 0, idle: 1, unknown: 2, offline: 3, remote: 4 };
 /** held -> live, idle -> idle, unknown -> unknown; available, legacy and conflict -> offline (a conflict needs the owner). */
 const stateOf = (s) => s === "held" ? "live" : s === "idle" ? "idle" : s === "unknown" ? "unknown" : "offline";
@@ -67,7 +68,7 @@ export function buildRoster(node, o = {}) {
         const harness = (state === "live" || state === "idle") && a?.harness ? a.harness : null;
         return {
             name, host, address: `${name}@${host}`, state,
-            reason: verified ? `verified by paired host ${host}` : `listed by paired host ${host}; this host cannot verify whether it is running`,
+            reason: `${verified ? `verified by paired host ${host}` : `listed by paired host ${host}; this host cannot verify whether it is running`} (${rosterSource(node, host)})`,
             role: a?.role ?? null, description: a?.description ?? null, registered: null, retired: null,
             harness, cli: a?.cli ?? null, projects: [], lead_of: ledBy(name, host), self: false, seen_here: false, last_seen: a?.last_seen ?? null,
             ...(verified ? { project_keys: a?.project_keys ?? [] } : {}),

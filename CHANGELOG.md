@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Sends to a paired host whose roster never arrived say so (T775, part 1).** A paired host's agent roster is pulled from its `/v1/agents` over the LAN only. A peer reached only through the relay (grok-box from macbook) never sent one, so its rows came from received mail and a send to a name there had nothing to be checked against. Now:
+  - The host records when each roster arrived and which names it held (`peer-directory:<host>`).
+  - A new conversation (`mbx_send`, or `agentmbx send` without `--reply-to`) to `name@peer` warns when that peer's roster never reached this host, or when the name is not in the roster it holds (with its age). The message is still queued.
+  - `mbx_agents` remote rows say whether they come from the peer's (signed) roster and how old it is, or only from mail.
+  - `doctor` warns for each paired peer whose roster never arrived.
+  - Not yet: carrying the roster over the relay, which needs a new relay item kind in the relay servers (tracked on T775). From the axiom-dev-duet field report (lessons 1 and 8).
+
 - **Review nits from PR #429.** The maintenance batch-time test hook (`MBX_TEST_MAINT_BATCH_MS`) now turns on only when `AGENTMBX_DEV` is exactly `1`, the same check `src/setup.ts` and `src/claude-plugin.ts` use, instead of any truthy value. In `release.yml`, the install check no longer starts a request once less than 1 s of its 20-minute cap is left, so no request runs past the cap, and the tarball poll now fails on its own, with a message, when the cap runs out or the tarball never appears.
 
 ## 0.5.63 (2026-12-10)
