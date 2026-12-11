@@ -17,15 +17,25 @@ export declare const EXIT_CODES: {
     readonly REFUSED: 6;
     readonly WAIT_TIMEOUT: 7;
 };
-/** One stable error shape. code is the machine-readable reason (USAGE_ERROR, STORE_BUSY, IDENTITY_*, ...); retryable is true only for STORE_BUSY. */
+/** One stable error shape thrown by every public core call. code is the original machine-readable reason (USAGE_ERROR,
+ *  STORE_BUSY, UNKNOWN_RECIPIENT, IDENTITY_*, IDEMPOTENT_DUPLICATE, ...); exit and exitCode are the CLI's exit code for it;
+ *  retryable is true only for STORE_BUSY. The original error is kept as cause, and its extra fields (id, attempts, waitedMs) are copied. */
 export declare class MbxError extends Error {
     readonly code: string;
     readonly exit: number;
+    readonly exitCode: number;
     readonly retryable: boolean;
-    constructor(message: string, code: string, exit: number);
+    constructor(message: string, code: string, exit: number, cause?: unknown);
 }
-/** The CLI exit code for any error a core call throws (2 usage, 3 not found, 4 ambiguous, 5 store busy and retryable, 1 otherwise). */
+export declare const isMbxError: (error: unknown) => error is MbxError;
+/**
+ * The CLI exit code for any error, the same mapping cliError uses: 5 STORE_BUSY (StoreBusyError or a raw SQLITE_BUSY/LOCKED),
+ * 2 usage, 3 NOT_FOUND, 4 AMBIGUOUS_RECIPIENT, 6 owner-grant refusals, 7 WAIT_TIMEOUT, and 1 for everything else, which is
+ * what the CLI exits with for UNKNOWN_RECIPIENT, every IDENTITY_* refusal, EMPTY_BODY, URGENT_* and IDEMPOTENT_DUPLICATE.
+ */
 export declare function exitCodeFor(error: unknown): number;
+/** Turn any thrown value into an MbxError, keeping its code (a raw SQLite busy error becomes STORE_BUSY). An MbxError passes through. */
+export declare function toMbxError(error: unknown): MbxError;
 /** Which held identity acts. Pass cli + session (both or neither) when several sessions share the caller, as with --cli/--session. */
 export interface Selection {
     as?: string;
@@ -82,6 +92,7 @@ export type SendResult = {
  * The send path the CLI uses (TBD-SEND): lease, taint, idempotency, receipt token and busy retry, with the lease-free
  * unverified-sender fallback when no lease belongs to the caller. Throws MbxError-compatible errors ({ code }).
  */
+/** The send path the CLI uses (see sendMessageImpl). Throws only MbxError. */
 export declare function sendMessage(node: MbxNode, input: SendInput): SendResult;
 /** One inbox entry: the same fields as agentmbx inbox --json. */
 export interface InboxItem {
@@ -99,6 +110,7 @@ export interface InboxItem {
     trust: string;
 }
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
+/** The caller's inbox (see inboxImpl). Throws only MbxError. */
 export declare function inbox(node: MbxNode, sel?: Selection & {
     all?: boolean;
     needsReply?: boolean;
@@ -107,6 +119,7 @@ export declare function inbox(node: MbxNode, sel?: Selection & {
 }): InboxItem[];
 export type ReadMode = "full" | "metadata" | "quarantine";
 /** Read one message as the CLI read does: records the read and marks it read (T765). text is the framed full view; view is set for metadata/quarantine. */
+/** Read one message (see readMessageImpl). Throws only MbxError. */
 export declare function readMessage(node: MbxNode, id: string, sel?: Selection & {
     mode?: ReadMode;
 }): {
@@ -116,6 +129,7 @@ export declare function readMessage(node: MbxNode, id: string, sel?: Selection &
     view: unknown;
 };
 /** Acknowledge messages; each id is tried on its own like agentmbx ack, so one failure does not hide the rest. */
+/** Acknowledge messages (see ackMessagesImpl). Throws only MbxError. */
 export declare function ackMessages(node: MbxNode, ids: string[], sel?: Selection & {
     note?: string;
     did?: string;
@@ -129,6 +143,7 @@ export declare function ackMessages(node: MbxNode, ids: string[], sel?: Selectio
     warning: string | null;
 };
 /** Identities on this host with holder, role, claimable and unread (read-only; same data as agentmbx identity list --json). */
+/** Identities on this host (see identityListImpl). Throws only MbxError. */
 export declare function identityList(home?: string, opts?: {
     project?: string;
     includeRetired?: boolean;
@@ -141,6 +156,7 @@ export declare function identityList(home?: string, opts?: {
     identities: import("./identity-status.ts").IdentityStatus[];
 };
 /** Ask the session's MCP holder to claim (name) or release its identity and wait up to waitMs (0-10000) for the receipt. */
+/** Ask the session's MCP holder to claim or release (see identityControlImpl). Rejects only with MbxError. */
 export declare function identityControl(node: MbxNode, action: "claim" | "release", sel: {
     cli: string;
     session: string;
@@ -159,8 +175,10 @@ export interface CoreStatus {
     agent?: string;
 }
 /** Host, relay and (with a selection) the caller's unread count. Read-only. */
+/** Host, relay and unread count (see statusImpl). Throws only MbxError. */
 export declare function status(node: MbxNode, sel?: Selection): CoreStatus;
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
+/** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export declare function openNode(opts?: {
     home?: string;
 }): MbxNode;

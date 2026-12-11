@@ -22,30 +22,80 @@ export { MbxNode, defaultHome, DEFAULT_PORT };
 export const KINDS = ["message", "request", "reply", "status", "decision", "alert", "task"];
 /** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */
 export const EXIT_CODES = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, REFUSED: 6, WAIT_TIMEOUT: 7 };
-/** One stable error shape. code is the machine-readable reason (USAGE_ERROR, STORE_BUSY, IDENTITY_*, ...); retryable is true only for STORE_BUSY. */
+/** One stable error shape thrown by every public core call. code is the original machine-readable reason (USAGE_ERROR,
+ *  STORE_BUSY, UNKNOWN_RECIPIENT, IDENTITY_*, IDEMPOTENT_DUPLICATE, ...); exit and exitCode are the CLI's exit code for it;
+ *  retryable is true only for STORE_BUSY. The original error is kept as cause, and its extra fields (id, attempts, waitedMs) are copied. */
 export class MbxError extends Error {
     code;
     exit;
+    exitCode;
     retryable;
-    constructor(message, code, exit) { super(message); this.name = "MbxError"; this.code = code; this.exit = exit; this.retryable = code === "STORE_BUSY"; }
+    constructor(message, code, exit, cause) {
+        super(message, cause === undefined ? undefined : { cause });
+        this.name = "MbxError";
+        this.code = code;
+        this.exit = exit;
+        this.exitCode = exit;
+        this.retryable = code === "STORE_BUSY";
+    }
 }
-/** The CLI exit code for any error a core call throws (2 usage, 3 not found, 4 ambiguous, 5 store busy and retryable, 1 otherwise). */
+export const isMbxError = (error) => error instanceof MbxError;
+/**
+ * The CLI exit code for any error, the same mapping cliError uses: 5 STORE_BUSY (StoreBusyError or a raw SQLITE_BUSY/LOCKED),
+ * 2 usage, 3 NOT_FOUND, 4 AMBIGUOUS_RECIPIENT, 6 owner-grant refusals, 7 WAIT_TIMEOUT, and 1 for everything else, which is
+ * what the CLI exits with for UNKNOWN_RECIPIENT, every IDENTITY_* refusal, EMPTY_BODY, URGENT_* and IDEMPOTENT_DUPLICATE.
+ */
 export function exitCodeFor(error) {
     const e = error;
-    if (typeof e?.exit === "number")
+    if (e instanceof MbxError)
         return e.exit;
     if (isStoreBusy(error) || e?.code === "STORE_BUSY")
         return EXIT_CODES.STORE_BUSY;
-    if (e?.code === "USAGE_ERROR")
+    if (typeof e?.exit === "number")
+        return e.exit;
+    const code = e?.code ?? "";
+    if (code === "USAGE_ERROR" || code.startsWith("ERR_PARSE_ARGS_"))
         return EXIT_CODES.USAGE;
-    if (e?.code === "NOT_FOUND")
+    if (code === "NOT_FOUND")
         return EXIT_CODES.NOT_FOUND;
-    if (e?.code === "AMBIGUOUS_RECIPIENT")
+    if (code === "AMBIGUOUS_RECIPIENT")
         return EXIT_CODES.AMBIGUOUS;
-    if (e?.code === "OWNER_GRANT_REQUIRED" || e?.code === "OWNER_GRANT_SCOPE")
+    if (code === "OWNER_GRANT_REQUIRED" || code === "OWNER_GRANT_SCOPE")
         return EXIT_CODES.REFUSED;
+    if (code === "WAIT_TIMEOUT")
+        return EXIT_CODES.WAIT_TIMEOUT;
     return 1;
 }
+/** Turn any thrown value into an MbxError, keeping its code (a raw SQLite busy error becomes STORE_BUSY). An MbxError passes through. */
+export function toMbxError(error) {
+    if (error instanceof MbxError)
+        return error;
+    const e = error;
+    const busy = isStoreBusy(error);
+    const code = busy ? "STORE_BUSY" : typeof e?.code === "string" ? e.code : "ERROR";
+    const out = new MbxError(e instanceof Error ? e.message : String(error), code, exitCodeFor(busy ? { code: "STORE_BUSY" } : error), error);
+    if (e instanceof Error) {
+        for (const k of ["id", "attempts", "waitedMs"]) {
+            const v = e[k];
+            if (v !== undefined)
+                out[k] = v;
+        }
+    }
+    return out;
+}
+/** Run a public core call and rethrow anything it throws as an MbxError. */
+function guard(fn) { try {
+    return fn();
+}
+catch (e) {
+    throw toMbxError(e);
+} }
+async function guardAsync(fn) { try {
+    return await fn();
+}
+catch (e) {
+    throw toMbxError(e);
+} }
 /** Same shape and code as the CLI's own usage errors (exit 2). */
 const usage = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 const splitTo = (to) => (Array.isArray(to) ? to : [to]).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
@@ -53,7 +103,9 @@ const splitTo = (to) => (Array.isArray(to) ? to : [to]).flatMap((s) => s.split("
  * The send path the CLI uses (TBD-SEND): lease, taint, idempotency, receipt token and busy retry, with the lease-free
  * unverified-sender fallback when no lease belongs to the caller. Throws MbxError-compatible errors ({ code }).
  */
-export function sendMessage(node, input) {
+/** The send path the CLI uses (see sendMessageImpl). Throws only MbxError. */
+export function sendMessage(node, input) { return guard(() => sendMessageImpl(node, input)); }
+function sendMessageImpl(node, input) {
     const toList = splitTo(input.to);
     if (!toList.length)
         usage("--to is required");
@@ -188,7 +240,9 @@ export function sendMessage(node, input) {
         warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
-export function inbox(node, sel = {}) {
+/** The caller's inbox (see inboxImpl). Throws only MbxError. */
+export function inbox(node, sel = {}) { return guard(() => inboxImpl(node, sel)); }
+function inboxImpl(node, sel = {}) {
     return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => {
         let rows = node.inbox(me, { all: !!sel.all, limit: sel.limit ?? 500 });
         if (sel.needsReply)
@@ -203,7 +257,9 @@ export function inbox(node, sel = {}) {
     });
 }
 /** Read one message as the CLI read does: records the read and marks it read (T765). text is the framed full view; view is set for metadata/quarantine. */
-export function readMessage(node, id, sel = {}) {
+/** Read one message (see readMessageImpl). Throws only MbxError. */
+export function readMessage(node, id, sel = {}) { return guard(() => readMessageImpl(node, id, sel)); }
+function readMessageImpl(node, id, sel = {}) {
     const mode = sel.mode ?? "full";
     if (!["full", "metadata", "quarantine"].includes(mode))
         usage("--mode full|metadata|quarantine is for read/thread only");
@@ -217,7 +273,9 @@ export function readMessage(node, id, sel = {}) {
     });
 }
 /** Acknowledge messages; each id is tried on its own like agentmbx ack, so one failure does not hide the rest. */
-export function ackMessages(node, ids, sel = {}) {
+/** Acknowledge messages (see ackMessagesImpl). Throws only MbxError. */
+export function ackMessages(node, ids, sel = {}) { return guard(() => ackMessagesImpl(node, ids, sel)); }
+function ackMessagesImpl(node, ids, sel = {}) {
     if (!ids.length)
         usage("ack <id>… | --all | --thread <id>");
     return withBusyRetry(() => withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session }, (me) => {
@@ -237,11 +295,15 @@ export function ackMessages(node, ids, sel = {}) {
     }), { store: node.store });
 }
 /** Identities on this host with holder, role, claimable and unread (read-only; same data as agentmbx identity list --json). */
-export function identityList(home = defaultHome(), opts = {}) {
+/** Identities on this host (see identityListImpl). Throws only MbxError. */
+export function identityList(home = defaultHome(), opts = {}) { return guard(() => identityListImpl(home, opts)); }
+function identityListImpl(home = defaultHome(), opts = {}) {
     return listIdentityStatus(home, opts);
 }
 /** Ask the session's MCP holder to claim (name) or release its identity and wait up to waitMs (0-10000) for the receipt. */
-export async function identityControl(node, action, sel) {
+/** Ask the session's MCP holder to claim or release (see identityControlImpl). Rejects only with MbxError. */
+export function identityControl(node, action, sel) { return guardAsync(() => identityControlImpl(node, action, sel)); }
+async function identityControlImpl(node, action, sel) {
     if (!sel.cli || !sel.session)
         usage("identity commands require --cli and --session");
     if (action === "release" && sel.name)
@@ -260,7 +322,9 @@ export async function identityControl(node, action, sel) {
     return receipt;
 }
 /** Host, relay and (with a selection) the caller's unread count. Read-only. */
-export function status(node, sel) {
+/** Host, relay and unread count (see statusImpl). Throws only MbxError. */
+export function status(node, sel) { return guard(() => statusImpl(node, sel)); }
+function statusImpl(node, sel) {
     const relay = relayFor(node);
     const base = { version: version(), host: node.host, home: node.home, host_fp: fingerprint(node.key.publicKey),
         owner_fp: node.ownerPub ? fingerprint(node.ownerPub) : null, relay, relay_state: relay ? relayState(node, relay) : null };
@@ -269,7 +333,9 @@ export function status(node, sel) {
     return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => ({ ...base, agent: me, unread: node.unreadCount(me) }));
 }
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
-export function openNode(opts = {}) {
+/** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
+export function openNode(opts = {}) { return guard(() => openNodeImpl(opts)); }
+function openNodeImpl(opts = {}) {
     const home = opts.home ?? defaultHome();
     try {
         JSON.parse(readFileSync(join(home, "config.json"), "utf8"));

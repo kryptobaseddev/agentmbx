@@ -408,7 +408,7 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
   assert.equal(help.code, 0);
   assert.match(help.out, /user code/);
   assert.match(help.out, /host-key fingerprint/);
-  assert.match(help.out, /api\.cleocode\.dev\/api\/auth/);
+  assert.match(help.out, /accounts\.agentmbx\.com\/api\/auth/);
   assert.equal(existsSync(fresh), false);
 });
 

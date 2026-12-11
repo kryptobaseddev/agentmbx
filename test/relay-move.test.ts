@@ -210,3 +210,17 @@ test("owner relay-move refuses a bad target, key or --via before asking for the 
     assert.equal(via.status, 2, via.stderr); assert.match(via.stderr, /no relay key is pinned/);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("handled notices are excluded in the query, so 50 of them never hide a newer valid notice", async t => {
+  const w = world(t);
+  const bad = relayMoveBody(notice({ to: "https://relay.example.com/p/cleo" }));
+  for (let i = 0; i < 50; i++) await deliverOwnerSigned(w, bad);
+  const first = await relayMovePass(w.beta, { f: fetchServing(relayKey), env: {} });
+  assert.equal(first.length, 50); assert.ok(first.every(r => r.status === "rejected"));
+  const good = await deliverOwnerSigned(w, relayMoveBody(notice()));
+  const second = await relayMovePass(w.beta, { f: fetchServing(relayKey), env: {} });
+  assert.equal(second.length, 1, "only the unhandled notice is scanned");
+  assert.equal(second[0]!.status, "moved", JSON.stringify(second));
+  assert.equal(w.beta.store.get("relay-move-seen:" + good.id), "moved");
+  assert.equal(relayFor(w.beta), TARGET);
+});

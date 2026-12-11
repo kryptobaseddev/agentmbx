@@ -141,7 +141,7 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx init [--host <name>] [--port 7373]       agentmbx discover            (hosts on the LAN, via mDNS)
   agentmbx login [--base-url <url>] [--no-browser]
                   print the user code and host-key fingerprint, open the verification page, and poll (RFC 8628)
-                  default server https://api.cleocode.dev/api/auth (Cleo Nexus Control); SSH and --no-browser print the URL
+                  default server https://accounts.agentmbx.com/api/auth; SSH and --no-browser print the URL
   agentmbx pair [--ttl 10m]                         one-time pairing token (single use, default 10 min)
   agentmbx join <host|host:port> <TOKEN>            pair with the host that printed the token
   agentmbx pair --compare <host:port>               manual alternative: compare a 6-digit code, then on BOTH hosts
@@ -1184,7 +1184,9 @@ If the codes differ, do not approve: someone is in the middle.`);
           if (relay && pass?.ran && pass.mode === "v1") { await relayDrainOutbox(node, relay); await relayPull(node, relay); } // a relay that only speaks v1
           relaySettle(node); // the sender-side deadline runs whatever the relay's state
           // 0.5.64: an owner-signed relay move delivered here switches the relay (config backed up, written atomically, no restart)
-          for (const r of await relayMovePass(node)) if (r.status !== "retry") process.stderr.write(`[mbx] relay move: ${r.status === "moved" ? `moved ${r.from ?? "(none)"} -> ${r.to} (key ${r.key_fp})` : r.status === "already" ? `already on ${r.to}` : `rejected: ${r.reason}`}\n`);
+          try {
+            for (const r of await relayMovePass(node)) if (r.status !== "retry") process.stderr.write(`[mbx] relay move: ${r.status === "moved" ? `moved ${r.from ?? "(none)"} -> ${r.to} (key ${r.key_fp})` : r.status === "already" ? `already on ${r.to}` : `rejected: ${r.reason}`}\n`);
+          } catch (e) { process.stderr.write(`[mbx] relay move pass failed: ${(e as Error).message}\n`); }
           // H2: keep relay-issued identity leases of agents sending from this host fresh (renew at 2/3 of the lifetime)
           const leases = await renewDueLeases(node.home, (r) => node.store.get(`relay-key:${r}`) ?? null);
           for (const x of leases.failed) process.stderr.write(`[mbx] relay lease for ${x.agent}: ${x.error}\n`);

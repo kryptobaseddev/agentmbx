@@ -199,13 +199,14 @@ export function lastRelayMove(node) {
 /**
  * The daemon pass: look at decision messages that carry the relay-move tag, arrived from another host (a broadcast stored
  * here with no live mailbox still counts) or were delivered to a mailbox here (a notice this host only sent never moves
- * it), and were not handled yet. Each one is decided
+ * it), and were not handled yet (handled notices are excluded in the query, so they never fill the 50-row window). Each one is decided
  * once (moved, already, rejected) and audited; an unreachable or not-yet-valid notice is retried every 5 minutes.
  */
 export async function relayMovePass(node, o = {}) {
     const now = o.now ?? Date.now();
     const rows = node.store.db.prepare(`SELECT m.* FROM messages m WHERE m.kind='decision' AND instr(m.body, ?) > 0
-    AND (m.origin <> 'local' OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id)) ORDER BY m.ts LIMIT 50`).all(RELAY_MOVE_TAG + " ");
+    AND (m.origin <> 'local' OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id))
+    AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.k = 'relay-move-seen:' || m.id) ORDER BY m.ts LIMIT 50`).all(RELAY_MOVE_TAG + " ");
     const out = [];
     for (const m of rows) {
         if (node.store.get(seenKey(m.id)) !== undefined)
