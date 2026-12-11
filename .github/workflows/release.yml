@@ -160,13 +160,31 @@ jobs:
           npm publish --provenance --access public --tag "$tag"
       - name: Install the published package and run it
         # Accepted is not yet visible: poll the registry, never re-publish (a version cannot be published twice).
+        # v0.5.61 (release run 48680467957): npm publish succeeded at 17:14 PT, but the version was still 404 at 17:20 PT
+        # and only installable by 17:23 PT, so the old fixed poll (30 x 10 s, about 5 min) gave up too early and the job
+        # failed although the publish had worked. Now: retry with backoff for up to about 15 minutes, read the registry
+        # directly with curl (no npm cache can keep serving an earlier 404), and retry the metadata read and the install too.
         run: |
           v="${GITHUB_REF_NAME#v}"
-          for i in $(seq 1 30); do npm view "agentmbx@$v" version >/dev/null 2>&1 && break; sleep 10; done
-          npm view "agentmbx@$v" version dist.integrity
+          registry="https://registry.npmjs.org"
+          waits="5 10 15 20 30 45 60 60 60 60 60 60 60 60 60 60 60 60 60"   # 19 waits, 905 s in all
+          retry() { # retry <what> <command...>: run until it succeeds, backing off; fail after the last wait
+            local what="$1"; shift
+            local i=1 w
+            if "$@"; then return 0; fi
+            for w in $waits; do
+              echo "$what: not ready yet (try $i), waiting ${w}s"
+              sleep "$w"; i=$((i + 1))
+              if "$@"; then return 0; fi
+            done
+            echo "$what: still failing after $i tries"; return 1
+          }
+          visible() { curl -sf "$registry/agentmbx/$v" -o /dev/null; }
+          retry "agentmbx@$v on the registry" visible
+          retry "npm view agentmbx@$v" npm view "agentmbx@$v" version dist.integrity --prefer-online
           # The tarball reaches the CDN minutes after the metadata (v0.5.28: 404 for over 5 minutes).
-          url="$(npm view "agentmbx@$v" dist.tarball)"
+          url="$registry/agentmbx/-/agentmbx-$v.tgz"
           for i in $(seq 1 90); do curl -sfI "$url" >/dev/null && break; sleep 20; done
           home="$(mktemp -d)"; prefix="$(mktemp -d)"
-          HOME="$home" npm install -g --prefix "$prefix" "agentmbx@$v"
+          retry "npm install agentmbx@$v" env HOME="$home" npm install -g --prefix "$prefix" "agentmbx@$v" --prefer-online
           HOME="$home" "$prefix/bin/agentmbx" --version | grep -F "agentmbx $v"

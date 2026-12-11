@@ -26,12 +26,15 @@ export function timestampDaemonOutput() {
             return write.call(stream, Buffer.concat(parts), undefined, typeof encoding === "function" ? encoding : callback);
         });
     }
-    process.on("uncaughtException", error => {
+    process.on("uncaughtException", (error, origin) => {
         // A busy store is transient (another process holds the write lock): a background task that hit it lost one tick, not
         // the daemon. This also catches an unhandled rejection, which Node raises as an uncaught exception.
         if (isBusyError(error)) {
+            // Say where it came from: the origin (uncaughtException or unhandledRejection) and the stack frames. Only the frames,
+            // never the error message, which can quote SQL text, parameters or other data.
             try {
-                process.stderr.write("[agentmbx] a background task found the store busy (database is locked) and was skipped; the daemon keeps running\n");
+                const frames = error instanceof Error && typeof error.stack === "string" ? error.stack.split("\n").filter(l => /^\s+at /.test(l)).slice(0, 12).join("\n") : "";
+                process.stderr.write(`[agentmbx] a background task found the store busy (database is locked) and was skipped; the daemon keeps running (origin: ${origin ?? "unknown"})${frames ? "\n" + frames : "\n  (no stack)"}\n`);
             }
             catch { /* closed stderr */ }
             return;
