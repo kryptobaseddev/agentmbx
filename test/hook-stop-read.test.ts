@@ -157,9 +157,9 @@ for (const cli of ["opencode", "claude"]) test(`T765 ${cli}: stop names work mai
   };
   const id = sendLeased(n, { from: "boss", to: ["worker"], subject: "set aside", body: "b", kind: "request" }).envelope.id;
   n.setDelivery(id, "worker", "read");
-  assert.doesNotMatch(stop(), /no reply or ack/, "read just now: not due");
+  assert.doesNotMatch(stop(), /unanswered: /, "read just now: not due");
   n.store.db.prepare("UPDATE deliveries SET updated_at=? WHERE msg_id=?").run(new Date(Date.now() - 31 * 60_000).toISOString(), id);
   const out = stop();
-  assert.match(out, /no reply or ack/); assert.match(out, new RegExp(id));
-  assert.doesNotMatch(stop(), /no reply or ack/, "once per window per session");
+  assert.match(out, /unanswered: /); assert.match(out, new RegExp(id));
+  assert.doesNotMatch(stop(), /unanswered: /, "once per window per session");
 });

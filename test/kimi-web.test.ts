@@ -283,8 +283,9 @@ test("dispatchWakes wakes a hosted kimi session with the shared brake and no des
     assert.deepEqual(deliveries(n), [{ state: "notified", note: null }]);
     const post = seen.find((s) => s.method === "POST")!;
     const body = JSON.parse(post.body) as { content: { type: string; text: string }[]; model?: string };
-    assert.match(body.content[0].text, /^\[mbx\] 1 new message\(s\) for web from boss/);
-    assert.match(body.content[0].text, /mbx_inbox/);
+    assert.match(body.content[0].text, /^\[mbx\] 1 new: \S+ boss@/);
+    // lean wake: ids, sender and kind only; no mbx_inbox instruction, and never the subject or body (THREAT-MODEL E2)
+    assert.doesNotMatch(body.content[0].text, /mbx_inbox|ping|check your inbox/);
     assert.equal(body.model, undefined, "session already has a model");
     assert.equal((n.store.db.prepare("SELECT count(*) n FROM wakes WHERE agent='web'").get() as { n: number }).n, 1, "one wake recorded against the shared brake");
   });

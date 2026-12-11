@@ -52,7 +52,7 @@ test("a mailbox registered after a resumed start binds the resumed session id (T
   assert.deepEqual(n.sessionsFor("orbit-dev").map(s => s.session_id), ["resumed"]);
   assert.equal(n.store.db.prepare("SELECT session_id FROM identity_leases WHERE name='orbit-dev'").get()?.session_id, "resumed");
   sendLeased(n, { from: "sender", to: ["orbit-dev"], subject: "s", body: "b", kind: "request" });
-  assert.match(hook("prompt", "resumed").stdout, /1 unread for orbit-dev@alpha/);
+  assert.match(hook("prompt", "resumed").stdout, /1 unread/);
   const s = status("resumed"); assert.equal(s.status, 0, s.stderr);
   assert.equal(JSON.parse(s.stdout).agent, "orbit-dev");
   // The temporary id is not the session any more, and an id the provider's file does not name never rebinds the holder.

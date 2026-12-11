@@ -41,7 +41,7 @@ test("agentmbx watch skips status mail, exits with a no-body hint for a request,
   const m = sendLeased(n, { from: "boss", to: ["worker"], subject: "please review", body: "secret body", kind: "request" }).envelope;
   assert.deepEqual((await dispatchWakes(n)).filter(r => r.agent === "worker"), [], "the daemon defers to a live watcher");
   assert.equal(await exited, 0);
-  assert.match(out, /^\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(out, /^\[mbx\] 1 new: /);
   assert.ok(out.includes(m.id) && !out.includes("secret body") && !out.includes(status.id), "ids of wanted mail only, never bodies");
   assert.match(out, /start this watcher again/);
   assert.equal(liveWatcher(n, "worker"), false, "an exited watcher no longer holds wakes back");
@@ -127,7 +127,7 @@ test("T435: agentmbx watch exits for unread desktop-notified mail and ignores re
   const exited = new Promise<number | null>(r => child.on("exit", r));
   t.after(() => { child.kill(); });
   assert.equal(await exited, 0);
-  assert.match(out, /^\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(out, /^\[mbx\] 1 new: /);
   assert.ok(out.includes(wanted.id) && !out.includes("secret body") && !out.includes(read.id) && !out.includes(status.id));
   const notes = n.store.db.prepare("SELECT msg_id, state, note FROM deliveries WHERE agent='worker'").all() as { msg_id: string; state: string; note: string | null }[];
   const row = (id: string) => notes.find((x) => x.msg_id === id);
@@ -365,7 +365,7 @@ test("T653: a watcher follows its own holder re-keying the lease (same pid, birt
   assert.ok(await until(() => liveWatcher(n, "worker")), "its record carries the new token, so the daemon still defers to it");
   const m = sendLeased(n, { from: "boss", to: ["worker"], subject: "after the re-key", body: "b", kind: "request" }).envelope;
   assert.equal(await w.exited, 0, w.out());
-  assert.match(w.out(), /^\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(w.out(), /^\[mbx\] 1 new: /);
   assert.ok(w.out().includes(m.id));
 });
 

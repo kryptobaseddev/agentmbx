@@ -121,7 +121,7 @@ The daemon, not the sender, writes one extra header line on every delivered mess
 
 ```text
 policy: collaborate [read, edit, outward-reversible] · owner-signed 01J… · expires 2026-10-03 · projects: ~/projects/agentmbx
-policy: ask (no owner policy covers this sender)
+policy: ask
 policy: yolo [read, edit, outward-reversible, outward, permissions] · owner-signed · expires 20:00
 ```
 

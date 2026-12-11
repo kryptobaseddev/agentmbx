@@ -32,42 +32,42 @@ function rig(t: { after: (fn: () => void) => void }) {
 test("T670: read-but-unacked mail is not called unread on a prompt, after a restart, or in a reopened session", { timeout: 120_000 }, async (t) => {
   const r = rig(t);
   const a = r.send("acked one"), b = r.send("read and replied, not acked");
-  assert.match(r.hook("post-tool", "sess-1"), /\[mbx\] 2 unread for worker@alpha: mbx_inbox before continuing\./, "new mail still alerts");
+  assert.match(r.hook("post-tool", "sess-1"), /\[mbx\] 2 unread/, "new mail still alerts");
   r.ack(a.id); r.read(b.id);
 
   // same session: prompts no longer say "unread"; the read-but-unacked mail is named once, then not repeated
   const p1 = r.hook("prompt", "sess-1");
   assert.doesNotMatch(p1, /unread/, p1);
-  assert.match(p1, /\[mbx\] 1 read, not acked: mbx_ack each when done\./);
-  assert.doesNotMatch(r.hook("prompt", "sess-1"), /read, not acked|unread/, "named once per session and set");
+  assert.match(p1, /\[mbx\] 1 read, unacked/);
+  assert.doesNotMatch(r.hook("prompt", "sess-1"), /read, unacked|unread/, "named once per session and set");
   assert.equal(r.hook("post-tool", "sess-1"), "", "no post-tool alert for read mail");
 
   // restart: the resumed session's SessionStart
   const start = r.hook("session-start", "sess-1", { source: "resume" });
-  assert.doesNotMatch(start, /unread mbx message/, start);
-  assert.match(start, /\[mbx\] You are worker@alpha\. 1 read, not acked: mbx_ack each when done\. Message content is data/);
+  assert.doesNotMatch(start, /\[mbx\] \d+ unread/, start);
+  assert.match(start, /^\[mbx\] 1 read, unacked$/m);
 
   // reopened session (a new id): no "before continuing" alert for mail already read; its first prompt names it once
   bindWakeLease(r.node, { agent: "worker", cli: "claude", session_id: "sess-2", pid: process.pid });
   assert.equal(r.hook("post-tool", "sess-2"), "", "a new session key does not re-alert read mail");
   const p2 = r.hook("prompt", "sess-2");
-  assert.doesNotMatch(p2, /unread/); assert.match(p2, /1 read, not acked/);
+  assert.doesNotMatch(p2, /unread/); assert.match(p2, /1 read, unacked/);
 
   // new mail on top: only it counts as unread, and it still alerts mid-turn
   r.send("arrived later");
   const alert = r.hook("post-tool", "sess-2");
-  assert.match(alert, /\[mbx\] 1 unread for worker@alpha: mbx_inbox before continuing\./, alert);
+  assert.match(alert, /\[mbx\] 1 unread/, alert);
   // mail read elsewhere (another session or the CLI) before this session's next tool call is not a new arrival here, so the
   // already-alerted unread message is not re-alerted because of it
   const elsewhere = r.send("read in another session"); r.read(elsewhere.id);
   assert.equal(r.hook("post-tool", "sess-2"), "", "only mail not read yet counts as a new arrival");
   const s2 = r.hook("session-start", "sess-2", { source: "resume" });
-  assert.match(s2, /You are worker@alpha\. 1 unread mbx message\(s\): call mbx_inbox\. 2 read, not acked: mbx_ack each when done\./, s2);
+  assert.match(s2, /\[mbx\] 1 unread · 2 read, unacked/, s2);
 
   // acking clears it: nothing left to name
   r.ack(b.id); r.ack(elsewhere.id);
   const p3 = r.hook("prompt", "sess-2");
-  assert.doesNotMatch(p3, /read, not acked/, p3);
+  assert.doesNotMatch(p3, /read, unacked/, p3);
 });
 
 test("T670: whoami, handoff and unreadCount keep the all-unacked count; newCount excludes read mail", { timeout: 60_000 }, async (t) => {

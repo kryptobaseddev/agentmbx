@@ -44,7 +44,7 @@ import { connectorKey } from "./diagnostics.ts";
 import { catchupHint, catchupUnchanged, commitCatchup, commitProjectCatchup, ensureCatchup, ensureProjectCatchup, missedCount, moveCatchup, readCatchup, readProjectCatchup, restartCatchup, restartProjectCatchup, CATCHUP_FILTER } from "./catchup.ts";
 import { HANDOFF_NOTE_INPUT_MAX, handoffContext, handoffPointer, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.ts";
 import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type ReplayPage } from "./replay.ts";
-import { hasWakeAuthority, humanPromptKey, wakeMutedUntil, wakeText } from "./wake.ts";
+import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
 import { isStoreBusy, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.ts";
@@ -2185,10 +2185,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
             // a push that fails never reached the session: refund it and keep the mail delivered for the next tick
             if (!reservation?.brake) try {
               if (env.channel) await server.server.notification({ method: "notifications/claude/channel", params: {
-                content: wakeText(subject, wanted, box ? projectLabel(box) : undefined) + linked,
+                content: wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked,
                 meta: { count: String(wanted.length), agent, mailbox: box ? subject : mailbox, ...(box ? { project: projectLabel(box) } : {}) },
               } });
-              else await socketPush(wakeText(subject, wanted, box ? projectLabel(box) : undefined) + linked);
+              else await socketPush(wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked);
               node.store.audit("wake.attempt", { agent: subject, session: `claude:${env.sessionId}`, outcome: "admitted", receipt: "transport", via: env.channel ? "claude channel" : "session socket" });
             } catch (e) { reservation?.release?.(); throw e; }
           }

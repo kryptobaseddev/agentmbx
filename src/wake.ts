@@ -9,7 +9,8 @@ import { kimiHostedServer, type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, kimiDesktop, RpcError, type KimiDesktop } from "./kimi-desktop.ts";
 import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_LIMITS } from "./node.ts";
 import { captureWakeIdentity } from "./wake-identity.ts";
-import { policyBrief } from "./policy.ts";
+import { fingerprint } from "./crypto.ts";
+export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { ulid } from "./crypto.ts";
 import { opencodeHostOf, type OpencodeHost } from "./opencode-provider.ts";
 import { listOpencodeWakeWaiters, opencodeIdleAt, pushOpencodeWake } from "./opencode-wake-queue.ts";
@@ -61,18 +62,39 @@ const HERMES_WATCH_WRAPPER = /^\s*\[IMPORTANT: (?:Background process \S+ |\d+ ba
 export const isHumanPrompt = (prompt: unknown): boolean => typeof prompt === "string" && !!prompt.trim() && !/^\s*\[mbx(-watch)?\]/.test(prompt)
   && !HERMES_WATCH_WRAPPER.test(prompt);
 
-export function wakeText(agent: string, msgs: MessageRow[], project?: string): string {
-  const senders = [...new Set(msgs.map((m) => `${m.from_addr} [${trustLabel(m).split(" · ")[0].split(" (")[0]}]`))].join(", ");
-  const owner = msgs.some(m => (JSON.parse(m.envelope) as { authority?: unknown }).authority) ? " Includes an owner-authority claim; verify its current mbx_read header." : "";
-  // A hint can be queued while the session is busy and shown after the mail was handled: name the ids so it is checkable (T195).
-  const ids = msgs.slice(0, 5).map((m) => m.id).join(", ") + (msgs.length > 5 ? `, +${msgs.length - 5} more` : "");
-  // One line (owner, 2026-10-02): the trust rules live in the MCP instructions, the session-start note and every
-  // mbx_read header; repeating them in each wake only spent context. Content is never in a wake, only ids.
-  // T442: the stale-hint note is conditional. An unconditional "Already handled: no action needed" was obeyed
-  // literally and made agents skip unread mail.
-  const where = project ? ` in the project mailbox ${project}` : ""; // T493: mail to the project, read by its lead
-  return `[mbx] ${msgs.length} new message(s) for ${agent}${where} from ${senders} (ids ${ids}).${owner} mbx_inbox or mbx_read, reply, ack. If you already handled these ids, no action is needed.`;
+/** One wake entry per message: id (T195: lets a session spot a stale hint for mail it already handled), sender, the
+ *  owner marker only when owner authority verifies NOW, and the kind with "?" when a reply is wanted. Never a body or a
+ *  subject: a wake is submitted as a prompt, and sender-written text there would be an injection path (THREAT-MODEL E2). */
+export type WakeTextOptions = { owner?: (m: MessageRow) => string | null };
+const wakeEntry = (m: MessageRow, o: WakeTextOptions): string => {
+  let e: { kind?: string; needs_reply?: boolean } = {};
+  try { e = JSON.parse(m.envelope) as typeof e; } catch { /* stored rows always parse; a damaged one still gets its id */ }
+  const fp = o.owner?.(m) ?? null;
+  const kind = /^[a-z][a-z0-9_-]{0,23}$/.test(m.kind) ? m.kind : "message";
+  return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}`;
+};
+
+/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+ *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
+ *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
+export function wakeText(agent: string, msgs: MessageRow[], project?: string, o: WakeTextOptions = {}): string {
+  void agent; // the session already knows its identity; kept for call-site compatibility
+  const list = msgs.slice(0, 5).map((m) => wakeEntry(m, o)).join("; ") + (msgs.length > 5 ? `; +${msgs.length - 5} more` : "");
+  const where = project ? ` (project ${project})` : ""; // T493: mail to the project, read by its lead
+  return `[mbx] ${msgs.length} new: ${list}${where}`;
 }
+
+/** The owner marker for wake lines: the owner key fingerprint when the message's owner authority verifies against the
+ *  CURRENT pairing, grants and revocations (a cached receipt never counts), else null. */
+export const ownerMarker = (node: MbxNode) => (m: MessageRow): string | null => {
+  try {
+    const a = node.authorityFor(m);
+    if (!a?.ok) return null;
+    const host = m.from_addr.split("@")[1];
+    const pub = m.origin === "local" && host === node.host ? node.ownerPub : node.approvedPeer(host)?.owner_pubkey ?? null;
+    return pub ? fingerprint(pub) : null;
+  } catch { return null; }
+};
 
 /** A delivered row with the mailbox it sits in: the agent's own, or a project mailbox slot (T557). */
 export type PendingRow = MessageRow & { agent: string };
@@ -82,9 +104,10 @@ export function wakeTextFor(node: MbxNode, agent: string, rows: PendingRow[]): s
   const own = rows.filter((r) => !isSlotName(r.agent));
   const bySlot = new Map<string, PendingRow[]>();
   for (const r of rows) if (isSlotName(r.agent)) bySlot.set(r.agent, [...(bySlot.get(r.agent) ?? []), r]);
-  return [...(own.length ? [wakeText(agent, own)] : []), ...[...bySlot].map(([slot, msgs]) => {
+  const o = { owner: ownerMarker(node) };
+  return [...(own.length ? [wakeText(agent, own, undefined, o)] : []), ...[...bySlot].map(([slot, msgs]) => {
     const box = projectMailboxBySlot(node.store, slot);
-    return wakeText(agent, msgs, box ? projectLabel(box) : "(project)");
+    return wakeText(agent, msgs, box ? projectLabel(box) : "(project)", o);
   })].join(" ");
 }
 
@@ -617,7 +640,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     const brake = reservation.brake;
     if (brake?.startsWith("batched")) continue; // try again next pass, messages accumulate into one wake
     if (brake) { markAll(); out.push({ agent, result: { ok: false, via: "brake", error: brake } }); node.store.audit("wake.brake", { agent, brake }); continue; }
-    const text = wakeTextFor(node, agent, automatic.length ? automatic : wanted) + policyBrief(node.store.db, agent, node.host);
+    const text = wakeTextFor(node, agent, automatic.length ? automatic : wanted); // lean: no policy recap in wakes
     let result: WakeResult = { ok: false, via: "none", error: "no bound session" };
     let attempts = 0;
     let submitted: typeof held[number] | undefined, fenced = false;
@@ -719,7 +742,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
       out.push({ agent, result: { ok: false, via: "desktop", error: "notice skipped (unknown agent or notice rate limit)" } });
       continue;
     }
-    if (!result.ok) result = await notifyDesktop({ subtitle: agent, body: wakeTextFor(node, agent, ownWanted) + policyBrief(node.store.db, agent, node.host), openCmd: inboxCommand(agent) }).then((r) => {
+    if (!result.ok) result = await notifyDesktop({ subtitle: agent, body: wakeTextFor(node, agent, ownWanted), openCmd: inboxCommand(agent) }).then((r) => {
       desktop = r.ok;
       // T755: a failed notice is its own audited error, not hidden behind the adapter's result.
       if (!r.ok) node.store.audit("wake.notice_failed", { agent, via: r.via, error: r.error ?? null });

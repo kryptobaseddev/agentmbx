@@ -1,6 +1,7 @@
 import { type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, type KimiDesktop } from "./kimi-desktop.ts";
 import { MbxNode } from "./node.ts";
+export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { type OpencodeHost } from "./opencode-provider.ts";
 import type { WakeOutcome } from "./wake-contract.ts";
 import type { MessageRow, Store } from "./store.ts";
@@ -30,7 +31,19 @@ export declare const hasWakeAuthority: (node: MbxNode, agent: string, message: M
 /** kv key: when the owner last typed a prompt in a session holding `agent` (hook "prompt"; ends relay chains, T104). */
 export declare const humanPromptKey: (agent: string) => string;
 export declare const isHumanPrompt: (prompt: unknown) => boolean;
-export declare function wakeText(agent: string, msgs: MessageRow[], project?: string): string;
+/** One wake entry per message: id (T195: lets a session spot a stale hint for mail it already handled), sender, the
+ *  owner marker only when owner authority verifies NOW, and the kind with "?" when a reply is wanted. Never a body or a
+ *  subject: a wake is submitted as a prompt, and sender-written text there would be an injection path (THREAT-MODEL E2). */
+export type WakeTextOptions = {
+    owner?: (m: MessageRow) => string | null;
+};
+/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+ *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
+ *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
+export declare function wakeText(agent: string, msgs: MessageRow[], project?: string, o?: WakeTextOptions): string;
+/** The owner marker for wake lines: the owner key fingerprint when the message's owner authority verifies against the
+ *  CURRENT pairing, grants and revocations (a cached receipt never counts), else null. */
+export declare const ownerMarker: (node: MbxNode) => (m: MessageRow) => string | null;
 /** A delivered row with the mailbox it sits in: the agent's own, or a project mailbox slot (T557). */
 export type PendingRow = MessageRow & {
     agent: string;
@@ -170,4 +183,3 @@ export declare function dispatchWakes(node: MbxNode, now?: number): Promise<{
         error: string;
     };
 }[]>;
-export {};

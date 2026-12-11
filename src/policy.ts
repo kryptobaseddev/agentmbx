@@ -532,8 +532,8 @@ export function policyLine(p: Effective): string {
   const leadSeg = g?.classes.length
     ? `lead-delegated [${g.classes.join(", ")}] in ${g.project} · lead-record ${g.record.slice(-6)} · grant ${g.grant.slice(-6)} · expires ${hhmm(g.exp)} · relay depth ${p.hop ?? 0} (no limit for lead-delegated)`
     : "";
-  if (!p.ids.length && !leadSeg) return "policy: ask (no owner policy covers this sender): reply, answer and ack freely; ask your user before acting";
-  if (!p.grants.length && !leadSeg) return [`policy: ask (owner policy ${p.ids.map((i) => i.slice(-6)).join(",")} doesn't allow acting on this message): reply, answer and ack; ask your user before acting`,
+  if (!p.ids.length && !leadSeg) return "policy: ask"; // lean: what "ask" means is in the MCP instructions
+  if (!p.grants.length && !leadSeg) return [`policy: ask (policy ${p.ids.map((i) => i.slice(-6)).join(",")} does not cover this message)`,
     ...p.notes.map((n) => `note: ${n}`)].join(" · ");
   const depth = (grantRow: Grant) => p.hop === undefined ? "" : Number.isFinite(maxHopFor(grantRow.level))
     ? ` · relay depth ${p.hop} of ${maxHopFor(grantRow.level)} (acting grants: no limit)` : ` · relay depth ${p.hop} (no limit for ${grantRow.level})`;
@@ -588,5 +588,5 @@ export function policyBrief(db: DatabaseSync, agent: string, host: string): stri
   const ps = activePolicies(db, agent, host);
   if (!ps.length) return "";
   // Each grant keeps its own scope; the how-to-apply guidance is in the session-start note and every mbx_read header.
-  return ` Policies (separate grants; each message's mbx_read header applies): ${ps.map(noticeGrant).join("; ")}.`;
+  return ` · policies (separate grants; mbx_read header decides): ${ps.map(noticeGrant).join("; ")}`;
 }

@@ -28,7 +28,7 @@ for (const cli of ["codex", "opencode", "claude", "kimi"]) test(`${cli} initiali
   const shared = cli === "codex" || cli === "opencode", instructions = c.getInstructions()!;
   assert.match(instructions, /call mbx_whoami first for your current mailbox identity and owner-signed policies/);
   assert.ok(!instructions.includes(basePolicy.slice(-6)), "base policy must not become transport-wide authority");
-  assert.doesNotMatch(instructions, /Your owner has signed an AgentMBX policy for provisional/);
+  assert.doesNotMatch(instructions, /owner-signed policy for provisional/);
   assert.match(instructions, /mbx_whoami/);
   if (!shared) {
     const banner = delegationNote(n.store.db, "provisional", "alpha")!;

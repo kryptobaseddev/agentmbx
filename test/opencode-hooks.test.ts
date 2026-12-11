@@ -422,7 +422,7 @@ test("T391 B4: hook stop --cli opencode emits a block once, then stays silent (n
     assert.equal(first.status, 0, first.stderr);
     const parsed = JSON.parse(first.stdout) as { decision?: string; reason?: string };
     assert.equal(parsed.decision, "block", "first Stop blocks with the mail reason");
-    assert.match(parsed.reason ?? "", /new message\(s\) for worker/);
+    assert.match(parsed.reason ?? "", /\[mbx\] 1 new: /);
     // The stopseen marker advanced with the first Stop: the second Stop has nothing fresh to
     // surface, emits nothing, and the plugin therefore injects nothing — the loop is bounded.
     const second = runHook(home, "stop");
@@ -443,7 +443,7 @@ test("T391 B2b(a): real session-start stdout is plain [mbx] lines and injects as
     assert.equal(r.status, 0, r.stderr);
     assert.ok(!r.stdout.includes("hookSpecificOutput"), "opencode gets plain stdout, not Claude's JSON shape (B2b)");
     assert.match(r.stdout, /\[mbx\] You are worker@alpha/, "held-identity line");
-    assert.match(r.stdout, /1 unread mbx message\(s\)/, "unread line");
+    assert.match(r.stdout, /\[mbx\] 1 unread/, "unread line");
     const restoreHome = boundAtStart([], home); // T643: the plugin reads the marker the real bind above wrote
     const { mod, dir } = await loadPlugin();
     const calls: Spawned[] = [], notes: Note[] = [];
@@ -456,7 +456,7 @@ test("T391 B2b(a): real session-start stdout is plain [mbx] lines and injects as
       assert.equal(notes.length, 1, "exactly one injection for the whole note");
       assert.equal(notes[0].sessionID, SID, "injected into that session");
       assert.match(notes[0].text, /You are worker@alpha/, "held line survives");
-      assert.match(notes[0].text, /1 unread mbx message\(s\)/, "unread line in the SAME message (B2b run capture)");
+      assert.match(notes[0].text, /\[mbx\] 1 unread/, "unread line in the SAME message (B2b run capture)");
       assert.equal(notes[0].delivery, "queue");
       assert.equal(notes[0].resume, false);
     } finally { restoreSpawn(); restoreFetch(); restoreHome(); rmSync(dir, { recursive: true, force: true }); }
@@ -471,7 +471,7 @@ test("T391 B2b(b): real post-tool stdout surfaces fresh unread once, then stays 
     sendLeased(n, { from: "sender", to: ["worker"], subject: "fresh", body: "note", kind: "request" });
     const first = runHook(home, "post-tool");
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /\[mbx\] 1 unread for worker@alpha: mbx_inbox before continuing\./, "post-tool surfaces unread for opencode (B2b)");
+    assert.match(first.stdout, /\[mbx\] 1 unread/, "post-tool surfaces unread for opencode (B2b)");
     const second = runHook(home, "post-tool");
     assert.equal(second.status, 0, second.stderr);
     assert.equal(second.stdout.trim(), "", "nothing new: toolseen keeps the second post-tool silent");
@@ -485,7 +485,7 @@ test("T391 B2b(b): real post-tool stdout surfaces fresh unread once, then stays 
       const after = hooks["tool.execute.after"] as (input: unknown) => Promise<void>;
       await after({ sessionID: SID });
       assert.equal(notes.length, 1, "fresh unread injects between tool calls");
-      assert.match(notes[0].text, /mbx_inbox before continuing/);
+      assert.match(notes[0].text, /\[mbx\] 1 unread/);
       // The silent second call injects nothing: the loop stays bounded.
       await after({ sessionID: SID });
       await after({ sessionID: SID });
