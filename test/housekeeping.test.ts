@@ -281,9 +281,10 @@ test("N4: online retention keeps a 'delivered' (not acked) message", (t) => {
 test("N4: hot indexes are built at exactly indexMaxRows and deferred one row above", (t) => {
   const f = fixture(t);
   f.seed([[100, HOUR]], [[100, 10 * 60_000]]);
+  f.db.exec(HOT_INDEXES.find(i => i.name === "mailbox_visibility_message")!.sql); // an empty table is under any limit; built here so the pass below writes no audit row of its own
   const over = housekeep(f.node.store, { indexMaxRows: 99 });
   assert.deepEqual(over.indexes.deferred.sort(), ["audit_event_at", "wakes_agent_at"]);
-  assert.deepEqual(over.indexes.created, []);
+  assert.deepEqual(over.indexes.created, [], "nothing else is built; the retention index was already there");
   const at = housekeep(f.node.store, { indexMaxRows: 100 });
   assert.deepEqual(at.indexes.created.sort(), ["audit_event_at", "wakes_agent_at"]);
 });

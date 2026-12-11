@@ -20,6 +20,7 @@ import { opencodePermissionDecision } from "./opencode-permission.ts";
 import { serveBindingLive } from "./opencode-poller.ts";
 import { activityKey, parseActivity } from "./identity-availability.ts";
 import { version } from "./version.ts";
+import { isStoreBusy } from "./store.ts";
 import { rotationLog, saveRotationLog, type SignedRotation } from "./key-rotation.ts";
 import { storedPolicies, acceptSigned, policyUnexpired, type AnyRecord, type Signed } from "./policy.ts";
 import { acceptReceipt, dueReceipts, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.ts";
@@ -897,7 +898,7 @@ export async function pullPolicies(node: MbxNode) {
         if (!items.length || !more) { complete = true; break; }
         after = recordKey(items[items.length - 1]);
       }
-    } catch { /* peer offline: reported below */ }
+    } catch (e) { if (isStoreBusy(e)) throw e; /* a busy store is not an incomplete sync: the guard skips this tick */ } // else peer offline: reported below
     // audit problems once per change of state, not every minute while a peer stays offline
     const state = JSON.stringify({ complete, rejected: rejected.map((r) => r.id).slice(0, 20) }), key = `policy-sync:${p.host}`;
     if (node.store.get(key) !== state) {
