@@ -1,0 +1,88 @@
+import { z } from "zod";
+import { inspectLeaseProcesses } from "./identity-leases.ts";
+declare const recordSchema: z.ZodObject<{
+    v: z.ZodLiteral<1>;
+    pid: z.ZodNumber;
+    start: z.ZodNullable<z.ZodString>;
+    client: z.ZodNullable<z.ZodObject<{
+        pid: z.ZodNumber;
+        start: z.ZodNullable<z.ZodString>;
+    }, z.core.$strict>>;
+    role: z.ZodEnum<{
+        generation: "generation";
+        proxy: "proxy";
+        server: "server";
+    }>;
+}, z.core.$strict>;
+export type McpLifecycleRecord = z.infer<typeof recordSchema>;
+type Client = NonNullable<McpLifecycleRecord["client"]>;
+type ConnectionClaim = {
+    state: "held";
+    release(): void;
+} | {
+    state: "duplicate";
+    pid: number;
+} | {
+    state: "unknown" | "retry";
+};
+/** macOS kernel addresses of fd 0 and fd 1 for each pid (`lsof -F pfd`, e.g. `0x3c9d…,0x6c0f…`); null when any is unreadable. */
+export declare function lsofStdioAddresses(pids: number[]): Map<number, string> | null;
+/** Test seams (T564), like procSeams. Production code never reassigns them. */
+export declare const connectionSeams: {
+    endpoint: () => string | null;
+    addresses: (pids: number[]) => Map<number, string> | null;
+};
+export declare const _resetConnectionConfirmationsForTests: () => void;
+/**
+ * Publish the complete owner atomically; never infer a connection from its provider PID or session id.
+ * T564: macOS reports stdio sockets with dev -1 and an inode that live, separate connections can share. A live owner of
+ * the fstat key is a duplicate reader only when lsof shows the same kernel addresses on fd 0 and 1; a different connection
+ * claims its own address-qualified key, and unreadable addresses keep serving (unknown) rather than exit.
+ */
+export declare function claimMcpConnection(home: string): ConnectionClaim;
+/** The original proxy follows the newest generation, including its birth rather than PID alone. */
+export declare function recordMcpGeneration(home: string, originalPid: number, next: Client): void;
+/** No process inspection or filesystem work until the first poll; initialize stays independent of mailbox readiness. */
+export declare function startMcpLifecycle(home: string): {
+    home: string;
+    claimConnection(): ConnectionClaim;
+    releaseConnection(): void;
+    /** Capture detectHost's actual provider, never an intermediate reload parent or PID 1. */
+    watchClient(next: Client): void;
+    /** The caller must bound synchronous database cleanup (busy_timeout=0); timers cannot interrupt a SQLite wait. */
+    onShutdown(fn: () => void): void;
+    retireToProxy(): void;
+    shutdown: (code?: number) => void;
+    dispose: () => void;
+};
+export interface McpOrphanCensus {
+    total: number;
+    orphans: number;
+    orphanRssBytes: number;
+    unknown: number;
+    unknownMemory: number;
+    unavailable: boolean;
+}
+export interface MbxProcess {
+    kind: "mcp" | "watch";
+    pid: number;
+    ppid: number;
+    start: string | null;
+    alive: boolean | null;
+    clientPid: number | null;
+    client: "live" | "dead" | "reused" | "unknown";
+    rssBytes: number | null;
+}
+/** Read-only inventory: legacy/watch processes without a recorded client retain unknown liveness. */
+export declare function mbxProcessInventory(home: string, inspect?: typeof inspectLeaseProcesses): {
+    processes: MbxProcess[];
+    unavailable: boolean;
+};
+/** Read-only: PID 1, missing records and unavailable evidence never prove an orphan. RSS from ps is KiB. */
+export declare function mcpOrphanCensus(home: string, inspect?: typeof inspectLeaseProcesses): McpOrphanCensus;
+export declare function mcpOrphanCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
+    level: "ok" | "warn";
+    label: string;
+    fix?: string;
+};
+export {};

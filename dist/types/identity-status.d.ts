@@ -1,0 +1,53 @@
+import { type ProcessEvidence } from "./identity-leases.ts";
+import { type RepoAssociation } from "./repo-association.ts";
+export interface IdentityStatus {
+    name: string;
+    /** held: a live session holds it; idle: held by a quiet conversation of a shared provider process (claimable);
+     *  available: claimable; unknown: the holder could not be verified; legacy: never leased; conflict: owner recovery. */
+    state: "held" | "idle" | "available" | "unknown" | "legacy" | "conflict";
+    /** Computed by the same function a claim uses (identity-availability.ts). */
+    claimable: boolean;
+    reason: string;
+    role: string | null;
+    description: string | null;
+    /** Chosen with a role (register, launch config, rename): false for names an older version generated. */
+    registered: boolean;
+    /** Retired by identity prune (T209): hidden from the default listing unless a session holds it. */
+    retired: boolean;
+    projects: string[];
+    /** T330: the repository of the newest project folder (null when it is not in a repository or was never recorded). */
+    repo?: Pick<RepoAssociation, "git_root" | "repo_root" | "remote_url" | "default_branch"> | null;
+    unread: number;
+    messages: number;
+    last_activity: string | null;
+    holder: {
+        cli: string;
+        session_id: string;
+        pid: number;
+    } | null;
+}
+export declare function listIdentityStatus(home: string, options?: {
+    now?: number;
+    inspect?: (pid: number) => ProcessEvidence;
+    project?: string;
+    caller?: {
+        cli: string;
+        sessionId: string;
+        pid?: number;
+        providerPid?: number;
+        canonicalHarness?: boolean;
+    };
+    includeRetired?: boolean;
+    processTable?: () => Map<number, {
+        ppid: number;
+    }>;
+}): {
+    host: string;
+    schema_version: number;
+    observed_at: string;
+    advisory: boolean;
+    project?: string | undefined;
+    identities: IdentityStatus[];
+};
+/** Unbound session-start text (T328). Claimable rows for this directory only: name, role, last activity, unread. */
+export declare function formatUnboundStart(home: string, project: string | null | undefined): string;

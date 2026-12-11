@@ -446,6 +446,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/node.ts": { max: 15, category: "by name (the caller's own mailbox)", why: "inbox/ack/canSee/search and the writers; TBD-WAKE's per-sender wake rate counts one sender's deliveries to the named recipient; the project sections, mark-read and ack read only slots readableSlots() returns inside the holder's own lease" },
   "src/prompt-hook.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "the Claude prompt fast path: the bound agent's own unacked deliveries and read-for-30-min check (d.agent=?); counts and ids only" },
   "src/probe.ts": { max: 1, category: "per message", why: "one message and one target" },
+  "src/relay-move.ts": { max: 1, category: "per message", why: "0.5.64 relay move: EXISTS over one message's deliveries (was it delivered here at all); lists no mailbox names" },
   "src/project-ledger.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "members' deliveries, plus the caller-aware exclusion of project-mailbox mail before LIMIT (asserted over MCP in project-mailbox-mcp.test.ts)" },
   "src/project-mailbox.ts": { max: 1, category: "writer", why: "allocation checks that a slot name has no deliveries" },
   "src/receipts.ts": { max: 1, category: "per message", why: "the recipients of one message; a slot shows as a project mailbox" },
