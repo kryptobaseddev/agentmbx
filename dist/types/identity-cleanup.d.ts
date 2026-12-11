@@ -1,0 +1,161 @@
+import { z } from "zod";
+import { type ProcessEvidence } from "./identity-leases.ts";
+import type { MbxNode } from "./node.ts";
+import { type Store } from "./store.ts";
+type CleanupReadContext = {
+    store: Pick<Store, "db">;
+    host: string;
+};
+export interface BasenameMigrationPlan {
+    project: string;
+    key: string;
+    source: string | null;
+    target: string | null;
+    ids: string[];
+    preserved: number;
+    aliasCorrect: boolean;
+    reason: string | null;
+}
+/** Pure candidate assessment shared by the read-only preview and guarded apply. No authority is granted by a preview. */
+export declare function basenameMigrationPlan(node: CleanupReadContext, project: string, now?: number): BasenameMigrationPlan;
+/** Existing-store read snapshot: never construct MbxNode, initialize keys, repair schema or allocate a slot. */
+export declare function readBasenameMigrationPlan(home: string, project: string): BasenameMigrationPlan;
+/** Lead-only migration under its existing write lease; use the shared mover, never bootstrap a second route. */
+export declare function migrateBasename(node: MbxNode, caller: string, project: string, now?: Date): {
+    source: string;
+    target: string;
+    project: string;
+    moved: number;
+    ids: string[];
+    preserved: number;
+};
+export declare const retiredKey: (name: string) => string;
+export declare const isRetired: (node: MbxNode, name: string) => boolean;
+/** Where a pruned mailbox's unread mail goes: its project's mailbox (T495). */
+export interface PruneForward {
+    slot: string;
+    label: string;
+    unread: number;
+}
+export interface PruneRow {
+    name: string;
+    reason: string;
+    messages: number;
+    last_activity: string | null;
+    forward?: PruneForward;
+}
+/**
+ * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
+ * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.
+ */
+export declare function pruneCandidates(node: MbxNode, o?: {
+    days?: number;
+    now?: number;
+    inspect?: (pid: number) => ProcessEvidence;
+}): {
+    retire: PruneRow[];
+    kept: PruneRow[];
+};
+/**
+ * Retire a mailbox: it leaves listings, routing and suggestions, and its stale bindings and name memories go. Its messages
+ * and delivery history stay (replay and audit still see them); claiming the name later brings it back.
+ */
+export declare function retireMailbox(node: MbxNode, name: string, by: string): void;
+/**
+ * Apply a prune: each row's unread mail moves to its project mailbox and the mailbox is retired, in one transaction per mailbox.
+ * Authority is the user running `--apply`, exactly like retiring today; only a generated, unheld, inactive name's mail moves, and only
+ * into its own project's mailbox.
+ */
+export declare function applyPrune(node: MbxNode, rows: PruneRow[], by: string): {
+    retired: number;
+    forwarded: number;
+};
+/** Un-retire a name that a session explicitly claims or registers again. */
+export declare function reviveMailbox(node: MbxNode, name: string): void;
+declare const forwardSchema: z.ZodObject<{
+    v: z.ZodLiteral<1>;
+    type: z.ZodLiteral<"identity-forward">;
+    id: z.ZodString;
+    owner_fp: z.ZodString;
+    host: z.ZodString;
+    host_fp: z.ZodString;
+    from: z.ZodString;
+    to: z.ZodString;
+    unread: z.ZodNumber;
+    issued_at: z.ZodNumber;
+    expires_at: z.ZodNumber;
+}, z.core.$strict>;
+export type ForwardPayload = z.infer<typeof forwardSchema>;
+/** What the owner signs to move `from`'s unread mail to `to` (and route `from` to `to` from then on). */
+export declare function buildForward(node: MbxNode, from: string, to: string, now?: number): ForwardPayload;
+/** Who allowed an unread-mail move (T495). The audit row names it, so every path is attributable. */
+export type ForwardAuthority = "owner" | "lead" | "prune";
+export interface MoveOptions {
+    authority: ForwardAuthority;
+    /** The project key a lead or prune move is scoped to. */
+    project?: string;
+    /** The lead record that authorised a lead move. */
+    lead?: {
+        agent: string;
+        record: string;
+    };
+    /** Audit fields that belong to one path only (the owner's signature). */
+    extra?: Record<string, unknown>;
+    /** T494 alone leaves read/acked source copies in place and records every migrated copy. */
+    basenameMigration?: boolean;
+}
+/**
+ * Move `from`'s unread deliveries to `to` (acked history stays, the SAME message ids are re-delivered, nothing is re-signed) and
+ * route `from` to `to` from then on. A project mailbox is never aliased to a persona: later project mail must keep going to the
+ * project mailbox. The one place that moves unread mail, whoever authorised it; the caller proves the authority and runs this inside
+ * its own transaction. Returns the moved ids so the caller can say what moved.
+ */
+export declare function moveUnread(node: MbxNode, from: string, to: string, o: MoveOptions): {
+    moved: number;
+    ids: string[];
+};
+/** Apply an owner-signed forward: unread mail moves (acked history stays), and `from` routes to `to` from now on. */
+export declare function applyForward(node: MbxNode, approval: {
+    payload: ForwardPayload;
+    sig: string;
+}, now?: number): {
+    moved: number;
+};
+export type LeadForwardAuth = {
+    ok: true;
+    project: string;
+    label: string;
+    record: string;
+} | {
+    ok: false;
+    reason: string;
+};
+/**
+ * May `caller` move `from`'s unread mail to `to` WITHOUT the owner's signature? Only when every one of these holds, and a failure
+ * means the owner-signed path, never a quieter allowance:
+ *  1. the call runs inside `caller`'s own held WRITE lease (a name typed at a shell proves nothing);
+ *  2. `caller` is the CURRENT lead of a project on THIS host: the owner-signed, unrevoked, unexpired lead record, through the same
+ *     lookup that decides who may read and who is woken (leadingReaders). A role label, a folder or a cwd is never consulted;
+ *  3. BOTH mailboxes belong to that one project's key: its project mailbox, or a persona whose project bindings are non-empty and
+ *     ALL map to that key (a persona that also works elsewhere stays owner-only);
+ *  4. the two differ, are not both project mailboxes, the target is a mailbox on this host, and no live session holds the source.
+ * It is a pure read; the move itself is `leadForward`, which runs this again inside the same transaction.
+ */
+export declare function authorizeLeadForward(node: MbxNode, caller: string, from: string, to: string, now?: Date): LeadForwardAuth;
+export type LeadForward = {
+    ok: true;
+    moved: number;
+    ids: string[];
+    project: string;
+    label: string;
+} | {
+    ok: false;
+    reason: string;
+};
+/**
+ * The project lead moves unread mail between mailboxes of its own project. The authority is re-checked inside the transaction that
+ * moves the mail, so a lead replaced, revoked or expired between the check and the move moves nothing. A refusal is audited
+ * (`identity.forward_refused`) and returned, never thrown: the caller then asks for the owner's signature instead.
+ */
+export declare function leadForward(node: MbxNode, caller: string, from: string, to: string, now?: Date): LeadForward;
+export {};

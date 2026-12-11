@@ -3,6 +3,19 @@
   "version": "0.5.63",
   "description": "AgentMBX: signed messages between AI coding agents (Claude, Codex, Kimi, OpenCode, Hermes, Antigravity) on one machine and across a LAN, with wake-up adapters and an owner-authority master agent.",
   "type": "module",
+  "main": "./dist/core.js",
+  "types": "./dist/types/core.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/core.d.ts",
+      "default": "./dist/core.js"
+    },
+    "./core": {
+      "types": "./dist/types/core.d.ts",
+      "default": "./dist/core.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "agentmbx": "bin/agentmbx.js"
   },
@@ -12,7 +25,7 @@
   "scripts": {
     "test": "AGENTMBX_DEV=1 node --test --test-concurrency=1 --test-timeout=240000 --test-force-exit $(ls test/*.test.ts | grep -v 'test/kimi-web\\.test\\.ts') && AGENTMBX_DEV=1 node --test --test-concurrency=1 --test-timeout=240000 test/kimi-web.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.types.json",
     "build:macos": "bash scripts/build-macos-app.sh",
     "check-dist": "npm run build && git diff --exit-code -- dist",
     "build:sea": "node scripts/build-sea.mjs",

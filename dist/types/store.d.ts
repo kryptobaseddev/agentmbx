@@ -1,0 +1,101 @@
+import { DatabaseSync } from "node:sqlite";
+import type { Envelope } from "./envelope.ts";
+export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
+/**
+ * Store layout version (PRAGMA user_version). Bump it with every schema change. A process that finds a newer version
+ * (an old MCP server still running after an upgrade) refuses to write instead of failing with raw SQL errors.
+ */
+export declare const SCHEMA_VERSION = 3;
+/** Store wait for a lock held by another process. Hooks run with MBX_BUSY_TIMEOUT_MS=150 (src/hook-entry.ts); everything else keeps 5 s. */
+export declare function defaultBusyTimeoutMs(env?: NodeJS.ProcessEnv): number;
+/** Startup can yield and retry contention without blocking the transport or leaking a partly constructed node. */
+export declare function withStoreBusyTimeout<T>(busyTimeoutMs: number, fn: () => T): T;
+export declare function isStoreBusy(error: unknown): boolean;
+/** SQLite's per-statement wait for the write lock (PRAGMA busy_timeout). One source of truth with the hook supervisor: MBX_BUSY_TIMEOUT_MS overrides 5000 (defaultBusyTimeoutMs). */
+export declare const busyTimeoutMs: () => number;
+/** The overall budget a one-shot CLI command spends retrying a busy store. MBX_BUSY_DEADLINE_MS overrides 30000. */
+export declare const busyDeadlineMs: () => number;
+/** A write transaction held at least this long is logged (stderr and <home>/slow-tx.log). MBX_SLOW_TX_MS=off disables. */
+export declare const slowTxMs: () => number;
+export declare const SLOW_TX_LOG_BYTES: number;
+/** The store stayed locked by another process past the retry deadline. Nothing this command started was committed. */
+export declare class StoreBusyError extends Error {
+    readonly code = "STORE_BUSY";
+    readonly retryable = true;
+    readonly attempts: number;
+    readonly waitedMs: number;
+    constructor(attempts: number, waitedMs: number, cause: unknown);
+}
+export interface BusyRetryOptions {
+    /** Overall budget across attempts, waits included (default busyDeadlineMs()). */
+    deadlineMs?: number;
+    /** First backoff ceiling; each retry doubles it up to maxDelayMs (full jitter: a uniform wait in [ceiling/2, ceiling]). */
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    /** When given, each attempt's SQLite busy_timeout is cut to the time left, so the deadline also bounds SQLite's own wait. */
+    store?: Store;
+    now?: () => number;
+    sleep?: (ms: number) => void;
+    random?: () => number;
+}
+/**
+ * Run a synchronous store operation, retrying while SQLite reports the store busy or locked. The callback must be one
+ * transaction (or a sequence that is safe to repeat): a busy error rolls the transaction back, so a retry starts clean.
+ * Past the deadline it throws StoreBusyError (code STORE_BUSY, retryable) with the last busy error as its cause.
+ * The default sleep (Atomics.wait) blocks the event loop, so call this only from a one-shot CLI command, never from
+ * the daemon or the MCP server.
+ */
+export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetryOptions): T;
+export declare class Store {
+    #private;
+    db: DatabaseSync;
+    private localHost;
+    private txDepth;
+    private txFailure;
+    constructor(home: string, options?: {
+        allowIdentityMigration?: boolean;
+        host?: string;
+    });
+    close(): void;
+    /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+    setBusyTimeout(ms: number): void;
+    schemaVersion(): number;
+    /** The agentmbx version that migrated this store to its current schema, when it recorded one. */
+    upgradedBy(): string | null;
+    /** Throws a clear "restart" error when a newer agentmbx has upgraded the store since this process started. */
+    assertCurrent(running?: string): void;
+    tx<T>(fn: () => T): T;
+    /** A consistent WAL read snapshot that does not reserve the database's writer slot. */
+    readTx<T>(fn: () => T): T;
+    private transaction;
+    private runTransaction;
+    /** TBD-SEND: one line per write transaction that held the store's write lock for MBX_SLOW_TX_MS or longer (default 1 s), so the
+     *  process behind "database is locked" can be found. Written after the lock is released; it never fails the transaction. */
+    private noteSlowTransaction;
+    audit(event: string, detail?: unknown): void;
+    get(k: string): string | undefined;
+    set(k: string, v: string): void;
+    hasMessage(id: string): boolean;
+    /** This host stored the message once and retention pruned it (a tombstone, src/retention.ts). */
+    wasPruned(id: string): boolean;
+    /** Insert once (id dedupe). Returns false when the id was already stored. */
+    insertMessage(e: Envelope, origin: string, trust: string, authority: unknown | null): boolean;
+    addDelivery(msgId: string, agent: string, state?: DeliveryState): void;
+    setDelivery(msgId: string, agent: string, state: DeliveryState, note?: string | null): boolean;
+}
+export interface MessageRow {
+    id: string;
+    ts: string;
+    from_addr: string;
+    thread: string;
+    reply_to: string | null;
+    kind: string;
+    subject: string;
+    body: string;
+    envelope: string;
+    origin: string;
+    trust: string;
+    authority: string | null;
+    received_at: string;
+    state?: string;
+}

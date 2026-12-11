@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import type { KeyPair } from "./crypto.ts";
 import { exchangeDeviceSession, postJson } from "./cloud-key.ts";
 
-export const DEFAULT_LOGIN_BASE_URL = "https://accounts.agentmbx.com/api/auth";
+export const DEFAULT_LOGIN_BASE_URL = "https://api.cleocode.dev/api/auth";
 export const LOGIN_CLIENT_ID = "agentmbx-cli";
 export const DEVICE_CODE_PATH = "/device/code";
 export const DEVICE_TOKEN_PATH = "/device/token";

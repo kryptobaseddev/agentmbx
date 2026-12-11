@@ -1,0 +1,89 @@
+import { type StdioOptions } from "node:child_process";
+export interface Proc {
+    ppid: number;
+    start: string;
+}
+/** fstat identity of both client pipe ends; inherited fds and exec keep it. On macOS separate live socket connections can share it, so claimMcpConnection confirms a collision with lsof (T564). */
+export declare function stdioEndpoint(): string | null;
+/** Count of ps spawns for process evidence (T206 measurement); never reset by production code. */
+export declare const processEvidenceSpawns: {
+    count: number;
+};
+type PsOptions = {
+    env: NodeJS.ProcessEnv;
+    timeout?: number;
+    stdio?: StdioOptions;
+};
+/** Test seam (T332): the platform branch and the ps runner. Production code never reassigns either. */
+export declare const procSeams: {
+    platform: NodeJS.Platform;
+    ps: (args: string[], options: PsOptions) => string;
+};
+/** Synchronous sleep for retry backoff; evidence paths must stay synchronous. */
+export declare const sleepSync: (ms: number) => void;
+/**
+ * Share one process table across a synchronous operation. The table is read on the first
+ * procTable() inside the scope, not before it, so a scope that never asks spawns nothing (T591).
+ * A filled table is the module cache, at most 2 s old, and start times do not change within it,
+ * so proof decisions (start equality) cannot drift. Expired or escaped scopes fail closed.
+ */
+export declare function withProcSnapshot<T>(operation: () => T): T;
+/** Native Linux evidence works in minimal containers without ps and does not depend on locale/TZ. */
+export declare function readLinuxProcess(pid: number, bootId?: string): (Proc & {
+    dead: boolean;
+}) | null;
+export declare function procTable(maxAgeMs?: number): Map<number, Proc>;
+export declare const procStart: (pid: number | null | undefined) => string | null;
+/** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
+export declare function residentStartOf(pid: number | null | undefined): string | null;
+/** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
+export declare function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean;
+/** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
+ *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
+export declare function provenProcess(pid: number | null | undefined, start: string | null | undefined): boolean;
+/** This process's ancestors, nearest first (the shell, the agent CLI, its parents …). */
+export declare function ancestors(pid?: number, max?: number): number[];
+/** Lease-format evidence from one full process table: BSD one-second birth resolution, rendered in UTC. */
+export type PsEvidence = {
+    zombie: boolean;
+    start: string;
+};
+/**
+ * Every process's lease evidence from one `ps -A` (T332). On macOS `ps -p <a,b,…>` costs 0.3-0.7 s (it hit the 1 s
+ * timeout under load), while the full table costs about 30 ms; filtering in process keeps one read per pass, never one per
+ * pid. Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
+ * Returns null when ps fails or times out; that failure is not cached, so the next call reads again.
+ */
+export declare function psEvidenceTable(maxAgeMs?: number): {
+    at: number;
+    table: Map<number, PsEvidence>;
+} | null;
+export declare const _resetPsEvidenceCache: () => void;
+export declare const _resetProcCache: () => void;
+/**
+ * The session id Claude Code currently records for its process `pid` (~/.claude/sessions/<pid>.json). /clear, /resume
+ * and compaction rewrite it while the same process (and its mbx MCP server) lives on, so it is read fresh each time.
+ */
+export declare function claudeSessionId(pid: number): string | null;
+/** Epoch ms for any recorded start format: `linux:boot:ticks`, `ps-utc:` (UTC lstart), or procTable's
+ *  raw local-zone lstart. Null when the string is none of those — unparseable is never proof of reuse. */
+export declare function recordedStartEpochMs(start: string): number | null;
+/** The same recorded process birth across formats: mcp-process rows record procStart's raw lstart (or
+ *  linux: ticks) while lease evidence is ps-utc. Returns false only when both starts parse and name
+ *  different moments (a reused pid); an unparseable start is not proof of reuse, so the row keeps. */
+export declare function recordedStartMatches(recorded: string, live: string): boolean;
+/** The process start as epoch ms, comparable with ISO timestamps (T337 review: reject a session row older than its process). */
+export declare function procStartEpochMs(pid: number): number | null;
+/** The grok CLI tracks live sessions in active_sessions.json: [{session_id, pid, cwd, opened_at}].
+ *  T337: this MCP server is that grok process's child, so a pid match names its session. Review:
+ *  one process can host several sessions (forks, "+ New Agent") — never guess unless exactly one
+ *  row matches; a row older than the process is a reused pid's leftover, never its session. */
+export declare function grokSessionId(pid: number): string | null;
+/** grok switches sessions in-process (/new, /clear, /resume): re-read the registry when it changes (review med 7). */
+export declare function grokSessionTracker(pid: number): () => string | null;
+/**
+ * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
+ * inode, size or modification time changed.
+ */
+export declare function claudeSessionTracker(pid: number): () => string | null;
+export {};

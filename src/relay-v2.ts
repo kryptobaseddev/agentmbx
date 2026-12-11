@@ -402,9 +402,10 @@ function validAccept(s: RelaySession, node: MbxNode, r: PushResult | undefined, 
  * Push outbox rows the LAN could not deliver (≥ RELAY_AFTER_ATTEMPTS failures, backoff due). Runs before the LAN pass,
  * so a due row tries the relay first and then the LAN, under one shared backoff.
  */
-export async function relayPushOutbox(node: MbxNode, s: RelaySession, now = Date.now()): Promise<{ accepted: number; rejected: number }> {
+export async function relayPushOutbox(node: MbxNode, s: RelaySession, now = Date.now(), only?: string): Promise<{ accepted: number; rejected: number }> {
+  // only: push just this message's rows (owner relay-move --via); the daemon passes none.
   const rows = node.store.db.prepare(`SELECT o.msg_id, o.host, o.created_at, m.envelope FROM outbox o JOIN messages m ON m.id=o.msg_id
-    WHERE o.attempts >= ? AND o.next_at <= ? ORDER BY o.created_at LIMIT ?`).all(RELAY_AFTER_ATTEMPTS, iso(now), s.info.limits.max_batch) as { msg_id: string; host: string; created_at: string; envelope: string }[];
+    WHERE o.attempts >= ? AND o.next_at <= ? AND (? IS NULL OR o.msg_id = ?) ORDER BY o.created_at LIMIT ?`).all(RELAY_AFTER_ATTEMPTS, iso(now), only ?? null, only ?? null, s.info.limits.max_batch) as { msg_id: string; host: string; created_at: string; envelope: string }[];
   const batch: { row: typeof rows[number]; target: string; wire: Buffer; hash: string }[] = [];
   for (const row of rows) {
     const peer = node.approvedPeer(row.host);

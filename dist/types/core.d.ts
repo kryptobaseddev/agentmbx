@@ -1,0 +1,218 @@
+import { type Envelope } from "./envelope.ts";
+import { DEFAULT_PORT, defaultHome, MbxNode, type SendProvenanceScope } from "./node.ts";
+import type { MessageRow } from "./store.ts";
+import { type RecipientReceipt } from "./receipts.ts";
+import { type IdentityControlReceipt } from "./identity-control.ts";
+import { type RelayState } from "./relay-v2.ts";
+export { MbxNode, defaultHome, DEFAULT_PORT };
+export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState };
+export type Kind = Envelope["kind"];
+export declare const KINDS: readonly Kind[];
+/** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */
+export declare const EXIT_CODES: {
+    readonly USAGE: 2;
+    readonly NOT_FOUND: 3;
+    readonly AMBIGUOUS: 4;
+    readonly STORE_BUSY: 5;
+    readonly REFUSED: 6;
+    readonly WAIT_TIMEOUT: 7;
+};
+/** One stable error shape. code is the machine-readable reason (USAGE_ERROR, STORE_BUSY, IDENTITY_*, ...); retryable is true only for STORE_BUSY. */
+export declare class MbxError extends Error {
+    readonly code: string;
+    readonly exit: number;
+    readonly retryable: boolean;
+    constructor(message: string, code: string, exit: number);
+}
+/** The CLI exit code for any error a core call throws (2 usage, 3 not found, 4 ambiguous, 5 store busy and retryable, 1 otherwise). */
+export declare function exitCodeFor(error: unknown): number;
+/** Which held identity acts. Pass cli + session (both or neither) when several sessions share the caller, as with --cli/--session. */
+export interface Selection {
+    as?: string;
+    cli?: string;
+    session?: string;
+}
+export interface SendInput extends Selection {
+    to: string | string[];
+    subject?: string;
+    body?: string;
+    kind?: Kind;
+    replyTo?: string;
+    needsReply?: boolean;
+    urgent?: boolean;
+    onBehalfOf?: string;
+    refs?: string[];
+    origin?: "agent" | "external";
+    payload?: SendProvenanceScope["payload"];
+    context?: string;
+    sources?: string[];
+    /** 1-100 characters: the same sender and key send once; a repeat answers with the original message. */
+    idempotencyKey?: string;
+    /** Ask for a receipt token under a lease (a lease-free send always gets one). */
+    receiptToken?: boolean;
+    /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
+    newMailbox?: boolean;
+    /** Lease-free fallback sender when the caller holds no lease (the CLI passes its --as / session-name resolver). Defaults to input.as. */
+    fallbackSender?: () => string;
+}
+export type SendResult = {
+    duplicate: false;
+    id: string;
+    thread: string;
+    ref: string;
+    recipients: RecipientReceipt[];
+    local: string[];
+    remote: string[];
+    warnings: string[];
+    envelope: Envelope;
+    provenance?: unknown;
+    receipt_token?: string;
+    unverified: boolean;
+} | {
+    duplicate: true;
+    id: string;
+    thread: string | null;
+    ref: string;
+    recipients: [];
+    warnings: string[];
+    receipt_token?: string;
+    receipt_token_reissued?: boolean;
+};
+/**
+ * The send path the CLI uses (TBD-SEND): lease, taint, idempotency, receipt token and busy retry, with the lease-free
+ * unverified-sender fallback when no lease belongs to the caller. Throws MbxError-compatible errors ({ code }).
+ */
+export declare function sendMessage(node: MbxNode, input: SendInput): SendResult;
+/** One inbox entry: the same fields as agentmbx inbox --json. */
+export interface InboxItem {
+    id: string;
+    ts: string;
+    from: string;
+    to: string[];
+    subject: string;
+    kind: string;
+    thread: string;
+    reply_to: string | null;
+    needs_reply: boolean;
+    refs: string[];
+    state: string;
+    trust: string;
+}
+/** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
+export declare function inbox(node: MbxNode, sel?: Selection & {
+    all?: boolean;
+    needsReply?: boolean;
+    from?: string;
+    limit?: number;
+}): InboxItem[];
+export type ReadMode = "full" | "metadata" | "quarantine";
+/** Read one message as the CLI read does: records the read and marks it read (T765). text is the framed full view; view is set for metadata/quarantine. */
+export declare function readMessage(node: MbxNode, id: string, sel?: Selection & {
+    mode?: ReadMode;
+}): {
+    id: string;
+    message: MessageRow;
+    text: string | null;
+    view: unknown;
+};
+/** Acknowledge messages; each id is tried on its own like agentmbx ack, so one failure does not hide the rest. */
+export declare function ackMessages(node: MbxNode, ids: string[], sel?: Selection & {
+    note?: string;
+    did?: string;
+}): {
+    acked: string[];
+    failed: {
+        id: string;
+        code: string;
+        message: string;
+    }[];
+    warning: string | null;
+};
+/** Identities on this host with holder, role, claimable and unread (read-only; same data as agentmbx identity list --json). */
+export declare function identityList(home?: string, opts?: {
+    project?: string;
+    includeRetired?: boolean;
+}): {
+    host: string;
+    schema_version: number;
+    observed_at: string;
+    advisory: boolean;
+    project?: string | undefined;
+    identities: import("./identity-status.ts").IdentityStatus[];
+};
+/** Ask the session's MCP holder to claim (name) or release its identity and wait up to waitMs (0-10000) for the receipt. */
+export declare function identityControl(node: MbxNode, action: "claim" | "release", sel: {
+    cli: string;
+    session: string;
+    name?: string;
+    waitMs?: number;
+}): Promise<IdentityControlReceipt>;
+export interface CoreStatus {
+    version: string;
+    host: string;
+    home: string;
+    host_fp: string;
+    owner_fp: string | null;
+    relay: string | null;
+    relay_state: RelayState | null;
+    unread?: number;
+    agent?: string;
+}
+/** Host, relay and (with a selection) the caller's unread count. Read-only. */
+export declare function status(node: MbxNode, sel?: Selection): CoreStatus;
+/** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
+export declare function openNode(opts?: {
+    home?: string;
+}): MbxNode;
+/** A mailbox bound to one selection (as / cli / session). Close it when done; it holds the SQLite store open. */
+export declare class Mailbox {
+    readonly node: MbxNode;
+    readonly selection: Selection;
+    constructor(node: MbxNode, selection?: Selection);
+    send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult;
+    inbox(opts?: {
+        all?: boolean;
+        needsReply?: boolean;
+        from?: string;
+        limit?: number;
+    }): InboxItem[];
+    read(id: string, opts?: {
+        mode?: ReadMode;
+    }): {
+        id: string;
+        message: MessageRow;
+        text: string | null;
+        view: unknown;
+    };
+    ack(ids: string | string[], opts?: {
+        note?: string;
+        did?: string;
+    }): {
+        acked: string[];
+        failed: {
+            id: string;
+            code: string;
+            message: string;
+        }[];
+        warning: string | null;
+    };
+    status(): CoreStatus;
+    identities(opts?: {
+        project?: string;
+        includeRetired?: boolean;
+    }): {
+        host: string;
+        schema_version: number;
+        observed_at: string;
+        advisory: boolean;
+        project?: string | undefined;
+        identities: import("./identity-status.ts").IdentityStatus[];
+    };
+    claim(name?: string, waitMs?: number): Promise<IdentityControlReceipt>;
+    release(waitMs?: number): Promise<IdentityControlReceipt>;
+    close(): void;
+}
+/** Open a mailbox: openMailbox({ home, as, cli, session }). */
+export declare function openMailbox(opts?: {
+    home?: string;
+} & Selection): Mailbox;

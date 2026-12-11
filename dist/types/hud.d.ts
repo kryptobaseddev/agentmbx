@@ -1,0 +1,82 @@
+import { type ProcessEvidence } from "./identity-leases.ts";
+import { type StatusLostTo } from "./status-identity.ts";
+import type { StatusV2WithInbox } from "./status-inbox.ts";
+import type { MbxNode } from "./node.ts";
+export declare const HUD_SCHEMA: "mbx.status/v1";
+export declare const HUD_ALIVE_MAX_MS = 10000;
+export type HudResolvedBy = "session_id" | "pid" | "none";
+export interface HudStatus {
+    schema: typeof HUD_SCHEMA;
+    mbx_version: string;
+    update_available: string | null;
+    identity: {
+        name: string | null;
+        role: string | null;
+        state: "bound" | "unbound" | "ambiguous";
+        candidates?: string[];
+        lost_to?: StatusLostTo;
+    };
+    /** Every unacked delivery (new + read). Kept with this meaning so existing readers do not change (T650). */
+    unread: number;
+    /** T650: not yet read (queued, delivered, notified): the status line's headline. Absent in snapshots written before T650. */
+    new?: number;
+    /** T650: read but not acked, such as mail read and replied to without an ack. Absent before T650. */
+    read?: number;
+    needs_reply: number;
+    from_owner: number;
+    outbox_unsent: number;
+    policy: string[];
+    resolved_by: HudResolvedBy;
+}
+export declare const hudDir: (home: string) => string;
+/** Session snapshots are namespaced by CLI so an OpenCode id can never satisfy a Kimi statusline. */
+export declare const hudSessionPath: (home: string, cli: string, sessionId: string) => string;
+/** Pid snapshots carry cli, pid AND birth time: two processes started in the same second never collide. */
+export declare const hudPidPath: (home: string, cli: string, pid: number, start: string) => string;
+/** V2 siblings leave the v1 cache contract and one-cat line adapters unchanged. */
+export declare const hudSessionV2Path: (home: string, cli: string, sessionId: string) => string;
+export declare const hudPidV2Path: (home: string, cli: string, pid: number, start: string) => string;
+export declare const hudSessionLinePath: (home: string, cli: string, sessionId: string) => string;
+export declare const hudPidLinePath: (home: string, cli: string, pid: number, start: string) => string;
+export declare const hudAlivePath: (home: string) => string;
+/** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
+export declare function hudStatus(node: MbxNode, o: {
+    agent: string | null;
+    state: HudStatus["identity"]["state"];
+    resolvedBy: HudResolvedBy;
+    candidates?: string[];
+    lostTo?: StatusLostTo;
+}): HudStatus;
+/** New (unread, not yet read) mail; a snapshot from before T650 only has the unacked total. */
+export declare const newCount: (snap: Pick<HudStatus, "unread" | "new">) => number;
+/** The pre-rendered statusline segment: the daemon writes it next to each snapshot so the adapter
+ *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget). */
+export declare function hudLine(snap: HudStatus): string;
+/**
+ * Write snapshots for every bound session and (only when the resolver proves one holder) holder
+ * pid+start; drop files whose binding vanished; touch .alive. Per-row failures never abort the
+ * pass, and the whole step is wrapped by the caller's own try.
+ */
+export declare function writeHud(node: MbxNode, now?: number): void;
+/**
+ * The mbx.status/v2 emitter (T404): one v2 snapshot for a (cli, session) pair, built on top of the v1
+ * hudStatus snapshot so the two schemas never disagree on counts. Identity resolution is the caller's
+ * (the T310 resolver at every call site): an unbound session yields an explicit unbound result, never an
+ * error and never another identity's mailbox. Served by the T407 loopback endpoint and `agentmbx status
+ * --schema mbx.status/v2` (T406); `sessionId` may be null for pid-resolved CLI calls, which skip the
+ * lease/session-row lookups that need a session id.
+ */
+export declare function hudStatusV2(node: MbxNode, o: {
+    cli: string;
+    sessionId: string | null;
+    agent: string | null;
+    state: HudStatus["identity"]["state"];
+    resolvedBy: HudResolvedBy;
+    candidates?: string[];
+    lostTo?: StatusLostTo;
+    includeInbox?: boolean;
+}, cached?: {
+    v1: HudStatus;
+    processes: ReadonlyMap<number, ProcessEvidence>;
+    now: number;
+}): StatusV2WithInbox;

@@ -1,0 +1,27 @@
+import type { MbxNode } from "./node.ts";
+import type { Store } from "./store.ts";
+export declare const REMIND_AFTER_MS: number;
+export declare const ALERT_AFTER_MS: number;
+/** Ack read copies of informational mail: `ids` after a full read, or (no ids) every one not merely peeked at with a
+ *  metadata read. One audit row per call; returns the count. */
+export declare function autoAckRead(store: Store, ids?: string[], agent?: string, now?: number): number;
+export interface Unanswered {
+    id: string;
+    kind: string;
+    from: string;
+    read_at: string;
+    note: string | null;
+}
+/** Work mail `agent` read at least `age` ago (within the lookback), still unacked and with no reply from it. Newest first,
+ *  at most 20; `unreported` leaves out copies already reported, so a longer backlog is reported 20 at a time. */
+export declare function unansweredMail(node: MbxNode, agent: string, age: number, now?: number, o?: {
+    unreported?: boolean;
+}): Unanswered[];
+/** The 30 min reminder for one session, at most once per REMIND_AFTER_MS per session; null when nothing is due. */
+export declare function unansweredReminder(node: MbxNode, agent: string, session: string, now?: number): string | null;
+/** The project lead to alert about `agent`: the active lead of its latest project, on this host, and not `agent` itself. */
+export declare function leadToAlert(node: MbxNode, agent: string, now?: number): string | null;
+/** Daemon sweep: close informational mail already read, then report each message unanswered 2 h after read, once: to
+ *  the project lead, or (no lead) to its sender.
+ *  The alerted copies carry note 'unanswered', which the sender's receipts show. Returns the agents reported. */
+export declare function sweepUnanswered(node: MbxNode, now?: number): string[];
