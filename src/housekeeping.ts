@@ -14,6 +14,7 @@
 // - Indexes are created here, not in SCHEMA: adding them to SCHEMA would change the schema definition hash and make
 //   the first opener after an upgrade (often a hook with a 150 ms budget) build an index over every audit row inside
 //   its migration transaction. They are built only once the table is small enough to index quickly.
+import { budgetClock, noteHousekeepingBatch } from "./maintenance-clock.ts";
 import type { Store } from "./store.ts";
 import { isStoreBusy } from "./store.ts";
 
@@ -102,7 +103,7 @@ const indexNames = (store: Store) => new Set((store.db.prepare("SELECT name FROM
 
 /** One bounded housekeeping pass. Safe to run from the daemon on a timer and from the CLI by hand. */
 export function housekeep(store: Store, o: HousekeepingOptions = {}): HousekeepingResult {
-  const clock = o.clock ?? Date.now, started = clock(), now = o.now ?? Date.now();
+  const clock = o.clock ?? budgetClock, started = clock(), now = o.now ?? Date.now();
   const auditDays = o.auditDays ?? HOUSEKEEPING_DEFAULTS.auditDays, wakesHours = o.wakesHours ?? HOUSEKEEPING_DEFAULTS.wakesHours;
   const batch = Math.max(1, o.batchRows ?? HOUSEKEEPING_DEFAULTS.batchRows), budget = o.budgetMs ?? HOUSEKEEPING_DEFAULTS.budgetMs;
   const indexMaxRows = o.indexMaxRows ?? HOUSEKEEPING_DEFAULTS.indexMaxRows;
@@ -130,6 +131,7 @@ export function housekeep(store: Store, o: HousekeepingOptions = {}): Housekeepi
           if (overBudget()) { r.more = true; break; }
           const n = Number(store.tx(() => del.run(slot.cutoff!, batch)).changes);
           slot.deleted += n;
+          noteHousekeepingBatch();
           if (n < batch) break;
         }
       }

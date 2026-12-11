@@ -167,15 +167,32 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           registry="https://registry.npmjs.org"
+          # One deadline for the whole check (PR #427 review nit): the three retried steps allow about 15 minutes each and
+          # the tarball poll up to 30, so without it a failing release could take over an hour. Every wait below is cut to
+          # the time left, and once 20 minutes have passed the check fails instead of waiting again.
+          cap_s=1200
+          cap_end=$(( $(date +%s) + cap_s ))
+          left() { echo $(( cap_end - $(date +%s) )); }
+          capped_sleep() { # capped_sleep <seconds>: sleep at most that long, never past the deadline
+            local w="$1" l; l="$(left)"
+            [ "$l" -le 0 ] && return 0
+            [ "$w" -gt "$l" ] && w="$l"
+            sleep "$w"
+          }
+          capped() { # capped <command...>: never let one request run past the deadline (at least 1 s)
+            local l; l="$(left)"; [ "$l" -lt 1 ] && l=1
+            if [ "$(type -t "$1")" = function ]; then "$@"; else timeout "$l" "$@"; fi   # timeout cannot exec a shell function
+          }
           waits="5 10 15 20 30 45 60 60 60 60 60 60 60 60 60 60 60 60 60"   # 19 waits, 905 s in all
           retry() { # retry <what> <command...>: run until it succeeds, backing off; fail after the last wait
             local what="$1"; shift
             local i=1 w
-            if "$@"; then return 0; fi
+            if capped "$@"; then return 0; fi
             for w in $waits; do
-              echo "$what: not ready yet (try $i), waiting ${w}s"
-              sleep "$w"; i=$((i + 1))
-              if "$@"; then return 0; fi
+              if [ "$(left)" -le 0 ]; then echo "$what: still failing, and the ${cap_s}s total cap for the install check is used up"; return 1; fi
+              echo "$what: not ready yet (try $i), waiting ${w}s ($(left)s left of the ${cap_s}s cap)"
+              capped_sleep "$w"; i=$((i + 1))
+              if capped "$@"; then return 0; fi
             done
             echo "$what: still failing after $i tries"; return 1
           }
@@ -184,7 +201,11 @@ jobs:
           retry "npm view agentmbx@$v" npm view "agentmbx@$v" version dist.integrity --prefer-online
           # The tarball reaches the CDN minutes after the metadata (v0.5.28: 404 for over 5 minutes).
           url="$registry/agentmbx/-/agentmbx-$v.tgz"
-          for i in $(seq 1 90); do curl -sfI "$url" >/dev/null && break; sleep 20; done
+          for i in $(seq 1 90); do capped curl -sfI "$url" >/dev/null && break; [ "$(left)" -le 0 ] && break; capped_sleep 20; done
           home="$(mktemp -d)"; prefix="$(mktemp -d)"
           retry "npm install agentmbx@$v" env HOME="$home" npm install -g --prefix "$prefix" "agentmbx@$v" --prefer-online
-          HOME="$home" "$prefix/bin/agentmbx" --version | grep -F "agentmbx $v"
+          installed="$(HOME="$home" "$prefix/bin/agentmbx" --version)" || installed=""
+          if ! printf '%s\n' "$installed" | grep -qF "agentmbx $v"; then
+            echo "install check failed: expected 'agentmbx $v', got '${installed}' ($(left)s left of the ${cap_s}s cap)"; exit 1
+          fi
+          echo "install check passed: $installed"

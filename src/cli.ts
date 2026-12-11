@@ -1,3 +1,4 @@
+import { passClock } from "./maintenance-clock.ts";
 // mbx command line. Humans, hooks and scripts use this; agents use the MCP tools (mbx mcp).
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { constants as osConstants, homedir } from "node:os";
@@ -1335,10 +1336,10 @@ If the codes differ, do not approve: someone is in the middle.`);
       if (!Number.isInteger(budgetMs) || budgetMs < 0 || budgetMs > 600_000) die("--budget-ms must be 0..600000");
       const before = storeFootprint(node.store);
       // One deadline for the whole command: housekeeping and retention share --budget-ms instead of each getting all of it.
-      const passStarted = performance.now();
+      const passStarted = passClock();
       const h = housekeep(node.store, { dryRun: !!o["dry-run"], budgetMs });
       const days = configuredRetention(node.config);
-      const leftMs = Math.max(0, Math.floor(budgetMs - (performance.now() - passStarted)));
+      const leftMs = Math.max(0, Math.floor(budgetMs - (passClock() - passStarted)));
       const mail = days && !o["dry-run"] ? pruneBatched(node.store, days, { budgetMs: leftMs }) : null;
       const after = storeFootprint(node.store);
       if (o.json) return console.log(JSON.stringify({ before, housekeeping: h, retention: mail ?? { configured_days: days }, after }, null, 2));
