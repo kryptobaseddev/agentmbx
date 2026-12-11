@@ -14,6 +14,8 @@ import {
   type CloudExchangeIO, type CloudPostResult, type HostEnrolment,
 } from "../src/cloud-key.ts";
 import { canonical, fingerprint, generateKeyPair, signData, verifyData, type KeyPair } from "../src/crypto.ts";
+import { MbxNode } from "../src/node.ts";
+import { readLink } from "../src/sync-client.ts";
 
 const TOKEN = "mbx-login-token-do-not-store";
 const BEARER = "mbx-bearer-do-not-store";
@@ -399,4 +401,32 @@ test("a sign-in URL with a query does not receive the device token", async () =>
   });
   assert.equal(outcome.ok, false);
   assert.deepEqual(calls, []);
+});
+
+// T388 Phase 0 (council run 20261211T211733Z-ea7fda88, owner decision D047). Red on purpose.
+// ADR-0003 (agentmbx-cloud docs/adr/0003) says HostEnrolment carries sync_url and the contract range, and
+// syncOnce (src/sync-client.ts) reads both from the sync.link kv. But nothing in src/ writes sync.link
+// (rememberAck only rewrites an existing link), so every host stays "unlinked" and never syncs to the cloud.
+// This contradicts "exchange stores the allowlist only" above, which drops sync_url: resolving that
+// conflict (persist the link at login, or add an explicit link step) is the Phase 0 decision.
+test("T388: a host that completes login is linked for cloud sync", { todo: "T388 Phase 0: login never writes sync.link" }, async () => {
+  const home = homeDir();
+  const server = await serve((hit) => {
+    if (hit.url === ENROL_PATH && hit.authorization === `Bearer ${TOKEN}`) {
+      return { status: 200, json: { ...ENROLMENT, sync_url: "wss://sync.example/v1/host/sync", contract: { min: 1, max: 3 } } };
+    }
+    return happyRoute(hit);
+  });
+  try {
+    const outcome = await exchangeDeviceSession({
+      home, hostKey: generateKeyPair(), hostName: "macbook", audience: server.base, deviceToken: TOKEN,
+    }, ioFor([]));
+    assert.equal(outcome.ok, true);
+    const node = new MbxNode(home, { host: "macbook" });
+    try {
+      const link = readLink(node.store.get.bind(node.store));
+      assert.notEqual(link, null, "login completed but sync.link is unset, so syncOnce returns 'unlinked'");
+      assert.equal(link?.sync_url, "wss://sync.example/v1/host/sync");
+    } finally { node.close(); }
+  } finally { await server.close(); }
 });
