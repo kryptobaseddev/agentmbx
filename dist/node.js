@@ -13,7 +13,7 @@ import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-ro
 import { CAPS, capsNeeded, attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
-import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
+import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
@@ -1605,10 +1605,15 @@ export class MbxNode {
             return { ok: false, reason: `${fromHost} is not a paired host` };
         if (msg && (msg.origin !== fromHost || msg.trust !== "verified"))
             return { ok: false, reason: `the message did not arrive verified from ${fromHost}` };
-        if (!peer.owner_pubkey)
-            return { ok: false, reason: `paired host ${fromHost} has no owner key` };
-        if (!mine.includes(peer.owner_pubkey))
+        if (!peer.owner_pubkey || !mine.includes(peer.owner_pubkey)) {
+            // T790: an owner-signed device record (agentmbx owner add-device) for this exact host key is evidence too.
+            const cert = certifiedDevice(this.store.db, fromHost, peer.pubkey, mine);
+            if (cert)
+                return { ok: true, evidence: `paired host ${fromHost} certified by owner ${cert.owner_fp} (device record ${cert.id})` };
+            if (!peer.owner_pubkey)
+                return { ok: false, reason: `paired host ${fromHost} has no owner key and no owner-signed device record (on the machine with your owner key: agentmbx owner add-device ${fromHost})` };
             return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+        }
         return { ok: true, evidence: `paired host ${fromHost} under owner ${fingerprint(peer.owner_pubkey)}` };
     }
     /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */

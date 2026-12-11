@@ -162,6 +162,15 @@ export declare const verifySigned: (s: Signed<AnyRecord>, ownerPub: string) => b
 /** Owner keys this host takes policies from: its own owner key, or the one it adopted when pairing. */
 export declare function ownerKeys(db: DatabaseSync): string[];
 /**
+ * T790: the owner certified `host` (with exactly this host key) as one of their machines: a `device` record signed by one
+ * of `owners`, with the matching host key, not revoked (a revocation naming the record, or a revoke-all at or after it).
+ * This is how a paired host with no pairing-time owner key (grok-box, hel1) still proves it shares this host's owner.
+ */
+export declare function certifiedDevice(db: DatabaseSync, host: string, hostPub: string, owners: string[]): {
+    id: string;
+    owner_fp: string;
+} | null;
+/**
  * Verify and store a signed policy or revocation. Returns an error string, or null when stored (or already known).
  * `issuer`: the owner's own machine keeps policies it issued for other hosts too, so offline hosts can pull them later
  * (a stored policy only applies where its `to.hosts` names the host).

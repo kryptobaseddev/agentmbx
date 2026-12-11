@@ -12,7 +12,7 @@ import { dispatchWakes, hasWakeAuthority } from "../src/wake.ts";
 import { recipientReceipts } from "../src/receipts.ts";
 import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
-import { acceptSigned, hasClass, makePolicy, makeRevocation, makeWakePolicy, policySummary, type AnyRecord } from "../src/policy.ts";
+import { acceptSigned, hasClass, issueSigned, makeDevice, makePolicy, makeRevocation, makeWakePolicy, policySummary, type AnyRecord } from "../src/policy.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
@@ -281,4 +281,33 @@ test("review B2 the kill switch (policy revoke --all) keeps the owner opt-out in
   assert.match(after.reason, /owner wake deny/);
   sign(makeRevocation(optOut.id, owner.publicKey, new Date(Date.parse(optOut.iat) + 2)));
   assert.equal(n.wakeDecision(m, "vida-lead").via, "same-owner", "revoking the opt-out by name removes it");
+});
+
+test("T790 an owner-less paired host certified with owner add-device counts as the same owner; revoking the record undoes it", async (t) => {
+  const { n, owner, sign, row } = fixture(t);
+  const issue = (rec: AnyRecord) => issueSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, n.host);
+  const bare = peerHost(t, n, "grok-box", null);
+  const before = n.sameOwner("grok-box") as { ok: false; reason: string };
+  assert.equal(before.ok, false);
+  assert.match(before.reason, /no owner-signed device record \(on the machine with your owner key: agentmbx owner add-device grok-box\)/);
+  // a record for another host key (a re-keyed or impostor box under the same name) proves nothing
+  assert.equal(issue(makeDevice("grok-box", generateKeyPair().publicKey, owner.publicKey)), null);
+  assert.equal(n.sameOwner("grok-box").ok, false);
+  const dev = makeDevice("grok-box", bare.p.key.publicKey, owner.publicKey);
+  assert.equal(issue(dev), null);
+  const ok = n.sameOwner("grok-box") as { ok: true; evidence: string };
+  assert.equal(ok.ok, true);
+  assert.match(ok.evidence, new RegExp(`certified by owner .* \\(device record ${dev.id}\\)`));
+  assert.equal(n.wakeDecision(row(bare.deliver("from grok-box")), "vida-lead").via, "same-owner");
+  // a record signed by some other owner key is not this host's owner's word
+  const other = generateKeyPair();
+  const { n: n2 } = fixture(t);
+  const bare2 = peerHost(t, n2, "hel1", null);
+  const forged = makeDevice("hel1", bare2.p.key.publicKey, other.publicKey);
+  n2.store.db.prepare("INSERT INTO devices (id,record,sig,received_at) VALUES (?,?,?,?)").run(forged.id, JSON.stringify(forged), signData(other.privateKey, canonical(forged)), new Date().toISOString());
+  assert.equal(n2.sameOwner("hel1").ok, false);
+  // revoke the device record: back to ask
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(sign(makeRevocation(dev.id, owner.publicKey)), null);
+  assert.equal(n.sameOwner("grok-box").ok, false);
 });
