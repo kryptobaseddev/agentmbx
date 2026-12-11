@@ -226,24 +226,43 @@ export function listIdentityStatus(home, options = {}) {
         ...(options.project ? { project: options.project } : {}),
         identities: options.project ? all.filter(i => inProject.has(i.name)) : all };
 }
+/**
+ * T779: the name to suggest when registering. The <project>-<role> shape is advice, not a rule (only auto-generated and
+ * reserved names are refused). When two or more of the project's identities share a prefix (axiom-lead, axiom-qa), that
+ * prefix wins over the directory name (axiom-app); otherwise the directory name, else the bare placeholder.
+ */
+export function suggestedIdentityName(project, names = []) {
+    const counts = new Map();
+    for (const n of names) {
+        const i = n.indexOf("-");
+        if (i > 0)
+            counts.set(n.slice(0, i), (counts.get(n.slice(0, i)) ?? 0) + 1);
+    }
+    const shared = [...counts].filter(([, c]) => c >= 2).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+    const base = shared ?? project?.split(/[/\\]/).filter(Boolean).at(-1);
+    return base ? `${base}-<role>` : "<project>-<role>";
+}
 /** Unbound session-start text (T328). Claimable rows for this directory only: name, role, last activity, unread. */
 export function formatUnboundStart(home, project) {
     const head = "This session has no mailbox identity yet.";
     const stay = "The session stays unbound until you claim or register. Never invent a random name.";
-    const base = project?.split(/[/\\]/).filter(Boolean).at(-1);
-    const suggest = base ? `${base}-<role>` : "<project>-<role>";
+    let identities = [], listed = true;
+    if (project) {
+        try {
+            identities = listIdentityStatus(home, { project }).identities;
+        }
+        catch {
+            listed = false;
+        }
+    }
+    const suggest = suggestedIdentityName(project, identities.map(i => i.name));
     const claim = `Claim one with mbx_identity {"action":"claim","name":"<name>"}`;
     const register = `or register a new one with mbx_identity {"action":"register","name":"${suggest}","role":"<role>"}`;
     const actions = `${claim} ${register}. ${stay}`;
     if (!project)
         return `${head} No mailboxes for this directory. ${actions}`;
-    let identities = [];
-    try {
-        identities = listIdentityStatus(home, { project }).identities;
-    }
-    catch {
+    if (!listed)
         return `${head} Mailboxes for this directory could not be listed. ${actions}`;
-    }
     const claimable = identities.filter(i => i.claimable);
     if (!identities.length)
         return `${head} No mailboxes for this directory. ${actions}`;

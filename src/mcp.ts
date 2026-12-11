@@ -25,7 +25,7 @@ import { applyIdentityTakeover, type IdentityTakeoverApproval } from "./identity
 import { opencodeProviderPid } from "./opencode-provider.ts";
 import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
-import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
+import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
 import { consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
@@ -1438,7 +1438,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const out = { ...result, you: bound(state) ? { agent: state.agent, address: `${state.agent}@${node.host}`, ...(state.coUse ? { co_use: CO_USE_NOTE } : {}) }
         : { agent: null, pending: state.pending ?? null, reason: state.lostTo ?? state.pendingReason ?? null },
         next: bound(state) ? "This session already holds an identity; release it before claiming another."
-          : `Claim one with claimable true ({"action":"claim","name":"<name>"}), or register a new identity ({"action":"register","name":"<project>-<role>","role":"<role>"}).${!all ? " Pass all:true for every identity on this host." : ""}` };
+          : `Claim one with claimable true ({"action":"claim","name":"<name>"}), or register a new identity ({"action":"register","name":"${suggestedIdentityName(all ? undefined : project, all ? [] : result.identities.map((i) => i.name))}","role":"<role>"}); the name shape is advice, not a rule.${!all ? " Pass all:true for every identity on this host." : ""}` };
       return text(JSON.stringify(out, null, 2), out);
     }
     if (action === "release" && state.coUse) {
@@ -1534,7 +1534,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   server.registerTool("mbx_identity", {
     title: "List, claim, register or release an mbx identity",
-    description: "Every mailbox is a chosen identity with a role; AgentMBX never invents one. list: this project's identities (all:true for the host) with role, state, claimable, unread and holder; claimable is exactly what a claim will accept. claim: resume an identity whose holder is gone (pass role to claim a mailbox that has none yet). register: create a new identity, name <project>-<role>, with a role. release: detach this session's identity (only when the owner ends the session or hands it off; mail is preserved), optionally saving a handoff note of at most 4000 characters. A session holds one identity at a time: release before claiming another. Next: mbx_inbox after claiming.",
+    description: "Every mailbox is a chosen identity with a role; AgentMBX never invents one. list: this project's identities (all:true for the host) with role, state, claimable, unread and holder; claimable is exactly what a claim will accept. claim: resume an identity whose holder is gone (pass role to claim a mailbox that has none yet). register: create a new identity with a role; name it <prefix>-<role>, using the prefix this project's identities already share (else the project name). The shape is advice: only auto-generated and reserved names are refused. release: detach this session's identity (only when the owner ends the session or hands it off; mail is preserved), optionally saving a handoff note of at most 4000 characters. A session holds one identity at a time: release before claiming another. Next: mbx_inbox after claiming.",
     inputSchema: { action: z.enum(["list", "claim", "register", "release"]),
       name: z.string().regex(NAME_RE).optional().describe("identity to claim or register, e.g. agentmbx-reviewer"),
       role: z.string().regex(ROLE_RE).optional().describe("short role label, e.g. lead, reviewer, builder (required to register)"),
