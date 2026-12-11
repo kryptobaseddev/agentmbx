@@ -1,7 +1,15 @@
 import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
+
 export const MCP_ERROR_LOG_BYTES = 256 * 1024;
+
+/** Same test as store.ts isStoreBusy (SQLITE_BUSY / SQLITE_LOCKED). Duplicated on purpose: this file is loaded alone, before anything
+ *  else can fail, so it imports nothing (test/startup-logs.test.ts copies it into a bare install). test/prune-lock-time.test.ts pins the two together. */
+export function isBusyError(error: unknown): boolean {
+  const e = error as { errcode?: number; code?: string } | null;
+  return !!e && (e.code === "SQLITE_BUSY" || e.code === "SQLITE_LOCKED" || (typeof e.errcode === "number" && [5, 6].includes(e.errcode & 255)));
+}
 
 /** Prefix every physical line, including partial writes and multiline stacks, without changing stream callbacks. */
 export function timestampDaemonOutput() {
@@ -19,7 +27,12 @@ export function timestampDaemonOutput() {
       return write.call(stream, Buffer.concat(parts), undefined, typeof encoding === "function" ? encoding : callback);
     }) as typeof stream.write;
   }
-  process.on("uncaughtException", error => { console.error(error); process.exit(1); });
+  process.on("uncaughtException", error => {
+    // A busy store is transient (another process holds the write lock): a background task that hit it lost one tick, not
+    // the daemon. This also catches an unhandled rejection, which Node raises as an uncaught exception.
+    if (isBusyError(error)) { try { process.stderr.write("[agentmbx] a background task found the store busy (database is locked) and was skipped; the daemon keeps running\n"); } catch { /* closed stderr */ } return; }
+    console.error(error); process.exit(1);
+  });
 }
 
 /** Startup diagnostics must work before a store exists and must never replace the original failure. */

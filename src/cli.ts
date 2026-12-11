@@ -11,6 +11,7 @@ import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerA
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.ts";
 import { parseRelayFingerprint, relayPin, relaySettle } from "./relay-v2.ts";
 import { relayTick } from "./relay-pace.ts";
+import { tolerateBusy } from "./daemon-guard.ts";
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.ts";
 import { SqliteRelayStore } from "./relay-store.ts";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.ts";
@@ -164,7 +165,9 @@ Retention (default off: nothing is deleted until you set it)
   agentmbx retention [set <days> | off]             the daemon prunes settled mail older than <days> every 10 min, online (bounded passes)
   agentmbx prune [--older-than <days>] [--dry-run]  delete acked, settled mail older than the window, then VACUUM
                   never touches unacked mail or mail still held for delivery (outbox, relay); replay reports pruned history as history_pruned
-  agentmbx maintenance [--dry-run] [--json]       store size, then trim old audit/wake rows and build hot indexes (online, bounded)
+  agentmbx maintenance [--dry-run] [--json] [--budget-ms <ms>]
+                  store size, then trim old audit/wake rows and build hot indexes (online, bounded); each pass stops at the
+                  budget (default 5000 ms, 0..600000), the retention pass included, and the next run continues
 
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
   agentmbx owner init [--backend keychain|file]   agentmbx owner show
@@ -414,7 +417,7 @@ async function run(argv: string[]) {
     compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
     backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
     project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
-    "older-than": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
+    "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
     "base-url": { type: "string" }, "no-browser": { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" } } });
   if (o.help) return console.log(commandHelp(cmd));
@@ -1283,9 +1286,11 @@ If the codes differ, do not approve: someone is in the middle.`);
       armConversationLoopReports(node);
       // Presence (T201): announce this host's addresses on start, within ~10 s of an address change, and every 5 min.
       let lastAddrs = addrSignature(node), lastBeacon = 0;
-      const beacon = () => { const sig = addrSignature(node); if (sig !== lastAddrs || Date.now() - lastBeacon > 300_000) { lastAddrs = sig; lastBeacon = Date.now(); void sendPresence(node).catch(() => {}); } };
+      const beacon = tolerateBusy("presence beacon", () => { const sig = addrSignature(node); if (sig !== lastAddrs || Date.now() - lastBeacon > 300_000) { lastAddrs = sig; lastBeacon = Date.now(); void sendPresence(node).catch(() => {}); } });
+      // A busy store skips the tick (src/daemon-guard.ts): "database is locked" in a background task used to escape as an unhandled rejection and kill the daemon.
+      const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
       setInterval(beacon, 10_000).unref(); setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
-      setInterval(() => { void refreshDirectory(node); void pullPolicies(node); void refreshPeerEncKeys(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); try { node.pruneDeadSessions(); } catch { /* db busy: next minute */ } try { node.sweepStaleRows(); } catch { /* db busy: next minute */ } try { node.expirePendingPeers(); } catch { /* db busy: next minute */ } try { escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })); } catch { /* db busy: next minute */ } try { sweepUnanswered(node); } catch { /* db busy: next minute */ } }, 60_000); void refreshDirectory(node); void pullPolicies(node); void refreshPeerEncKeys(node);
+      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); try { node.pruneDeadSessions(); } catch { /* db busy: next minute */ } try { node.sweepStaleRows(); } catch { /* db busy: next minute */ } try { node.expirePendingPeers(); } catch { /* db busy: next minute */ } try { escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })); } catch { /* db busy: next minute */ } try { sweepUnanswered(node); } catch { /* db busy: next minute */ } }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
       // a policy about to lapse: one desktop reminder, 48 h ahead, with the renew command (only where the owner key is)
       const remind = () => { try { if (!node.ownerPub) return; for (const p of dueReminders(node.store.db)) void notifyDesktop({ subtitle: "Policy expires soon",
         body: `${policySummary(p)} expires ${p.exp.slice(0, 16).replace("T", " ")}Z. Renew: agentmbx policy renew ${p.id.slice(-6)}` }); } catch { /* db busy */ } };
@@ -1293,7 +1298,7 @@ If the codes differ, do not approve: someone is in the middle.`);
       // S2: mail that waited too long in a mailbox no session ever held goes back to its sender
       const returns = () => { try { returnNeverClaimed(node); } catch { /* db busy: next hour */ } };
       setInterval(returns, 3600_000).unref(); setTimeout(returns, 90_000).unref();
-      const updCheck = () => void periodicUpdateCheck(node.store, (title, text) => notifyDesktop({ subtitle: title, body: text })); // gated to once per 24 h via kv
+      const updCheck = tolerateBusy("update check", () => periodicUpdateCheck(node.store, (title, text) => notifyDesktop({ subtitle: title, body: text }))); // gated to once per 24 h via kv
       setInterval(updCheck, 3600_000).unref(); updCheck();
       // Housekeeping (store durability): every 10 min, one bounded pass (2 s budget, 2000-row transactions) trims audit
       // older than 30 days and wakes older than 24 h, and builds the hot-path indexes once the tables are small enough.
@@ -1326,7 +1331,7 @@ If the codes differ, do not approve: someone is in the middle.`);
       // Store durability: footprint, then one bounded housekeeping pass (and online retention when configured). Safe
       // while agents run: short transactions, a time budget, and a busy store just stops the pass.
       if (pos.length) die("maintenance [--dry-run] [--json] [--budget-ms <ms>]");
-      const budgetMs = str("budget-ms") !== undefined ? Number(str("budget-ms")) : 5000;
+      const budgetRaw = str("budget-ms"), budgetMs = budgetRaw === undefined ? 5000 : /^\d+$/.test(budgetRaw) ? Number(budgetRaw) : NaN; // whole milliseconds only: "", "1.5", "1e3" and "-1" are errors, not 0
       if (!Number.isInteger(budgetMs) || budgetMs < 0 || budgetMs > 600_000) die("--budget-ms must be 0..600000");
       const before = storeFootprint(node.store);
       const h = housekeep(node.store, { dryRun: !!o["dry-run"], budgetMs });

@@ -7,7 +7,9 @@
 // one so receive() never takes the same message again as new (T167).
 import type { Store } from "./store.ts";
 import { isStoreBusy } from "./store.ts";
-import { HOUSEKEEPING_DEFAULTS, withBusyTimeout } from "./housekeeping.ts";
+import { HOUSEKEEPING_DEFAULTS, ensureRetentionIndex, withBusyTimeout } from "./housekeeping.ts";
+
+const sleepSync = (ms: number) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 
 export const MAX_RETENTION_DAYS = 36_500;
 /** Pruned message ids are remembered this long (T167): the relay keeps an item 14 days and its dedup row 7 more, and a
@@ -58,6 +60,7 @@ export function prune(store: Store, days: number, o: { dryRun?: boolean; vacuum?
   });
   const base = { older_than_days, cutoff, vacuumed: false };
   if (o.dryRun) return { dry_run: true, ...base, ...store.readTx(count) };
+  ensureRetentionIndex(store); // without it every deleted message scans mailbox_visibility (the foreign key has no index)
   const r = store.tx(() => {
     const at = new Date(now).toISOString(), keep = new Date(now - PRUNED_ID_KEEP_DAYS * 86_400_000).toISOString();
     // tombstones: forget the old ones; adopt mail pruned before pruned_ids existed (its visibility tombstones name it)
@@ -81,20 +84,63 @@ export function prune(store: Store, days: number, o: { dryRun?: boolean; vacuum?
   return { dry_run: false, ...base, ...r };
 }
 
-export interface BatchedPruneResult { older_than_days: number; cutoff: string; messages: number; batches: number; busy: boolean; more: boolean; elapsed_ms: number }
-/** Online retention for the daemon: the same eligibility as prune(), deleted batchRows messages per write transaction,
- *  stopping at budgetMs or when another writer holds the store. prune() deletes everything in ONE transaction, which on
- *  a store with 80k settled messages holds the writer slot for seconds and starves every hook and send behind it.
+export interface BatchedPruneResult {
+  older_than_days: number; cutoff: string; messages: number; batches: number; busy: boolean; more: boolean; elapsed_ms: number;
+  /** Longest single delete transaction of this pass, in ms (callback time, measured inside the transaction). */
+  max_tx_ms: number;
+  /** Batches that were cut smaller than the one before because the last one ran over the transaction budget. */
+  shrunk: number;
+  /** Rows in the last batch: how far the adaptive size settled. */
+  batch_rows: number;
+}
+/** Rows in the first delete transaction of a pass: small enough that even an unindexed store finishes it quickly (about 3 ms a row at 198k visibility rows). */
+export const PRUNE_PROBE_ROWS = 8;
+/** Each delete transaction aims to hold the write lock at most this long, well inside the 150 ms a hook waits for it. */
+export const PRUNE_TX_BUDGET_MS = 100;
+/** Pause between delete transactions, so another process waiting for the lock can take it between two of ours. */
+export const PRUNE_PAUSE_MS = 20;
+export interface BatchedPruneOptions {
+  /** Most messages per delete transaction (default 500). The size starts small and adapts, so this is a ceiling. */
+  batchRows?: number;
+  /** Wall-clock budget for the whole pass in ms (default 2000). */
+  budgetMs?: number;
+  /** Aim for each delete transaction to hold the write lock no longer than this (default PRUNE_TX_BUDGET_MS). */
+  txBudgetMs?: number;
+  /** Sleep between delete transactions (default PRUNE_PAUSE_MS; 0 disables). */
+  pauseMs?: number;
+  /** Build mailbox_visibility(message_id) first when it is missing (default true). Tests turn it off to exercise the adaptive size alone. */
+  ensureIndex?: boolean;
+  now?: number;
+  /** Test seam: the clock used for the pass budget. */
+  clock?: () => number;
+  /** Test seam: the clock used to time each delete transaction (default performance.now). */
+  txClock?: () => number;
+  busyTimeoutMs?: number;
+}
+/** Online retention for the daemon: the same eligibility as prune(), deleted in batches of at most batchRows messages per
+ *  write transaction, stopping at budgetMs or when another writer holds the store. prune() deletes everything in ONE
+ *  transaction, which on a store with 80k settled messages holds the writer slot for seconds and starves every hook and
+ *  send behind it.
+ *
+ *  Lock time is bounded two ways. The index on mailbox_visibility(message_id) is built first (ensureRetentionIndex), so a
+ *  deleted message no longer scans the visibility table (3.2-3.5 s per 500-message batch before, field data 2026-12-10).
+ *  And the batch size adapts to the measured cost per message: a pass starts with PRUNE_PROBE_ROWS rows, then sizes each
+ *  batch to fit txBudgetMs (never growing more than twice per step, never above batchRows), so whatever makes a row dear
+ *  (a missing index, a cold cache, a huge message body) shrinks the batch instead of lengthening the lock.
  *  No VACUUM: new mail reuses freed pages (agentmbx prune, run by hand, VACUUMs). */
-export function pruneBatched(store: Store, days: number, o: { batchRows?: number; budgetMs?: number; now?: number; clock?: () => number; busyTimeoutMs?: number } = {}): BatchedPruneResult {
+export function pruneBatched(store: Store, days: number, o: BatchedPruneOptions = {}): BatchedPruneResult {
   return withBusyTimeout(store.db, o.busyTimeoutMs ?? HOUSEKEEPING_DEFAULTS.busyTimeoutMs, () => pruneBatchedPass(store, days, o));
 }
-function pruneBatchedPass(store: Store, days: number, o: { batchRows?: number; budgetMs?: number; now?: number; clock?: () => number }): BatchedPruneResult {
+function pruneBatchedPass(store: Store, days: number, o: BatchedPruneOptions): BatchedPruneResult {
   const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? Date.now, started = clock();
+  const txClock = o.txClock ?? (() => performance.now());
   const cutoff = new Date(now - older_than_days * 86_400_000).toISOString(), db = store.db;
-  const batch = Math.max(1, o.batchRows ?? 500), budget = o.budgetMs ?? 2000;
-  const r: BatchedPruneResult = { older_than_days, cutoff, messages: 0, batches: 0, busy: false, more: false, elapsed_ms: 0 };
+  const ceiling = Math.max(1, o.batchRows ?? 500), budget = o.budgetMs ?? 2000;
+  const txBudget = Math.max(1, o.txBudgetMs ?? PRUNE_TX_BUDGET_MS), pause = Math.max(0, o.pauseMs ?? PRUNE_PAUSE_MS);
+  let batch = Math.min(ceiling, PRUNE_PROBE_ROWS);
+  const r: BatchedPruneResult = { older_than_days, cutoff, messages: 0, batches: 0, busy: false, more: false, elapsed_ms: 0, max_tx_ms: 0, shrunk: 0, batch_rows: batch };
   try {
+    let indexChecked = o.ensureIndex === false;
     // The tombstone sweep takes the writer slot only when it has something to change (N3): read first.
     const keep = new Date(now - PRUNED_ID_KEEP_DAYS * 86_400_000).toISOString();
     const sweep = store.readTx(() =>
@@ -106,10 +152,19 @@ function pruneBatchedPass(store: Store, days: number, o: { batchRows?: number; b
     });
     for (;;) {
       if (clock() - started >= budget) { r.more = true; break; }
+      // The index is built only when there is mail to delete: a pass with nothing eligible takes no write transaction (N3).
+      if (!indexChecked) {
+        indexChecked = true;
+        const any = store.readTx(() => db.prepare(`SELECT 1 FROM messages m WHERE ${ELIGIBLE} LIMIT 1`).get({ cutoff }) !== undefined);
+        if (any) ensureRetentionIndex(store);
+      }
+      let held = 0;
+      const size = batch;
       const n = store.tx(() => {
+        const t0 = txClock();
         const at = new Date(now).toISOString();
         db.exec("CREATE TEMP TABLE IF NOT EXISTS prune_ids (id TEXT PRIMARY KEY); DELETE FROM temp.prune_ids");
-        const got = Number(db.prepare(`INSERT INTO prune_ids (id) SELECT m.id FROM messages m WHERE ${ELIGIBLE} ORDER BY m.received_at LIMIT :limit`).run({ cutoff, limit: batch }).changes);
+        const got = Number(db.prepare(`INSERT INTO prune_ids (id) SELECT m.id FROM messages m WHERE ${ELIGIBLE} ORDER BY m.received_at LIMIT :limit`).run({ cutoff, limit: size }).changes);
         if (got) {
           const ids = "(SELECT id FROM temp.prune_ids)";
           db.prepare(`INSERT OR REPLACE INTO pruned_ids (id, pruned_at) SELECT id, ? FROM ${ids}`).run(at);
@@ -119,10 +174,18 @@ function pruneBatchedPass(store: Store, days: number, o: { batchRows?: number; b
             DELETE FROM messages WHERE id IN ${ids}`);
         }
         db.exec("DROP TABLE temp.prune_ids");
+        held = txClock() - t0;
         return got;
       });
       if (n) { r.messages += n; r.batches++; }
-      if (n < batch) break;
+      r.max_tx_ms = Math.max(r.max_tx_ms, Math.round(held));
+      if (n < size) break;
+      // Size the next batch from what this one cost per message: fit txBudget with a 20% margin, at most double, at least 1.
+      const fit = Math.floor((txBudget * 0.8 * n) / Math.max(held, 0.01));
+      const next = Math.max(1, Math.min(ceiling, size * 2, fit));
+      if (next < size) r.shrunk++;
+      batch = next; r.batch_rows = next;
+      sleepSync(pause);
     }
     if (r.messages) store.tx(() => store.audit("retention.pruned", { older_than_days, cutoff, messages: r.messages, batches: r.batches, online: true }));
   } catch (e) {

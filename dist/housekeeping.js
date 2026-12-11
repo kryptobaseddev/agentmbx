@@ -25,11 +25,31 @@ export function withBusyTimeout(db, ms, fn) {
     }
 }
 /** Hot-path indexes: wakes(agent, at) for the wake brake (node.reserveWake, wake.ts requeue), audit(event, at) for
- *  doctor, probe and receipt lookups by event. */
+ *  doctor, probe and receipt lookups by event, and mailbox_visibility(message_id) for retention.
+ *
+ *  mailbox_visibility.message_id REFERENCES messages(id) and nothing indexed it (UNIQUE(mailbox, message_id) leads with
+ *  mailbox). With foreign_keys=ON every deleted message scanned the whole visibility table: on Keaton's Mac mini
+ *  (85k messages, 198k visibility rows, 0.5.61, 2026-12-10) a 500-message prune batch held the write lock 3.2-3.5 s and the
+ *  daemon's passes 4030 and 3686 ms. deliveries(msg_id) is already the leading column of its primary key; every other
+ *  table pruneBatched deletes from (pruned_ids, mailbox_pruned, messages_fts) is addressed by its own key. */
 export const HOT_INDEXES = [
     { name: "wakes_agent_at", table: "wakes", sql: "CREATE INDEX IF NOT EXISTS wakes_agent_at ON wakes(agent, at)" },
     { name: "audit_event_at", table: "audit", sql: "CREATE INDEX IF NOT EXISTS audit_event_at ON audit(event, at)" },
+    { name: "mailbox_visibility_message", table: "mailbox_visibility", sql: "CREATE INDEX IF NOT EXISTS mailbox_visibility_message ON mailbox_visibility(message_id)" },
 ];
+/** Largest visibility table a prune builds the retention index on by itself (about 0.5 s per million rows on the Mac mini;
+ *  198k rows took 0.1 s). Past it the index waits for housekeeping and pruning relies on its adaptive batch size alone. */
+export const RETENTION_INDEX_MAX_ROWS = 2_000_000;
+/** Make sure the delete path of retention has its index; one short write transaction, only when the index is missing. */
+export function ensureRetentionIndex(store, maxRows = RETENTION_INDEX_MAX_ROWS) {
+    const ix = HOT_INDEXES.find(i => i.name === "mailbox_visibility_message");
+    if (indexNames(store).has(ix.name))
+        return "present";
+    if (count(store, `SELECT count(*) n FROM ${ix.table}`) > maxRows)
+        return "deferred";
+    store.tx(() => store.db.exec(ix.sql));
+    return "built";
+}
 const count = (store, sql, ...a) => Number(store.db.prepare(sql).get(...a).n);
 const indexNames = (store) => new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(x => x.name));
 /** One bounded housekeeping pass. Safe to run from the daemon on a timer and from the CLI by hand. */
