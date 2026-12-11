@@ -205,6 +205,26 @@ export function ownerKeys(db: DatabaseSync): string[] {
   return (db.prepare("SELECT pub FROM principals WHERE role='owner'").all() as { pub: string }[]).map((r) => r.pub);
 }
 
+/**
+ * T790: the owner certified `host` (with exactly this host key) as one of their machines: a `device` record signed by one
+ * of `owners`, with the matching host key, not revoked (a revocation naming the record, or a revoke-all at or after it).
+ * This is how a paired host with no pairing-time owner key (grok-box, hel1) still proves it shares this host's owner.
+ */
+export function certifiedDevice(db: DatabaseSync, host: string, hostPub: string, owners: string[]): { id: string; owner_fp: string } | null {
+  const byFp = new Map(owners.map((k) => [fingerprint(k), k]));
+  for (const row of db.prepare("SELECT record, sig FROM devices").all() as { record: string; sig: string }[]) {
+    let rec: DeviceRecord;
+    try { rec = JSON.parse(row.record) as DeviceRecord; } catch { continue; }
+    if (rec?.type !== "device" || rec.v !== 1 || rec.host !== host || rec.host_pub !== hostPub) continue;
+    const key = byFp.get(rec.owner_fp);
+    if (!key || !verifySigned({ rec, sig: row.sig }, key)) continue;
+    const revs = db.prepare("SELECT target, iat FROM policy_revocations WHERE owner_fp=? AND (target='*' OR target=?)").all(rec.owner_fp, rec.id) as { target: string; iat: string }[];
+    if (revs.some((v) => v.target === rec.id || Date.parse(v.iat) >= Date.parse(rec.iat))) continue;
+    return { id: rec.id, owner_fp: rec.owner_fp };
+  }
+  return null;
+}
+
 function validRevocation(r: Revocation): boolean {
   return r?.type === "revocation" && r.v === 1 && typeof r.id === "string" && !!r.id.trim()
     && typeof r.target === "string" && !!r.target.trim() && typeof r.owner_fp === "string"

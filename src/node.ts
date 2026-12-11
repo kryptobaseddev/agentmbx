@@ -16,7 +16,7 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
-import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
+import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
@@ -1412,8 +1412,13 @@ export class MbxNode {
     const peer = this.approvedPeer(fromHost);
     if (!peer) return { ok: false, reason: `${fromHost} is not a paired host` };
     if (msg && (msg.origin !== fromHost || msg.trust !== "verified")) return { ok: false, reason: `the message did not arrive verified from ${fromHost}` };
-    if (!peer.owner_pubkey) return { ok: false, reason: `paired host ${fromHost} has no owner key` };
-    if (!mine.includes(peer.owner_pubkey)) return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+    if (!peer.owner_pubkey || !mine.includes(peer.owner_pubkey)) {
+      // T790: an owner-signed device record (agentmbx owner add-device) for this exact host key is evidence too.
+      const cert = certifiedDevice(this.store.db, fromHost, peer.pubkey, mine);
+      if (cert) return { ok: true, evidence: `paired host ${fromHost} certified by owner ${cert.owner_fp} (device record ${cert.id})` };
+      if (!peer.owner_pubkey) return { ok: false, reason: `paired host ${fromHost} has no owner key and no owner-signed device record (on the machine with your owner key: agentmbx owner add-device ${fromHost})` };
+      return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+    }
     return { ok: true, evidence: `paired host ${fromHost} under owner ${fingerprint(peer.owner_pubkey)}` };
   }
 
