@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.62 (2026-12-10)
+
 - **Retention and release follow-ups to PR #426 (Cleo Dev review nits).**
   - `agentmbx maintenance --budget-ms <ms>` is now one deadline for the whole command: retention gets what is left of the budget after housekeeping, instead of each getting the full budget (a pass could run about twice the budget).
   - `pruneBatched` reports `max_tx_ms` for whole write transactions, measured from the outside, so it includes `BEGIN IMMEDIATE` and `COMMIT`, the tombstone sweep, the index build and the audit row.
