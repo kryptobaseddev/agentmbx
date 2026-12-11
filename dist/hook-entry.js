@@ -14,9 +14,12 @@ import { join } from "node:path";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 /** Hard deadline for the whole hook, per event, in ms. MBX_HOOK_DEADLINE_MS overrides it. The provider's own limit is 10 s. */
 // The Claude prompt fast path answers in ~0.1 s; the cap also has to cover the rare fall-back to the full hook (a resume notice,
-// an unbound session), which needs ~0.4 s on a quiet machine. Both are 5-7x under Claude's 10 s.
-export const HOOK_DEADLINE_MS = { prompt: 1500 };
-export const DEFAULT_HOOK_DEADLINE_MS = 3000;
+// an unbound session), which needs ~0.5 s on a quiet Mac and several seconds on a slow, loaded CI runner (0.5.60's 1.5 s / 3 s caps
+// killed ordinary hooks on the macOS-Intel runner and failed its release). Measured there at the production deadline (PR #412 dry run):
+// hook p50 1.0-1.3 s, p99 3.2 s, max 3.7 s, whole process max 4.0 s, so 4 s was one measurement from failing. 6 s is 1.6x that maximum and
+// still 4 s under Claude's 10 s limit.
+export const HOOK_DEADLINE_MS = { prompt: 6000 };
+export const DEFAULT_HOOK_DEADLINE_MS = 6000;
 /** How long one statement may wait for another process's write lock inside a hook. */
 export const HOOK_BUSY_TIMEOUT_MS = 150;
 const BUSY = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
@@ -59,29 +62,44 @@ export function judgeHookResult(r) {
         return { action: "skip", reason: "store busy" };
     return { action: "pass" };
 }
+const MAX_FORWARD_BYTES = 1024 * 1024;
 /**
  * N1: a hook child that already printed its complete answer but was then killed (slow exit, a blocked best-effort write) must not
  * have that answer thrown away: the child marks a notice as told only after printing it, so dropping the output loses the notice for
- * good. Returns the output when it is whole (ends in a newline and every line is a JSON object), else undefined (a torn write is
- * never forwarded). At worst the notice is shown twice (the marker had not landed yet); it is never lost.
+ * good. Returns the output when it is whole, else undefined (a torn write is never forwarded). At worst the notice is shown twice
+ * (the marker had not landed yet); it is never lost.
+ *
+ * "Whole" means the output ends in a newline, is under 1 MiB, has no NUL, and every non-empty line is one of:
+ *   - a JSON object (Claude, Codex, Grok and Hermes print one; a line that starts with "{" must parse as an object, so a torn
+ *     object is refused, and a JSON array or scalar is not a hook answer);
+ *   - plain text (Kimi and OpenCode print "[mbx] ..." lines): any other line, including one that starts with "[" as long as it is
+ *     not itself valid JSON.
  */
 export function completeHookOutput(stdout) {
     const text = typeof stdout === "string" ? stdout : stdout?.toString("utf8");
-    if (!text || !text.endsWith("\n"))
+    if (!text || !text.endsWith("\n") || text.length > MAX_FORWARD_BYTES || text.includes("\u0000"))
         return undefined;
-    for (const line of text.split("\n")) {
-        if (!line.trim())
+    let lines = 0;
+    for (const raw of text.split("\n")) {
+        const line = raw.trim();
+        if (!line)
             continue;
-        try {
-            const v = JSON.parse(line);
-            if (!v || typeof v !== "object")
-                return undefined;
+        lines++;
+        const json = () => { try {
+            return { v: JSON.parse(line) };
         }
         catch {
             return undefined;
+        } };
+        if (line.startsWith("{")) {
+            const p = json();
+            if (!p || !p.v || typeof p.v !== "object" || Array.isArray(p.v))
+                return undefined;
         }
+        else if (json())
+            return undefined; // valid JSON that is not an object (array, number, string, null): not an answer
     }
-    return text;
+    return lines ? text : undefined;
 }
 /** Run as the supervisor. Exits the process itself when it supervised the hook; returns "full" when it could not. */
 function supervise(args) {
@@ -101,16 +119,29 @@ function supervise(args) {
     const stderr = r.stderr?.toString("utf8") ?? "";
     const verdict = judgeHookResult({ status: r.status, signal: r.signal, error: r.error, stderr });
     const ms = Math.round(performance.now() - started);
+    // Evidence for the deadline: MBX_HOOK_TIMING_LOG=<file> appends one JSON line per supervised hook (CI sets it, scripts/hook-timing-summary.mjs reads it).
+    const logTiming = (outcome) => {
+        const file = process.env.MBX_HOOK_TIMING_LOG;
+        if (!file)
+            return;
+        try {
+            appendFileSync(file, JSON.stringify({ event: event ?? "?", cli, ms, total_ms: Math.round(performance.now()), deadline, outcome, status: r.status }) + "\n");
+        }
+        catch { /* advisory */ }
+    };
     if (verdict.action === "skip") {
         const kept = r.error?.code === "ETIMEDOUT" || (r.signal && r.status === null) ? completeHookOutput(r.stdout) : undefined;
         if (kept) { // killed after answering: forward the answer (N1)
             logHookSkip(home, `hook ${event ?? "?"} --cli ${cli}: answered, then ${verdict.reason} after ${ms} ms; its output was forwarded (deadline ${deadline} ms, pid ${process.pid})`);
+            logTiming("forwarded");
             process.stdout.write(kept);
             process.exit(0);
         }
         logHookSkip(home, `skipped hook ${event ?? "?"} --cli ${cli}: ${verdict.reason} after ${ms} ms (deadline ${deadline} ms, pid ${process.pid})`);
+        logTiming(`skipped: ${verdict.reason}`);
         process.exit(0);
     }
+    logTiming("pass");
     if (r.stdout?.length)
         process.stdout.write(r.stdout);
     if (stderr)

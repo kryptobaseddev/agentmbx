@@ -23,6 +23,13 @@ const CRYPTO = fileURLToPath(new URL("../src/crypto.ts", import.meta.url));
 
 /** A stand-in for agentmbx-auth: same commands and exit codes, key in $dir/key.json, every call logged to $dir/calls.jsonl.
  *  FAKE_AUTH_MODE=cancel makes sign exit 6 (prompt cancelled); =wrongkey signs with a different key. */
+/** Set env vars on the real process.env (visible to children) and return the undo. */
+function setEnv(patch: Record<string, string | undefined>): () => void {
+  const prev: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(patch)) { prev[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  return () => { for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } };
+}
+
 function fakeHelper(dir = tmp("mbx-fakeauth-")): { path: string; dir: string; calls: () => { args: string[]; payload?: string }[] } {
   const path = join(dir, "agentmbx-auth");
   writeFileSync(path, `#!/usr/bin/env node
@@ -58,7 +65,7 @@ async function cli(env: Record<string, string>, argv: string[]): Promise<{ code:
   console.log = (...a: unknown[]) => { out += a.join(" ") + "\n"; };
   process.stderr.write = ((s: string) => { err += s; return true; }) as typeof process.stderr.write;
   try { process.exitCode = 0; await main(argv); return { code: Number(process.exitCode ?? 0), out, err }; }
-  finally { console.log = log; process.stderr.write = write; process.env = saved; process.exitCode = 0; }
+  finally { console.log = log; process.stderr.write = write; for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); process.exitCode = 0; }
 }
 
 // ---- file backend (unchanged) --------------------------------------------------------------------------------------
@@ -105,8 +112,8 @@ test("ownerSignCanonical (keychain): the helper signs the exact bytes; cancel an
   const fake = fakeHelper(), h = tmp();
   const { publicKey } = await createKeychainOwner(h, fake.path);
   const payload = canonical({ v: 1, type: "policy", level: "collaborate", z: "ü", a: [1, 2] });
-  const env = process.env;
-  process.env = { ...env, MBX_AUTH_HELPER: fake.path };
+  // Mutate the real process.env: assigning a new object to process.env is not seen by child processes on current Node (the fake helper would never get FAKE_AUTH_MODE).
+  const restore = setEnv({ MBX_AUTH_HELPER: fake.path, FAKE_AUTH_MODE: undefined });
   try {
     const r = await ownerSignCanonical(h, payload, "test summary");
     assert.equal(r.pub, publicKey); assert.equal(r.fp, fingerprint(publicKey));
@@ -118,9 +125,9 @@ test("ownerSignCanonical (keychain): the helper signs the exact bytes; cancel an
     await assert.rejects(ownerSignCanonical(h, payload, "x"), /not approved/);
     process.env.FAKE_AUTH_MODE = "wrongkey";
     await assert.rejects(ownerSignCanonical(h, payload, "x"), /does not verify/);
-    process.env = { ...env, MBX_AUTH_HELPER: join(fake.dir, "missing") };
+    delete process.env.FAKE_AUTH_MODE; process.env.MBX_AUTH_HELPER = join(fake.dir, "missing");
     await assert.rejects(ownerSignCanonical(h, payload, "x"), /helper was not found/);
-  } finally { process.env = env; }
+  } finally { restore(); }
 });
 
 /** alpha (keychain owner via the fake helper) and beta, paired both ways. */
@@ -219,9 +226,8 @@ test("setup owner step: present, printed command without a helper, created via t
   assert.equal(failing, "failed");
   assert.match(lines.at(-1)!, /Run later: \/usr\/local\/bin\/agentmbx owner init/);
   // SSH / no GUI: nothing waits on a prompt that can't appear; both commands are printed
-  const h2 = tmp(), env = process.env;
-  process.env = { ...env, FAKE_AUTH_MODE: "nogui" };
-  try { assert.equal(await ownerStep({ mbxHome: h2, cmd, helper: fake.path, log }), "manual"); } finally { process.env = env; }
+  const h2 = tmp(), restore = setEnv({ FAKE_AUTH_MODE: "nogui" });
+  try { assert.equal(await ownerStep({ mbxHome: h2, cmd, helper: fake.path, log }), "manual"); } finally { restore(); }
   assert.match(lines.at(-1)!, /no GUI session here/);
   assert.match(lines.at(-1)!, /agentmbx owner init --backend file/);
   assert.equal(ownerInfo(h2), null);

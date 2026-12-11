@@ -117,7 +117,7 @@ async function cli(env: Record<string, string>, argv: string[]): Promise<{ code:
   console.log = (...a: unknown[]) => { out += `${a.join(" ")}\n`; };
   process.stderr.write = ((s: string) => { err += s; return true; }) as typeof process.stderr.write;
   try { process.exitCode = 0; await main(argv); return { code: Number(process.exitCode ?? 0), out, err }; }
-  finally { console.log = log; process.stderr.write = write; process.env = saved; process.exitCode = 0; }
+  finally { console.log = log; process.stderr.write = write; for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); process.exitCode = 0; }
 }
 
 function treeHas(dir: string, needle: string): boolean {

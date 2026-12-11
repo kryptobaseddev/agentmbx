@@ -15,9 +15,12 @@ const claimTimeout = 10_000;
 for (const seed of ["none", "dead", "unknown"] as const) test(`shared-connection exclusion is atomic (${seed} owner)`, { skip: !supported, timeout: claimTimeout + 15_000 }, t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-connection-")); t.after(() => rmSync(home, { recursive: true, force: true }));
   const worker = `import {claimMcpConnection,startMcpLifecycle} from ${JSON.stringify(lifecycleUrl)};
-    const life=startMcpLifecycle(${JSON.stringify(home)}); const end=Date.now()+${claimTimeout}; let claim;
-    do {claim=life.claimConnection(); if(claim.state==='retry')await new Promise(r=>setTimeout(r,10));}while(claim.state==='retry'&&Date.now()<end);
-    process.stderr.write(JSON.stringify({pid:process.pid,state:claim.state})+'\\n');`;
+    const life=startMcpLifecycle(${JSON.stringify(home)}); const end=Date.now()+${claimTimeout}; let claim, unknownRetries=0;
+    // 'unknown' means the process table could not be read in time (ps has a 1 s timeout; 8 node starts at once on a loaded runner can miss it): a transient answer, so
+    // it is retried like 'retry'. The seeded-unknown case keeps its permanent 'unknown' (an unparseable owner is never reaped) and is asserted as such.
+    const transient=${JSON.stringify(seed!=='unknown')};
+    do {claim=life.claimConnection(); const again=claim.state==='retry'||(transient&&claim.state==='unknown'); if(claim.state==='unknown')unknownRetries++; if(again)await new Promise(r=>setTimeout(r,10)); else break;}while(Date.now()<end);
+    process.stderr.write(JSON.stringify({pid:process.pid,state:claim.state,unknownRetries})+'\\n');`;
   const manager = `import {spawn} from 'node:child_process'; import {mkdirSync,writeFileSync,readFileSync} from 'node:fs';
     import {createHash} from 'node:crypto'; import {stdioEndpoint} from ${JSON.stringify(procUrl)};
     const dir=${JSON.stringify(join(home, "mcp-connections"))};mkdirSync(dir,{recursive:true});
@@ -35,6 +38,8 @@ for (const seed of ["none", "dead", "unknown"] as const) test(`shared-connection
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", manager], { env, encoding: "utf8", timeout: claimTimeout + 10_000 });
   assert.equal(result.status, 0, result.stderr);
   const { reports, unchanged, alive } = JSON.parse(result.stdout);
+  const transientUnknowns = reports.reduce((n: number, r: { unknownRetries?: number }) => n + (r.unknownRetries ?? 0), 0);
+  if (seed !== "unknown" && transientUnknowns) console.log(`# ${seed} owner: ${transientUnknowns} transient 'unknown' claim answer(s) were retried (process-table read missed its 1 s limit)`);
   assert.equal(alive, true, "all contenders retain the pipe until the contention result is captured");
   if (seed === "unknown") { assert.equal(unchanged, true); assert.ok(reports.every((r: { state: string }) => r.state === "unknown")); }
   else { assert.equal(reports.filter((r: { state: string }) => r.state === "held").length, 1, JSON.stringify(reports)); assert.equal(reports.filter((r: { state: string }) => r.state === "duplicate").length, 7, JSON.stringify(reports)); }
