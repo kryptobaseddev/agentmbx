@@ -11,6 +11,7 @@ import {
 } from "./crypto.ts";
 import { NAME_RE, sealEnvelope, type Envelope } from "./envelope.ts";
 import { MbxNode, RETRY_HOURS } from "./node.ts";
+import { noteDirectory } from "./peer-directory.ts";
 import { resolveStatusIdentity } from "./status-identity.ts";
 import { hudStatus, hudStatusV2 } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
@@ -779,6 +780,7 @@ function verifiedColumns(a: unknown): { state: string; harness: string | null; p
  */
 function storeDirectory(node: MbxNode, host: string, agents: unknown[], signed: boolean): void {
   node.store.tx(() => {
+    noteDirectory(node, host, agents.slice(0, 500).flatMap((a) => directoryFive(a)?.name ?? []), signed); // T775: roster age and membership
     node.store.db.prepare("UPDATE agents SET state=NULL, harness=NULL, project_keys=NULL WHERE host=?").run(host);
     const upsert = node.store.db.prepare(`INSERT INTO agents (name,host,role,cli,description,last_seen,state,harness,project_keys) VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(name,host) DO UPDATE SET role=excluded.role, cli=excluded.cli, description=excluded.description, last_seen=excluded.last_seen,

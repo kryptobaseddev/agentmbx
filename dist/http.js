@@ -9,6 +9,7 @@ import { hostname, networkInterfaces } from "node:os";
 import { canonical, fingerprint, joinTranscript, nonce as newNonce, pairingCode, pairMac, pairTokenKey, safeEqual, sha256, signData, verifyData, } from "./crypto.js";
 import { NAME_RE, sealEnvelope } from "./envelope.js";
 import { MbxNode, RETRY_HOURS } from "./node.js";
+import { noteDirectory } from "./peer-directory.js";
 import { resolveStatusIdentity } from "./status-identity.js";
 import { hudStatus, hudStatusV2 } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
@@ -884,6 +885,7 @@ function verifiedColumns(a) {
  */
 function storeDirectory(node, host, agents, signed) {
     node.store.tx(() => {
+        noteDirectory(node, host, agents.slice(0, 500).flatMap((a) => directoryFive(a)?.name ?? []), signed); // T775: roster age and membership
         node.store.db.prepare("UPDATE agents SET state=NULL, harness=NULL, project_keys=NULL WHERE host=?").run(host);
         const upsert = node.store.db.prepare(`INSERT INTO agents (name,host,role,cli,description,last_seen,state,harness,project_keys) VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(name,host) DO UPDATE SET role=excluded.role, cli=excluded.cli, description=excluded.description, last_seen=excluded.last_seen,

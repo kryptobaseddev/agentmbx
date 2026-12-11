@@ -79,6 +79,7 @@ import { mcpStarting } from "./mcp-startup.ts";
 import { hookDisconnectedNote, hookResumingNote } from "./hook-connection.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy } from "./project-mailbox.ts";
 import { isSlotName } from "./project-slot.ts";
+import { rosterWarnings } from "./peer-directory.ts";
 
 const HELP = `agentmbx (AgentMBX) — signed messages between AI coding agents, on this machine and across paired machines
 
@@ -1002,7 +1003,7 @@ async function run(argv: string[]) {
       if ("duplicate" in outcome) return printDuplicate(outcome.duplicate);
       const r = outcome.sent;
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
-      r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!o.urgent), ...urgentWarnings(r.targets, !!o.urgent));
+      r.warnings.push(...offlineWarnings(recipients), ...(str("reply-to") ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!o.urgent), ...urgentWarnings(r.targets, !!o.urgent));
       r.warnings.forEach((w) => process.stderr.write(`warning: ${w}\n`));
       if (o.json) return console.log(JSON.stringify({ id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) }));
       console.log(r.envelope.id);

@@ -38,6 +38,7 @@ import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.js";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.js";
 import { recentMcpStartupErrors } from "./logs.js";
 import { connectorSkewChecks } from "./connector-skew.js";
+import { peerDirectory } from "./peer-directory.js";
 /** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
 export const DOCTOR_STORE_WAIT_MS = 1500;
 const BUSY_TEXT = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
@@ -1176,6 +1177,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 const seen = node.store.get(`peer-lastseen:${p.host}`);
                 add("warn", `peer ${p.host} (${p.addr}) unreachable: ${e.message}${seen && seen !== p.addr ? `; last seen at ${seen}` : ""}`, seen && seen !== p.addr ? `the daemon re-checks it every minute; to move it now: agentmbx peers addr ${p.host} ${seen}` : `check that its daemon runs and TCP ${p.addr.split(":").pop()} is open`);
             }
+            // T775: a peer whose roster never arrived (LAN-unreachable; the relay carries no rosters) leaves sends to it unchecked
+            if (!peerDirectory(node, p.host))
+                add("warn", `peer ${p.host}: its agent roster has never reached this host, so sends to names there cannot be checked and mbx_agents shows only agents seen in mail`, `the roster is pulled from ${p.addr}/v1/agents over the LAN only; make that address reachable (agentmbx peers addr ${p.host} <host:port>), or wait for relay roster sync (T775)`);
             // T201: how this peer's address was last healed, and how fresh its presence beacon is
             try {
                 const heal = JSON.parse(node.store.get(`peer-heal:${p.host}`) ?? "null");

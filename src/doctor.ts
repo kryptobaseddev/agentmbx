@@ -38,6 +38,7 @@ import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.ts";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.ts";
 import { recentMcpStartupErrors } from "./logs.ts";
 import { connectorSkewChecks } from "./connector-skew.ts";
+import { peerDirectory } from "./peer-directory.ts";
 
 export type Level = "ok" | "fail" | "warn" | "info";
 export interface Check { level: Level; label: string; fix?: string }
@@ -975,6 +976,9 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
         add("warn", `peer ${p.host} (${p.addr}) unreachable: ${(e as Error).message}${seen && seen !== p.addr ? `; last seen at ${seen}` : ""}`,
           seen && seen !== p.addr ? `the daemon re-checks it every minute; to move it now: agentmbx peers addr ${p.host} ${seen}` : `check that its daemon runs and TCP ${p.addr.split(":").pop()} is open`);
       }
+      // T775: a peer whose roster never arrived (LAN-unreachable; the relay carries no rosters) leaves sends to it unchecked
+      if (!peerDirectory(node!, p.host)) add("warn", `peer ${p.host}: its agent roster has never reached this host, so sends to names there cannot be checked and mbx_agents shows only agents seen in mail`,
+        `the roster is pulled from ${p.addr}/v1/agents over the LAN only; make that address reachable (agentmbx peers addr ${p.host} <host:port>), or wait for relay roster sync (T775)`);
       // T201: how this peer's address was last healed, and how fresh its presence beacon is
       try {
         const heal = JSON.parse(node!.store.get(`peer-heal:${p.host}`) ?? "null") as { via: string; at: string; from: string; to: string } | null;

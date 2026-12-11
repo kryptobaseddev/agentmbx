@@ -15,6 +15,7 @@ import type { ProcessEvidence } from "./identity-leases.ts";
 import { activeLeads, projectLeadView, type LeadRecord } from "./lead-record.ts";
 import { cwdInProject } from "./probe.ts";
 import { AGENTS_V1_SCHEMA, type AgentsV1, type AgentsV1Row, type AgentState } from "./status-schema.ts";
+import { rosterSource } from "./peer-directory.ts";
 
 export interface RosterOptions {
   /** The calling session's project folder (projectOf(cwd)); undefined for the home folder or `/`. */
@@ -92,7 +93,7 @@ export function buildRoster(node: MbxNode, o: RosterOptions = {}): AgentsV1 {
     const harness = (state === "live" || state === "idle") && a?.harness ? a.harness : null;
     return {
       name, host, address: `${name}@${host}`, state,
-      reason: verified ? `verified by paired host ${host}` : `listed by paired host ${host}; this host cannot verify whether it is running`,
+      reason: `${verified ? `verified by paired host ${host}` : `listed by paired host ${host}; this host cannot verify whether it is running`} (${rosterSource(node, host)})`,
       role: a?.role ?? null, description: a?.description ?? null, registered: null, retired: null,
       harness, cli: a?.cli ?? null, projects: [], lead_of: ledBy(name, host), self: false, seen_here: false, last_seen: a?.last_seen ?? null,
       ...(verified ? { project_keys: a?.project_keys ?? [] } : {}),
