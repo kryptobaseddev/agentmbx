@@ -282,3 +282,41 @@ test("review B2 the kill switch (policy revoke --all) keeps the owner opt-out in
   sign(makeRevocation(optOut.id, owner.publicKey, new Date(Date.parse(optOut.iat) + 2)));
   assert.equal(n.wakeDecision(m, "vida-lead").via, "same-owner", "revoking the opt-out by name removes it");
 });
+
+test("D046 T786 an entry-point wake policy (--any-depth) wakes past relay depth 6; a plain wake policy and the same-owner default do not", (t) => {
+  const { n, owner, sign, row } = fixture(t);
+  const deep = (subject: string) => row(sendLeased(n, { from: "vida-dev", to: ["vida-lead"], subject, body: "x", kind: "request", hop: 13 }).envelope.id);
+  const none = n.wakeDecision(deep("no policy"), "vida-lead");
+  assert.equal(none.allowed, false);
+  assert.match(none.reason, /relay depth 13 exceeds 6/);
+  assert.match(none.reason, /--any-depth/, "the refusal names the entry-point remedy");
+  const plain = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], ownerPub: owner.publicKey });
+  assert.equal(sign(plain), null);
+  const viaPlain = n.wakeDecision(deep("plain policy"), "vida-lead");
+  assert.equal(viaPlain.allowed, false, "a plain wake policy keeps the depth cap");
+  assert.match(viaPlain.reason, /relay depth 13 exceeds 6.*--any-depth/);
+  const entry = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], anyDepth: true, ownerPub: owner.publicKey });
+  assert.equal(entry.depth, "any");
+  assert.match(policySummary(entry), /at any relay depth \(an entry point\)/);
+  assert.equal(sign(entry), null);
+  const ok = n.wakeDecision(deep("entry point"), "vida-lead");
+  assert.equal(ok.allowed, true, ok.reason);
+  assert.equal(ok.via, "wake-policy");
+  assert.equal(ok.policy, entry.id);
+  assert.match(ok.reason, /at any relay depth \(entry point\)/);
+  // An owner deny still wins, and the record grants no authority beyond the wake.
+  assert.equal(n.policyFor(deep("authority"), "vida-lead").level, "ask");
+  const deny = makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["vida-dev"], deny: true, ownerPub: owner.publicKey });
+  assert.equal(sign(deny), null);
+  assert.equal(n.wakeDecision(deep("denied"), "vida-lead").allowed, false);
+});
+
+test("D046 T786 depth 'any' is only valid on a wake (not deny) record", (t) => {
+  const { owner, sign } = fixture(t);
+  assert.throws(() => makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], deny: true, anyDepth: true, ownerPub: owner.publicKey }), /does not apply to a wake deny/);
+  assert.throws(() => makePolicy({ level: "collaborate", agents: ["vida-lead"], hosts: ["alpha"], anyDepth: true, ownerPub: owner.publicKey }), /only to wake policies/);
+  const forged = { ...makePolicy({ level: "collaborate", agents: ["vida-lead"], hosts: ["alpha"], ownerPub: owner.publicKey }), depth: "any" } as AnyRecord;
+  assert.match(String(sign(forged)), /capability fields outside a capability record/);
+  const badDeny = { ...makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], deny: true, ownerPub: owner.publicKey }), depth: "any" } as AnyRecord;
+  assert.match(String(sign(badDeny)), /bad wake depth/);
+});

@@ -1211,7 +1211,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
     const top = live.reduce<(typeof live)[number] | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
     const source = top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
-      ? [`relay depth ${draft.hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate, autonomous or wake policy.`] : [];
+      ? [`relay depth ${draft.hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
     return { draft, warnings: [...externalWarning(origin, taint), ...source] };
   };
   /** Opening mail marks the reader's own copies read (delivered/notified → read; never past acked), for sender receipts (T207). */
