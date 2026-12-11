@@ -82,3 +82,15 @@ test("doctor reports each peer's presence age and how its address was last heale
   assert.ok(checks.some(c => c.label === "peer beta: address healed 10.0.10.29:7373 -> 127.0.0.1:9 via verified-hop at 2026-10-01T16:47:43.137Z; last presence 2026-10-01T16:43:09.116Z"),
     checks.map(c => c.label).join("\n"));
 });
+
+test("T775 doctor warns about a paired peer whose agent roster never reached this host, and is quiet once one has", async t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-doctor-roster-")), n = new MbxNode(home, { host: "alpha", port: 1 });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  n.store.db.prepare("INSERT INTO peers (host,pubkey,addr,state,created_at,approved_at) VALUES ('beta','k','127.0.0.1:9','approved',?,?)").run(new Date().toISOString(), new Date().toISOString());
+  const roster = (checks: { label: string }[]) => checks.filter(c => /^peer beta: its agent roster has never reached this host/.test(c.label));
+  const before = await doctor({ home, cmd: ["agentmbx"], which: () => null, useClis: false }, home, { peerTimeoutMs: 300 });
+  assert.equal(roster(before).length, 1, before.map(c => c.label).join("\n"));
+  n.store.set("peer-directory:beta", JSON.stringify({ at: new Date().toISOString(), signed: true, names: ["drum"] }));
+  const after = await doctor({ home, cmd: ["agentmbx"], which: () => null, useClis: false }, home, { peerTimeoutMs: 300 });
+  assert.equal(roster(after).length, 0);
+});

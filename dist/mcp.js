@@ -52,6 +52,7 @@ import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbo
 import { isSlotName } from "./project-slot.js";
 import { recordMcpStartupError } from "./logs.js";
 import { recordCodexHome } from "./codex-home.js";
+import { rosterWarnings } from "./peer-directory.js";
 let lifecycle;
 /** Scripted mailbox access. `reply` is not a CLI command; an answer is `send --reply-to`. */
 export const CLI_MAILBOX_RECOVERY = "agentmbx inbox/read/ack/send --as <name> (answer with send --reply-to)";
@@ -2158,7 +2159,7 @@ async function configureMcp(server, node, startupClosed) {
             const recipients = recipientReceipts(node, r.envelope.id, r.targets);
             const out = { id: r.envelope.id, ref: `mbx:${r.envelope.id}@${node.host}`, thread: r.envelope.thread, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
                 owner_authority: !!r.envelope.authority, provenance: r.provenance, ...(fit.truncated ? { subject_truncated: true } : {}),
-                warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, urgent),
+                warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...(reply_to ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, urgent),
                     ...urgentWarnings(r.targets, urgent), ...statusWakeWarning(r.envelope), ...depthWarning(r.envelope), ...ev.warnings, ...rel.warnings] };
             return text(JSON.stringify(out, null, 2), out);
         });

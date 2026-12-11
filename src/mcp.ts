@@ -52,6 +52,7 @@ import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbo
 import { isSlotName } from "./project-slot.ts";
 import { recordMcpStartupError } from "./logs.ts";
 import { recordCodexHome } from "./codex-home.ts";
+import { rosterWarnings } from "./peer-directory.ts";
 
 let lifecycle: ReturnType<typeof startMcpLifecycle> | undefined;
 
@@ -1863,7 +1864,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
       const out = { id: r.envelope.id, ref: `mbx:${r.envelope.id}@${node.host}`, thread: r.envelope.thread, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
         owner_authority: !!r.envelope.authority, provenance: r.provenance, ...(fit.truncated ? { subject_truncated: true } : {}),
-        warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, urgent),
+        warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...(reply_to ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, urgent),
           ...urgentWarnings(r.targets, urgent), ...statusWakeWarning(r.envelope), ...depthWarning(r.envelope), ...ev.warnings, ...rel.warnings] };
       return text(JSON.stringify(out, null, 2), out);
     });
