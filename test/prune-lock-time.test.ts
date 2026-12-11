@@ -299,9 +299,15 @@ test("max_tx_ms covers the whole write transaction, including COMMIT and the ind
   assert.equal(r.messages, 100);
   assert.ok(holds.length >= 2, "the index build and at least one delete are write transactions");
   assert.equal(r.max_tx_ms, 1000, JSON.stringify(r));
-  // With nothing to delete, no write transaction runs and max_tx_ms stays 0.
+  // With nothing to delete, max_tx_ms stays 0. The pass still opens one write transaction that finds no eligible mail
+  // and deletes nothing; on a loaded runner that empty transaction can take 0.5 ms or more and round to 1 ms (seen once
+  // in 20 plain runs on the Mac mini, 1 !== 0). So this part times transactions with a clock that reads 0, which makes
+  // the check independent of runner speed, and counts the write transactions instead.
   const quiet = fixture(t);
-  assert.equal(pruneBatched(quiet.store, 30).max_tx_ms, 0);
+  const quietHolds = trackTx(quiet.store);
+  const q = pruneBatched(quiet.store, 30, { txClock: () => 0 });
+  assert.equal(q.messages, 0); assert.equal(q.max_tx_ms, 0);
+  assert.equal(quietHolds.length, 1, "only the empty delete transaction: no index build and no audit row when there is nothing to delete");
   // The index build is the first write transaction; its two clock reads are 5000 ms apart, every later read moves 1 ms,
   // so max_tx_ms can only reach 5000 if the index build was measured.
   const g = fixture(t);
@@ -314,20 +320,63 @@ test("max_tx_ms covers the whole write transaction, including COMMIT and the ind
 });
 
 test("agentmbx maintenance shares one --budget-ms deadline between housekeeping and retention", (t) => {
+  // Deterministic by construction: MBX_TEST_MAINT_BATCH_MS (honoured only under AGENTMBX_DEV=1) puts the maintenance
+  // budget clocks on one virtual clock that advances 50 ms per housekeeping delete batch, whatever the runner's speed.
+  // Default batches are 2000 rows, so 10,000 old audit rows are 5 batches = 250 virtual ms, past the 200 ms budget:
+  // batch 4 ends at 200 ms and the check before batch 5 stops housekeeping with rows left. Before this hook the test
+  // seeded 300,000 rows and hoped 200 ms of real time was not enough; a fast GitHub runner trimmed them all in 204 ms
+  // (main push CI 48713803034, release run 48719369935).
   const f = fixture(t);
-  seedMail(f.node, 20_000);
+  seedMail(f.node, 200);
   const older = new Date(Date.now() - 60 * DAY).toISOString();
-  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,'test.event',NULL)"); for (let i = 0; i < 300_000; i++) a.run(older); });
+  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,'test.event',NULL)"); for (let i = 0; i < 10_000; i++) a.run(older); });
   f.node.close();
-  const run = (...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], { encoding: "utf8", timeout: 120_000, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1" } });
-  assert.equal(run("retention", "set", "30").status, 0);
-  const r = run("maintenance", "--budget-ms", "200", "--json");
+  const run = (env: Record<string, string>, ...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], { encoding: "utf8", timeout: 120_000, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1", ...env } });
+  const auditLeft = () => { const db = new DatabaseSync(join(f.home, "mbx.db")); try { return count(db as unknown as Store["db"], "SELECT count(*) n FROM audit WHERE event = 'test.event'"); } finally { db.close(); } };
+  const mailLeft = () => { const db = new DatabaseSync(join(f.home, "mbx.db")); try { return count(db as unknown as Store["db"], "SELECT count(*) n FROM messages"); } finally { db.close(); } };
+  assert.equal(run({}, "retention", "set", "30").status, 0);
+  const r = run({ MBX_TEST_MAINT_BATCH_MS: "50" }, "maintenance", "--budget-ms", "200", "--json");
   assert.equal(r.status, 0, r.stderr);
   const j = JSON.parse(r.stdout);
-  assert.ok(j.housekeeping.audit.deleted > 0 && j.housekeeping.more, "housekeeping used the budget trimming old audit rows: " + JSON.stringify(j.housekeeping));
-  assert.ok(j.housekeeping.elapsed_ms >= 200, "housekeeping ran for the whole budget: " + j.housekeeping.elapsed_ms);
+  assert.equal(j.housekeeping.audit.deleted, 8000, "four 2000-row batches, then the virtual clock reached the budget: " + JSON.stringify(j.housekeeping));
+  assert.equal(j.housekeeping.more, true, "housekeeping stopped at the budget with rows left: " + JSON.stringify(j.housekeeping));
+  assert.equal(j.housekeeping.elapsed_ms, 200);
   assert.equal(j.retention.messages, 0, "retention got only what was left of the shared budget, which was nothing: " + JSON.stringify(j.retention));
   assert.equal(j.retention.more, true);
+  assert.equal(auditLeft(), 2000); assert.equal(mailLeft(), 200);
+
+  // The other side of the same deadline: when housekeeping finishes early, retention gets what is left, not a fresh budget.
+  // Each maintenance run is its own process, so the virtual clock starts again at 0. The last 2000 audit rows are one
+  // batch (+50 ms), so housekeeping ends at 50 virtual ms and 100 ms of a 150 ms budget is left. Retention starts at 8 rows a batch and doubles: 8 + 16 = 24 messages in two batches (+100 ms), and the check
+  // before the third batch sees the shared deadline reached. A retention pass given a fresh 150 ms would prune all 200.
+  const r2 = run({ MBX_TEST_MAINT_BATCH_MS: "50" }, "maintenance", "--budget-ms", "150", "--json");
+  assert.equal(r2.status, 0, r2.stderr);
+  const j2 = JSON.parse(r2.stdout);
+  assert.equal(j2.housekeeping.more, false, "housekeeping finished: " + JSON.stringify(j2.housekeeping));
+  assert.equal(j2.housekeeping.audit.deleted, 2000);
+  assert.equal(auditLeft(), 0);
+  // Not an exact message count: retention's batch size adapts to how long each real transaction takes, so under load it
+  // can differ. The virtual time retention spent is exact either way: 100 ms when it got the remainder, 150 ms if it
+  // were given a fresh budget.
+  assert.equal(j2.retention.elapsed_ms, 100, "retention ran on the 100 ms left of the shared deadline: " + JSON.stringify(j2.retention));
+  assert.ok(j2.retention.messages > 0 && j2.retention.messages < 200, "retention made progress but did not finish: " + JSON.stringify(j2.retention));
+  assert.equal(j2.retention.more, true, "retention stopped at the shared deadline: " + JSON.stringify(j2.retention));
+  assert.equal(mailLeft(), 200 - j2.retention.messages);
+});
+
+test("the maintenance batch-time test hook is ignored unless AGENTMBX_DEV is set", (t) => {
+  const f = fixture(t);
+  const older = new Date(Date.now() - 60 * DAY).toISOString();
+  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,'test.event',NULL)"); for (let i = 0; i < 10_000; i++) a.run(older); });
+  f.node.close();
+  // Without AGENTMBX_DEV a batch "taking" 100 s of virtual time would stop housekeeping after its first batch.
+  const r = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "maintenance", "--budget-ms", "5000", "--json"], { encoding: "utf8", timeout: 120_000,
+    env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "", MBX_TEST_MAINT_BATCH_MS: "100000" } });
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(r.stdout);
+  assert.equal(j.housekeeping.audit.deleted, 10_000, "the hook was ignored, so the real clock applied: " + JSON.stringify(j.housekeeping));
+  assert.equal(j.housekeeping.more, false);
+  assert.ok(j.housekeeping.elapsed_ms < 5000, JSON.stringify(j.housekeeping));
 });
 
 test("the daemon's busy-store last line of defence logs the origin and the stack frames, but not the error message", () => {

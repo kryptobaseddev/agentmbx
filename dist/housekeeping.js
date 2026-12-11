@@ -1,3 +1,20 @@
+// Housekeeping (store durability): bounded, online trimming of the operational tables that only ever grew
+// (audit, wakes), the hot-path indexes they lacked, and the numbers doctor and the maintenance command report.
+// Field data (Keaton's Mac mini, 2026-12-10): a 731 MB store held 744k audit rows (171 MB, no index), 178k wake rows
+// (no index, never trimmed) and 85k messages with retention off. reserveWake() counted wakes with a full table scan
+// inside BEGIN IMMEDIATE, so every wake decision held the writer slot for a scan that grew forever.
+//
+// Rules:
+// - Every write is its own short transaction (at most batchRows rows), and a pass stops at its time budget, so no
+//   pass holds the writer slot for more than a few milliseconds at a time and live hooks and sends interleave.
+// - A busy store is not an error: the pass stops and reports busy; the next pass resumes where this one stopped.
+// - Mail (messages, deliveries, visibility) is only pruned when the owner configured retention (src/retention.ts).
+//   audit and wakes are operational telemetry and are trimmed by default (audit 30 days, wakes 24 h; the wake brake
+//   reads only the last 30 s, doctor's audit lookbacks are hours).
+// - Indexes are created here, not in SCHEMA: adding them to SCHEMA would change the schema definition hash and make
+//   the first opener after an upgrade (often a hook with a 150 ms budget) build an index over every audit row inside
+//   its migration transaction. They are built only once the table is small enough to index quickly.
+import { budgetClock, noteHousekeepingBatch } from "./maintenance-clock.js";
 import { isStoreBusy } from "./store.js";
 export const HOUSEKEEPING_DEFAULTS = { auditDays: 30, wakesHours: 24, batchRows: 2000, budgetMs: 2000, indexMaxRows: 500_000, busyTimeoutMs: 150 };
 /** Audit kinds other code still reads regardless of age, so the trim never deletes them (PR #409 review, N1):
@@ -54,7 +71,7 @@ const count = (store, sql, ...a) => Number(store.db.prepare(sql).get(...a).n);
 const indexNames = (store) => new Set(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(x => x.name));
 /** One bounded housekeeping pass. Safe to run from the daemon on a timer and from the CLI by hand. */
 export function housekeep(store, o = {}) {
-    const clock = o.clock ?? Date.now, started = clock(), now = o.now ?? Date.now();
+    const clock = o.clock ?? budgetClock, started = clock(), now = o.now ?? Date.now();
     const auditDays = o.auditDays ?? HOUSEKEEPING_DEFAULTS.auditDays, wakesHours = o.wakesHours ?? HOUSEKEEPING_DEFAULTS.wakesHours;
     const batch = Math.max(1, o.batchRows ?? HOUSEKEEPING_DEFAULTS.batchRows), budget = o.budgetMs ?? HOUSEKEEPING_DEFAULTS.budgetMs;
     const indexMaxRows = o.indexMaxRows ?? HOUSEKEEPING_DEFAULTS.indexMaxRows;
@@ -88,6 +105,7 @@ export function housekeep(store, o = {}) {
                         }
                         const n = Number(store.tx(() => del.run(slot.cutoff, batch)).changes);
                         slot.deleted += n;
+                        noteHousekeepingBatch();
                         if (n < batch)
                             break;
                     }

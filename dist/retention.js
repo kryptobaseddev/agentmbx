@@ -1,3 +1,4 @@
+import { budgetClock, noteRetentionBatch } from "./maintenance-clock.js";
 import { isStoreBusy } from "./store.js";
 import { HOUSEKEEPING_DEFAULTS, ensureRetentionIndex, withBusyTimeout } from "./housekeeping.js";
 // A blocking sleep, on purpose. pruneBatched is synchronous: the CLI (agentmbx maintenance) and the daemon's maintain timer
@@ -98,7 +99,7 @@ export function pruneBatched(store, days, o = {}) {
     return withBusyTimeout(store.db, o.busyTimeoutMs ?? HOUSEKEEPING_DEFAULTS.busyTimeoutMs, () => pruneBatchedPass(store, days, o));
 }
 function pruneBatchedPass(store, days, o) {
-    const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? Date.now, started = clock();
+    const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? budgetClock, started = clock();
     const txClock = o.txClock ?? (() => performance.now());
     const cutoff = new Date(now - older_than_days * 86_400_000).toISOString(), db = store.db;
     const ceiling = Math.max(1, o.batchRows ?? 500), budget = o.budgetMs ?? 2000;
@@ -170,6 +171,7 @@ function pruneBatchedPass(store, days, o) {
             if (n) {
                 r.messages += n;
                 r.batches++;
+                noteRetentionBatch();
             }
             r.max_tx_ms = Math.max(r.max_tx_ms, Math.round(held));
             if (n < size)

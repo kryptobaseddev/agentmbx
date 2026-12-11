@@ -1,3 +1,4 @@
+import { budgetClock, noteRetentionBatch } from "./maintenance-clock.ts";
 // Retention (T031): prune old, fully settled mail. Off by default: nothing is deleted until the owner sets
 // `retention_days` in config.json (agentmbx retention set <days>) or runs `agentmbx prune --older-than <days>`.
 // A message is prunable only when it was received before the cutoff, every local delivery is acked and was last
@@ -138,7 +139,7 @@ export function pruneBatched(store: Store, days: number, o: BatchedPruneOptions 
   return withBusyTimeout(store.db, o.busyTimeoutMs ?? HOUSEKEEPING_DEFAULTS.busyTimeoutMs, () => pruneBatchedPass(store, days, o));
 }
 function pruneBatchedPass(store: Store, days: number, o: BatchedPruneOptions): BatchedPruneResult {
-  const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? Date.now, started = clock();
+  const older_than_days = retentionDays(days), now = o.now ?? Date.now(), clock = o.clock ?? budgetClock, started = clock();
   const txClock = o.txClock ?? (() => performance.now());
   const cutoff = new Date(now - older_than_days * 86_400_000).toISOString(), db = store.db;
   const ceiling = Math.max(1, o.batchRows ?? 500), budget = o.budgetMs ?? 2000;
@@ -188,7 +189,7 @@ function pruneBatchedPass(store: Store, days: number, o: BatchedPruneOptions): B
         return got;
       }); } finally { /* the hold ends after COMMIT, which store.tx runs before it returns */ }
       const held = txClock() - txStart;
-      if (n) { r.messages += n; r.batches++; }
+      if (n) { r.messages += n; r.batches++; noteRetentionBatch(); }
       r.max_tx_ms = Math.max(r.max_tx_ms, Math.round(held));
       if (n < size) break;
       // Size the next batch from what this one cost per message: fit txBudget with a 20% margin, at most double, at least 1.
