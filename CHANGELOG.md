@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Registration suggests the project's existing name prefix (T779).** The `<project>-<role>` shape is advice, not a rule: only auto-generated and reserved names are refused. When two or more of a project's identities share a prefix (axiom-lead, axiom-tickets in `axiom-app`), the session-start text and `mbx_identity list` now suggest that prefix (`axiom-<role>`) instead of the folder name, and the tool description says the shape is advice. From the axiom-dev-duet field report (lesson 7).
+
 - **Review nits from PR #429.** The maintenance batch-time test hook (`MBX_TEST_MAINT_BATCH_MS`) now turns on only when `AGENTMBX_DEV` is exactly `1`, the same check `src/setup.ts` and `src/claude-plugin.ts` use, instead of any truthy value. In `release.yml`, the install check no longer starts a request once less than 1 s of its 20-minute cap is left, so no request runs past the cap, and the tarball poll now fails on its own, with a message, when the cap runs out or the tarball never appears.
 
 ## 0.5.63 (2026-12-10)
