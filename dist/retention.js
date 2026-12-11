@@ -1,5 +1,10 @@
 import { isStoreBusy } from "./store.js";
 import { HOUSEKEEPING_DEFAULTS, ensureRetentionIndex, withBusyTimeout } from "./housekeeping.js";
+// A blocking sleep, on purpose. pruneBatched is synchronous: the CLI (agentmbx maintenance) and the daemon's maintain timer
+// call it synchronously, and node:sqlite is synchronous. An async sleep would make pruneBatched async, and the pause sits
+// inside withBusyTimeout, which lowers this connection's busy timeout for the whole pass: while the pass was suspended,
+// other daemon work on the same connection would run with the 150 ms timeout, and the daemon timer could start a second
+// pass. Each pause is PRUNE_PAUSE_MS (20 ms) and happens only between two batches of a pass that still has mail to delete.
 const sleepSync = (ms) => { if (ms > 0)
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 export const MAX_RETENTION_DAYS = 36_500;
@@ -102,12 +107,22 @@ function pruneBatchedPass(store, days, o) {
     const r = { older_than_days, cutoff, messages: 0, batches: 0, busy: false, more: false, elapsed_ms: 0, max_tx_ms: 0, shrunk: 0, batch_rows: batch };
     try {
         let indexChecked = o.ensureIndex === false;
+        // Time a write transaction from the outside (BEGIN IMMEDIATE through COMMIT) and keep the longest.
+        const timedTx = (fn) => {
+            const t0 = txClock();
+            try {
+                return store.tx(fn);
+            }
+            finally {
+                r.max_tx_ms = Math.max(r.max_tx_ms, Math.round(txClock() - t0));
+            }
+        };
         // The tombstone sweep takes the writer slot only when it has something to change (N3): read first.
         const keep = new Date(now - PRUNED_ID_KEEP_DAYS * 86_400_000).toISOString();
         const sweep = store.readTx(() => db.prepare("SELECT 1 FROM pruned_ids WHERE pruned_at < ? LIMIT 1").get(keep) !== undefined
             || db.prepare("SELECT 1 FROM mailbox_pruned mp WHERE mp.pruned_at >= ? AND NOT EXISTS (SELECT 1 FROM pruned_ids p WHERE p.id = mp.message_id) LIMIT 1").get(keep) !== undefined);
         if (sweep)
-            store.tx(() => {
+            timedTx(() => {
                 db.prepare("DELETE FROM pruned_ids WHERE pruned_at < ?").run(keep);
                 db.prepare("INSERT OR IGNORE INTO pruned_ids (id, pruned_at) SELECT message_id, MIN(pruned_at) FROM mailbox_pruned WHERE pruned_at >= ? GROUP BY message_id").run(keep);
             });
@@ -120,28 +135,38 @@ function pruneBatchedPass(store, days, o) {
             if (!indexChecked) {
                 indexChecked = true;
                 const any = store.readTx(() => db.prepare(`SELECT 1 FROM messages m WHERE ${ELIGIBLE} LIMIT 1`).get({ cutoff }) !== undefined);
-                if (any)
-                    ensureRetentionIndex(store);
+                if (any) {
+                    const t0 = txClock();
+                    try {
+                        ensureRetentionIndex(store);
+                    }
+                    finally {
+                        r.max_tx_ms = Math.max(r.max_tx_ms, Math.round(txClock() - t0));
+                    }
+                }
             }
-            let held = 0;
             const size = batch;
-            const n = store.tx(() => {
-                const t0 = txClock();
-                const at = new Date(now).toISOString();
-                db.exec("CREATE TEMP TABLE IF NOT EXISTS prune_ids (id TEXT PRIMARY KEY); DELETE FROM temp.prune_ids");
-                const got = Number(db.prepare(`INSERT INTO prune_ids (id) SELECT m.id FROM messages m WHERE ${ELIGIBLE} ORDER BY m.received_at LIMIT :limit`).run({ cutoff, limit: size }).changes);
-                if (got) {
-                    const ids = "(SELECT id FROM temp.prune_ids)";
-                    db.prepare(`INSERT OR REPLACE INTO pruned_ids (id, pruned_at) SELECT id, ? FROM ${ids}`).run(at);
-                    db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
-                    db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids};
+            const txStart = txClock();
+            let n;
+            try {
+                n = store.tx(() => {
+                    const at = new Date(now).toISOString();
+                    db.exec("CREATE TEMP TABLE IF NOT EXISTS prune_ids (id TEXT PRIMARY KEY); DELETE FROM temp.prune_ids");
+                    const got = Number(db.prepare(`INSERT INTO prune_ids (id) SELECT m.id FROM messages m WHERE ${ELIGIBLE} ORDER BY m.received_at LIMIT :limit`).run({ cutoff, limit: size }).changes);
+                    if (got) {
+                        const ids = "(SELECT id FROM temp.prune_ids)";
+                        db.prepare(`INSERT OR REPLACE INTO pruned_ids (id, pruned_at) SELECT id, ? FROM ${ids}`).run(at);
+                        db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
+                        db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids};
             INSERT INTO messages_fts(messages_fts,rowid,subject,body) SELECT 'delete',rowid,subject,body FROM messages WHERE id IN ${ids};
             DELETE FROM messages WHERE id IN ${ids}`);
-                }
-                db.exec("DROP TABLE temp.prune_ids");
-                held = txClock() - t0;
-                return got;
-            });
+                    }
+                    db.exec("DROP TABLE temp.prune_ids");
+                    return got;
+                });
+            }
+            finally { /* the hold ends after COMMIT, which store.tx runs before it returns */ }
+            const held = txClock() - txStart;
             if (n) {
                 r.messages += n;
                 r.batches++;
@@ -156,10 +181,10 @@ function pruneBatchedPass(store, days, o) {
                 r.shrunk++;
             batch = next;
             r.batch_rows = next;
-            sleepSync(pause);
+            sleepSync(pause); // blocking by design; see sleepSync above
         }
         if (r.messages)
-            store.tx(() => store.audit("retention.pruned", { older_than_days, cutoff, messages: r.messages, batches: r.batches, online: true }));
+            timedTx(() => store.audit("retention.pruned", { older_than_days, cutoff, messages: r.messages, batches: r.batches, online: true }));
     }
     catch (e) {
         if (!isStoreBusy(e))

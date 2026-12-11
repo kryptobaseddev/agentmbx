@@ -1657,9 +1657,12 @@ If the codes differ, do not approve: someone is in the middle.`);
             if (!Number.isInteger(budgetMs) || budgetMs < 0 || budgetMs > 600_000)
                 die("--budget-ms must be 0..600000");
             const before = storeFootprint(node.store);
+            // One deadline for the whole command: housekeeping and retention share --budget-ms instead of each getting all of it.
+            const passStarted = performance.now();
             const h = housekeep(node.store, { dryRun: !!o["dry-run"], budgetMs });
             const days = configuredRetention(node.config);
-            const mail = days && !o["dry-run"] ? pruneBatched(node.store, days, { budgetMs }) : null;
+            const leftMs = Math.max(0, Math.floor(budgetMs - (performance.now() - passStarted)));
+            const mail = days && !o["dry-run"] ? pruneBatched(node.store, days, { budgetMs: leftMs }) : null;
             const after = storeFootprint(node.store);
             if (o.json)
                 return console.log(JSON.stringify({ before, housekeeping: h, retention: mail ?? { configured_days: days }, after }, null, 2));

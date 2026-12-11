@@ -1334,9 +1334,12 @@ If the codes differ, do not approve: someone is in the middle.`);
       const budgetRaw = str("budget-ms"), budgetMs = budgetRaw === undefined ? 5000 : /^\d+$/.test(budgetRaw) ? Number(budgetRaw) : NaN; // whole milliseconds only: "", "1.5", "1e3" and "-1" are errors, not 0
       if (!Number.isInteger(budgetMs) || budgetMs < 0 || budgetMs > 600_000) die("--budget-ms must be 0..600000");
       const before = storeFootprint(node.store);
+      // One deadline for the whole command: housekeeping and retention share --budget-ms instead of each getting all of it.
+      const passStarted = performance.now();
       const h = housekeep(node.store, { dryRun: !!o["dry-run"], budgetMs });
       const days = configuredRetention(node.config);
-      const mail = days && !o["dry-run"] ? pruneBatched(node.store, days, { budgetMs }) : null;
+      const leftMs = Math.max(0, Math.floor(budgetMs - (performance.now() - passStarted)));
+      const mail = days && !o["dry-run"] ? pruneBatched(node.store, days, { budgetMs: leftMs }) : null;
       const after = storeFootprint(node.store);
       if (o.json) return console.log(JSON.stringify({ before, housekeeping: h, retention: mail ?? { configured_days: days }, after }, null, 2));
       const mb = (b: number) => `${(b / 1048576).toFixed(0)} MB`;

@@ -267,3 +267,81 @@ test("agentmbx maintenance accepts --budget-ms (0..600000), bounds the retention
   }
   assert.match(run("maintenance", "--help").stdout, /--budget-ms <ms>/);
 });
+
+
+// ---- PR #426 review follow-ups ----
+
+test("a small budget stops the retention pass early, reports more, and the next pass finishes the rest", (t) => {
+  const f = fixture(t);
+  seedMail(f.node, 300);
+  let now = 0;
+  const clock = () => (now += 10); // every clock read moves the pass 10 ms closer to its budget
+  const first = pruneBatched(f.store, 30, { budgetMs: 35, pauseMs: 0, clock });
+  assert.equal(first.more, true, "the small budget stopped the pass: " + JSON.stringify(first));
+  assert.ok(first.messages > 0 && first.messages < 300, "it made some progress but not all: " + JSON.stringify(first));
+  assert.equal(count(f.db, "SELECT count(*) n FROM messages"), 300 - first.messages);
+  const zero = pruneBatched(f.store, 30, { budgetMs: 0, pauseMs: 0 });
+  assert.equal(zero.messages, 0, "a budget of 0 deletes nothing"); assert.equal(zero.more, true);
+  let rest = 0;
+  for (let i = 0; i < 20; i++) { const r = pruneBatched(f.store, 30, { pauseMs: 0 }); rest += r.messages; if (!r.more) break; }
+  assert.equal(first.messages + rest, 300, "later passes finish what the small budget left");
+  assert.equal(count(f.db, "SELECT count(*) n FROM messages"), 0);
+});
+
+test("max_tx_ms covers the whole write transaction, including COMMIT and the index build", (t) => {
+  const f = fixture(t);
+  seedMail(f.node, 100);
+  assert.equal(hasIndex(f.db, VISIBILITY_INDEX), false);
+  const holds = trackTx(f.store);
+  // A fake transaction clock that jumps 1000 ms on every read: each outside measurement (two reads) is exactly 1000 ms.
+  let tick = 0;
+  const r = pruneBatched(f.store, 30, { pauseMs: 0, txClock: () => (tick += 1000) });
+  assert.equal(r.messages, 100);
+  assert.ok(holds.length >= 2, "the index build and at least one delete are write transactions");
+  assert.equal(r.max_tx_ms, 1000, JSON.stringify(r));
+  // With nothing to delete, no write transaction runs and max_tx_ms stays 0.
+  const quiet = fixture(t);
+  assert.equal(pruneBatched(quiet.store, 30).max_tx_ms, 0);
+  // The index build is the first write transaction; its two clock reads are 5000 ms apart, every later read moves 1 ms,
+  // so max_tx_ms can only reach 5000 if the index build was measured.
+  const g = fixture(t);
+  seedMail(g.node, 5);
+  let reads = 0, budgetReads = 0;
+  const only = pruneBatched(g.store, 30, { pauseMs: 0, budgetMs: 10, clock: () => (++budgetReads <= 2 ? 0 : 100),
+    txClock: () => (++reads <= 2 ? reads * 5000 : 10_000 + reads) });
+  assert.equal(hasIndex(g.db, VISIBILITY_INDEX), true);
+  assert.equal(only.max_tx_ms, 5000, "the index build transaction is included: " + JSON.stringify(only));
+});
+
+test("agentmbx maintenance shares one --budget-ms deadline between housekeeping and retention", (t) => {
+  const f = fixture(t);
+  seedMail(f.node, 20_000);
+  const older = new Date(Date.now() - 60 * DAY).toISOString();
+  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,'test.event',NULL)"); for (let i = 0; i < 300_000; i++) a.run(older); });
+  f.node.close();
+  const run = (...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], { encoding: "utf8", timeout: 120_000, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1" } });
+  assert.equal(run("retention", "set", "30").status, 0);
+  const r = run("maintenance", "--budget-ms", "200", "--json");
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(r.stdout);
+  assert.ok(j.housekeeping.audit.deleted > 0 && j.housekeeping.more, "housekeeping used the budget trimming old audit rows: " + JSON.stringify(j.housekeeping));
+  assert.ok(j.housekeeping.elapsed_ms >= 200, "housekeeping ran for the whole budget: " + j.housekeeping.elapsed_ms);
+  assert.equal(j.retention.messages, 0, "retention got only what was left of the shared budget, which was nothing: " + JSON.stringify(j.retention));
+  assert.equal(j.retention.more, true);
+});
+
+test("the daemon's busy-store last line of defence logs the origin and the stack frames, but not the error message", () => {
+  const module = pathToFileURL(join(import.meta.dirname, "..", "src/logs.ts")).href;
+  const run = (body: string) => spawnSync(process.execPath, ["--input-type=module", "-e", `import {timestampDaemonOutput} from ${JSON.stringify(module)}; timestampDaemonOutput();
+    ${body}`], { encoding: "utf8", timeout: 10_000 });
+  const busy = `Object.assign(new Error("database is locked: secret-parameter-value"), { code: "ERR_SQLITE_ERROR", errcode: 5 })`;
+  const rejected = run(`async function policyPullTask() { throw ${busy}; } void policyPullTask(); setTimeout(() => process.exit(0), 300);`);
+  assert.equal(rejected.status, 0, rejected.stderr);
+  assert.match(rejected.stderr, /found the store busy.*skipped.*origin: unhandledRejection/);
+  assert.match(rejected.stderr, /\n[^\n]*\bat .*policyPullTask/, "the stack names the task: " + rejected.stderr);
+  assert.doesNotMatch(rejected.stderr, /secret-parameter-value/, "the error message is not logged");
+  const thrown = run(`function maintainTask() { throw ${busy}; } setTimeout(maintainTask, 10); setTimeout(() => process.exit(0), 300);`);
+  assert.equal(thrown.status, 0, thrown.stderr);
+  assert.match(thrown.stderr, /origin: uncaughtException/);
+  assert.match(thrown.stderr, /\n[^\n]*\bat .*maintainTask/);
+});
