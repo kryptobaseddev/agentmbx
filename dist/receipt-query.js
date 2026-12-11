@@ -72,6 +72,25 @@ export function messageReceipts(node, id, access) {
 }
 /** True once every recipient row reached `state` (read also counts acked). */
 export const reached = (x, state) => x.recipients.length > 0 && x.recipients.every((r) => rank(r.state) >= rank(state));
+/**
+ * Poll `look` until every recipient reaches `state` or `waitMs` passes. T782: a store that is locked for a moment
+ * mid-wait is not the answer, so a busy poll keeps the last receipts and polls again; any other error still throws.
+ */
+export async function waitForReceipts(look, state, waitMs, busy, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms))) {
+    let x = look();
+    const until = Date.now() + waitMs;
+    while (state && !reached(x, state) && Date.now() < until) {
+        await sleep(Math.min(1000, Math.max(0, until - Date.now())));
+        try {
+            x = look();
+        }
+        catch (e) {
+            if (!busy(e))
+                throw e;
+        }
+    }
+    return { receipts: x, done: !state || reached(x, state) };
+}
 export function receiptsText(x) {
     return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
         ...x.recipients.map((r) => `  ${r.address}: ${r.state}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`

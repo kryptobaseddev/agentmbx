@@ -12,7 +12,8 @@ const HOWS = new Set<ExternalExposure["how"]>(["declared", "inherited", "legacy"
 const MAX_HOPS = 500;
 
 /** One still-live agent-to-agent exposure. Release and claim restore this list (T346). */
-export interface SessionTaintHop { hop: number; from: string; at: number }
+/** `id` (T785): the message that carried this depth, so a sender can be told where its depth came from. */
+export interface SessionTaintHop { hop: number; from: string; at: number; id?: string }
 
 /**
  * The live outside exposure for one conversation. `relay_depth` is that conversation's
@@ -49,7 +50,8 @@ function hopsOf(value: unknown, now: number): SessionTaintHop[] | null {
     const hop = item as Record<string, unknown>;
     if (typeof hop.hop !== "number" || !Number.isInteger(hop.hop) || hop.hop < 0 || hop.hop > MAX_RELAY_DEPTH) return null;
     if (typeof hop.from !== "string" || !CAUSE.test(hop.from) || typeof hop.at !== "number") return null;
-    if (liveAt(hop.at, now)) hops.push({ hop: hop.hop, from: hop.from, at: hop.at });
+    const id = typeof hop.id === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(hop.id) ? hop.id : undefined;
+    if (liveAt(hop.at, now)) hops.push({ hop: hop.hop, from: hop.from, at: hop.at, ...(id ? { id } : {}) });
   }
   return hops;
 }

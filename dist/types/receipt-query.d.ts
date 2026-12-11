@@ -43,4 +43,12 @@ export declare function messageReceipts(node: MbxNode, id: string, access: {
 }): MessageReceipts;
 /** True once every recipient row reached `state` (read also counts acked). */
 export declare const reached: (x: MessageReceipts, state: WaitState) => boolean;
+/**
+ * Poll `look` until every recipient reaches `state` or `waitMs` passes. T782: a store that is locked for a moment
+ * mid-wait is not the answer, so a busy poll keeps the last receipts and polls again; any other error still throws.
+ */
+export declare function waitForReceipts(look: () => MessageReceipts, state: WaitState | undefined, waitMs: number, busy: (e: unknown) => boolean, sleep?: (ms: number) => Promise<void>): Promise<{
+    receipts: MessageReceipts;
+    done: boolean;
+}>;
 export declare function receiptsText(x: MessageReceipts): string;

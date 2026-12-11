@@ -2,10 +2,12 @@ import { type ContentRoot, type ProvenanceSources, type ExternalExposure } from 
 import { type Signed } from "./policy.ts";
 import type { Store } from "./store.ts";
 /** One still-live agent-to-agent exposure. Release and claim restore this list (T346). */
+/** `id` (T785): the message that carried this depth, so a sender can be told where its depth came from. */
 export interface SessionTaintHop {
     hop: number;
     from: string;
     at: number;
+    id?: string;
 }
 /**
  * The live outside exposure for one conversation. `relay_depth` is that conversation's

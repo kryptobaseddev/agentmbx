@@ -505,7 +505,10 @@ export class Store {
     if (rank <= 0) return false;
     const earlier = order.slice(0, rank);
     // Check and advance in one statement: another MCP/daemon process may ack while a wake is in flight.
-    const result = this.db.prepare(`UPDATE deliveries SET state=?, updated_at=?, note=COALESCE(?,note)
+    // T781: "stalled" describes a wake that reached nobody. Once the mail is read or acked it is no longer true, and the
+    // receipt_outbox trigger would otherwise sign "read, stalled" for the sender.
+    const cleared = state === "read" || state === "acked" ? "CASE WHEN note='stalled' THEN NULL ELSE note END" : "note";
+    const result = this.db.prepare(`UPDATE deliveries SET state=?, updated_at=?, note=COALESCE(?,${cleared})
       WHERE msg_id=? AND agent=? AND state IN (${earlier.map(() => "?").join(",")})`)
       .run(state, new Date().toISOString(), note, msgId, agent, ...earlier);
     return result.changes > 0;
