@@ -138,7 +138,7 @@ test("T661: the note rides the next admitted wake once, appended to the wake tex
   const { n, wakeOnce } = wakeable(t, "0.0.1");
   const first = await wakeOnce("first");
   assert.ok(first, "a real wake was offered");
-  assert.match(first!, /\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(first!, /\[mbx\] 1 new: /);
   const line = skewNoteText("0.0.1", version(), null);
   assert.ok(first!.endsWith(`\n${line}`), "the one-line note is appended to that wake");
   assert.match(line, /^\[mbx\] AgentMBX .+ is installed; this session's mbx connector still runs 0\.0\.1\. Your next mbx tool call switches it to .+ in place, with no restart\.$/);
@@ -241,7 +241,7 @@ test("T669: a stale plugin with a current connector rides the next admitted wake
   skewSeams.plugin = () => STALE_FILE; // the serve loaded an older file than the one on disk
   const first = await wakeOnce("plugin note");
   assert.ok(first, "a real wake was offered");
-  assert.match(first!, /\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(first!, /\[mbx\] 1 new: /);
   assert.match(first!, /OpenCode plugin still runs the code its serve loaded at start/);
   assert.match(first!.trimEnd(), /reopen the tab to load the plugin file written since it started\.$/);
   assert.match(n.store.get(pluginSkewNoteKey(SESSION, STALE_FILE))!, /"receipt":"msg_/);

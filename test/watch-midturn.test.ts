@@ -51,7 +51,7 @@ test("T667 AC1: a watcher-exit wake dropped mid-turn starts no turn of its own a
   assert.ok(await until(() => liveWatcher(w.n, "worker")), "the watcher registers");
   const m = sendLeased(w.n, { from: "boss", to: ["worker"], subject: "midturn", body: "secret body", kind: "request", needs_reply: true }).envelope;
   assert.equal(await watcher.exited, 0, "the watcher exits on the wanted mail");
-  assert.match(watcher.hint(), /^\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(watcher.hint(), /^\[mbx\] 1 new: /);
   assert.ok(watcher.hint().includes(m.id) && !watcher.hint().includes("secret body"), "ids only, never bodies");
   // The Kimi harness drops the background-task completion that arrives mid-turn: this test asserts
   // the store side of that drop — the wake was spent on an exit nobody observed.
@@ -72,7 +72,7 @@ test("T667 AC2: the dropped wake surfaces when the running turn ends (Stop conti
   // The running turn ends: Stop must continue it for the dropped wake, naming the sender (ids stay in the watcher hint).
   const stop = w.hook("stop");
   assert.equal(stop.status, 2, `Stop continues the turn: ${stop.stderr}`);
-  assert.match(stop.stderr, /1 new message\(s\) for worker from boss@alpha arrived while you worked/);
+  assert.match(stop.stderr, /\[mbx\] 1 new: \S+ boss@alpha \S+ Before stopping/);
   assert.doesNotMatch(stop.stderr, /secret body/, "never bodies");
   // The agent handled the mail in the continued turn (read, not yet acked): the next Stop stays quiet.
   w.n.store.db.prepare("UPDATE deliveries SET state='read' WHERE msg_id=? AND agent='worker'").run(m.id);
@@ -91,10 +91,10 @@ test("T667 AC2: with the Stop digest on, mid-turn mail Stop does not cover surfa
   // The exit 2 here is the bounded watcher re-arm nag (no live watcher), not a mail continuation.
   const stop = w.hook("stop", {}, { MBX_STOP_DIGEST: "1" });
   assert.equal(stop.status, 2, `the watcher nag exits 2: ${stop.stderr}`);
-  assert.doesNotMatch(stop.stderr, /arrived while you worked/, "digest Stop does not continue the turn for a message kind");
+  assert.doesNotMatch(stop.stderr, /Before stopping/, "digest Stop does not continue the turn for a message kind");
   const prompt = w.hook("prompt", { prompt: "the owner typed a new turn" });
   assert.equal(prompt.status, 0, prompt.stderr);
-  assert.match(prompt.stdout + prompt.stderr, /1 unread for worker@alpha: mbx_inbox/, "the next prompt names the still-unread mail");
+  assert.match(prompt.stdout + prompt.stderr, /1 unread/, "the next prompt names the still-unread mail");
   assert.ok(!(prompt.stdout + prompt.stderr).includes("secret body"), "never bodies");
 });
 

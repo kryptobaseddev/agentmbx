@@ -95,10 +95,10 @@ test("prompt hook: told once, not again, and told again for new mail (no loss, n
   const { run, send, n, agent } = await session(t);
   send();
   const first = run(); assert.equal(first.status, 0, first.stderr);
-  assert.match(first.stdout, /"hookEventName":"UserPromptSubmit"/); assert.match(first.stdout, /1 unread for builder@alpha: mbx_inbox/);
+  assert.match(first.stdout, /"hookEventName":"UserPromptSubmit"/); assert.match(first.stdout, /1 unread/);
   assert.doesNotMatch(first.stdout, /"S"|\bB\b/, "counts only, never subjects or bodies");
   const again = run(); assert.equal(again.status, 0); assert.equal(again.stdout, "", "the same unread id is named once per session");
-  send(); assert.match(run().stdout, /2 unread for builder@alpha/, "a new id is named");
+  send(); assert.match(run().stdout, /2 unread/, "a new id is named");
   assert.equal(n.newCount(agent), 2);
 });
 
@@ -112,7 +112,7 @@ test("prompt hook with the store write-locked: exit 0 with the notice, fast, and
   const lock = await hold();
   const during = run(); // the lock is held for the whole call
   assert.equal(during.status, 0, during.stderr);
-  assert.match(during.stdout, /1 unread for builder@alpha/, "reads need no write lock in WAL mode, so the notice still arrives");
+  assert.match(during.stdout, /1 unread/, "reads need no write lock in WAL mode, so the notice still arrives");
   assert.ok(during.ms < 2500, `took ${during.ms} ms`);
   assert.equal(run().stdout, "", "and it was marked as told");
   // The owner-prompt timestamp is a zero-wait write: it could not land under the lock, and it must not have blocked either.
@@ -216,7 +216,7 @@ test("completeHookOutput forwards only a whole answer", () => {
   assert.equal(completeHookOutput("x".repeat(1024 * 1024 + 1) + "\n"), undefined);
   assert.equal(completeHookOutput("\n\n"), undefined, "no content");
   // plain text (Kimi, OpenCode): whole when it ends in a newline
-  const kimi = "[mbx] 2 unread for builder@alpha: mbx_inbox.\n";
+  const kimi = "[mbx] 2 unread.\n";
   assert.equal(completeHookOutput(kimi), kimi); assert.equal(completeHookOutput(kimi + "[mbx] 1 read, not acked.\n"), kimi + "[mbx] 1 read, not acked.\n");
   assert.equal(completeHookOutput(kimi.trimEnd()), undefined, "plain text without its newline may be torn");
   assert.equal(completeHookOutput(line + kimi), line + kimi, "JSON and plain lines can mix");
@@ -229,7 +229,7 @@ test("N1: a child that printed its notice and then stalls is killed, but the not
   // The fast path prints the notice, then stalls for 8 s before it can mark it: the supervisor kills it at its 2.5 s deadline.
   const r = run("prompt", { MBX_TEST_STALL_AFTER_PRINT_MS: "8000", MBX_HOOK_DEADLINE_MS: "2500" });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /1 unread for builder@alpha: mbx_inbox/, "the answer that was already printed is forwarded, not thrown away");
+  assert.match(r.stdout, /1 unread/, "the answer that was already printed is forwarded, not thrown away");
   assert.ok(r.ms < 6000, `took ${r.ms} ms: the stall must have been cut off at the deadline`);
   assert.match(skipLog(), /answered, then deadline .*its output was forwarded/);
   // It was not marked as told (the kill came first), so it is told again at worst, never lost.

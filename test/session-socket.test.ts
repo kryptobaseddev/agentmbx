@@ -46,7 +46,7 @@ test("a plain Claude session gets a no-body wake through its socket and the daem
   for (let i = 0; i < 40 && inbox.lines.length < 2; i++) await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(inbox.lines[0], { type: "auth", token: "session-token" });
   const hint = (inbox.lines[1] as { message: { content: string } }).message.content;
-  assert.match(hint, /^\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(hint, /^\[mbx\] 1 new: /);
   assert.ok(hint.includes(m.id) && !hint.includes("secret body"), "ids, never bodies");
   // the server records the delivery and audit right after the push resolves, a moment after the socket saw the lines
   const state = () => (n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=?").get(m.id) as { state: string }).state;
