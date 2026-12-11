@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Review nits from PR #429.** The maintenance batch-time test hook (`MBX_TEST_MAINT_BATCH_MS`) now turns on only when `AGENTMBX_DEV` is exactly `1`, the same check `src/setup.ts` and `src/claude-plugin.ts` use, instead of any truthy value. In `release.yml`, the install check no longer starts a request once less than 1 s of its 20-minute cap is left, so no request runs past the cap, and the tarball poll now fails on its own, with a message, when the cap runs out or the tarball never appears.
+
 ## 0.5.63 (2026-12-10)
 
 - **The shared `--budget-ms` test no longer depends on runner speed.** `test/prune-lock-time.test.ts` "agentmbx maintenance shares one --budget-ms deadline between housekeeping and retention" seeded 300,000 old audit rows and assumed housekeeping could not trim them within 200 ms. A fast GitHub runner trimmed them all in 204 ms, so the test failed on main push CI (run 48713803034) and on the v0.5.62 release run (48719369935), which stopped before publishing. New test hook: under `AGENTMBX_DEV=1` (set only by `npm test`), `MBX_TEST_MAINT_BATCH_MS=<n>` puts the maintenance budget clocks (housekeeping, retention and the command's own elapsed-time measurement) on one virtual clock that advances n ms after each housekeeping delete batch and each retention batch that pruned mail. The test now checks both sides of the shared deadline exactly: housekeeping uses up the budget and retention gets nothing, and housekeeping finishes early and retention gets only what is left. Without `AGENTMBX_DEV=1` the hook is ignored and the clocks are the real ones.

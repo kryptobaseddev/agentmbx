@@ -8,7 +8,7 @@
 let virtual;
 /** ms each housekeeping delete batch "takes" on the virtual clock; 0 when the hook is off. */
 export function testBatchMs() {
-    if (!process.env.AGENTMBX_DEV)
+    if (process.env.AGENTMBX_DEV !== "1")
         return 0;
     const raw = process.env.MBX_TEST_MAINT_BATCH_MS;
     if (raw === undefined || !/^\d+$/.test(raw))

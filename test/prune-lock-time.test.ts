@@ -364,19 +364,23 @@ test("agentmbx maintenance shares one --budget-ms deadline between housekeeping 
   assert.equal(mailLeft(), 200 - j2.retention.messages);
 });
 
-test("the maintenance batch-time test hook is ignored unless AGENTMBX_DEV is set", (t) => {
+test("the maintenance batch-time test hook is ignored unless AGENTMBX_DEV is exactly 1", (t) => {
   const f = fixture(t);
   const older = new Date(Date.now() - 60 * DAY).toISOString();
-  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,'test.event',NULL)"); for (let i = 0; i < 10_000; i++) a.run(older); });
+  const seedAudit = () => { const db = new DatabaseSync(join(f.home, "mbx.db")); try { const a = db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,'test.event',NULL)"); db.exec("BEGIN"); for (let i = 0; i < 10_000; i++) a.run(older); db.exec("COMMIT"); } finally { db.close(); } };
   f.node.close();
-  // Without AGENTMBX_DEV a batch "taking" 100 s of virtual time would stop housekeeping after its first batch.
-  const r = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "maintenance", "--budget-ms", "5000", "--json"], { encoding: "utf8", timeout: 120_000,
-    env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "", MBX_TEST_MAINT_BATCH_MS: "100000" } });
-  assert.equal(r.status, 0, r.stderr);
-  const j = JSON.parse(r.stdout);
-  assert.equal(j.housekeeping.audit.deleted, 10_000, "the hook was ignored, so the real clock applied: " + JSON.stringify(j.housekeeping));
-  assert.equal(j.housekeeping.more, false);
-  assert.ok(j.housekeeping.elapsed_ms < 5000, JSON.stringify(j.housekeeping));
+  // Without AGENTMBX_DEV=1 a batch "taking" 100 s of virtual time would stop housekeeping after its first batch.
+  // A truthy value other than "1" (here "true") does not turn the hook on either, as in src/setup.ts and src/claude-plugin.ts.
+  for (const dev of ["", "true"]) {
+    seedAudit();
+    const r = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "maintenance", "--budget-ms", "5000", "--json"], { encoding: "utf8", timeout: 120_000,
+      env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: dev, MBX_TEST_MAINT_BATCH_MS: "100000" } });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.housekeeping.audit.deleted, 10_000, "the hook was ignored with AGENTMBX_DEV=" + JSON.stringify(dev) + ", so the real clock applied: " + JSON.stringify(j.housekeeping));
+    assert.equal(j.housekeeping.more, false);
+    assert.ok(j.housekeeping.elapsed_ms < 5000, JSON.stringify(j.housekeeping));
+  }
 });
 
 test("the daemon's busy-store last line of defence logs the origin and the stack frames, but not the error message", () => {
