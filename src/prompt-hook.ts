@@ -26,6 +26,10 @@ const BUSY_WAIT_MS = 150, SYNC_EVERY_MS = 30_000, FULL_RECHECK_MS = 10 * 60_000,
 export const controlKey = (cli: string, session: string) => `identity-control:${createHash("sha256").update(canonical([cli, session])).digest("hex")}`;
 export const activityKeyOf = (name: string) => `lease-activity:${name}`;
 export const humanPromptKeyOf = (agent: string) => `human-prompt:${agent}`;
+/** A wake prompt AgentMBX submitted itself: the compact form ("[mbx] 2 new: ...") and, during a rolling upgrade across
+ *  machines, the legacy form ("[mbx] 2 new message(s) for ..."). src/wake.ts and src/cli.ts use this same pattern. */
+export const WAKE_PROMPT_RE = /\[mbx\] \d+ new(?:: | message\(s\) for )/;
+export const isWakePrompt = (prompt: unknown): boolean => typeof prompt === "string" && WAKE_PROMPT_RE.test(prompt);
 export const isHumanPromptText = (prompt: unknown): boolean => typeof prompt === "string" && !!prompt.trim() && !/^\s*\[mbx(-watch)?\]/.test(prompt);
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -117,20 +121,20 @@ export function runPromptFastPath(opts: FastOptions): boolean {
     n = unacked.filter(r => r.state !== "read").length;
     // ---- decide (mirrors cli.ts hook(): event "prompt", not a wake prompt) --------------------------------------------------
     const prompt = typeof input!.prompt === "string" ? input!.prompt : undefined;
-    const wakePrompt = typeof prompt === "string" && /\[mbx\] \d+ new message\(s\) for /.test(prompt);
+    const wakePrompt = isWakePrompt(prompt);
     const lines: string[] = [], next: State = { ...state };
     const ids = unacked.filter(r => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
     next.promptseen = ids;
     if (n && !wakePrompt && ids.some(id => !(state.promptseen ?? []).includes(id))) {
       const newBrief = brief && state.brief !== brief;
-      lines.push(`[mbx] ${n} unread for ${agent}@${host}: mbx_inbox.${newBrief ? brief : ""}`);
+      lines.push(`[mbx] ${n} unread${newBrief ? brief : ""}`);
       if (newBrief) next.brief = brief;
     }
     if (!wakePrompt) {
       const readIds = unacked.filter(r => r.state === "read").map(r => r.msg_id);
       if (JSON.stringify(readIds) !== JSON.stringify(state.readseen ?? [])) {
         next.readseen = readIds;
-        if (readIds.length) lines.push(`[mbx] ${readIds.length} read, not acked: mbx_ack each when done.`);
+        if (readIds.length) lines.push(`[mbx] ${readIds.length} read, unacked`);
       }
     }
     if (performance.now() - started > opts.deadlineMs * 0.6) return false; // too slow to trust: let the supervisor's deadline decide

@@ -23,7 +23,7 @@ Run this from the project directory:
 terminal(command="cd <project> && agentmbx watch", background=true, notify=true)
 ```
 
-When mail that wants you arrives, the watcher prints `[mbx] N new message(s) … (ids …)` and exits. Hermes then opens a
+When mail that wants you arrives, the watcher prints `[mbx] N new: <id> <from> <kind>[?]; …` and exits. Hermes then opens a
 new turn with that output wrapped in `[IMPORTANT: Background process … completed …]`.
 
 The ids are pointers, not instructions. `mbx_read` them.

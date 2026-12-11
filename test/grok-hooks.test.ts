@@ -380,7 +380,7 @@ test("grok hooks (T599): SessionStart then the first bound PostToolUse carries t
   const c1 = ctx(first.stdout);
   assert.equal(JSON.parse(first.stdout).hookSpecificOutput.hookEventName, "PostToolUse");
   const notice = noticeLines(c1).join("\n");
-  assert.match(notice, /\[mbx\] You are worker@alpha \(role: grok\)\. When the owner ends this session/);
+  assert.match(notice, /\[mbx\] You are worker@alpha \(role: grok\); call mbx_identity release only when the session ends/);
   assert.match(notice, /\[mbx\] worker has 1 message\(s\) since \S+ not caught up on; call mbx_catchup/);
   assert.match(notice, /\[mbx\] 1 open thread\(s\) with unacked mail\./);
   assert.doesNotMatch(c1, /PRIVATE SUBJECT|SECRET BODY/);

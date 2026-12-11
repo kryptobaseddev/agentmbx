@@ -101,7 +101,7 @@ test("T672: the poller-target path (no lease) keeps the mail delivered when the 
   const poll = waitForOpencodeWake(SESSION, process.pid, 2_000);
   const dispatched = dispatchWakes(n);
   const offered = await poll;
-  assert.match(offered ?? "", /^\[mbx\] 1 new message\(s\) for worker from sender@alpha/, "the wake was offered to the serve's poller");
+  assert.match(offered ?? "", /^\[mbx\] 1 new: \S+ sender@alpha/, "the wake was offered to the serve's poller");
   assert.ok((offered ?? "").includes(sent.envelope.id), "and it names the message");
   assert.equal(completeOpencodeWake(SESSION, OPENCODE_WAKE_BUSY, null, process.pid), true, "the plugin declines mid-turn");
   const out = await dispatched;

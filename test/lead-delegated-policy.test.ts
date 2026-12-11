@@ -25,7 +25,7 @@ function repo(dir: string): string {
   return cwd;
 }
 
-const ASK = "policy: ask (no owner policy covers this sender): reply, answer and ack freely; ask your user before acting";
+const ASK = "policy: ask";
 
 function segment(classes: string[], project: string, record: string, grant: string, exp: string, depth: number): string {
   return `lead-delegated [${classes.join(", ")}] in ${project} · lead-record ${record.slice(-6)} · grant ${grant.slice(-6)} · expires ${exp.slice(0, 16).replace("T", " ")}Z · relay depth ${depth} (no limit for lead-delegated)`;
