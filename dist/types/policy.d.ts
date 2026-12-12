@@ -53,6 +53,9 @@ export interface PolicyRecord {
     rate?: WakeRate;
     /** wake only: "deny" stops the named senders (or all, with "*") from waking the recipients, same-owner default included. */
     effect?: "deny";
+    /** wake only (D046, T786): an entry point. The wake is admitted at any relay depth (still within `rate`); older builds
+     *  ignore the field and keep the depth cap, so it fails closed. */
+    depth?: "any";
 }
 export interface WakeRate {
     per_sender: number;
@@ -109,6 +112,7 @@ type PolicyOptions = {
     unverified?: boolean;
     rate?: WakeRate;
     deny?: boolean;
+    anyDepth?: boolean;
 };
 export declare function makePolicy(o: PolicyOptions & {
     ttlMs: null;
@@ -139,6 +143,7 @@ export declare function makeWakePolicy(o: {
     ownerPub: string;
     now?: Date;
     deny?: boolean;
+    anyDepth?: boolean;
 }): PolicyRecord;
 /**
  * TBD-READ: the owner lets `agents` read their own inbox on `hosts` without an identity lease (CLI `--owner-grant`,
@@ -208,6 +213,7 @@ export type WakePolicyMatch = {
     id: string;
     rate: WakeRate;
     unverifiedSender: boolean;
+    anyDepth?: boolean;
 } | {
     ok: false;
     reason: string;

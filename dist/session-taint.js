@@ -30,8 +30,9 @@ function hopsOf(value, now) {
             return null;
         if (typeof hop.from !== "string" || !CAUSE.test(hop.from) || typeof hop.at !== "number")
             return null;
+        const id = typeof hop.id === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(hop.id) ? hop.id : undefined;
         if (liveAt(hop.at, now))
-            hops.push({ hop: hop.hop, from: hop.from, at: hop.at });
+            hops.push({ hop: hop.hop, from: hop.from, at: hop.at, ...(id ? { id } : {}) });
     }
     return hops;
 }

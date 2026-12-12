@@ -36,6 +36,9 @@ export interface PolicyRecord {
   rate?: WakeRate;
   /** wake only: "deny" stops the named senders (or all, with "*") from waking the recipients, same-owner default included. */
   effect?: "deny";
+  /** wake only (D046, T786): an entry point. The wake is admitted at any relay depth (still within `rate`); older builds
+   *  ignore the field and keep the depth cap, so it fails closed. */
+  depth?: "any";
 }
 export interface WakeRate { per_sender: number; window_s: number }
 export const DEFAULT_WAKE_RATE: WakeRate = { per_sender: 12, window_s: 3600 };
@@ -66,7 +69,7 @@ export const parsePolicyTtl = (s: string): number | null => s.trim().toLowerCase
 export const policyUnexpired = (exp: string | null, now = Date.now()): boolean => exp === null || Date.parse(exp) > now;
 
 type PolicyOptions = { level: Level; classes?: PolicyClass[]; agents: string[]; hosts: string[]; from?: string[]; fromAgents?: string[];
-  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; cap?: "wake" | "inbox-read"; readMode?: InboxReadMode; unverified?: boolean; rate?: WakeRate; deny?: boolean };
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; cap?: "wake" | "inbox-read"; readMode?: InboxReadMode; unverified?: boolean; rate?: WakeRate; deny?: boolean; anyDepth?: boolean };
 export function makePolicy(o: PolicyOptions & { ttlMs: null }): PolicyRecord & { exp: null };
 export function makePolicy(o: PolicyOptions & { ttlMs?: number }): PolicyRecord & { exp: string };
 export function makePolicy(o: PolicyOptions): PolicyRecord;
@@ -85,7 +88,9 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
     if (rateError) throw new Error(rateError);
     if (o.unverified && (o.fromAgents ?? ["*"]).includes("*")) throw new Error("waking from unverified senders needs named senders (--from-agents a,b), never '*'");
     if (o.deny && o.unverified) throw new Error("a wake deny applies to every sender it names; --unverified does not apply");
+    if (o.deny && o.anyDepth) throw new Error("--any-depth makes a recipient an entry point; it does not apply to a wake deny");
   } else if (o.deny) throw new Error("deny applies only to wake policies");
+  else if (o.anyDepth) throw new Error("--any-depth applies only to wake policies");
   if (bad.length) throw new Error(`unknown classes: ${bad.join(", ")} (known: ${CLASSES.join(", ")})`);
   if (classes.includes("permissions") && o.level !== "yolo") throw new Error("the permissions class is only granted by the yolo level");
   // D045: a non-expiring yolo grant (agents approving their own permission prompts, forever) is refused;
@@ -104,7 +109,7 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
     from: { hosts: [...new Set(o.from ?? ["local"])], agents: [...new Set(o.fromAgents ?? ["*"])] },
     ...(o.projects?.length ? { projects: o.projects } : {}),
     iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub),
-    ...(o.cap === "wake" ? { cap: "wake" as const, ...(o.unverified ? { unverified: true as const } : {}), ...(o.deny ? { effect: "deny" as const } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}),
+    ...(o.cap === "wake" ? { cap: "wake" as const, ...(o.unverified ? { unverified: true as const } : {}), ...(o.deny ? { effect: "deny" as const } : {}), ...(o.anyDepth ? { depth: "any" as const } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}),
     ...(o.cap === "inbox-read" ? { cap: "inbox-read" as const, read_mode: o.readMode ?? "metadata" } : {}) };
 }
 
@@ -121,9 +126,9 @@ const badRate = (r: unknown): string | null => {
  * dispatcher's authority question. `unverified` also admits senders with no identity lease (named senders only).
  */
 export function makeWakePolicy(o: { agents: string[]; hosts: string[]; fromAgents: string[]; fromHosts?: string[]; unverified?: boolean; rate?: WakeRate;
-  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; deny?: boolean }): PolicyRecord {
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; deny?: boolean; anyDepth?: boolean }): PolicyRecord {
   return makePolicy({ level: "ask", classes: [], agents: o.agents, hosts: o.hosts, from: o.fromHosts ?? ["local"], fromAgents: o.fromAgents, projects: o.projects,
-    ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "wake", unverified: o.unverified, rate: o.rate, deny: o.deny });
+    ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "wake", unverified: o.unverified, rate: o.rate, deny: o.deny, anyDepth: o.anyDepth });
 }
 
 /**
@@ -160,7 +165,7 @@ export function policySummary(r: AnyRecord): string {
   if (r.cap === "wake" && r.effect === "deny") return `Deny wakes from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any host" : h)).join(", ")} to ${list(r.to.agents)} on ${list(r.to.hosts)}`
     + `${r.from.agents.includes("*") && r.from.hosts.includes("*") ? " (opt-out of the same-owner default)" : ""}; mail still arrives and is seen on the next prompt ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   if (r.cap === "wake") return `Allow ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any paired machine" : h)).join(", ")}`
-    + `${r.unverified ? " (including senders with no identity lease)" : ""} to wake ${list(r.to.agents)} on ${list(r.to.hosts)}, at most ${r.rate?.per_sender} per sender per ${dur((r.rate?.window_s ?? 0) * 1000)};`
+    + `${r.unverified ? " (including senders with no identity lease)" : ""} to wake ${list(r.to.agents)} on ${list(r.to.hosts)}${r.depth === "any" ? " at any relay depth (an entry point)" : ""}, at most ${r.rate?.per_sender} per sender per ${dur((r.rate?.window_s ?? 0) * 1000)};`
     + ` wake only, no other authority ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   const name = r.level === "yolo" ? "YOLO (agents approve their own permission prompts)" : r.level;
   return `Allow ${name} [${r.classes.join(", ") || "reply only"}] for agent ${list(r.to.agents)} on ${list(r.to.hosts)}`
@@ -188,8 +193,10 @@ function checkRecord(r: PolicyRecord): string | null {
     if (badRate(r.rate)) return "bad wake rate";
     if (r.unverified !== undefined && (r.unverified !== true || r.from.agents.includes("*"))) return "unverified wake needs named senders";
     if (r.effect !== undefined && (r.effect !== "deny" || r.unverified !== undefined)) return "bad wake effect";
+    if (r.depth !== undefined && (r.depth !== "any" || r.effect !== undefined)) return "bad wake depth";
     }
-  } else if (r.read_mode !== undefined || r.unverified !== undefined || r.rate !== undefined || r.effect !== undefined) return "capability fields outside a capability record";
+    if (r.cap === "inbox-read" && r.depth !== undefined) return "bad wake depth";
+  } else if (r.read_mode !== undefined || r.unverified !== undefined || r.rate !== undefined || r.effect !== undefined || r.depth !== undefined) return "capability fields outside a capability record";
   if (typeof r.iat !== "string" || (r.exp !== null && typeof r.exp !== "string")) return "bad lifetime";
   const iat = Date.parse(r.iat);
   if (!Number.isFinite(iat)) return "bad lifetime";
@@ -380,7 +387,7 @@ export function wakeDenyFor(db: DatabaseSync, o: { agent: string; host: string; 
   return hit?.id ?? null;
 }
 
-export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverifiedSender: boolean } | { ok: false; reason: string };
+export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverifiedSender: boolean; anyDepth?: boolean } | { ok: false; reason: string };
 
 /**
  * TBD-WAKE: the owner-signed wake-only policy that admits this sender to wake `agent`, before the rate limit. Same evidence
@@ -390,7 +397,6 @@ export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverified
 export function wakePolicyFor(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; now?: Date }): WakePolicyMatch {
   if (o.envelope && checkShape(o.envelope)) return { ok: false, reason: "the stored message is malformed" };
   const hop = (o.envelope?.meta as { hop?: number } | undefined)?.hop ?? 0;
-  if (hop > MAX_HOP) return { ok: false, reason: `relay depth ${hop} exceeds ${MAX_HOP}; a wake policy never extends an agent-to-agent chain past it` };
   const isLocal = o.fromHost === o.host;
   // Without an envelope (doctor wake's what-if) the caller states the sender's verification; it defaults to verified.
   const verified = o.envelope ? o.envelope.meta.sender_verification === "leased" && o.senderVerified === true : o.senderVerified !== false;
@@ -401,8 +407,11 @@ export function wakePolicyFor(db: DatabaseSync, o: { agent: string; host: string
   if (!fromHere.length) return { ok: false, reason: `no owner wake policy for ${o.agent} names ${o.fromAgent}@${o.fromHost}` };
   const fits = verified ? fromHere : fromHere.filter(p => p.unverified === true && p.from.agents.includes(o.fromAgent));
   if (!fits.length) return { ok: false, reason: `the sender has no verified identity lease, and no owner wake policy for ${o.agent} admits unverified senders` };
-  const best = fits.reduce((a, p) => ((p.rate?.per_sender ?? 0) / (p.rate?.window_s ?? 1) > (a.rate?.per_sender ?? 0) / (a.rate?.window_s ?? 1) ? p : a));
-  return { ok: true, id: best.id, rate: best.rate ?? DEFAULT_WAKE_RATE, unverifiedSender: !verified };
+  // D046 (T786): past MAX_HOP only an entry-point record (depth "any") still admits the wake.
+  const deep = hop > MAX_HOP ? fits.filter(p => p.depth === "any") : fits;
+  if (!deep.length) return { ok: false, reason: `relay depth ${hop} exceeds ${MAX_HOP}; a wake policy never extends an agent-to-agent chain past it unless the owner made ${o.agent} an entry point (agentmbx policy wake ${o.agent} --from-agents '*' --any-depth)` };
+  const best = deep.reduce((a, p) => ((p.rate?.per_sender ?? 0) / (p.rate?.window_s ?? 1) > (a.rate?.per_sender ?? 0) / (a.rate?.window_s ?? 1) ? p : a));
+  return { ok: true, id: best.id, rate: best.rate ?? DEFAULT_WAKE_RATE, unverifiedSender: !verified, ...(best.depth === "any" ? { anyDepth: true } : {}) };
 }
 
 /**
