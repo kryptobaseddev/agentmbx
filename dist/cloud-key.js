@@ -361,7 +361,31 @@ function parseEnrolment(body) {
     const relay = httpUrl(resources.relay);
     if (!api || !relay)
         return null;
-    return { host_id, client_id, token_endpoint, jwks_uri, resources: { api, relay } };
+    const sync_url = syncUrl(row.sync_url);
+    const contract = contractRange(row.contract);
+    return { host_id, client_id, token_endpoint, jwks_uri, resources: { api, relay },
+        ...(sync_url ? { sync_url } : {}), ...(contract ? { contract } : {}) };
+}
+function syncUrl(value) {
+    if (typeof value !== "string" || value.length === 0 || value.length > 2048)
+        return null;
+    try {
+        const url = new URL(value);
+        if (!["https:", "wss:", "http:", "ws:"].includes(url.protocol) || url.username || url.password)
+            return null;
+        return url.toString();
+    }
+    catch {
+        return null;
+    }
+}
+function contractRange(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return null;
+    const { min, max } = value;
+    if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || min > max || max > 1000)
+        return null;
+    return { min: min, max: max };
 }
 function writeEnrolment(home, enrolment, deviceToken) {
     const path = join(home, CLOUD_ENROLMENT_FILE);

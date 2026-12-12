@@ -55,6 +55,10 @@ export interface HostEnrolment {
   token_endpoint: string;
   jwks_uri: string;
   resources: { api: string; relay: string };
+  /** ADR-0003: where the daemon posts SyncBatch. Optional: older api builds leave it out. */
+  sync_url?: string;
+  /** ADR-0003: the contract range the api speaks. Optional, as sync_url. */
+  contract?: { min: number; max: number };
 }
 
 export type CloudPostResult =
@@ -364,7 +368,26 @@ function parseEnrolment(body: unknown): HostEnrolment | null {
   const api = httpUrl(resources.api);
   const relay = httpUrl(resources.relay);
   if (!api || !relay) return null;
-  return { host_id, client_id, token_endpoint, jwks_uri, resources: { api, relay } };
+  const sync_url = syncUrl(row.sync_url);
+  const contract = contractRange(row.contract);
+  return { host_id, client_id, token_endpoint, jwks_uri, resources: { api, relay },
+    ...(sync_url ? { sync_url } : {}), ...(contract ? { contract } : {}) };
+}
+
+function syncUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    if (!["https:", "wss:", "http:", "ws:"].includes(url.protocol) || url.username || url.password) return null;
+    return url.toString();
+  } catch { return null; }
+}
+
+function contractRange(value: unknown): { min: number; max: number } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { min, max } = value as Record<string, unknown>;
+  if (!Number.isInteger(min) || !Number.isInteger(max) || (min as number) < 1 || (min as number) > (max as number) || (max as number) > 1000) return null;
+  return { min: min as number, max: max as number };
 }
 
 function writeEnrolment(home: string, enrolment: HostEnrolment, deviceToken: string): void {
