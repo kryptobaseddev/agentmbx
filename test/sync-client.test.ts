@@ -656,3 +656,26 @@ test("T640: a {1,3} ack raises the link and the next batch speaks 3 carrying rep
   assert.deepEqual(spoken, [2, 2], "an older cloud keeps receiving contract 2");
   assert.deepEqual(carried, [undefined, undefined], "repo is never sent below contract 3");
 });
+
+test("T789: after an offline gap the host rebuilds its record instead of re-sending a stale body as current", async () => {
+  const kv = mem();
+  kv.set(LINK_KEY, JSON.stringify(link()));
+  const sent: string[] = [];
+  let up = false;
+  const fetch: typeof globalThis.fetch = async (_input, init) => {
+    sent.push(String(init?.body));
+    if (!up) throw new Error("offline");
+    return ok(JSON.parse(String(init?.body)).seq as number);
+  };
+  let sources = 0;
+  const source = () => { sources++; return body(); };
+  assert.equal((await syncOnce({ signer: pop, kv, fetch, now: 0, source })).outcome, "retry");
+  const audits: string[] = [];
+  up = true;
+  const back = await syncOnce({ signer: pop, kv, fetch, now: 10 * 60_000, source, audit: (e) => { audits.push(e); } });
+  assert.deepEqual(back, { outcome: "acked", seq: 1 }, "same seq, so a cloud that never saw the old body accepts it");
+  assert.equal(sources, 2, "the record was rebuilt from current state");
+  assert.notEqual(sent[1], sent[0]);
+  assert.equal(JSON.parse(sent[1]).full, true);
+  assert.ok(audits.includes("sync.rebuilt"));
+});
