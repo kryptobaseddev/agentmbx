@@ -11,6 +11,7 @@ import { withCliIdentity } from "./cli-identity.js";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL } from "./session-taint.js";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.js";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.js";
+import { rosterWarnings } from "./peer-directory.js";
 import { assertUrgent, urgentWarnings, wakeWarnings } from "./mcp.js";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { listIdentityStatus } from "./identity-status.js";
@@ -235,7 +236,7 @@ function sendMessageImpl(node, input) {
     }
     const r = outcome.sent;
     const recipients = recipientReceipts(node, r.envelope.id, r.targets);
-    r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
+    r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
     return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
         warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }

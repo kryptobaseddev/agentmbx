@@ -12,6 +12,7 @@ import { withCliIdentity } from "./cli-identity.ts";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL, type SessionTaint } from "./session-taint.ts";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts, type RecipientReceipt } from "./receipts.ts";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.ts";
+import { rosterWarnings } from "./peer-directory.ts";
 import { assertUrgent, urgentWarnings, wakeWarnings } from "./mcp.ts";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { listIdentityStatus } from "./identity-status.ts";
@@ -229,7 +230,7 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
   }
   const r = outcome.sent;
   const recipients = recipientReceipts(node, r.envelope.id, r.targets);
-  r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
+  r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
   return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
     warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }
