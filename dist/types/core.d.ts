@@ -4,8 +4,10 @@ import type { MessageRow } from "./store.ts";
 import { type RecipientReceipt } from "./receipts.ts";
 import { type IdentityControlReceipt } from "./identity-control.ts";
 import { type RelayState } from "./relay-v2.ts";
+import { FLEET_SOURCE, type FleetRead, type FleetReadAgent, type FleetReadHost } from "./fleet.ts";
 export { MbxNode, defaultHome, DEFAULT_PORT };
-export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState };
+export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
+export { FLEET_SOURCE };
 export type Kind = Envelope["kind"];
 export declare const KINDS: readonly Kind[];
 /** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */
@@ -177,6 +179,12 @@ export interface CoreStatus {
 /** Host, relay and (with a selection) the caller's unread count. Read-only. */
 /** Host, relay and unread count (see statusImpl). Throws only MbxError. */
 export declare function status(node: MbxNode, sel?: Selection): CoreStatus;
+/**
+ * T791: the owner's whole fleet as this host last received it from the cloud: every enrolled device (a silent one is red,
+ * not absent), its health, and its agents with their CLEO project keys. `source` is always "owner cloud fleet view" and
+ * `age_seconds` says how old the copy is; null until this host has synced at contract 4. A view, never authority.
+ */
+export declare function fleet(node: MbxNode, now?: number): FleetRead | null;
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export declare function openNode(opts?: {

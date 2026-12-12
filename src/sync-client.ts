@@ -8,6 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   CONTRACT_VERSION, PATH_FLAG_PREFIX, PROJECT_LEADS_SINCE, PROJECT_PATHS_SINCE, REPO_SINCE, projectSync, type Projection, type SyncSnapshot,
 } from "./sync-projection.ts";
+import { applyFleet, parseFleet } from "./fleet.ts";
 
 export const LINK_KEY = "sync.link";
 export const STATE_KEY = "sync.state";
@@ -38,6 +39,8 @@ interface SyncState {
   sent_receipts: string[];
   floor_seconds: number;
   acked_at?: string;
+  /** T791: digest of the last fleet applied; echoed in the next contract-4 batch. */
+  fleet_digest?: string;
 }
 
 export interface Kv { get(k: string): string | undefined; set(k: string, v: string): void }
@@ -165,6 +168,8 @@ function readState(get: Kv["get"]): SyncState {
       ...(s.force_full ? { force_full: true } : {}),
       sent_receipts: Array.isArray(s.sent_receipts) ? s.sent_receipts.filter((x) => typeof x === "string") : [],
       floor_seconds: typeof s.floor_seconds === "number" ? s.floor_seconds : 5,
+      ...(typeof s.fleet_digest === "string" ? { fleet_digest: s.fleet_digest } : {}),
+      ...(typeof s.acked_at === "string" ? { acked_at: s.acked_at } : {}),
     };
   } catch { return blank(); }
 }
@@ -231,7 +236,7 @@ export async function syncOnce(o: SyncDeps): Promise<SyncResult> {
     const allowsRepo = contract >= REPO_SINCE;
     const sentAt = new Date(o.now).toISOString();
     const snap = o.source({ now: sentAt, seq, full: true, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, lastAck: state.acked_at ?? null });
-    const common = { ...snap, now: sentAt, seq, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts };
+    const common = { ...snap, now: sentAt, seq, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, fleetDigestSeen: state.fleet_digest ?? null };
     const fullTry: Projection = projectSync({ ...common, full: true });
     if (!fullTry.ok) {
       state.next_at = o.now + 15_000;
@@ -308,7 +313,7 @@ async function send(o: SyncDeps, link: SyncLink, state: SyncState, pending: Pend
     o.audit?.("sync.rejected", { code: "sync.rejected", seq: pending.seq });
     return { outcome: "sync.rejected", seq: pending.seq };
   }
-  let ack: { ack_seq?: unknown; next_sync_seconds?: unknown; commands?: unknown; contract?: { min?: unknown; max?: unknown } } = {};
+  let ack: { ack_seq?: unknown; next_sync_seconds?: unknown; commands?: unknown; contract?: { min?: unknown; max?: unknown }; fleet?: unknown } = {};
   try { ack = await res.json() as typeof ack; } catch { ack = {}; }
   refusePathCommands(o, ack.commands);
   if (ack.ack_seq !== pending.seq) {
@@ -326,6 +331,12 @@ async function send(o: SyncDeps, link: SyncLink, state: SyncState, pending: Pend
   state.next_at = o.now + wait * 1000;
   state.snapshot_hash = pending.snapshotHash;
   state.sent_receipts = [...new Set([...state.sent_receipts, ...pending.receiptKeys])];
+  const fleet = parseFleet(ack.fleet);
+  if (fleet) {
+    applyFleet(o.kv, fleet, o.now);
+    state.fleet_digest = fleet.digest;
+    o.audit?.("sync.fleet", { hosts: fleet.hosts.length });
+  }
   const range = ack.contract;
   const sent = sentContract(pending.body);
   // Compare the contract this batch spoke, not CONTRACT_VERSION. A link capped at 1
