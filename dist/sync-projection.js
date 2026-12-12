@@ -7,7 +7,7 @@
 // record id — never the checkout path — and is attached only when the spoken
 // contract lists project_leads (T393, T446).
 import { allowStatus } from "./status-sync.js";
-export const CONTRACT_VERSION = 3;
+export const CONTRACT_VERSION = 4;
 export const PROJECT_PATHS_SINCE = 2;
 export const PROJECT_LEADS_SINCE = 2;
 /** T640: the per-agent repo association (key + worktree count) rides contract 3. */
@@ -234,6 +234,8 @@ export function projectSync(input) {
     const replace = { agents, threads, policies, approvals: input.approvals };
     const snapshotHash = JSON.stringify(replace);
     const batch = { v: 1, contract: input.contract, seq: input.seq, full: input.full, sent_at: input.now, host };
+    if (input.contract >= 4)
+        batch.fleet_digest_seen = input.fleetDigestSeen && /^[0-9a-f]{64}$/.test(input.fleetDigestSeen) ? input.fleetDigestSeen : null;
     if (input.full) {
         batch.agents = { upsert: agents, remove: [] };
         batch.threads = { upsert: threads, remove: [] };

@@ -118,9 +118,9 @@ test("a strict 400 retries once without the status snapshot (T423)", async () =>
   assert.equal(bodies[1]!.includes("mbx.status/v2"), false);
 });
 
-test("a contract range above contract 3 makes no network call", async () => {
+test("a contract range above contract 4 makes no network call", async () => {
   const kv = mem();
-  kv.set(LINK_KEY, JSON.stringify(link({ contract: { min: 4, max: 5 } })));
+  kv.set(LINK_KEY, JSON.stringify(link({ contract: { min: 5, max: 6 } })));
   const audits: string[] = [];
   let fetches = 0;
   const result = await syncOnce({ signer: pop,
@@ -421,7 +421,7 @@ test("T446: an ack of {1,1} lowers a max-2 link and the next batch is contract 1
     signer: pop, kv: above, now: 0,
     fetch: async (_url, init) => {
       const batch = JSON.parse(String(init?.body)) as { seq: number };
-      return ok(batch.seq, { contract: { min: 4, max: 5 } });
+      return ok(batch.seq, { contract: { min: 5, max: 6 } });
     },
     source: () => body(),
   });

@@ -1,5 +1,6 @@
 import { passClock } from "./maintenance-clock.ts";
 // mbx command line. Humans, hooks and scripts use this; agents use the MCP tools (mbx mcp).
+import { fleetRead } from "./fleet.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { constants as osConstants, homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -114,7 +115,7 @@ Messages
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
-  agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status
+  agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status   agentmbx fleet [--json]
   agentmbx read|thread <id> --mode metadata|quarantine [--cli <provider> --session <id>]
                   metadata excludes sender text; quarantine returns a labelled untrusted derived summary
     Mailbox reads, acknowledgements and replies require this caller’s current MCP lease.
@@ -1002,6 +1003,18 @@ async function run(argv: string[]) {
         const local = states.get(a.name);
         return console.log(`${a.name}@${a.host}\t${a.host === node.host ? local?.state ?? "offline" : "remote"}\t${a.role ?? ""}\t${a.cli ?? ""}\t${a.last_seen ?? ""}\t${a.description ?? ""}\t${a.host === node.host ? local?.reason ?? "" : ""}`);
       });
+    }
+    case "fleet": {
+      // T791: every device and agent of this owner, from the cloud's fleet view (contract 4). A view, never authority.
+      const view = fleetRead((k) => node.store.get(k));
+      if (o.json) return console.log(JSON.stringify(view, null, 2));
+      if (!view) return console.log("No fleet view yet: this host has not synced with the cloud at contract 4 (agentmbx login, then wait one sync).");
+      console.log(`${view.source}, as of ${view.as_of} (${view.age_seconds}s old)`);
+      for (const h of view.hosts) {
+        console.log(`${h.health.toUpperCase().padEnd(5)}  ${h.host}  ${h.state}  last sync ${h.last_sync_at ?? "never"}${h.relay_last_pull_at ? `  relay pull ${h.relay_last_pull_at}` : ""}`);
+        for (const a of h.agents) console.log(`         ${a.address}  ${a.state}${a.role ? `  role:${a.role}` : ""}${a.cli ? `  (${a.cli})` : ""}${a.project_keys.length ? `  ${a.project_keys.join(", ")}` : ""}`);
+      }
+      return;
     }
     case "status": {
       if (o.json && str("schema") === STATUS_V2_SCHEMA) {
