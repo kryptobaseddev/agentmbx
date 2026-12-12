@@ -11,7 +11,7 @@ import { fingerprint } from "./crypto.js";
 import { signHop } from "./http.js";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.js";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.js";
-import { storedPolicies, policySummary } from "./policy.js";
+import { expiringDevices, storedPolicies, policySummary } from "./policy.js";
 import { opencodeService } from "./wake.js";
 import { opencodeHostClassifier } from "./opencode-provider.js";
 import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.js";
@@ -351,6 +351,12 @@ export function nonExpiringYoloPolicies(node) {
         .map((p) => ({ level: "warn",
         label: `yolo policy ${p.rec.id.slice(-6)} never expires: ${policySummary(p.rec)} — D045 refuses new non-expiring yolo policies (they approve their own permission prompts); this stored record still applies and is not revoked`,
         fix: `re-sign it with an expiry: agentmbx policy renew ${p.rec.id.slice(-6)} --ttl 168h (or revoke: agentmbx policy revoke ${p.rec.id.slice(-6)})` }));
+}
+/** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
+export function deviceExpiryChecks(node, now = Date.now()) {
+    return expiringDevices(node.store.db, now).map((d) => ({ level: "warn",
+        label: `device certificate for ${d.host} (device ${d.device_id}) expires ${d.exp.slice(0, 10)}; after that it no longer counts as one of your machines`,
+        fix: `on the machine with your owner key: agentmbx owner add-device ${d.host}` }));
 }
 const STRANDED_MAX = 10;
 /** Mailboxes with unhandled mail no live session will see (T211). Read-only; never claims, forwards or prunes.
@@ -1148,6 +1154,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         // T211: mailboxes nobody is holding, sessions waiting on a remembered identity, prune weight
         for (const c of strandedMail(node))
             out.push(c);
+        out.push(...deviceExpiryChecks(node));
         for (const c of pendingIdentities(node))
             out.push(c);
         out.push(staleRowCheck(node));

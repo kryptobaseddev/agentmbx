@@ -75,7 +75,7 @@ export interface Revocation {
     owner_fp: string;
 }
 /** The owner certifies a machine as theirs (signed on the owner's machine, Touch ID): that machine then takes the owner's policies. */
-export interface DeviceRecord {
+export interface DeviceRecordV1 {
     v: 1;
     type: "device";
     id: string;
@@ -84,11 +84,44 @@ export interface DeviceRecord {
     iat: string;
     owner_fp: string;
 }
+/**
+ * T790 v2: a device certificate. `seq` grows with each re-issue for the same device (renewal, key rotation); the highest
+ * seq per device wins, so a rotated-out key stops counting. `prev_keys` lists the device's earlier host keys, oldest
+ * first; the device id is the fingerprint of its first certified key, so it survives rotations and renames (`host` is a
+ * label only). `exp` is at most 400 days after `iat`.
+ */
+export interface DeviceRecordV2 {
+    v: 2;
+    type: "device";
+    id: string;
+    host: string;
+    host_pub: string;
+    iat: string;
+    owner_fp: string;
+    seq: number;
+    prev_keys: string[];
+    exp: string;
+}
+export type DeviceRecord = DeviceRecordV1 | DeviceRecordV2;
+/** T790: kills every certificate of `device_id` with seq <= `seq_le` (a v1 record counts as seq 0). Re-issue with a higher seq to restore. */
+export interface DeviceRevocation {
+    v: 1;
+    type: "device-revocation";
+    id: string;
+    device_id: string;
+    seq_le: number;
+    iat: string;
+    owner_fp: string;
+}
 export type Signed<T> = {
     rec: T;
     sig: string;
 };
-export type AnyRecord = PolicyRecord | Revocation | DeviceRecord;
+export type AnyRecord = PolicyRecord | Revocation | DeviceRecord | DeviceRevocation;
+export declare const DEVICE_MAX_DAYS = 400;
+export declare const DEVICE_DEFAULT_DAYS = 365;
+/** The stable id of a certified device: the fingerprint of the first host key the owner certified for it. */
+export declare function deviceId(r: DeviceRecord): string;
 export declare function parseTtl(s: string): number;
 /** Policy-only syntax: durations used by other commands still require a finite value. */
 export declare const parsePolicyTtl: (s: string) => number | null;
@@ -155,20 +188,41 @@ export declare function makeInboxReadGrant(o: {
     now?: Date;
 }): PolicyRecord;
 export declare function makeRevocation(target: string, ownerPub: string, now?: Date): Revocation;
-export declare function makeDevice(host: string, hostPub: string, ownerPub: string, now?: Date): DeviceRecord;
+/** A v2 device certificate. `previous` is the newest certificate this owner issued for the same device, if any:
+ *  the new one takes the next seq, and a changed host key moves the old key into prev_keys (a rotation). */
+export declare function makeDevice(host: string, hostPub: string, ownerPub: string, now?: Date, o?: {
+    previous?: DeviceRecord | null;
+    days?: number;
+}): DeviceRecordV2;
+export declare function makeDeviceRevocation(rec: DeviceRecord, ownerPub: string, now?: Date): DeviceRevocation;
+/** A device record's shape is sound: v1, or v2 with a positive seq, at most 8 earlier keys and an expiry within 400 days. */
+export declare function validDevice(r: DeviceRecord): boolean;
+/** The newest stored certificate this owner signed for a device labelled `host` (used when its key changed before re-pairing). */
+export declare function latestDeviceByHost(db: DatabaseSync, host: string, ownerFp: string): DeviceRecord | null;
+/** T790: the newest v2 certificate per device that expires within `withinDays` (and has not yet expired), for doctor. */
+export declare function expiringDevices(db: DatabaseSync, now?: number, withinDays?: number): {
+    host: string;
+    device_id: string;
+    exp: string;
+}[];
+/** The newest stored certificate this owner signed for the device `hostPub` belongs to (by current or earlier key). */
+export declare function latestDevice(db: DatabaseSync, hostPub: string, ownerFp: string): DeviceRecord | null;
 /** One human line: what the owner is approving. Shown before signing and in `policy list`. */
 export declare function policySummary(r: AnyRecord): string;
 export declare const verifySigned: (s: Signed<AnyRecord>, ownerPub: string) => boolean;
 /** Owner keys this host takes policies from: its own owner key, or the one it adopted when pairing. */
 export declare function ownerKeys(db: DatabaseSync): string[];
 /**
- * T790: the owner certified `host` (with exactly this host key) as one of their machines: a `device` record signed by one
- * of `owners`, with the matching host key, not revoked (a revocation naming the record, or a revoke-all at or after it).
+ * T790: the owner certified the machine holding `hostPub` as one of theirs: a `device` record signed by one of `owners`
+ * for exactly this host key and not revoked. A v2 certificate must be unexpired and the newest (highest seq) for its
+ * device, so a rotated-out key stops counting, and no `device-revocation` may cover its seq. A v1 record counts as seq 0.
+ * Records also die to a policy revocation naming them, or a revoke-all at or after them. `host` is a label only.
  * This is how a paired host with no pairing-time owner key (grok-box, hel1) still proves it shares this host's owner.
  */
-export declare function certifiedDevice(db: DatabaseSync, host: string, hostPub: string, owners: string[]): {
+export declare function certifiedDevice(db: DatabaseSync, _host: string, hostPub: string, owners: string[], now?: number): {
     id: string;
     owner_fp: string;
+    exp: string | null;
 } | null;
 /**
  * Verify and store a signed policy or revocation. Returns an error string, or null when stored (or already known).

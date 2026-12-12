@@ -12,7 +12,7 @@ import { dispatchWakes, hasWakeAuthority } from "../src/wake.ts";
 import { recipientReceipts } from "../src/receipts.ts";
 import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
-import { acceptSigned, hasClass, issueSigned, makeDevice, makePolicy, makeRevocation, makeWakePolicy, policySummary, type AnyRecord } from "../src/policy.ts";
+import { acceptSigned, certifiedDevice, deviceId, expiringDevices, hasClass, issueSigned, latestDevice, makeDevice, makeDeviceRevocation, makePolicy, makeRevocation, makeWakePolicy, policySummary, type AnyRecord } from "../src/policy.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
@@ -310,4 +310,36 @@ test("T790 an owner-less paired host certified with owner add-device counts as t
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(sign(makeRevocation(dev.id, owner.publicKey)), null);
   assert.equal(n.sameOwner("grok-box").ok, false);
+});
+
+test("T790 v2: the newest certificate per device wins, a rotated-out key stops counting, expiry and device revocation end it", (t) => {
+  const { n, owner, sign } = fixture(t);
+  const issue = (rec: AnyRecord) => issueSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, n.host);
+  const bare = peerHost(t, n, "grok-box", null);
+  const oldKey = generateKeyPair().publicKey;
+  const first = makeDevice("grok-box", oldKey, owner.publicKey, new Date(Date.now() - 1000));
+  assert.equal(first.v, 2); assert.equal(first.seq, 1); assert.deepEqual(first.prev_keys, []);
+  assert.equal(issue(first), null);
+  // the box re-keyed: the owner re-issues for the new key; the device id stays the first key's fingerprint
+  const rotated = makeDevice("grok-box", bare.p.key.publicKey, owner.publicKey, new Date(), { previous: latestDevice(n.store.db, oldKey, first.owner_fp) });
+  assert.equal(rotated.seq, 2); assert.deepEqual(rotated.prev_keys, [oldKey]);
+  assert.equal(deviceId(rotated), deviceId(first));
+  assert.equal(issue(rotated), null);
+  assert.equal(n.sameOwner("grok-box").ok, true);
+  assert.equal(certifiedDevice(n.store.db, "grok-box", oldKey, [owner.publicKey]), null, "seq 1 for the old key is superseded by seq 2");
+  // an expired certificate proves nothing
+  assert.equal(certifiedDevice(n.store.db, "grok-box", bare.p.key.publicKey, [owner.publicKey], Date.parse(rotated.exp) + 1), null);
+  // a certificate past the 400-day cap is refused at the door
+  const tooLong = { ...makeDevice("grok-box", bare.p.key.publicKey, owner.publicKey), seq: 9, exp: new Date(Date.now() + 401 * 86_400_000).toISOString() };
+  assert.equal(issue(tooLong), "not a device record");
+  // the doctor warns 30 days ahead
+  assert.deepEqual(expiringDevices(n.store.db, Date.parse(rotated.exp) - 10 * 86_400_000).map((d) => d.host), ["grok-box"]);
+  assert.deepEqual(expiringDevices(n.store.db, Date.now()), []);
+  // a device revocation covering seq 2 ends it; a renewal at seq 3 restores it
+  assert.equal(sign(makeDeviceRevocation(rotated, owner.publicKey)), null);
+  assert.equal(n.sameOwner("grok-box").ok, false);
+  const renewed = makeDevice("grok-box", bare.p.key.publicKey, owner.publicKey, new Date(), { previous: latestDevice(n.store.db, bare.p.key.publicKey, rotated.owner_fp) });
+  assert.equal(renewed.seq, 3);
+  assert.equal(issue(renewed), null);
+  assert.equal(n.sameOwner("grok-box").ok, true);
 });
