@@ -36,6 +36,9 @@ export interface PolicyRecord {
   rate?: WakeRate;
   /** wake only: "deny" stops the named senders (or all, with "*") from waking the recipients, same-owner default included. */
   effect?: "deny";
+  /** wake only (D046, T786): an entry point. The wake is admitted at any relay depth (still within `rate`); older builds
+   *  ignore the field and keep the depth cap, so it fails closed. */
+  depth?: "any";
 }
 export interface WakeRate { per_sender: number; window_s: number }
 export const DEFAULT_WAKE_RATE: WakeRate = { per_sender: 12, window_s: 3600 };
@@ -51,9 +54,27 @@ export const INBOX_READ_MODES = ["metadata", "full"] as const;
 export type InboxReadMode = (typeof INBOX_READ_MODES)[number];
 export interface Revocation { v: 1; type: "revocation"; id: string; target: string /* policy id or "*" */; all?: true; iat: string; owner_fp: string }
 /** The owner certifies a machine as theirs (signed on the owner's machine, Touch ID): that machine then takes the owner's policies. */
-export interface DeviceRecord { v: 1; type: "device"; id: string; host: string; host_pub: string; iat: string; owner_fp: string }
+export interface DeviceRecordV1 { v: 1; type: "device"; id: string; host: string; host_pub: string; iat: string; owner_fp: string }
+/**
+ * T790 v2: a device certificate. `seq` grows with each re-issue for the same device (renewal, key rotation); the highest
+ * seq per device wins, so a rotated-out key stops counting. `prev_keys` lists the device's earlier host keys, oldest
+ * first; the device id is the fingerprint of its first certified key, so it survives rotations and renames (`host` is a
+ * label only). `exp` is at most 400 days after `iat`.
+ */
+export interface DeviceRecordV2 { v: 2; type: "device"; id: string; host: string; host_pub: string; iat: string; owner_fp: string; seq: number; prev_keys: string[]; exp: string }
+export type DeviceRecord = DeviceRecordV1 | DeviceRecordV2;
+/** T790: kills every certificate of `device_id` with seq <= `seq_le` (a v1 record counts as seq 0). Re-issue with a higher seq to restore. */
+export interface DeviceRevocation { v: 1; type: "device-revocation"; id: string; device_id: string; seq_le: number; iat: string; owner_fp: string }
 export type Signed<T> = { rec: T; sig: string };
-export type AnyRecord = PolicyRecord | Revocation | DeviceRecord;
+export type AnyRecord = PolicyRecord | Revocation | DeviceRecord | DeviceRevocation;
+
+export const DEVICE_MAX_DAYS = 400;
+export const DEVICE_DEFAULT_DAYS = 365;
+/** The stable id of a certified device: the fingerprint of the first host key the owner certified for it. */
+export function deviceId(r: DeviceRecord): string {
+  return fingerprint(r.v === 2 && r.prev_keys.length ? r.prev_keys[0]! : r.host_pub);
+}
+const DEVREV_PREFIX = "devrev:";
 
 export function parseTtl(s: string): number {
   const m = /^(\d+)\s*(m|h|d)$/.exec(s.trim());
@@ -66,7 +87,7 @@ export const parsePolicyTtl = (s: string): number | null => s.trim().toLowerCase
 export const policyUnexpired = (exp: string | null, now = Date.now()): boolean => exp === null || Date.parse(exp) > now;
 
 type PolicyOptions = { level: Level; classes?: PolicyClass[]; agents: string[]; hosts: string[]; from?: string[]; fromAgents?: string[];
-  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; cap?: "wake" | "inbox-read"; readMode?: InboxReadMode; unverified?: boolean; rate?: WakeRate; deny?: boolean };
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; cap?: "wake" | "inbox-read"; readMode?: InboxReadMode; unverified?: boolean; rate?: WakeRate; deny?: boolean; anyDepth?: boolean };
 export function makePolicy(o: PolicyOptions & { ttlMs: null }): PolicyRecord & { exp: null };
 export function makePolicy(o: PolicyOptions & { ttlMs?: number }): PolicyRecord & { exp: string };
 export function makePolicy(o: PolicyOptions): PolicyRecord;
@@ -85,7 +106,9 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
     if (rateError) throw new Error(rateError);
     if (o.unverified && (o.fromAgents ?? ["*"]).includes("*")) throw new Error("waking from unverified senders needs named senders (--from-agents a,b), never '*'");
     if (o.deny && o.unverified) throw new Error("a wake deny applies to every sender it names; --unverified does not apply");
+    if (o.deny && o.anyDepth) throw new Error("--any-depth makes a recipient an entry point; it does not apply to a wake deny");
   } else if (o.deny) throw new Error("deny applies only to wake policies");
+  else if (o.anyDepth) throw new Error("--any-depth applies only to wake policies");
   if (bad.length) throw new Error(`unknown classes: ${bad.join(", ")} (known: ${CLASSES.join(", ")})`);
   if (classes.includes("permissions") && o.level !== "yolo") throw new Error("the permissions class is only granted by the yolo level");
   // D045: a non-expiring yolo grant (agents approving their own permission prompts, forever) is refused;
@@ -104,7 +127,7 @@ export function makePolicy(o: PolicyOptions): PolicyRecord {
     from: { hosts: [...new Set(o.from ?? ["local"])], agents: [...new Set(o.fromAgents ?? ["*"])] },
     ...(o.projects?.length ? { projects: o.projects } : {}),
     iat: now.toISOString(), exp: ttl === null ? null : new Date(now.getTime() + ttl).toISOString(), owner_fp: fingerprint(o.ownerPub),
-    ...(o.cap === "wake" ? { cap: "wake" as const, ...(o.unverified ? { unverified: true as const } : {}), ...(o.deny ? { effect: "deny" as const } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}),
+    ...(o.cap === "wake" ? { cap: "wake" as const, ...(o.unverified ? { unverified: true as const } : {}), ...(o.deny ? { effect: "deny" as const } : {}), ...(o.anyDepth ? { depth: "any" as const } : {}), rate: { ...(o.rate ?? DEFAULT_WAKE_RATE) } } : {}),
     ...(o.cap === "inbox-read" ? { cap: "inbox-read" as const, read_mode: o.readMode ?? "metadata" } : {}) };
 }
 
@@ -121,9 +144,9 @@ const badRate = (r: unknown): string | null => {
  * dispatcher's authority question. `unverified` also admits senders with no identity lease (named senders only).
  */
 export function makeWakePolicy(o: { agents: string[]; hosts: string[]; fromAgents: string[]; fromHosts?: string[]; unverified?: boolean; rate?: WakeRate;
-  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; deny?: boolean }): PolicyRecord {
+  projects?: string[]; ttlMs?: number | null; ownerPub: string; now?: Date; deny?: boolean; anyDepth?: boolean }): PolicyRecord {
   return makePolicy({ level: "ask", classes: [], agents: o.agents, hosts: o.hosts, from: o.fromHosts ?? ["local"], fromAgents: o.fromAgents, projects: o.projects,
-    ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "wake", unverified: o.unverified, rate: o.rate, deny: o.deny });
+    ttlMs: o.ttlMs, ownerPub: o.ownerPub, now: o.now, cap: "wake", unverified: o.unverified, rate: o.rate, deny: o.deny, anyDepth: o.anyDepth });
 }
 
 /**
@@ -143,8 +166,72 @@ export function makeRevocation(target: string, ownerPub: string, now = new Date(
   return { v: 1, type: "revocation", id: ulid(now.getTime()), target, ...(target === "*" ? { all: true as const } : {}), iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
 }
 
-export function makeDevice(host: string, hostPub: string, ownerPub: string, now = new Date()): DeviceRecord {
-  return { v: 1, type: "device", id: ulid(now.getTime()), host, host_pub: hostPub, iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
+/** A v2 device certificate. `previous` is the newest certificate this owner issued for the same device, if any:
+ *  the new one takes the next seq, and a changed host key moves the old key into prev_keys (a rotation). */
+export function makeDevice(host: string, hostPub: string, ownerPub: string, now = new Date(), o: { previous?: DeviceRecord | null; days?: number } = {}): DeviceRecordV2 {
+  const days = Math.min(DEVICE_MAX_DAYS, Math.max(1, Math.floor(o.days ?? DEVICE_DEFAULT_DAYS)));
+  const prev = o.previous ?? null;
+  const prevKeys = prev ? [...(prev.v === 2 ? prev.prev_keys : []), ...(prev.host_pub !== hostPub ? [prev.host_pub] : [])].filter((k) => k !== hostPub).slice(-8) : [];
+  return { v: 2, type: "device", id: ulid(now.getTime()), host, host_pub: hostPub, iat: now.toISOString(), owner_fp: fingerprint(ownerPub),
+    seq: prev ? (prev.v === 2 ? prev.seq : 0) + 1 : 1, prev_keys: prevKeys, exp: new Date(now.getTime() + days * 86_400_000).toISOString() };
+}
+
+export function makeDeviceRevocation(rec: DeviceRecord, ownerPub: string, now = new Date()): DeviceRevocation {
+  return { v: 1, type: "device-revocation", id: ulid(now.getTime()), device_id: deviceId(rec), seq_le: rec.v === 2 ? rec.seq : 0, iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
+}
+
+/** A device record's shape is sound: v1, or v2 with a positive seq, at most 8 earlier keys and an expiry within 400 days. */
+export function validDevice(r: DeviceRecord): boolean {
+  if (r?.type !== "device" || typeof r.host !== "string" || typeof r.host_pub !== "string" || typeof r.id !== "string" || typeof r.owner_fp !== "string") return false;
+  if (typeof r.iat !== "string" || !Number.isFinite(Date.parse(r.iat))) return false;
+  if (r.v === 1) return true;
+  if (r.v !== 2) return false;
+  if (!Number.isSafeInteger(r.seq) || r.seq < 1 || !Array.isArray(r.prev_keys) || r.prev_keys.length > 8 || r.prev_keys.some((k) => typeof k !== "string" || k === r.host_pub)) return false;
+  const exp = Date.parse(r.exp);
+  return Number.isFinite(exp) && exp > Date.parse(r.iat) && exp - Date.parse(r.iat) <= DEVICE_MAX_DAYS * 86_400_000;
+}
+
+/** The newest stored certificate this owner signed for a device labelled `host` (used when its key changed before re-pairing). */
+export function latestDeviceByHost(db: DatabaseSync, host: string, ownerFp: string): DeviceRecord | null {
+  let best: DeviceRecord | null = null;
+  for (const row of db.prepare("SELECT record FROM devices").all() as { record: string }[]) {
+    let r: DeviceRecord;
+    try { r = JSON.parse(row.record) as DeviceRecord; } catch { continue; }
+    if (!validDevice(r) || r.owner_fp !== ownerFp || r.host !== host) continue;
+    if (!best || (r.v === 2 ? r.seq : 0) > (best.v === 2 ? best.seq : 0)) best = r;
+  }
+  return best;
+}
+
+/** T790: the newest v2 certificate per device that expires within `withinDays` (and has not yet expired), for doctor. */
+export function expiringDevices(db: DatabaseSync, now = Date.now(), withinDays = 30): { host: string; device_id: string; exp: string }[] {
+  const newest = new Map<string, DeviceRecordV2>();
+  let any = false;
+  for (const row of db.prepare("SELECT record FROM devices").all() as { record: string }[]) {
+    let r: DeviceRecord;
+    try { r = JSON.parse(row.record) as DeviceRecord; } catch { continue; }
+    if (!validDevice(r) || r.v !== 2) continue;
+    any = true;
+    const k = `${r.owner_fp}|${deviceId(r)}`, have = newest.get(k);
+    if (!have || r.seq > have.seq) newest.set(k, r);
+  }
+  if (!any) return [];
+  return [...newest.values()].filter((r) => { const e = Date.parse(r.exp); return e > now && e - now <= withinDays * 86_400_000; })
+    .map((r) => ({ host: r.host, device_id: deviceId(r), exp: r.exp }));
+}
+
+/** The newest stored certificate this owner signed for the device `hostPub` belongs to (by current or earlier key). */
+export function latestDevice(db: DatabaseSync, hostPub: string, ownerFp: string): DeviceRecord | null {
+  let best: DeviceRecord | null = null;
+  for (const row of db.prepare("SELECT record FROM devices").all() as { record: string }[]) {
+    let r: DeviceRecord;
+    try { r = JSON.parse(row.record) as DeviceRecord; } catch { continue; }
+    if (!validDevice(r) || r.owner_fp !== ownerFp) continue;
+    if (r.host_pub !== hostPub && !(r.v === 2 && r.prev_keys.includes(hostPub))) continue;
+    const seq = (x: DeviceRecord) => x.v === 2 ? x.seq : 0;
+    if (!best || seq(r) > seq(best)) best = r;
+  }
+  return best;
 }
 
 const dur = (ms: number) => ms >= 48 * H ? `${Math.round(ms / (24 * H))} days` : ms >= H ? `${Math.round(ms / H)} h` : `${Math.round(ms / 60_000)} min`;
@@ -152,7 +239,8 @@ const list = (xs: string[]) => xs.map((x) => (x === "*" ? "any" : x)).join(", ")
 
 /** One human line: what the owner is approving. Shown before signing and in `policy list`. */
 export function policySummary(r: AnyRecord): string {
-  if (r.type === "device") return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
+  if (r.type === "device") return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines${r.v === 2 ? ` until ${r.exp.slice(0, 10)} (certificate ${r.seq}${r.prev_keys.length ? `, replaces key ${fingerprint(r.prev_keys[r.prev_keys.length - 1]!)}` : ""})` : ""}`;
+  if (r.type === "device-revocation") return `Revoke device ${r.device_id} (certificates up to ${r.seq_le})`;
   if (r.type === "revocation") return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
   if (r.cap === "inbox-read") return `Allow any process on ${list(r.to.hosts)} to read the inbox of ${list(r.to.agents)}`
     + ` (${r.read_mode === "full" ? "subjects and bodies" : "metadata only: ids, senders, kinds, sizes"}; never marked read) without an identity lease`
@@ -160,7 +248,7 @@ export function policySummary(r: AnyRecord): string {
   if (r.cap === "wake" && r.effect === "deny") return `Deny wakes from ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any host" : h)).join(", ")} to ${list(r.to.agents)} on ${list(r.to.hosts)}`
     + `${r.from.agents.includes("*") && r.from.hosts.includes("*") ? " (opt-out of the same-owner default)" : ""}; mail still arrives and is seen on the next prompt ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   if (r.cap === "wake") return `Allow ${list(r.from.agents)} on ${r.from.hosts.map((h) => (h === "local" ? "the same machine" : h === "*" ? "any paired machine" : h)).join(", ")}`
-    + `${r.unverified ? " (including senders with no identity lease)" : ""} to wake ${list(r.to.agents)} on ${list(r.to.hosts)}, at most ${r.rate?.per_sender} per sender per ${dur((r.rate?.window_s ?? 0) * 1000)};`
+    + `${r.unverified ? " (including senders with no identity lease)" : ""} to wake ${list(r.to.agents)} on ${list(r.to.hosts)}${r.depth === "any" ? " at any relay depth (an entry point)" : ""}, at most ${r.rate?.per_sender} per sender per ${dur((r.rate?.window_s ?? 0) * 1000)};`
     + ` wake only, no other authority ${r.exp === null ? "with no expiry" : `for ${dur(Date.parse(r.exp) - Date.parse(r.iat))}`}`;
   const name = r.level === "yolo" ? "YOLO (agents approve their own permission prompts)" : r.level;
   return `Allow ${name} [${r.classes.join(", ") || "reply only"}] for agent ${list(r.to.agents)} on ${list(r.to.hosts)}`
@@ -188,8 +276,10 @@ function checkRecord(r: PolicyRecord): string | null {
     if (badRate(r.rate)) return "bad wake rate";
     if (r.unverified !== undefined && (r.unverified !== true || r.from.agents.includes("*"))) return "unverified wake needs named senders";
     if (r.effect !== undefined && (r.effect !== "deny" || r.unverified !== undefined)) return "bad wake effect";
+    if (r.depth !== undefined && (r.depth !== "any" || r.effect !== undefined)) return "bad wake depth";
     }
-  } else if (r.read_mode !== undefined || r.unverified !== undefined || r.rate !== undefined || r.effect !== undefined) return "capability fields outside a capability record";
+    if (r.cap === "inbox-read" && r.depth !== undefined) return "bad wake depth";
+  } else if (r.read_mode !== undefined || r.unverified !== undefined || r.rate !== undefined || r.effect !== undefined || r.depth !== undefined) return "capability fields outside a capability record";
   if (typeof r.iat !== "string" || (r.exp !== null && typeof r.exp !== "string")) return "bad lifetime";
   const iat = Date.parse(r.iat);
   if (!Number.isFinite(iat)) return "bad lifetime";
@@ -203,6 +293,40 @@ function checkRecord(r: PolicyRecord): string | null {
 /** Owner keys this host takes policies from: its own owner key, or the one it adopted when pairing. */
 export function ownerKeys(db: DatabaseSync): string[] {
   return (db.prepare("SELECT pub FROM principals WHERE role='owner'").all() as { pub: string }[]).map((r) => r.pub);
+}
+
+/**
+ * T790: the owner certified the machine holding `hostPub` as one of theirs: a `device` record signed by one of `owners`
+ * for exactly this host key and not revoked. A v2 certificate must be unexpired and the newest (highest seq) for its
+ * device, so a rotated-out key stops counting, and no `device-revocation` may cover its seq. A v1 record counts as seq 0.
+ * Records also die to a policy revocation naming them, or a revoke-all at or after them. `host` is a label only.
+ * This is how a paired host with no pairing-time owner key (grok-box, hel1) still proves it shares this host's owner.
+ */
+export function certifiedDevice(db: DatabaseSync, _host: string, hostPub: string, owners: string[], now = Date.now()): { id: string; owner_fp: string; exp: string | null } | null {
+  const byFp = new Map(owners.map((k) => [fingerprint(k), k]));
+  const verified: DeviceRecord[] = [];
+  for (const row of db.prepare("SELECT record, sig FROM devices").all() as { record: string; sig: string }[]) {
+    let rec: DeviceRecord;
+    try { rec = JSON.parse(row.record) as DeviceRecord; } catch { continue; }
+    if (!validDevice(rec)) continue;
+    const key = byFp.get(rec.owner_fp);
+    if (key && verifySigned({ rec, sig: row.sig }, key)) verified.push(rec);
+  }
+  const seq = (r: DeviceRecord) => r.v === 2 ? r.seq : 0;
+  for (const rec of verified) {
+    if (rec.host_pub !== hostPub) continue;
+    if (rec.v === 2 && Date.parse(rec.exp) <= now) continue;
+    const id = deviceId(rec);
+    if (verified.some((o) => o.owner_fp === rec.owner_fp && deviceId(o) === id && seq(o) > seq(rec))) continue;
+    const revs = db.prepare("SELECT target, iat, record FROM policy_revocations WHERE owner_fp=? AND (target='*' OR target=? OR target=?)")
+      .all(rec.owner_fp, rec.id, DEVREV_PREFIX + id) as { target: string; iat: string; record: string }[];
+    if (revs.some((v) => {
+      if (v.target.startsWith(DEVREV_PREFIX)) { try { return seq(rec) <= (JSON.parse(v.record) as DeviceRevocation).seq_le; } catch { return false; } }
+      return v.target === rec.id || Date.parse(v.iat) >= Date.parse(rec.iat);
+    })) continue;
+    return { id: rec.id, owner_fp: rec.owner_fp, exp: rec.v === 2 ? rec.exp : null };
+  }
+  return null;
 }
 
 function validRevocation(r: Revocation): boolean {
@@ -242,6 +366,21 @@ function isWakeDenyJson(record: string): boolean {
 export function acceptSigned(db: DatabaseSync, s: Signed<AnyRecord>, host: string, o: { issuer?: boolean; hostPub?: string } = {}): string | null {
   if (s?.rec?.type === "device") return acceptDevice(db, s as Signed<DeviceRecord>, host, o);
   const now = new Date().toISOString();
+  if (s?.rec?.type === "device-revocation") {
+    // Like a policy revocation: it only takes trust away, so it is kept from any owner key this host knows.
+    const r = s.rec;
+    const key = (db.prepare("SELECT pub FROM principals").all() as { pub: string }[]).map((x) => x.pub).find((k) => fingerprint(k) === r.owner_fp);
+    if (!key) return "not signed by an owner key this host knows";
+    if (!verifySigned(s, key)) return "bad owner signature";
+    if (r.v !== 1 || typeof r.id !== "string" || !r.id || typeof r.device_id !== "string" || !r.device_id || !Number.isSafeInteger(r.seq_le) || r.seq_le < 0
+      || typeof r.iat !== "string" || !Number.isFinite(Date.parse(r.iat))) return "bad device revocation";
+    return policyWrite(db, () => {
+      db.prepare("INSERT OR IGNORE INTO policy_revocations (id,target,iat,record,sig,received_at,owner_fp) VALUES (?,?,?,?,?,?,?)")
+        .run(r.id, DEVREV_PREFIX + r.device_id, r.iat, JSON.stringify(r), s.sig, now, r.owner_fp);
+      db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)").run(now, "device.revoked", JSON.stringify({ device: r.device_id, seq_le: r.seq_le, owner: r.owner_fp }));
+      return null;
+    });
+  }
   if (s?.rec?.type === "revocation") {
     // Revocations only take authority away, and only from their own signer's policies, so they're kept from any owner
     // key this host knows (even one it hasn't adopted yet): a kill switch seen before the device record still counts.
@@ -288,7 +427,7 @@ export function acceptSigned(db: DatabaseSync, s: Signed<AnyRecord>, host: strin
  */
 function acceptDevice(db: DatabaseSync, s: Signed<DeviceRecord>, host: string, o: { issuer?: boolean; hostPub?: string }): string | null {
   const r = s.rec;
-  if (r?.v !== 1 || typeof r.host !== "string" || typeof r.host_pub !== "string" || typeof r.id !== "string") return "not a device record";
+  if (!validDevice(r)) return "not a device record";
   const known = (db.prepare("SELECT pub, role, via FROM principals").all() as { pub: string; role: string; via: string }[]).find((p) => fingerprint(p.pub) === r.owner_fp);
   // (the principal keeps its `peer` link: unpairing the machine it was learned from removes this trust again)
   if (!known) return "signed by an owner key this host doesn't know (pair with that owner's machine first)";
@@ -380,7 +519,7 @@ export function wakeDenyFor(db: DatabaseSync, o: { agent: string; host: string; 
   return hit?.id ?? null;
 }
 
-export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverifiedSender: boolean } | { ok: false; reason: string };
+export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverifiedSender: boolean; anyDepth?: boolean } | { ok: false; reason: string };
 
 /**
  * TBD-WAKE: the owner-signed wake-only policy that admits this sender to wake `agent`, before the rate limit. Same evidence
@@ -390,7 +529,6 @@ export type WakePolicyMatch = { ok: true; id: string; rate: WakeRate; unverified
 export function wakePolicyFor(db: DatabaseSync, o: { agent: string; host: string; fromAgent: string; fromHost: string; envelope?: Envelope; senderVerified?: boolean; now?: Date }): WakePolicyMatch {
   if (o.envelope && checkShape(o.envelope)) return { ok: false, reason: "the stored message is malformed" };
   const hop = (o.envelope?.meta as { hop?: number } | undefined)?.hop ?? 0;
-  if (hop > MAX_HOP) return { ok: false, reason: `relay depth ${hop} exceeds ${MAX_HOP}; a wake policy never extends an agent-to-agent chain past it` };
   const isLocal = o.fromHost === o.host;
   // Without an envelope (doctor wake's what-if) the caller states the sender's verification; it defaults to verified.
   const verified = o.envelope ? o.envelope.meta.sender_verification === "leased" && o.senderVerified === true : o.senderVerified !== false;
@@ -401,8 +539,11 @@ export function wakePolicyFor(db: DatabaseSync, o: { agent: string; host: string
   if (!fromHere.length) return { ok: false, reason: `no owner wake policy for ${o.agent} names ${o.fromAgent}@${o.fromHost}` };
   const fits = verified ? fromHere : fromHere.filter(p => p.unverified === true && p.from.agents.includes(o.fromAgent));
   if (!fits.length) return { ok: false, reason: `the sender has no verified identity lease, and no owner wake policy for ${o.agent} admits unverified senders` };
-  const best = fits.reduce((a, p) => ((p.rate?.per_sender ?? 0) / (p.rate?.window_s ?? 1) > (a.rate?.per_sender ?? 0) / (a.rate?.window_s ?? 1) ? p : a));
-  return { ok: true, id: best.id, rate: best.rate ?? DEFAULT_WAKE_RATE, unverifiedSender: !verified };
+  // D046 (T786): past MAX_HOP only an entry-point record (depth "any") still admits the wake.
+  const deep = hop > MAX_HOP ? fits.filter(p => p.depth === "any") : fits;
+  if (!deep.length) return { ok: false, reason: `relay depth ${hop} exceeds ${MAX_HOP}; a wake policy never extends an agent-to-agent chain past it unless the owner made ${o.agent} an entry point (agentmbx policy wake ${o.agent} --from-agents '*' --any-depth)` };
+  const best = deep.reduce((a, p) => ((p.rate?.per_sender ?? 0) / (p.rate?.window_s ?? 1) > (a.rate?.per_sender ?? 0) / (a.rate?.window_s ?? 1) ? p : a));
+  return { ok: true, id: best.id, rate: best.rate ?? DEFAULT_WAKE_RATE, unverifiedSender: !verified, ...(best.depth === "any" ? { anyDepth: true } : {}) };
 }
 
 /**

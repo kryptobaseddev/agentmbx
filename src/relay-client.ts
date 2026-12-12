@@ -5,7 +5,7 @@ import { canonical, signData } from "./crypto.ts";
 import { encFromRelayAnswer, signEncAd } from "./enc-ad.ts";
 import { sealEnvelope, type Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
-import { relayEncVerdict } from "./relay-v2.ts";
+import { RELAY_LAST_PULL_KEY, relayEncVerdict } from "./relay-v2.ts";
 
 export interface RelayRef { url: string }
 /** Where the daemon learns the relay address: MBX_RELAY_URL wins, then config.json's relay field. */
@@ -98,6 +98,7 @@ export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = 
   const path = "/v1/relay/messages";
   const r = await f(url(relay, `${path}?after=${after}`), { headers: hop(node, "GET", path, ""), signal: AbortSignal.timeout(10_000) }).catch(() => null);
   if (!r || !r.ok) return 0;
+  node.store.set(RELAY_LAST_PULL_KEY, new Date().toISOString());
   const { items, cursor } = await r.json() as { items: { seq: number; envelope: Envelope; from: string }[]; cursor: number };
   let received = 0;
   for (const item of items) {

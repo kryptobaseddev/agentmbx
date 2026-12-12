@@ -16,7 +16,7 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
-import { CLASSES, MAX_HOP, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
+import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
@@ -1353,24 +1353,26 @@ export class MbxNode {
   wakeDecision(m: MessageRow, agent: string): WakeDecision {
     if (this.authorityFor(m)?.ok === true) return { allowed: true, via: "owner-authority", reason: "the message carries verified owner authority" };
     const p = this.policyFor(m, agent);
-    if (p.depthSuppressed) return { allowed: false, via: null, reason: depthExceededNote(p.hop ?? 0, "ask") };
     const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
-    if (checkShape(envelope)) return { allowed: false, via: null, reason: "the stored message is malformed" };
+    // D046 (T786): an entry-point wake policy (depth "any") admits the wake past the depth cap; nothing else does.
+    const w = !checkShape(envelope) ? wakePolicyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified }) : null;
+    if (p.depthSuppressed && !(w?.ok && w.anyDepth)) return { allowed: false, via: null, reason: depthExceededNote(p.hop ?? 0, "ask") };
+    if (!w) return { allowed: false, via: null, reason: "the stored message is malformed" };
     const deny = wakeDenyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost });
     if (deny) return { allowed: false, via: null, policy: deny, reason: `owner wake deny ${deny} stops ${fromAgent}@${fromHost} from waking ${agent}; it is seen on the next prompt` };
     if (p.level !== "ask") return { allowed: true, via: p.lead && !p.ids.length ? "lead-grant" : "policy", reason: `owner policy ${p.level}${p.lead && !p.ids.length ? " (project lead grant)" : ""} lets this sender wake ${agent}`, ...(p.ids.length ? { policy: p.ids[0] } : {}) };
     const unverified = envelope.meta.sender_verification !== "leased" || !senderVerified;
-    const w = wakePolicyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost, envelope, senderVerified });
     if (w.ok) {
       const rate = this.wakeRateUse(m, agent, w.rate);
       if (rate.used > rate.limit) return { allowed: false, via: null, policy: w.id, rate,
         reason: `wake policy ${w.id} admits ${fromAgent}@${fromHost}, but this is message ${rate.used} from it in ${rate.window_s} s and the policy's rate limit is ${rate.limit}; it is seen on the next prompt` };
       return { allowed: true, via: "wake-policy", policy: w.id, rate,
-        reason: `owner wake policy ${w.id} lets ${fromAgent}@${fromHost}${w.unverifiedSender ? " (unverified sender, opted in)" : ""} wake ${agent} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); it grants no other authority` };
+        reason: `owner wake policy ${w.id} lets ${fromAgent}@${fromHost}${w.unverifiedSender ? " (unverified sender, opted in)" : ""} wake ${agent}${w.anyDepth ? " at any relay depth (entry point)" : ""} (message ${rate.used} of ${rate.limit} per ${rate.window_s} s); it grants no other authority` };
     }
     // B1 (review of #413): the same-owner default is bounded by relay depth like the wake-policy path (src/policy.ts wakePolicyFor).
     const hop = Math.max(0, (envelope.meta as { hop?: number }).hop ?? 0);
-    if (hop > MAX_HOP) return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it" };
+    if (hop > MAX_HOP) return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it."
+      + " The sender's next typed prompt resets its depth; the owner can grant " + agent + " a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake " + agent + " --from-agents '*' --any-depth)" };
     const same = this.sameOwner(fromHost, { hostSigned: senderVerified, origin: m.origin, trust: m.trust });
     if (same.ok) {
       const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
@@ -1412,8 +1414,13 @@ export class MbxNode {
     const peer = this.approvedPeer(fromHost);
     if (!peer) return { ok: false, reason: `${fromHost} is not a paired host` };
     if (msg && (msg.origin !== fromHost || msg.trust !== "verified")) return { ok: false, reason: `the message did not arrive verified from ${fromHost}` };
-    if (!peer.owner_pubkey) return { ok: false, reason: `paired host ${fromHost} has no owner key` };
-    if (!mine.includes(peer.owner_pubkey)) return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+    if (!peer.owner_pubkey || !mine.includes(peer.owner_pubkey)) {
+      // T790: an owner-signed device record (agentmbx owner add-device) for this exact host key is evidence too.
+      const cert = certifiedDevice(this.store.db, fromHost, peer.pubkey, mine);
+      if (cert) return { ok: true, evidence: `paired host ${fromHost} certified by owner ${cert.owner_fp} (device record ${cert.id})` };
+      if (!peer.owner_pubkey) return { ok: false, reason: `paired host ${fromHost} has no owner key and no owner-signed device record (on the machine with your owner key: agentmbx owner add-device ${fromHost})` };
+      return { ok: false, reason: `paired host ${fromHost} has another owner (${fingerprint(peer.owner_pubkey)})` };
+    }
     return { ok: true, evidence: `paired host ${fromHost} under owner ${fingerprint(peer.owner_pubkey)}` };
   }
 

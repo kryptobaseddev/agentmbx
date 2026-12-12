@@ -11,6 +11,7 @@ import {
 } from "./crypto.ts";
 import { NAME_RE, sealEnvelope, type Envelope } from "./envelope.ts";
 import { MbxNode, RETRY_HOURS } from "./node.ts";
+import { noteDirectory } from "./peer-directory.ts";
 import { resolveStatusIdentity } from "./status-identity.ts";
 import { hudStatus, hudStatusV2 } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
@@ -741,10 +742,39 @@ function directoryAgents(node: MbxNode): DirectoryAgent[] {
 }
 
 /** The directory body a peer verifies: `canonical` of this object, not of the object that also carries `sig`. */
-export function signedDirectory(node: MbxNode): { v: 1; host: string; agents: DirectoryAgent[]; sig: string } & ReturnType<typeof signedProjects> {
+export function signedDirectory(node: MbxNode): { v: 1; host: string; agents: DirectoryAgent[]; sig: string; seq: number; seq_sig: string } & ReturnType<typeof signedProjects> {
   const body = { v: 1 as const, host: node.host, agents: directoryAgents(node) };
+  // T789: `seq` grows with every directory this host serves; `seq_sig` covers it with the same rows, so a reader keeps the
+  // newest roster per host. `sig` stays the v1 signature, so a peer that predates T789 still verifies.
+  const seq = nextDirectorySeq(node);
+  const seq_sig = signData(node.key.privateKey, canonical({ v: 2, host: node.host, agents: body.agents, seq }));
   // T493: the project mailboxes sit beside `agents` under their own signature, so a peer that predates them still verifies `sig`.
-  return { ...body, sig: signData(node.key.privateKey, canonical(body)), ...signedProjects(node) };
+  return { ...body, sig: signData(node.key.privateKey, canonical(body)), seq, seq_sig, ...signedProjects(node) };
+}
+
+const DIRECTORY_SEQ_KEY = "directory.seq";
+const PEER_DIRECTORY_SEQ_PREFIX = "directory.seq_from.";
+
+/** A per-host directory seq: never below the wall clock in ms, and always above the last one served, so a clock step back cannot reuse a seq. */
+function nextDirectorySeq(node: MbxNode): number {
+  const last = Number(node.store.get(DIRECTORY_SEQ_KEY) ?? 0);
+  const seq = Math.max(Number.isSafeInteger(last) ? last + 1 : 0, Date.now());
+  node.store.set(DIRECTORY_SEQ_KEY, String(seq));
+  return seq;
+}
+
+/**
+ * T789: the seq a signed directory carries, once `seq_sig` verifies under the pinned key; null for a peer that predates T789.
+ * "stale" when it is not above the newest seq already stored from this host, so an old roster never replaces a newer one.
+ */
+function directorySeq(node: MbxNode, p: { host: string; pubkey: string }, j: { agents: unknown[]; seq?: unknown; seq_sig?: unknown }): number | null | "stale" | "bad" {
+  if (j.seq === undefined && j.seq_sig === undefined) return null;
+  if (typeof j.seq !== "number" || !Number.isSafeInteger(j.seq) || j.seq < 0 || typeof j.seq_sig !== "string") return "bad";
+  let ok = false;
+  try { ok = verifyData(p.pubkey, canonical({ v: 2, host: p.host, agents: j.agents, seq: j.seq }), j.seq_sig); } catch { ok = false; }
+  if (!ok) return "bad";
+  const have = Number(node.store.get(PEER_DIRECTORY_SEQ_PREFIX + p.host) ?? -1);
+  return j.seq <= have ? "stale" : j.seq;
 }
 
 const textOrNull = (v: unknown): string | null => typeof v === "string" ? v : null;
@@ -779,6 +809,7 @@ function verifiedColumns(a: unknown): { state: string; harness: string | null; p
  */
 function storeDirectory(node: MbxNode, host: string, agents: unknown[], signed: boolean): void {
   node.store.tx(() => {
+    noteDirectory(node, host, agents.slice(0, 500).flatMap((a) => directoryFive(a)?.name ?? []), signed); // T775: roster age and membership
     node.store.db.prepare("UPDATE agents SET state=NULL, harness=NULL, project_keys=NULL WHERE host=?").run(host);
     const upsert = node.store.db.prepare(`INSERT INTO agents (name,host,role,cli,description,last_seen,state,harness,project_keys) VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(name,host) DO UPDATE SET role=excluded.role, cli=excluded.cli, description=excluded.description, last_seen=excluded.last_seen,
@@ -799,7 +830,7 @@ export async function refreshDirectory(node: MbxNode, f: typeof fetch = fetch): 
       const path = "/v1/agents";
       const res = await f(`http://${p.addr}${path}`, { headers: signHop(node, "GET", path, ""), signal: AbortSignal.timeout(5_000) });
       if (!res.ok) continue;
-      const j = await res.json() as { v?: unknown; host?: unknown; agents?: unknown; sig?: unknown; projects?: unknown; projects_sig?: unknown };
+      const j = await res.json() as { v?: unknown; host?: unknown; agents?: unknown; sig?: unknown; seq?: unknown; seq_sig?: unknown; projects?: unknown; projects_sig?: unknown };
       if (typeof j?.sig === "string") {
         if (j.v !== 1 || j.host !== p.host || !Array.isArray(j.agents)) {
           node.store.audit("directory.rejected", { host: p.host, reason: "signed directory does not match this peer" });
@@ -811,7 +842,17 @@ export async function refreshDirectory(node: MbxNode, f: typeof fetch = fetch): 
           node.store.audit("directory.rejected", { host: p.host, reason: "signature does not verify against the pinned host key" });
           continue;
         }
+        const seq = directorySeq(node, p, j as { agents: unknown[]; seq?: unknown; seq_sig?: unknown });
+        if (seq === "bad") {
+          node.store.audit("directory.rejected", { host: p.host, reason: "directory seq signature does not verify against the pinned host key" });
+          continue;
+        }
+        if (seq === "stale") {
+          node.store.audit("directory.stale", { host: p.host, seq: j.seq, reason: "an older roster than the one already stored" });
+          continue;
+        }
         storeDirectory(node, p.host, j.agents, true);
+        if (seq !== null) node.store.set(PEER_DIRECTORY_SEQ_PREFIX + p.host, String(seq));
         acceptPeerProjects(node, p, j); // T493: the project mailboxes it hosts, checked under the same pinned key
       } else if (Array.isArray(j?.agents)) {
         storeDirectory(node, p.host, j.agents, false);
@@ -846,7 +887,7 @@ export async function refreshPeerEncKeys(node: MbxNode, f: typeof fetch = fetch,
 
 // ---- policies: push on set/revoke, pull every minute so offline hosts catch up ----------------------------
 /** Everything a peer may need: unexpired policies and their retained signed revocations. */
-const RANK: Record<string, number> = { device: 0, revocation: 1, policy: 2 };
+const RANK: Record<string, number> = { device: 0, revocation: 1, "device-revocation": 1, policy: 2 };
 /** Sync order: devices (trust first), then revocations (a kill switch never loses to the policy it kills), then policies. */
 export const recordKey = (s: Signed<AnyRecord>) => `${RANK[s.rec.type] ?? 9}:${s.rec.id}`;
 
@@ -856,7 +897,7 @@ export function signedRecords(node: MbxNode): Signed<AnyRecord>[] {
   // Finite policies outlive neither the 30-day window nor their expiry; kill switches
   // and targeted revocations of permanent records must remain in the sync snapshot.
   const rs = db.prepare(`SELECT record, sig FROM policy_revocations WHERE iat > ? OR target='*'
-    OR target IN (SELECT id FROM policies WHERE exp IS NULL)`).all(since) as { record: string; sig: string }[];
+    OR target LIKE 'devrev:%' OR target IN (SELECT id FROM policies WHERE exp IS NULL)`).all(since) as { record: string; sig: string }[];
   const ds = db.prepare("SELECT record, sig FROM devices").all() as { record: string; sig: string }[];
   const ps = storedPolicies(db).valid.filter(p => policyUnexpired(p.rec.exp, Date.parse(now))).map(({ rec, sig }) => ({ rec, sig }));
   return [...[...rs, ...ds].map((r) => ({ rec: JSON.parse(r.record) as AnyRecord, sig: r.sig })), ...ps].sort((a, b) => (recordKey(a) < recordKey(b) ? -1 : 1));
@@ -866,7 +907,7 @@ export function signedRecords(node: MbxNode): Signed<AnyRecord>[] {
 export async function pushPolicy(node: MbxNode, items: Signed<AnyRecord>[]): Promise<{ host: string; ok: boolean; error?: string }[]> {
   const out: { host: string; ok: boolean; error?: string }[] = [];
   for (const p of node.peers().filter((x) => x.state === "approved")) {
-    const mine = items.filter((it) => it.rec.type === "revocation" || (it.rec.type === "device" ? it.rec.host === p.host : it.rec.to.hosts.includes("*") || it.rec.to.hosts.includes(p.host)));
+    const mine = items.filter((it) => it.rec.type === "revocation" || it.rec.type === "device-revocation" || (it.rec.type === "device" ? it.rec.host === p.host : it.rec.to.hosts.includes("*") || it.rec.to.hosts.includes(p.host)));
     if (!mine.length) continue;
     try {
       const { results } = await post(node, p.addr, "/v1/policy", { items: mine }) as { results: { id: string; error: string | null }[] };

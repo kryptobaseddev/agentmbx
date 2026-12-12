@@ -9,12 +9,14 @@
 // Rows are built from an explicit field list. IdentityStatus carries unread and message counts; they never reach a
 // roster row (T308 AC2). A paired-host row stays `remote` unless a signed directory stored a verified state (T546).
 import { basename } from "node:path";
+import { FLEET_SOURCE, fleetRead } from "./fleet.ts";
 import type { MbxNode } from "./node.ts";
 import { listIdentityStatus, type IdentityStatus } from "./identity-status.ts";
 import type { ProcessEvidence } from "./identity-leases.ts";
 import { activeLeads, projectLeadView, type LeadRecord } from "./lead-record.ts";
 import { cwdInProject } from "./probe.ts";
 import { AGENTS_V1_SCHEMA, type AgentsV1, type AgentsV1Row, type AgentState } from "./status-schema.ts";
+import { rosterSource } from "./peer-directory.ts";
 
 export interface RosterOptions {
   /** The calling session's project folder (projectOf(cwd)); undefined for the home folder or `/`. */
@@ -92,13 +94,26 @@ export function buildRoster(node: MbxNode, o: RosterOptions = {}): AgentsV1 {
     const harness = (state === "live" || state === "idle") && a?.harness ? a.harness : null;
     return {
       name, host, address: `${name}@${host}`, state,
-      reason: verified ? `verified by paired host ${host}` : `listed by paired host ${host}; this host cannot verify whether it is running`,
+      reason: `${verified ? `verified by paired host ${host}` : `listed by paired host ${host}; this host cannot verify whether it is running`} (${rosterSource(node, host)})`,
       role: a?.role ?? null, description: a?.description ?? null, registered: null, retired: null,
       harness, cli: a?.cli ?? null, projects: [], lead_of: ledBy(name, host), self: false, seen_here: false, last_seen: a?.last_seen ?? null,
       ...(verified ? { project_keys: a?.project_keys ?? [] } : {}),
     };
   };
   for (const a of directory) if (a.host !== node.host) rows.push(remoteRow(a.name, a.host, a));
+  // T791: agents on hosts this one cannot reach directly (relay-only, cloud-only) come from the owner's cloud fleet view.
+  // Display only: the row says where it came from and how old it is, and is never verified or used as authority.
+  const fleet = fleetRead((k) => node.store.get(k), now);
+  if (fleet) for (const h of fleet.hosts) {
+    if (h.host === node.host) continue;
+    for (const a of h.agents) {
+      if (rows.some((r) => r.name === a.name && r.host === h.host)) continue;
+      rows.push({ name: a.name, host: h.host, address: a.address, state: "remote",
+        reason: `from the ${FLEET_SOURCE} (${h.health}, host ${h.state}, as of ${fleet.as_of}); this host cannot verify it`,
+        role: a.role, description: null, registered: null, retired: null, harness: null, cli: a.cli, projects: [], lead_of: ledBy(a.name, h.host),
+        self: false, seen_here: false, last_seen: h.last_sync_at });
+    }
+  }
   // A designated lead is always listed, even when its mailbox has no row yet or lives on a host we only know by its record.
   for (const l of leads as LeadRecord[]) {
     if (rows.some((r) => r.name === l.agent && r.host === l.host)) continue;

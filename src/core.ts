@@ -12,16 +12,19 @@ import { withCliIdentity } from "./cli-identity.ts";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL, type SessionTaint } from "./session-taint.ts";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts, type RecipientReceipt } from "./receipts.ts";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.ts";
+import { rosterWarnings } from "./peer-directory.ts";
 import { assertUrgent, urgentWarnings, wakeWarnings } from "./mcp.ts";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { listIdentityStatus } from "./identity-status.ts";
 import { relayFor } from "./relay-client.ts";
 import { relayState, type RelayState } from "./relay-v2.ts";
+import { FLEET_SOURCE, fleetRead, type FleetRead, type FleetReadAgent, type FleetReadHost } from "./fleet.ts";
 import { fingerprint } from "./crypto.ts";
 import { version } from "./version.ts";
 
 export { MbxNode, defaultHome, DEFAULT_PORT };
-export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState };
+export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
+export { FLEET_SOURCE };
 
 export type Kind = Envelope["kind"];
 export const KINDS: readonly Kind[] = ["message", "request", "reply", "status", "decision", "alert", "task"];
@@ -229,7 +232,7 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
   }
   const r = outcome.sent;
   const recipients = recipientReceipts(node, r.envelope.id, r.targets);
-  r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
+  r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
   return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
     warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }
@@ -330,6 +333,13 @@ function statusImpl(node: MbxNode, sel?: Selection): CoreStatus {
   if (!sel || (!sel.as && !sel.cli)) return base;
   return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => ({ ...base, agent: me, unread: node.unreadCount(me) }));
 }
+
+/**
+ * T791: the owner's whole fleet as this host last received it from the cloud: every enrolled device (a silent one is red,
+ * not absent), its health, and its agents with their CLEO project keys. `source` is always "owner cloud fleet view" and
+ * `age_seconds` says how old the copy is; null until this host has synced at contract 4. A view, never authority.
+ */
+export function fleet(node: MbxNode, now = Date.now()): FleetRead | null { return guard(() => fleetRead((k) => node.store.get(k), now)); }
 
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */

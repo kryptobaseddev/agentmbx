@@ -157,6 +157,8 @@ export declare function signedDirectory(node: MbxNode): {
     host: string;
     agents: DirectoryAgent[];
     sig: string;
+    seq: number;
+    seq_sig: string;
 } & ReturnType<typeof signedProjects>;
 /** Pull each paired host's agent list so bare names and `mbx agents` work across machines. */
 export declare function refreshDirectory(node: MbxNode, f?: typeof fetch): Promise<void>;

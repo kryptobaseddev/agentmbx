@@ -12,10 +12,13 @@ import { projectKey } from "./registry.ts";
 import { storedRepoAssociations, repoAssociation } from "./repo-association.ts";
 import { relayFor } from "./relay-client.ts";
 import { relayState } from "./relay-v2.ts";
-import { newSyncNonce, syncOnce, type SyncDeps, type SyncResult, type SyncSigner } from "./sync-client.ts";
+import { ensureLink, newSyncNonce, syncOnce, type SyncDeps, type SyncResult, type SyncSigner } from "./sync-client.ts";
 import { allowStatus } from "./status-sync.ts";
 import { CAPS, PATH_FLAG_PREFIX, PROJECT_KEY_RE, type AgentInput, type HostInput, type LeadInput, type PathInput, type PolicyInput, type ReceiptInput, type SyncSnapshot, type ThreadInput } from "./sync-projection.ts";
 import { notSlot } from "./project-slot.ts";
+import { mailboxLiveness } from "./receipts.ts";
+import { RELAY_LAST_PULL_KEY } from "./relay-v2.ts";
+import { phantomMailboxes } from "./stranded.ts";
 import type { Store } from "./store.ts";
 import { version } from "./version.ts";
 
@@ -98,6 +101,7 @@ export function loadSyncSnapshot(node: MbxNode, ctx: { contractAllowsProjectPath
     if (best) repoByAgent.set(name, { key: best.key, worktrees: Math.min(64, best.worktrees) });
   }
   const nowMs = Date.now();
+  const phantoms = new Set(safe(() => phantomMailboxes(node).map((p) => p.name), [] as string[]));
   const agents: AgentInput[] = [];
   for (const name of names) {
     const row = byName.get(name);
@@ -115,6 +119,7 @@ export function loadSyncSnapshot(node: MbxNode, ctx: { contractAllowsProjectPath
       holder: held,
       last_seen_at: row?.last_seen ?? null,
       repo: repoByAgent.get(name) ?? null,
+      issues: agentIssues(node, name, unread.get(name) ?? 0, phantoms),
     });
   }
 
@@ -231,7 +236,8 @@ export function loadSyncSnapshot(node: MbxNode, ctx: { contractAllowsProjectPath
       os: osOf(process.platform),
       owner_fp: node.ownerPub ? fingerprint(node.ownerPub) : null,
       authority_owner: node.ownerPub != null,
-      relay_enrolled: enrolled,
+      relay_enrolled: enrolled || node.store.get(RELAY_LAST_PULL_KEY) != null,
+      relay_last_pull_at: node.store.get(RELAY_LAST_PULL_KEY) ?? null,
       peers: approved.flatMap((peer) => {
         const host_key_fp = peerFp(peer.pubkey);
         return host_key_fp ? [{ host_name: peer.host, host_key_fp, last_seen_at: null }] : [];
@@ -268,6 +274,9 @@ function syncSigner(home: string, nowMs: number): SyncSigner | undefined {
 export async function syncTick(node: MbxNode, deps: SyncTickDeps = {}): Promise<SyncResult> {
   const projectKeyOf = deps.projectKeyOf ?? projectKey;
   const now = deps.now ?? Date.now();
+  try {
+    if (ensureLink(node.store, readCloudEnrolment(node.home))) node.store.audit("sync.linked", {});
+  } catch { /* an unreadable enrolment leaves the host unlinked; syncOnce reports that */ }
   return syncOnce({
     signer: syncSigner(node.home, now),
     kv: node.store,
@@ -364,4 +373,16 @@ function peerFp(publicKey: string): string | null {
     const fp = fingerprint(publicKey);
     return /^[0-9a-f]{4}(-[0-9a-f]{4}){3}$/.test(fp) ? fp : null;
   } catch { return null; }
+}
+
+function safe<T>(fn: () => T, fallback: T): T {
+  try { return fn(); } catch { return fallback; }
+}
+
+/** T788: the same tests `agentmbx doctor` uses (strandedMail): unread mail no live session will see, and phantom mailboxes. */
+function agentIssues(node: MbxNode, name: string, unread: number, phantoms: Set<string>): string[] {
+  const issues: string[] = [];
+  if (phantoms.has(name)) issues.push("phantom_mailbox");
+  else if (unread > 0 && name !== "owner" && !safe(() => mailboxLiveness(node, name).live, true)) issues.push("stranded_mail");
+  return issues;
 }

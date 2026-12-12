@@ -11,7 +11,7 @@ import { fingerprint } from "./crypto.ts";
 import { signHop } from "./http.ts";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.ts";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.ts";
-import { storedPolicies, policySummary } from "./policy.ts";
+import { expiringDevices, storedPolicies, policySummary } from "./policy.ts";
 import { opencodeService } from "./wake.ts";
 import { opencodeHostClassifier, type OpencodeHost } from "./opencode-provider.ts";
 import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.ts";
@@ -38,6 +38,7 @@ import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.ts";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.ts";
 import { recentMcpStartupErrors } from "./logs.ts";
 import { connectorSkewChecks } from "./connector-skew.ts";
+import { peerDirectory } from "./peer-directory.ts";
 
 export type Level = "ok" | "fail" | "warn" | "info";
 export interface Check { level: Level; label: string; fix?: string }
@@ -287,6 +288,13 @@ export function nonExpiringYoloPolicies(node: MbxNode): Check[] {
     .map((p) => ({ level: "warn" as Level,
       label: `yolo policy ${p.rec.id.slice(-6)} never expires: ${policySummary(p.rec)} — D045 refuses new non-expiring yolo policies (they approve their own permission prompts); this stored record still applies and is not revoked`,
       fix: `re-sign it with an expiry: agentmbx policy renew ${p.rec.id.slice(-6)} --ttl 168h (or revoke: agentmbx policy revoke ${p.rec.id.slice(-6)})` }));
+}
+
+/** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
+export function deviceExpiryChecks(node: MbxNode, now = Date.now()): Check[] {
+  return expiringDevices(node.store.db, now).map((d) => ({ level: "warn" as Level,
+    label: `device certificate for ${d.host} (device ${d.device_id}) expires ${d.exp.slice(0, 10)}; after that it no longer counts as one of your machines`,
+    fix: `on the machine with your owner key: agentmbx owner add-device ${d.host}` }));
 }
 
 const STRANDED_MAX = 10;
@@ -954,6 +962,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     out.push(...connectorSkewChecks(node, { ctx }));
     // T211: mailboxes nobody is holding, sessions waiting on a remembered identity, prune weight
     for (const c of strandedMail(node)) out.push(c);
+    out.push(...deviceExpiryChecks(node));
     for (const c of pendingIdentities(node)) out.push(c);
     out.push(staleRowCheck(node));
     for (const c of identityClaimChurn(node)) out.push(c);
@@ -975,6 +984,9 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
         add("warn", `peer ${p.host} (${p.addr}) unreachable: ${(e as Error).message}${seen && seen !== p.addr ? `; last seen at ${seen}` : ""}`,
           seen && seen !== p.addr ? `the daemon re-checks it every minute; to move it now: agentmbx peers addr ${p.host} ${seen}` : `check that its daemon runs and TCP ${p.addr.split(":").pop()} is open`);
       }
+      // T775: a peer whose roster never arrived (LAN-unreachable; the relay carries no rosters) leaves sends to it unchecked
+      if (!peerDirectory(node!, p.host)) add("warn", `peer ${p.host}: its agent roster has never reached this host, so sends to names there cannot be checked and mbx_agents shows only agents seen in mail`,
+        `the roster is pulled from ${p.addr}/v1/agents over the LAN only; make that address reachable (agentmbx peers addr ${p.host} <host:port>), or wait for relay roster sync (T775)`);
       // T201: how this peer's address was last healed, and how fresh its presence beacon is
       try {
         const heal = JSON.parse(node!.store.get(`peer-heal:${p.host}`) ?? "null") as { via: string; at: string; from: string; to: string } | null;

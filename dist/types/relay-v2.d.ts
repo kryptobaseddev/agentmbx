@@ -49,6 +49,8 @@ export interface RelayState {
     /** Expiry of this host's v2 enc-key ad at the relay; null when the relay is too old to store one. */
     enc_ad_exp?: string | null;
 }
+/** T788: kv key holding when this host last completed a relay pull (ISO), reported to the cloud as relay.last_pull_at. */
+export declare const RELAY_LAST_PULL_KEY = "relay.last_pull_at";
 export declare function relayState(node: MbxNode, relay: string): RelayState | null;
 export declare function relayInfo(relay: string, f?: typeof fetch): Promise<RelayInfo | null>;
 /**

@@ -11,7 +11,7 @@ import { fingerprint } from "./crypto.js";
 import { signHop } from "./http.js";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.js";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.js";
-import { storedPolicies, policySummary } from "./policy.js";
+import { expiringDevices, storedPolicies, policySummary } from "./policy.js";
 import { opencodeService } from "./wake.js";
 import { opencodeHostClassifier } from "./opencode-provider.js";
 import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.js";
@@ -38,6 +38,7 @@ import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.js";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.js";
 import { recentMcpStartupErrors } from "./logs.js";
 import { connectorSkewChecks } from "./connector-skew.js";
+import { peerDirectory } from "./peer-directory.js";
 /** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
 export const DOCTOR_STORE_WAIT_MS = 1500;
 const BUSY_TEXT = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
@@ -351,6 +352,12 @@ export function nonExpiringYoloPolicies(node) {
         .map((p) => ({ level: "warn",
         label: `yolo policy ${p.rec.id.slice(-6)} never expires: ${policySummary(p.rec)} — D045 refuses new non-expiring yolo policies (they approve their own permission prompts); this stored record still applies and is not revoked`,
         fix: `re-sign it with an expiry: agentmbx policy renew ${p.rec.id.slice(-6)} --ttl 168h (or revoke: agentmbx policy revoke ${p.rec.id.slice(-6)})` }));
+}
+/** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
+export function deviceExpiryChecks(node, now = Date.now()) {
+    return expiringDevices(node.store.db, now).map((d) => ({ level: "warn",
+        label: `device certificate for ${d.host} (device ${d.device_id}) expires ${d.exp.slice(0, 10)}; after that it no longer counts as one of your machines`,
+        fix: `on the machine with your owner key: agentmbx owner add-device ${d.host}` }));
 }
 const STRANDED_MAX = 10;
 /** Mailboxes with unhandled mail no live session will see (T211). Read-only; never claims, forwards or prunes.
@@ -1148,6 +1155,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         // T211: mailboxes nobody is holding, sessions waiting on a remembered identity, prune weight
         for (const c of strandedMail(node))
             out.push(c);
+        out.push(...deviceExpiryChecks(node));
         for (const c of pendingIdentities(node))
             out.push(c);
         out.push(staleRowCheck(node));
@@ -1176,6 +1184,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 const seen = node.store.get(`peer-lastseen:${p.host}`);
                 add("warn", `peer ${p.host} (${p.addr}) unreachable: ${e.message}${seen && seen !== p.addr ? `; last seen at ${seen}` : ""}`, seen && seen !== p.addr ? `the daemon re-checks it every minute; to move it now: agentmbx peers addr ${p.host} ${seen}` : `check that its daemon runs and TCP ${p.addr.split(":").pop()} is open`);
             }
+            // T775: a peer whose roster never arrived (LAN-unreachable; the relay carries no rosters) leaves sends to it unchecked
+            if (!peerDirectory(node, p.host))
+                add("warn", `peer ${p.host}: its agent roster has never reached this host, so sends to names there cannot be checked and mbx_agents shows only agents seen in mail`, `the roster is pulled from ${p.addr}/v1/agents over the LAN only; make that address reachable (agentmbx peers addr ${p.host} <host:port>), or wait for relay roster sync (T775)`);
             // T201: how this peer's address was last healed, and how fresh its presence beacon is
             try {
                 const heal = JSON.parse(node.store.get(`peer-heal:${p.host}`) ?? "null");

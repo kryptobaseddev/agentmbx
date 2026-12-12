@@ -8,6 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   CONTRACT_VERSION, PATH_FLAG_PREFIX, PROJECT_LEADS_SINCE, PROJECT_PATHS_SINCE, REPO_SINCE, projectSync, type Projection, type SyncSnapshot,
 } from "./sync-projection.ts";
+import { applyFleet, parseFleet } from "./fleet.ts";
 
 export const LINK_KEY = "sync.link";
 export const STATE_KEY = "sync.state";
@@ -23,7 +24,10 @@ export interface SyncLink {
   project_leads?: boolean;
 }
 
-interface Pending { seq: number; body: string; receiptKeys: string[]; snapshotHash: string }
+interface Pending { seq: number; body: string; receiptKeys: string[]; snapshotHash: string; built_at?: number }
+
+/** T789: a pending body older than this is rebuilt, not re-sent, so a host back from an offline gap never reports old state as current. */
+export const PENDING_STALE_MS = 60_000;
 
 interface SyncState {
   ack_seq: number;
@@ -35,6 +39,8 @@ interface SyncState {
   sent_receipts: string[];
   floor_seconds: number;
   acked_at?: string;
+  /** T791: digest of the last fleet applied; echoed in the next contract-4 batch. */
+  fleet_digest?: string;
 }
 
 export interface Kv { get(k: string): string | undefined; set(k: string, v: string): void }
@@ -105,6 +111,43 @@ export function readLink(get: Kv["get"]): SyncLink | null {
     ...(l.project_paths === true ? { project_paths: true } : {}), ...(l.project_leads === true ? { project_leads: true } : {}) };
 }
 
+/** The api path a host posts SyncBatch to, when the enrolment names no sync_url (api builds before ADR-0003 §4 was complete). */
+export const DEFAULT_SYNC_PATH = "/v1/host/sync";
+
+/**
+ * The link a cloud enrolment implies. Uses the enrolment's sync_url and contract range when the api sent them;
+ * otherwise the api origin's sync path at contract 1, which the first in-range SyncAck widens (rememberAck).
+ * Never sets project_paths: sending local paths stays a separate local opt-in.
+ */
+export function linkFromEnrolment(e: { resources: { api: string }; sync_url?: string; contract?: { min: number; max: number } }): SyncLink | null {
+  let url: string;
+  try { url = e.sync_url ?? new URL(DEFAULT_SYNC_PATH, new URL(e.resources.api).origin).toString(); }
+  catch { return null; }
+  const contract = e.contract && e.contract.min <= CONTRACT_VERSION ? { min: e.contract.min, max: Math.min(e.contract.max, CONTRACT_VERSION) } : { min: 1, max: 1 };
+  return { v: 1, sync_url: url, contract };
+}
+
+function originOf(syncUrl: string): string | null {
+  try { return new URL(postUrl(syncUrl)).origin; } catch { return null; }
+}
+
+/**
+ * T787: make sure an enrolled host is linked. Writes sync.link when none is stored, or when the stored one points at
+ * another cloud than the enrolment (a re-login elsewhere); that also clears the sync state, so the new cloud gets a
+ * full snapshot. A link for the same cloud is kept, with whatever contract the acks already widened it to.
+ * Returns true when it wrote a link.
+ */
+export function ensureLink(kv: Kv, enrolment: Parameters<typeof linkFromEnrolment>[0] | null): boolean {
+  if (!enrolment) return false;
+  const want = linkFromEnrolment(enrolment);
+  if (!want) return false;
+  const have = readLink(kv.get.bind(kv));
+  if (have && originOf(have.sync_url) === originOf(want.sync_url)) return false;
+  kv.set(LINK_KEY, JSON.stringify(want));
+  if (have) kv.set(STATE_KEY, "");
+  return true;
+}
+
 function blank(): SyncState {
   return { ack_seq: 0, next_at: 0, attempt: 0, sent_receipts: [], floor_seconds: 5 };
 }
@@ -119,12 +162,14 @@ function readState(get: Kv["get"]): SyncState {
       next_at: typeof s.next_at === "number" ? s.next_at : 0,
       attempt: typeof s.attempt === "number" ? s.attempt : 0,
       ...(s.pending && typeof s.pending.body === "string" && typeof s.pending.seq === "number"
-        ? { pending: { seq: s.pending.seq, body: s.pending.body, receiptKeys: Array.isArray(s.pending.receiptKeys) ? s.pending.receiptKeys.filter((x) => typeof x === "string") : [], snapshotHash: typeof s.pending.snapshotHash === "string" ? s.pending.snapshotHash : "" } }
+        ? { pending: { seq: s.pending.seq, body: s.pending.body, receiptKeys: Array.isArray(s.pending.receiptKeys) ? s.pending.receiptKeys.filter((x) => typeof x === "string") : [], snapshotHash: typeof s.pending.snapshotHash === "string" ? s.pending.snapshotHash : "", ...(typeof s.pending.built_at === "number" ? { built_at: s.pending.built_at } : {}) } }
         : {}),
       ...(typeof s.snapshot_hash === "string" ? { snapshot_hash: s.snapshot_hash } : {}),
       ...(s.force_full ? { force_full: true } : {}),
       sent_receipts: Array.isArray(s.sent_receipts) ? s.sent_receipts.filter((x) => typeof x === "string") : [],
       floor_seconds: typeof s.floor_seconds === "number" ? s.floor_seconds : 5,
+      ...(typeof s.fleet_digest === "string" ? { fleet_digest: s.fleet_digest } : {}),
+      ...(typeof s.acked_at === "string" ? { acked_at: s.acked_at } : {}),
     };
   } catch { return blank(); }
 }
@@ -176,6 +221,14 @@ export async function syncOnce(o: SyncDeps): Promise<SyncResult> {
   const state = readState(o.kv.get.bind(o.kv));
   if (o.now < state.next_at) return { outcome: "wait", next_at: state.next_at };
   let pending = state.pending;
+  if (pending && !(typeof pending.built_at === "number" && o.now - pending.built_at <= PENDING_STALE_MS)) {
+    // T789: rebuild a full snapshot at the same seq. If the cloud already took the old body, it answers 409 with its
+    // ack_seq and recover() rebuilds again at ack+1, so either way the cloud ends up holding current state.
+    o.audit?.("sync.rebuilt", { seq: pending.seq });
+    state.pending = undefined;
+    state.force_full = true;
+    pending = undefined;
+  }
   if (!pending) {
     const seq = state.ack_seq + 1;
     const allowsPaths = contract >= PROJECT_PATHS_SINCE && link.project_paths === true;
@@ -183,7 +236,7 @@ export async function syncOnce(o: SyncDeps): Promise<SyncResult> {
     const allowsRepo = contract >= REPO_SINCE;
     const sentAt = new Date(o.now).toISOString();
     const snap = o.source({ now: sentAt, seq, full: true, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, lastAck: state.acked_at ?? null });
-    const common = { ...snap, now: sentAt, seq, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts };
+    const common = { ...snap, now: sentAt, seq, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, fleetDigestSeen: state.fleet_digest ?? null };
     const fullTry: Projection = projectSync({ ...common, full: true });
     if (!fullTry.ok) {
       state.next_at = o.now + 15_000;
@@ -199,7 +252,7 @@ export async function syncOnce(o: SyncDeps): Promise<SyncResult> {
       o.audit?.(projected.code, { code: projected.code });
       return { outcome: projected.code };
     }
-    pending = { seq, body: projected.body, receiptKeys: projected.receiptKeys, snapshotHash: fullTry.snapshotHash };
+    pending = { seq, body: projected.body, receiptKeys: projected.receiptKeys, snapshotHash: fullTry.snapshotHash, built_at: o.now };
     state.pending = pending;
     state.force_full = false;
     writeState(o.kv, state);
@@ -260,7 +313,7 @@ async function send(o: SyncDeps, link: SyncLink, state: SyncState, pending: Pend
     o.audit?.("sync.rejected", { code: "sync.rejected", seq: pending.seq });
     return { outcome: "sync.rejected", seq: pending.seq };
   }
-  let ack: { ack_seq?: unknown; next_sync_seconds?: unknown; commands?: unknown; contract?: { min?: unknown; max?: unknown } } = {};
+  let ack: { ack_seq?: unknown; next_sync_seconds?: unknown; commands?: unknown; contract?: { min?: unknown; max?: unknown }; fleet?: unknown } = {};
   try { ack = await res.json() as typeof ack; } catch { ack = {}; }
   refusePathCommands(o, ack.commands);
   if (ack.ack_seq !== pending.seq) {
@@ -278,6 +331,12 @@ async function send(o: SyncDeps, link: SyncLink, state: SyncState, pending: Pend
   state.next_at = o.now + wait * 1000;
   state.snapshot_hash = pending.snapshotHash;
   state.sent_receipts = [...new Set([...state.sent_receipts, ...pending.receiptKeys])];
+  const fleet = parseFleet(ack.fleet);
+  if (fleet) {
+    applyFleet(o.kv, fleet, o.now);
+    state.fleet_digest = fleet.digest;
+    o.audit?.("sync.fleet", { hosts: fleet.hosts.length });
+  }
   const range = ack.contract;
   const sent = sentContract(pending.body);
   // Compare the contract this batch spoke, not CONTRACT_VERSION. A link capped at 1

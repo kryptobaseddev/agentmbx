@@ -14,7 +14,7 @@ import { makeLead, storeLead } from "../src/project-ledger.ts";
 import { registerIdentity } from "../src/registry.ts";
 import { LINK_KEY, STATE_KEY, newSyncNonce, postUrl, readLink, syncOnce, syncPopString, type Kv, type SyncLink, type SyncSigner } from "../src/sync-client.ts";
 import { loadSyncSnapshot, policyScope, syncTick } from "../src/sync-daemon.ts";
-import { PATH_FLAG_PREFIX, type AgentInput, type HostInput, type SyncSnapshot } from "../src/sync-projection.ts";
+import { PATH_FLAG_PREFIX, projectSync, type AgentInput, type HostInput, type SyncSnapshot } from "../src/sync-projection.ts";
 
 const KEY = "github.com/example/widget";
 const PASS = "correct horse battery staple";
@@ -118,9 +118,9 @@ test("a strict 400 retries once without the status snapshot (T423)", async () =>
   assert.equal(bodies[1]!.includes("mbx.status/v2"), false);
 });
 
-test("a contract range above contract 3 makes no network call", async () => {
+test("a contract range above contract 4 makes no network call", async () => {
   const kv = mem();
-  kv.set(LINK_KEY, JSON.stringify(link({ contract: { min: 4, max: 5 } })));
+  kv.set(LINK_KEY, JSON.stringify(link({ contract: { min: 5, max: 6 } })));
   const audits: string[] = [];
   let fetches = 0;
   const result = await syncOnce({ signer: pop,
@@ -421,7 +421,7 @@ test("T446: an ack of {1,1} lowers a max-2 link and the next batch is contract 1
     signer: pop, kv: above, now: 0,
     fetch: async (_url, init) => {
       const batch = JSON.parse(String(init?.body)) as { seq: number };
-      return ok(batch.seq, { contract: { min: 4, max: 5 } });
+      return ok(batch.seq, { contract: { min: 5, max: 6 } });
     },
     source: () => body(),
   });
@@ -655,4 +655,48 @@ test("T640: a {1,3} ack raises the link and the next batch speaks 3 carrying rep
   assert.equal((await post(oldKv, 60_000, 1, 2)).outcome, "acked");
   assert.deepEqual(spoken, [2, 2], "an older cloud keeps receiving contract 2");
   assert.deepEqual(carried, [undefined, undefined], "repo is never sent below contract 3");
+});
+
+test("T789: after an offline gap the host rebuilds its record instead of re-sending a stale body as current", async () => {
+  const kv = mem();
+  kv.set(LINK_KEY, JSON.stringify(link()));
+  const sent: string[] = [];
+  let up = false;
+  const fetch: typeof globalThis.fetch = async (_input, init) => {
+    sent.push(String(init?.body));
+    if (!up) throw new Error("offline");
+    return ok(JSON.parse(String(init?.body)).seq as number);
+  };
+  let sources = 0;
+  const source = () => { sources++; return body(); };
+  assert.equal((await syncOnce({ signer: pop, kv, fetch, now: 0, source })).outcome, "retry");
+  const audits: string[] = [];
+  up = true;
+  const back = await syncOnce({ signer: pop, kv, fetch, now: 10 * 60_000, source, audit: (e) => { audits.push(e); } });
+  assert.deepEqual(back, { outcome: "acked", seq: 1 }, "same seq, so a cloud that never saw the old body accepts it");
+  assert.equal(sources, 2, "the record was rebuilt from current state");
+  assert.notEqual(sent[1], sent[0]);
+  assert.equal(JSON.parse(sent[1]).full, true);
+  assert.ok(audits.includes("sync.rebuilt"));
+});
+
+test("T788: the sync report carries the real relay pull time and flags stranded mail", (t) => {
+  const n = tempNode(t);
+  n.registerAgent("gone", { role: "developer", cli: "claude" });
+  n.send({ from: "boss", to: ["gone"], subject: "s1", body: "b" });
+  n.store.db.prepare(`INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl,released_at,release_reason)
+    VALUES ('gone','tok',4242,'ps-utc:old','aaaa-bbbb-cccc-dddd','claude','sess-gone-1',?,?,?,?,'released')`)
+    .run(Date.now() - 86_400_000, Date.now() - 3_600_000, 30 * 60_000, Date.now() - 3_600_000);
+  const before = loadSyncSnapshot(n, { contractAllowsProjectPaths: false });
+  assert.equal(before.host.relay_last_pull_at, null);
+  assert.deepEqual(before.agents.find((a) => a.name === "gone")?.issues, ["stranded_mail"]);
+  const pulled = "2026-12-12T10:00:00.000Z";
+  n.store.set("relay.last_pull_at", pulled);
+  const snap = loadSyncSnapshot(n, { contractAllowsProjectPaths: false });
+  assert.equal(snap.host.relay_enrolled, true, "a host that pulls from a relay reports itself enrolled");
+  const projected = projectSync({ ...snap, now: "2026-12-12T10:00:05.000Z", seq: 1, full: true, contract: 1, contractAllowsProjectPaths: false, contractAllowsProjectLeads: false, contractAllowsRepo: false, sentReceipts: [] });
+  assert.equal(projected.ok, true);
+  const report = JSON.parse(projected.ok ? projected.body : "{}") as { host: { relay: unknown }; agents: { upsert: { name: string; issues: string[] }[] } };
+  assert.deepEqual(report.host.relay, { enrolled: true, last_pull_at: pulled });
+  assert.deepEqual(report.agents.upsert.find((a) => a.name === "gone")?.issues, ["stranded_mail"]);
 });

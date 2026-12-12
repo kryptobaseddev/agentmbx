@@ -11,14 +11,17 @@ import { withCliIdentity } from "./cli-identity.js";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL } from "./session-taint.js";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.js";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.js";
+import { rosterWarnings } from "./peer-directory.js";
 import { assertUrgent, urgentWarnings, wakeWarnings } from "./mcp.js";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { listIdentityStatus } from "./identity-status.js";
 import { relayFor } from "./relay-client.js";
 import { relayState } from "./relay-v2.js";
+import { FLEET_SOURCE, fleetRead } from "./fleet.js";
 import { fingerprint } from "./crypto.js";
 import { version } from "./version.js";
 export { MbxNode, defaultHome, DEFAULT_PORT };
+export { FLEET_SOURCE };
 export const KINDS = ["message", "request", "reply", "status", "decision", "alert", "task"];
 /** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */
 export const EXIT_CODES = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, REFUSED: 6, WAIT_TIMEOUT: 7 };
@@ -235,7 +238,7 @@ function sendMessageImpl(node, input) {
     }
     const r = outcome.sent;
     const recipients = recipientReceipts(node, r.envelope.id, r.targets);
-    r.warnings.push(...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
+    r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
     return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
         warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }
@@ -332,6 +335,12 @@ function statusImpl(node, sel) {
         return base;
     return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => ({ ...base, agent: me, unread: node.unreadCount(me) }));
 }
+/**
+ * T791: the owner's whole fleet as this host last received it from the cloud: every enrolled device (a silent one is red,
+ * not absent), its health, and its agents with their CLEO project keys. `source` is always "owner cloud fleet view" and
+ * `age_seconds` says how old the copy is; null until this host has synced at contract 4. A view, never authority.
+ */
+export function fleet(node, now = Date.now()) { return guard(() => fleetRead((k) => node.store.get(k), now)); }
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export function openNode(opts = {}) { return guard(() => openNodeImpl(opts)); }

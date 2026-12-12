@@ -1,5 +1,6 @@
 import { passClock } from "./maintenance-clock.js";
 // mbx command line. Humans, hooks and scripts use this; agents use the MCP tools (mbx mcp).
+import { fleetRead } from "./fleet.js";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { constants as osConstants, homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -30,7 +31,7 @@ import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } fr
 import { resolveStatusIdentity } from "./status-identity.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 import { runStatuslineSuggest } from "./statusline-suggest.js";
-import { messageReceipts, reached, receiptsText } from "./receipt-query.js";
+import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./stranded.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
@@ -39,7 +40,7 @@ import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxN
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
-import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
+import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { explainWake, formatWakeExplanation } from "./wake-explain.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
@@ -112,7 +113,7 @@ Messages
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
-  agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status
+  agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status   agentmbx fleet [--json]
   agentmbx read|thread <id> --mode metadata|quarantine [--cli <provider> --session <id>]
                   metadata excludes sender text; quarantine returns a labelled untrusted derived summary
     Mailbox reads, acknowledgements and replies require this caller’s current MCP lease.
@@ -171,7 +172,8 @@ Retention (default off: nothing is deleted until you set it)
 
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
   agentmbx owner init [--backend keychain|file]   agentmbx owner show
-  agentmbx owner add-device <paired-host>        certify a paired machine as yours: it then takes the policies you sign
+  agentmbx owner add-device <paired-host>        certify a paired machine as yours for a year: it then takes the policies you sign (re-run to renew or after a key change)
+  agentmbx owner revoke-device <host>            take that certification back on every paired host
   agentmbx owner grant <agent> [--session <fingerprint>] [--caps ${CAPS.join(",")}] [--ttl 12h]
   agentmbx owner revoke <grant-id>
   agentmbx owner clear|attest --cli <provider> --session <id> --project <dir> --reason "…" [--ttl 15m]
@@ -186,7 +188,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
 Policy (what agents may do for each other; each change needs you, like the owner commands)
   agentmbx policy set <agent[,agent]|*> <${LEVELS.join("|")}> [--from local,<host>,principal:<fp>|*] [--host <host,…>|*] [--project <dir>]… [--classes ${CLASSES.join(",")}] [--ttl 8h|never]
   agentmbx policy inbox-read <agent[,agent]> [--mode metadata|full] [--host <host,…>] [--project <dir>]… [--ttl 7d|never]   let any process on this host read these mailboxes without a lease (read-only; default ttl 7d)
-  agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority
+  agentmbx policy wake <recipient[,recipient]> --from-agents <a,b>|* [--from-hosts local,<host>|*] [--unverified] [--any-depth] [--rate 12/1h] [--host <host,…>] [--ttl 7d|never]   wake-only, no other authority; --any-depth makes the recipient an entry point that wakes at any relay depth
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
@@ -461,7 +463,7 @@ async function run(argv) {
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
             cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
+            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -1170,13 +1172,7 @@ async function run(argv) {
             const look = () => token !== undefined
                 ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
                 : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true }, (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
-            let x = look();
-            const until = Date.now() + waitMs;
-            while (wait && !reached(x, wait) && Date.now() < until) {
-                await new Promise((ok) => setTimeout(ok, Math.min(1000, Math.max(0, until - Date.now()))));
-                x = look();
-            }
-            const done = !wait || reached(x, wait);
+            const { receipts: x, done } = await waitForReceipts(look, wait, waitMs, (e) => isStoreBusy(e) || e.code === "STORE_BUSY");
             console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
             if (!done) {
                 process.stderr.write(`agentmbx: not every recipient reached ${wait} within ${waitMs} ms\n`);
@@ -1208,6 +1204,21 @@ async function run(argv) {
                 const local = states.get(a.name);
                 return console.log(`${a.name}@${a.host}\t${a.host === node.host ? local?.state ?? "offline" : "remote"}\t${a.role ?? ""}\t${a.cli ?? ""}\t${a.last_seen ?? ""}\t${a.description ?? ""}\t${a.host === node.host ? local?.reason ?? "" : ""}`);
             });
+        }
+        case "fleet": {
+            // T791: every device and agent of this owner, from the cloud's fleet view (contract 4). A view, never authority.
+            const view = fleetRead((k) => node.store.get(k));
+            if (o.json)
+                return console.log(JSON.stringify(view, null, 2));
+            if (!view)
+                return console.log("No fleet view yet: this host has not synced with the cloud at contract 4 (agentmbx login, then wait one sync).");
+            console.log(`${view.source}, as of ${view.as_of} (${view.age_seconds}s old)`);
+            for (const h of view.hosts) {
+                console.log(`${h.health.toUpperCase().padEnd(5)}  ${h.host}  ${h.state}  last sync ${h.last_sync_at ?? "never"}${h.relay_last_pull_at ? `  relay pull ${h.relay_last_pull_at}` : ""}`);
+                for (const a of h.agents)
+                    console.log(`         ${a.address}  ${a.state}${a.role ? `  role:${a.role}` : ""}${a.cli ? `  (${a.cli})` : ""}${a.project_keys.length ? `  ${a.project_keys.join(", ")}` : ""}`);
+            }
+            return;
         }
         case "status": {
             if (o.json && str("schema") === STATUS_V2_SCHEMA) {
@@ -1920,14 +1931,33 @@ async function owner(node, pos, str, o) {
         const host = pos[1] ?? die("owner add-device <paired-host>");
         const peer = node.approvedPeer(host) ?? die(`${host} is not paired with this host (pair first: agentmbx pair)`);
         const ownerPub = node.ownerPub ?? die("no owner key on this machine: run this where your owner key is ('agentmbx owner show')");
-        const rec = makeDevice(host, peer.pubkey, ownerPub);
+        // T790 v2: re-running this renews the certificate (next seq); a changed host key is recorded as a rotation.
+        const previous = latestDevice(node.store.db, peer.pubkey, fingerprint(ownerPub))
+            ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub));
+        const rec = makeDevice(host, peer.pubkey, ownerPub, new Date(), { previous });
         const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
         const err = issueSigned(node.store.db, { rec, sig }, node.host);
         if (err)
             die(err);
         const [r] = await pushPolicy(node, [{ rec, sig }]);
         node.store.audit("owner.add_device", { host, key: fingerprint(peer.pubkey), device: rec.id });
-        return console.log(`${host} is now one of your machines: it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`}`);
+        return console.log(`${host} is now one of your machines until ${rec.exp.slice(0, 10)} (certificate ${rec.seq}): it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`} Renew before then with the same command.`);
+    }
+    if (sub === "revoke-device") {
+        // T790: take a machine back: every certificate of that device up to the newest one stops counting
+        const host = pos[1] ?? die("owner revoke-device <host>");
+        const ownerPub = node.ownerPub ?? die("no owner key on this machine: run this where your owner key is ('agentmbx owner show')");
+        const peer = node.approvedPeer(host);
+        const current = (peer ? latestDevice(node.store.db, peer.pubkey, fingerprint(ownerPub)) : null) ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub))
+            ?? die(`no device certificate for ${host} signed by this owner key`);
+        const rec = makeDeviceRevocation(current, ownerPub);
+        const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
+        const err = issueSigned(node.store.db, { rec, sig }, node.host);
+        if (err)
+            die(err);
+        const results = await pushPolicy(node, [{ rec, sig }]);
+        node.store.audit("owner.revoke_device", { host, device: rec.device_id, seq_le: rec.seq_le });
+        return console.log(`${host} (device ${rec.device_id}) is no longer certified as yours. Pushed to ${results.filter((x) => x.ok).length} of ${results.length} paired host(s); the rest pick it up on their next pull.`);
     }
     if (sub === "init") {
         const b = str("backend");
@@ -2095,7 +2125,7 @@ async function policy(node, pos, str, o) {
             return die(`--project ${d}: no such directory`);
         } });
         const rec = makeWakePolicy({ agents, hosts: str("host") ? list(str("host")) : [node.host], fromAgents, fromHosts: str("from-hosts") ? list(str("from-hosts")) : ["local"],
-            unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : undefined, ownerPub: ownerPub(), deny: !!o.deny });
+            unverified: !!o.unverified, rate, projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : undefined, ownerPub: ownerPub(), deny: !!o.deny, anyDepth: !!o["any-depth"] });
         const warn = rec.unverified ? "\n!!! Unverified senders: any local process using these names can wake the recipients (never act on their content; it stays ask)." : "";
         await publish(rec, warn);
         console.log(`policy ${rec.id}: ${policySummary(rec)}\n${rec.exp === null ? "never expires" : `expires ${rec.exp}`}\nCheck it with: agentmbx doctor wake ${agents[0]} --from ${fromAgents[0]}`);
@@ -2109,7 +2139,7 @@ async function policy(node, pos, str, o) {
         const old = candidates[0].rec;
         const rec = makePolicy({ level: old.level, classes: old.classes, agents: old.to.agents, hosts: old.to.hosts, from: old.from.hosts, fromAgents: old.from.agents,
             projects: old.projects, ttlMs: str("ttl") ? parsePolicyTtl(str("ttl")) : old.exp === null ? null : undefined, ownerPub: ownerPub(),
-            ...(old.cap === "wake" ? { cap: "wake", unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny" } : old.cap === "inbox-read" ? { cap: "inbox-read", readMode: old.read_mode } : {}) }); // a capability record renews as the same capability
+            ...(old.cap === "wake" ? { cap: "wake", unverified: old.unverified === true, rate: old.rate, deny: old.effect === "deny", anyDepth: old.depth === "any" } : old.cap === "inbox-read" ? { cap: "inbox-read", readMode: old.read_mode } : {}) }); // a capability record renews as the same capability
         await publish(rec);
         await publish(makeRevocation(old.id, ownerPub()));
         return console.log(`renewed as ${rec.id}, ${rec.exp === null ? "never expires" : `expires ${rec.exp}`}`);

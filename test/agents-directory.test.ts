@@ -165,3 +165,33 @@ test("AC3: two hosts report a remote live persona and a remote offline one, and 
   assert.equal(row("offline-one")?.state, null);
   assert.equal(row("live-one")?.state, "live");
 });
+
+test("T789: a lower-seq roster never replaces a higher one, and a forged seq is rejected", async (t) => {
+  const { a, b, repo } = await pair(t);
+  seed(a, repo);
+  const signed = (seq: number, state: string, key = a.key.privateKey) => {
+    const body = { v: 1, host: "alpha", agents: [
+      { name: "live-one", role: "dev", cli: "grok", description: `seq ${seq}`, last_seen: null, state, harness: state === "live" ? "grok" : null, project_keys: [KEY] },
+    ] };
+    return { ...body, sig: signData(a.key.privateKey, canonical(body)), seq, seq_sig: signData(key, canonical({ v: 2, host: "alpha", agents: body.agents, seq })) };
+  };
+  const row = () => b.agents().find((r) => r.name === "live-one" && r.host === "alpha");
+  const audits = (event: string) => (b.store.db.prepare("SELECT count(*) n FROM audit WHERE event=?").get(event) as { n: number }).n;
+
+  await refreshDirectory(b, reply(signed(200, "live")));
+  assert.equal(row()?.description, "seq 200");
+  await refreshDirectory(b, reply(signed(100, "offline")));
+  assert.equal(row()?.description, "seq 200", "an older roster (seq 100) arriving after seq 200 is ignored");
+  assert.equal(row()?.state, "live");
+  assert.equal(audits("directory.stale"), 1);
+  await refreshDirectory(b, reply(signed(300, "offline", generateKeyPair().privateKey)));
+  assert.equal(row()?.description, "seq 200", "a seq signature from another key is rejected");
+  assert.equal(audits("directory.rejected"), 1);
+  await refreshDirectory(b, reply(signed(300, "offline")));
+  assert.equal(row()?.description, "seq 300");
+  assert.equal(row()?.state, "offline");
+
+  // The live server stamps a seq above the last one it served and the wall clock.
+  await refreshDirectory(b);
+  assert.ok(Number(b.store.get("directory.seq_from.alpha")) >= Date.now() - 60_000);
+});

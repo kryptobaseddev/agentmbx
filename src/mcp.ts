@@ -25,7 +25,7 @@ import { applyIdentityTakeover, type IdentityTakeoverApproval } from "./identity
 import { opencodeProviderPid } from "./opencode-provider.ts";
 import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
-import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
+import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
 import { consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
@@ -52,6 +52,7 @@ import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbo
 import { isSlotName } from "./project-slot.ts";
 import { recordMcpStartupError } from "./logs.ts";
 import { recordCodexHome } from "./codex-home.ts";
+import { rosterWarnings } from "./peer-directory.ts";
 
 let lifecycle: ReturnType<typeof startMcpLifecycle> | undefined;
 
@@ -608,7 +609,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     coUseHolderPid?: number;
     activityAt?: number;
     controlAliases?: string[];
-    parent: { hops: Map<string, { hop: number; from: string; at: number }>; external: Taint | null } | null };
+    parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
   const base: State = { agent: "", sessionId: env.sessionId, key: generateKeyPair(), parent: null };
   if (detached?.base?.released) { base.agent = detached.base.agent ?? ""; base.released = true; base.controlAliases = detached.base.aliases; }
   const states = new Map<string, State>();
@@ -1176,7 +1177,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       // Each (sender, depth) keeps its own last exposure. Lower-depth mail cannot renew a higher one. The sender is kept so
       // a reply to that same sender doesn't count it (T104): a two-party conversation is not a relay chain.
       const hop = m.hop ?? 0;
-      state.parent.hops.set(`${r.from_addr}\u0000${hop}`, { hop, from: r.from_addr, at: now });
+      state.parent.hops.set(`${r.from_addr}\u0000${hop}`, { hop, from: r.from_addr, at: now, id: r.id });
     }
     persistSessionTaint(state, now);
   };
@@ -1201,13 +1202,18 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const human = Date.parse(node.store.get(humanPromptKey(agent)) ?? "") || 0;
     // Depth counts what this session read from anyone OTHER than the recipients (T104); a broadcast or role send counts all.
     const skip = to ? node.recipientAddrs(to) : null;
-    const depths = parent ? [...parent.hops.values()].filter((x) => now - x.at < 3_600_000 && x.at > human && !skip?.has(x.from)).map((x) => x.hop) : [];
+    const live = parent ? [...parent.hops.values()].filter((x) => now - x.at < 3_600_000 && x.at > human && !skip?.has(x.from)) : [];
+    const depths = live.map((x) => x.hop);
     // An explicit origin "agent" cannot clear it, and neither can the owner's prompt (T104); the warning says so (T344).
     const taint = taintOf(state, now);
     const draft = { hop: depths.length ? Math.min(MAX_RELAY_DEPTH, Math.max(...depths) + 1) : 0, origin: origin === "external" || taint ? "external" as const : "agent" as const,
       // inherited taint carries its ROOT exposure; a declared send is first-hand, rooted at its own send time
       ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project, project_key: crossHostKey(project) };
-    return { draft, warnings: externalWarning(origin, taint) };
+    // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
+    const top = live.reduce<(typeof live)[number] | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
+    const source = top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
+      ? [`relay depth ${draft.hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
+    return { draft, warnings: [...externalWarning(origin, taint), ...source] };
   };
   /** Opening mail marks the reader's own copies read (delivered/notified → read; never past acked), for sender receipts (T207). */
   const markRead = (rows: { id: string }[], agent: string, mode: "full" | "metadata" | "quarantine" = "full") => node.markRead(rows, agent, { mode }); // its own copy, else a project copy it may read (T493)
@@ -1438,7 +1444,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const out = { ...result, you: bound(state) ? { agent: state.agent, address: `${state.agent}@${node.host}`, ...(state.coUse ? { co_use: CO_USE_NOTE } : {}) }
         : { agent: null, pending: state.pending ?? null, reason: state.lostTo ?? state.pendingReason ?? null },
         next: bound(state) ? "This session already holds an identity; release it before claiming another."
-          : `Claim one with claimable true ({"action":"claim","name":"<name>"}), or register a new identity ({"action":"register","name":"<project>-<role>","role":"<role>"}).${!all ? " Pass all:true for every identity on this host." : ""}` };
+          : `Claim one with claimable true ({"action":"claim","name":"<name>"}), or register a new identity ({"action":"register","name":"${suggestedIdentityName(all ? undefined : project, all ? [] : result.identities.map((i) => i.name))}","role":"<role>"}); the name shape is advice, not a rule.${!all ? " Pass all:true for every identity on this host." : ""}` };
       return text(JSON.stringify(out, null, 2), out);
     }
     if (action === "release" && state.coUse) {
@@ -1534,7 +1540,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   server.registerTool("mbx_identity", {
     title: "List, claim, register or release an mbx identity",
-    description: "Every mailbox is a chosen identity with a role; AgentMBX never invents one. list: this project's identities (all:true for the host) with role, state, claimable, unread and holder; claimable is exactly what a claim will accept. claim: resume an identity whose holder is gone (pass role to claim a mailbox that has none yet). register: create a new identity, name <project>-<role>, with a role. release: detach this session's identity (only when the owner ends the session or hands it off; mail is preserved), optionally saving a handoff note of at most 4000 characters. A session holds one identity at a time: release before claiming another. Next: mbx_inbox after claiming.",
+    description: "Every mailbox is a chosen identity with a role; AgentMBX never invents one. list: this project's identities (all:true for the host) with role, state, claimable, unread and holder; claimable is exactly what a claim will accept. claim: resume an identity whose holder is gone (pass role to claim a mailbox that has none yet). register: create a new identity with a role; name it <prefix>-<role>, using the prefix this project's identities already share (else the project name). The shape is advice: only auto-generated and reserved names are refused. release: detach this session's identity (only when the owner ends the session or hands it off; mail is preserved), optionally saving a handoff note of at most 4000 characters. A session holds one identity at a time: release before claiming another. Next: mbx_inbox after claiming.",
     inputSchema: { action: z.enum(["list", "claim", "register", "release"]),
       name: z.string().regex(NAME_RE).optional().describe("identity to claim or register, e.g. agentmbx-reviewer"),
       role: z.string().regex(ROLE_RE).optional().describe("short role label, e.g. lead, reviewer, builder (required to register)"),
@@ -1780,16 +1786,23 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     provenance: Omit<SendProvenanceScope, "cli" | "session_id">, note?: string, urgent = false, onBehalfOf?: string, once?: { key: string }) => {
     const { agent } = current();
     const m = node.read(id, agent);
-    assertUrgent(urgent, kind, [m.from_addr]);
+    // T780: following up on a message you sent goes to its recipients, not back to yourself. A note you
+    // addressed only to yourself stays with you.
+    const self = `${agent}@${node.host}`;
+    const others = m.from_addr === self ? (JSON.parse(m.envelope) as Envelope).to.filter((a) => a !== agent && a !== self) : [];
+    const to = others.length ? others : [m.from_addr];
+    const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+    assertUrgent(urgent, kind, to);
     noteRead([m], { reply: true });
     const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
     const ev = evidencedOrigin(origin, provenance.payload);
-    const rel = relay(ev.origin, [m.from_addr]);
-    const r = node.send({ from: agent, to: [m.from_addr], subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
+    const rel = relay(ev.origin, to);
+    const r = node.send({ from: agent, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
     return afterLease(() => {
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
-      const out = { id: r.envelope.id, to: m.from_addr, thread: r.envelope.thread, reply_to: m.id, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
-        owner_authority: !!r.envelope.authority, provenance: r.provenance, ...(fit.truncated ? { subject_truncated: true } : {}), ...(note ? { note } : {}),
+      const notes = [ownNote, note].filter(Boolean).join("; ");
+      const out = { id: r.envelope.id, to: to.join(", "), thread: r.envelope.thread, reply_to: m.id, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
+        owner_authority: !!r.envelope.authority, provenance: r.provenance, ...(fit.truncated ? { subject_truncated: true } : {}), ...(notes ? { note: notes } : {}),
         warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, urgent),
           ...urgentWarnings(r.targets, urgent), ...statusWakeWarning(r.envelope), ...depthWarning(r.envelope), ...ev.warnings, ...rel.warnings] };
       return text(`${JSON.stringify(out, null, 2)}\nNext: mbx_ack ${m.id} if you are done with it.`, out);
@@ -1863,7 +1876,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const recipients = recipientReceipts(node, r.envelope.id, r.targets);
       const out = { id: r.envelope.id, ref: `mbx:${r.envelope.id}@${node.host}`, thread: r.envelope.thread, recipients, delivered_locally: r.local, queued_for_hosts: r.remote,
         owner_authority: !!r.envelope.authority, provenance: r.provenance, ...(fit.truncated ? { subject_truncated: true } : {}),
-        warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...wakeWarnings(recipients, r.envelope, urgent),
+        warnings: [...(fit.warning ? [fit.warning] : []), ...r.warnings, ...offlineWarnings(recipients), ...(reply_to ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, urgent),
           ...urgentWarnings(r.targets, urgent), ...statusWakeWarning(r.envelope), ...depthWarning(r.envelope), ...ev.warnings, ...rel.warnings] };
       return text(JSON.stringify(out, null, 2), out);
     });
