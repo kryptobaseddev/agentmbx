@@ -844,8 +844,42 @@ function directoryAgents(node) {
 /** The directory body a peer verifies: `canonical` of this object, not of the object that also carries `sig`. */
 export function signedDirectory(node) {
     const body = { v: 1, host: node.host, agents: directoryAgents(node) };
+    // T789: `seq` grows with every directory this host serves; `seq_sig` covers it with the same rows, so a reader keeps the
+    // newest roster per host. `sig` stays the v1 signature, so a peer that predates T789 still verifies.
+    const seq = nextDirectorySeq(node);
+    const seq_sig = signData(node.key.privateKey, canonical({ v: 2, host: node.host, agents: body.agents, seq }));
     // T493: the project mailboxes sit beside `agents` under their own signature, so a peer that predates them still verifies `sig`.
-    return { ...body, sig: signData(node.key.privateKey, canonical(body)), ...signedProjects(node) };
+    return { ...body, sig: signData(node.key.privateKey, canonical(body)), seq, seq_sig, ...signedProjects(node) };
+}
+const DIRECTORY_SEQ_KEY = "directory.seq";
+const PEER_DIRECTORY_SEQ_PREFIX = "directory.seq_from.";
+/** A per-host directory seq: never below the wall clock in ms, and always above the last one served, so a clock step back cannot reuse a seq. */
+function nextDirectorySeq(node) {
+    const last = Number(node.store.get(DIRECTORY_SEQ_KEY) ?? 0);
+    const seq = Math.max(Number.isSafeInteger(last) ? last + 1 : 0, Date.now());
+    node.store.set(DIRECTORY_SEQ_KEY, String(seq));
+    return seq;
+}
+/**
+ * T789: the seq a signed directory carries, once `seq_sig` verifies under the pinned key; null for a peer that predates T789.
+ * "stale" when it is not above the newest seq already stored from this host, so an old roster never replaces a newer one.
+ */
+function directorySeq(node, p, j) {
+    if (j.seq === undefined && j.seq_sig === undefined)
+        return null;
+    if (typeof j.seq !== "number" || !Number.isSafeInteger(j.seq) || j.seq < 0 || typeof j.seq_sig !== "string")
+        return "bad";
+    let ok = false;
+    try {
+        ok = verifyData(p.pubkey, canonical({ v: 2, host: p.host, agents: j.agents, seq: j.seq }), j.seq_sig);
+    }
+    catch {
+        ok = false;
+    }
+    if (!ok)
+        return "bad";
+    const have = Number(node.store.get(PEER_DIRECTORY_SEQ_PREFIX + p.host) ?? -1);
+    return j.seq <= have ? "stale" : j.seq;
 }
 const textOrNull = (v) => typeof v === "string" ? v : null;
 function directoryFive(a) {
@@ -922,7 +956,18 @@ export async function refreshDirectory(node, f = fetch) {
                     node.store.audit("directory.rejected", { host: p.host, reason: "signature does not verify against the pinned host key" });
                     continue;
                 }
+                const seq = directorySeq(node, p, j);
+                if (seq === "bad") {
+                    node.store.audit("directory.rejected", { host: p.host, reason: "directory seq signature does not verify against the pinned host key" });
+                    continue;
+                }
+                if (seq === "stale") {
+                    node.store.audit("directory.stale", { host: p.host, seq: j.seq, reason: "an older roster than the one already stored" });
+                    continue;
+                }
                 storeDirectory(node, p.host, j.agents, true);
+                if (seq !== null)
+                    node.store.set(PEER_DIRECTORY_SEQ_PREFIX + p.host, String(seq));
                 acceptPeerProjects(node, p, j); // T493: the project mailboxes it hosts, checked under the same pinned key
             }
             else if (Array.isArray(j?.agents)) {

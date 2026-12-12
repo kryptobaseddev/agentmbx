@@ -9,6 +9,8 @@ import { CONTRACT_VERSION, PATH_FLAG_PREFIX, PROJECT_LEADS_SINCE, PROJECT_PATHS_
 export const LINK_KEY = "sync.link";
 export const STATE_KEY = "sync.state";
 export { PATH_FLAG_PREFIX };
+/** T789: a pending body older than this is rebuilt, not re-sent, so a host back from an offline gap never reports old state as current. */
+export const PENDING_STALE_MS = 60_000;
 /** The bytes the cloud verifies. No trailing newline. */
 export function syncPopString(input) {
     const hash = createHash("sha256").update(input.body).digest("hex");
@@ -62,7 +64,7 @@ function readState(get) {
             next_at: typeof s.next_at === "number" ? s.next_at : 0,
             attempt: typeof s.attempt === "number" ? s.attempt : 0,
             ...(s.pending && typeof s.pending.body === "string" && typeof s.pending.seq === "number"
-                ? { pending: { seq: s.pending.seq, body: s.pending.body, receiptKeys: Array.isArray(s.pending.receiptKeys) ? s.pending.receiptKeys.filter((x) => typeof x === "string") : [], snapshotHash: typeof s.pending.snapshotHash === "string" ? s.pending.snapshotHash : "" } }
+                ? { pending: { seq: s.pending.seq, body: s.pending.body, receiptKeys: Array.isArray(s.pending.receiptKeys) ? s.pending.receiptKeys.filter((x) => typeof x === "string") : [], snapshotHash: typeof s.pending.snapshotHash === "string" ? s.pending.snapshotHash : "", ...(typeof s.pending.built_at === "number" ? { built_at: s.pending.built_at } : {}) } }
                 : {}),
             ...(typeof s.snapshot_hash === "string" ? { snapshot_hash: s.snapshot_hash } : {}),
             ...(s.force_full ? { force_full: true } : {}),
@@ -124,6 +126,14 @@ export async function syncOnce(o) {
     if (o.now < state.next_at)
         return { outcome: "wait", next_at: state.next_at };
     let pending = state.pending;
+    if (pending && !(typeof pending.built_at === "number" && o.now - pending.built_at <= PENDING_STALE_MS)) {
+        // T789: rebuild a full snapshot at the same seq. If the cloud already took the old body, it answers 409 with its
+        // ack_seq and recover() rebuilds again at ack+1, so either way the cloud ends up holding current state.
+        o.audit?.("sync.rebuilt", { seq: pending.seq });
+        state.pending = undefined;
+        state.force_full = true;
+        pending = undefined;
+    }
     if (!pending) {
         const seq = state.ack_seq + 1;
         const allowsPaths = contract >= PROJECT_PATHS_SINCE && link.project_paths === true;
@@ -147,7 +157,7 @@ export async function syncOnce(o) {
             o.audit?.(projected.code, { code: projected.code });
             return { outcome: projected.code };
         }
-        pending = { seq, body: projected.body, receiptKeys: projected.receiptKeys, snapshotHash: fullTry.snapshotHash };
+        pending = { seq, body: projected.body, receiptKeys: projected.receiptKeys, snapshotHash: fullTry.snapshotHash, built_at: o.now };
         state.pending = pending;
         state.force_full = false;
         writeState(o.kv, state);
