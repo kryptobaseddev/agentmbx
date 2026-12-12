@@ -26,6 +26,13 @@ const STATES = ["queued", "handed-over", "delivered", "notified", "read", "acked
 const LEVELS = new Set(["ask", "collaborate", "autonomous", "yolo"]);
 const CLASSES = new Set(["read", "edit", "outward-reversible", "outward", "permissions"]);
 const TRUSTS = new Set(["local", "verified", "unverified"]);
+/** T788: the agent issues the cloud contract knows (agentmbx-cloud AGENT_ISSUES). */
+const AGENT_ISSUES = new Set(["stranded_mail", "phantom_mailbox", "pending_identity", "holder_unresponsive", "version_skew"]);
+function isoOrNull(v) {
+    if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(v))
+        return null;
+    return Number.isNaN(Date.parse(v)) ? null : v;
+}
 export function receiptKey(r) {
     return `${r.message_id}\n${r.to}\n${r.state}\n${r.at}`;
 }
@@ -167,7 +174,7 @@ export function projectSync(input) {
         break_glass: null,
         provisional_actions: [],
         confirm_methods: [],
-        relay: { enrolled: input.host.relay_enrolled, last_pull_at: null },
+        relay: { enrolled: input.host.relay_enrolled, last_pull_at: isoOrNull(input.host.relay_last_pull_at) },
         peers: input.host.peers.filter((p) => NAME_RE.test(p.host_name) && FP_RE.test(p.host_key_fp)).slice(0, CAPS.peers).map((p) => ({
             host_name: p.host_name, host_key_fp: p.host_key_fp, last_seen_at: p.last_seen_at,
         })),
@@ -189,7 +196,7 @@ export function projectSync(input) {
         holder: a.holder && CLIS.has(a.holder.cli) ? { cli: a.holder.cli, since: a.holder.since } : a.holder ? { cli: "unknown", since: a.holder.since } : null,
         last_seen_at: a.last_seen_at,
         forwarding_to: null,
-        issues: [],
+        issues: [...new Set((a.issues ?? []).filter((x) => AGENT_ISSUES.has(x)))].slice(0, 8),
         ...(input.contractAllowsRepo ? { repo: a.repo && PROJECT_KEY_RE.test(a.repo.key)
                 ? { project_key: a.repo.key, worktree_count: Math.max(0, Math.min(64, Math.floor(a.repo.worktrees))) }
                 : null } : {}),

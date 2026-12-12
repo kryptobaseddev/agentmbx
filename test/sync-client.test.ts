@@ -14,7 +14,7 @@ import { makeLead, storeLead } from "../src/project-ledger.ts";
 import { registerIdentity } from "../src/registry.ts";
 import { LINK_KEY, STATE_KEY, newSyncNonce, postUrl, readLink, syncOnce, syncPopString, type Kv, type SyncLink, type SyncSigner } from "../src/sync-client.ts";
 import { loadSyncSnapshot, policyScope, syncTick } from "../src/sync-daemon.ts";
-import { PATH_FLAG_PREFIX, type AgentInput, type HostInput, type SyncSnapshot } from "../src/sync-projection.ts";
+import { PATH_FLAG_PREFIX, projectSync, type AgentInput, type HostInput, type SyncSnapshot } from "../src/sync-projection.ts";
 
 const KEY = "github.com/example/widget";
 const PASS = "correct horse battery staple";
@@ -655,4 +655,25 @@ test("T640: a {1,3} ack raises the link and the next batch speaks 3 carrying rep
   assert.equal((await post(oldKv, 60_000, 1, 2)).outcome, "acked");
   assert.deepEqual(spoken, [2, 2], "an older cloud keeps receiving contract 2");
   assert.deepEqual(carried, [undefined, undefined], "repo is never sent below contract 3");
+});
+
+test("T788: the sync report carries the real relay pull time and flags stranded mail", (t) => {
+  const n = tempNode(t);
+  n.registerAgent("gone", { role: "developer", cli: "claude" });
+  n.send({ from: "boss", to: ["gone"], subject: "s1", body: "b" });
+  n.store.db.prepare(`INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl,released_at,release_reason)
+    VALUES ('gone','tok',4242,'ps-utc:old','aaaa-bbbb-cccc-dddd','claude','sess-gone-1',?,?,?,?,'released')`)
+    .run(Date.now() - 86_400_000, Date.now() - 3_600_000, 30 * 60_000, Date.now() - 3_600_000);
+  const before = loadSyncSnapshot(n, { contractAllowsProjectPaths: false });
+  assert.equal(before.host.relay_last_pull_at, null);
+  assert.deepEqual(before.agents.find((a) => a.name === "gone")?.issues, ["stranded_mail"]);
+  const pulled = "2026-12-12T10:00:00.000Z";
+  n.store.set("relay.last_pull_at", pulled);
+  const snap = loadSyncSnapshot(n, { contractAllowsProjectPaths: false });
+  assert.equal(snap.host.relay_enrolled, true, "a host that pulls from a relay reports itself enrolled");
+  const projected = projectSync({ ...snap, now: "2026-12-12T10:00:05.000Z", seq: 1, full: true, contract: 1, contractAllowsProjectPaths: false, contractAllowsProjectLeads: false, contractAllowsRepo: false, sentReceipts: [] });
+  assert.equal(projected.ok, true);
+  const report = JSON.parse(projected.ok ? projected.body : "{}") as { host: { relay: unknown }; agents: { upsert: { name: string; issues: string[] }[] } };
+  assert.deepEqual(report.host.relay, { enrolled: true, last_pull_at: pulled });
+  assert.deepEqual(report.agents.upsert.find((a) => a.name === "gone")?.issues, ["stranded_mail"]);
 });
