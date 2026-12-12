@@ -678,6 +678,7 @@ test("T789: after an offline gap the host rebuilds its record instead of re-send
   assert.notEqual(sent[1], sent[0]);
   assert.equal(JSON.parse(sent[1]).full, true);
   assert.ok(audits.includes("sync.rebuilt"));
+});
 
 test("T788: the sync report carries the real relay pull time and flags stranded mail", (t) => {
   const n = tempNode(t);

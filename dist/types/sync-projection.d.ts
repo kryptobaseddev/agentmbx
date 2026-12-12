@@ -54,6 +54,8 @@ export interface AgentInput {
         key: string;
         worktrees: number;
     } | null;
+    /** T788: attention items the console shows red (stranded_mail, phantom_mailbox); unknown values are dropped. */
+    issues?: string[];
 }
 export interface ThreadInput {
     thread_id: string;
@@ -105,6 +107,8 @@ export interface HostInput {
     owner_fp: string | null;
     authority_owner: boolean;
     relay_enrolled: boolean;
+    /** T788: when this host last completed a relay pull (ISO); null when it never has. */
+    relay_last_pull_at?: string | null;
     peers: {
         host_name: string;
         host_key_fp: string;

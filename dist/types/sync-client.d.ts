@@ -83,5 +83,29 @@ export type SyncResult = {
     seq: number;
 };
 export declare function readLink(get: Kv["get"]): SyncLink | null;
+/** The api path a host posts SyncBatch to, when the enrolment names no sync_url (api builds before ADR-0003 §4 was complete). */
+export declare const DEFAULT_SYNC_PATH = "/v1/host/sync";
+/**
+ * The link a cloud enrolment implies. Uses the enrolment's sync_url and contract range when the api sent them;
+ * otherwise the api origin's sync path at contract 1, which the first in-range SyncAck widens (rememberAck).
+ * Never sets project_paths: sending local paths stays a separate local opt-in.
+ */
+export declare function linkFromEnrolment(e: {
+    resources: {
+        api: string;
+    };
+    sync_url?: string;
+    contract?: {
+        min: number;
+        max: number;
+    };
+}): SyncLink | null;
+/**
+ * T787: make sure an enrolled host is linked. Writes sync.link when none is stored, or when the stored one points at
+ * another cloud than the enrolment (a re-login elsewhere); that also clears the sync state, so the new cloud gets a
+ * full snapshot. A link for the same cloud is kept, with whatever contract the acks already widened it to.
+ * Returns true when it wrote a link.
+ */
+export declare function ensureLink(kv: Kv, enrolment: Parameters<typeof linkFromEnrolment>[0] | null): boolean;
 export declare function postUrl(syncUrl: string): string;
 export declare function syncOnce(o: SyncDeps): Promise<SyncResult>;

@@ -319,6 +319,7 @@ test("D046 T786 depth 'any' is only valid on a wake (not deny) record", (t) => {
   assert.match(String(sign(forged)), /capability fields outside a capability record/);
   const badDeny = { ...makeWakePolicy({ agents: ["vida-lead"], hosts: ["alpha"], fromAgents: ["*"], deny: true, ownerPub: owner.publicKey }), depth: "any" } as AnyRecord;
   assert.match(String(sign(badDeny)), /bad wake depth/);
+});
 
 test("T790 an owner-less paired host certified with owner add-device counts as the same owner; revoking the record undoes it", async (t) => {
   const { n, owner, sign, row } = fixture(t);
