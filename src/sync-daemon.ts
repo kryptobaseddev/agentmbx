@@ -12,7 +12,7 @@ import { projectKey } from "./registry.ts";
 import { storedRepoAssociations, repoAssociation } from "./repo-association.ts";
 import { relayFor } from "./relay-client.ts";
 import { relayState } from "./relay-v2.ts";
-import { newSyncNonce, syncOnce, type SyncDeps, type SyncResult, type SyncSigner } from "./sync-client.ts";
+import { ensureLink, newSyncNonce, syncOnce, type SyncDeps, type SyncResult, type SyncSigner } from "./sync-client.ts";
 import { allowStatus } from "./status-sync.ts";
 import { CAPS, PATH_FLAG_PREFIX, PROJECT_KEY_RE, type AgentInput, type HostInput, type LeadInput, type PathInput, type PolicyInput, type ReceiptInput, type SyncSnapshot, type ThreadInput } from "./sync-projection.ts";
 import { notSlot } from "./project-slot.ts";
@@ -268,6 +268,9 @@ function syncSigner(home: string, nowMs: number): SyncSigner | undefined {
 export async function syncTick(node: MbxNode, deps: SyncTickDeps = {}): Promise<SyncResult> {
   const projectKeyOf = deps.projectKeyOf ?? projectKey;
   const now = deps.now ?? Date.now();
+  try {
+    if (ensureLink(node.store, readCloudEnrolment(node.home))) node.store.audit("sync.linked", {});
+  } catch { /* an unreadable enrolment leaves the host unlinked; syncOnce reports that */ }
   return syncOnce({
     signer: syncSigner(node.home, now),
     kv: node.store,

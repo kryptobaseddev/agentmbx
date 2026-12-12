@@ -341,7 +341,7 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
     assert.equal(ok.out.includes(cloud.privateKey), false);
     assert.equal(statSync(join(home, CLOUD_KEY_FILE)).mode & 0o777, 0o600);
     assert.equal(statSync(join(home, CLOUD_ENROLMENT_FILE)).mode & 0o777, 0o600);
-    assert.deepEqual(JSON.parse(readFileSync(join(home, CLOUD_ENROLMENT_FILE), "utf8")), storedEnrolment);
+    assert.deepEqual(JSON.parse(readFileSync(join(home, CLOUD_ENROLMENT_FILE), "utf8")), { ...storedEnrolment, sync_url: "https://sync.example/v1" });
 
     const sshHome = mkdtempSync(join(tmpdir(), "mbx-login-ssh-"));
     const ssh = await cli({ MBX_HOME: sshHome, SSH_CONNECTION: "127.0.0.1 1 127.0.0.1 2" }, ["login", "--base-url", auth.base]);
@@ -351,7 +351,7 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
     assert.equal(ssh.out.includes(TOKEN), false);
     assert.equal(treeHas(sshHome, TOKEN), false);
     assert.equal(treeHas(sshHome, "dropped-sync-secret"), false);
-    assert.deepEqual(JSON.parse(readFileSync(join(sshHome, CLOUD_ENROLMENT_FILE), "utf8")), storedEnrolment);
+    assert.deepEqual(JSON.parse(readFileSync(join(sshHome, CLOUD_ENROLMENT_FILE), "utf8")), { ...storedEnrolment, sync_url: "https://sync.example/v1" });
 
     const enrols = hits.filter((hit) => hit.url === ENROL_PATH);
     assert.equal(hits.filter((hit) => hit.url === ENROL_CHALLENGE_PATH).length, 2);

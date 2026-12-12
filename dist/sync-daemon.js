@@ -11,7 +11,7 @@ import { projectKey } from "./registry.js";
 import { storedRepoAssociations, repoAssociation } from "./repo-association.js";
 import { relayFor } from "./relay-client.js";
 import { relayState } from "./relay-v2.js";
-import { newSyncNonce, syncOnce } from "./sync-client.js";
+import { ensureLink, newSyncNonce, syncOnce } from "./sync-client.js";
 import { allowStatus } from "./status-sync.js";
 import { CAPS, PATH_FLAG_PREFIX, PROJECT_KEY_RE } from "./sync-projection.js";
 import { notSlot } from "./project-slot.js";
@@ -284,6 +284,11 @@ function syncSigner(home, nowMs) {
 export async function syncTick(node, deps = {}) {
     const projectKeyOf = deps.projectKeyOf ?? projectKey;
     const now = deps.now ?? Date.now();
+    try {
+        if (ensureLink(node.store, readCloudEnrolment(node.home)))
+            node.store.audit("sync.linked", {});
+    }
+    catch { /* an unreadable enrolment leaves the host unlinked; syncOnce reports that */ }
     return syncOnce({
         signer: syncSigner(node.home, now),
         kv: node.store,

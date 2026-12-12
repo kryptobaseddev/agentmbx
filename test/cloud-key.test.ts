@@ -10,10 +10,12 @@ import { join } from "node:path";
 import {
   CLOUD_ENROLMENT_FILE, CLOUD_KEY_FILE, CLOUD_POP_PREFIX,
   ENROL_CHALLENGE_PATH, ENROL_PATH, REVOKE_SESSION_PATH,
-  cloudCertificate, cloudPopMessage, exchangeDeviceSession, loadOrCreateCloudKey,
+  cloudCertificate, cloudPopMessage, exchangeDeviceSession, loadOrCreateCloudKey, readCloudEnrolment,
   type CloudExchangeIO, type CloudPostResult, type HostEnrolment,
 } from "../src/cloud-key.ts";
 import { canonical, fingerprint, generateKeyPair, signData, verifyData, type KeyPair } from "../src/crypto.ts";
+import { MbxNode } from "../src/node.ts";
+import { LINK_KEY, STATE_KEY, ensureLink, readLink } from "../src/sync-client.ts";
 
 const TOKEN = "mbx-login-token-do-not-store";
 const BEARER = "mbx-bearer-do-not-store";
@@ -145,7 +147,7 @@ test("certificate verifies under the host key and the proof under the cloud key"
   assert.equal(verifyData(cloud.publicKey, message, signData(cloud.privateKey, message)), true);
 });
 
-test("exchange stores the allowlist only, revokes, and reuses the cloud key", async () => {
+test("exchange stores the allowlist (plus the ADR-0003 sync_url) only, revokes, and reuses the cloud key", async () => {
   const home = homeDir();
   const atRevoke: (string | null)[] = [];
   const enrolmentPath = join(home, CLOUD_ENROLMENT_FILE);
@@ -176,7 +178,7 @@ test("exchange stores the allowlist only, revokes, and reuses the cloud key", as
     assert.equal(text.includes(cloud.privateKey), false);
     assert.equal(mode(join(home, CLOUD_KEY_FILE)), 0o600);
     assert.equal(mode(join(home, CLOUD_ENROLMENT_FILE)), 0o600);
-    assert.deepEqual(JSON.parse(readFileSync(join(home, CLOUD_ENROLMENT_FILE), "utf8")), ENROLMENT);
+    assert.deepEqual(JSON.parse(readFileSync(join(home, CLOUD_ENROLMENT_FILE), "utf8")), { ...ENROLMENT, sync_url: "https://sync.example/v1" }, "ADR-0003 sync_url is kept; unknown fields are dropped");
     assert.equal(treeHas(home, TOKEN), false);
     assert.equal(treeHas(home, "access_token"), false);
     assert.equal(treeHas(home, "refresh_token"), false);
@@ -223,7 +225,7 @@ test("exchange stores the allowlist only, revokes, and reuses the cloud key", as
       assert.equal(hit.raw, "{}");
     }
     assert.ok(server.hits.findIndex((hit) => hit.url === ENROL_PATH) < server.hits.findIndex((hit) => hit.url === REVOKE_SESSION_PATH));
-    assert.deepEqual(atRevoke, [null, JSON.stringify(ENROLMENT) + "\n"]);
+    assert.deepEqual(atRevoke, [null, JSON.stringify({ ...ENROLMENT, sync_url: "https://sync.example/v1" }) + "\n"]);
   } finally { await server.close(); }
 });
 
@@ -400,3 +402,54 @@ test("a sign-in URL with a query does not receive the device token", async () =>
   assert.equal(outcome.ok, false);
   assert.deepEqual(calls, []);
 });
+
+// T787 (T388 Phase 0, council run 20261211T211733Z-ea7fda88, owner decision D047). ADR-0003 says HostEnrolment
+// carries sync_url and the contract range; syncOnce reads them from sync.link. Login keeps them in the enrolment
+// and the sync tick turns the enrolment into a link, so an enrolled host is never left "unlinked".
+test("T787: a host that completes login is linked for cloud sync", async () => {
+  const home = homeDir();
+  const server = await serve((hit) => {
+    if (hit.url === ENROL_PATH && hit.authorization === `Bearer ${TOKEN}`) {
+      return { status: 200, json: { ...ENROLMENT, sync_url: "wss://sync.example/v1/host/sync", contract: { min: 1, max: 3 } } };
+    }
+    return happyRoute(hit);
+  });
+  try {
+    const outcome = await exchangeDeviceSession({
+      home, hostKey: generateKeyPair(), hostName: "macbook", audience: server.base, deviceToken: TOKEN,
+    }, ioFor([]));
+    assert.equal(outcome.ok, true);
+    const node = new MbxNode(home, { host: "macbook" });
+    try {
+      assert.equal(ensureLink(node.store, readCloudEnrolment(home)), true);
+      const link = readLink(node.store.get.bind(node.store));
+      assert.equal(link?.sync_url, "wss://sync.example/v1/host/sync");
+      assert.deepEqual(link?.contract, { min: 1, max: 3 });
+      assert.equal(link?.project_paths, undefined, "linking never opts in to sending local paths");
+      assert.equal(ensureLink(node.store, readCloudEnrolment(home)), false, "a second tick keeps the link");
+    } finally { node.close(); }
+  } finally { await server.close(); }
+});
+
+test("T787: an enrolment from an older api (no sync_url) links to the api origin at contract 1", () => {
+  const kv = memKv();
+  assert.equal(ensureLink(kv, ENROLMENT), true);
+  assert.deepEqual(readLink(kv.get), { v: 1, sync_url: "http://127.0.0.1/v1/host/sync", contract: { min: 1, max: 1 } });
+  assert.equal(ensureLink(kv, null), false);
+});
+
+test("T787: a re-login to another cloud replaces the link and resets sync state; the same cloud keeps a widened link", () => {
+  const kv = memKv();
+  kv.set(LINK_KEY, JSON.stringify({ v: 1, sync_url: "https://127.0.0.1/v1/host/sync", contract: { min: 1, max: 3 }, project_leads: true }));
+  kv.set(STATE_KEY, JSON.stringify({ ack_seq: 9 }));
+  assert.equal(ensureLink(kv, { ...ENROLMENT, resources: { ...ENROLMENT.resources, api: "https://127.0.0.1/api" } }), false);
+  assert.deepEqual(readLink(kv.get)?.contract, { min: 1, max: 3 });
+  assert.equal(ensureLink(kv, { ...ENROLMENT, sync_url: "wss://other.example/v1/host/sync" }), true);
+  assert.equal(readLink(kv.get)?.sync_url, "wss://other.example/v1/host/sync");
+  assert.equal(kv.get(STATE_KEY), "");
+});
+
+function memKv(): { get(k: string): string | undefined; set(k: string, v: string): void } {
+  const m = new Map<string, string>();
+  return { get: (k) => m.get(k), set: (k, v) => { m.set(k, v); } };
+}
