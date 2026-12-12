@@ -37,6 +37,14 @@ export interface PathInput { project_key: string; absolute: string; home: string
 /** Allowlisted lead row. The absolute project path and the owner signature stay on the host. */
 export interface LeadInput { project_key: string; agent: string; host: string; exp: string; id: string }
 
+/** T788: the agent issues the cloud contract knows (agentmbx-cloud AGENT_ISSUES). */
+const AGENT_ISSUES = new Set(["stranded_mail", "phantom_mailbox", "pending_identity", "holder_unresponsive", "version_skew"]);
+
+function isoOrNull(v: string | null | undefined): string | null {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(v)) return null;
+  return Number.isNaN(Date.parse(v)) ? null : v;
+}
+
 export interface AgentInput {
   name: string;
   role: string | null;
@@ -49,6 +57,8 @@ export interface AgentInput {
   last_seen_at: string | null;
   /** T640: the agent's primary repository association. Never a path, a raw URL, a branch or a credential. */
   repo: { key: string; worktrees: number } | null;
+  /** T788: attention items the console shows red (stranded_mail, phantom_mailbox); unknown values are dropped. */
+  issues?: string[];
 }
 
 export interface ThreadInput {
@@ -98,6 +108,8 @@ export interface HostInput {
   owner_fp: string | null;
   authority_owner: boolean;
   relay_enrolled: boolean;
+  /** T788: when this host last completed a relay pull (ISO); null when it never has. */
+  relay_last_pull_at?: string | null;
   peers: { host_name: string; host_key_fp: string; last_seen_at: string | null }[];
   findings: DoctorFinding[];
 }
@@ -260,7 +272,7 @@ export function projectSync(input: SyncSnapshot): Projection {
     break_glass: null,
     provisional_actions: [],
     confirm_methods: [],
-    relay: { enrolled: input.host.relay_enrolled, last_pull_at: null },
+    relay: { enrolled: input.host.relay_enrolled, last_pull_at: isoOrNull(input.host.relay_last_pull_at) },
     peers: input.host.peers.filter((p) => NAME_RE.test(p.host_name) && FP_RE.test(p.host_key_fp)).slice(0, CAPS.peers).map((p) => ({
       host_name: p.host_name, host_key_fp: p.host_key_fp, last_seen_at: p.last_seen_at,
     })),
@@ -281,7 +293,7 @@ export function projectSync(input: SyncSnapshot): Projection {
     holder: a.holder && CLIS.has(a.holder.cli) ? { cli: a.holder.cli, since: a.holder.since } : a.holder ? { cli: "unknown", since: a.holder.since } : null,
     last_seen_at: a.last_seen_at,
     forwarding_to: null,
-    issues: [],
+    issues: [...new Set((a.issues ?? []).filter((x) => AGENT_ISSUES.has(x)))].slice(0, 8),
     ...(input.contractAllowsRepo ? { repo: a.repo && PROJECT_KEY_RE.test(a.repo.key)
       ? { project_key: a.repo.key, worktree_count: Math.max(0, Math.min(64, Math.floor(a.repo.worktrees))) }
       : null } : {}),

@@ -23,6 +23,8 @@ export const RELAY_AFTER_ATTEMPTS = 2;
 /** Sender-side grace after the relay's retention before an unconfirmed relay delivery is reported (spec §3). */
 export const RELAY_DEADLINE_GRACE_MS = 24 * 3_600_000;
 const PAGES_PER_TICK = 20;
+/** T788: kv key holding when this host last completed a relay pull (ISO), reported to the cloud as relay.last_pull_at. */
+export const RELAY_LAST_PULL_KEY = "relay.last_pull_at";
 export function relayState(node, relay) {
     try {
         return JSON.parse(node.store.get(`relay-state:${relay}`) ?? "null");
@@ -682,6 +684,7 @@ export async function relayReceive(node, s) {
         }
         if (r.status !== 200)
             return accepted;
+        node.store.set(RELAY_LAST_PULL_KEY, new Date().toISOString());
         const body = r.json;
         if (body.epoch !== pos.epoch) {
             relayEpochChanged(node, s.relay, body.epoch, "epoch");

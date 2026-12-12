@@ -51,6 +51,9 @@ export interface RelayState {
   /** Expiry of this host's v2 enc-key ad at the relay; null when the relay is too old to store one. */
   enc_ad_exp?: string | null;
 }
+/** T788: kv key holding when this host last completed a relay pull (ISO), reported to the cloud as relay.last_pull_at. */
+export const RELAY_LAST_PULL_KEY = "relay.last_pull_at";
+
 export function relayState(node: MbxNode, relay: string): RelayState | null {
   try { return JSON.parse(node.store.get(`relay-state:${relay}`) ?? "null") as RelayState | null; } catch { return null; }
 }
@@ -618,6 +621,7 @@ export async function relayReceive(node: MbxNode, s: RelaySession): Promise<numb
     const r = await call(s, node, "GET", `/v2/relay/items?after=${pos.through}&limit=${s.info.limits.max_pull}&epoch=${encodeURIComponent(pos.epoch)}`);
     if (r.status === 409 && typeof r.json.epoch === "string") { relayEpochChanged(node, s.relay, r.json.epoch, "epoch"); continue; }
     if (r.status !== 200) return accepted;
+    node.store.set(RELAY_LAST_PULL_KEY, new Date().toISOString());
     const body = r.json as { epoch: string; head_seq: number; items: { seq: number; kind: string; item_id: string; sender_pubkey: string; wire_b64: string }[]; last_seq: number; more: boolean };
     if (body.epoch !== pos.epoch) { relayEpochChanged(node, s.relay, body.epoch, "epoch"); continue; }
     if (typeof body.head_seq === "number" && body.head_seq < pos.through) { relayEpochChanged(node, s.relay, body.epoch, "rewind"); continue; }

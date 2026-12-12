@@ -4,7 +4,7 @@
 import { canonical, signData } from "./crypto.js";
 import { encFromRelayAnswer, signEncAd } from "./enc-ad.js";
 import { sealEnvelope } from "./envelope.js";
-import { relayEncVerdict } from "./relay-v2.js";
+import { RELAY_LAST_PULL_KEY, relayEncVerdict } from "./relay-v2.js";
 /** Where the daemon learns the relay address: MBX_RELAY_URL wins, then config.json's relay field. */
 export const relayFor = (node) => process.env.MBX_RELAY_URL ?? node.config.relay ?? null;
 const hop = (node, method, path, body) => {
@@ -103,6 +103,7 @@ export async function relayPull(node, relay, f = fetch) {
     const r = await f(url(relay, `${path}?after=${after}`), { headers: hop(node, "GET", path, ""), signal: AbortSignal.timeout(10_000) }).catch(() => null);
     if (!r || !r.ok)
         return 0;
+    node.store.set(RELAY_LAST_PULL_KEY, new Date().toISOString());
     const { items, cursor } = await r.json();
     let received = 0;
     for (const item of items) {
