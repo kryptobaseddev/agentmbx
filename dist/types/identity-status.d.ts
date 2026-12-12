@@ -49,5 +49,11 @@ export declare function listIdentityStatus(home: string, options?: {
     project?: string | undefined;
     identities: IdentityStatus[];
 };
+/**
+ * T779: the name to suggest when registering. The <project>-<role> shape is advice, not a rule (only auto-generated and
+ * reserved names are refused). When two or more of the project's identities share a prefix (axiom-lead, axiom-qa), that
+ * prefix wins over the directory name (axiom-app); otherwise the directory name, else the bare placeholder.
+ */
+export declare function suggestedIdentityName(project: string | null | undefined, names?: readonly string[]): string;
 /** Unbound session-start text (T328). Claimable rows for this directory only: name, role, last activity, unread. */
 export declare function formatUnboundStart(home: string, project: string | null | undefined): string;
