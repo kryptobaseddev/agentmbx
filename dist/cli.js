@@ -39,7 +39,7 @@ import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxN
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
-import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
+import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { explainWake, formatWakeExplanation } from "./wake-explain.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
@@ -171,7 +171,8 @@ Retention (default off: nothing is deleted until you set it)
 
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
   agentmbx owner init [--backend keychain|file]   agentmbx owner show
-  agentmbx owner add-device <paired-host>        certify a paired machine as yours: it then takes the policies you sign
+  agentmbx owner add-device <paired-host>        certify a paired machine as yours for a year: it then takes the policies you sign (re-run to renew or after a key change)
+  agentmbx owner revoke-device <host>            take that certification back on every paired host
   agentmbx owner grant <agent> [--session <fingerprint>] [--caps ${CAPS.join(",")}] [--ttl 12h]
   agentmbx owner revoke <grant-id>
   agentmbx owner clear|attest --cli <provider> --session <id> --project <dir> --reason "…" [--ttl 15m]
@@ -1914,14 +1915,33 @@ async function owner(node, pos, str, o) {
         const host = pos[1] ?? die("owner add-device <paired-host>");
         const peer = node.approvedPeer(host) ?? die(`${host} is not paired with this host (pair first: agentmbx pair)`);
         const ownerPub = node.ownerPub ?? die("no owner key on this machine: run this where your owner key is ('agentmbx owner show')");
-        const rec = makeDevice(host, peer.pubkey, ownerPub);
+        // T790 v2: re-running this renews the certificate (next seq); a changed host key is recorded as a rotation.
+        const previous = latestDevice(node.store.db, peer.pubkey, fingerprint(ownerPub))
+            ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub));
+        const rec = makeDevice(host, peer.pubkey, ownerPub, new Date(), { previous });
         const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
         const err = issueSigned(node.store.db, { rec, sig }, node.host);
         if (err)
             die(err);
         const [r] = await pushPolicy(node, [{ rec, sig }]);
         node.store.audit("owner.add_device", { host, key: fingerprint(peer.pubkey), device: rec.id });
-        return console.log(`${host} is now one of your machines: it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`}`);
+        return console.log(`${host} is now one of your machines until ${rec.exp.slice(0, 10)} (certificate ${rec.seq}): it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`} Renew before then with the same command.`);
+    }
+    if (sub === "revoke-device") {
+        // T790: take a machine back: every certificate of that device up to the newest one stops counting
+        const host = pos[1] ?? die("owner revoke-device <host>");
+        const ownerPub = node.ownerPub ?? die("no owner key on this machine: run this where your owner key is ('agentmbx owner show')");
+        const peer = node.approvedPeer(host);
+        const current = (peer ? latestDevice(node.store.db, peer.pubkey, fingerprint(ownerPub)) : null) ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub))
+            ?? die(`no device certificate for ${host} signed by this owner key`);
+        const rec = makeDeviceRevocation(current, ownerPub);
+        const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
+        const err = issueSigned(node.store.db, { rec, sig }, node.host);
+        if (err)
+            die(err);
+        const results = await pushPolicy(node, [{ rec, sig }]);
+        node.store.audit("owner.revoke_device", { host, device: rec.device_id, seq_le: rec.seq_le });
+        return console.log(`${host} (device ${rec.device_id}) is no longer certified as yours. Pushed to ${results.filter((x) => x.ok).length} of ${results.length} paired host(s); the rest pick it up on their next pull.`);
     }
     if (sub === "init") {
         const b = str("backend");

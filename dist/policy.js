@@ -24,6 +24,13 @@ export function sameOwnerWakeRate(env = process.env) {
     return r && !badRate(r) ? r : DEFAULT_SAME_OWNER_WAKE_RATE;
 }
 export const INBOX_READ_MODES = ["metadata", "full"];
+export const DEVICE_MAX_DAYS = 400;
+export const DEVICE_DEFAULT_DAYS = 365;
+/** The stable id of a certified device: the fingerprint of the first host key the owner certified for it. */
+export function deviceId(r) {
+    return fingerprint(r.v === 2 && r.prev_keys.length ? r.prev_keys[0] : r.host_pub);
+}
+const DEVREV_PREFIX = "devrev:";
 export function parseTtl(s) {
     const m = /^(\d+)\s*(m|h|d)$/.exec(s.trim());
     if (!m)
@@ -120,15 +127,104 @@ export function makeInboxReadGrant(o) {
 export function makeRevocation(target, ownerPub, now = new Date()) {
     return { v: 1, type: "revocation", id: ulid(now.getTime()), target, ...(target === "*" ? { all: true } : {}), iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
 }
-export function makeDevice(host, hostPub, ownerPub, now = new Date()) {
-    return { v: 1, type: "device", id: ulid(now.getTime()), host, host_pub: hostPub, iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
+/** A v2 device certificate. `previous` is the newest certificate this owner issued for the same device, if any:
+ *  the new one takes the next seq, and a changed host key moves the old key into prev_keys (a rotation). */
+export function makeDevice(host, hostPub, ownerPub, now = new Date(), o = {}) {
+    const days = Math.min(DEVICE_MAX_DAYS, Math.max(1, Math.floor(o.days ?? DEVICE_DEFAULT_DAYS)));
+    const prev = o.previous ?? null;
+    const prevKeys = prev ? [...(prev.v === 2 ? prev.prev_keys : []), ...(prev.host_pub !== hostPub ? [prev.host_pub] : [])].filter((k) => k !== hostPub).slice(-8) : [];
+    return { v: 2, type: "device", id: ulid(now.getTime()), host, host_pub: hostPub, iat: now.toISOString(), owner_fp: fingerprint(ownerPub),
+        seq: prev ? (prev.v === 2 ? prev.seq : 0) + 1 : 1, prev_keys: prevKeys, exp: new Date(now.getTime() + days * 86_400_000).toISOString() };
+}
+export function makeDeviceRevocation(rec, ownerPub, now = new Date()) {
+    return { v: 1, type: "device-revocation", id: ulid(now.getTime()), device_id: deviceId(rec), seq_le: rec.v === 2 ? rec.seq : 0, iat: now.toISOString(), owner_fp: fingerprint(ownerPub) };
+}
+/** A device record's shape is sound: v1, or v2 with a positive seq, at most 8 earlier keys and an expiry within 400 days. */
+export function validDevice(r) {
+    if (r?.type !== "device" || typeof r.host !== "string" || typeof r.host_pub !== "string" || typeof r.id !== "string" || typeof r.owner_fp !== "string")
+        return false;
+    if (typeof r.iat !== "string" || !Number.isFinite(Date.parse(r.iat)))
+        return false;
+    if (r.v === 1)
+        return true;
+    if (r.v !== 2)
+        return false;
+    if (!Number.isSafeInteger(r.seq) || r.seq < 1 || !Array.isArray(r.prev_keys) || r.prev_keys.length > 8 || r.prev_keys.some((k) => typeof k !== "string" || k === r.host_pub))
+        return false;
+    const exp = Date.parse(r.exp);
+    return Number.isFinite(exp) && exp > Date.parse(r.iat) && exp - Date.parse(r.iat) <= DEVICE_MAX_DAYS * 86_400_000;
+}
+/** The newest stored certificate this owner signed for a device labelled `host` (used when its key changed before re-pairing). */
+export function latestDeviceByHost(db, host, ownerFp) {
+    let best = null;
+    for (const row of db.prepare("SELECT record FROM devices").all()) {
+        let r;
+        try {
+            r = JSON.parse(row.record);
+        }
+        catch {
+            continue;
+        }
+        if (!validDevice(r) || r.owner_fp !== ownerFp || r.host !== host)
+            continue;
+        if (!best || (r.v === 2 ? r.seq : 0) > (best.v === 2 ? best.seq : 0))
+            best = r;
+    }
+    return best;
+}
+/** T790: the newest v2 certificate per device that expires within `withinDays` (and has not yet expired), for doctor. */
+export function expiringDevices(db, now = Date.now(), withinDays = 30) {
+    const newest = new Map();
+    let any = false;
+    for (const row of db.prepare("SELECT record FROM devices").all()) {
+        let r;
+        try {
+            r = JSON.parse(row.record);
+        }
+        catch {
+            continue;
+        }
+        if (!validDevice(r) || r.v !== 2)
+            continue;
+        any = true;
+        const k = `${r.owner_fp}|${deviceId(r)}`, have = newest.get(k);
+        if (!have || r.seq > have.seq)
+            newest.set(k, r);
+    }
+    if (!any)
+        return [];
+    return [...newest.values()].filter((r) => { const e = Date.parse(r.exp); return e > now && e - now <= withinDays * 86_400_000; })
+        .map((r) => ({ host: r.host, device_id: deviceId(r), exp: r.exp }));
+}
+/** The newest stored certificate this owner signed for the device `hostPub` belongs to (by current or earlier key). */
+export function latestDevice(db, hostPub, ownerFp) {
+    let best = null;
+    for (const row of db.prepare("SELECT record FROM devices").all()) {
+        let r;
+        try {
+            r = JSON.parse(row.record);
+        }
+        catch {
+            continue;
+        }
+        if (!validDevice(r) || r.owner_fp !== ownerFp)
+            continue;
+        if (r.host_pub !== hostPub && !(r.v === 2 && r.prev_keys.includes(hostPub)))
+            continue;
+        const seq = (x) => x.v === 2 ? x.seq : 0;
+        if (!best || seq(r) > seq(best))
+            best = r;
+    }
+    return best;
 }
 const dur = (ms) => ms >= 48 * H ? `${Math.round(ms / (24 * H))} days` : ms >= H ? `${Math.round(ms / H)} h` : `${Math.round(ms / 60_000)} min`;
 const list = (xs) => xs.map((x) => (x === "*" ? "any" : x)).join(", ");
 /** One human line: what the owner is approving. Shown before signing and in `policy list`. */
 export function policySummary(r) {
     if (r.type === "device")
-        return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines`;
+        return `Approve device ${r.host} (host key ${fingerprint(r.host_pub)}) as one of your machines${r.v === 2 ? ` until ${r.exp.slice(0, 10)} (certificate ${r.seq}${r.prev_keys.length ? `, replaces key ${fingerprint(r.prev_keys[r.prev_keys.length - 1])}` : ""})` : ""}`;
+    if (r.type === "device-revocation")
+        return `Revoke device ${r.device_id} (certificates up to ${r.seq_le})`;
     if (r.type === "revocation")
         return r.target === "*" ? "Revoke ALL AgentMBX policies (kill switch)" : `Revoke AgentMBX policy ${r.target}`;
     if (r.cap === "inbox-read")
@@ -199,6 +295,57 @@ function checkRecord(r) {
 export function ownerKeys(db) {
     return db.prepare("SELECT pub FROM principals WHERE role='owner'").all().map((r) => r.pub);
 }
+/**
+ * T790: the owner certified the machine holding `hostPub` as one of theirs: a `device` record signed by one of `owners`
+ * for exactly this host key and not revoked. A v2 certificate must be unexpired and the newest (highest seq) for its
+ * device, so a rotated-out key stops counting, and no `device-revocation` may cover its seq. A v1 record counts as seq 0.
+ * Records also die to a policy revocation naming them, or a revoke-all at or after them. `host` is a label only.
+ * This is how a paired host with no pairing-time owner key (grok-box, hel1) still proves it shares this host's owner.
+ */
+export function certifiedDevice(db, _host, hostPub, owners, now = Date.now()) {
+    const byFp = new Map(owners.map((k) => [fingerprint(k), k]));
+    const verified = [];
+    for (const row of db.prepare("SELECT record, sig FROM devices").all()) {
+        let rec;
+        try {
+            rec = JSON.parse(row.record);
+        }
+        catch {
+            continue;
+        }
+        if (!validDevice(rec))
+            continue;
+        const key = byFp.get(rec.owner_fp);
+        if (key && verifySigned({ rec, sig: row.sig }, key))
+            verified.push(rec);
+    }
+    const seq = (r) => r.v === 2 ? r.seq : 0;
+    for (const rec of verified) {
+        if (rec.host_pub !== hostPub)
+            continue;
+        if (rec.v === 2 && Date.parse(rec.exp) <= now)
+            continue;
+        const id = deviceId(rec);
+        if (verified.some((o) => o.owner_fp === rec.owner_fp && deviceId(o) === id && seq(o) > seq(rec)))
+            continue;
+        const revs = db.prepare("SELECT target, iat, record FROM policy_revocations WHERE owner_fp=? AND (target='*' OR target=? OR target=?)")
+            .all(rec.owner_fp, rec.id, DEVREV_PREFIX + id);
+        if (revs.some((v) => {
+            if (v.target.startsWith(DEVREV_PREFIX)) {
+                try {
+                    return seq(rec) <= JSON.parse(v.record).seq_le;
+                }
+                catch {
+                    return false;
+                }
+            }
+            return v.target === rec.id || Date.parse(v.iat) >= Date.parse(rec.iat);
+        }))
+            continue;
+        return { id: rec.id, owner_fp: rec.owner_fp, exp: rec.v === 2 ? rec.exp : null };
+    }
+    return null;
+}
 function validRevocation(r) {
     return r?.type === "revocation" && r.v === 1 && typeof r.id === "string" && !!r.id.trim()
         && typeof r.target === "string" && !!r.target.trim() && typeof r.owner_fp === "string"
@@ -240,6 +387,24 @@ export function acceptSigned(db, s, host, o = {}) {
     if (s?.rec?.type === "device")
         return acceptDevice(db, s, host, o);
     const now = new Date().toISOString();
+    if (s?.rec?.type === "device-revocation") {
+        // Like a policy revocation: it only takes trust away, so it is kept from any owner key this host knows.
+        const r = s.rec;
+        const key = db.prepare("SELECT pub FROM principals").all().map((x) => x.pub).find((k) => fingerprint(k) === r.owner_fp);
+        if (!key)
+            return "not signed by an owner key this host knows";
+        if (!verifySigned(s, key))
+            return "bad owner signature";
+        if (r.v !== 1 || typeof r.id !== "string" || !r.id || typeof r.device_id !== "string" || !r.device_id || !Number.isSafeInteger(r.seq_le) || r.seq_le < 0
+            || typeof r.iat !== "string" || !Number.isFinite(Date.parse(r.iat)))
+            return "bad device revocation";
+        return policyWrite(db, () => {
+            db.prepare("INSERT OR IGNORE INTO policy_revocations (id,target,iat,record,sig,received_at,owner_fp) VALUES (?,?,?,?,?,?,?)")
+                .run(r.id, DEVREV_PREFIX + r.device_id, r.iat, JSON.stringify(r), s.sig, now, r.owner_fp);
+            db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)").run(now, "device.revoked", JSON.stringify({ device: r.device_id, seq_le: r.seq_le, owner: r.owner_fp }));
+            return null;
+        });
+    }
     if (s?.rec?.type === "revocation") {
         // Revocations only take authority away, and only from their own signer's policies, so they're kept from any owner
         // key this host knows (even one it hasn't adopted yet): a kill switch seen before the device record still counts.
@@ -294,7 +459,7 @@ export function acceptSigned(db, s, host, o = {}) {
  */
 function acceptDevice(db, s, host, o) {
     const r = s.rec;
-    if (r?.v !== 1 || typeof r.host !== "string" || typeof r.host_pub !== "string" || typeof r.id !== "string")
+    if (!validDevice(r))
         return "not a device record";
     const known = db.prepare("SELECT pub, role, via FROM principals").all().find((p) => fingerprint(p.pub) === r.owner_fp);
     // (the principal keeps its `peer` link: unpairing the machine it was learned from removes this trust again)

@@ -53,6 +53,8 @@ export declare function kimiHookEvidence(node: MbxNode, kimiHome?: string, now?:
 /** T639 (owner decision D045): non-expiring yolo grants cannot be created anymore, but records made
  *  before the rule may still be stored. Report them with the re-sign command; never revoke here. */
 export declare function nonExpiringYoloPolicies(node: MbxNode): Check[];
+/** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
+export declare function deviceExpiryChecks(node: MbxNode, now?: number): Check[];
 /** Mailboxes with unhandled mail no live session will see (T211). Read-only; never claims, forwards or prunes.
  *  Phantom mailboxes (S2) get their own line and the `doctor --fix` hint. */
 export declare function strandedMail(node: MbxNode): Check[];
