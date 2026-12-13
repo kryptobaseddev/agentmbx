@@ -30,6 +30,11 @@ export interface Config {
         message_threshold?: number;
         window_minutes?: number;
     };
+    /** Nexus host grant for one relay project (relay-grant.ts, T796): the grant file the daemon re-reads, and the relay base URL it may be sent to. */
+    relay_grant?: {
+        file?: string;
+        relay?: string;
+    };
 }
 /** One resolved recipient of a send (T205): a local mailbox (`name`), a paired host (`host`, with `name` when addressed).
  *  `lead` marks a target the `lead`/`role:lead` tokens resolved to (T491), so send-time receipts can queue it

@@ -161,6 +161,13 @@ sees plaintext bodies — envelopes are sealed for the recipient before they lea
    serves exactly that key; a mismatch changes nothing and exits 1. Without `--key` the command pins the key the relay
    serves now and prints its fingerprint for you to compare. If the relay's key later changes, relay use stops and
    `agentmbx doctor` says so until you confirm the new key with `relay set <url> --key <new fingerprint>`.
+   **Grant-only relay projects (Nexus).** A project that admits hosts by Nexus grant (and has no host list) refuses a daemon that
+   only enrols. Give the daemon the host's grant_v1 and bind it to that one project: `agentmbx relay grant set <file> --relay https://<relay-host>/p/<project>`,
+   where <file> holds the grant (the compact JWS, or the JSON Nexus returns) and is rewritten as grants are refreshed (they last up to 24 h; CLEO's
+   enrolment writes them). The daemon re-reads the file on every relay pass, sends it as `x-mbx-grant` to that relay origin and project only (plain http
+   only to loopback), and never logs it. The grant must name this daemon's host key and project (and host name, if it carries one): `agentmbx relay grant status`
+   and `agentmbx doctor` show its validity dates and, when it would be refused, why and what to do. Env alternatives: `MBX_RELAY_GRANT_FILE`,
+   `MBX_RELAY_GRANT` (a fixed value nothing refreshes), each with `MBX_RELAY_GRANT_RELAY`.
 3. That's it: mail to unreachable peers flows through the relay and is pulled by the peer; `agentmbx doctor`
    reports the pinned relay key, enrolment, why relay mail waits (a refused enrolment, a peer without a valid
    encryption key ad) and how many messages are queued. A relay problem never drops queued mail silently: the sender is alerted.
