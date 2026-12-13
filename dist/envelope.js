@@ -10,6 +10,74 @@ export const MAX_SUBJECT = 200, MAX_RECIPIENTS = 100, MAX_REFS = 100, MAX_FIELD 
 /** A sealed body on the wire: base64 of the MAX_BODY plaintext plus the 16-byte AEAD tag. */
 export const MAX_SEALED_BODY = 4 * Math.ceil((MAX_BODY + 16) / 3);
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
+/** How the sending host vouches for the claimed sender (R9). "leased": a local identity lease held on the sending host.
+ *  "unverified": no lease. "cloud-delegated": a Cleo Nexus cloud identity (<label>@nexus-<org>) sent through Nexus under a
+ *  host grant. Receivers treat cloud-delegated exactly like "unverified" for authority and wake purposes: it is never the
+ *  same owner and never stands in for a lease; only an explicit owner policy, wake policy or signed grant admits it (D5/R9). */
+export const SENDER_VERIFICATIONS = ["unverified", "leased", "cloud-delegated"];
+export const MAX_METADATA_BYTES = 4096, MAX_METADATA_DEPTH = 4, MAX_METADATA_KEYS = 64;
+/** Null when x is valid envelope metadata: a plain JSON object (not null or an array) of JSON-safe values only (string, finite
+ *  number, boolean, null, arrays, plain objects), nesting depth <= MAX_METADATA_DEPTH (the top object is depth 1), at most
+ *  MAX_METADATA_KEYS keys in total across every nested object, and canonical JSON of at most MAX_METADATA_BYTES UTF-8 bytes. */
+export function checkMetadata(x) {
+    const plain = (v) => {
+        if (!v || typeof v !== "object" || Array.isArray(v))
+            return false;
+        const proto = Object.getPrototypeOf(v);
+        return proto === Object.prototype || proto === null;
+    };
+    if (!plain(x))
+        return "bad metadata: must be a plain JSON object";
+    let keys = 0;
+    const walk = (v, depth) => {
+        if (v === null || typeof v === "string" || typeof v === "boolean")
+            return null;
+        if (typeof v === "number")
+            return Number.isFinite(v) ? null : "bad metadata: non-finite number";
+        if (Array.isArray(v)) {
+            if (depth > MAX_METADATA_DEPTH)
+                return "bad metadata: nested deeper than " + MAX_METADATA_DEPTH;
+            for (let i = 0; i < v.length; i++) {
+                if (!(i in v))
+                    return "bad metadata: sparse array";
+                const bad = walk(v[i], depth + 1);
+                if (bad)
+                    return bad;
+            }
+            return null;
+        }
+        if (plain(v)) {
+            if (depth > MAX_METADATA_DEPTH)
+                return "bad metadata: nested deeper than " + MAX_METADATA_DEPTH;
+            if (Object.getOwnPropertySymbols(v).length)
+                return "bad metadata: symbol keys";
+            for (const k of Object.keys(v)) {
+                if (++keys > MAX_METADATA_KEYS)
+                    return "bad metadata: more than " + MAX_METADATA_KEYS + " keys";
+                if (k === "__proto__")
+                    return "bad metadata: reserved key";
+                const bad = walk(v[k], depth + 1);
+                if (bad)
+                    return bad;
+            }
+            return null;
+        }
+        return "bad metadata: values must be JSON (no functions, undefined, bigint or symbols)";
+    };
+    const bad = walk(x, 1);
+    if (bad)
+        return bad;
+    let bytes;
+    try {
+        bytes = Buffer.byteLength(canonical(x));
+    }
+    catch {
+        return "bad metadata: not canonical JSON";
+    }
+    if (bytes > MAX_METADATA_BYTES)
+        return "bad metadata: over " + MAX_METADATA_BYTES + " bytes";
+    return null;
+}
 /** How long outside content a session read keeps that session's own sends external, counted from the root exposure (T104, T344). */
 export const EXTERNAL_TAINT_MS = 3_600_000;
 /** Instants as `Date.prototype.toISOString` writes them (years 0000-9999). */
@@ -38,12 +106,17 @@ export function buildEnvelope(d, now = new Date()) {
         throw new Error(`body is over ${MAX_BODY / 1024} KB; put large content in refs`);
     if (!d.to.length)
         throw new Error("at least one recipient is required");
+    if (d.metadata !== undefined) {
+        const bad = checkMetadata(d.metadata);
+        if (bad)
+            throw new Error(bad);
+    }
     const id = ulid(now.getTime());
     return {
         v: 3, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
         kind: d.kind ?? "message", subject: fitSubject(d.subject).subject, body: d.body, needs_reply: d.needs_reply ?? false,
         refs: d.refs ?? [], meta: { ...parseMeta(d.body), ...(d.unverifiedSender ? { sender_verification: "unverified" } : {}), ...(d.origin === "external" ? { origin: "external", external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" : "declared" } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
-        authority: null, enc: null,
+        authority: null, enc: null, ...(d.metadata !== undefined ? { metadata: structuredClone(d.metadata) } : {}),
     };
 }
 // The signed payload: everything except `sig`, with `body` REPLACED by the ciphertext when `enc` is
@@ -52,6 +125,10 @@ export function buildEnvelope(d, now = new Date()) {
 // wire or the decrypted plaintext in local storage — both forms verify identically. Plaintext envelopes
 // (enc: null) canonicalize exactly as before this substitution existed.
 const unsigned = (e) => { const { sig: _s, body, ...rest } = e; return canonical({ ...rest, body: rest.enc ? rest.enc.body : body }); };
+/** The exact bytes the host key signs for an envelope (for external signers, e.g. a KMS or a Nexus-held key). */
+export const envelopeSigningPayload = (e) => unsigned(e);
+/** Attach a host signature made elsewhere over envelopeSigningPayload(e). */
+export const withHostSig = (e, host, hostPub, value) => ({ ...e, sig: { alg: "ed25519", host, key: fingerprint(hostPub), value } });
 export function signEnvelope(e, host, hostPub, hostPriv) {
     return { ...e, sig: { alg: "ed25519", host, key: fingerprint(hostPub), value: signData(hostPriv, unsigned(e)) } };
 }
@@ -166,7 +243,7 @@ export function checkShape(x) {
         if (!Array.isArray(m[field]) || m[field].some(value => typeof value !== "string"))
             return `bad meta.${field}`;
     }
-    if (m?.sender_verification !== undefined && m.sender_verification !== "unverified" && m.sender_verification !== "leased")
+    if (m?.sender_verification !== undefined && !SENDER_VERIFICATIONS.includes(m.sender_verification))
         return "bad sender verification";
     if (m?.hop !== undefined && !(Number.isInteger(m.hop) && m.hop >= 0 && m.hop <= MAX_RELAY_DEPTH))
         return "bad hop";
@@ -187,6 +264,11 @@ export function checkShape(x) {
         return "bad local names";
     if (m?.on_behalf_of !== undefined && (typeof m.on_behalf_of !== "string" || !NAME_RE.test(m.on_behalf_of)))
         return "bad on_behalf_of";
+    if (e.metadata !== undefined) {
+        const bad = checkMetadata(e.metadata);
+        if (bad)
+            return bad;
+    }
     return null;
 }
 /**

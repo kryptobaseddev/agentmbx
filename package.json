@@ -14,6 +14,10 @@
       "types": "./dist/types/core.d.ts",
       "default": "./dist/core.js"
     },
+    "./relay": {
+      "types": "./dist/types/relay-stateless.d.ts",
+      "default": "./dist/relay-stateless.js"
+    },
     "./package.json": "./package.json"
   },
   "bin": {

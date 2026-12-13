@@ -22,12 +22,38 @@ export interface Meta {
     project?: string;
     project_key?: string;
     local_names?: string[];
-    sender_verification?: "unverified" | "leased";
+    sender_verification?: SenderVerification;
     external_since?: string;
     external_source?: "declared" | "inherited";
     provenance?: ContentProvenance;
     on_behalf_of?: string;
 }
+/** How the sending host vouches for the claimed sender (R9). "leased": a local identity lease held on the sending host.
+ *  "unverified": no lease. "cloud-delegated": a Cleo Nexus cloud identity (<label>@nexus-<org>) sent through Nexus under a
+ *  host grant. Receivers treat cloud-delegated exactly like "unverified" for authority and wake purposes: it is never the
+ *  same owner and never stands in for a lease; only an explicit owner policy, wake policy or signed grant admits it (D5/R9). */
+export declare const SENDER_VERIFICATIONS: readonly ["unverified", "leased", "cloud-delegated"];
+export type SenderVerification = (typeof SENDER_VERIFICATIONS)[number];
+/** P1a: optional signed, size-capped structured metadata on the envelope (cost footer, trace id). Plain JSON only. */
+export type EnvelopeMetadata = Record<string, unknown>;
+export declare const MAX_METADATA_BYTES = 4096, MAX_METADATA_DEPTH = 4, MAX_METADATA_KEYS = 64;
+/** The standard cost footer cloud workers attach as metadata (every field optional; extra keys are allowed). */
+export interface CostFooterMetadata {
+    runtime?: string;
+    model?: string;
+    sandbox_hours?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    cached_tokens?: number;
+    wall_sec?: number;
+    cost_usd?: number;
+    trace_id?: string;
+    [key: string]: unknown;
+}
+/** Null when x is valid envelope metadata: a plain JSON object (not null or an array) of JSON-safe values only (string, finite
+ *  number, boolean, null, arrays, plain objects), nesting depth <= MAX_METADATA_DEPTH (the top object is depth 1), at most
+ *  MAX_METADATA_KEYS keys in total across every nested object, and canonical JSON of at most MAX_METADATA_BYTES UTF-8 bytes. */
+export declare function checkMetadata(x: unknown): string | null;
 /** How long outside content a session read keeps that session's own sends external, counted from the root exposure (T104, T344). */
 export declare const EXTERNAL_TAINT_MS = 3600000;
 /** Owner-signed delegation to ONE live session: `sub` is that session's in-memory key, so nothing else on the
@@ -79,6 +105,9 @@ export interface Envelope {
         key: string;
         value: string;
     };
+    /** P1a: signed structured metadata (checkMetadata). Absent when unused, so older envelopes canonicalize unchanged.
+     *  Covered by the host signature, but NOT sealed: relays can read it (only the body is encrypted). */
+    metadata?: EnvelopeMetadata;
 }
 export declare function parseMeta(body: string): Meta;
 export interface Draft {
@@ -104,10 +133,16 @@ export interface Draft {
     urgent?: boolean;
     /** T582: the sub-agent this mailbox is fronting. A name such as agent-6, not an address. */
     onBehalfOf?: string;
+    /** P1a: signed structured metadata (checkMetadata), e.g. a CostFooterMetadata. */
+    metadata?: EnvelopeMetadata;
 }
 /** T582: the signed label is a mailbox name. An address, a blank, or anything else is refused. */
 export declare function onBehalfOfLabel(raw: string): string;
 export declare function buildEnvelope(d: Draft, now?: Date): Envelope;
+/** The exact bytes the host key signs for an envelope (for external signers, e.g. a KMS or a Nexus-held key). */
+export declare const envelopeSigningPayload: (e: Envelope) => string;
+/** Attach a host signature made elsewhere over envelopeSigningPayload(e). */
+export declare const withHostSig: (e: Envelope, host: string, hostPub: string, value: string) => Envelope;
 export declare function signEnvelope(e: Envelope, host: string, hostPub: string, hostPriv: string): Envelope;
 /** Seal the body for one recipient host's enc key and host-sign the wire form (T028). Local copies stay plaintext (D001). */
 export declare function sealEnvelope(e: Envelope, recipientEncPub: string, host: string, hostPub: string, hostPriv: string): Envelope;
