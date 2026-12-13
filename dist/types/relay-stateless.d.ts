@@ -4,6 +4,8 @@ import { type EncAdRecord } from "./enc-ad.ts";
 import { checkMetadata, checkShape, envelopeSigningPayload, KINDS, SENDER_VERIFICATIONS, verifyEnvelope, type CostFooterMetadata, type Envelope, type EnvelopeMetadata, type Kind, type Meta, type SenderVerification } from "./envelope.ts";
 export type { CostFooterMetadata, EncBody, EncAdRecord, Envelope, EnvelopeMetadata, Kind, Meta, SenderVerification };
 export { checkMetadata, checkShape, KINDS, SENDER_VERIFICATIONS, verifyEnvelope, envelopeSigningPayload };
+export { createNexusHostGrantSource, grantClaims, NexusHostGrantError, GRANT_EXPIRY_MARGIN_S, GRANT_DEFAULT_REFRESH_BEFORE_S } from "./nexus-host-grant.ts";
+export type { NexusHostGrant, NexusHostGrantSource, NexusHostGrantSourceOptions, NexusGrantFetch } from "./nexus-host-grant.ts";
 /** relay-cf limits (QUOTA in relay-do.ts): per push batch, per item, per pull page, and the hop clock window. */
 export declare const RELAY_LIMITS: {
     readonly maxBatch: 20;

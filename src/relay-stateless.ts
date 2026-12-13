@@ -24,6 +24,10 @@ import {
 
 export type { CostFooterMetadata, EncBody, EncAdRecord, Envelope, EnvelopeMetadata, Kind, Meta, SenderVerification };
 export { checkMetadata, checkShape, KINDS, SENDER_VERIFICATIONS, verifyEnvelope, envelopeSigningPayload };
+// G14: the Nexus host grant source (GET /v1/host/enrolments/:id/grant, nexus-host-request/v1) the daemon uses for x-mbx-grant,
+// so a stateless host (CLEO relay-direct) can share it instead of keeping its own copy.
+export { createNexusHostGrantSource, grantClaims, NexusHostGrantError, GRANT_EXPIRY_MARGIN_S, GRANT_DEFAULT_REFRESH_BEFORE_S } from "./nexus-host-grant.ts";
+export type { NexusHostGrant, NexusHostGrantSource, NexusHostGrantSourceOptions, NexusGrantFetch } from "./nexus-host-grant.ts";
 
 /** relay-cf limits (QUOTA in relay-do.ts): per push batch, per item, per pull page, and the hop clock window. */
 export const RELAY_LIMITS = { maxBatch: 20, maxTargets: 16, maxPull: 100, maxGrantChars: 4096, maxHeaderChars: 512, hopWindowMs: 300_000 } as const;

@@ -90,6 +90,22 @@ encryption-key ads (T168). Signed messaging establishes integrity, and since 0.5
 body that leaves a host is sealed for the receiving host (X25519 + XChaCha20-Poly1305);
 envelope metadata is still visible on the LAN and to the relay operator (T198).
 
+**Relays on a Nexus-grant project (Cleo Nexus).** A relay-cf project that admits hosts by
+Nexus grant (for example `relay-staging.cleocode.dev/p/cleo`) refuses any hop without
+`x-mbx-grant`. Enrol this host's key with Nexus, then point the daemon at the enrolment:
+
+```bash
+agentmbx relay grant set <enrolment-id> --nexus https://api.cleocode.dev [--relay <relay url>]
+agentmbx relay grant status        # never prints the grant
+```
+
+This writes `relay_grant: { relay, nexus_api, enrolment_id }` to `config.json` (no new
+secret: the daemon signs the Nexus request with the host key it already has). Every v2
+hop to that relay then carries the grant, which is cached in memory until its
+`refresh_after` and kept through a failed refresh while it is still in date. It is fail
+closed: with no in-date grant for this host key the daemon sends nothing to that relay,
+mail stays queued, and `agentmbx doctor` says why. Other relays are unaffected.
+
 Start or resume with `mbx_whoami`; if it shows no identity, claim or register one with `mbx_identity` first, then `mbx_inbox`. Use `mbx_read` for current
 computed policy before acting, `mbx_reply` to answer in the thread or `mbx_send`
 to start a conversation, and `mbx_ack` after handling a request. Mail content is

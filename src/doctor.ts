@@ -10,6 +10,7 @@ import { parse as parseToml } from "smol-toml";
 import { fingerprint } from "./crypto.ts";
 import { signHop } from "./http.ts";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.ts";
+import { relayGrantChecks } from "./relay-grant.ts";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.ts";
 import { expiringDevices, storedPolicies, policySummary } from "./policy.ts";
 import { opencodeService } from "./wake.ts";
@@ -1015,6 +1016,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
         : expect ? `relay key not pinned yet: only ${expect} will be accepted` : "relay key not pinned yet (pinned on first contact)";
       add(enrolled ? "ok" : "warn", `relay configured: ${relay}${enrolled ? " (enrolled)" : " (not yet enrolled — the daemon enrols on its next pass)"}; ${keyNote}`,
         enrolled ? undefined : `check the relay is running: agentmbx relay serve --port …`);
+      for (const c of relayGrantChecks(node, relay)) add(c.level, c.label, c.fix); // G14: the Nexus grant every hop to a grant project carries
       const n = (sql: string, ...a: string[]) => Number((db.prepare(sql).get(...a) as { c: number }).c);
       const mismatch = (() => { try { return JSON.parse(get(`relay-key-mismatch:${relay}`) ?? "null") as { how: string; pinned: string; served: string; at: string } | null; } catch { return null; } })();
       if (mismatch) add("fail", `relay ${relay} now serves a different key than the one ${mismatch.how === "expected" ? "relay set --key named" : "pinned"}: relay use is stopped (${mismatch.how} ${mismatch.pinned}, served ${mismatch.served}, since ${mismatch.at})`,

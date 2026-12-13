@@ -1,4 +1,5 @@
 import type { MbxNode } from "./node.ts";
+import { type RelayGrantResult } from "./relay-grant.ts";
 export interface RelayInfo {
     v: number;
     relay_pubkey: string;
@@ -22,10 +23,12 @@ export interface RelayInfo {
         } | null;
     };
 }
+/** grant (G14): this host's Nexus grant_v1, sent as x-mbx-grant on every hop of the session; absent for a relay without relay_grant. */
 export interface RelaySession {
     relay: string;
     info: RelayInfo;
     f: typeof fetch;
+    grant?: string;
 }
 /** A LAN row moves to the relay after this many failed LAN attempts (spec §10). */
 export declare const RELAY_AFTER_ATTEMPTS = 2;
@@ -34,7 +37,7 @@ export declare const RELAY_DEADLINE_GRACE_MS: number;
 /** What the last relay pass found, for doctor (T168): the truth about why relay mail moves or waits. */
 export interface RelayState {
     /** `at`: since when (the first pass that found this state). */
-    state: "ok" | "unreachable" | "key-mismatch" | "enrol-failed" | "enc-ad-failed" | "clock-skew" | "refused-after-enrol";
+    state: "ok" | "unreachable" | "key-mismatch" | "enrol-failed" | "enc-ad-failed" | "clock-skew" | "refused-after-enrol" | "grant-unavailable";
     at: string;
     detail?: string;
     status?: number;
@@ -86,7 +89,7 @@ export declare function relayPin(node: MbxNode, relay: string, key?: string, f?:
  * relay's store has this host enrolled and its current enc-key ad, and publish the senders it accepts. Null: nothing
  * goes over the relay this tick, and relayState says why.
  */
-export declare function relayOpen(node: MbxNode, relay: string, f?: typeof fetch, given?: RelayInfo): Promise<RelaySession | null>;
+export declare function relayOpen(node: MbxNode, relay: string, f?: typeof fetch, given?: RelayInfo, grantFor?: RelayGrantResult): Promise<RelaySession | null>;
 /** Enrolment retries after a likely clock skew: 1 min, doubling, at most 1 h. */
 export declare const ENROL_BACKOFF_BASE_MS = 60000, ENROL_BACKOFF_MAX_MS = 3600000;
 /** The reason prefix doctor reports as a replayed (rolled-back) enc-key ad. */

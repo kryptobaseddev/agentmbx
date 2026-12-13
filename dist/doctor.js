@@ -10,6 +10,7 @@ import { parse as parseToml } from "smol-toml";
 import { fingerprint } from "./crypto.js";
 import { signHop } from "./http.js";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.js";
+import { relayGrantChecks } from "./relay-grant.js";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.js";
 import { expiringDevices, storedPolicies, policySummary } from "./policy.js";
 import { opencodeService } from "./wake.js";
@@ -1225,6 +1226,8 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             const keyNote = pinned ? `relay key ${fingerprint(pinned)} pinned ${src === "owner" ? "by the owner (relay set --key)" : src === "relay set" ? "at relay set" : "on first use"}`
                 : expect ? `relay key not pinned yet: only ${expect} will be accepted` : "relay key not pinned yet (pinned on first contact)";
             add(enrolled ? "ok" : "warn", `relay configured: ${relay}${enrolled ? " (enrolled)" : " (not yet enrolled — the daemon enrols on its next pass)"}; ${keyNote}`, enrolled ? undefined : `check the relay is running: agentmbx relay serve --port …`);
+            for (const c of relayGrantChecks(node, relay))
+                add(c.level, c.label, c.fix); // G14: the Nexus grant every hop to a grant project carries
             const n = (sql, ...a) => Number(db.prepare(sql).get(...a).c);
             const mismatch = (() => { try {
                 return JSON.parse(get(`relay-key-mismatch:${relay}`) ?? "null");

@@ -19,6 +19,7 @@ import type { MbxNode } from "./node.ts";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.ts";
 import { createHash } from "node:crypto";
 import { rememberMinPoll } from "./relay-pace.ts";
+import { relayGrantFor, relayGrantRefused, type RelayGrantResult } from "./relay-grant.ts";
 
 export interface RelayInfo {
   v: number; relay_pubkey: string; epoch: string;
@@ -29,7 +30,8 @@ export interface RelayInfo {
 }
 interface AcceptStatement { v: 1; type: "relay-accept"; relay_pubkey: string; epoch: string; sender_pubkey: string; item_id: string; targets: { host_pubkey: string; seq: number; wire_hash: string }[]; at: string }
 interface PushResult { item_id: string; status: string; accept?: AcceptStatement; sig?: string }
-export interface RelaySession { relay: string; info: RelayInfo; f: typeof fetch }
+/** grant (G14): this host's Nexus grant_v1, sent as x-mbx-grant on every hop of the session; absent for a relay without relay_grant. */
+export interface RelaySession { relay: string; info: RelayInfo; f: typeof fetch; grant?: string }
 
 /** A LAN row moves to the relay after this many failed LAN attempts (spec §10). */
 export const RELAY_AFTER_ATTEMPTS = 2;
@@ -40,7 +42,7 @@ const PAGES_PER_TICK = 20;
 /** What the last relay pass found, for doctor (T168): the truth about why relay mail moves or waits. */
 export interface RelayState {
   /** `at`: since when (the first pass that found this state). */
-  state: "ok" | "unreachable" | "key-mismatch" | "enrol-failed" | "enc-ad-failed" | "clock-skew" | "refused-after-enrol"; at: string;
+  state: "ok" | "unreachable" | "key-mismatch" | "enrol-failed" | "enc-ad-failed" | "clock-skew" | "refused-after-enrol" | "grant-unavailable"; at: string;
   detail?: string; status?: number; relay_fp?: string; epoch?: string;
   /** clock-skew, refused-after-enrol: when the daemon tries to enrol again (exponential backoff). */
   next_at?: string;
@@ -71,25 +73,32 @@ const sha256hex = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 const kv = (node: MbxNode, k: string) => node.store.get(k);
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** A signed v2 hop: method, path with its query, timestamp and body; the host key header lets the relay find us by key. */
-function hop(node: MbxNode, method: string, pathAndQuery: string, body: string) {
+/** A signed v2 hop: method, path with its query, timestamp and body; the host key header lets the relay find us by key.
+ *  G14: with a Nexus grant (relay_grant set for this relay) the hop also carries x-mbx-grant; without one the headers are
+ *  exactly as before. */
+function hop(node: MbxNode, method: string, pathAndQuery: string, body: string, grant?: string) {
   const ts = String(Date.now());
-  return { "content-type": "application/json", "x-mbx-host": node.host, "x-mbx-key": node.key.publicKey, "x-mbx-ts": ts,
+  const h: Record<string, string> = { "content-type": "application/json", "x-mbx-host": node.host, "x-mbx-key": node.key.publicKey, "x-mbx-ts": ts,
     "x-mbx-sig": signData(node.key.privateKey, canonical({ method, path: pathAndQuery, ts, body: `${method}:${pathAndQuery}:${ts}:${body}` })) };
+  if (grant !== undefined) h["x-mbx-grant"] = grant;
+  return h;
 }
 async function call(s: RelaySession, node: MbxNode, method: string, pathAndQuery: string, obj?: unknown): Promise<{ status: number; json: Record<string, unknown>; date?: string | null }> {
   const body = obj === undefined ? "" : JSON.stringify(obj);
-  const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body), body: body || undefined, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+  const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body, s.grant), body: body || undefined, signal: AbortSignal.timeout(15_000) }).catch(() => null);
   if (!res) return { status: 0, json: { error: "relay unreachable" } };
-  if (res.status === 401) node.store.db.prepare("DELETE FROM kv WHERE k LIKE ?").run(`relay-enrolled-v2:${s.relay}:%`); // re-enrol next pass (G6)
+  if (res.status === 401) {
+    node.store.db.prepare("DELETE FROM kv WHERE k LIKE ?").run(`relay-enrolled-v2:${s.relay}:%`); // re-enrol next pass (G6)
+    if (s.grant !== undefined) relayGrantRefused(node, s.relay); // G14: a refused grant is fetched again next pass
+  }
   return { status: res.status, json: await res.json().catch(() => ({})) as Record<string, unknown>, date: res.headers.get("date") };
 }
 
 /** GET /v2/relay/info: the info, or the HTTP status that came instead (0 = unreachable). Signed when a node is given,
  *  so the answer says whether the relay's store knows this host (`you`). */
-async function fetchInfo(relay: string, f: typeof fetch, node?: MbxNode): Promise<{ info: RelayInfo | null; status: number }> {
+async function fetchInfo(relay: string, f: typeof fetch, node?: MbxNode, grant?: string): Promise<{ info: RelayInfo | null; status: number }> {
   const path = "/v2/relay/info";
-  const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "") } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "", grant) } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
   if (!res) return { info: null, status: 0 };
   if (res.status !== 200) return { info: null, status: res.status };
   const j = await res.json().catch(() => null) as RelayInfo | null;
@@ -103,15 +112,24 @@ export async function relayInfo(relay: string, f: typeof fetch = fetch): Promise
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
 export async function relayRoute(node: MbxNode, relay: string, f: typeof fetch = fetch): Promise<{ mode: "v2"; session: RelaySession } | { mode: "v1" } | { mode: "skip"; why: string }> {
-  const { info, status } = await fetchInfo(relay, f, node);
+  const g = await relayGrantFor(node, relay, f);
+  if (g.need && g.grant === null) return grantSkip(node, relay, g);
+  const grant = g.need ? g.grant : undefined;
+  const { info, status } = await fetchInfo(relay, f, node, grant);
   if (!info) {
-    if (status === 404 && !kv(node, `relay-key:${relay}`)) return { mode: "v1" };
+    if (status === 404 && !kv(node, `relay-key:${relay}`) && grant === undefined) return { mode: "v1" }; // v1 hops carry no grant
+    if (status === 401 && grant !== undefined) relayGrantRefused(node, relay);
     const why = status ? `relay info answered ${status}` : "relay unreachable";
     setState(node, relay, { state: "unreachable", detail: why, status });
     return { mode: "skip", why };
   }
-  const session = await relayOpen(node, relay, f, info).catch(() => null);
+  const session = await relayOpen(node, relay, f, info, g).catch(() => null);
   return session ? { mode: "v2", session } : { mode: "skip", why: "relay session could not open (see doctor)" };
+}
+/** G14 fail closed: relay_grant is set for this relay but there is no in-date grant, so nothing is sent to it. */
+function grantSkip(node: MbxNode, relay: string, g: { why: string; status?: number }): { mode: "skip"; why: string } {
+  setState(node, relay, { state: "grant-unavailable", detail: g.why.slice(0, 300), ...(g.status !== undefined ? { status: g.status } : {}) });
+  return { mode: "skip", why: `no usable Nexus grant for this relay (${g.why})` };
 }
 
 /** `relay set --key` accepts a fingerprint as `agentmbx relay serve` prints it (any case, with or without dashes) or the
@@ -183,12 +201,15 @@ export async function relayPin(node: MbxNode, relay: string, key?: string, f: ty
  * relay's store has this host enrolled and its current enc-key ad, and publish the senders it accepts. Null: nothing
  * goes over the relay this tick, and relayState says why.
  */
-export async function relayOpen(node: MbxNode, relay: string, f: typeof fetch = fetch, given?: RelayInfo): Promise<RelaySession | null> {
-  const info = given ?? (await fetchInfo(relay, f, node)).info;
+export async function relayOpen(node: MbxNode, relay: string, f: typeof fetch = fetch, given?: RelayInfo, grantFor?: RelayGrantResult): Promise<RelaySession | null> {
+  const g = grantFor ?? await relayGrantFor(node, relay, f); // G14: relay_grant for this relay => every hop carries the grant
+  if (g.need && g.grant === null) { grantSkip(node, relay, g); return null; }
+  const grant = g.need ? g.grant : undefined;
+  const info = given ?? (await fetchInfo(relay, f, node, grant)).info;
   if (!info) return null;
   if (!checkRelayKey(node, relay, info.relay_pubkey)) return null;
   rememberMinPoll(node, relay, info.limits.min_poll_ms); // H1: the daemon paces its relay pass by this floor
-  const s: RelaySession = { relay, info, f };
+  const s: RelaySession = { relay, info, f, ...(grant !== undefined ? { grant } : {}) };
   const known = kv(node, `relay-epoch:${relay}`);
   if (known !== info.epoch) {
     if (known) relayEpochChanged(node, relay, info.epoch, "epoch");

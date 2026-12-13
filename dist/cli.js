@@ -12,6 +12,8 @@ import { advertise, browse, lanIPv4 } from "./discovery.js";
 import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.js";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
+import { relayGrantChecks, relayGrantConfig, relayGrantFor, relayGrantState } from "./relay-grant.js";
+import { isEnrolmentId, nexusApiOrigin } from "./nexus-host-grant.js";
 import { relayMoveBody, relayMovePass, relayMoveTargetError } from "./relay-move.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy } from "./daemon-guard.js";
@@ -154,6 +156,9 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx relay [serve [--port N]]                 run an untrusted store-and-forward relay (ADR-035 reference)
   agentmbx relay set <url> [--key <fingerprint>]    point this daemon at a relay and pin its key (--key: only that key, never trust on first use)
   agentmbx relay unset                              stop using the relay (picked up on daemon start)
+  agentmbx relay grant set <enrolment-id> --nexus <api origin> [--relay <url>]
+                                                    send this host's Nexus grant on every hop to that relay (Nexus-grant projects; fail closed)
+  agentmbx relay grant unset | relay grant status [--json]
   agentmbx relay backup <file> [--store-dir DIR]    online backup of a relay store (safe while it runs); prints a receipt
   agentmbx relay restore <file> [--store-dir DIR] [--force]   replace a stopped relay's store: new epoch, revocations kept, rollback copy
   agentmbx relay log [--store-dir DIR] [--json] [--limit N]    the relay's receipts: backups, restores, epoch rotations, sweeps
@@ -323,7 +328,7 @@ async function launchClaude(args) {
     process.exitCode = code;
 }
 const RELAY_SERVER_COMMANDS = ["serve", "keygen", "rotate-epoch", "backup", "restore", "log"];
-const RELAY_USAGE = "relay [serve [--port N] [--store-dir DIR] [--trust-proxy]] | relay keygen | relay rotate-epoch [--store-dir DIR] | relay backup <file> [--store-dir DIR] | relay restore <file> [--store-dir DIR] [--force] | relay log [--store-dir DIR] [--json] [--limit N] | relay quarantine [--json] | relay set <url> [--key <fingerprint>] | relay unset";
+const RELAY_USAGE = "relay [serve [--port N] [--store-dir DIR] [--trust-proxy]] | relay keygen | relay rotate-epoch [--store-dir DIR] | relay backup <file> [--store-dir DIR] | relay restore <file> [--store-dir DIR] [--force] | relay log [--store-dir DIR] [--json] [--limit N] | relay quarantine [--json] | relay set <url> [--key <fingerprint>] | relay unset | relay grant set <enrolment-id> --nexus <api origin> [--relay <url>] | relay grant unset | relay grant status [--json]";
 /** How long `relay serve` waits for another process to release the store (a redeploy can overlap the old one briefly). */
 const RELAY_LOCK_WAIT_MS = 60_000;
 /** The relay operator's side of `agentmbx relay`: everything that works on a relay store (T165, T167). */
@@ -468,7 +473,7 @@ async function run(argv) {
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
             "base-url": { type: "string" }, "no-browser": { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
-            target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }
+            target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, nexus: { type: "string" }
         } });
     if (o.help)
         return console.log(commandHelp(cmd));
@@ -1385,6 +1390,49 @@ If the codes differ, do not approve: someone is in the middle.`);
                 console.log(value ? `relay set to ${value}` : "relay unset");
                 console.log("the daemon reads it on start: agentmbx daemon install, or launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon");
                 return;
+            }
+            if (sub === "grant") { // G14: a Nexus host grant on every relay-v2 hop to one relay (the grant itself is never printed)
+                const act = pos[1], cfgPath = join(node.home, "config.json");
+                const c = JSON.parse(readFileSync(cfgPath, "utf8"));
+                if (act === "set") {
+                    const enrolment = pos[2] ?? die("relay grant set <enrolment-id> --nexus <api origin> [--relay <url>]");
+                    if (!isEnrolmentId(enrolment))
+                        die(`${enrolment}: not a Nexus host enrolment id (the id POST /v1/host/enrolments returned)`);
+                    const api = nexusApiOrigin(str("nexus") ?? die("relay grant set needs --nexus <Nexus API origin, e.g. https://api.cleocode.dev>")) ?? die("--nexus must be an https origin");
+                    const relay = str("relay") ?? relayFor(node) ?? die("relay grant set needs --relay <url> (no relay is set on this host)");
+                    c.relay_grant = { relay, nexus_api: api, enrolment_id: enrolment };
+                    writeFileSync(cfgPath, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+                    node.config.relay_grant = c.relay_grant;
+                    console.log(`relay grant set: hops to ${relay} carry the Nexus grant of enrolment ${enrolment} (${api}); without an in-date grant nothing is sent to that relay`);
+                    const g = await relayGrantFor(node, relay);
+                    const st = relayGrantState(node, relay);
+                    if (g.need && g.grant !== null)
+                        console.log(`grant fetched now: valid until ${st?.exp}, refresh after ${st?.refresh_after} (key ${fingerprint(node.key.publicKey)})`);
+                    else if (g.need) {
+                        process.stderr.write(`warning: no grant yet (${g.why}); the config is saved and the daemon retries every relay pass\n`);
+                        process.exitCode = 1;
+                    }
+                    console.log("the daemon reads it on start: agentmbx daemon install, or launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon");
+                    return;
+                }
+                if (act === "unset") {
+                    delete c.relay_grant;
+                    writeFileSync(cfgPath, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+                    console.log("relay grant unset: relay hops carry no Nexus grant (picked up on daemon start)");
+                    return;
+                }
+                if (act === "status" || act === undefined) {
+                    const cfg = relayGrantConfig(node), relay = relayFor(node);
+                    const state = cfg && !("error" in cfg) ? relayGrantState(node, cfg.relay) : null;
+                    if (o.json)
+                        return console.log(JSON.stringify({ config: cfg, relay, state, checks: relayGrantChecks(node, relay) }, null, 2));
+                    if (!cfg)
+                        return console.log("no relay grant configured (relay hops carry no Nexus grant)");
+                    for (const ch of relayGrantChecks(node, relay))
+                        console.log(`${ch.level}: ${ch.label}${ch.fix ? `\n  fix: ${ch.fix}` : ""}`);
+                    return;
+                }
+                return die("relay grant set <enrolment-id> --nexus <api origin> [--relay <url>] | relay grant unset | relay grant status [--json]");
             }
             if (sub === "quarantine") { // T166: relay items this host could not accept (kept, never dropped silently)
                 const rows = node.store.db.prepare("SELECT relay, epoch, seq, kind, item_id, reason, at FROM relay_quarantine ORDER BY at DESC LIMIT 200").all();

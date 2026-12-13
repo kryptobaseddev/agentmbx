@@ -18,6 +18,7 @@ import { rotationLog } from "./key-rotation.js";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.js";
 import { createHash } from "node:crypto";
 import { rememberMinPoll } from "./relay-pace.js";
+import { relayGrantFor, relayGrantRefused } from "./relay-grant.js";
 /** A LAN row moves to the relay after this many failed LAN attempts (spec §10). */
 export const RELAY_AFTER_ATTEMPTS = 2;
 /** Sender-side grace after the relay's retention before an unconfirmed relay delivery is reported (spec §3). */
@@ -46,26 +47,34 @@ const base = (relay) => relay.replace(/\/$/, "");
 const sha256hex = (b) => createHash("sha256").update(b).digest("hex");
 const kv = (node, k) => node.store.get(k);
 const iso = (ms) => new Date(ms).toISOString();
-/** A signed v2 hop: method, path with its query, timestamp and body; the host key header lets the relay find us by key. */
-function hop(node, method, pathAndQuery, body) {
+/** A signed v2 hop: method, path with its query, timestamp and body; the host key header lets the relay find us by key.
+ *  G14: with a Nexus grant (relay_grant set for this relay) the hop also carries x-mbx-grant; without one the headers are
+ *  exactly as before. */
+function hop(node, method, pathAndQuery, body, grant) {
     const ts = String(Date.now());
-    return { "content-type": "application/json", "x-mbx-host": node.host, "x-mbx-key": node.key.publicKey, "x-mbx-ts": ts,
+    const h = { "content-type": "application/json", "x-mbx-host": node.host, "x-mbx-key": node.key.publicKey, "x-mbx-ts": ts,
         "x-mbx-sig": signData(node.key.privateKey, canonical({ method, path: pathAndQuery, ts, body: `${method}:${pathAndQuery}:${ts}:${body}` })) };
+    if (grant !== undefined)
+        h["x-mbx-grant"] = grant;
+    return h;
 }
 async function call(s, node, method, pathAndQuery, obj) {
     const body = obj === undefined ? "" : JSON.stringify(obj);
-    const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body), body: body || undefined, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body, s.grant), body: body || undefined, signal: AbortSignal.timeout(15_000) }).catch(() => null);
     if (!res)
         return { status: 0, json: { error: "relay unreachable" } };
-    if (res.status === 401)
+    if (res.status === 401) {
         node.store.db.prepare("DELETE FROM kv WHERE k LIKE ?").run(`relay-enrolled-v2:${s.relay}:%`); // re-enrol next pass (G6)
+        if (s.grant !== undefined)
+            relayGrantRefused(node, s.relay); // G14: a refused grant is fetched again next pass
+    }
     return { status: res.status, json: await res.json().catch(() => ({})), date: res.headers.get("date") };
 }
 /** GET /v2/relay/info: the info, or the HTTP status that came instead (0 = unreachable). Signed when a node is given,
  *  so the answer says whether the relay's store knows this host (`you`). */
-async function fetchInfo(relay, f, node) {
+async function fetchInfo(relay, f, node, grant) {
     const path = "/v2/relay/info";
-    const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "") } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
+    const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "", grant) } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
     if (!res)
         return { info: null, status: 0 };
     if (res.status !== 200)
@@ -80,16 +89,27 @@ export async function relayInfo(relay, f = fetch) { return (await fetchInfo(rela
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
 export async function relayRoute(node, relay, f = fetch) {
-    const { info, status } = await fetchInfo(relay, f, node);
+    const g = await relayGrantFor(node, relay, f);
+    if (g.need && g.grant === null)
+        return grantSkip(node, relay, g);
+    const grant = g.need ? g.grant : undefined;
+    const { info, status } = await fetchInfo(relay, f, node, grant);
     if (!info) {
-        if (status === 404 && !kv(node, `relay-key:${relay}`))
-            return { mode: "v1" };
+        if (status === 404 && !kv(node, `relay-key:${relay}`) && grant === undefined)
+            return { mode: "v1" }; // v1 hops carry no grant
+        if (status === 401 && grant !== undefined)
+            relayGrantRefused(node, relay);
         const why = status ? `relay info answered ${status}` : "relay unreachable";
         setState(node, relay, { state: "unreachable", detail: why, status });
         return { mode: "skip", why };
     }
-    const session = await relayOpen(node, relay, f, info).catch(() => null);
+    const session = await relayOpen(node, relay, f, info, g).catch(() => null);
     return session ? { mode: "v2", session } : { mode: "skip", why: "relay session could not open (see doctor)" };
+}
+/** G14 fail closed: relay_grant is set for this relay but there is no in-date grant, so nothing is sent to it. */
+function grantSkip(node, relay, g) {
+    setState(node, relay, { state: "grant-unavailable", detail: g.why.slice(0, 300), ...(g.status !== undefined ? { status: g.status } : {}) });
+    return { mode: "skip", why: `no usable Nexus grant for this relay (${g.why})` };
 }
 /** `relay set --key` accepts a fingerprint as `agentmbx relay serve` prints it (any case, with or without dashes) or the
  *  full base64 relay public key. Null when it is neither. */
@@ -172,14 +192,20 @@ export async function relayPin(node, relay, key, f = fetch) {
  * relay's store has this host enrolled and its current enc-key ad, and publish the senders it accepts. Null: nothing
  * goes over the relay this tick, and relayState says why.
  */
-export async function relayOpen(node, relay, f = fetch, given) {
-    const info = given ?? (await fetchInfo(relay, f, node)).info;
+export async function relayOpen(node, relay, f = fetch, given, grantFor) {
+    const g = grantFor ?? await relayGrantFor(node, relay, f); // G14: relay_grant for this relay => every hop carries the grant
+    if (g.need && g.grant === null) {
+        grantSkip(node, relay, g);
+        return null;
+    }
+    const grant = g.need ? g.grant : undefined;
+    const info = given ?? (await fetchInfo(relay, f, node, grant)).info;
     if (!info)
         return null;
     if (!checkRelayKey(node, relay, info.relay_pubkey))
         return null;
     rememberMinPoll(node, relay, info.limits.min_poll_ms); // H1: the daemon paces its relay pass by this floor
-    const s = { relay, info, f };
+    const s = { relay, info, f, ...(grant !== undefined ? { grant } : {}) };
     const known = kv(node, `relay-epoch:${relay}`);
     if (known !== info.epoch) {
         if (known)
