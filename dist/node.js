@@ -1485,7 +1485,8 @@ export class MbxNode {
         const { fromAgent, fromHost, envelope, senderVerified } = this.senderEvidence(m);
         const lead = senderVerified ? leadGrantForSender(this, agent, fromAgent, fromHost) : null;
         // H2: the session signature covers the pre-sealing form; a sealed copy is checked with its opened body
-        const lease = senderVerified && envelope.meta?.sender_verification !== "leased" ? this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost, Date.parse(m.received_at)) : null;
+        // R9: a cloud-delegated sender is never upgraded by a relay lease; only owner policy or signed authority admits it.
+        const lease = senderVerified && envelope.meta?.sender_verification !== "leased" && envelope.meta?.sender_verification !== "cloud-delegated" ? this.relayLeaseCheck(envelope.enc ? { ...envelope, body: m.body } : envelope, fromHost, Date.parse(m.received_at)) : null;
         // B1 (review of #418): a relay lease only stands in for a local lease within its caps. Same rule as a Grant v2
         // (checkAuthority): capsNeeded(e) must be a subset of the lease caps. Plain message/status/reply need no cap.
         const missing = lease?.ok ? capsNeeded(envelope).filter((c) => CAPS.includes(c) && !lease.caps.includes(c)) : [];
@@ -1561,6 +1562,11 @@ export class MbxNode {
         if (hop > MAX_HOP)
             return { allowed: false, via: null, reason: "relay depth " + hop + " exceeds " + MAX_HOP + "; the same-owner default never extends an agent-to-agent chain past it."
                     + " The sender's next typed prompt resets its depth; the owner can grant " + agent + " a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake " + agent + " --from-agents '*' --any-depth)" };
+        // R9 (D5): cloud-delegated mail is never the same owner, whatever host signed it: it lands under ask unless an owner
+        // policy, lead grant or opted-in (--unverified) wake policy above admitted it.
+        if (envelope.meta.sender_verification === "cloud-delegated")
+            return { allowed: false, via: null,
+                reason: "cloud-delegated sender " + fromAgent + "@" + fromHost + " is never treated as the same owner; it is seen on the next prompt; the owner can allow it: agentmbx policy wake " + agent + " --from-agents " + fromAgent + (fromHost !== this.host ? " --from-hosts " + fromHost : "") + " --unverified" };
         const same = this.sameOwner(fromHost, { hostSigned: senderVerified, origin: m.origin, trust: m.trust });
         if (same.ok) {
             const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
