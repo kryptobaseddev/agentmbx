@@ -1,6 +1,6 @@
 # Task coordination over AgentMBX (task/v1): design and implementation plan
 
-Author: AgentMBX Dev (71cf2667). Date: Sunday Dec 13, 2026 (PT). Status: draft for Cleo Dev review; phase 1 built locally, not pushed.
+Author: AgentMBX Dev (71cf2667). Date: Sunday Dec 13, 2026 (PT). Status: phase 1 in review as PR #446 (T795); revised for Cleo Dev's review (B1-B3, AC2, N1-N8), see 7.2.
 Ask (Keaton, Dec 13): AgentMBX should integrate, manage and track tasking across agents: who works on what, claim and update,
 decompose, hand off, review, across the whole lifecycle, across providers, harnesses and machines.
 
@@ -108,7 +108,7 @@ shape, src/envelope.ts:43-80), so task/v1 interoperates with 0.5.65 hosts today;
 
 TaskMeta (src/task-coord.ts:49-87, strict: unknown keys refused, src/task-coord.ts:132-201):
 - common: v "task/v1", op, stage ("intent" | "applied" | "refused"), task (T id), seq (sender counter per task), project?
-  (relay slug), epoch? (claim generation), expires_at? (intents only), code? (refused only), holder? {agent name@host,
+  (relay slug), epoch? (claim generation; required on an applied claim), expires_at (intents only, required, at most 24h after the envelope ts), code? (refused only), holder? {agent name@host,
   session?} (applied/refused claim), lease_expires_at? (applied claim).
 - per op: claim mode? acquire|renew|take-over; progress state? active|testing|in_review|paused, pct? 0-100; block
   blocked_by? T ids, needs? owner|agent|external; decompose children (intent count) / child_ids (applied); handoff to
@@ -156,21 +156,34 @@ sending host signs meta.harness from the held lease (G4); until then it is unkno
 - CLEO is the only arbiter. Two agents claiming T1 both send intents; the authority runs tasks.claim, CLEO's compare-and-set
   (task-claim.ts:4-9, :311-333) lets one win; the loser gets refused/E_TASK_CLAIMED naming the holder.
 - epoch = claim generation, issued by the authority on every acquire, take-over and force (needs CLEO support, G3/Q1). Every
-  holder event carries the epoch it acts under. Observers drop events from an older epoch (fencing) and holder events
-  without an epoch once the claim has one (src/task-coord.ts:392-473).
+  holder event carries the epoch it acts under. Only the authority's applied claims set or advance the epoch; a
+  non-authority claim is kept as an unconfirmed "reported" self-claim that never fences and never grants holder rights.
+  Observers drop events from an older epoch (fencing), park events under a newer epoch than the confirmed claim as a
+  conflict, drop holder events without an epoch, and drop holder events sent after the holder's lease_expires_at unless
+  the authority renewed the lease (reduceTaskEvents in src/task-coord.ts).
 - seq: per (sender, task), strictly increasing; (sender, seq) duplicates are dropped, reuse with a different payload is a
-  recorded conflict. Envelope id duplicates are dropped.
-- The reducer orders by envelope ts, seq, id (not delivery order) and is tested in both orders.
+  recorded conflict. Envelope duplicates are dropped by (id, signing host key), and only after the validity and
+  verification checks, so an invalid or unverified copy never hides the genuine message.
+- Order, independent of delivery order and of cross-host clock skew for claim generations: pass 1 applies the authority's
+  applied claims and releases in the authority's seq order; pass 2 folds everything else per sender in seq order, senders
+  interleaved by envelope ts. An unparseable ts is ignored. The reducer tests run each scenario in six orders (identity,
+  reversed, rotations, interleaved), helper orders() in test/task-coord.test.ts.
 - Idempotency end to end: AgentMBX key per task message (src/task-coord.ts:249-253) and the same key reused as the cleo-rpc
   idempotency_key for the mapped mutation (cleo-rpc.ts:32-36, 10 min), so a retried send after "database is locked" or a
   relay redelivery never claims or closes twice.
-- Confirmed vs reported: only the authority's applied claim/release/done is confirmed; a holder's own report is shown as
-  unconfirmed (useful when the authority is offline), and never overrides a confirmed holder.
+- Confirmed vs reported: only the authority's applied claim sets the holder, only its applied release clears it, and only
+  its done is confirmed. A self-claim is shown as view.reported (useful when the authority is offline); the holder's own
+  release is view.release_reported (an intent note; the holder stays until the authority releases).
+- isAuthority must match the pinned host key fingerprint (actor.host_key, the key the receiver verified sig against), never
+  the address alone: an address is only a name.
+- Pending intents are answered by an applied or refused message that replies to them (envelope reply_to), or by an
+  applied message for the same op on behalf of the same sender; the authority should always set reply_to.
+- The view is advisory: a read model for task views and wakes. CLEO's lease and authorKeys / review author check decide.
 
 ### 2.6 Offline and cross-machine
 
 - Mail queues on the sending host or the relay and is delivered later (relay pull/ack, src/relay-stateless.ts:12-16).
-- Intents carry expires_at; the authority refuses an intent delivered after it (code "expired"), so an old claim request
+- Intents must carry expires_at (at most 24h ahead of the envelope ts, checkIntentHorizon); the authority refuses an intent delivered after it (code "expired"), so an old claim request
   arriving after a reconnect does not grab a task someone else finished meanwhile.
 - Applied facts are idempotent and fenced, so late delivery only adds history.
 - The authority host is the one that runs cleo for the project (today the Mac mini). Box and cloud agents reach it through
@@ -248,7 +261,7 @@ Survey pain points and how task/v1 meets them:
 
 ## 5. Phased plan (PR-sized; agentmbx-only first)
 
-P1 agentmbx: task/v1 schema, validation, helpers, reducer (BUILT locally, branch feat/task-coordination-v1, see 7).
+P1 agentmbx: task/v1 schema, validation, helpers, reducer (built: PR #446, branch feat/task-coordination-v1, see 7).
 - AC1 src/task-coord.ts exports TaskMeta, checkTaskMeta, buildTaskMetadata, readTaskMeta, taskEnvelopeKind, taskSubject,
   taskAddress, taskIdempotencyKey, taskActor, checkTaskBody, renderTaskBody, parseTaskBody, reduceTaskEvents.
 - AC2 strict schema: unknown keys refused, including any actor/harness field; every op has a passing and a failing test.
@@ -323,16 +336,21 @@ report section appended below.
 
 ### 7.1 Phase 1 results (verified Dec 13, 2026, PT)
 
-- Commit 0177e112de47a9bbacbead99edb0b99813984268 on feat/task-coordination-v1 (parent d9b7663), author and committer
-  AgentMBX Dev <agentmbx-dev@users.noreply.invalid>, subject ends "(T????)" pending the CLEO task id. Not pushed.
-- 10 files, +1468: src/task-coord.ts (473), test/task-coord.test.ts (283), src/core.ts (+2), src/relay-stateless.ts (+2),
-  dist/task-coord.js, dist/types/task-coord.d.ts, dist/core.js, dist/relay-stateless.js, dist/types/{core,relay-stateless}.d.ts.
-- npm run typecheck: clean. npm run check-dist: clean (exit 0).
-- test/task-coord.test.ts: 14/14 pass.
-- npm test, first part: 2280 tests, 2264 pass, 1 fail, 14 skipped, 1 todo; kimi-web part (run separately because the first
-  part's failure stops the && chain): 29/29 pass. The one failure, mcp-client-lifecycle.test.ts "proxy death preserves a
-  reparented generation's live client pipe" (assertion "generation reparented to PID 1"), fails the same way on a clean
-  origin/main d9b7663 checkout on this box, whose PID 1 is tini: an environment issue, not this change.
-  Logs: /workspace/agentmbx-dev/test-logs/task-coord-v1-*.log and baseline-d9b7663-mcp-lifecycle.log.
-- Bundle: /workspace/agentmbx-dev/task-coordination-v1.bundle (complete history, head 0177e112), 6,261,391 bytes,
-  sha256 71e217472a54d84e46d3969470db522bbefa63a9dc13f9d2b1c2386f01903769.
+- Pushed as PR #446 (T795), head afe6035b on feat/task-coordination-v1 (parent d9b7663): 11 files, +1806 (the local
+  draft 0177e112 plus this design doc, retitled T795).
+- npm run typecheck: clean. npm run check-dist: clean. test/task-coord.test.ts: 14/14. Full suite: one box-only failure,
+  mcp-client-lifecycle.test.ts "proxy death preserves a reparented generation's live client pipe", which also fails on a
+  clean origin/main d9b7663 checkout on this box (PID 1 is tini): an environment issue, not this change.
+
+### 7.2 Review fixes (Cleo Dev, request changes on #446)
+
+- B1: applied claims require epoch; only authority applied claims set/advance the epoch and the holder; non-authority
+  claims go to view.reported (never fence, never grant holder rights). Tests "B1: ..." and the reworked "duplicates ..." test.
+- B2: the holder's own applied release sets view.release_reported and keeps the confirmed holder; only the authority's
+  applied release clears it. Test "B2: ...".
+- B3: dedupe after the schema, ts and verification checks, keyed on (envelope id, signing host key). Test "B3: ...".
+- AC2: one or more failing rows per op (all ten). Test "AC2: every op has a failing case ...".
+- N1 two-pass order and ts validation (test "N1: ..."); N2 expires_at required on intents, 24h horizon, lease lapse with
+  authority renew, holder.lease_lapsed (test "N2: ..."); N3 newer-epoch events parked as conflicts; N5 answers matched by
+  reply_to or sender (test "N3 and N5: ..."); N4 TaskView documented as advisory; N6 checkDecomposeChildren (test "N6: ...");
+  N7 this section and 2.5; N8 source test that src/task-coord.ts imports only relative ./*.ts modules (test "N8 ...").

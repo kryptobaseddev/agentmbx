@@ -27,6 +27,7 @@ export declare const TASK_LIMITS: {
     readonly maxNote: 4000;
     readonly maxReason: 2000;
     readonly maxBodyBytes: number;
+    readonly maxIntentHorizonMs: number;
 };
 export interface TaskHolder {
     agent: string;
@@ -44,7 +45,8 @@ export interface TaskMeta {
     project?: string;
     /** The claim generation this message acts under (holder events) or reports (authority claim events). */
     epoch?: number;
-    /** Intents only: the authority refuses the intent after this instant (offline relay delivery must not apply stale intents). */
+    /** Intents only, required: the authority refuses the intent after this instant (offline relay delivery must not apply stale
+     *  intents). At most TASK_LIMITS.maxIntentHorizonMs (24h) after the envelope ts (checkIntentHorizon; the reducer ignores more). */
     expires_at?: string;
     /** Refused only: a machine reason such as CLEO's E_TASK_CLAIMED. */
     code?: string;
@@ -161,17 +163,38 @@ export interface TaskObservation {
     ts: string;
     actor: TaskActor;
     task: TaskMeta;
+    /** envelope.reply_to: the intent an applied or refused answer responds to. */
+    reply_to?: string | null;
 }
+/** A task's coordination state as one observer folded it. ADVISORY ONLY: it is a read model for task views and wake
+ *  decisions. CLEO (its claim lease and its authorKeys / review author check) decides who holds a task and whose verdict
+ *  counts; nothing here authorizes a mutation. */
 export interface TaskView {
     task: string;
+    /** The holder the task authority confirmed (an authority applied claim). Only this grants holder rights. */
     holder: {
         agent: string;
         session: string | null;
-        epoch: number | null;
+        epoch: number;
         lease_expires_at: string | null;
-        confirmed: boolean;
+        confirmed: true;
+        lease_lapsed: boolean;
     } | null;
+    /** The claim generation, set and advanced only by authority applied claims. */
     epoch: number | null;
+    /** An unconfirmed self-report (a non-authority applied claim naming its sender). Never fences, never grants holder rights. */
+    reported: {
+        agent: string;
+        session: string | null;
+        epoch: number;
+        lease_expires_at: string | null;
+    } | null;
+    /** The confirmed holder's own release: intent only; the holder stays until the authority releases. */
+    release_reported: {
+        by: string;
+        epoch: number | null;
+        at: string;
+    } | null;
     state: (typeof PROGRESS_STATES)[number] | null;
     pct: number | null;
     blocked: {
@@ -207,7 +230,9 @@ export interface TaskView {
         pr: number | null;
         commit: string | null;
     } | null;
-    /** Intents not yet answered (no later applied or refused message for the same op) and not expired, oldest first. */
+    /** Intents not yet answered and not expired, oldest first. An intent is answered by an applied or refused message for the
+     *  same op that replies to it (reply_to), or by an applied message for the same op on behalf of the same sender (an
+     *  applied claim naming the requester as holder, or the requester's own applied event) sent at or after it. */
     pending: {
         id: string;
         op: TaskOp;
@@ -227,18 +252,30 @@ export interface TaskView {
     }[];
 }
 export interface ReduceOptions {
-    /** Which signers are the task authority (the host that runs cleo for the project, or the cleo-rpc listener). Only their
-     *  applied claim/release/done events are confirmed; without this nothing is confirmed. */
+    /** Which signers are the task authority. Match on the pinned host key fingerprint (actor.host_key), never on the address
+     *  alone: an address is only a name. Only the authority's applied claim/release set the holder and the epoch, and only
+     *  its done is confirmed; without this nothing is confirmed and nobody holds the task. */
     isAuthority?: (actor: TaskActor) => boolean;
-    /** Accept unverified senders' events as unconfirmed reports (default false: they are ignored). */
+    /** Accept unverified senders' events (default false: they are ignored). They are still never the authority. */
     allowUnverified?: boolean;
-    /** Clock for intent expiry (ms since the epoch). */
+    /** Clock for intent expiry and lease_lapsed (ms since the epoch). */
     now?: number;
 }
-/** Fold observations of ONE task into its view. Order: envelope time, then the sender's seq, then id, so the result does
- *  not depend on delivery order (epochs fence; they do not order). Duplicates (same envelope id) are dropped; a sender reusing a seq with a
- *  different payload is a conflict and the later copy is ignored. Holder-side events (progress, block, unblock, release,
- *  decompose, handoff, review_request, done) count only from the current holder or the authority, and only under the
- *  current epoch: an event from an older claim generation is ignored (fencing). A verdict counts from anyone verified
- *  except the current holder (an author never reviews its own task). */
+/** Null when a decompose message's metadata children count matches the children its body carries (parseTaskBody content). */
+export declare function checkDecomposeChildren(t: Pick<TaskMeta, "op" | "children">, content: TaskBodyContent | null | undefined): string | null;
+/** Null when an intent's expires_at is within TASK_LIMITS.maxIntentHorizonMs of the envelope ts that carries it. */
+export declare function checkIntentHorizon(t: Pick<TaskMeta, "stage" | "expires_at">, ts: string): string | null;
+/** Fold observations of ONE task into its (advisory) view; the result does not depend on delivery order or on clock skew
+ *  between hosts for claim generations.
+ *  1. Admit: invalid metadata, an unparseable ts and (by default) unverified senders are ignored BEFORE dedupe, so an
+ *     invalid or unverified copy never hides the genuine one; duplicates are keyed on (envelope id, signing host key).
+ *  2. A sender reusing a seq with a different payload is a conflict and the later copy is ignored.
+ *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Only these
+ *     set the holder and advance the epoch (an older epoch is stale; two holders at one epoch are a conflict).
+ *  4. Pass 2, everything else: per sender in seq order, senders interleaved by envelope ts. Holder-side events (progress,
+ *     block, unblock, release, decompose, handoff, review_request, done) count only from the authority or the confirmed
+ *     holder, under the current epoch, sent before the holder's lease lapsed. An older epoch is stale; a newer one is
+ *     parked as a conflict. The holder's own release is recorded as release_reported, never clears the holder.
+ *     A non-authority applied claim naming its sender goes to reported only. A verdict counts from anyone verified except
+ *     the holder (an author never reviews its own task); CLEO's author check stays authoritative. */
 export declare function reduceTaskEvents(task: string, observations: readonly TaskObservation[], o?: ReduceOptions): TaskView;

@@ -21,7 +21,7 @@ const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 /** Caps: lists in metadata and in the body. Metadata as a whole must also pass envelope checkMetadata (4 KiB, depth 4, 64 keys). */
 export const TASK_LIMITS = { maxList: 50, maxSeq: Number.MAX_SAFE_INTEGER, maxMetaBytes: 2048, maxChildren: 20, maxAcs: 20,
-    maxTitle: 200, maxAcText: 500, maxNote: 4000, maxReason: 2000, maxBodyBytes: 64 * 1024 };
+    maxTitle: 200, maxAcText: 500, maxNote: 4000, maxReason: 2000, maxBodyBytes: 64 * 1024, maxIntentHorizonMs: 24 * 60 * 60 * 1000 };
 const COMMON = ["v", "op", "stage", "task", "seq", "project", "epoch", "expires_at", "code", "holder", "lease_expires_at"];
 /** Fields each op may carry on top of COMMON. */
 const OP_FIELDS = {
@@ -91,6 +91,8 @@ export function checkTaskMeta(x) {
         return "bad task.code: refused only";
     if (t.stage === "refused" && t.code === undefined)
         return "bad task: a refused message needs code";
+    if (t.stage === "intent" && t.expires_at === undefined)
+        return "bad task: an intent carries expires_at";
     if (t.holder !== undefined) {
         if (t.op !== "claim" || t.stage === "intent")
             return "bad task.holder: applied or refused claim only";
@@ -112,6 +114,8 @@ export function checkTaskMeta(x) {
                 return "bad task.mode";
             if (t.stage === "applied" && t.holder === undefined)
                 return "bad task: an applied claim names its holder";
+            if (t.stage === "applied" && t.epoch === undefined)
+                return "bad task: an applied claim carries its epoch";
             break;
         case "progress":
             if (t.state !== undefined && !oneOf(PROGRESS_STATES, t.state))
@@ -307,123 +311,232 @@ export function parseTaskBody(body) {
     const bad = checkTaskBody(content);
     return bad ? { ok: false, reason: bad } : { ok: true, content: content, summary: lines.slice(0, start).join("\n").trim() };
 }
-const emptyView = (task) => ({ task, holder: null, epoch: null, state: null, pct: null, blocked: null, child_ids: [], reviews: [],
-    verdicts: [], handoffs: [], done: null, pending: [], refusals: [], conflicts: [], ignored: [] });
-/** Fold observations of ONE task into its view. Order: envelope time, then the sender's seq, then id, so the result does
- *  not depend on delivery order (epochs fence; they do not order). Duplicates (same envelope id) are dropped; a sender reusing a seq with a
- *  different payload is a conflict and the later copy is ignored. Holder-side events (progress, block, unblock, release,
- *  decompose, handoff, review_request, done) count only from the current holder or the authority, and only under the
- *  current epoch: an event from an older claim generation is ignored (fencing). A verdict counts from anyone verified
- *  except the current holder (an author never reviews its own task). */
+const emptyView = (task) => ({ task, holder: null, epoch: null, reported: null, release_reported: null, state: null, pct: null,
+    blocked: null, child_ids: [], reviews: [], verdicts: [], handoffs: [], done: null, pending: [], refusals: [], conflicts: [], ignored: [] });
+/** Null when a decompose message's metadata children count matches the children its body carries (parseTaskBody content). */
+export function checkDecomposeChildren(t, content) {
+    if (t.op !== "decompose" || t.children === undefined)
+        return null;
+    const n = content?.children?.length ?? 0;
+    return n === t.children ? null : "decompose children " + t.children + " but the body carries " + n;
+}
+/** Null when an intent's expires_at is within TASK_LIMITS.maxIntentHorizonMs of the envelope ts that carries it. */
+export function checkIntentHorizon(t, ts) {
+    if (t.stage !== "intent")
+        return null;
+    const sent = Date.parse(ts), exp = t.expires_at === undefined ? NaN : Date.parse(t.expires_at);
+    if (!Number.isFinite(sent) || !Number.isFinite(exp))
+        return "intent needs expires_at and a valid ts";
+    return exp - sent > TASK_LIMITS.maxIntentHorizonMs ? "intent expires_at more than 24h after its ts" : null;
+}
+const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const HOLDER_OPS = new Set(["release", "progress", "block", "unblock", "decompose", "handoff", "review_request", "done"]);
+/** Fold observations of ONE task into its (advisory) view; the result does not depend on delivery order or on clock skew
+ *  between hosts for claim generations.
+ *  1. Admit: invalid metadata, an unparseable ts and (by default) unverified senders are ignored BEFORE dedupe, so an
+ *     invalid or unverified copy never hides the genuine one; duplicates are keyed on (envelope id, signing host key).
+ *  2. A sender reusing a seq with a different payload is a conflict and the later copy is ignored.
+ *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Only these
+ *     set the holder and advance the epoch (an older epoch is stale; two holders at one epoch are a conflict).
+ *  4. Pass 2, everything else: per sender in seq order, senders interleaved by envelope ts. Holder-side events (progress,
+ *     block, unblock, release, decompose, handoff, review_request, done) count only from the authority or the confirmed
+ *     holder, under the current epoch, sent before the holder's lease lapsed. An older epoch is stale; a newer one is
+ *     parked as a conflict. The holder's own release is recorded as release_reported, never clears the holder.
+ *     A non-authority applied claim naming its sender goes to reported only. A verdict counts from anyone verified except
+ *     the holder (an author never reviews its own task); CLEO's author check stays authoritative. */
 export function reduceTaskEvents(task, observations, o = {}) {
     const v = emptyView(task);
     const now = o.now ?? Date.now();
     const isAuth = (a) => a.verified && (o.isAuthority?.(a) ?? false);
+    const ignore = (x, reason) => { v.ignored.push({ id: x.id, reason }); };
+    // 1. admit (validity first, then dedupe), in a fixed order so which copy is kept never depends on delivery order
+    const input = observations.filter((x) => isPlain(x?.task) && x.task.task === task)
+        .sort((a, b) => cmpStr(String(a.id), String(b.id)) || cmpStr(String(a.ts), String(b.ts)) || cmpStr(String(a.actor?.address), String(b.actor?.address)));
     const seen = new Set();
-    const bySeq = new Map();
-    const order = [...observations].filter((x) => x.task.task === task).sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts) || a.task.seq - b.task.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const answered = new Map();
-    const pending = [];
-    let index = 0;
-    for (const x of order) {
-        index++;
-        const t = x.task;
-        if (seen.has(x.id))
+    const admitted = [];
+    for (const x of input) {
+        if (checkTaskMeta(x.task)) {
+            ignore(x, "invalid task metadata");
             continue;
-        seen.add(x.id);
-        if (checkTaskMeta(t)) {
-            v.ignored.push({ id: x.id, reason: "invalid task metadata" });
+        }
+        const ms = typeof x.ts === "string" ? Date.parse(x.ts) : NaN;
+        if (!Number.isFinite(ms)) {
+            ignore(x, "invalid envelope ts");
             continue;
         }
         if (!x.actor.verified && !o.allowUnverified) {
-            v.ignored.push({ id: x.id, reason: "sender not verified" });
+            ignore(x, "sender not verified");
             continue;
         }
-        const seqKey = x.actor.address + "|" + t.seq;
-        const payload = canonicalJson(t);
-        const prior = bySeq.get(seqKey);
-        if (prior !== undefined) {
-            if (prior !== payload)
-                v.conflicts.push(x.actor.address + " reused seq " + t.seq + " with a different payload (" + x.id + ")");
-            v.ignored.push({ id: x.id, reason: "duplicate seq" });
+        const key = x.id + "|" + (x.actor.host_key ?? "-");
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        admitted.push({ ...x, ms, auth: isAuth(x.actor) });
+    }
+    // 2. one message per (sender, seq)
+    admitted.sort((a, b) => cmpStr(a.actor.address, b.actor.address) || a.task.seq - b.task.seq || a.ms - b.ms || cmpStr(a.id, b.id));
+    const unique = [];
+    for (const x of admitted) {
+        const prev = unique[unique.length - 1];
+        if (prev && prev.actor.address === x.actor.address && prev.task.seq === x.task.seq) {
+            if (canonicalJson(prev.task) !== canonicalJson(x.task))
+                v.conflicts.push(x.actor.address + " reused seq " + x.task.seq + " with a different payload (" + x.id + ")");
+            ignore(x, "duplicate seq");
             continue;
         }
-        bySeq.set(seqKey, payload);
-        const auth = isAuth(x.actor);
+        unique.push(x);
+    }
+    const answers = [];
+    const answer = (x, by) => answers.push({ op: x.task.op, ref: x.reply_to ?? null, by, ms: x.ms });
+    // 3. pass 1: authority claims and releases (unique is already in (sender, seq) order)
+    const isGeneration = (x) => x.auth && x.task.stage === "applied" && (x.task.op === "claim" || x.task.op === "release");
+    for (const x of unique.filter(isGeneration)) {
+        const t = x.task;
+        if (t.op === "claim") {
+            const holder = t.holder, epoch = t.epoch;
+            if (v.epoch !== null && epoch < v.epoch) {
+                ignore(x, "stale epoch " + epoch + " < " + v.epoch);
+                continue;
+            }
+            if (v.epoch === epoch && v.holder && v.holder.agent !== holder.agent) {
+                v.conflicts.push("epoch " + epoch + " claimed by both " + v.holder.agent + " and " + holder.agent);
+                ignore(x, "conflicting claim at the same epoch");
+                continue;
+            }
+            v.holder = { agent: holder.agent, session: holder.session ?? null, epoch, lease_expires_at: t.lease_expires_at ?? null, confirmed: true, lease_lapsed: false };
+            v.epoch = epoch;
+            v.release_reported = null;
+            answer(x, holder.agent);
+        }
+        else {
+            if (t.epoch !== undefined && v.epoch !== null && t.epoch < v.epoch) {
+                ignore(x, "stale epoch " + t.epoch + " < " + v.epoch);
+                continue;
+            }
+            if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch)) {
+                v.conflicts.push("authority release at epoch " + t.epoch + " ahead of the claim epoch " + v.epoch + " (" + x.id + ")");
+                ignore(x, "release epoch ahead of the confirmed claim");
+                continue;
+            }
+            v.holder = null;
+            answer(x, null);
+        }
+    }
+    // 4. pass 2: per sender in seq order, senders interleaved by ts
+    const queues = new Map();
+    for (const x of unique)
+        if (!isGeneration(x)) {
+            const q = queues.get(x.actor.address);
+            if (q)
+                q.push(x);
+            else
+                queues.set(x.actor.address, [x]);
+        }
+    const heads = [...queues.values()];
+    const pending = [];
+    for (;;) {
+        let best = -1;
+        for (let i = 0; i < heads.length; i++) {
+            if (!heads[i].length)
+                continue;
+            const a = heads[i][0], b = best < 0 ? null : heads[best][0];
+            if (!b || a.ms - b.ms < 0 || (a.ms === b.ms && (cmpStr(a.actor.address, b.actor.address) || cmpStr(a.id, b.id)) < 0))
+                best = i;
+        }
+        if (best < 0)
+            break;
+        const x = heads[best].shift();
+        const t = x.task, auth = x.auth, sender = x.actor.address;
         if (t.stage === "intent") {
-            const expired = t.expires_at !== undefined && Date.parse(t.expires_at) <= now;
-            if (!expired)
-                pending.push({ id: x.id, op: t.op, by: x.actor.address, expires_at: t.expires_at ?? null, at: index });
+            const far = checkIntentHorizon(t, x.ts);
+            if (far) {
+                ignore(x, far);
+                continue;
+            }
+            if (Date.parse(t.expires_at) > now)
+                pending.push({ id: x.id, op: t.op, by: sender, expires_at: t.expires_at ?? null, ms: x.ms });
             continue;
         }
         if (t.stage === "refused") {
             if (!auth) {
-                v.ignored.push({ id: x.id, reason: "refusal not from the task authority" });
+                ignore(x, "refusal not from the task authority");
                 continue;
             }
             v.refusals.push({ id: x.id, op: t.op, code: t.code ?? "", holder: t.holder?.agent ?? null });
-            answered.set(t.op, index);
+            answer(x, null);
             continue;
         }
         // applied
         if (t.op === "claim") {
-            const holder = t.holder;
-            if (!auth && holder.agent !== x.actor.address) {
-                v.ignored.push({ id: x.id, reason: "a claim report names someone other than its sender" });
+            // an authority claim was handled in pass 1; this is a self-report
+            const holder = t.holder, epoch = t.epoch;
+            if (holder.agent !== sender) {
+                ignore(x, "a claim report names someone other than its sender");
                 continue;
             }
-            if (v.epoch !== null && t.epoch !== undefined && t.epoch < v.epoch) {
-                v.ignored.push({ id: x.id, reason: "stale epoch " + t.epoch + " < " + v.epoch });
+            if (v.holder) {
+                ignore(x, "unconfirmed claim report while a confirmed holder exists");
                 continue;
             }
-            if (v.holder && t.epoch !== undefined && v.epoch === t.epoch && v.holder.agent !== holder.agent) {
-                v.conflicts.push("epoch " + t.epoch + " claimed by both " + v.holder.agent + " and " + holder.agent);
-                if (!auth || v.holder.confirmed) {
-                    v.ignored.push({ id: x.id, reason: "conflicting claim at the same epoch" });
-                    continue;
-                }
-            }
-            if (v.holder?.confirmed && !auth) {
-                v.ignored.push({ id: x.id, reason: "unconfirmed claim report while a confirmed holder exists" });
+            if (v.reported && epoch < v.reported.epoch) {
+                ignore(x, "stale reported epoch " + epoch + " < " + v.reported.epoch);
                 continue;
             }
-            v.holder = { agent: holder.agent, session: holder.session ?? null, epoch: t.epoch ?? null, lease_expires_at: t.lease_expires_at ?? null, confirmed: auth };
-            v.epoch = t.epoch ?? v.epoch;
-            answered.set("claim", index);
+            if (v.reported && epoch === v.reported.epoch && v.reported.agent !== holder.agent) {
+                v.conflicts.push("epoch " + epoch + " claimed by both " + v.reported.agent + " and " + holder.agent + " (unconfirmed)");
+                ignore(x, "conflicting claim report at the same epoch");
+                continue;
+            }
+            v.reported = { agent: holder.agent, session: holder.session ?? null, epoch, lease_expires_at: t.lease_expires_at ?? null };
             continue;
         }
         if (t.op === "verdict") {
-            if (v.holder && v.holder.agent === x.actor.address) {
-                v.ignored.push({ id: x.id, reason: "the holder cannot record a verdict on its own task" });
+            if (v.holder?.agent === sender || v.reported?.agent === sender) {
+                ignore(x, "the holder cannot record a verdict on its own task");
                 continue;
             }
-            const i = v.verdicts.findIndex((r) => r.pr === t.pr && r.head === t.head && r.ac === t.ac && r.reviewer === x.actor.address);
-            const row = { pr: t.pr, head: t.head, ac: t.ac, verdict: t.verdict, reviewer: x.actor.address, packet_sha256: t.packet_sha256 };
+            const i = v.verdicts.findIndex((r) => r.pr === t.pr && r.head === t.head && r.ac === t.ac && r.reviewer === sender);
+            const row = { pr: t.pr, head: t.head, ac: t.ac, verdict: t.verdict, reviewer: sender, packet_sha256: t.packet_sha256 };
             if (i >= 0)
                 v.verdicts[i] = row;
             else
                 v.verdicts.push(row);
-            answered.set("verdict", index);
+            answer(x, sender);
             continue;
         }
-        const fromHolder = v.holder !== null && v.holder.agent === x.actor.address;
+        if (!HOLDER_OPS.has(t.op))
+            continue;
+        const fromHolder = v.holder !== null && v.holder.agent === sender;
         if (!auth && !fromHolder) {
-            v.ignored.push({ id: x.id, reason: "not from the holder or the task authority" });
+            ignore(x, "not from the holder or the task authority");
             continue;
         }
         if (v.epoch !== null && t.epoch !== undefined && t.epoch < v.epoch) {
-            v.ignored.push({ id: x.id, reason: "stale epoch " + t.epoch + " < " + v.epoch });
+            ignore(x, "stale epoch " + t.epoch + " < " + v.epoch);
             continue;
         }
-        if (!auth && v.epoch !== null && t.epoch === undefined) {
-            v.ignored.push({ id: x.id, reason: "holder event without an epoch while the claim has one" });
+        if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch)) {
+            v.conflicts.push(sender + " acted under epoch " + t.epoch + " ahead of the confirmed claim epoch " + v.epoch + " (" + x.id + ")");
+            ignore(x, "epoch ahead of the confirmed claim (parked)");
             continue;
         }
-        answered.set(t.op, index);
+        if (!auth) {
+            if (t.epoch === undefined) {
+                ignore(x, "holder event without an epoch while the claim has one");
+                continue;
+            }
+            const lease = v.holder.lease_expires_at;
+            if (lease !== null && x.ms > Date.parse(lease)) {
+                ignore(x, "holder event after the lease lapsed");
+                continue;
+            }
+        }
+        answer(x, sender);
         switch (t.op) {
             case "release":
-                v.holder = null;
-                break;
+                v.release_reported = { by: sender, epoch: t.epoch ?? null, at: x.ts };
+                break; // authority releases are pass 1
             case "progress":
                 if (t.state)
                     v.state = t.state;
@@ -442,17 +555,20 @@ export function reduceTaskEvents(task, observations, o = {}) {
                         v.child_ids.push(c);
                 break;
             case "handoff":
-                v.handoffs.push({ to: t.to, by: x.actor.address, at: x.ts });
+                v.handoffs.push({ to: t.to, by: sender, at: x.ts });
                 break;
             case "review_request":
-                v.reviews.push({ pr: t.pr, head: t.head, acs: [...t.acs], reviewer: t.reviewer ?? null, by: x.actor.address });
+                v.reviews.push({ pr: t.pr, head: t.head, acs: [...t.acs], reviewer: t.reviewer ?? null, by: sender });
                 break;
             case "done":
-                v.done = { confirmed: auth, by: x.actor.address, pr: t.pr ?? null, commit: t.commit ?? null };
+                v.done = { confirmed: auth, by: sender, pr: t.pr ?? null, commit: t.commit ?? null };
                 break;
         }
     }
-    // An intent stays pending until a later applied or refused message for the same op.
-    v.pending = pending.filter((p) => (answered.get(p.op) ?? -1) < p.at).map(({ at: _at, ...p }) => p);
+    if (v.holder)
+        v.holder.lease_lapsed = v.holder.lease_expires_at !== null && Date.parse(v.holder.lease_expires_at) <= now;
+    v.pending = pending
+        .filter((p) => !answers.some((a) => a.op === p.op && (a.ref === p.id || (a.ref === null && a.by === p.by && a.ms >= p.ms))))
+        .map(({ ms: _ms, ...p }) => p);
     return v;
 }
