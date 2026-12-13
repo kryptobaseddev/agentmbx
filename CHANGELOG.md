@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.65 — 2026-12-13
+
+- Add stateless `agentmbx/relay` subpath export (`src/relay-stateless.ts`) for Cleo Nexus and cloud hubs, with zero SQLite/filesystem/store imports (PR #444, T792).
+- Add R9 `sender_verification: "cloud-delegated"` envelope verification under receiver `ask` policy (PR #444, T792).
+- Add P1a top-level signed `metadata` field (plain JSON, max 4096 canonical bytes, depth 4, 64 keys) (PR #444, T792).
+- Add P1b cloud broadcast recipients (`*`, `role:<role>`, `task:<id>`) with multi-target fan-out under receiver `ask` policy (PR #444, T792).
+
 ## Unreleased
 
 - **agentmbx/relay: a stateless relay v2 client for cloud hosts (P0).** "import { createStatelessRelayClient, signRelayRequest, relayInfo, pushItems, pullItems, ackThrough, getEncKey, getDirectory, getOwnerDirectory, normalizeOutboundKind } from 'agentmbx/relay'" (dist/relay-stateless.js, types in dist/types). No SQLite, no filesystem, no module state: every call takes { relayUrl, project, host, hostKey, grant?, fetch? }, so Cleo Nexus can send and receive as a cloud identity behind its own storage. Hop headers (x-mbx-host, x-mbx-key, x-mbx-ts, x-mbx-sig, x-mbx-grant) and the signed bytes match relay-cf exactly. The client builds, signs and seals v3 envelopes per target X25519 key (from a signed, current enc-key ad of the pinned host key, never a v1 ad), verifies relay accepts against a pinned relay key, opens pulled items (shape, sealed body, host signature, optional sender-key pin) and never throws on a bad item. Keys may be raw base64/base64url, bytes, PEM, KeyObject, JWK, or a signer/opener callback. Retries must re-push the exact items a send returned: sealing is randomized, and relay-cf refuses a fresh seal of the same id as a conflict.
