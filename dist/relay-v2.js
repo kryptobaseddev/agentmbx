@@ -55,7 +55,7 @@ function hop(node, method, pathAndQuery, body, grant) {
 }
 async function call(s, node, method, pathAndQuery, obj) {
     const body = obj === undefined ? "" : JSON.stringify(obj);
-    const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body, s.grant), body: body || undefined, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body, s.grant), body: body || undefined, ...(s.grant ? { redirect: "error" } : {}), signal: AbortSignal.timeout(15_000) }).catch(() => null);
     if (!res)
         return { status: 0, json: { error: "relay unreachable" } };
     if (res.status === 401)
@@ -104,7 +104,7 @@ function grantGate(node, relay, force = false) {
  *  so the answer says whether the relay's store knows this host (`you`). */
 async function fetchInfo(relay, f, node, grant) {
     const path = "/v2/relay/info";
-    const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "", grant) } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
+    const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "", grant) } : {}), ...(grant ? { redirect: "error" } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
     if (!res)
         return { info: null, status: 0 };
     if (res.status !== 200)
@@ -119,10 +119,30 @@ export async function relayInfo(relay, f = fetch) { return (await fetchInfo(rela
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
 export async function relayRoute(node, relay, f = fetch) {
-    const gate = grantGate(node, relay);
+    let gate = grantGate(node, relay);
     if (!gate.ok)
         return { mode: "skip", why: gate.problem.message }; // a grant that would be refused is not sent; the state says why
-    const { info, status } = await fetchInfo(relay, f, node, gate.token);
+    let r = await fetchInfo(relay, f, node, gate.token);
+    let refused = grantInfoRefused(gate.token, r);
+    if (refused) {
+        // The relay did not admit the grant (it answers info without "you", or 401): re-read the source, since a refreshed grant may be waiting
+        // there, and try once more if the grant changed. Otherwise record grant-refused with the fix (review of #447: an info 401 read as unreachable).
+        dropGrantCache();
+        const again = grantGate(node, relay, true);
+        if (!again.ok)
+            return { mode: "skip", why: again.problem.message };
+        if (again.token && again.token !== gate.token) {
+            r = await fetchInfo(relay, f, node, again.token);
+            refused = grantInfoRefused(again.token, r);
+        }
+        gate = again;
+        if (refused && r.status === 401) {
+            const t = grantRefusedText(node, relay);
+            setState(node, relay, { state: "grant-refused", status: 401, detail: "401: " + t.detail, fix: t.fix });
+            return { mode: "skip", why: t.detail };
+        }
+    }
+    const { info, status } = r;
     if (!info) {
         if (status === 404 && !kv(node, `relay-key:${relay}`))
             return { mode: "v1" };
@@ -130,8 +150,13 @@ export async function relayRoute(node, relay, f = fetch) {
         setState(node, relay, { state: "unreachable", detail: why, status });
         return { mode: "skip", why };
     }
-    const session = await relayOpen(node, relay, f, info).catch(() => null);
+    const session = await relayOpen(node, relay, f, info, gate.token).catch(() => null);
     return session ? { mode: "v2", session } : { mode: "skip", why: "relay session could not open (see doctor)" };
+}
+/** A signed info hop that carried a grant and came back 401, or 200 without "you" (relay-cf answers a refused grant that way, and so does a host
+ *  that is simply not enrolled yet): worth re-reading the grant source once. Only a 401 stops the pass; a missing "you" goes on to enrolment. */
+function grantInfoRefused(token, r) {
+    return !!token && (r.status === 401 || (!!r.info && !r.info.you));
 }
 /** `relay set --key` accepts a fingerprint as `agentmbx relay serve` prints it (any case, with or without dashes) or the
  *  full base64 relay public key. Null when it is neither. */
@@ -214,29 +239,30 @@ export async function relayPin(node, relay, key, f = fetch) {
  * relay's store has this host enrolled and its current enc-key ad, and publish the senders it accepts. Null: nothing
  * goes over the relay this tick, and relayState says why.
  */
-export async function relayOpen(node, relay, f = fetch, given) {
-    let gate = grantGate(node, relay);
+/** checkedGrant: relayRoute already settled the grant (re-read and one retry done); a direct caller checks here. */
+export async function relayOpen(node, relay, f = fetch, given, checkedGrant) {
+    let gate = checkedGrant ? { ok: true, token: checkedGrant } : grantGate(node, relay);
     if (!gate.ok)
         return null;
-    let info = given ?? (await fetchInfo(relay, f, node, gate.token)).info;
+    let info = given;
+    if (!info) {
+        let r = await fetchInfo(relay, f, node, gate.token);
+        if (!checkedGrant && grantInfoRefused(gate.token, r)) {
+            dropGrantCache();
+            const again = grantGate(node, relay, true);
+            if (!again.ok)
+                return null;
+            if (again.token && again.token !== gate.token)
+                r = await fetchInfo(relay, f, node, again.token);
+            gate = again;
+        }
+        info = r.info ?? undefined;
+    }
     if (!info)
         return null;
-    if (gate.token && !info.you) {
-        // A grant was shown and the relay did not admit this host: re-read the source (a refreshed grant may be waiting there) and try once more
-        // with it; the same grant again, or no refresh source, is a refusal the owner has to act on.
-        dropGrantCache();
-        const again = grantGate(node, relay, true);
-        if (!again.ok)
-            return null;
-        const retry = again.token && again.token !== gate.token ? (await fetchInfo(relay, f, node, again.token)).info : null;
-        if (!retry?.you) {
-            const t = grantRefusedText(node, relay);
-            setState(node, relay, { state: "grant-refused", status: 401, detail: t.detail, fix: t.fix, relay_fp: fingerprint(info.relay_pubkey), epoch: info.epoch });
-            return null;
-        }
-        info = retry;
-        gate = again;
-    }
+    // "you" missing is not a stop (review of #447): a valid grant admits the host on relay-cf's info hop, but a relay that ignores grants, or a host
+    // whose store row is gone, enrols the ordinary way below. A grant the relay refuses then shows up as a refused enrolment or a 401 on a later hop,
+    // and those record grant-refused.
     if (!checkRelayKey(node, relay, info.relay_pubkey))
         return null;
     rememberMinPoll(node, relay, info.limits.min_poll_ms); // H1: the daemon paces its relay pass by this floor
@@ -322,6 +348,13 @@ async function ensureEnrolled(node, s) {
     const failed = (status, error) => {
         const detail = `${status ? `${status}: ` : ""}${String(error ?? "") || (status ? "refused" : "relay unreachable")}`.slice(0, 300);
         node.store.audit("relay.enrol_failed", { relay: s.relay, status, error: String(error ?? "") });
+        // A grant was sent and the relay still would not enrol this host (a grant-only project refuses the legacy enrolment, 403): the grant was not
+        // admitted, so say that, with the fix, instead of a plain enrolment failure.
+        if (s.grant && (status === 401 || status === 403)) {
+            const t = grantRefusedText(node, s.relay);
+            setState(node, s.relay, { state: "grant-refused", status, detail: "enrolment refused, " + detail + ". " + t.detail, fix: t.fix, relay_fp: fingerprint(s.info.relay_pubkey), epoch: s.info.epoch });
+            return false;
+        }
         setState(node, s.relay, { state: "enrol-failed", status, detail, relay_fp: fingerprint(s.info.relay_pubkey), epoch: s.info.epoch });
         return false;
     };

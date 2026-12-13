@@ -48,8 +48,15 @@ export function relayTarget(url) {
     const m = /^\/p\/([^/]+)\/*$/.exec(u.pathname);
     if (!m)
         return null;
+    let project;
+    try {
+        project = decodeURIComponent(m[1]);
+    }
+    catch {
+        return null;
+    } // a malformed %-escape (review of #447): not a project name, never a thrown URIError
     const h = u.hostname.replace(/^\[|\]$/g, "");
-    return { origin: u.origin, project: decodeURIComponent(m[1]), loopback: h === "localhost" || h === "127.0.0.1" || h === "::1", https: u.protocol === "https:" };
+    return { origin: u.origin, project, loopback: h === "localhost" || h === "127.0.0.1" || h === "::1", https: u.protocol === "https:" };
 }
 const cache = new Map();
 /** Forget what was read from a grant file, so the next use reads it again (a relay refusal calls this). */

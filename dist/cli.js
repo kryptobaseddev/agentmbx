@@ -155,7 +155,7 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx relay [serve [--port N]]                 run an untrusted store-and-forward relay (ADR-035 reference)
   agentmbx relay set <url> [--key <fingerprint>]    point this daemon at a relay and pin its key (--key: only that key, never trust on first use)
   agentmbx relay unset                              stop using the relay (picked up on daemon start)
-  agentmbx relay grant set <file> [--relay <url>]   send the Nexus grant in <file> (re-read as it is refreshed) to that relay project only | grant unset | grant status [--json]
+  agentmbx relay grant set <file> [--relay <url>]   send the Nexus grant in <file> (re-read as it is refreshed) to that relay project only; use this for a launchd/systemd daemon, which never sees the MBX_RELAY_GRANT* env vars | grant unset | grant status [--json]
   agentmbx relay backup <file> [--store-dir DIR]    online backup of a relay store (safe while it runs); prints a receipt
   agentmbx relay restore <file> [--store-dir DIR] [--force]   replace a stopped relay's store: new epoch, revocations kept, rollback copy
   agentmbx relay log [--store-dir DIR] [--json] [--limit N]    the relay's receipts: backups, restores, epoch rotations, sweeps

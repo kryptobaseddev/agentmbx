@@ -91,7 +91,8 @@ export declare function relayPin(node: MbxNode, relay: string, key?: string, f?:
  * relay's store has this host enrolled and its current enc-key ad, and publish the senders it accepts. Null: nothing
  * goes over the relay this tick, and relayState says why.
  */
-export declare function relayOpen(node: MbxNode, relay: string, f?: typeof fetch, given?: RelayInfo): Promise<RelaySession | null>;
+/** checkedGrant: relayRoute already settled the grant (re-read and one retry done); a direct caller checks here. */
+export declare function relayOpen(node: MbxNode, relay: string, f?: typeof fetch, given?: RelayInfo, checkedGrant?: string): Promise<RelaySession | null>;
 /** Enrolment retries after a likely clock skew: 1 min, doubling, at most 1 h. */
 export declare const ENROL_BACKOFF_BASE_MS = 60000, ENROL_BACKOFF_MAX_MS = 3600000;
 /** The reason prefix doctor reports as a replayed (rolled-back) enc-key ad. */

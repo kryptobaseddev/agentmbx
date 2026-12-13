@@ -252,3 +252,105 @@ test("agentmbx relay grant set/status/unset: the file is stored, the grant is no
   assert.equal((JSON.parse(readFileSync(join(w.home, "config.json"), "utf8")) as { relay_grant?: unknown }).relay_grant, undefined);
 });
 
+
+// ---- review of #447 ------------------------------------------------------------------------------------------------
+import { createServer } from "node:http";
+
+test("review #447 blocking: a 307 to another origin never carries the grant there (real fetch, two servers)", async (t) => {
+  const w = await world(t);
+  const token = mint(w.node); w.accepted.add(token);
+  process.env.MBX_RELAY_GRANT_FILE = grantFile(w.home, token); process.env.MBX_RELAY_GRANT_RELAY = w.relay;
+  const leaked: { path: string; grant: string | undefined }[] = [];
+  const b = createServer((req, res) => { leaked.push({ path: req.url ?? "", grant: req.headers["x-mbx-grant"] as string | undefined }); res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
+  await new Promise<void>((r) => b.listen(0, "127.0.0.1", () => r()));
+  const bOrigin = "http://127.0.0.1:" + (b.address() as AddressInfo).port;
+  let redirects = 0;
+  const a = createServer((req, res) => { redirects++; res.writeHead(307, { location: bOrigin + (req.url ?? "/") }); res.end(); });
+  await new Promise<void>((r) => a.listen(0, "127.0.0.1", () => r()));
+  t.after(() => { a.close(); b.close(); });
+  const relayA = "http://127.0.0.1:" + (a.address() as AddressInfo).port + "/p/cleo";
+  process.env.MBX_RELAY_GRANT_RELAY = relayA;
+  // sanity: with the default redirect mode the header does reach the second origin (what the review reproduced)
+  await fetch(relayA + "/v2/relay/info", { headers: { "x-mbx-grant": token } });
+  assert.equal(leaked.length, 1, "default follow reaches B"); leaked.length = 0;
+  w.node.registerAgent("alice");
+  const route = await relayRoute(w.node, relayA, fetch);
+  assert.equal(route.mode, "skip");
+  assert.equal(await relayOpen(w.node, relayA, fetch), null);
+  assert.ok(redirects >= 3, "A was asked");
+  assert.deepEqual(leaked, [], "the second origin never saw a request, so never the grant");
+});
+
+test("review #447: an info hop answered 401 while a grant was sent is grant-refused, not unreachable", async (t) => {
+  const w = await world(t);
+  const token = mint(w.node);
+  process.env.MBX_RELAY_GRANT_FILE = grantFile(w.home, token); process.env.MBX_RELAY_GRANT_RELAY = w.relay;
+  w.forced = (path) => path.endsWith("/v2/relay/info") ? { status: 401, body: { error: "bad relay hop" } } : null;
+  const route = await relayRoute(w.node, w.relay, w.f);
+  assert.equal(route.mode, "skip");
+  const st = relayState(w.node, w.relay)!;
+  assert.equal(st.state, "grant-refused"); assert.equal(st.status, 401); assert.match(st.fix!, /NEXUS_PROJECTS/);
+  // without a grant the same 401 stays what it was
+  delete process.env.MBX_RELAY_GRANT_FILE;
+  await relayRoute(w.node, w.relay, w.f);
+  assert.equal(relayState(w.node, w.relay)!.state, "unreachable");
+});
+
+test("review #447: a host with a valid grant that was never enrolled is admitted and enrols; nothing stops on a missing 'you'", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-grant-new-"));
+  const node = new MbxNode(home, { host: "alpha" });
+  const server = await startRelayServer(new RelayCore(), 0, "127.0.0.1");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port, relay = origin + "/p/cleo";
+  t.after(() => { for (const k of ["MBX_RELAY_GRANT_FILE", "MBX_RELAY_GRANT_RELAY"]) delete process.env[k]; dropGrantCache(); node.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); return new Promise<void>((r) => server.close(() => r())); });
+  const token = mint(node);
+  process.env.MBX_RELAY_GRANT_FILE = grantFile(home, token); process.env.MBX_RELAY_GRANT_RELAY = relay;
+  const seen: string[] = [];
+  // relay-cf shape for a grant-only project: a hop is admitted only with the accepted grant; legacy challenge/enrol refuse a host that has no grant admission (403)
+  const f: typeof fetch = async (input, init) => {
+    const u = new URL(String(input)), h = new Headers(init?.headers), g = h.get("x-mbx-grant");
+    seen.push(u.pathname);
+    h.delete("x-mbx-grant");
+    if (g !== token) {
+      if (u.pathname.endsWith("/v1/relay/enrol")) return new Response(JSON.stringify({ error: "enrolment not authorized yet" }), { status: 403 });
+      h.delete("x-mbx-sig");
+    }
+    return fetch(origin + u.pathname.replace(/^\/p\/cleo/, "") + u.search, { ...init, headers: h });
+  };
+  const route = await relayRoute(node, relay, f);
+  assert.equal(route.mode, "v2", JSON.stringify(relayState(node, relay)));
+  assert.equal(relayState(node, relay)?.state, "ok");
+  assert.ok(seen.some((p) => p.endsWith("/v1/relay/enrol")), "the never-enrolled host ran the enrolment: " + seen.join(","));
+});
+
+test("review #447: a grant the relay does not admit, on a host that cannot enrol, is reported grant-refused after enrolment is tried", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-grant-bad-"));
+  const node = new MbxNode(home, { host: "alpha" });
+  const server = await startRelayServer(new RelayCore(), 0, "127.0.0.1");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port, relay = origin + "/p/cleo";
+  t.after(() => { for (const k of ["MBX_RELAY_GRANT_FILE", "MBX_RELAY_GRANT_RELAY"]) delete process.env[k]; dropGrantCache(); node.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); return new Promise<void>((r) => server.close(() => r())); });
+  const token = mint(node);
+  process.env.MBX_RELAY_GRANT_FILE = grantFile(home, token); process.env.MBX_RELAY_GRANT_RELAY = relay;
+  const f: typeof fetch = async (input, init) => {
+    const u = new URL(String(input)), h = new Headers(init?.headers);
+    h.delete("x-mbx-grant"); // the relay never accepts this grant
+    if (u.pathname.endsWith("/v1/relay/enrol")) return new Response(JSON.stringify({ error: "enrolment not authorized yet" }), { status: 403 });
+    h.delete("x-mbx-sig");
+    return fetch(origin + u.pathname.replace(/^\/p\/cleo/, "") + u.search, { ...init, headers: h });
+  };
+  assert.equal((await relayRoute(node, relay, f)).mode, "skip");
+  const st = relayState(node, relay)!;
+  assert.equal(st.state, "grant-refused", JSON.stringify(st)); assert.equal(st.status, 403);
+});
+
+test("review #447: a malformed percent-escape in the project name is not a project, and never throws", async (t) => {
+  const w = await world(t);
+  assert.equal(relayTarget("https://relay.example.com/p/%E0%A4%A"), null);
+  assert.equal(relayTarget(w.relay)?.project, "cleo");
+  process.env.MBX_RELAY_GRANT_FILE = grantFile(w.home, mint(w.node)); process.env.MBX_RELAY_GRANT_RELAY = "https://relay.example.com/p/%E0%A4%A";
+  const g = resolveRelayGrant(w.node, w.relay);
+  assert.ok(g.kind === "bad" && g.problem.code === "unbound" && /not a project base URL/.test(g.problem.message));
+  const cli = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "relay", "grant", "status", "--json"], { encoding: "utf8", timeout: 30_000,
+    env: { ...process.env, MBX_HOME: w.home, AGENTMBX_DEV: "1", MBX_NO_UPDATE_CHECK: "1", MBX_RELAY_URL: w.relay } });
+  assert.equal(cli.status, 0, cli.stderr); assert.doesNotMatch(cli.stderr, /URIError/);
+});
+

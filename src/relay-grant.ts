@@ -56,8 +56,10 @@ export function relayTarget(url: string): { origin: string; project: string; loo
   if (u.protocol !== "https:" && u.protocol !== "http:") return null;
   const m = /^\/p\/([^/]+)\/*$/.exec(u.pathname);
   if (!m) return null;
+  let project: string;
+  try { project = decodeURIComponent(m[1]!); } catch { return null; } // a malformed %-escape (review of #447): not a project name, never a thrown URIError
   const h = u.hostname.replace(/^\[|\]$/g, "");
-  return { origin: u.origin, project: decodeURIComponent(m[1]!), loopback: h === "localhost" || h === "127.0.0.1" || h === "::1", https: u.protocol === "https:" };
+  return { origin: u.origin, project, loopback: h === "localhost" || h === "127.0.0.1" || h === "::1", https: u.protocol === "https:" };
 }
 
 const cache = new Map<string, { sig: string; token: string | null }>();

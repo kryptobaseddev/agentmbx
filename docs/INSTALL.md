@@ -168,6 +168,8 @@ sees plaintext bodies — envelopes are sealed for the recipient before they lea
    only to loopback), and never logs it. The grant must name this daemon's host key and project (and host name, if it carries one): `agentmbx relay grant status`
    and `agentmbx doctor` show its validity dates and, when it would be refused, why and what to do. Env alternatives: `MBX_RELAY_GRANT_FILE`,
    `MBX_RELAY_GRANT` (a fixed value nothing refreshes), each with `MBX_RELAY_GRANT_RELAY`.
+   An installed daemon (launchd on macOS, systemd on Linux) only gets `MBX_HOME` and `PATH` in its environment, so the env vars never reach it:
+   use `agentmbx relay grant set <file> --relay <url>` (config.json) there. Refreshers should write the file to a temp file and rename it over the old one.
 3. That's it: mail to unreachable peers flows through the relay and is pulled by the peer; `agentmbx doctor`
    reports the pinned relay key, enrolment, why relay mail waits (a refused enrolment, a peer without a valid
    encryption key ad) and how many messages are queued. A relay problem never drops queued mail silently: the sender is alerted.
