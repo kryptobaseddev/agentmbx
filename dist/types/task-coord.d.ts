@@ -1,0 +1,244 @@
+import type { Envelope, Kind } from "./envelope.ts";
+export declare const TASK_V1: "task/v1";
+export declare const TASK_BODY_V1: "task-body/v1";
+export declare const TASK_OPS: readonly ["claim", "release", "progress", "block", "unblock", "decompose", "handoff", "review_request", "verdict", "done"];
+export type TaskOp = (typeof TASK_OPS)[number];
+export declare const TASK_STAGES: readonly ["intent", "applied", "refused"];
+export type TaskStage = (typeof TASK_STAGES)[number];
+export declare const CLAIM_MODES: readonly ["acquire", "renew", "take-over"];
+export declare const PROGRESS_STATES: readonly ["active", "testing", "in_review", "paused"];
+export declare const BLOCK_NEEDS: readonly ["owner", "agent", "external"];
+export declare const VERDICTS: readonly ["met", "unmet"];
+/** A CLEO task id. Same form as presence.ts TASK_RE (the only form task:<id> addresses), capped at 16 characters. */
+export declare const TASK_ID_RE: RegExp;
+/** An acceptance-criterion alias as CLEO names them (AC1, AC12). */
+export declare const AC_RE: RegExp;
+/** A relay project slug (relay-stateless PROJECT_RE). */
+export declare const TASK_PROJECT_RE: RegExp;
+/** Caps: lists in metadata and in the body. Metadata as a whole must also pass envelope checkMetadata (4 KiB, depth 4, 64 keys). */
+export declare const TASK_LIMITS: {
+    readonly maxList: 50;
+    readonly maxSeq: number;
+    readonly maxMetaBytes: 2048;
+    readonly maxChildren: 20;
+    readonly maxAcs: 20;
+    readonly maxTitle: 200;
+    readonly maxAcText: 500;
+    readonly maxNote: 4000;
+    readonly maxReason: 2000;
+    readonly maxBodyBytes: number;
+};
+export interface TaskHolder {
+    agent: string;
+    session?: string;
+}
+/** The signed metadata.task object. Every field except v/op/stage/task/seq is optional and allowed only where listed. */
+export interface TaskMeta {
+    v: typeof TASK_V1;
+    op: TaskOp;
+    stage: TaskStage;
+    task: string;
+    /** The sender's own counter for this task, strictly increasing per (sender, task). */
+    seq: number;
+    /** Relay project slug, when the task belongs to a cross-host project. */
+    project?: string;
+    /** The claim generation this message acts under (holder events) or reports (authority claim events). */
+    epoch?: number;
+    /** Intents only: the authority refuses the intent after this instant (offline relay delivery must not apply stale intents). */
+    expires_at?: string;
+    /** Refused only: a machine reason such as CLEO's E_TASK_CLAIMED. */
+    code?: string;
+    /** Applied claim, or a refused claim naming the current holder: the claim holder CLEO recorded. */
+    holder?: TaskHolder;
+    /** Applied claim: CLEO's lease_expires_at. */
+    lease_expires_at?: string;
+    mode?: (typeof CLAIM_MODES)[number];
+    state?: (typeof PROGRESS_STATES)[number];
+    pct?: number;
+    blocked_by?: string[];
+    needs?: (typeof BLOCK_NEEDS)[number];
+    children?: number;
+    child_ids?: string[];
+    to?: string;
+    pr?: number;
+    head?: string;
+    acs?: string[];
+    reviewer?: string;
+    ac?: string;
+    verdict?: (typeof VERDICTS)[number];
+    packet_sha256?: string;
+    commit?: string;
+}
+export type TaskMetaInput = Omit<TaskMeta, "v">;
+export type TaskMetadata = {
+    task: TaskMeta;
+};
+/** Sorted-key JSON (the same form as crypto.ts canonical), here without node imports. */
+export declare function canonicalJson(value: unknown): string;
+/** Null when x is a valid metadata.task object; otherwise why not. Unknown fields are refused, so nothing self-asserted
+ *  (an actor, an agent, a harness) can ride along and be mistaken for attribution. */
+export declare function checkTaskMeta(x: unknown): string | null;
+/** Build the envelope metadata for one task message ({ task }), validated. Merge other metadata keys (a cost footer) beside it. */
+export declare function buildTaskMetadata(input: TaskMetaInput): TaskMetadata;
+export type TaskMetaRead = {
+    ok: true;
+    task: TaskMeta;
+} | {
+    ok: false;
+    reason: string;
+} | null;
+/** The task object of an envelope's metadata: null when there is none, else the validated object or why not. Pass the
+ *  envelope (its metadata is read) or the metadata object itself. */
+export declare function readTaskMeta(source: {
+    metadata?: unknown;
+} | Record<string, unknown> | undefined | null): TaskMetaRead;
+/** The envelope kind and needs_reply a task message is sent with, so it wakes exactly who must act. Intents wake the
+ *  authority; refusals answer the requester; a handoff, a review request, an unmet verdict and a block that needs someone
+ *  wake their target; every other applied event is kind status (never wakes; it feeds task views). */
+export declare function taskEnvelopeKind(t: Pick<TaskMeta, "op" | "stage" | "verdict" | "needs">): {
+    kind: Kind;
+    needs_reply: boolean;
+};
+/** The one-line subject a task message carries: "task/v1 T123 claim intent". Readers must use metadata, not this. */
+export declare const taskSubject: (t: Pick<TaskMeta, "task" | "op" | "stage">) => string;
+/** The task address every live session on the task hears (node.route task:<id>). */
+export declare function taskAddress(task: string): string;
+/** The AgentMBX idempotency key for a task message (at most 100 characters). AgentMBX already scopes keys by sender, so
+ *  (sender, project, task, op, stage, seq) sends once; a retried send after a timeout returns the original message. */
+export declare function taskIdempotencyKey(t: Pick<TaskMeta, "task" | "op" | "stage" | "seq" | "project">): string;
+/** Who sent a task message, from verified envelope fields only. */
+export interface TaskActor {
+    /** envelope.from, e.g. vida-dev@mac-mini or claude-1@nexus-acme. */
+    address: string;
+    agent: string;
+    host: string;
+    /** The signing host key fingerprint (envelope.sig.key); null when unsigned. */
+    host_key: string | null;
+    /** meta.sender_verification as the sending host attested it ("unverified" when absent). */
+    verification: "leased" | "unverified" | "cloud-delegated";
+    /** The sub-agent label the mailbox signed for (meta.on_behalf_of). */
+    on_behalf_of: string | null;
+    /** The caller verified the host signature against a pinned key AND from is an address at sig.host. */
+    verified: boolean;
+    /** verified and the host attests a held identity lease: the strongest attribution AgentMBX gives today. */
+    leased: boolean;
+}
+/** Attribute a task message. senderVerified must come from the receiver's own check (MbxNode senderEvidence: the
+ *  envelope signature verifies against the host key pinned for sig.host) or, for Nexus, the relay key check; never from
+ *  the envelope itself. The task payload is never consulted. */
+export declare function taskActor(e: Pick<Envelope, "from" | "sig" | "meta">, o: {
+    senderVerified: boolean;
+}): TaskActor;
+export interface TaskChildSpec {
+    title: string;
+    acceptance: string[];
+}
+/** Prose that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
+export interface TaskBodyContent {
+    note?: string;
+    reason?: string;
+    children?: TaskChildSpec[];
+}
+/** Null when x is valid task body content. */
+export declare function checkTaskBody(x: unknown): string | null;
+/** A readable body: the summary prose, then one fenced machine block a reader can parse back. */
+export declare function renderTaskBody(summary: string, content: TaskBodyContent): string;
+export type TaskBodyRead = {
+    ok: true;
+    content: TaskBodyContent;
+    summary: string;
+} | {
+    ok: false;
+    reason: string;
+} | null;
+/** The task body block of a message body: null when there is none; exactly one block is accepted. */
+export declare function parseTaskBody(body: string): TaskBodyRead;
+/** One received task message, already attributed (taskActor) by the receiver. */
+export interface TaskObservation {
+    /** envelope.id (ULID). */
+    id: string;
+    /** envelope.ts. */
+    ts: string;
+    actor: TaskActor;
+    task: TaskMeta;
+}
+export interface TaskView {
+    task: string;
+    holder: {
+        agent: string;
+        session: string | null;
+        epoch: number | null;
+        lease_expires_at: string | null;
+        confirmed: boolean;
+    } | null;
+    epoch: number | null;
+    state: (typeof PROGRESS_STATES)[number] | null;
+    pct: number | null;
+    blocked: {
+        by: string[];
+        needs: (typeof BLOCK_NEEDS)[number] | null;
+        since: string;
+    } | null;
+    child_ids: string[];
+    reviews: {
+        pr: number;
+        head: string;
+        acs: string[];
+        reviewer: string | null;
+        by: string;
+    }[];
+    /** Latest verdict per (pr, head, ac, reviewer). */
+    verdicts: {
+        pr: number;
+        head: string;
+        ac: string;
+        verdict: (typeof VERDICTS)[number];
+        reviewer: string;
+        packet_sha256: string;
+    }[];
+    handoffs: {
+        to: string;
+        by: string;
+        at: string;
+    }[];
+    done: {
+        confirmed: boolean;
+        by: string;
+        pr: number | null;
+        commit: string | null;
+    } | null;
+    /** Intents not yet answered (no later applied or refused message for the same op) and not expired, oldest first. */
+    pending: {
+        id: string;
+        op: TaskOp;
+        by: string;
+        expires_at: string | null;
+    }[];
+    refusals: {
+        id: string;
+        op: TaskOp;
+        code: string;
+        holder: string | null;
+    }[];
+    conflicts: string[];
+    ignored: {
+        id: string;
+        reason: string;
+    }[];
+}
+export interface ReduceOptions {
+    /** Which signers are the task authority (the host that runs cleo for the project, or the cleo-rpc listener). Only their
+     *  applied claim/release/done events are confirmed; without this nothing is confirmed. */
+    isAuthority?: (actor: TaskActor) => boolean;
+    /** Accept unverified senders' events as unconfirmed reports (default false: they are ignored). */
+    allowUnverified?: boolean;
+    /** Clock for intent expiry (ms since the epoch). */
+    now?: number;
+}
+/** Fold observations of ONE task into its view. Order: envelope time, then the sender's seq, then id, so the result does
+ *  not depend on delivery order (epochs fence; they do not order). Duplicates (same envelope id) are dropped; a sender reusing a seq with a
+ *  different payload is a conflict and the later copy is ignored. Holder-side events (progress, block, unblock, release,
+ *  decompose, handoff, review_request, done) count only from the current holder or the authority, and only under the
+ *  current epoch: an event from an older claim generation is ignored (fencing). A verdict counts from anyone verified
+ *  except the current holder (an author never reviews its own task). */
+export declare function reduceTaskEvents(task: string, observations: readonly TaskObservation[], o?: ReduceOptions): TaskView;

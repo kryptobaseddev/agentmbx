@@ -8,6 +8,7 @@ import { FLEET_SOURCE, type FleetRead, type FleetReadAgent, type FleetReadHost }
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
+export * from "./task-coord.ts";
 export type Kind = Envelope["kind"];
 export declare const KINDS: readonly Kind[];
 /** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */

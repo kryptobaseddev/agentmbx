@@ -25,6 +25,8 @@ import { version } from "./version.ts";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
+// task/v1 task-coordination helpers (pure; also exported from agentmbx/relay).
+export * from "./task-coord.ts";
 
 export type Kind = Envelope["kind"];
 export const KINDS: readonly Kind[] = ["message", "request", "reply", "status", "decision", "alert", "task"];

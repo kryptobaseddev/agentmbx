@@ -24,6 +24,8 @@ import {
 
 export type { CostFooterMetadata, EncBody, EncAdRecord, Envelope, EnvelopeMetadata, Kind, Meta, SenderVerification };
 export { checkMetadata, checkShape, KINDS, SENDER_VERIFICATIONS, verifyEnvelope, envelopeSigningPayload };
+// task/v1 task-coordination helpers (pure, no node imports): Nexus builds and reads task messages with these.
+export * from "./task-coord.ts";
 
 /** relay-cf limits (QUOTA in relay-do.ts): per push batch, per item, per pull page, and the hop clock window. */
 export const RELAY_LIMITS = { maxBatch: 20, maxTargets: 16, maxPull: 100, maxGrantChars: 4096, maxHeaderChars: 512, hopWindowMs: 300_000 } as const;

@@ -22,6 +22,8 @@ import { fingerprint } from "./crypto.js";
 import { version } from "./version.js";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export { FLEET_SOURCE };
+// task/v1 task-coordination helpers (pure; also exported from agentmbx/relay).
+export * from "./task-coord.js";
 export const KINDS = ["message", "request", "reply", "status", "decision", "alert", "task"];
 /** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */
 export const EXIT_CODES = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, REFUSED: 6, WAIT_TIMEOUT: 7 };
