@@ -451,6 +451,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/project-mailbox.ts": { max: 1, category: "writer", why: "allocation checks that a slot name has no deliveries" },
   "src/receipts.ts": { max: 1, category: "per message", why: "the recipients of one message; a slot shows as a project mailbox" },
   "src/relay-v2.ts": { max: 1, category: "per message", why: "re-queues receipts for one message" },
+  "src/roster.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T801: untaken counts per mailbox for live roster rows, with notSlot(); matched only against identity names" },
   "src/resume-notice.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T189: the resume notice's open-thread count for the bound agent (d.agent=?); counts only, lists no names" },
   "src/retention.ts": { max: 7, category: "per message", why: "an unacked slot delivery keeps its message from being pruned; the 7th is pruneBatched's DELETE FROM deliveries for the ids in temp.prune_ids, the same per-message delete as prune() (PR #409)" },
   "src/store.ts": { max: 3, category: "schema", why: "triggers and the legacy visibility backfill" },
@@ -458,7 +459,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/sync-daemon.ts": { max: 2, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "cloud read model" },
   "src/unanswered.ts": { max: 4, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T765: the 2 h sweep lists agents with notSlot(); the auto-ack writer, the per-agent unanswered query and the alert note update work on one named mailbox or one message" },
   "src/wake-explain.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "TBD-WAKE: doctor wake lists recent mail for the one named recipient (d.agent=?); lists no mailbox names" },
-  "src/wake.ts": { max: 8, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "the dispatcher keys a slot row to the project's current lead (T557) and operates on the row's own mailbox; reconcile works per (message, mailbox) pair; T679 keepCodexNotice reads one row by (msg_id, agent) to decide whether an owned Codex queue notice is still due; T667 noteWatchReported/requeueWatchReported read and requeue one row by (msg_id, agent), never enumerate names" },
+  "src/wake.ts": { max: 10, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "T801 flagUntakenWakes marks per (msg_id, agent) row and alerts only for non-slot rows; the dispatcher keys a slot row to the project's current lead (T557) and operates on the row's own mailbox; reconcile works per (message, mailbox) pair; T679 keepCodexNotice reads one row by (msg_id, agent) to decide whether an owned Codex queue notice is still due; T667 noteWatchReported/requeueWatchReported read and requeue one row by (msg_id, agent), never enumerate names" },
 };
 
 test("T493 ratchet: every query over deliveries is classified, so a new one cannot silently list a project mailbox slot", () => {

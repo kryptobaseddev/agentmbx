@@ -17,11 +17,12 @@ import { activeLeads, projectLeadView, type LeadRecord } from "./lead-record.ts"
 import { cwdInProject } from "./probe.ts";
 import { AGENTS_V1_SCHEMA, type AgentsV1, type AgentsV1Row, type AgentState } from "./status-schema.ts";
 import { rosterSource } from "./peer-directory.ts";
+import { notSlot } from "./project-slot.ts";
 
 /** Untaken work mail per agent (T801): woken by a session wake but unread past wake.ts UNTAKEN_AFTER_MS. */
 function untakenCounts(node: MbxNode): Map<string, number> {
   const m = new Map<string, number>();
-  for (const r of node.store.db.prepare("SELECT agent, COUNT(*) AS n FROM deliveries WHERE state='notified' AND note='untaken' GROUP BY agent").all() as { agent: string; n: number }[]) m.set(r.agent, r.n);
+  for (const r of node.store.db.prepare(`SELECT agent, COUNT(*) AS n FROM deliveries WHERE state='notified' AND note='untaken' AND ${notSlot("agent")} GROUP BY agent`).all() as { agent: string; n: number }[]) m.set(r.agent, r.n);
   return m;
 }
 

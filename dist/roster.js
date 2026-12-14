@@ -15,10 +15,11 @@ import { activeLeads, projectLeadView } from "./lead-record.js";
 import { cwdInProject } from "./probe.js";
 import { AGENTS_V1_SCHEMA } from "./status-schema.js";
 import { rosterSource } from "./peer-directory.js";
+import { notSlot } from "./project-slot.js";
 /** Untaken work mail per agent (T801): woken by a session wake but unread past wake.ts UNTAKEN_AFTER_MS. */
 function untakenCounts(node) {
     const m = new Map();
-    for (const r of node.store.db.prepare("SELECT agent, COUNT(*) AS n FROM deliveries WHERE state='notified' AND note='untaken' GROUP BY agent").all())
+    for (const r of node.store.db.prepare(`SELECT agent, COUNT(*) AS n FROM deliveries WHERE state='notified' AND note='untaken' AND ${notSlot("agent")} GROUP BY agent`).all())
         m.set(r.agent, r.n);
     return m;
 }
