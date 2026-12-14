@@ -17,6 +17,14 @@ import { activeLeads, projectLeadView, type LeadRecord } from "./lead-record.ts"
 import { cwdInProject } from "./probe.ts";
 import { AGENTS_V1_SCHEMA, type AgentsV1, type AgentsV1Row, type AgentState } from "./status-schema.ts";
 import { rosterSource } from "./peer-directory.ts";
+import { notSlot } from "./project-slot.ts";
+
+/** Untaken work mail per agent (T801): woken by a session wake but unread past wake.ts UNTAKEN_AFTER_MS. */
+function untakenCounts(node: MbxNode): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const r of node.store.db.prepare(`SELECT agent, COUNT(*) AS n FROM deliveries WHERE state='notified' AND note='untaken' AND ${notSlot("agent")} GROUP BY agent`).all() as { agent: string; n: number }[]) m.set(r.agent, r.n);
+  return m;
+}
 
 export interface RosterOptions {
   /** The calling session's project folder (projectOf(cwd)); undefined for the home folder or `/`. */
@@ -69,6 +77,7 @@ export function buildRoster(node: MbxNode, o: RosterOptions = {}): AgentsV1 {
     return { task: r?.task ?? null, lane: r?.lane ?? null };
   };
 
+  const untaken = untakenCounts(node); // T801: live rows say when woken work mail went untaken
   const rows: AgentsV1Row[] = status.identities.map((i) => {
     const a = here.get(i.name), held = i.state === "held" || i.state === "idle";
     // Visibility only (T538 stands): a live or idle holder whose verified session binding works in this folder is shown even
@@ -78,7 +87,8 @@ export function buildRoster(node: MbxNode, o: RosterOptions = {}): AgentsV1 {
     const presence = held && i.holder ? sessionPresence(i.holder) : { task: null, lane: null };
     return {
       name: i.name, host: node.host, address: `${i.name}@${node.host}`,
-      state: stateOf(i.state), reason: i.reason,
+      state: stateOf(i.state),
+      reason: held && untaken.get(i.name) ? `${i.reason}; ${untaken.get(i.name)} woken work message(s) untaken for over 15 min: the session may be stuck` : i.reason,
       role: i.role ?? a?.role ?? null, description: i.description ?? a?.description ?? null,
       registered: i.registered, retired: i.retired,
       harness: held && i.holder ? i.holder.cli : null, cli: a?.cli ?? null,

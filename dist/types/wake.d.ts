@@ -151,12 +151,23 @@ export declare function notifyDesktop(n: DesktopNote): Promise<WakeResult>;
  *  Request/task/decision/alert only, at most once per agent per STALL_ALERT_MS, never for the lead's own mail or system
  *  mail. Ids and senders only, never content. Returns the lead it alerted, or null. */
 export declare const STALL_ALERT_MS: number;
-export declare function alertLeadOfStall(node: MbxNode, agent: string, rows: PendingRow[], now?: number): string | null;
+export declare function alertLeadOfStall(node: MbxNode, agent: string, rows: PendingRow[], now?: number, why?: "stalled" | "untaken"): string | null;
 /** An `unknown` attempt is held this long before its mail may be woken once more (still within WAKE_LIMITS). */
 export declare const UNKNOWN_HOLD_MS: number;
 /** Owner control: no wake hints or desktop notices for `agent` until `until` (mail stays unread and searchable). */
 export declare function muteWakes(node: MbxNode, agent: string, until: Date | null): void;
 export declare const wakeMutedUntil: (node: MbxNode, agent: string, now?: number) => string | null;
+/** A successful wake still unread after this long counts as untaken (the session may be wedged while its process lives). */
+export declare const UNTAKEN_AFTER_MS: number;
+/**
+ * Work mail that a session wake reached (state notified, no note) but that is still unread after UNTAKEN_AFTER_MS is
+ * marked `untaken`, audited, and reported to the agent's project lead once per STALL_ALERT_MS, so a session that shows
+ * live while stuck does not hide its mail behind "dispatcher admission pending". A later read moves it on as usual.
+ */
+export declare function flagUntakenWakes(node: MbxNode, now?: number): {
+    agent: string;
+    count: number;
+}[];
 /** A live `agentmbx watch` process for this agent (T033): the session wakes itself when it exits, so the daemon defers. */
 export declare const watcherKey: (agent: string) => string;
 export declare const WATCHER_FRESH_MS = 15000;

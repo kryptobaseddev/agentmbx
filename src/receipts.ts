@@ -258,8 +258,9 @@ export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now())
 
 /** One line per recipient, for thread views. */
 // "notified" with note "desktop" means only the owner saw a desktop notice: no agent session was told.
-// Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice.
-export const receiptLine = (r: DeliveryReceipt) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
+// Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice. "untaken" (T801) means a session
+// wake was accepted but the session has not read the mail for UNTAKEN_AFTER_MS.
+export const receiptLine = (r: DeliveryReceipt) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
   + `${r.wake ? ` · ${r.wake}` : ""}`
   + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 

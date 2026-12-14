@@ -72,7 +72,8 @@ import { acceptSessionClearance, buildSessionClearance } from "./session-taint.t
 import { runProbe, storeProbeIO } from "./probe.ts";
 import { leadGrantsSummary, leadGrantsView, makeLeadGrants, storeLeadGrants, withLeadGrants } from "./lead-grants.ts";
 import { resolveProject } from "./project-key.ts";
-import { DEFAULT_LOGIN_BASE_URL, defaultLoginIO, parseLoginBase, runLogin } from "./login.ts";
+import { readCloudEnrolment } from "./cloud-key.ts";
+import { DEFAULT_LOGIN_BASE_URL, cleoHandlesLogin, defaultLoginIO, hostJwk, parseCleoAssertion, parseLoginBase, runCleoLogin, runLogin } from "./login.ts";
 import { buildIdentityTakeover, type IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { armDaemonSync } from "./sync-daemon.ts";
@@ -141,9 +142,13 @@ Messages
 
 Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …' line it prints on the other)
   agentmbx init [--host <name>] [--port 7373]       agentmbx discover            (hosts on the LAN, via mDNS)
-  agentmbx login [--base-url <url>] [--no-browser]
+  agentmbx login [--base-url <url>] [--no-browser] [--standalone]
                   print the user code and host-key fingerprint, open the verification page, and poll (RFC 8628)
                   default server https://accounts.agentmbx.com/api/auth; SSH and --no-browser print the URL
+                  on a host whose cleo performs this sign-in, defers to cleo login unless --standalone (T799)
+  agentmbx login --print-host-jwk                   this host's public key as a JWK, for cleo login (T799)
+  agentmbx login --from-cleo                        link this host with a Cleo Nexus assertion read from stdin as
+                  {"assertion":"<jws>"}; prints one JSON line; exit 0 linked, 2 refused, 3 cloud unreachable
   agentmbx pair [--ttl 10m]                         one-time pairing token (single use, default 10 min)
   agentmbx join <host|host:port> <TOKEN>            pair with the host that printed the token
   agentmbx pair --compare <host:port>               manual alternative: compare a 6-digit code, then on BOTH hosts
@@ -428,7 +433,7 @@ async function run(argv: string[]) {
     project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
     "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-    "base-url": { type: "string" }, "no-browser": { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
+    "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
     target: { type: "string" }, seq: { type: "string" }, via: { type: "string" } } });
   if (o.help) return console.log(commandHelp(cmd));
   // T769: a repeated --to used to keep only the last value (exit 0, other recipients silently dropped). Every --to
@@ -695,6 +700,35 @@ async function run(argv: string[]) {
     if (pos.length) die("login accepts options, not positional arguments");
     const base = str("base-url") ?? DEFAULT_LOGIN_BASE_URL;
     parseLoginBase(base);
+    if (o["print-host-jwk"]) {
+      // T799: CLEO reads this to bind the Nexus assertion to this host key (cnf.jkt).
+      const n = new MbxNode();
+      try { console.log(JSON.stringify(hostJwk(n.key.publicKey))); } finally { n.close(); }
+      return;
+    }
+    if (o["from-cleo"]) {
+      // T799 (D048): the assertion arrives on stdin only. One JSON line on stdout; exit 0 linked, 2 refused, 3 unreachable.
+      const assertion = parseCleoAssertion(readFileSync(0, "utf8"));
+      const n = new MbxNode();
+      try {
+        const result = await runCleoLogin({ baseUrl: base, host: n.host, home: n.home, hostKey: n.key, assertion },
+          { ...defaultLoginIO(), log: () => {} });
+        const enrolment = result.ok ? readCloudEnrolment(n.home) : null;
+        console.log(JSON.stringify(result.ok
+          ? { ok: true, linked: true, host: n.host, host_id: enrolment?.host_id ?? null }
+          : { ok: false, linked: false, reason: result.reason ?? "refused" }));
+        process.exitCode = result.exit;
+      } finally { n.close(); }
+      return;
+    }
+    // MBX_CLEO_BIN: which cleo to ask (tests point it at a stub); default the one on PATH.
+    if (!o.standalone && cleoHandlesLogin((c, a) => {
+      try { return execFileSync(c === "cleo" ? (process.env.MBX_CLEO_BIN || "cleo") : c, a, { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"] }); } catch { return null; }
+    })) {
+      console.log("This host has CLEO: run `cleo login`. It signs in to Cleo Nexus and links AgentMBX to the same account.");
+      console.log("To use the standalone AgentMBX sign-in anyway, run `agentmbx login --standalone`.");
+      return;
+    }
     const n = new MbxNode();
     try {
       const outcome = await runLogin({

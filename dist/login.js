@@ -335,3 +335,64 @@ export async function runLogin(opts, io) {
         return { ok: false };
     }
 }
+// ---- T799 (owner decision D048): `cleo login` as the single sign-in ----
+// Contract agreed with the CLEO lead (cleocode T14917): CLEO reads this host's key with `agentmbx login
+// --print-host-jwk`, gets a short-lived Nexus assertion bound to it (cnf.jkt), and hands it to `agentmbx login
+// --from-cleo` on stdin as {"assertion": "<jws>"}. The cloud verifies it and returns an enrolment session for this
+// host key; the existing challenge and enrolment then run unchanged. Exit 0 linked, 2 refused, 3 cloud unreachable.
+export const NEXUS_ENROLMENT_PATH = "/v1/host/enrolments/nexus";
+export const CLEO_LOGIN_EXIT = { ok: 0, refused: 2, unreachable: 3 };
+const ASSERTION_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+/** The host's Ed25519 public key as a JWK (RFC 8037), for Nexus to thumbprint into cnf.jkt. */
+export function hostJwk(publicKeyB64) {
+    const raw = Buffer.from(publicKeyB64, "base64");
+    if (raw.length !== 32)
+        throw new Error("host public key is not 32 bytes");
+    return { kty: "OKP", crv: "Ed25519", x: raw.toString("base64url") };
+}
+/** Parses the stdin payload; never accepts the assertion from argv. */
+export function parseCleoAssertion(stdin) {
+    let value;
+    try {
+        value = JSON.parse(stdin);
+    }
+    catch {
+        usage('--from-cleo expects {"assertion":"<jws>"} on stdin');
+    }
+    const assertion = value?.assertion;
+    if (typeof assertion !== "string" || assertion.length > 8192 || !ASSERTION_RE.test(assertion)) {
+        usage('--from-cleo expects {"assertion":"<jws>"} on stdin');
+    }
+    return assertion;
+}
+export async function runCleoLogin(opts, io) {
+    const base = parseLoginBase(opts.baseUrl);
+    const host = oneLine(opts.host, "host");
+    const exchanged = await io.postJson(`${base}${NEXUS_ENROLMENT_PATH}`, { host_name: host, host_pub: opts.hostKey.publicKey }, { authorization: `Bearer ${opts.assertion}` });
+    if (exchanged.kind === "network")
+        return { ok: false, exit: CLEO_LOGIN_EXIT.unreachable, reason: `cloud unreachable at ${base}` };
+    if (exchanged.status === 503) {
+        const code = exchanged.body?.code;
+        return { ok: false, exit: CLEO_LOGIN_EXIT.unreachable, reason: typeof code === "string" ? code : "cloud unavailable" };
+    }
+    const token = exchanged.status === 200 ? readAccessToken(exchanged.body) : null;
+    if (!token) {
+        const code = exchanged.body?.code;
+        return { ok: false, exit: CLEO_LOGIN_EXIT.refused, reason: typeof code === "string" ? code : `refused (HTTP ${exchanged.status})` };
+    }
+    const lines = [];
+    const done = await exchangeDeviceSession({
+        home: opts.home, hostKey: opts.hostKey, hostName: host, audience: base, deviceToken: token,
+    }, { postJson: io.postJson, now: () => io.now(), log: (line) => lines.push(line) });
+    if (!done.ok)
+        return { ok: false, exit: CLEO_LOGIN_EXIT.refused, reason: lines[0] ?? "enrolment refused" };
+    return { ok: true, exit: CLEO_LOGIN_EXIT.ok };
+}
+/**
+ * True when the installed `cleo` performs the AgentMBX sign-in itself (T14917), so plain `agentmbx login` defers to
+ * `cleo login`. Detected from `cleo login --help` naming AgentMBX; an older cleo, or none, keeps the standalone flow.
+ */
+export function cleoHandlesLogin(run) {
+    const help = run("cleo", ["login", "--help"]);
+    return typeof help === "string" && /agentmbx/i.test(help);
+}
