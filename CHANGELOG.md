@@ -14,6 +14,12 @@
   - A send from the owner-designated lead of the session's project now starts at depth 0.
   - Other agents still inherit depth exactly as before, and external origin is unaffected.
   - From axiom-lead's field lessons, relayed by cleocode-lead.
+- **A wake that never gets taken up is reported (B6, T801).** Work mail that a session wake reached but that is still unread after 15 minutes is marked `untaken`:
+  - Receipts say "untaken (a session was woken but has not read it; the session may be stuck)" instead of waiting forever.
+  - `mbx_agents` adds the count to a live session's reason.
+  - The project lead gets one "Stuck session" alert per window, carrying message ids only.
+  - Reading the mail clears the note. A newly bound session wakes it again.
+  - Before this, a session that was alive but stuck showed as live for ~40 hours while its wakes read "dispatcher admission pending". From axiom-lead's field lessons, relayed by cleocode-lead; CLEO side T14924.
 - **Nexus host grant on relay hops (T796).** The daemon now sends x-mbx-grant (a Nexus grant_v1) on its relay requests, so a daemon host can join a grant-only relay project (NEXUS_PROJECTS on, no RELAY_HOSTS_<ID>) without a separate client. Sources: MBX_RELAY_GRANT_FILE (re-read whenever the file changes, so a refreshed grant needs no restart), MBX_RELAY_GRANT, or config.json relay_grant {file, relay}; each is bound to one relay project (MBX_RELAY_GRANT_RELAY or relay_grant.relay) and is never sent to another host or project, nor over plain http except to loopback. A grant that is expired, not yet valid, or for another project, key or host name is not sent: the relay state says why and what to do. A relay refusal (it answers a plain 401) re-reads the source, retries once if the grant changed, and otherwise reports grant-refused with the fix; the 403 client-isolated and 503 stale-revocation-list answers are named. "agentmbx relay grant set <file> [--relay <url>]", "grant unset" and "grant status" manage it; doctor shows its validity dates. The grant text is never logged, audited, stored or put in an error.
 
 ## 0.5.65 — 2026-12-13
