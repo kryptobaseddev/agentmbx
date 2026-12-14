@@ -11,6 +11,7 @@ import { buildGrant, CAPS, grantPayload, NAME_RE, type Envelope, type Grant } fr
 import { advertise, browse, lanIPv4 } from "./discovery.ts";
 import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.ts";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.ts";
+import { relayTarget, resolveRelayGrant } from "./relay-grant.ts";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.ts";
 import { relayMoveBody, relayMovePass, relayMoveTargetError, type RelayMoveNotice } from "./relay-move.ts";
 import { relayTick } from "./relay-pace.ts";
@@ -156,6 +157,7 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx relay [serve [--port N]]                 run an untrusted store-and-forward relay (ADR-035 reference)
   agentmbx relay set <url> [--key <fingerprint>]    point this daemon at a relay and pin its key (--key: only that key, never trust on first use)
   agentmbx relay unset                              stop using the relay (picked up on daemon start)
+  agentmbx relay grant set <file> [--relay <url>]   send the Nexus grant in <file> (re-read as it is refreshed) to that relay project only; use this for a launchd/systemd daemon, which never sees the MBX_RELAY_GRANT* env vars | grant unset | grant status [--json]
   agentmbx relay backup <file> [--store-dir DIR]    online backup of a relay store (safe while it runs); prints a receipt
   agentmbx relay restore <file> [--store-dir DIR] [--force]   replace a stopped relay's store: new epoch, revocations kept, rollback copy
   agentmbx relay log [--store-dir DIR] [--json] [--limit N]    the relay's receipts: backups, restores, epoch rotations, sweeps
@@ -1161,6 +1163,31 @@ If the codes differ, do not approve: someone is in the middle.`);
         writeFileSync(cfg, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
         console.log(value ? `relay set to ${value}` : "relay unset");
         console.log("the daemon reads it on start: agentmbx daemon install, or launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon");
+        return;
+      }
+      if (sub === "grant") { // T796: the Nexus host grant sent as x-mbx-grant (relay-grant.ts); the grant itself is never printed
+        const cfg = join(node.home, "config.json"), what = pos[1];
+        const c = JSON.parse(readFileSync(cfg, "utf8")) as { relay?: string; relay_grant?: { file?: string; relay?: string } };
+        if (what === "set" || what === "unset") {
+          if (what === "set") {
+            const file = pos[2] ?? die("relay grant set <file> [--relay <project base url>]");
+            const bound = str("relay") ?? c.relay ?? die("relay grant set needs --relay <project base url, e.g. https://relay-staging.cleocode.dev/p/cleo> (no relay is set on this host)");
+            if (!relayTarget(bound)) die(bound + ": not a relay project base URL (https://host/p/<project>)");
+            c.relay_grant = { file: resolve(file), relay: bound };
+          } else delete c.relay_grant;
+          writeFileSync(cfg, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+          console.log(what === "set" ? "relay grant set: sent only to " + c.relay_grant!.relay + " (the daemon re-reads the file as it changes)" : "relay grant unset");
+          console.log("the daemon reads the setting on start: agentmbx daemon install, or launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon");
+          return;
+        }
+        if (what !== undefined && what !== "status") die("relay grant set <file> [--relay <url>] | relay grant unset | relay grant status [--json]");
+        const url = relayFor(node), g = url ? resolveRelayGrant(node, url) : null;
+        const row = !url ? { relay: null, grant: "no relay is set on this host" } : !g || g.kind === "none" ? { relay: url, grant: "none configured" }
+          : g.kind === "other-relay" ? { relay: url, grant: "configured for " + g.bound + ", so it is not sent to this relay" }
+          : g.kind === "bad" ? { relay: url, grant: "not sent: " + g.problem.message, fix: g.problem.fix }
+          : { relay: url, grant: "sent (" + g.source + ")", valid_until: new Date(g.view.exp * 1000).toISOString(), projects: g.view.projects, refreshes: g.refreshable };
+        if (o.json) return console.log(JSON.stringify(row, null, 2));
+        for (const [k, v] of Object.entries(row)) console.log(k + ": " + (Array.isArray(v) ? v.join(", ") : String(v)));
         return;
       }
       if (sub === "quarantine") { // T166: relay items this host could not accept (kept, never dropped silently)
