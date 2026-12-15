@@ -15,6 +15,14 @@ import { activeLeads, projectLeadView } from "./lead-record.js";
 import { cwdInProject } from "./probe.js";
 import { AGENTS_V1_SCHEMA } from "./status-schema.js";
 import { rosterSource } from "./peer-directory.js";
+import { notSlot } from "./project-slot.js";
+/** Untaken work mail per agent (T801): woken by a session wake but unread past wake.ts UNTAKEN_AFTER_MS. */
+function untakenCounts(node) {
+    const m = new Map();
+    for (const r of node.store.db.prepare(`SELECT agent, COUNT(*) AS n FROM deliveries WHERE state='notified' AND note='untaken' AND ${notSlot("agent")} GROUP BY agent`).all())
+        m.set(r.agent, r.n);
+    return m;
+}
 const STATE_ORDER = { live: 0, idle: 1, unknown: 2, offline: 3, remote: 4 };
 /** held -> live, idle -> idle, unknown -> unknown; available, legacy and conflict -> offline (a conflict needs the owner). */
 const stateOf = (s) => s === "held" ? "live" : s === "idle" ? "idle" : s === "unknown" ? "unknown" : "offline";
@@ -44,6 +52,7 @@ export function buildRoster(node, o = {}) {
             .get(h.cli, h.session_id);
         return { task: r?.task ?? null, lane: r?.lane ?? null };
     };
+    const untaken = untakenCounts(node); // T801: live rows say when woken work mail went untaken
     const rows = status.identities.map((i) => {
         const a = here.get(i.name), held = i.state === "held" || i.state === "idle";
         // Visibility only (T538 stands): a live or idle holder whose verified session binding works in this folder is shown even
@@ -53,7 +62,8 @@ export function buildRoster(node, o = {}) {
         const presence = held && i.holder ? sessionPresence(i.holder) : { task: null, lane: null };
         return {
             name: i.name, host: node.host, address: `${i.name}@${node.host}`,
-            state: stateOf(i.state), reason: i.reason,
+            state: stateOf(i.state),
+            reason: held && untaken.get(i.name) ? `${i.reason}; ${untaken.get(i.name)} woken work message(s) untaken for over 15 min: the session may be stuck` : i.reason,
             role: i.role ?? a?.role ?? null, description: i.description ?? a?.description ?? null,
             registered: i.registered, retired: i.retired,
             harness: held && i.holder ? i.holder.cli : null, cli: a?.cli ?? null,

@@ -548,7 +548,7 @@ export class Store {
         // Check and advance in one statement: another MCP/daemon process may ack while a wake is in flight.
         // T781: "stalled" describes a wake that reached nobody. Once the mail is read or acked it is no longer true, and the
         // receipt_outbox trigger would otherwise sign "read, stalled" for the sender.
-        const cleared = state === "read" || state === "acked" ? "CASE WHEN note='stalled' THEN NULL ELSE note END" : "note";
+        const cleared = state === "read" || state === "acked" ? "CASE WHEN note IN ('stalled','untaken') THEN NULL ELSE note END" : "note";
         const result = this.db.prepare(`UPDATE deliveries SET state=?, updated_at=?, note=COALESCE(?,${cleared})
       WHERE msg_id=? AND agent=? AND state IN (${earlier.map(() => "?").join(",")})`)
             .run(state, new Date().toISOString(), note, msgId, agent, ...earlier);

@@ -10,6 +10,7 @@ import { parse as parseToml } from "smol-toml";
 import { fingerprint } from "./crypto.ts";
 import { signHop } from "./http.ts";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.ts";
+import { resolveRelayGrant } from "./relay-grant.ts";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.ts";
 import { expiringDevices, storedPolicies, policySummary } from "./policy.ts";
 import { opencodeService } from "./wake.ts";
@@ -1015,6 +1016,15 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
         : expect ? `relay key not pinned yet: only ${expect} will be accepted` : "relay key not pinned yet (pinned on first contact)";
       add(enrolled ? "ok" : "warn", `relay configured: ${relay}${enrolled ? " (enrolled)" : " (not yet enrolled — the daemon enrols on its next pass)"}; ${keyNote}`,
         enrolled ? undefined : `check the relay is running: agentmbx relay serve --port …`);
+      { // T796: the Nexus grant sent to this relay, from the live source (never printed, only its dates)
+        const g = resolveRelayGrant(node, relay);
+        if (g.kind === "ok") {
+          const left = g.view.exp * 1000 - Date.now();
+          add(left < 3_600_000 && !g.refreshable ? "warn" : "ok", `relay grant (${g.source}): sent to this relay, valid until ${new Date(g.view.exp * 1000).toISOString()}${g.refreshable ? ", re-read as the file changes" : ", a fixed value that nothing refreshes"}`,
+            left < 3_600_000 && !g.refreshable ? "it expires within the hour: replace MBX_RELAY_GRANT, or use MBX_RELAY_GRANT_FILE so it refreshes" : undefined);
+        } else if (g.kind === "bad") add("fail", `relay grant (${g.source}) is not sent: ${g.problem.message}; relay mail is paused`, g.problem.fix);
+        else if (g.kind === "other-relay") add("warn", `a relay grant (${g.source}) is configured for ${g.bound}, but this daemon uses ${relay}: it is not sent here`, "agentmbx relay grant set <file> --relay <this relay>, or agentmbx relay grant unset");
+      }
       const n = (sql: string, ...a: string[]) => Number((db.prepare(sql).get(...a) as { c: number }).c);
       const mismatch = (() => { try { return JSON.parse(get(`relay-key-mismatch:${relay}`) ?? "null") as { how: string; pinned: string; served: string; at: string } | null; } catch { return null; } })();
       if (mismatch) add("fail", `relay ${relay} now serves a different key than the one ${mismatch.how === "expected" ? "relay set --key named" : "pinned"}: relay use is stopped (${mismatch.how} ${mismatch.pinned}, served ${mismatch.served}, since ${mismatch.at})`,
@@ -1029,6 +1039,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       else if (st?.state === "refused-after-enrol") add("fail", `relay ${relay} refuses this host's signed requests right after enrolling it (since ${st.at}): ${st.detail}; relay mail is paused${held}`,
         `check the relay's log and version with its operator; the daemon retries enrolment with backoff, next at ${st.next_at}`);
       else if (st?.state === "enc-ad-failed") add("warn", `relay ${relay} has not taken this host's encryption key ad since ${st.at} (${st.detail}): peers cannot seal relay mail for this host${held}`, "the daemon republishes every pass");
+      else if (st?.state === "grant-refused") add("fail", `relay ${relay} refused this host's Nexus grant since ${st.at}: ${st.detail}; relay mail is paused${held}`, st.fix);
       else if (st?.state === "unreachable") add("warn", `relay ${relay}: ${st.detail} since ${st.at}${held}`, "the daemon retries every pass");
       else if (st?.state === "ok" && st.enc_ad_exp === null) add("warn", `relay ${relay} runs an agentmbx too old to store expiring encryption ads: peers on this version cannot seal relay mail for this host unless they learned its key on the LAN`, "upgrade the relay");
       else if (st?.state === "ok" && st.enc_ad_exp) add("info", `this host's encryption key ad at the relay is valid until ${st.enc_ad_exp} (republished daily)`);

@@ -14,6 +14,10 @@ import { MbxNode } from "../src/node.ts";
 import type { Envelope } from "../src/envelope.ts";
 import { waitForReceipts, type MessageReceipts } from "../src/receipt-query.ts";
 import { MAX_HOP } from "../src/policy.ts";
+import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
+import { makeLead, storeLead } from "../src/lead-record.ts";
+import { projectOf } from "../src/registry.ts";
+import { canonical, signData } from "../src/crypto.ts";
 
 type Result = { isError?: boolean; content: { text: string }[]; structuredContent?: unknown };
 const BIN = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -155,4 +159,25 @@ test("T785 mbx_send says which read message set a depth past the same-owner defa
   assert.ok(w, sent.warnings.join("\n"));
   assert.match(w, new RegExp(`message ${deep.id}, hop 11`));
   assert.match(w, /your user's next prompt resets it/);
+});
+
+test("B7 an owner-designated project lead starts its own sends at depth 0; a member still inherits", async (t) => {
+  const { n, session } = world(t);
+  createOwnerKey(n.home, "test-only-passphrase");
+  const owner = unlockOwnerKey(n.home, "test-only-passphrase");
+  const hub = await session("hub");
+  const member = await session("member");
+  n.registerAgent("worker");
+  // The MCP sessions run in this checkout, so that is their project.
+  const rec = makeLead({ project: projectOf(process.cwd())!, agent: "hub", host: n.host, ownerPub: owner.publicKey });
+  assert.equal(storeLead(n, rec, signData(owner.privateKey, canonical(rec))).agent, "hub");
+  const deep = n.send({ from: "worker", to: ["hub", "member"], subject: "status", body: "x", hop: 49 }).envelope;
+  ok(await hub("mbx_read", { ids: [deep.id] }));
+  ok(await member("mbx_read", { ids: [deep.id] }));
+  const fromLead = ok<{ id: string; warnings?: string[] }>(await hub("mbx_send", { to: ["member"], subject: "next task", body: "y" }));
+  assert.equal(envOf(n, fromLead.id).meta.hop ?? 0, 0, "the lead's send does not inherit depth 49");
+  assert.equal((fromLead.warnings ?? []).some((w) => w.startsWith("relay depth")), false);
+  const fromMember = ok<{ id: string }>(await member("mbx_send", { to: ["hub"], subject: "fwd", body: "z", }));
+  // The member read worker's hop-49 mail (worker is not a recipient), so its send is one further.
+  assert.equal(envOf(n, fromMember.id).meta.hop, 50);
 });

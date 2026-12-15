@@ -11,6 +11,7 @@ import { buildGrant, CAPS, grantPayload, NAME_RE } from "./envelope.js";
 import { advertise, browse, lanIPv4 } from "./discovery.js";
 import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.js";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
+import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { relayMoveBody, relayMovePass, relayMoveTargetError } from "./relay-move.js";
 import { relayTick } from "./relay-pace.js";
@@ -70,7 +71,8 @@ import { acceptSessionClearance, buildSessionClearance } from "./session-taint.j
 import { runProbe, storeProbeIO } from "./probe.js";
 import { leadGrantsSummary, leadGrantsView, makeLeadGrants, storeLeadGrants, withLeadGrants } from "./lead-grants.js";
 import { resolveProject } from "./project-key.js";
-import { DEFAULT_LOGIN_BASE_URL, defaultLoginIO, parseLoginBase, runLogin } from "./login.js";
+import { readCloudEnrolment } from "./cloud-key.js";
+import { DEFAULT_LOGIN_BASE_URL, cleoHandlesLogin, defaultLoginIO, hostJwk, parseCleoAssertion, parseLoginBase, runCleoLogin, runLogin } from "./login.js";
 import { buildIdentityTakeover } from "./identity-takeover.js";
 import { publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { armDaemonSync } from "./sync-daemon.js";
@@ -138,9 +140,13 @@ Messages
 
 Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …' line it prints on the other)
   agentmbx init [--host <name>] [--port 7373]       agentmbx discover            (hosts on the LAN, via mDNS)
-  agentmbx login [--base-url <url>] [--no-browser]
+  agentmbx login [--base-url <url>] [--no-browser] [--standalone]
                   print the user code and host-key fingerprint, open the verification page, and poll (RFC 8628)
                   default server https://accounts.agentmbx.com/api/auth; SSH and --no-browser print the URL
+                  on a host whose cleo performs this sign-in, defers to cleo login unless --standalone (T799)
+  agentmbx login --print-host-jwk                   this host's public key as a JWK, for cleo login (T799)
+  agentmbx login --from-cleo                        link this host with a Cleo Nexus assertion read from stdin as
+                  {"assertion":"<jws>"}; prints one JSON line; exit 0 linked, 2 refused, 3 cloud unreachable
   agentmbx pair [--ttl 10m]                         one-time pairing token (single use, default 10 min)
   agentmbx join <host|host:port> <TOKEN>            pair with the host that printed the token
   agentmbx pair --compare <host:port>               manual alternative: compare a 6-digit code, then on BOTH hosts
@@ -154,6 +160,7 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx relay [serve [--port N]]                 run an untrusted store-and-forward relay (ADR-035 reference)
   agentmbx relay set <url> [--key <fingerprint>]    point this daemon at a relay and pin its key (--key: only that key, never trust on first use)
   agentmbx relay unset                              stop using the relay (picked up on daemon start)
+  agentmbx relay grant set <file> [--relay <url>]   send the Nexus grant in <file> (re-read as it is refreshed) to that relay project only; use this for a launchd/systemd daemon, which never sees the MBX_RELAY_GRANT* env vars | grant unset | grant status [--json]
   agentmbx relay backup <file> [--store-dir DIR]    online backup of a relay store (safe while it runs); prints a receipt
   agentmbx relay restore <file> [--store-dir DIR] [--force]   replace a stopped relay's store: new epoch, revocations kept, rollback copy
   agentmbx relay log [--store-dir DIR] [--json] [--limit N]    the relay's receipts: backups, restores, epoch rotations, sweeps
@@ -467,7 +474,7 @@ async function run(argv) {
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
+            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
             target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }
         } });
     if (o.help)
@@ -830,6 +837,47 @@ async function run(argv) {
             die("login accepts options, not positional arguments");
         const base = str("base-url") ?? DEFAULT_LOGIN_BASE_URL;
         parseLoginBase(base);
+        if (o["print-host-jwk"]) {
+            // T799: CLEO reads this to bind the Nexus assertion to this host key (cnf.jkt).
+            const n = new MbxNode();
+            try {
+                console.log(JSON.stringify(hostJwk(n.key.publicKey)));
+            }
+            finally {
+                n.close();
+            }
+            return;
+        }
+        if (o["from-cleo"]) {
+            // T799 (D048): the assertion arrives on stdin only. One JSON line on stdout; exit 0 linked, 2 refused, 3 unreachable.
+            const assertion = parseCleoAssertion(readFileSync(0, "utf8"));
+            const n = new MbxNode();
+            try {
+                const result = await runCleoLogin({ baseUrl: base, host: n.host, home: n.home, hostKey: n.key, assertion }, { ...defaultLoginIO(), log: () => { } });
+                const enrolment = result.ok ? readCloudEnrolment(n.home) : null;
+                console.log(JSON.stringify(result.ok
+                    ? { ok: true, linked: true, host: n.host, host_id: enrolment?.host_id ?? null }
+                    : { ok: false, linked: false, reason: result.reason ?? "refused" }));
+                process.exitCode = result.exit;
+            }
+            finally {
+                n.close();
+            }
+            return;
+        }
+        // MBX_CLEO_BIN: which cleo to ask (tests point it at a stub); default the one on PATH.
+        if (!o.standalone && cleoHandlesLogin((c, a) => {
+            try {
+                return execFileSync(c === "cleo" ? (process.env.MBX_CLEO_BIN || "cleo") : c, a, { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"] });
+            }
+            catch {
+                return null;
+            }
+        })) {
+            console.log("This host has CLEO: run `cleo login`. It signs in to Cleo Nexus and links AgentMBX to the same account.");
+            console.log("To use the standalone AgentMBX sign-in anyway, run `agentmbx login --standalone`.");
+            return;
+        }
         const n = new MbxNode();
         try {
             const outcome = await runLogin({
@@ -1384,6 +1432,37 @@ If the codes differ, do not approve: someone is in the middle.`);
                 writeFileSync(cfg, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
                 console.log(value ? `relay set to ${value}` : "relay unset");
                 console.log("the daemon reads it on start: agentmbx daemon install, or launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon");
+                return;
+            }
+            if (sub === "grant") { // T796: the Nexus host grant sent as x-mbx-grant (relay-grant.ts); the grant itself is never printed
+                const cfg = join(node.home, "config.json"), what = pos[1];
+                const c = JSON.parse(readFileSync(cfg, "utf8"));
+                if (what === "set" || what === "unset") {
+                    if (what === "set") {
+                        const file = pos[2] ?? die("relay grant set <file> [--relay <project base url>]");
+                        const bound = str("relay") ?? c.relay ?? die("relay grant set needs --relay <project base url, e.g. https://relay-staging.cleocode.dev/p/cleo> (no relay is set on this host)");
+                        if (!relayTarget(bound))
+                            die(bound + ": not a relay project base URL (https://host/p/<project>)");
+                        c.relay_grant = { file: resolve(file), relay: bound };
+                    }
+                    else
+                        delete c.relay_grant;
+                    writeFileSync(cfg, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+                    console.log(what === "set" ? "relay grant set: sent only to " + c.relay_grant.relay + " (the daemon re-reads the file as it changes)" : "relay grant unset");
+                    console.log("the daemon reads the setting on start: agentmbx daemon install, or launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon");
+                    return;
+                }
+                if (what !== undefined && what !== "status")
+                    die("relay grant set <file> [--relay <url>] | relay grant unset | relay grant status [--json]");
+                const url = relayFor(node), g = url ? resolveRelayGrant(node, url) : null;
+                const row = !url ? { relay: null, grant: "no relay is set on this host" } : !g || g.kind === "none" ? { relay: url, grant: "none configured" }
+                    : g.kind === "other-relay" ? { relay: url, grant: "configured for " + g.bound + ", so it is not sent to this relay" }
+                        : g.kind === "bad" ? { relay: url, grant: "not sent: " + g.problem.message, fix: g.problem.fix }
+                            : { relay: url, grant: "sent (" + g.source + ")", valid_until: new Date(g.view.exp * 1000).toISOString(), projects: g.view.projects, refreshes: g.refreshable };
+                if (o.json)
+                    return console.log(JSON.stringify(row, null, 2));
+                for (const [k, v] of Object.entries(row))
+                    console.log(k + ": " + (Array.isArray(v) ? v.join(", ") : String(v)));
                 return;
             }
             if (sub === "quarantine") { // T166: relay items this host could not accept (kept, never dropped silently)

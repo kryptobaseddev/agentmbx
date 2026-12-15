@@ -9,7 +9,8 @@ import { makeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { noteProject } from "../src/registry.ts";
-import { alertLeadOfStall, STALL_ALERT_MS, type PendingRow } from "../src/wake.ts";
+import { alertLeadOfStall, flagUntakenWakes, STALL_ALERT_MS, UNTAKEN_AFTER_MS, type PendingRow } from "../src/wake.ts";
+import { receiptLine } from "../src/receipts.ts";
 
 function world(t: TestContext) {
   const n = new MbxNode(mkdtempSync(join(tmpdir(), "mbx-t756-")), { host: "testhost", bind: "127.0.0.1", port: 0 });
@@ -49,4 +50,27 @@ test("T756: status mail and the lead's own mail never alert", (t) => {
   assert.equal(alertLeadOfStall(n, "alpha-worker", [pending("status")]), null);
   assert.equal(alertLeadOfStall(n, "alpha-lead", [{ ...pending("request"), agent: "alpha-lead" }]), null);
   assert.equal(alerts().length, 0);
+});
+
+test("T801 (B6): a woken work message left unread past the threshold is marked untaken, alerts the lead, and clears on read", (t) => {
+  const { n, pending, alerts } = world(t);
+  const work = pending("request"), note = pending("status");
+  const woken = new Date(Date.now() - UNTAKEN_AFTER_MS - 60_000).toISOString();
+  // A session wake reached both (state notified, no note), long enough ago.
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note=NULL, updated_at=? WHERE agent='alpha-worker'").run(woken);
+  const fresh = pending("task");
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note=NULL, updated_at=? WHERE msg_id=?").run(new Date().toISOString(), fresh.id);
+  assert.deepEqual(flagUntakenWakes(n), [{ agent: "alpha-worker", count: 1 }]);
+  const noteOf = (id: string) => (n.store.db.prepare("SELECT note FROM deliveries WHERE msg_id=? AND agent='alpha-worker'").get(id) as { note: string | null }).note;
+  assert.equal(noteOf(work.id), "untaken");
+  assert.equal(noteOf(note.id), null, "status mail never counts");
+  assert.equal(noteOf(fresh.id), null, "a recent wake is still within its window");
+  const [alert] = alerts();
+  assert.match(alert.subject, /Stuck session: alpha-worker was woken/);
+  assert.match(alert.body, new RegExp(work.id));
+  assert.ok(!alert.body.includes("secret-body"));
+  assert.match(receiptLine({ address: "alpha-worker@testhost", state: "notified", note: "untaken", updated_at: woken } as never), /untaken \(a session was woken/);
+  assert.deepEqual(flagUntakenWakes(n), [], "flagged once");
+  n.markRead([{ id: work.id }], "alpha-worker");
+  assert.equal(noteOf(work.id), null, "reading it clears untaken");
 });

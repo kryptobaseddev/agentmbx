@@ -492,3 +492,93 @@ test("a non-OAuth token answer still stops", async () => {
     assert.equal(auth.requests().filter((r) => r.url === DEVICE_TOKEN_PATH).length, 1);
   } finally { await auth.close(); }
 });
+
+// ---- T799 (D048): cleo login as the single sign-in ----
+import { chmodSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { CLEO_LOGIN_EXIT, NEXUS_ENROLMENT_PATH, cleoHandlesLogin, hostJwk, parseCleoAssertion, runCleoLogin } from "../src/login.ts";
+
+const ASSERTION = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4In0.c2ln";
+
+test("T799: the host JWK thumbprints to the same cnf.jkt the cloud computes, and the assertion is read from stdin JSON only", () => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-jwk-"));
+  const node = new MbxNode(home);
+  try {
+    const jwk = hostJwk(node.key.publicKey);
+    assert.deepEqual(Object.keys(jwk).sort(), ["crv", "kty", "x"]);
+    assert.equal(Buffer.from(jwk.x, "base64url").toString("base64"), node.key.publicKey);
+    // RFC 7638: members in lexicographic order, no whitespace (cloud nexus-identity.ts hostJwkThumbprint).
+    const jkt = createHash("sha256").update(`{"crv":"Ed25519","kty":"OKP","x":"${jwk.x}"}`).digest("base64url");
+    assert.match(jkt, /^[A-Za-z0-9_-]{43}$/);
+  } finally { node.close(); }
+  assert.equal(parseCleoAssertion(JSON.stringify({ assertion: ASSERTION })), ASSERTION);
+  for (const bad of ["", "not json", JSON.stringify({}), JSON.stringify({ assertion: "a.b" }), JSON.stringify({ assertion: "a b.c.d" })]) {
+    assert.throws(() => parseCleoAssertion(bad), /--from-cleo expects/);
+  }
+});
+
+test("T799: --from-cleo exchanges the Nexus assertion, then enrols through the unchanged challenge; refusals and outages map to exit 2 and 3", async () => {
+  const SESSION = "nexus-enrolment-session-token-0123456789AB";
+  const hits: { url: string; body: string; authorization: string }[] = [];
+  let mode: "ok" | "refuse" | "disabled" = "ok";
+  const auth = await fakeAuth({
+    polls: [],
+    onJson: (req) => {
+      hits.push(req);
+      if (req.url === NEXUS_ENROLMENT_PATH) {
+        if (req.authorization !== `Bearer ${ASSERTION}`) return { status: 401, code: "MALFORMED_ASSERTION" };
+        if (mode === "refuse") return { status: 401, code: "ASSERTION_REPLAYED" };
+        if (mode === "disabled") return { status: 503, code: "NEXUS_SIGN_IN_DISABLED" };
+        return { access_token: SESSION, token_type: "Bearer", expires_in: 600, linked: "nexus" };
+      }
+      if (req.authorization !== `Bearer ${SESSION}`) return { error: "invalid_token" };
+      if (req.url === ENROL_CHALLENGE_PATH) return { nonce: "nonce-cloud-pop-01", expires_in: 60 };
+      if (req.url === ENROL_PATH) return { host_id: "host_nexus_1", client_id: LOGIN_CLIENT_ID, token_endpoint: "http://127.0.0.1/token",
+        jwks_uri: "http://127.0.0.1/jwks", resources: { api: "http://127.0.0.1/api", relay: "http://127.0.0.1/relay" } };
+      if (req.url === REVOKE_SESSION_PATH) return {};
+      return undefined;
+    },
+  });
+  const home = mkdtempSync(join(tmpdir(), "mbx-cleo-login-"));
+  const node = new MbxNode(home);
+  try {
+    const io = harness().io;
+    const opts = { baseUrl: auth.base, host: node.host, home, hostKey: node.key, assertion: ASSERTION };
+    const ok = await runCleoLogin(opts, io);
+    assert.deepEqual(ok, { ok: true, exit: CLEO_LOGIN_EXIT.ok });
+    const exchange = hits.find((hit) => hit.url === NEXUS_ENROLMENT_PATH)!;
+    assert.deepEqual(JSON.parse(exchange.body), { host_name: node.host, host_pub: node.key.publicKey });
+    assert.equal(exchange.body.includes(ASSERTION), false, "the assertion travels only as the bearer");
+    assert.ok(hits.some((hit) => hit.url === ENROL_PATH), "the existing enrolment ran");
+    assert.ok(hits.some((hit) => hit.url === REVOKE_SESSION_PATH), "the enrolment session was revoked");
+    assert.equal(JSON.parse(readFileSync(join(home, CLOUD_ENROLMENT_FILE), "utf8")).host_id, "host_nexus_1");
+    assert.equal(treeHas(home, ASSERTION), false);
+    assert.equal(treeHas(home, SESSION), false);
+
+    mode = "refuse";
+    assert.deepEqual(await runCleoLogin(opts, io), { ok: false, exit: CLEO_LOGIN_EXIT.refused, reason: "ASSERTION_REPLAYED" });
+    mode = "disabled";
+    assert.deepEqual(await runCleoLogin(opts, io), { ok: false, exit: CLEO_LOGIN_EXIT.unreachable, reason: "NEXUS_SIGN_IN_DISABLED" });
+    await auth.close();
+    const down = await runCleoLogin(opts, io);
+    assert.equal(down.exit, CLEO_LOGIN_EXIT.unreachable);
+  } finally { node.close(); }
+});
+
+test("T799: plain login defers to cleo login only when the installed cleo does the AgentMBX sign-in; --standalone keeps the old flow", async () => {
+  assert.equal(cleoHandlesLogin(() => null), false, "no cleo");
+  assert.equal(cleoHandlesLogin(() => "Log in to a Cleo Nexus account"), false, "an older cleo");
+  assert.equal(cleoHandlesLogin(() => "… and links AgentMBX to the same account"), true);
+  const dir = mkdtempSync(join(tmpdir(), "mbx-cleo-bin-"));
+  const stub = join(dir, "cleo");
+  writeFileSync(stub, "#!/bin/sh\necho 'cleo login: signs in to Cleo Nexus and links AgentMBX'\n");
+  chmodSync(stub, 0o755);
+  const home = mkdtempSync(join(tmpdir(), "mbx-defer-"));
+  const deferred = await cli({ MBX_HOME: home, MBX_CLEO_BIN: stub }, ["login", "--base-url", "http://127.0.0.1:9"]);
+  assert.equal(deferred.code, 0, deferred.err);
+  assert.ok(deferred.out.includes("run `cleo login`"));
+  assert.equal(existsSync(join(home, CLOUD_ENROLMENT_FILE)), false, "nothing changed");
+  const jwk = await cli({ MBX_HOME: home, MBX_CLEO_BIN: stub }, ["login", "--print-host-jwk"]);
+  assert.equal(jwk.code, 0, jwk.err);
+  assert.deepEqual(Object.keys(JSON.parse(jwk.out)).sort(), ["crv", "kty", "x"]);
+});
