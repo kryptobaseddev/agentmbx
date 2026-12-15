@@ -26,6 +26,22 @@ export type LeadMode = (typeof LEAD_MODES)[number];
 /** The scope of the one global setting. Any other scope is a project key (resolveProject(folder).key). */
 export const GLOBAL_SCOPE = "*";
 
+// ---- T596 (T588 S6): the one escalation list ---------------------------------------------------------------------------
+/** Seconds after the last usable heartbeat (or the start of a vacancy or backlog) at which each rung fires. D039/D040. */
+export interface EscalationLadder {
+  /** Metadata notice to the project members (or a live lead about its backlog). */
+  notice_s: number;
+  /** Guarded forwarding of the stale lead's project work to the office, and ranked stale-office replacement (T594). */
+  reassign_s: number;
+  /** Blocked-recovery escalation to the owner, in every mode. */
+  owner_s: number;
+}
+/** The accepted defaults: 600 s, 1800 s, 3600 s. The ONE place these rungs live; an owner-signed mode record may override them. */
+export const LEAD_ESCALATION_DEFAULT: Readonly<EscalationLadder> = Object.freeze({ notice_s: 600, reassign_s: 1800, owner_s: 3600 });
+const RUNG = z.number().int().min(60).max(7 * 86_400);
+const LadderSchema = z.object({ notice_s: RUNG, reassign_s: RUNG, owner_s: RUNG }).strict()
+  .refine((l) => l.notice_s < l.reassign_s && l.reassign_s < l.owner_s, "escalation rungs must increase: notice < reassign < owner");
+
 const LeadModeRecordSchema = z.object({
   v: z.literal(1), type: z.literal("lead-mode"), id: ULID,
   // "inherit" ends a project override; it is meaningless (and refused) for the global setting.
@@ -35,16 +51,20 @@ const LeadModeRecordSchema = z.object({
   // T594: the succession ranking rule's first tier, signed with the mode: harness names (claude, codex) and roles (role:lead),
   // best first. Absent: no preference, every candidate ties at that tier (D039/D040 consume it as configuration only).
   order: z.array(z.string().regex(/^(role:)?[a-z0-9][a-z0-9._-]{0,39}$/)).min(1).max(16).optional(),
+  // T596: the escalation list, signed with the mode. Absent: inherited (a project override without one uses the global list).
+  ladder: LadderSchema.optional(),
 }).strict().refine((r) => !(r.mode === "inherit" && r.scope === GLOBAL_SCOPE), "the global mode cannot inherit")
-  .refine((r) => !(r.mode === "inherit" && r.order), "an inherit record carries no ranking order");
+  .refine((r) => !(r.mode === "inherit" && r.order), "an inherit record carries no ranking order")
+  .refine((r) => !(r.mode === "inherit" && r.ladder), "an inherit record carries no escalation list");
 export type LeadModeRecord = z.infer<typeof LeadModeRecordSchema>;
 
-export function makeLeadMode(o: { mode: LeadMode | "inherit"; scope: string; gen: number; ownerPub: string; order?: string[]; now?: Date }): LeadModeRecord {
+export function makeLeadMode(o: { mode: LeadMode | "inherit"; scope: string; gen: number; ownerPub: string; order?: string[]; ladder?: EscalationLadder; now?: Date }): LeadModeRecord {
   const now = o.now ?? new Date();
   return LeadModeRecordSchema.parse({ v: 1, type: "lead-mode", id: ulid(now.getTime()), mode: o.mode, scope: o.scope, gen: o.gen, iat: now.toISOString(), owner_fp: fingerprint(o.ownerPub),
-    ...(o.order?.length ? { order: o.order } : {}) });
+    ...(o.order?.length ? { order: o.order } : {}), ...(o.ladder ? { ladder: o.ladder } : {}) });
 }
-const orderNote = (r: LeadModeRecord) => r.order ? ` Succession prefers ${r.order.join(", ")}, in that order.` : "";
+const orderNote = (r: LeadModeRecord) => (r.order ? ` Succession prefers ${r.order.join(", ")}, in that order.` : "")
+  + (r.ladder ? ` Escalation: notice at ${r.ladder.notice_s} s, reassign at ${r.ladder.reassign_s} s, owner at ${r.ladder.owner_s} s.` : "");
 export const leadModeSummary = (r: LeadModeRecord) => (r.scope === GLOBAL_SCOPE
   ? `Set the AgentMBX lead autonomy mode to ${r.mode} for every project without its own setting (generation ${r.gen}).`
   : r.mode === "inherit" ? `Remove the lead autonomy override of project ${r.scope}; it inherits the global mode again (generation ${r.gen}).`
@@ -109,6 +129,20 @@ export function effectiveMode(node: MbxNode, key: string): EffectiveMode {
     return { mode: r.mode, source, authorized: true, id: r.id, gen, scope, order: r.order ?? [], fault: null };
   }
   return { mode: "balanced", source: "default", authorized: false, id: null, gen: 0, scope: GLOBAL_SCOPE, order: [], fault: "no owner-signed lead mode; balanced is the default, but nothing is automatic until the owner signs it (agentmbx lead mode set balanced)" };
+}
+
+/**
+ * The escalation list `key` runs under: the newest verified record of the project scope that carries one, else of the global
+ * scope, else the defaults. Inherited exactly like the mode (same owner signature, same generations); an unverifiable newest
+ * record contributes nothing (never a fallback to an older generation).
+ */
+export function escalationLadder(node: MbxNode, key: string): EscalationLadder & { source: "project" | "global" | "default" } {
+  for (const scope of key === GLOBAL_SCOPE ? [GLOBAL_SCOPE] : [key, GLOBAL_SCOPE]) {
+    const gen = modeGeneration(node.store, scope);
+    const r = gen ? verifiedModeRow(node, modeRow(node.store, "scope=? AND gen=?", scope, gen)) : null;
+    if (r?.ladder) return { ...r.ladder, source: scope === GLOBAL_SCOPE ? "global" : "project" };
+  }
+  return { ...LEAD_ESCALATION_DEFAULT, source: "default" };
 }
 
 // ---- the fixed control catalog -------------------------------------------------------------------------------------
@@ -371,6 +405,24 @@ export function leadState(node: MbxNode, project: string, now = new Date(), prob
   const liveness = leadLiveness(node, { agent: r.agent, host: r.host, key, now: now.getTime(), ...probe });
   const evidence = livenessEvidence(liveness);
   return evidence ? { ...base, state: "stale", reason: liveness.reason, evidence, head, liveness } : { ...base, state: "live", reason: null, evidence: null, head, liveness };
+}
+
+/** T596 AC1: every queued-notice ends with this. Queued mail is stored, not read; the notice is not a reply or a completion. */
+export const QUEUED_NOT_READ = "queued is not read: nobody has opened it yet, and this notice is not a reply or a completion";
+
+/** T596 AC1: what a sender is told about a project office (or `lead`) whose lead is not live, with the time it went away.
+ *  Null when the lead is live. Metadata only. */
+export function leadAvailabilityNote(node: MbxNode, project: string, now = new Date(), probe: LivenessProbe = {}): string | null {
+  const s = leadState(node, project, now, probe);
+  if (s.state === "live") return null;
+  const who = s.head ? `${s.head.agent}@${s.head.host}` : "";
+  const beat = s.liveness?.heartbeat_at ?? null;
+  return s.state === "none" ? "the project has no lead"
+    : s.state === "expired" ? `the lead claim of ${who} expired ${s.head!.exp}`
+      : s.state === "revoked" ? `the lead claim of ${who} was revoked by the owner`
+        : s.evidence === "lease-lost" ? `the lead ${who} is offline since ${beat ?? "an unknown time"}`
+          : s.evidence === "unverified" ? "the lead record failed verification"
+            : `the availability of the lead ${who} is unknown${beat ? ` (last heartbeat ${beat})` : ""}`;
 }
 
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */

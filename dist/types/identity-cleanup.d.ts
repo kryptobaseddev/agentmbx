@@ -89,7 +89,7 @@ export type ForwardPayload = z.infer<typeof forwardSchema>;
 /** What the owner signs to move `from`'s unread mail to `to` (and route `from` to `to` from then on). */
 export declare function buildForward(node: MbxNode, from: string, to: string, now?: number): ForwardPayload;
 /** Who allowed an unread-mail move (T495). The audit row names it, so every path is attributable. */
-export type ForwardAuthority = "owner" | "lead" | "prune";
+export type ForwardAuthority = "owner" | "lead" | "prune" | "mode";
 export interface MoveOptions {
     authority: ForwardAuthority;
     /** The project key a lead or prune move is scoped to. */

@@ -4,6 +4,7 @@ import { procStartEpochMs } from "./proc.ts";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { escalatedCount, phantomMailboxes, returnDays } from "./stranded.ts";
+import { projectLeadSignal } from "./lead-escalation.ts";
 import { delimiter, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { parse as parseToml } from "smol-toml";
@@ -334,6 +335,25 @@ export function strandedMail(node: MbxNode): Check[] {
     fix: `the owning agent resumes it with mbx_identity {"action":"claim","name":"${s.name}"}, or the owner forwards the mail: agentmbx identity forward ${s.name} <to>`
       + (days && !node.establishedLocalName(s.name) ? `; ${s.name} is not an agent here, so new mail to it goes back to its sender after ${days} days` : "") }; });
   if (stranded.length > STRANDED_MAX) out.push({ id: "stranded-mail-more", level: "warn" as Level, label: `… ${stranded.length - STRANDED_MAX} more mailbox(es) with stranded unread mail` });
+  return out;
+}
+
+/** T596: the owner-visible project-lead signal, one check per project office homed here (subject = the project). warn: stale,
+ *  expired or revoked lead, no lead with office mail waiting, or office mail unread past the notice rung under a live lead;
+ *  info: no lead and nothing waiting. Read-only: it never appoints, moves or notifies. */
+export function projectLeadChecks(node: MbxNode, now = new Date()): Check[] {
+  const boxes = node.store.db.prepare("SELECT key, folder, slot, alias FROM project_mailboxes WHERE home_host=? ORDER BY key LIMIT 51").all(node.host) as { key: string; folder: string | null; slot: string; alias: string | null }[];
+  const out: Check[] = [];
+  for (const b of boxes.slice(0, 50)) {
+    const project = b.folder ?? b.key;
+    try {
+      const sig = projectLeadSignal(node, project, now);
+      out.push({ id: "project-lead", subject: project, level: sig.level, label: `project ${b.alias ?? b.slot}: ${sig.summary}${sig.episode ? `; escalation episode since ${sig.episode.since} (rungs: ${sig.episode.rungs.join(", ") || "none yet"})` : ""}`,
+        ...(sig.level === "warn" ? { fix: sig.signal === "backlog" ? "the lead reads its project inbox (mbx_inbox), or reassigns the work"
+          : `the lead reconnects, or appoint one: agentmbx lead set <agent> --project ${project}; with a signed balanced or yolo mode a live project member is appointed automatically (agentmbx lead mode show)` } : {}) });
+    } catch (e) { out.push({ id: "project-lead", subject: project, level: "warn", label: `project ${b.alias ?? b.slot}: lead state unreadable: ${(e as Error).message}` }); }
+  }
+  if (boxes.length > 50) out.push({ id: "project-lead", subject: "*more*", level: "info", label: "project-lead checks bounded to 50 project offices" });
   return out;
 }
 
@@ -973,6 +993,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     out.push(...connectorSkewChecks(node, { ctx }));
     // T211: mailboxes nobody is holding, sessions waiting on a remembered identity, prune weight
     for (const c of strandedMail(node)) out.push(c);
+    out.push(...projectLeadChecks(node));
     out.push(...deviceExpiryChecks(node));
     for (const c of pendingIdentities(node)) out.push(c);
     out.push(staleRowCheck(node));

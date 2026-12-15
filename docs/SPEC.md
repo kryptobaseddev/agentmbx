@@ -305,7 +305,7 @@ Check ids: `agentmbx-version`, `mcp-orphans`, `mcp-startup-errors`, `node-versio
 `skill`, `skill-link`, `owner-key`, `relay-depth-suppressed`, `conversation-loop`, `connector-skew`,
 `connector-skew-unbound`, `connector-skew-more`, `connector-skew-unknown`, `opencode-plugin-skew`,
 `opencode-plugin-skew-more`, `stranded-mail`, `stranded-mail-more`, `device-expiry`, `pending-identity`, `stale-rows`,
-`identity-claim-churn`, `foreign-session-provider`, `identity-prune`, `stale-project-bindings`, `project-key`, `peers`,
+`identity-claim-churn`, `foreign-session-provider`, `identity-prune`, `stale-project-bindings`, `project-key`, `project-lead` (`subject` = project; `warn` stale, expired or revoked lead, no lead with office mail waiting, or office backlog under a live lead; `info` no lead and nothing waiting), `peers`,
 `peer`, `peer-roster`, `peer-heal`, `pairing-pending`, `codex-notice-withdrawal`, `relay`, `relay-grant`,
 `relay-key-mismatch`, `relay-state`, `relay-enc-ad`, `relay-v1-stale`, `relay-enc-rejected`, `relay-awaiting-receipt`,
 `relay-repush`, `relay-expired`, `relay-rejected`, `relay-unconfirmed`, `relay-rotation`, `relay-quarantine`;

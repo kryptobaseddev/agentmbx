@@ -214,7 +214,7 @@ export function buildForward(node: MbxNode, from: string, to: string, now = Date
 }
 
 /** Who allowed an unread-mail move (T495). The audit row names it, so every path is attributable. */
-export type ForwardAuthority = "owner" | "lead" | "prune";
+export type ForwardAuthority = "owner" | "lead" | "prune" | "mode";
 export interface MoveOptions {
   authority: ForwardAuthority;
   /** The project key a lead or prune move is scoped to. */

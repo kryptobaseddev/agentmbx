@@ -37,6 +37,8 @@ import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarn
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.ts";
 import { isLead } from "./lead-record.ts";
 import { leadStateBrief } from "./lead-seat.ts";
+import { projectLeadSignal } from "./lead-escalation.ts";
+
 import { buildRoster, rosterText } from "./roster.ts";
 import { CLIS, skillFiles } from "./setup.ts";
 import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.ts";
@@ -145,6 +147,12 @@ const REEXEC_PARENT_AGENT = "MBX_MCP_PARENT_AGENT";
  * falling back to the env it inherited (which is already the original provider) and finally to the live ppid
  * only for an original process that has not bound an identity yet.
  */
+/** T596: the owner-visible project-lead signal for mbx_whoami: ok, stale, no-lead, expired, revoked or backlog, with one line. */
+const leadSignalBrief = (node: MbxNode, project: string | undefined) => {
+  if (!project) return null;
+  try { const s = projectLeadSignal(node, project); return { signal: s.signal, level: s.level, summary: s.summary }; } catch { return null; }
+};
+
 const handoverProvider = (node: MbxNode | undefined, ppid: number): number | undefined => {
   const recorded = node ? parseProviderRecord(node.store.get(providerRecordKey(process.pid))) : null;
   if (recorded) return recorded.pid;
@@ -1608,7 +1616,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: process.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
-        lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), pending: state.pending ?? null,
+        lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), lead_signal: leadSignalBrief(node, project), pending: state.pending ?? null,
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
         project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
         version: version() };
@@ -1647,6 +1655,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const out = { agent, host: node.host, address: `${agent}@${node.host}`, role: reg?.role ?? me?.role ?? null, description: reg?.description ?? me?.description ?? null,
       registered: !!reg, project: project ?? null, lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null,
       lead_state: leadStateBrief(node, project), // T592: live|stale|expired|revoked|none, the seat epoch and the effective mode
+      lead_signal: leadSignalBrief(node, project), // T596: NO LEAD / LEAD STALE / LEAD EXPIRED / LEAD REVOKED / BACKLOG / OK
       // T493: the project mailboxes this session reads as the project's lead, with their unread counts. Absent for everyone else.
       ...((ps) => ps.length ? { project_mailboxes: ps } : {})(node.projectInboxes(agent, { limit: 1 }).map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread }))),
       // T548: `session` keeps its historical meaning (the lease key fingerprint) for old clients; the id the

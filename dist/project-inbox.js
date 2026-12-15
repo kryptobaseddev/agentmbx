@@ -41,7 +41,8 @@ export const CUTOVER_APPROVAL_MS = 5 * 60_000;
 export const closedKey = (name) => `inbox-closed:${name}`;
 const journalKey = (id) => `cutover:${id}`;
 const leaseGen = (node, name) => identityGeneration(node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(name)?.token);
-const membersOf = (node, key) => node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key).map((r) => r.name);
+/** The explicit members of project `key` (identity_projects bindings). */
+export const membersOf = (node, key) => node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key).map((r) => r.name);
 /** The office this host may manage for `project`: its project mailbox, homed here (one home writer, never a remote move). */
 function officeOf(node, project) {
     const key = resolveProject(project).key;
@@ -191,6 +192,11 @@ function authorize(node, plan, auth, now) {
             fail("CUTOVER_AUTH", `the owner approval of plan ${plan.id} expired ${plan.exp}; preview again`);
         return { kind: "owner", caller: null, caller_lease: null, notify: "audit" };
     }
+    if (auth.kind === "home") {
+        if (decision.approval !== "mode")
+            fail("CUTOVER_MODE_DENIED", `${plan.control} needs the owner's approval: ${decision.reason}`);
+        return { kind: "mode", caller: null, caller_lease: null, notify: decision.notify };
+    }
     if (!hasHeldIdentity(node.store, auth.caller))
         fail("CUTOVER_AUTH", "this is not running inside the caller's own session lease");
     if (!leadingReaders(node, auth.caller, now).some((r) => r.mailbox.key === plan.key))
@@ -261,7 +267,7 @@ export function applyCutover(node, plan, auth, o = {}) {
                 if (why)
                     fail("CUTOVER_REFUSED", why);
                 const p = cur.plan, lead = cur.authority.caller && p.guards.head ? { agent: cur.authority.caller, record: p.guards.head.split(":")[0] } : undefined;
-                const by = cur.authority.kind === "owner" ? "owner" : "lead";
+                const by = cur.authority.kind === "owner" ? "owner" : cur.authority.caller ? "lead" : "mode";
                 if (p.op === "transfer" || p.op === "forward-retire")
                     cur.moved = moveUnread(node, p.source, p.dest, { authority: by, project: p.key, lead, route: p.op === "forward-retire", extra: { cutover: p.id } }).ids;
                 else if (p.op === "close")

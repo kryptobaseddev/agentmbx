@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **No-lead, stale-lead and backlog escalation with a visible project-lead signal (T596, T588 S6; D039, D040).**
+  - **Queued, not read.** Mail to a project office (or `lead`) whose lead is offline, unknown or missing is stored and the sender is told at once: "queued durably: the lead X is offline since <time>", never that it was read or done. Only closed or retired destinations refuse.
+  - **One escalation list.** 600 s metadata notice to the members, 1800 s ranked stale-lead replacement (T594) plus a guarded forward of the stale lead's unread project mail to the office, 3600 s blocked-recovery alert to the owner in every mode. Defaults live in one place; `lead mode set <mode> --ladder 600,1800,3600` signs a change, inherited by projects.
+  - **Coalesced.** One episode per project, each rung once, reset on recovery; at most one notice per 15 minutes and three a day per project and channel. Urgent office copies (T491) share the episode: one owner notice per pile-up.
+  - **Modes.** Strict asks the owner; balanced acts and sends the owner a digest (the T594/T595 digest entries now actually reach the owner's inbox); yolo acts and audits.
+  - **Signal.** `lead state`, `lead show`, `mbx_whoami` (`lead_signal`) and `agentmbx doctor` (`project-lead`) say NO LEAD, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. Metadata only; no message body is read. Details: docs/POLICY.md.
+
 - **Mode-gated project inbox dispositions and membership tools (T595, T588 S5).** `agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir>` and `agentmbx lead members [list|add|remove]` preview first and act with `--apply`.
   - **Authority.** Strict needs the owner's signature over the exact plan. Balanced and yolo let the project's current lead act from its own session, with a digest or an audit entry.
   - **Promotion keeps.** An automatic lead appointment records `keep`: the persona keeps its lease and inbox.

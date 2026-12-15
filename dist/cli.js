@@ -37,7 +37,7 @@ import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./strand
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { leadHistory } from "./lead-record.js";
-import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
+import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
@@ -66,6 +66,7 @@ import { diagnosticSnapshot } from "./diagnostics.js";
 import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
 import { housekeep, storeFootprint } from "./housekeeping.js";
 import { runLeadSuccession } from "./lead-succession.js";
+import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.js";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
 import { exportIdentity, identityInitialized, importIdentity } from "./identity-backup.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
@@ -202,7 +203,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
-  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]
+  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>] [--ladder <notice,reassign,owner s>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
   agentmbx lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]
                   owner-signed grant on the lead's record: the named members may push non-default branches and open draft PRs with automatic approval while the lead is live and untainted
@@ -473,7 +474,7 @@ async function run(argv) {
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
             cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" }, order: { type: "string" },
+            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" }, order: { type: "string" }, ladder: { type: "string" },
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -1604,6 +1605,9 @@ If the codes differ, do not approve: someone is in the middle.`);
                 sweepUnanswered(node);
             }
             catch { /* db busy: next minute */ } try {
+                runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) });
+            }
+            catch { /* db busy: next minute */ } try {
                 runLeadSuccession(node);
             }
             catch { /* db busy: next minute */ } }, 60_000);
@@ -1882,17 +1886,20 @@ async function lead(node, pos, str, o) {
     if (sub === "state") {
         // T592: the queryable lead state (ADR-100 2.5): live, stale, expired, revoked or none, with the seat epoch and the effective mode.
         const s = leadState(node, project ?? projectOf(process.cwd()) ?? die("lead state needs --project <dir> (or run it inside a project)"));
-        return console.log(o.json ? JSON.stringify(s) : `${s.project}\t${stateLine(s)}`);
+        // T596: the owner-visible signal (NO LEAD, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG, OK) and the open episode.
+        const signal = projectLeadSignal(node, s.project, new Date(), {}, s);
+        return console.log(o.json ? JSON.stringify({ ...s, signal }) : `${s.project}\t${stateLine(s)}\n  signal ${signal.level}: ${signal.summary}${signal.episode ? `; episode ${signal.episode.reason} since ${signal.episode.since}, rungs ${signal.episode.rungs.join(",") || "none yet"}` : ""}`);
     }
     if (sub === "mode") {
         // T592: the owner-signed autonomy mode. One global setting, inherited; --project signs a project override (inherit removes it).
         const scope = project ? resolveProject(project).key : GLOBAL_SCOPE;
         if (pos[1] === "show" || pos[1] === undefined) {
             const m = effectiveMode(node, scope);
-            return console.log(o.json ? JSON.stringify(m) : `${m.mode} (${m.source}${m.authorized ? `, generation ${m.gen}, id ${m.id}` : ""})${m.order.length ? `; succession prefers ${m.order.join(", ")}` : ""}${m.fault ? `: ${m.fault}` : ""}`);
+            const l = escalationLadder(node, scope);
+            return console.log(o.json ? JSON.stringify({ ...m, ladder: l }) : `${m.mode} (${m.source}${m.authorized ? `, generation ${m.gen}, id ${m.id}` : ""})${m.order.length ? `; succession prefers ${m.order.join(", ")}` : ""}; escalation notice ${l.notice_s} s, reassign ${l.reassign_s} s, owner ${l.owner_s} s (${l.source})${m.fault ? `: ${m.fault}` : ""}`);
         }
         if (pos[1] !== "set")
-            die("lead mode [show] [--project <dir>] | lead mode set <strict|balanced|yolo|inherit> [--project <dir>] [--order claude,role:lead]");
+            die("lead mode [show] [--project <dir>] | lead mode set <strict|balanced|yolo|inherit> [--project <dir>] [--order claude,role:lead] [--ladder 600,1800,3600]");
         const mode = pos[2];
         if (![...LEAD_MODES, "inherit"].includes(mode) || (mode === "inherit" && !project))
             die("lead mode set <strict|balanced|yolo> [--project <dir>] | lead mode set inherit --project <dir>");
@@ -1901,7 +1908,18 @@ async function lead(node, pos, str, o) {
         const order = csv(str("order"));
         if (order && mode === "inherit")
             die("lead mode set inherit takes no --order: the project inherits the global ranking");
-        const rec = makeLeadMode({ mode, scope, gen: modeGeneration(node.store, scope) + 1, ownerPub: ownerPub, order });
+        // T596: --ladder signs the escalation list with the mode: notice,reassign,owner seconds (default 600,1800,3600; inherited).
+        const rungs = csv(str("ladder"))?.map(Number);
+        if (rungs && (mode === "inherit" || rungs.length !== 3 || rungs.some((n) => !Number.isInteger(n))))
+            die("--ladder takes three whole seconds, notice,reassign,owner (e.g. 600,1800,3600), and not with inherit");
+        const ladder = rungs ? { notice_s: rungs[0], reassign_s: rungs[1], owner_s: rungs[2] } : undefined;
+        let rec;
+        try {
+            rec = makeLeadMode({ mode, scope, gen: modeGeneration(node.store, scope) + 1, ownerPub: ownerPub, order, ladder });
+        }
+        catch (e) {
+            return die(`invalid lead mode: ${e.message}`);
+        }
         const { sig } = await ownerSignCanonical(node.home, canonical(rec), leadModeSummary(rec));
         storeLeadMode(node, rec, sig);
         return console.log(`lead mode ${rec.mode} for ${project ?? "every project"} (generation ${rec.gen}, id ${rec.id}).`);
@@ -1926,7 +1944,10 @@ async function lead(node, pos, str, o) {
             }
             if (history.truncated)
                 console.log("  history truncated (20 records); older records do not regain authority");
-            console.log(`  seat ${stateLine(leadState(node, r.project))}`);
+            const seatNow = leadState(node, r.project);
+            console.log(`  seat ${stateLine(seatNow)}`);
+            const sig = projectLeadSignal(node, r.project, new Date(), {}, seatNow);
+            console.log(`  signal ${sig.level}: ${sig.summary}`);
             if (gv?.grants)
                 console.log(`  grants ${gv.grants.classes.join(",")} to ${gv.grants.agents.join(",")} until ${gv.grants.exp} (id ${gv.grants.id}): ${gv.state}`);
             else if (gv?.state === "expired")
