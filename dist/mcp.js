@@ -36,6 +36,7 @@ import { messageReceipts, receiptsText } from "./receipt-query.js";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.js";
 import { isLead } from "./lead-record.js";
+import { leadStateBrief } from "./lead-seat.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
 import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
@@ -1887,7 +1888,7 @@ async function configureMcp(server, node, startupClosed) {
             const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: process.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
             const leadView = projectLeadView(node, project);
             const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
-                lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, pending: state.pending ?? null,
+                lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), pending: state.pending ?? null,
                 reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
                 project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
                 version: version() };
@@ -1936,6 +1937,7 @@ async function configureMcp(server, node, startupClosed) {
             auditLeadGrantUse(node.store, { grant: { lead: covered.lead, record: covered.record, grants: covered.grant, exp: covered.exp }, agent, cli: env.cli, via: "whoami" });
         const out = { agent, host: node.host, address: `${agent}@${node.host}`, role: reg?.role ?? me?.role ?? null, description: reg?.description ?? me?.description ?? null,
             registered: !!reg, project: project ?? null, lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null,
+            lead_state: leadStateBrief(node, project), // T592: live|stale|expired|revoked|none, the seat epoch and the effective mode
             // T493: the project mailboxes this session reads as the project's lead, with their unread counts. Absent for everyone else.
             ...((ps) => ps.length ? { project_mailboxes: ps } : {})(node.projectInboxes(agent, { limit: 1 }).map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread }))),
             // T548: `session` keeps its historical meaning (the lease key fingerprint) for old clients; the id the

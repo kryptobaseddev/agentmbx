@@ -188,6 +188,45 @@ To change grants the owner signs a new lead record: a newer record supersedes th
 
 Audit: `lead.grants_set` when the owner stores grants; `lead.grant_used` once per approved hook decision (for Kimi, when the hosted approval is committed), with persona, CLI, session, tool, action, folder, lead, record, grants id and expiry. The existing `yolo_allow` row is still written and its `policy_id` is `lead-grant:<id>`.
 
+### Lead autonomy modes and the lead seat (T592)
+
+One project has at most one lead (D049). Who leads is kept in the project's **lead seat**: an append-only list of head events on the project's home host, each at the next **epoch**. Every change of head is a compare-and-swap on the epoch (ADR-100 invariant 3): a writer holding an older epoch is refused (`LEAD_EPOCH_STALE`) and nothing is written, so two concurrent appointments have exactly one winner. `lead set` takes the seat at its current epoch, because an owner signature is its own authority. A lead record older than the current head is kept as history but never takes the seat. The seat is behind a small interface (`LeadSeat`: read, at, compareAndSwap; `src/lead-seat.ts`). Today it is local. For projects linked to Cleo Nexus, the Nexus lease (cleocode T14935) will implement the same interface with the same epoch (D054).
+
+The **autonomy mode** decides who approves lead lifecycle actions. The owner signs it: `agentmbx lead mode set <strict|balanced|yolo>` sets the one global mode, and every project inherits it. `--project <dir>` signs an override for one project; `lead mode set inherit --project <dir>` removes the override. Each scope has its own generation, and a mode record names the generation it creates. A replayed record, or the loser of two concurrent changes, is refused (`LEAD_MODE_STALE`). `lead mode show [--project <dir>]` prints the effective mode and where it comes from.
+
+- **Default.** With nothing signed, the mode shows as `balanced` but authorizes nothing. A newest record that fails verification is a fault, never a fallback to an older record. Missing or invalid authority never grants automatic leadership.
+- **One catalog.** Every mode uses the same project-local control catalog (`LEAD_CONTROL_CATALOG`): fill a vacant lead office, replace a stale lead, inbox acceptance, response availability, auto-response, forwarding target, pile-up alerts, inbox disposition, project membership and project routing. Modes change only approval and notification:
+
+  | Mode | Approval | Owner hears |
+  |---|---|---|
+  | strict | owner-signed approval per action | an approval request |
+  | balanced | the signed mode | a digest |
+  | yolo | the signed mode | the audit log |
+
+- **Mode changes look forward.** A mode governs future actions only. Switching to strict does not void an appointment already made under balanced or yolo; the owner ends it with `lead revoke`.
+- **Protected in every mode.** Owner keys, credentials, policy grants, other projects and deletion are outside the catalog in every mode and keep their own owner signature.
+
+An **automatic appointment** (`appointLead`, called by succession in later slices) is a v2 `lead-appointment` record. Its home host attests it with the host key, and it names the signed mode record and generation that allowed it. It is never an owner signature and never carries one. It is refused unless all of these hold:
+
+- the project's home is this host;
+- the candidate holds a live identity lease here;
+- the seat is still at the expected epoch;
+- the head is vacant (none, expired or revoked), or stale because its lease here was lost (evidence `lease-lost`). A lead on another host whose liveness is not visible here (`unknown`, refused with `LEAD_SEAT_UNKNOWN`) or a head that failed verification (`unverified`, `LEAD_SEAT_FAULT`) is never replaced automatically: only the owner's `lead set` replaces it until T593/T594 bring cross-host liveness;
+- the effective mode is a verified balanced or yolo record.
+
+An appointed lead carries no grants and never inherits an earlier record's. The owner revokes it with `lead revoke` like any lead. That revocation is appended to the seat at the next epoch.
+
+**Lead state.** `agentmbx lead state [--project <dir>] [--json]` and the `lead_state` field of `mbx_whoami` report the ADR-100 lease states:
+
+- `live`: a valid head whose identity lease here is unreleased with a fresh heartbeat;
+- `stale`, with `evidence` naming what the verdict rests on: `lease-lost` (its lease here was released or aged out), `unknown` (the lead is on another host) or `unverified` (the head failed verification; never treated as vacant);
+- `expired` or `revoked`;
+- `none`: never designated.
+
+Each also reports the epoch and the effective mode. Liveness is lease evidence only until T593 adds native-session proof.
+
+**Legacy and rollback.** Signed v1 lead records stay valid and unchanged. A project with no seat yet is at epoch 0 and is led by its newest authenticated v1 record, including an expired or revoked one, exactly as before. Its first seat write is epoch 1. Writes to `project_leads`, `lead_seats` and `lead_modes` need a database function that only seat-aware runtimes register, so an older runtime cannot set, revoke or grant a lead behind the seat. It can still open and read the store: a reader cannot be fenced, so a downgraded runtime may still show the old v1 head. Seat rows cannot be updated or deleted.
+
 ## 6. Owner key: human presence without a passphrase
 
 **Backends:**

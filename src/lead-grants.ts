@@ -11,7 +11,8 @@
 import { z } from "zod";
 import { fingerprint, ulid } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
-import { leadFor, signedBy, type LeadRecord } from "./lead-record.ts";
+import { leadFor, signedBy, type EffectiveLead, type LeadRecord } from "./lead-record.ts";
+import { leaseLive } from "./lead-seat.ts";
 import type { MbxNode } from "./node.ts";
 import type { Lookup, PermissionClass } from "./permission.ts";
 import { killSwitchSince, within } from "./policy.ts";
@@ -96,8 +97,8 @@ export function storeLeadGrants(node: MbxNode, rec: unknown, sig: string, now = 
   const row = db.prepare("SELECT project, project_key FROM project_leads WHERE id=?").get(g.lead) as { project: string; project_key: string | null } | undefined;
   if (!row) fail("LEAD_NOT_FOUND", `no lead record ${g.lead} on this host`);
   const lead = leadFor(node, row!.project, row!.project_key ?? resolveProject(row!.project).key, now);
-  if (!lead || lead.id !== g.lead) fail("LEAD_NOT_ACTIVE", `lead record ${g.lead} is not the project's current lead record (expired, revoked or superseded)`);
-  const bad = lifetimeProblem(g, lead!, now);
+  if (!lead || lead.id !== g.lead || lead.v !== 1) fail("LEAD_NOT_ACTIVE", `lead record ${g.lead} is not the project's current lead record (expired, revoked or superseded)`);
+  const bad = lifetimeProblem(g, lead as LeadRecord, now);
   if (bad) fail("LEAD_GRANTS_TTL", bad);
   const n = db.prepare("UPDATE project_leads SET grants=?, grants_sig=? WHERE id=? AND grants IS NULL").run(JSON.stringify(g), sig, g.lead).changes;
   if (!n) fail("LEAD_GRANTS_EXIST", `lead record ${g.lead} already carries grants; sign a new lead record to change them`);
@@ -117,7 +118,8 @@ function lifetimeProblem(g: LeadGrants, lead: LeadRecord, now: Date): string | n
 }
 
 /** The grants on `lead`'s row, re-verified now: parse, owner signature, bound to this very record, lifetime. Null otherwise. */
-export function verifiedLeadGrants(node: MbxNode, lead: LeadRecord, now = new Date()): LeadGrants | null {
+export function verifiedLeadGrants(node: MbxNode, lead: EffectiveLead, now = new Date()): LeadGrants | null {
+  if (lead.v !== 1) return null; // T592: an automatic appointment carries no grants and never inherits a v1 record's
   const row = node.store.db.prepare("SELECT grants, grants_sig FROM project_leads WHERE id=?").get(lead.id) as { grants: string | null; grants_sig: string | null } | undefined;
   if (!row?.grants || !row.grants_sig) return null;
   try {
@@ -135,10 +137,9 @@ export type LeadLiveness = "ok" | "lead-not-live" | "lead-tainted";
  * evidence, no process inspection; a killed lead keeps its grants until the heartbeat ages out). Clean = every conversation the
  * store knows for the lead, the lease's and each `sessions` row's, passes sessionUntainted (corrupt or unreadable taint is not clean).
  */
-export function leadLiveness(store: Store, lead: LeadRecord, now = Date.now()): LeadLiveness {
-  const lease = store.db.prepare("SELECT cli, session_id, heartbeat_at, idle_ttl, released_at FROM identity_leases WHERE name=?").get(lead.agent) as
-    { cli: string; session_id: string; heartbeat_at: number; idle_ttl: number; released_at: number | null } | undefined;
-  if (!lease || lease.released_at !== null || !(now - lease.heartbeat_at < lease.idle_ttl)) return "lead-not-live";
+export function leadLiveness(store: Store, lead: Pick<EffectiveLead, "agent">, now = Date.now()): LeadLiveness {
+  if (!leaseLive(store, lead.agent, now)) return "lead-not-live";
+  const lease = store.db.prepare("SELECT cli, session_id FROM identity_leases WHERE name=?").get(lead.agent) as { cli: string; session_id: string };
   const seen = new Map<string, { cli: string; session_id: string }>([[`${lease.cli}\u0000${lease.session_id}`, { cli: lease.cli, session_id: lease.session_id }]]);
   for (const r of store.db.prepare("SELECT cli, session_id FROM sessions WHERE agent=?").all(lead.agent) as { cli: string; session_id: string }[]) seen.set(`${r.cli}\u0000${r.session_id}`, r);
   for (const s of seen.values()) if (!sessionUntainted(store, s.cli, s.session_id, now)) return "lead-tainted";
@@ -147,7 +148,7 @@ export function leadLiveness(store: Store, lead: LeadRecord, now = Date.now()): 
 
 export type GrantState = "none" | "expired" | "killed" | "active" | "suspended: lead not live" | "suspended: lead tainted";
 /** What `lead show` prints for a lead record's grants. */
-export function leadGrantsView(node: MbxNode, lead: LeadRecord, now = new Date()): { grants: LeadGrants | null; state: GrantState } {
+export function leadGrantsView(node: MbxNode, lead: EffectiveLead, now = new Date()): { grants: LeadGrants | null; state: GrantState } {
   const g = verifiedLeadGrants(node, lead, now);
   if (!g) {
     const raw = node.store.db.prepare("SELECT grants FROM project_leads WHERE id=?").get(lead.id) as { grants: string | null } | undefined;

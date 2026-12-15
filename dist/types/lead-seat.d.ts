@@ -1,0 +1,195 @@
+import { z } from "zod";
+import { type LeadRecord } from "./lead-record.ts";
+import type { MbxNode } from "./node.ts";
+import type { Store } from "./store.ts";
+export declare const LEAD_MODES: readonly ["strict", "balanced", "yolo"];
+export type LeadMode = (typeof LEAD_MODES)[number];
+/** The scope of the one global setting. Any other scope is a project key (resolveProject(folder).key). */
+export declare const GLOBAL_SCOPE = "*";
+declare const LeadModeRecordSchema: z.ZodObject<{
+    v: z.ZodLiteral<1>;
+    type: z.ZodLiteral<"lead-mode">;
+    id: z.ZodString;
+    mode: z.ZodEnum<{
+        balanced: "balanced";
+        inherit: "inherit";
+        strict: "strict";
+        yolo: "yolo";
+    }>;
+    scope: z.ZodString;
+    gen: z.ZodNumber;
+    iat: z.ZodString;
+    owner_fp: z.ZodString;
+}, z.core.$strict>;
+export type LeadModeRecord = z.infer<typeof LeadModeRecordSchema>;
+export declare function makeLeadMode(o: {
+    mode: LeadMode | "inherit";
+    scope: string;
+    gen: number;
+    ownerPub: string;
+    now?: Date;
+}): LeadModeRecord;
+export declare const leadModeSummary: (r: LeadModeRecord) => string;
+/** The current generation of one mode scope (0 when none was ever signed). */
+export declare function modeGeneration(store: Store, scope: string): number;
+/** Store an owner-signed mode record. Compare-and-swap on its scope's generation: replays and concurrent losers are refused. */
+export declare function storeLeadMode(node: MbxNode, rec: unknown, sig: string): LeadModeRecord;
+export interface EffectiveMode {
+    mode: LeadMode;
+    /** project: a signed override; global: the inherited owner setting; default: nothing signed (balanced, but no authority). */
+    source: "project" | "global" | "default";
+    /** True only when a currently verified owner-signed record set this mode. Without it nothing is automatic. */
+    authorized: boolean;
+    id: string | null;
+    gen: number;
+    scope: string;
+    fault: string | null;
+}
+/** The mode a project runs under now: its newest override, else the newest global record, else unsigned balanced.
+ *  Only the newest generation of a scope counts: an invalid newest record is a fault, never a fallback to an older one. */
+export declare function effectiveMode(node: MbxNode, key: string): EffectiveMode;
+/** D040: ONE project-local catalog for every mode. Modes change approval and notification, never this list. */
+export declare const LEAD_CONTROL_CATALOG: readonly ["lead.fill-vacancy", "lead.replace-stale", "inbox.acceptance", "inbox.response-availability", "inbox.auto-response", "inbox.forward-target", "inbox.pileup-alerts", "inbox.disposition", "project.membership", "project.routing"];
+export type LeadControl = (typeof LEAD_CONTROL_CATALOG)[number];
+/** Outside the catalog in EVERY mode: these stay behind their own owner signature. */
+export declare const LEAD_PROTECTED: readonly ["owner-keys", "credentials", "policy-grants", "other-projects", "deletion"];
+export interface ModeDecision {
+    /** owner: needs an owner-signed approval for this exact action; mode: the signed mode authorizes it. */
+    approval: "owner" | "mode";
+    /** owner-request: ask the owner first; digest: tell the owner in a digest; audit: audit log only. */
+    notify: "owner-request" | "digest" | "audit";
+    reason: string;
+}
+/** Who approves `control` under `mode`. Protected or unknown controls, and any unsigned or invalid mode, always need the owner. */
+export declare function modeDecision(mode: EffectiveMode, control: string): ModeDecision;
+export type SeatKind = "owner" | "appointment" | "revoke";
+/** One head event. owner: ref is a v1 owner-signed project_leads record. appointment: record is a host-attested v2 appointment.
+ *  revoke: record is an owner-signed revocation of the previous epoch's head. */
+export interface SeatEntry {
+    key: string;
+    epoch: number;
+    kind: SeatKind;
+    ref: string;
+    record: string | null;
+    sig: string | null;
+    at: string;
+}
+export interface SeatWrite {
+    kind: SeatKind;
+    ref: string;
+    record?: string;
+    sig?: string;
+}
+/** The project-lead seat. Local today; a Nexus lease (T14935) implements the same three calls for linked projects. */
+export interface LeadSeat {
+    /** The current head event of `projectKey`, or null when the seat was never written (epoch 0). */
+    read(projectKey: string): SeatEntry | null;
+    /** The head event at one epoch. */
+    at(projectKey: string, epoch: number): SeatEntry | null;
+    /** Append `next` at expectedEpoch+1 if the seat is still at expectedEpoch; otherwise throw LEAD_EPOCH_STALE and change nothing. */
+    compareAndSwap(projectKey: string, expectedEpoch: number, next: SeatWrite, now?: Date): SeatEntry;
+}
+export declare function localLeadSeat(store: Store): LeadSeat;
+/** The seat of `project`: by its key, else (a folder that gained a CLEO id since) by the folder it was written under. */
+export declare function seatOf(store: Store, project: string, key: string): {
+    seat: LeadSeat;
+    key: string;
+    head: SeatEntry | null;
+};
+declare const LeadAppointmentSchema: z.ZodObject<{
+    v: z.ZodLiteral<2>;
+    type: z.ZodLiteral<"lead-appointment">;
+    id: z.ZodString;
+    project: z.ZodString;
+    key: z.ZodString;
+    agent: z.ZodString;
+    host: z.ZodString;
+    epoch: z.ZodNumber;
+    prev: z.ZodNumber;
+    mode: z.ZodObject<{
+        id: z.ZodString;
+        gen: z.ZodNumber;
+        mode: z.ZodEnum<{
+            balanced: "balanced";
+            yolo: "yolo";
+        }>;
+        scope: z.ZodString;
+    }, z.core.$strict>;
+    control: z.ZodEnum<{
+        "lead.fill-vacancy": "lead.fill-vacancy";
+        "lead.replace-stale": "lead.replace-stale";
+    }>;
+    iat: z.ZodString;
+    exp: z.ZodString;
+    attester_fp: z.ZodString;
+}, z.core.$strict>;
+/** v2: a lead appointed automatically under a signed mode, attested by the home host's key (never an owner signature). */
+export type LeadAppointment = z.infer<typeof LeadAppointmentSchema>;
+export type HeadValidity = "active" | "expired" | "revoked";
+export interface SeatHead {
+    record: LeadRecord | LeadAppointment | null;
+    validity: HeadValidity | "unverified";
+    epoch: number;
+    kind: SeatKind | "legacy";
+}
+/** The head of a written seat, verified now. Never looks past the current head event: an unverifiable head is unverified, not vacant. */
+export declare function seatHead(node: MbxNode, project: string, e: SeatEntry, now: Date): SeatHead;
+/** The current head of `project` from its seat, or the legacy v1 head (epoch 0) when the seat was never written. */
+export declare function currentHead(node: MbxNode, project: string, key: string, now: Date): SeatHead | null;
+/** Live = an unreleased identity lease whose heartbeat is inside its idle TTL (database evidence only; T593 adds native-session proof). */
+export declare function leaseLive(store: Store, agent: string, now?: number): boolean;
+/** ADR-100 2.5 lease states. */
+export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
+/** What a stale verdict rests on. lease-lost: the lead's lease here was released or aged out (real staleness, replaceable under
+ *  the mode). unknown: the lead is on another host and its liveness is not visible here. unverified: the head failed verification.
+ *  Only lease-lost permits automatic replacement; the other two stay with the owner (or T593/T594 cross-host liveness). */
+export type StaleEvidence = "lease-lost" | "unknown" | "unverified";
+export interface LeadState {
+    project: string;
+    key: string;
+    epoch: number;
+    state: LeadSeatState;
+    reason: string | null;
+    /** Set only when state is stale. */
+    evidence: StaleEvidence | null;
+    head: {
+        kind: SeatKind | "legacy";
+        id: string;
+        agent: string;
+        host: string;
+        exp: string;
+        authority: "owner" | "mode";
+    } | null;
+    mode: EffectiveMode;
+}
+/** The queryable lead state of one project. Metadata only: no keys, lease tokens, signatures or mail. */
+export declare function leadState(node: MbxNode, project: string, now?: Date): LeadState;
+/** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
+export declare function leadStateBrief(node: MbxNode, project: string | undefined): {
+    state: LeadSeatState;
+    evidence: StaleEvidence | null;
+    epoch: number;
+    mode: LeadMode;
+    mode_source: EffectiveMode["source"];
+    mode_signed: boolean;
+} | null;
+/**
+ * Appoint `agent` as lead of `project` automatically, under the owner-signed mode: the primitive S4 succession calls.
+ * One home transaction: the project's home must be this host, the candidate must hold a live lease here, the seat must be at
+ * `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence (lead.replace-stale; a
+ * head that is only unseen from here or failed verification is refused and left to the owner), and the effective mode must
+ * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
+ * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
+ */
+export declare function appointLead(node: MbxNode, o: {
+    project: string;
+    agent: string;
+    expectedEpoch: number;
+    ttlMs?: number;
+    now?: Date;
+}): {
+    appointment: LeadAppointment;
+    entry: SeatEntry;
+    decision: ModeDecision;
+};
+export {};

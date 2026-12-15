@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Owner-signed lead autonomy modes and an epoch-fenced lead seat (T592, T588 S2; ADR-100 invariant 3; D049, D054).**
+  - **Mode.** `agentmbx lead mode set <strict|balanced|yolo>` signs one global mode, and every project inherits it. `--project` signs an override; `inherit` removes it.
+  - **Generations.** Each change is a compare-and-swap on its scope's generation, so replays and concurrent losers are refused.
+  - **Unsigned means manual.** With nothing signed, the mode is balanced but nothing is automatic.
+  - **One catalog.** Every mode uses the same project-local control catalog and differs only in approval (owner or mode) and notification (request, digest or audit). Owner keys, credentials, policy grants, other projects and deletion stay protected in every mode.
+  - **Lead seat.** Who leads is kept in a per-project seat. Every head change appends a row at the next epoch, and a writer holding an older epoch is refused.
+  - **Pluggable seat.** The seat sits behind a `LeadSeat` interface. It is local now; the Nexus lease can replace it for linked projects without a protocol change.
+  - **Automatic appointments.** An automatic appointment is a v2 record attested by the home host's key. It names the signed mode that allowed it and carries no owner signature and no grants.
+  - **Lead state.** `agentmbx lead state [--json]`, `lead show` and `mbx_whoami` (`lead_state`) report live, stale, expired, revoked or none, with the epoch and the effective mode. A stale state names its evidence: `lease-lost`, `unknown` (lead on another host) or `unverified`. Only `lease-lost` can be replaced automatically.
+  - **Legacy records.** Signed v1 lead records are unchanged and still lead a project that has no seat yet (epoch 0).
+  - **Rollback.** An older runtime can no longer write lead records behind the seat.
+  - Succession, heartbeat liveness and inbox tooling are later slices (T593 to T598). Policy: docs/POLICY.md.
 - **`agentmbx doctor --json` and `agentmbx version --json`: versioned machine contracts for cleo (T803, T804; ADR-100 sections 2.1 and 2.2).** `doctor --json` prints one `agentmbx.doctor/v1` object: overall `status` (worst severity) and every check with a stable `id` (plus `subject` for a per-harness, per-session or per-peer family), `severity`, `label` and `fix`. It exits 0 healthy, 2 when the worst is a warning, 1 on any failure; a locked store still yields valid JSON; `--fix` is refused. Checks whose fix is exactly one agentmbx command also carry `fix_command`, its argv. `version --json` prints one `agentmbx.version/v1` object: version, wire `protocol` (envelope version), install kind, the running entry's path, node and platform, the daemon (observed, never started: running, reachable, version, pid), the store path and schema version (read-only), per-harness setup state (detected, MCP registered, hooks installed, current) and every other agentmbx install on PATH or in known global locations. Both are read-only and stable across 0.5.x; text output and its exit codes are unchanged. Schemas: docs/SPEC.md.
 - **A reply reaches the persona that asked, even when its name matches a project mailbox (T806).** A live persona named like its project (for example axiom-app) could send but never be answered: replies to it went to the project mailbox of the same name. A reply now goes back to the exact mailbox that sent the message it answers, checked only among messages the replier can see. New mail to the bare project name, or name@this-host without a reply, still goes to the project mailbox (T493).
 

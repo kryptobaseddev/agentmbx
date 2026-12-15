@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { MbxNode } from "./node.ts";
+import { type LeadAppointment } from "./lead-seat.ts";
 export declare const LEAD_DEFAULT_TTL_MS: number;
 export declare const LEAD_MAX_TTL_MS: number;
 declare const LeadRecord: z.ZodObject<{
@@ -23,6 +24,16 @@ declare const LeadRevocation: z.ZodObject<{
     owner_fp: z.ZodString;
 }, z.core.$strict>;
 export type LeadRevocation = z.infer<typeof LeadRevocation>;
+export declare const LeadRevocationSchema: z.ZodObject<{
+    v: z.ZodLiteral<1>;
+    type: z.ZodLiteral<"lead-revoke">;
+    id: z.ZodString;
+    target: z.ZodString;
+    iat: z.ZodString;
+    owner_fp: z.ZodString;
+}, z.core.$strict>;
+/** The current lead: a v1 owner-signed record, or a v2 appointment made automatically under a signed mode (T592). */
+export type EffectiveLead = LeadRecord | LeadAppointment;
 export declare function makeLead(o: {
     project: string;
     agent: string;
@@ -41,8 +52,13 @@ export declare function revokeLead(node: MbxNode, rev: unknown, sig: string): Le
 /** The current lead of `project`, re-verified now: the newest authenticated record supersedes older ones even when it ends. A record belongs to the
  *  folder it was signed for, or to any other checkout of the same CLEO project (T543: the stored key matches). The owner's
  *  signature is checked exactly as before; the key only decides which signed records are candidates for this project. */
-export declare function activeLead(node: MbxNode, project: string, now?: Date): LeadRecord | null;
-export declare function leadFor(node: MbxNode, project: string, key: string, now: Date): LeadRecord | null;
+export declare function activeLead(node: MbxNode, project: string, now?: Date): EffectiveLead | null;
+export declare function leadFor(node: MbxNode, project: string, key: string, now: Date): EffectiveLead | null;
+/** The newest authenticated v1 record of `project` (or exactly record `id`), with its validity now. Never skips a terminal head. */
+export declare function legacyHead(node: MbxNode, project: string, key: string, now: Date, id?: string): {
+    record: LeadRecord;
+    validity: LeadValidity;
+} | null;
 type LeadValidity = "active" | "revoked" | "expired";
 export declare const LEAD_HISTORY_LIMIT = 20;
 export interface LeadHistoryEntry {
@@ -63,7 +79,7 @@ export declare function leadHistory(node: MbxNode, project: string, key?: string
 /** Every project's current lead, each re-verified now like `activeLead` (T496). A project whose head is
  *  expired/revoked, or has no authenticated record, has no entry. One entry per project, however many checkouts have
  *  records (T543). Ordered by project folder. */
-export declare function activeLeads(node: MbxNode, now?: Date): LeadRecord[];
+export declare function activeLeads(node: MbxNode, now?: Date): EffectiveLead[];
 export declare const isLead: (node: MbxNode, agent: string, project: string | undefined) => boolean;
 export interface ProjectLeadView {
     project: string | null;
