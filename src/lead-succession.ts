@@ -14,6 +14,7 @@ import { recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
 import { projectKeysOf, type ProjectMailbox } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
 import { isSlotName } from "./project-slot.ts";
+import { recordPromotionKeep } from "./project-inbox.ts";
 
 /** The T589 escalation list's 30-minute rung (D039/D040): a lead still stale on lease-lost evidence this long after its last
  *  usable heartbeat is replaced by the ranked rule. The one tunable for that rung; the 600 s stale and 60 m owner rungs live in
@@ -181,6 +182,8 @@ export function runLeadSuccession(node: MbxNode, o: { now?: Date; replaceAfterMs
       const { entry, decision } = appointLead(node, { project, agent: plan.agent, expectedEpoch: plan.expectedEpoch, now, inspect });
       // Balanced: a digest entry for the owner; yolo: audit only. Both are this one audit row (S6 delivers the digest).
       node.store.audit("lead.succession", { key: box.key, project, epoch: entry.epoch, outcome: "appointed", control: plan.control, agent: `${plan.agent}@${node.host}`, ranked, notify: decision.notify });
+      // T595: the facade promotion default is keep: the appointed persona keeps its lease and inbox; nothing moves.
+      recordPromotionKeep(node, { project, key: box.key, agent: plan.agent, epoch: entry.epoch, head: entry.ref, notify: decision.notify, now });
       out.push({ ...base, epoch: entry.epoch, outcome: "appointed", reason: plan.reason, agent: plan.agent, control: plan.control, notify: decision.notify });
     } catch (e) {
       const code = (e as { code?: string }).code;

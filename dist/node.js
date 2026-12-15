@@ -46,6 +46,8 @@ export const didWarning = (did) => did && did.length > DID_MAX
 export const WAKE_KINDS = new Set(["request", "task", "decision", "alert"]);
 export const WAKE_LIMITS = { perAgentSeconds: 30 };
 const provenanceId = (id) => typeof id === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
+/** T595: the note route() gives for a mailbox its project closed (receive() turns an all-closed delivery into a rejection). */
+const CLOSED_NOTE = " is closed to new mail by its project";
 /** Session rows refresh every 60 s while the MCP server lives; older rows (or dead pids) are not trusted for identity. */
 export const SESSION_FRESH_MS = 3 * 60_000;
 export const LIVE_AGENT_MS = 24 * 3_600_000;
@@ -754,6 +756,11 @@ export class MbxNode {
             if (name !== raw)
                 warnings.push(`${raw} was renamed to ${name}; delivered to ${name}`);
             const renamed = name !== raw ? { renamed_from: raw } : {};
+            // T595: a mailbox its project closed refuses new mail visibly; what it already accepted, and its history, stay.
+            if ((!host || host === this.host) && this.store.get(`inbox-closed:${name}`) !== undefined) {
+                warnings.push(`${name}${CLOSED_NOTE}; not delivered here (its accepted mail and history stay)`);
+                continue;
+            }
             if (host) {
                 if (host === this.host) {
                     local.add(name);
@@ -1036,6 +1043,10 @@ export class MbxNode {
         const skipped = r.warnings.filter((w) => w.includes("not delivered here"));
         if (skipped.length)
             this.store.audit("receive.skipped", { msg: e.id, from: e.from, notes: skipped.slice(0, 10) });
+        // T595: every recipient here closed its inbox. Refuse the envelope (nothing stored), so the sending host's rejection path tells its sender.
+        const closed = skipped.filter((w) => w.includes(CLOSED_NOTE)).map((w) => w.slice(0, w.indexOf(CLOSED_NOTE)));
+        if (!r.local.size && closed.length)
+            return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
         const stored = this.store.tx(() => {
             if (!this.store.insertMessage(storedEnv, via, "verified", auth))
                 return false;

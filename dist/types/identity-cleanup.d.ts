@@ -103,6 +103,8 @@ export interface MoveOptions {
     extra?: Record<string, unknown>;
     /** T494 alone leaves read/acked source copies in place and records every migrated copy. */
     basenameMigration?: boolean;
+    /** T595: false leaves `from`'s routing alone (a transfer moves the mail, not the name). */
+    route?: boolean;
 }
 /**
  * Move `from`'s unread deliveries to `to` (acked history stays, the SAME message ids are re-delivered, nothing is re-signed) and
