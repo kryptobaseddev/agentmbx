@@ -707,6 +707,11 @@ export class MbxNode {
       const name = !host || host === this.host ? this.resolveAlias(raw) : raw;
       if (name !== raw) warnings.push(`${raw} was renamed to ${name}; delivered to ${name}`);
       const renamed = name !== raw ? { renamed_from: raw } : {};
+      // T595: a mailbox its project closed refuses new mail visibly; what it already accepted, and its history, stay.
+      if ((!host || host === this.host) && this.store.get(`inbox-closed:${name}`) !== undefined) {
+        warnings.push(`${name} is closed to new mail by its project; not delivered (its accepted mail and history stay)`);
+        continue;
+      }
       if (host) {
         if (host === this.host) { local.add(name); targets.push({ to: t, name, ...renamed, ...(forReceive || this.knownLocalName(name) ? {} : { unknown: true as const }) }); }
         else if (!forReceive) { if (approved.includes(host)) { remote.add(host); targets.push({ to: t, name, host }); } else warnings.push(`${t}: host ${host} is not paired`); }

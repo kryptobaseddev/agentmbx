@@ -225,6 +225,8 @@ export interface MoveOptions {
   extra?: Record<string, unknown>;
   /** T494 alone leaves read/acked source copies in place and records every migrated copy. */
   basenameMigration?: boolean;
+  /** T595: false leaves `from`'s routing alone (a transfer moves the mail, not the name). */
+  route?: boolean;
 }
 
 /**
@@ -244,7 +246,7 @@ export function moveUnread(node: MbxNode, from: string, to: string, o: MoveOptio
       authority: o.authority, lead_record: o.lead?.record, by: o.lead?.agent,
       outcome: existing ? "deduplicated" : "moved", source_state: row.state, target_state: existing?.state ?? row.state });
   }
-  if (!isSlotName(from)) node.store.set(`alias:${from}`, to);
+  if (!isSlotName(from) && o.route !== false) node.store.set(`alias:${from}`, to);
   const ids = pending.map((r) => r.msg_id);
   node.store.audit("identity.forward", { from, to, moved: pending.length, authority: o.authority, ...(o.project ? { project: o.project } : {}),
     ...(o.lead ? { lead: `${o.lead.agent}@${node.host}`, lead_record: o.lead.record } : {}), ...o.extra, ids: ids.slice(0, 50) });

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Mode-gated project inbox dispositions and membership tools (T595, T588 S5).** `agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir>` and `agentmbx lead members [list|add|remove]` preview first and act with `--apply`.
+  - **Authority.** Strict needs the owner's signature over the exact plan. Balanced and yolo let the project's current lead act from its own session, with a digest or an audit entry.
+  - **Promotion keeps.** An automatic lead appointment records `keep`: the persona keeps its lease and inbox.
+  - **Boundaries.** A live or unknown-held inbox never moves or closes. Lease tokens are never copied, and no grant changes. Nothing crosses projects, and nothing is deleted. Moved mail keeps its message ids, sender and provenance.
+  - **Journal.** Each operation is a cutover journaled as prepared, committed and finalized, guarded by the seat epoch and head, the mode generation and the source's lease generation. A stale cutover aborts with nothing moved. `lead inbox resume <id>` finishes one interrupted by a crash, and a retry never moves mail twice. Details: docs/POLICY.md.
+
 - **Ranked automatic lead succession through the stable project office (T594, T588 S4; D050, D054).**
   - **Vacancy.** When a project's lead seat is confirmed vacant (none, expired or revoked), the daemon's minute pass on the home host appoints the lone eligible live project member at once, or the first of several by the ranking. There is no ballot and no message.
   - **Stale lead.** A lead stale on lease-lost evidence is replaced once its last heartbeat is 1800 s old (`LEAD_REPLACE_STALE_MS`), by a fresh appointment at the next epoch, never an older record.

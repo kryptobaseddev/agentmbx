@@ -251,6 +251,45 @@ Only the shared MCP heartbeat renews liveness; mbx activity alone does not. The 
 
 **One project office (T594).** The project mailbox on its home host is the office; the seat head reads it. The bare project name, `<project>-lead`, `lead` and `role:lead` all deliver to it, from any checkout of the project, and duplicates collapse to one copy before the envelope is signed. When the head changes, the address stays the same and the new head reads it. `lead` and `role:lead` still reach a lead on a paired host at its own address. If a mailbox named `<project>-lead` already exists here (a persona, a lease, its mail or a rename alias), it keeps that name and its mail, and the sender is told where the office is: an existing mailbox is never overwritten silently. A reply to a persona named like the project still reaches that persona (T806).
 
+**Inbox dispositions and membership (T595, T588 S5).** A mailbox brought under, or leaving, the project office gets one explicit disposition, previewed first and applied with `--apply`:
+
+```
+agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply] [--json]
+agentmbx lead inbox resume <id> --project <dir>        agentmbx lead inbox journal [--project <dir>]
+agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]
+```
+
+- **keep**: nothing moves; the persona keeps its lease and inbox. This is the default when succession promotes a running persona: each automatic appointment records a `keep` with `default: true`.
+- **transfer**: the source's unread mail moves to a named successor in the same project, with its original message ids. The source stays a mailbox (its routing and settled history are unchanged), so a later session can claim it.
+- **forward-retire**: the same move, then the source name routes to the destination and the source is retired. The destination may be the project office (the project's bare name or its slot).
+- **close** / **reopen**: new mail to the source is refused, and the sender is told why. Mail it already accepted, and its history, stay. `reopen` undoes it.
+- **member-add** / **member-remove**: change the project's explicit membership (`identity_projects`). Membership never moves mail.
+
+The preview names the source and destination, their projects, the members, unread, settled and outside-ledger counts, the source's T593 liveness, the authority needed and every refusal. Authority is the effective mode (`inbox.disposition` and `project.membership` in the fixed catalog):
+
+| Mode | Who applies it | Owner hears |
+|---|---|---|
+| strict, or unsigned or invalid | the owner signs the exact plan (Touch ID or passphrase); a plan is valid 5 minutes | the request itself |
+| balanced | the project's current lead, from inside its own session lease | digest (`project.cutover`, `notify: digest`) |
+| yolo | the project's current lead, from inside its own session lease | audit only |
+
+From a plain shell, or when the mode needs the owner, the CLI asks for the owner's signature instead.
+
+These boundaries hold in every mode:
+- **No stealing.** Only a source with positive evidence its holder is gone (`stale`, `dead`, `pid-reused`, or released with its session ended) may move or close. Live, idle and `unknown` holders keep their inbox.
+- **No copied secrets.** Plans and the journal carry lease generations (sha256), never lease tokens or keys.
+- **No grant changes.** No policy grant is touched.
+- **No crossing projects.** The project must be homed here. Sources and destinations must belong to this project only. A mixed-project source is refused. A destination in another project, or whose name is both this project and a persona, is refused. So is a route back to the source.
+- **No laundering.** `member-add` refuses a persona of another project, and one whose existing mail is not already this project's mail. Moved mail keeps its original envelope: sender, project stamp and provenance.
+- **No deletion.** No message or settled delivery is deleted.
+
+**The journal.** Each operation is a cutover journaled in three steps (`lead inbox journal`). Each step commits in one transaction with the work it records:
+1. **prepared**: authority and boundaries are checked, and the plan's guards are recorded: seat epoch and head (with its revoked or expired state), mode generation, and the source's lease generation.
+2. **committed**: everything is re-checked inside the transaction that moves the mail, flips the routing or changes membership.
+3. **finalized**: the source is retired (forward-retire) and the outcome is audited. A source held again since the commit keeps its name: the mail has moved, but the source is not retired.
+
+A guard that moved before commit aborts the plan with nothing moved: a revocation, a new head, a mode change, or a session claiming the source. After a crash, `lead inbox resume <id>` continues from the recorded step under fresh authority. Re-applying a finished or aborted plan returns its recorded outcome, so mail never moves twice. In the mode path, the whole cutover runs inside the lead's lease transaction, so a crash there leaves nothing behind. Not yet: escalation notices (T596), the control catalog UI and auto-responses (T597), and migration (T598).
+
 **Legacy and rollback.** Signed v1 lead records stay valid and unchanged. A project with no seat yet is at epoch 0 and is led by its newest authenticated v1 record, including an expired or revoked one, exactly as before. Its first seat write is epoch 1. Writes to `project_leads`, `lead_seats` and `lead_modes` need a database function that only seat-aware runtimes register, so an older runtime cannot set, revoke or grant a lead behind the seat. It can still open and read the store: a reader cannot be fenced, so a downgraded runtime may still show the old v1 head. Seat rows cannot be updated or deleted.
 
 ## 6. Owner key: human presence without a passphrase

@@ -66,6 +66,7 @@ import { diagnosticSnapshot } from "./diagnostics.js";
 import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
 import { housekeep, storeFootprint } from "./housekeeping.js";
 import { runLeadSuccession } from "./lead-succession.js";
+import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
 import { exportIdentity, identityInitialized, importIdentity } from "./identity-backup.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
@@ -201,7 +202,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
-  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>]
+  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
   agentmbx lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]
                   owner-signed grant on the lead's record: the named members may push non-default branches and open draft PRs with automatic approval while the lead is live and untainted
@@ -1935,6 +1936,82 @@ async function lead(node, pos, str, o) {
             console.log("project list truncated (50 projects); use --project to narrow it");
         return;
     }
+    if (sub === "inbox" || sub === "members") {
+        // T595: mode-gated inbox dispositions and project membership, previewed, then applied as a journaled cutover.
+        const usage = "lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply] | lead inbox resume <id> --project <dir> | lead inbox journal [--project <dir>] | lead members [list|add <name>|remove <name>] --project <dir> [--apply]";
+        const key = project ? resolveProject(project).key : undefined;
+        if (sub === "inbox" && pos[1] === "journal") {
+            const js = cutoverJournal(node, key);
+            if (o.json)
+                return console.log(JSON.stringify(js));
+            if (!js.length)
+                return console.log("no inbox cutovers");
+            for (const j of js.slice(0, 50))
+                console.log(`${j.plan.id}\t${j.step}\t${j.plan.op} ${j.plan.source}${j.plan.dest ? ` -> ${j.plan.dest}` : ""}\t${j.outcome ?? ""}\t${j.authority.kind}${j.authority.caller ? ` ${j.authority.caller}` : ""}`);
+            return;
+        }
+        if (!project)
+            die(usage);
+        if (sub === "members" && (pos[1] === undefined || pos[1] === "list")) {
+            const members = node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key).map((r) => r.name);
+            return console.log(o.json ? JSON.stringify({ project, key, members }) : members.length ? members.join("\n") : `no members of ${project}`);
+        }
+        const selection = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
+        /** Run under the caller's lead lease when the mode allows it; otherwise (strict, unsigned mode, a plain shell) ask the owner. */
+        const run = async (plan, apply) => {
+            const outcome = {};
+            try {
+                withCliIdentity(node, selection, (caller) => {
+                    try {
+                        outcome.r = apply({ kind: "mode", caller });
+                    }
+                    catch (e) {
+                        const c = e.code;
+                        if (c === "CUTOVER_AUTH" || c === "CUTOVER_MODE_DENIED")
+                            outcome.denied = e.message;
+                        else {
+                            outcome.failure = e;
+                            throw e;
+                        }
+                    }
+                });
+            }
+            catch (e) {
+                if (outcome.failure)
+                    throw outcome.failure;
+            }
+            if (outcome.r)
+                return outcome.r;
+            if (outcome.denied)
+                console.error(`Not applied under the lead mode: ${outcome.denied}. Asking for the owner's signature instead.`);
+            if (!node.ownerPub)
+                die("no owner key on this machine: run 'agentmbx owner init'");
+            const { sig } = await ownerSignCanonical(node.home, canonical(plan), cutoverSummary(plan));
+            return apply({ kind: "owner", sig });
+        };
+        const show = (r) => console.log(o.json ? JSON.stringify(r) : `${r.id}: ${r.op} ${r.step}: ${r.outcome}${r.moved.length ? ` (${r.moved.length} message id(s) kept)` : ""}${r.notify ? `; owner notice: ${r.notify}` : ""}`);
+        if (sub === "inbox" && pos[1] === "resume") {
+            const j = readCutover(node, pos[2] ?? die(usage)) ?? die(`no cutover ${pos[2]}`);
+            return show(await run(j.plan, (auth) => resumeCutover(node, j.plan.id, auth)));
+        }
+        const op = (sub === "members" ? `member-${pos[1]}` : pos[1]);
+        if (![...DISPOSITIONS, ...MEMBERSHIP_OPS].includes(op) || !pos[2])
+            die(usage);
+        const { plan, decision } = planCutover(node, { project: project, op, source: pos[2], dest: str("to") });
+        const p = plan.preview;
+        if (o.json && !o.apply)
+            return console.log(JSON.stringify({ plan, decision }));
+        if (!o.apply || p.blocked.length) {
+            console.log(`${cutoverSummary(plan)}\n  source ${plan.source}: ${p.liveness} (${p.liveness_reason}); projects ${p.source_projects.join(", ") || "none"}; ${p.pending} unread, ${p.settled} settled${p.outside_ledger ? `, ${p.outside_ledger} outside the project ledger` : ""}`
+                + `${plan.dest ? `\n  destination ${plan.dest}: projects ${p.dest_projects?.join(", ") || "none"}` : ""}\n  members ${p.members.join(", ") || "none"}`
+                + `\n  authority: ${decision.approval === "mode" ? `the current lead under the mode (${decision.reason}); owner ${decision.notify}` : `owner approval (${decision.reason})`}`
+                + (p.blocked.length ? `\n  refused:\n${p.blocked.map((b) => `    - ${b}`).join("\n")}` : o.apply ? "" : "\n(preview only: add --apply)"));
+            if (p.blocked.length)
+                process.exitCode = 1;
+            return;
+        }
+        return show(await run(plan, (auth) => applyCutover(node, plan, auth)));
+    }
     if (!project)
         die(`lead ${sub ?? "set"} needs --project <dir>`);
     const ownerPub = node.ownerPub ?? die("no owner key on this machine: run 'agentmbx owner init'");
@@ -1977,7 +2054,7 @@ async function lead(node, pos, str, o) {
         revokeLead(node, rev, sig);
         return console.log(`revoked: ${cur.agent}@${cur.host} is no longer the lead of ${project}.`);
     }
-    die("lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>] | lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d] | lead revoke --project <dir> | lead show [--project <dir>] | lead state [--project <dir>] [--json] | lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>]");
+    die("lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>] | lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d] | lead revoke --project <dir> | lead show [--project <dir>] | lead state [--project <dir>] [--json] | lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] | lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply] | lead members [list|add|remove] --project <dir>");
 }
 async function owner(node, pos, str, o) {
     const sub = pos[0];

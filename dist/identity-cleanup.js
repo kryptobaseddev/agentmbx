@@ -255,7 +255,7 @@ export function moveUnread(node, from, to, o) {
                 authority: o.authority, lead_record: o.lead?.record, by: o.lead?.agent,
                 outcome: existing ? "deduplicated" : "moved", source_state: row.state, target_state: existing?.state ?? row.state });
     }
-    if (!isSlotName(from))
+    if (!isSlotName(from) && o.route !== false)
         node.store.set(`alias:${from}`, to);
     const ids = pending.map((r) => r.msg_id);
     node.store.audit("identity.forward", { from, to, moved: pending.length, authority: o.authority, ...(o.project ? { project: o.project } : {}),

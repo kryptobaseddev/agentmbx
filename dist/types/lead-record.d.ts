@@ -44,6 +44,8 @@ export declare function makeLead(o: {
 }): LeadRecord;
 export declare function makeLeadRevocation(target: string, ownerPub: string, now?: Date): LeadRevocation;
 export declare const leadSummary: (r: LeadRecord) => string;
+/** Owner keys this host trusts: its own, plus adopted owners (paired-device principals). */
+export declare const trustedOwners: (node: MbxNode) => string[];
 export declare function signedBy(node: MbxNode, rec: unknown, sig: string, owner_fp: string): boolean;
 /** Store a signed lead record (verified here and again on every read). Later records for the same project supersede. */
 export declare function storeLead(node: MbxNode, rec: unknown, sig: string): LeadRecord;

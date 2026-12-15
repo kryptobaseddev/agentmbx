@@ -754,6 +754,11 @@ export class MbxNode {
             if (name !== raw)
                 warnings.push(`${raw} was renamed to ${name}; delivered to ${name}`);
             const renamed = name !== raw ? { renamed_from: raw } : {};
+            // T595: a mailbox its project closed refuses new mail visibly; what it already accepted, and its history, stay.
+            if ((!host || host === this.host) && this.store.get(`inbox-closed:${name}`) !== undefined) {
+                warnings.push(`${name} is closed to new mail by its project; not delivered (its accepted mail and history stay)`);
+                continue;
+            }
             if (host) {
                 if (host === this.host) {
                     local.add(name);

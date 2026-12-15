@@ -42,7 +42,7 @@ export function makeLeadRevocation(target: string, ownerPub: string, now = new D
 export const leadSummary = (r: LeadRecord) => `Make ${r.agent}@${r.host} the lead of project ${r.project} until ${r.exp}: it can read every message of that project and forward them.`;
 
 /** Owner keys this host trusts: its own, plus adopted owners (paired-device principals). */
-const trustedOwners = (node: MbxNode) => [...new Set([...(node.ownerPub ? [node.ownerPub] : []), ...ownerKeys(node.store.db)])];
+export const trustedOwners = (node: MbxNode) => [...new Set([...(node.ownerPub ? [node.ownerPub] : []), ...ownerKeys(node.store.db)])];
 export function signedBy(node: MbxNode, rec: unknown, sig: string, owner_fp: string): boolean {
   const pub = trustedOwners(node).find((k) => fingerprint(k) === owner_fp);
   return !!pub && verifyData(pub, canonical(rec), sig);
