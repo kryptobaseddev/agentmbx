@@ -7,6 +7,7 @@ import { ownerKeys } from "./policy.js";
 import { resolveProject } from "./project-key.js";
 import { identityProjects } from "./registry.js";
 import { allocateProjectMailbox } from "./project-mailbox.js";
+import { currentHead, localLeadSeat, seatOf } from "./lead-seat.js";
 export const LEAD_DEFAULT_TTL_MS = 30 * 86_400_000;
 export const LEAD_MAX_TTL_MS = 180 * 86_400_000;
 const LeadRecord = z.object({
@@ -18,6 +19,7 @@ const LeadRevocation = z.object({
     v: z.literal(1), type: z.literal("lead-revoke"), id: z.string().min(10).max(40), target: z.string().min(10).max(40),
     iat: z.string().datetime(), owner_fp: z.string().min(4).max(64),
 }).strict();
+export const LeadRevocationSchema = LeadRevocation;
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 export function makeLead(o) {
     const now = o.now ?? new Date(), ttl = o.ttlMs ?? LEAD_DEFAULT_TTL_MS;
@@ -46,10 +48,21 @@ export function storeLead(node, rec, sig) {
     // project_key is derived here from the signed folder and is never part of what the owner signed (T543); NULL without a CLEO id.
     // One transaction: a lead set on this host also allocates the project's mailbox (T493, once; the first lead set fixes its home host),
     // and a refusal there (the reserved name is taken) leaves no half-designated lead behind.
+    // T592: the same transaction moves the project's lead seat to this record at the next epoch. An owner signature is its own
+    // authority, so it takes the seat at whatever epoch it is now. A record older than the current head (a replay, or a late copy) is
+    // kept as history, as before, but never takes the seat.
     node.store.tx(() => {
-        node.store.db.prepare("INSERT OR IGNORE INTO project_leads (id,project,agent,record,sig,received_at,project_key) VALUES (?,?,?,?,?,?,?)")
-            .run(r.data.id, r.data.project, r.data.agent, JSON.stringify(r.data), sig, new Date().toISOString(), resolveProject(r.data.project).cleoId);
-        node.store.audit("lead.set", { id: r.data.id, project: r.data.project, agent: `${r.data.agent}@${r.data.host}`, exp: r.data.exp });
+        const { cleoId, key } = resolveProject(r.data.project);
+        const { seat, key: seatKey, head } = seatOf(node.store, r.data.project, key);
+        const current = head?.ref ?? legacyHead(node, r.data.project, key, new Date())?.record.id;
+        const n = node.store.db.prepare("INSERT OR IGNORE INTO project_leads (id,project,agent,record,sig,received_at,project_key) VALUES (?,?,?,?,?,?,?)")
+            .run(r.data.id, r.data.project, r.data.agent, JSON.stringify(r.data), sig, new Date().toISOString(), cleoId).changes;
+        if (!n)
+            return; // the same record again: already stored, the seat does not move twice
+        const older = !!current && current > r.data.id;
+        if (!older)
+            seat.compareAndSwap(seatKey, head?.epoch ?? 0, { kind: "owner", ref: r.data.id });
+        node.store.audit("lead.set", { id: r.data.id, project: r.data.project, agent: `${r.data.agent}@${r.data.host}`, exp: r.data.exp, ...(older ? { superseded_by: current } : {}) });
         if (r.data.host === node.host)
             allocateProjectMailbox(node, r.data.project);
     });
@@ -63,8 +76,14 @@ export function revokeLead(node, rev, sig) {
     if (!signedBy(node, r.data, sig, r.data.owner_fp))
         fail("LEAD_SIGNATURE", "lead revocation is not signed by an owner key this host trusts");
     const n = node.store.db.prepare("UPDATE project_leads SET revocation=?, revocation_sig=? WHERE id=? AND revocation IS NULL").run(JSON.stringify(r.data), sig, r.data.target).changes;
-    if (!n)
-        fail("LEAD_NOT_FOUND", `no active lead record ${r.data.target}`);
+    if (!n) {
+        // T592: an automatic appointment is revoked by appending the owner's revocation to its seat, at the next epoch.
+        const seat = localLeadSeat(node.store);
+        const at = node.store.db.prepare("SELECT key, epoch FROM lead_seats WHERE ref=? AND kind='appointment'").get(r.data.target);
+        if (!at || seat.read(at.key)?.epoch !== at.epoch)
+            fail("LEAD_NOT_FOUND", `no active lead record ${r.data.target}`);
+        seat.compareAndSwap(at.key, at.epoch, { kind: "revoke", ref: r.data.id, record: JSON.stringify(r.data), sig });
+    }
     node.store.audit("lead.revoke", { id: r.data.target, revocation: r.data.id });
     return r.data;
 }
@@ -75,11 +94,18 @@ export function activeLead(node, project, now = new Date()) {
     return leadFor(node, project, resolveProject(project).key, now);
 }
 export function leadFor(node, project, key, now) {
-    const rows = node.store.db.prepare("SELECT id,record,sig,revocation,revocation_sig,project_key FROM project_leads WHERE project=? OR project_key=? ORDER BY id DESC").iterate(project, key);
+    const head = currentHead(node, project, key, now);
+    return head?.validity === "active" ? head.record : null;
+}
+/** The newest authenticated v1 record of `project` (or exactly record `id`), with its validity now. Never skips a terminal head. */
+export function legacyHead(node, project, key, now, id) {
+    const rows = id
+        ? node.store.db.prepare("SELECT id,record,sig,revocation,revocation_sig,project_key FROM project_leads WHERE id=?").iterate(id)
+        : node.store.db.prepare("SELECT id,record,sig,revocation,revocation_sig,project_key FROM project_leads WHERE project=? OR project_key=? ORDER BY id DESC").iterate(project, key);
     for (const row of rows) {
         const checked = checkedLead(node, row, project, key, now);
         if (checked)
-            return checked.validity === "active" ? checked.record : null;
+            return checked;
     }
     return null;
 }
@@ -148,9 +174,11 @@ export function leadHistory(node, project, key = resolveProject(project).key, no
  *  records (T543). Ordered by project folder. */
 export function activeLeads(node, now = new Date()) {
     const out = [];
-    for (const g of node.store.db.prepare("SELECT COALESCE(project_key, project) AS k, MIN(project) AS project FROM project_leads GROUP BY COALESCE(project_key, project) ORDER BY MIN(project)").all()) {
+    // Seats written only by automatic appointments have no v1 row; their key stands in for the folder (T592).
+    for (const g of node.store.db.prepare(`SELECT k, MIN(project) AS project FROM (SELECT COALESCE(project_key, project) AS k, project FROM project_leads
+    UNION SELECT key, key FROM lead_seats) GROUP BY k ORDER BY MIN(project)`).all()) {
         const lead = leadFor(node, g.project, g.k, now);
-        if (lead)
+        if (lead && !out.some((l) => l.id === lead.id))
             out.push(lead);
     }
     return out;

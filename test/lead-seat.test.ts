@@ -1,0 +1,245 @@
+// T592 (T588 S2): owner-signed autonomy modes and the epoch-fenced lead seat.
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { canonical, fingerprint, generateKeyPair, signData, ulid, verifyData } from "../src/crypto.ts";
+import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
+import { activeLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
+import {
+  GLOBAL_SCOPE, LEAD_CONTROL_CATALOG, LEAD_PROTECTED, appointLead, effectiveMode, leadState, leadStateBrief, localLeadSeat, makeLeadMode,
+  modeDecision, storeLeadMode, type EffectiveMode, type LeadMode,
+} from "../src/lead-seat.ts";
+import { MbxNode } from "../src/node.ts";
+
+const H = 3_600_000;
+
+function world(t: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-lead-seat-")));
+  const n = new MbxNode(join(root, "home"), { host: "alpha", bind: "127.0.0.1", port: 0 });
+  const owner = generateKeyPair(), peer = generateKeyPair(), stranger = generateKeyPair();
+  const opened: MbxNode[] = [n];
+  t.after(() => { for (const x of opened) try { x.close(); } catch { /* closed */ } rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
+  n.addApprovedPeer({ host: "ownerhost", pubkey: peer.publicKey, owner_pubkey: owner.publicKey, addr: "127.0.0.1:1" }, "test");
+  n.adoptOwner("ownerhost");
+  const project = join(root, "project");
+  mkdirSync(project);
+  for (const name of ["first-lead", "second-lead", "worker"]) n.registerAgent(name);
+  const sign = (rec: unknown, key = owner.privateKey) => signData(key, canonical(rec));
+  const mode = (m: LeadMode | "inherit", o: { scope?: string; gen?: number; node?: MbxNode; key?: string } = {}) => {
+    const node = o.node ?? n, scope = o.scope ?? GLOBAL_SCOPE;
+    const gen = o.gen ?? ((node.store.db.prepare("SELECT MAX(gen) g FROM lead_modes WHERE scope=?").get(scope) as { g: number | null }).g ?? 0) + 1;
+    const rec = makeLeadMode({ mode: m, scope, gen, ownerPub: owner.publicKey });
+    return storeLeadMode(node, rec, sign(rec, o.key));
+  };
+  const lead = (agent: string, at = new Date(), ttlMs = 24 * H) => {
+    const rec = makeLead({ project, agent, host: n.host, ownerPub: owner.publicKey, now: at, ttlMs });
+    return storeLead(n, rec, sign(rec));
+  };
+  const live = (agent: string) => {
+    const key = generateKeyPair();
+    new IdentityLeases(n.store).claim(agent, { pid: process.pid, start: inspectLeaseProcess(process.pid).start!, keyFp: fingerprint(key.publicKey), cli: "claude", sessionId: `s-${agent}` });
+  };
+  const reopen = () => { const x = new MbxNode(n.home, { host: "alpha", bind: "127.0.0.1", port: 0 }); opened.push(x); return x; };
+  return { n, owner, stranger, project, sign, mode, lead, live, reopen };
+}
+
+const code = (c: string) => (e: unknown) => (e as { code?: string }).code === c;
+
+test("T592 AC1: no signed mode is balanced by default and grants no automatic leadership", t => {
+  const w = world(t);
+  w.live("first-lead");
+  const m = effectiveMode(w.n, w.project);
+  assert.deepEqual([m.mode, m.source, m.authorized], ["balanced", "default", false]);
+  assert.equal(modeDecision(m, "lead.fill-vacancy").approval, "owner");
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 }), code("LEAD_MODE_DENIED"));
+  assert.equal(leadState(w.n, w.project).state, "none");
+  assert.equal(localLeadSeat(w.n.store).read(w.project), null, "a refused appointment writes nothing");
+});
+
+test("T592 AC1: one global mode is inherited; a signed project override wins and inherit removes it", t => {
+  const w = world(t);
+  w.mode("yolo");
+  assert.deepEqual(((m) => [m.mode, m.source, m.authorized])(effectiveMode(w.n, w.project)), ["yolo", "global", true]);
+  w.mode("strict", { scope: w.project });
+  assert.deepEqual(((m) => [m.mode, m.source, m.gen])(effectiveMode(w.n, w.project)), ["strict", "project", 1]);
+  assert.equal(effectiveMode(w.n, "/some/other/project").mode, "yolo", "an override is project-local");
+  w.live("first-lead");
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 }), code("LEAD_MODE_DENIED"), "strict needs the owner's approval");
+  w.mode("inherit", { scope: w.project });
+  assert.deepEqual(((m) => [m.mode, m.source])(effectiveMode(w.n, w.project)), ["yolo", "global"]);
+  assert.throws(() => makeLeadMode({ mode: "inherit", scope: GLOBAL_SCOPE, gen: 9, ownerPub: w.owner.publicKey }), /cannot inherit/);
+});
+
+test("T592 AC2: every mode uses the same catalog; modes differ only in approval and notification; protected controls never move", t => {
+  const w = world(t);
+  const decisions = new Map<string, string>();
+  for (const m of ["strict", "balanced", "yolo"] as const) {
+    const mode: EffectiveMode = { mode: m, source: "global", authorized: true, id: ulid(), gen: 1, scope: GLOBAL_SCOPE, fault: null };
+    const allowed = LEAD_CONTROL_CATALOG.filter((c) => modeDecision(mode, c).approval === "mode");
+    // The catalog is the same list; a mode either delegates all of it (balanced, yolo) or none of it (strict).
+    assert.deepEqual(allowed, m === "strict" ? [] : [...LEAD_CONTROL_CATALOG]);
+    decisions.set(m, `${modeDecision(mode, "lead.fill-vacancy").approval}/${modeDecision(mode, "lead.fill-vacancy").notify}`);
+    for (const p of [...LEAD_PROTECTED, "shell", "policy.set"]) assert.deepEqual(((d) => [d.approval, d.notify])(modeDecision(mode, p)), ["owner", "owner-request"], `${m} ${p}`);
+  }
+  assert.deepEqual(Object.fromEntries(decisions), { strict: "owner/owner-request", balanced: "mode/digest", yolo: "mode/audit" });
+  void w;
+});
+
+test("T592 AC3: an automatic appointment attests the signed mode that allowed it, with the host key and no owner signature", t => {
+  const w = world(t);
+  const m = w.mode("balanced");
+  w.live("first-lead");
+  const { appointment: a, entry, decision } = appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 });
+  assert.deepEqual([a.v, a.type, a.epoch, a.prev, a.control], [2, "lead-appointment", 1, 0, "lead.fill-vacancy"]);
+  assert.deepEqual(a.mode, { id: m.id, gen: 1, mode: "balanced", scope: GLOBAL_SCOPE });
+  assert.equal(Object.hasOwn(a, "owner_fp"), false, "never labelled as an owner record");
+  assert.equal(a.attester_fp, fingerprint(w.n.key.publicKey));
+  assert.ok(verifyData(w.n.key.publicKey, canonical(a), entry.sig!));
+  assert.ok(!verifyData(w.owner.publicKey, canonical(a), entry.sig!));
+  assert.equal(decision.notify, "digest");
+  assert.equal(activeLead(w.n, w.project)?.id, a.id);
+  const s = leadState(w.n, w.project);
+  assert.deepEqual([s.state, s.epoch, s.head?.authority, s.head?.agent], ["live", 1, "mode", "first-lead"]);
+  assert.deepEqual(leadStateBrief(w.n, w.project), { state: "live", epoch: 1, mode: "balanced", mode_source: "global", mode_signed: true });
+  const audit = w.n.store.db.prepare("SELECT detail FROM audit WHERE event='lead.appointed'").get() as { detail: string };
+  assert.equal(JSON.parse(audit.detail).mode.id, m.id);
+  // A live head is not taken over; lease loss makes it stale, and the same catalog then allows a fresh appointment.
+  w.live("second-lead");
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1 }), code("LEAD_SEAT_HELD"));
+  w.n.store.db.prepare("UPDATE identity_leases SET released_at=? WHERE name='first-lead'").run(Date.now());
+  assert.equal(leadState(w.n, w.project).state, "stale");
+  const next = appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1 });
+  assert.deepEqual([next.appointment.epoch, next.appointment.control], [2, "lead.replace-stale"]);
+});
+
+test("T592 AC3/AC4: concurrent head changes have one winner; a writer holding an older epoch is refused", t => {
+  const w = world(t);
+  w.mode("yolo");
+  w.live("first-lead"); w.live("second-lead");
+  const other = w.reopen(); // a second connection to the same home authority, as a second process would hold
+  const won = appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 });
+  assert.throws(() => appointLead(other, { project: w.project, agent: "second-lead", expectedEpoch: 0 }), code("LEAD_EPOCH_STALE"));
+  const seat = localLeadSeat(w.n.store);
+  assert.throws(() => seat.compareAndSwap(w.project, 0, { kind: "owner", ref: ulid() }), code("LEAD_EPOCH_STALE"));
+  assert.equal(seat.read(w.project)?.epoch, 1);
+  assert.equal(activeLead(other, w.project)?.id, won.appointment.id);
+  // An owner record takes the seat at its current epoch; the earlier holder's epoch is then stale.
+  const rec = w.lead("second-lead");
+  assert.equal(seat.read(w.project)?.epoch, 2);
+  assert.equal(activeLead(w.n, w.project)?.id, rec.id);
+  assert.throws(() => seat.compareAndSwap(w.project, 1, { kind: "owner", ref: ulid() }), code("LEAD_EPOCH_STALE"));
+});
+
+test("T592 AC3/AC4: concurrent mode changes have one winner; a replayed mode record is refused", t => {
+  const w = world(t);
+  const other = w.reopen();
+  w.mode("balanced", { gen: 1 });
+  assert.throws(() => w.mode("yolo", { gen: 1, node: other }), code("LEAD_MODE_STALE"), "the concurrent signer of generation 1 loses");
+  const first = w.n.store.db.prepare("SELECT record, sig FROM lead_modes WHERE gen=1").get() as { record: string; sig: string };
+  w.mode("strict");
+  assert.throws(() => storeLeadMode(w.n, JSON.parse(first.record), first.sig), code("LEAD_MODE_STALE"), "replay of an older generation");
+  assert.equal(effectiveMode(w.n, w.project).mode, "strict");
+});
+
+test("T592 AC4: invalid signatures never set a mode, appoint a lead or shadow a valid head", t => {
+  const w = world(t);
+  assert.throws(() => w.mode("yolo", { key: w.stranger.privateKey }), code("LEAD_MODE_SIGNATURE"));
+  assert.equal(effectiveMode(w.n, w.project).authorized, false);
+  const m = w.mode("balanced");
+  w.live("first-lead");
+  const { appointment } = appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 });
+  // A forged revocation (stranger key) appended to the seat takes nothing away.
+  const fake = makeLeadRevocation(appointment.id, w.stranger.publicKey);
+  localLeadSeat(w.n.store).compareAndSwap(w.project, 1, { kind: "revoke", ref: fake.id, record: JSON.stringify(fake), sig: w.sign(fake, w.stranger.privateKey) });
+  assert.equal(activeLead(w.n, w.project)?.id, appointment.id);
+  // A forged appointment (not attested by the home host key) at the next epoch is unverified: it holds the seat, appoints nobody.
+  const forged = { ...appointment, id: ulid(), agent: "worker", epoch: 3, prev: 2 };
+  localLeadSeat(w.n.store).compareAndSwap(w.project, 2, { kind: "appointment", ref: forged.id, record: JSON.stringify(forged), sig: w.sign(forged, w.stranger.privateKey) });
+  assert.equal(activeLead(w.n, w.project), null);
+  assert.equal(leadState(w.n, w.project).state, "stale", "unverified is never vacant");
+  // A tampered newest mode record is a fault, never a fallback to the older generation.
+  w.mode("yolo");
+  w.n.store.db.prepare("UPDATE lead_modes SET record=replace(record,'\"yolo\"','\"strict\"') WHERE gen=2").run();
+  const e = effectiveMode(w.n, w.project);
+  assert.deepEqual([e.mode, e.authorized], ["balanced", false]);
+  assert.match(e.fault!, /failed verification/);
+  void m;
+});
+
+test("T592 AC4: a replayed older owner lead record is kept as history but cannot take the seat", t => {
+  const w = world(t), now = Date.now();
+  const older = makeLead({ project: w.project, agent: "first-lead", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(now - 1000) });
+  const newer = w.lead("second-lead", new Date(now));
+  storeLead(w.n, older, w.sign(older));
+  assert.equal(activeLead(w.n, w.project)?.id, newer.id);
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.ref, newer.id);
+  storeLead(w.n, newer, w.sign(newer)); // storing the current record again is idempotent
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 1);
+});
+
+test("T592 AC4: legacy v1 records stay valid; migration appoints at epoch 1 and revocation never resurrects them", t => {
+  const w = world(t), now = Date.now();
+  // Rows written before the seat existed (an older runtime): no lead_seats row, epoch 0.
+  for (const [agent, at, ttl] of [["first-lead", now - 2 * H, 24 * H], ["second-lead", now - H, H / 2]] as const) {
+    const rec = makeLead({ project: w.project, agent, host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(at), ttlMs: ttl });
+    w.n.store.db.prepare("INSERT INTO project_leads (id,project,agent,record,sig,received_at) VALUES (?,?,?,?,?,?)").run(rec.id, rec.project, rec.agent, JSON.stringify(rec), w.sign(rec), new Date(at).toISOString());
+  }
+  const legacy = leadState(w.n, w.project);
+  assert.deepEqual([legacy.state, legacy.epoch, legacy.head?.agent, legacy.head?.kind], ["expired", 0, "second-lead", "legacy"], "the newest authenticated designation, terminal included");
+  assert.equal(activeLead(w.n, w.project), null, "an expired head never restores the older still-valid first-lead");
+  w.mode("balanced");
+  w.live("worker");
+  const { appointment } = appointLead(w.n, { project: w.project, agent: "worker", expectedEpoch: 0 });
+  assert.equal(appointment.epoch, 1);
+  assert.equal(activeLead(w.n, w.project)?.agent, "worker");
+  const rev = makeLeadRevocation(appointment.id, w.owner.publicKey);
+  revokeLead(w.n, rev, w.sign(rev));
+  const s = leadState(w.n, w.project);
+  assert.deepEqual([s.state, s.epoch, s.head?.agent], ["revoked", 2, "worker"]);
+  assert.equal(activeLead(w.n, w.project), null, "revoking the appointment never falls back to a legacy record");
+  // A fresh owner record after that is a new head at the next epoch, as before.
+  const rec = w.lead("first-lead");
+  assert.deepEqual(((x) => [x.state, x.epoch, x.head?.id])(leadState(w.n, w.project)), ["stale", 3, rec.id]);
+});
+
+test("T592 AC4: a rolled-back runtime cannot write lead records behind the seat, and the seat history is append-only", t => {
+  const w = world(t);
+  w.mode("balanced");
+  w.live("first-lead");
+  appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 });
+  const old = new DatabaseSync(join(w.n.home, "mbx.db")); // an older runtime's connection: it never registers mbx_lead_protocol
+  t.after(() => old.close());
+  const rec = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  assert.throws(() => old.prepare("INSERT INTO project_leads (id,project,agent,record,sig,received_at) VALUES (?,?,?,?,?,?)")
+    .run(rec.id, rec.project, rec.agent, JSON.stringify(rec), w.sign(rec), new Date().toISOString()), /mbx_lead_protocol/);
+  assert.throws(() => old.prepare("INSERT INTO lead_modes (scope,gen,id,record,sig,received_at) VALUES ('*',9,'x','{}','x','x')").run(), /mbx_lead_protocol/);
+  assert.throws(() => old.prepare("UPDATE project_leads SET revocation='x', revocation_sig='x'").run(), /mbx_lead_protocol/);
+  old.prepare("UPDATE project_leads SET project_key=project_key").run(); // the old runtime's best-effort key backfill still runs
+  assert.throws(() => w.n.store.db.prepare("UPDATE lead_seats SET epoch=0").run(), /append-only/);
+  assert.throws(() => w.n.store.db.prepare("DELETE FROM lead_seats").run(), /append-only/);
+  assert.equal(activeLead(w.n, w.project)?.agent, "first-lead");
+});
+
+test("T592: lead state and lead mode show are queryable from the CLI", t => {
+  const w = world(t);
+  w.mode("yolo");
+  w.live("first-lead");
+  appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 });
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(process.cwd(), "bin/agentmbx.js"), "lead", ...args], { encoding: "utf8", timeout: 20_000,
+    env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: w.n.home, MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" } });
+  const s = run("state", "--project", w.project, "--json");
+  assert.equal(s.status, 0, s.stderr);
+  const state = JSON.parse(s.stdout);
+  assert.deepEqual([state.epoch, state.head.agent, state.head.authority, state.mode.mode], [1, "first-lead", "mode", "yolo"]);
+  assert.ok(["live", "stale"].includes(state.state), "a CLI process sees the lease from the database");
+  assert.doesNotMatch(s.stdout, /"sig"|privateKey/);
+  const m = run("mode", "show", "--project", w.project);
+  assert.equal(m.status, 0, m.stderr);
+  assert.match(m.stdout, /^yolo \(global, generation 1/);
+  const show = run("show", "--project", w.project);
+  assert.equal(show.status, 0, show.stderr);
+});

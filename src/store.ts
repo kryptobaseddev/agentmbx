@@ -72,6 +72,24 @@ CREATE TABLE IF NOT EXISTS project_leads (  -- owner-signed project lead records
   id TEXT PRIMARY KEY, project TEXT NOT NULL, agent TEXT NOT NULL, record TEXT NOT NULL, sig TEXT NOT NULL,
   revocation TEXT, revocation_sig TEXT, received_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS project_leads_project ON project_leads(project);
+-- T592: the epoch-fenced lead seat (src/lead-seat.ts). One append-only row per head event; (key, epoch) is the compare-and-swap.
+-- Lead modes: owner-signed autonomy settings, scope '*' (global) or a project key, one generation chain per scope.
+-- Writes to these and to project_leads need mbx_lead_protocol(), which only runtimes that know the seat register: an older
+-- runtime (rolled back, or a retained connection) cannot set, revoke or grant a lead behind the seat's back. Additive: no
+-- schema version change, so older runtimes still open and read the store.
+CREATE TABLE IF NOT EXISTS lead_seats (
+  key TEXT NOT NULL, epoch INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, record TEXT, sig TEXT, at TEXT NOT NULL,
+  PRIMARY KEY (key, epoch)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS lead_seats_ref ON lead_seats(ref);
+CREATE TABLE IF NOT EXISTS lead_modes (
+  scope TEXT NOT NULL, gen INTEGER NOT NULL, id TEXT NOT NULL UNIQUE, record TEXT NOT NULL, sig TEXT NOT NULL, received_at TEXT NOT NULL,
+  PRIMARY KEY (scope, gen)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS lead_seats_protocol BEFORE INSERT ON lead_seats BEGIN SELECT mbx_lead_protocol(); END;
+CREATE TRIGGER IF NOT EXISTS lead_seats_append_only_update BEFORE UPDATE ON lead_seats BEGIN SELECT RAISE(ABORT,'the lead seat history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS lead_seats_append_only_delete BEFORE DELETE ON lead_seats BEGIN SELECT RAISE(ABORT,'the lead seat history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS lead_modes_protocol BEFORE INSERT ON lead_modes BEGIN SELECT mbx_lead_protocol(); END;
+CREATE TRIGGER IF NOT EXISTS project_leads_protocol_insert BEFORE INSERT ON project_leads BEGIN SELECT mbx_lead_protocol(); END;
+CREATE TRIGGER IF NOT EXISTS project_leads_protocol_update BEFORE UPDATE OF revocation, revocation_sig, grants, grants_sig ON project_leads BEGIN SELECT mbx_lead_protocol(); END;
 -- Project mailboxes (src/project-mailbox.ts, T493): one row per project, keyed by resolveProject(folder).key (the CLEO project id, else
 -- the folder). The slot is the reserved name its deliveries carry in the deliveries table; it is never an agent, identity or lease.
 -- home_host is the host of the first lead set and never changes. Additive: older runtimes ignore the table (no schema version change).
@@ -277,6 +295,8 @@ export class Store {
     // Old retained connections lack this function, including previously prepared statements.
     // Visibility inserts therefore fail closed after migration instead of bypassing the ledger.
     this.#rawDb.function("mbx_writer_schema_version", { deterministic: true }, () => SCHEMA_VERSION);
+    // T592: lead writes fence runtimes that predate the epoch-fenced lead seat (see lead_seats in SCHEMA).
+    this.#rawDb.function("mbx_lead_protocol", { deterministic: true }, () => 2);
     // Guard retained connections AND prepared statements if SQLite aborts an enclosing transaction.
     // Otherwise a caught nested failure can silently turn subsequent statements into autocommit writes.
     const guarded = <T extends object>(target: T): T => new Proxy(target, {

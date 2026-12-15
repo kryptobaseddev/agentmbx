@@ -12,6 +12,7 @@ import { z } from "zod";
 import { fingerprint, ulid } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
 import { leadFor, signedBy } from "./lead-record.js";
+import { leaseLive } from "./lead-seat.js";
 import { killSwitchSince, within } from "./policy.js";
 import { resolveProject } from "./project-key.js";
 import { sessionUntainted } from "./session-taint.js";
@@ -96,7 +97,7 @@ export function storeLeadGrants(node, rec, sig, now = new Date()) {
     if (!row)
         fail("LEAD_NOT_FOUND", `no lead record ${g.lead} on this host`);
     const lead = leadFor(node, row.project, row.project_key ?? resolveProject(row.project).key, now);
-    if (!lead || lead.id !== g.lead)
+    if (!lead || lead.id !== g.lead || lead.v !== 1)
         fail("LEAD_NOT_ACTIVE", `lead record ${g.lead} is not the project's current lead record (expired, revoked or superseded)`);
     const bad = lifetimeProblem(g, lead, now);
     if (bad)
@@ -124,6 +125,8 @@ function lifetimeProblem(g, lead, now) {
 }
 /** The grants on `lead`'s row, re-verified now: parse, owner signature, bound to this very record, lifetime. Null otherwise. */
 export function verifiedLeadGrants(node, lead, now = new Date()) {
+    if (lead.v !== 1)
+        return null; // T592: an automatic appointment carries no grants and never inherits a v1 record's
     const row = node.store.db.prepare("SELECT grants, grants_sig FROM project_leads WHERE id=?").get(lead.id);
     if (!row?.grants || !row.grants_sig)
         return null;
@@ -146,9 +149,9 @@ export function verifiedLeadGrants(node, lead, now = new Date()) {
  * store knows for the lead, the lease's and each `sessions` row's, passes sessionUntainted (corrupt or unreadable taint is not clean).
  */
 export function leadLiveness(store, lead, now = Date.now()) {
-    const lease = store.db.prepare("SELECT cli, session_id, heartbeat_at, idle_ttl, released_at FROM identity_leases WHERE name=?").get(lead.agent);
-    if (!lease || lease.released_at !== null || !(now - lease.heartbeat_at < lease.idle_ttl))
+    if (!leaseLive(store, lead.agent, now))
         return "lead-not-live";
+    const lease = store.db.prepare("SELECT cli, session_id FROM identity_leases WHERE name=?").get(lead.agent);
     const seen = new Map([[`${lease.cli}\u0000${lease.session_id}`, { cli: lease.cli, session_id: lease.session_id }]]);
     for (const r of store.db.prepare("SELECT cli, session_id FROM sessions WHERE agent=?").all(lead.agent))
         seen.set(`${r.cli}\u0000${r.session_id}`, r);

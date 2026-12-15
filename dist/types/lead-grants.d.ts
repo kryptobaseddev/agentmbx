@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type LeadRecord } from "./lead-record.ts";
+import { type EffectiveLead, type LeadRecord } from "./lead-record.ts";
 import type { MbxNode } from "./node.ts";
 import type { Lookup, PermissionClass } from "./permission.ts";
 import type { Store } from "./store.ts";
@@ -35,17 +35,17 @@ export declare function leadGrantsSummary(g: LeadGrants, lead: LeadRecord): stri
 /** Store a signed grants blob on the lead's current record. One immutable blob per record: to change grants the owner signs a new lead record. */
 export declare function storeLeadGrants(node: MbxNode, rec: unknown, sig: string, now?: Date): LeadGrants;
 /** The grants on `lead`'s row, re-verified now: parse, owner signature, bound to this very record, lifetime. Null otherwise. */
-export declare function verifiedLeadGrants(node: MbxNode, lead: LeadRecord, now?: Date): LeadGrants | null;
+export declare function verifiedLeadGrants(node: MbxNode, lead: EffectiveLead, now?: Date): LeadGrants | null;
 export type LeadLiveness = "ok" | "lead-not-live" | "lead-tainted";
 /**
  * Is the lead there to approve, and clean? Live = an unreleased lease whose heartbeat is inside its own idle TTL (database
  * evidence, no process inspection; a killed lead keeps its grants until the heartbeat ages out). Clean = every conversation the
  * store knows for the lead, the lease's and each `sessions` row's, passes sessionUntainted (corrupt or unreadable taint is not clean).
  */
-export declare function leadLiveness(store: Store, lead: LeadRecord, now?: number): LeadLiveness;
+export declare function leadLiveness(store: Store, lead: Pick<EffectiveLead, "agent">, now?: number): LeadLiveness;
 export type GrantState = "none" | "expired" | "killed" | "active" | "suspended: lead not live" | "suspended: lead tainted";
 /** What `lead show` prints for a lead record's grants. */
-export declare function leadGrantsView(node: MbxNode, lead: LeadRecord, now?: Date): {
+export declare function leadGrantsView(node: MbxNode, lead: EffectiveLead, now?: Date): {
     grants: LeadGrants | null;
     state: GrantState;
 };

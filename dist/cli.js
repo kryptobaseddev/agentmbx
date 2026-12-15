@@ -37,6 +37,7 @@ import { escalateUnheldMail, retirePhantoms, returnNeverClaimed } from "./strand
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { leadHistory } from "./lead-record.js";
+import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
@@ -199,7 +200,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
-  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]
+  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
   agentmbx lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]
                   owner-signed grant on the lead's record: the named members may push non-default branches and open draft PRs with automatic approval while the lead is live and untainted
@@ -1871,6 +1872,30 @@ async function lead(node, pos, str, o) {
     const csv = (x) => x?.split(",").map((p) => p.trim()).filter(Boolean);
     const dir = str("project") ?? (Array.isArray(o.project) ? o.project[0] : undefined); // --project is a multiple option
     const project = dir ? (projectOf(resolve(dir)) ?? die(`${dir} is the home folder or /, not a project`)) : undefined;
+    const stateLine = (s) => `${s.state}${s.reason ? ` (${s.reason})` : ""} at epoch ${s.epoch}${s.head ? `, head ${s.head.agent}@${s.head.host} (${s.head.authority === "mode" ? "appointed under the mode" : "owner-signed"}, id ${s.head.id})` : ""}; mode ${s.mode.mode} (${s.mode.source}${s.mode.authorized ? `, generation ${s.mode.gen}` : ", not signed: nothing is automatic"})`;
+    if (sub === "state") {
+        // T592: the queryable lead state (ADR-100 2.5): live, stale, expired, revoked or none, with the seat epoch and the effective mode.
+        const s = leadState(node, project ?? projectOf(process.cwd()) ?? die("lead state needs --project <dir> (or run it inside a project)"));
+        return console.log(o.json ? JSON.stringify(s) : `${s.project}\t${stateLine(s)}`);
+    }
+    if (sub === "mode") {
+        // T592: the owner-signed autonomy mode. One global setting, inherited; --project signs a project override (inherit removes it).
+        const scope = project ? resolveProject(project).key : GLOBAL_SCOPE;
+        if (pos[1] === "show" || pos[1] === undefined) {
+            const m = effectiveMode(node, scope);
+            return console.log(o.json ? JSON.stringify(m) : `${m.mode} (${m.source}${m.authorized ? `, generation ${m.gen}, id ${m.id}` : ""})${m.fault ? `: ${m.fault}` : ""}`);
+        }
+        if (pos[1] !== "set")
+            die("lead mode [show] [--project <dir>] | lead mode set <strict|balanced|yolo|inherit> [--project <dir>]");
+        const mode = pos[2];
+        if (![...LEAD_MODES, "inherit"].includes(mode) || (mode === "inherit" && !project))
+            die("lead mode set <strict|balanced|yolo> [--project <dir>] | lead mode set inherit --project <dir>");
+        const ownerPub = node.ownerPub ?? die("no owner key on this machine: run 'agentmbx owner init'");
+        const rec = makeLeadMode({ mode, scope, gen: modeGeneration(node.store, scope) + 1, ownerPub: ownerPub });
+        const { sig } = await ownerSignCanonical(node.home, canonical(rec), leadModeSummary(rec));
+        storeLeadMode(node, rec, sig);
+        return console.log(`lead mode ${rec.mode} for ${project ?? "every project"} (generation ${rec.gen}, id ${rec.id}).`);
+    }
     if (sub === "show") {
         // A record covers its folder and every other checkout of the same CLEO project (T543): show the key and those folders.
         const maxProjects = 50;
@@ -1891,6 +1916,7 @@ async function lead(node, pos, str, o) {
             }
             if (history.truncated)
                 console.log("  history truncated (20 records); older records do not regain authority");
+            console.log(`  seat ${stateLine(leadState(node, r.project))}`);
             if (gv?.grants)
                 console.log(`  grants ${gv.grants.classes.join(",")} to ${gv.grants.agents.join(",")} until ${gv.grants.exp} (id ${gv.grants.id}): ${gv.state}`);
             else if (gv?.state === "expired")
@@ -1924,7 +1950,9 @@ async function lead(node, pos, str, o) {
         return;
     }
     if (sub === "grant") {
-        const cur = activeLead(node, project) ?? die(`no active lead for ${project}`);
+        const found = activeLead(node, project) ?? die(`no active lead for ${project}`);
+        // T592: grants ride an owner-signed v1 record only; an automatic appointment carries none.
+        const cur = found.v === 1 ? found : die(`the lead of ${project} was appointed automatically (${found.id}); grants need an owner-signed lead: lead set ${found.agent} --project ${project} --classes … --to …`);
         const who = csv(pos[1]) ?? die("lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]: name who the grant covers, or spell out *");
         if (leadGrantsView(node, cur).state !== "none")
             die(`the lead record ${cur.id} already carries grants; they cannot change. Sign a new lead record: lead set ${cur.agent} --project ${project} --classes … --to …`);
@@ -1940,7 +1968,7 @@ async function lead(node, pos, str, o) {
         revokeLead(node, rev, sig);
         return console.log(`revoked: ${cur.agent}@${cur.host} is no longer the lead of ${project}.`);
     }
-    die("lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>] | lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d] | lead revoke --project <dir> | lead show [--project <dir>]");
+    die("lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>] | lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d] | lead revoke --project <dir> | lead show [--project <dir>] | lead state [--project <dir>] [--json] | lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>]");
 }
 async function owner(node, pos, str, o) {
     const sub = pos[0];

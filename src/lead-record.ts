@@ -8,6 +8,7 @@ import { ownerKeys } from "./policy.ts";
 import { resolveProject } from "./project-key.ts";
 import { identityProjects } from "./registry.ts";
 import { allocateProjectMailbox } from "./project-mailbox.ts";
+import { currentHead, localLeadSeat, seatOf, type LeadAppointment } from "./lead-seat.ts";
 
 export const LEAD_DEFAULT_TTL_MS = 30 * 86_400_000;
 export const LEAD_MAX_TTL_MS = 180 * 86_400_000;
@@ -23,6 +24,9 @@ const LeadRevocation = z.object({
   iat: z.string().datetime(), owner_fp: z.string().min(4).max(64),
 }).strict();
 export type LeadRevocation = z.infer<typeof LeadRevocation>;
+export const LeadRevocationSchema = LeadRevocation;
+/** The current lead: a v1 owner-signed record, or a v2 appointment made automatically under a signed mode (T592). */
+export type EffectiveLead = LeadRecord | LeadAppointment;
 
 const fail = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
 
@@ -52,10 +56,19 @@ export function storeLead(node: MbxNode, rec: unknown, sig: string): LeadRecord 
   // project_key is derived here from the signed folder and is never part of what the owner signed (T543); NULL without a CLEO id.
   // One transaction: a lead set on this host also allocates the project's mailbox (T493, once; the first lead set fixes its home host),
   // and a refusal there (the reserved name is taken) leaves no half-designated lead behind.
+  // T592: the same transaction moves the project's lead seat to this record at the next epoch. An owner signature is its own
+  // authority, so it takes the seat at whatever epoch it is now. A record older than the current head (a replay, or a late copy) is
+  // kept as history, as before, but never takes the seat.
   node.store.tx(() => {
-    node.store.db.prepare("INSERT OR IGNORE INTO project_leads (id,project,agent,record,sig,received_at,project_key) VALUES (?,?,?,?,?,?,?)")
-      .run(r.data!.id, r.data!.project, r.data!.agent, JSON.stringify(r.data), sig, new Date().toISOString(), resolveProject(r.data!.project).cleoId);
-    node.store.audit("lead.set", { id: r.data!.id, project: r.data!.project, agent: `${r.data!.agent}@${r.data!.host}`, exp: r.data!.exp });
+    const { cleoId, key } = resolveProject(r.data!.project);
+    const { seat, key: seatKey, head } = seatOf(node.store, r.data!.project, key);
+    const current = head?.ref ?? legacyHead(node, r.data!.project, key, new Date())?.record.id;
+    const n = node.store.db.prepare("INSERT OR IGNORE INTO project_leads (id,project,agent,record,sig,received_at,project_key) VALUES (?,?,?,?,?,?,?)")
+      .run(r.data!.id, r.data!.project, r.data!.agent, JSON.stringify(r.data), sig, new Date().toISOString(), cleoId).changes;
+    if (!n) return; // the same record again: already stored, the seat does not move twice
+    const older = !!current && current > r.data!.id;
+    if (!older) seat.compareAndSwap(seatKey, head?.epoch ?? 0, { kind: "owner", ref: r.data!.id });
+    node.store.audit("lead.set", { id: r.data!.id, project: r.data!.project, agent: `${r.data!.agent}@${r.data!.host}`, exp: r.data!.exp, ...(older ? { superseded_by: current } : {}) });
     if (r.data!.host === node.host) allocateProjectMailbox(node, r.data!.project);
   });
   return r.data!;
@@ -67,7 +80,13 @@ export function revokeLead(node: MbxNode, rev: unknown, sig: string): LeadRevoca
   if (!r.success) fail("LEAD_INVALID", "invalid lead revocation");
   if (!signedBy(node, r.data!, sig, r.data!.owner_fp)) fail("LEAD_SIGNATURE", "lead revocation is not signed by an owner key this host trusts");
   const n = node.store.db.prepare("UPDATE project_leads SET revocation=?, revocation_sig=? WHERE id=? AND revocation IS NULL").run(JSON.stringify(r.data), sig, r.data!.target).changes;
-  if (!n) fail("LEAD_NOT_FOUND", `no active lead record ${r.data!.target}`);
+  if (!n) {
+    // T592: an automatic appointment is revoked by appending the owner's revocation to its seat, at the next epoch.
+    const seat = localLeadSeat(node.store);
+    const at = node.store.db.prepare("SELECT key, epoch FROM lead_seats WHERE ref=? AND kind='appointment'").get(r.data!.target) as { key: string; epoch: number } | undefined;
+    if (!at || seat.read(at.key)?.epoch !== at.epoch) fail("LEAD_NOT_FOUND", `no active lead record ${r.data!.target}`);
+    seat.compareAndSwap(at!.key, at!.epoch, { kind: "revoke", ref: r.data!.id, record: JSON.stringify(r.data), sig });
+  }
   node.store.audit("lead.revoke", { id: r.data!.target, revocation: r.data!.id });
   return r.data!;
 }
@@ -75,14 +94,22 @@ export function revokeLead(node: MbxNode, rev: unknown, sig: string): LeadRevoca
 /** The current lead of `project`, re-verified now: the newest authenticated record supersedes older ones even when it ends. A record belongs to the
  *  folder it was signed for, or to any other checkout of the same CLEO project (T543: the stored key matches). The owner's
  *  signature is checked exactly as before; the key only decides which signed records are candidates for this project. */
-export function activeLead(node: MbxNode, project: string, now = new Date()): LeadRecord | null {
+export function activeLead(node: MbxNode, project: string, now = new Date()): EffectiveLead | null {
   return leadFor(node, project, resolveProject(project).key, now);
 }
-export function leadFor(node: MbxNode, project: string, key: string, now: Date): LeadRecord | null {
-  const rows = node.store.db.prepare("SELECT id,record,sig,revocation,revocation_sig,project_key FROM project_leads WHERE project=? OR project_key=? ORDER BY id DESC").iterate(project, key);
+export function leadFor(node: MbxNode, project: string, key: string, now: Date): EffectiveLead | null {
+  const head = currentHead(node, project, key, now);
+  return head?.validity === "active" ? head.record : null;
+}
+
+/** The newest authenticated v1 record of `project` (or exactly record `id`), with its validity now. Never skips a terminal head. */
+export function legacyHead(node: MbxNode, project: string, key: string, now: Date, id?: string): { record: LeadRecord; validity: LeadValidity } | null {
+  const rows = id
+    ? node.store.db.prepare("SELECT id,record,sig,revocation,revocation_sig,project_key FROM project_leads WHERE id=?").iterate(id)
+    : node.store.db.prepare("SELECT id,record,sig,revocation,revocation_sig,project_key FROM project_leads WHERE project=? OR project_key=? ORDER BY id DESC").iterate(project, key);
   for (const row of rows) {
     const checked = checkedLead(node, row as LeadRow, project, key, now);
-    if (checked) return checked.validity === "active" ? checked.record : null;
+    if (checked) return checked;
   }
   return null;
 }
@@ -152,11 +179,13 @@ export function leadHistory(node: MbxNode, project: string, key = resolveProject
 /** Every project's current lead, each re-verified now like `activeLead` (T496). A project whose head is
  *  expired/revoked, or has no authenticated record, has no entry. One entry per project, however many checkouts have
  *  records (T543). Ordered by project folder. */
-export function activeLeads(node: MbxNode, now = new Date()): LeadRecord[] {
-  const out: LeadRecord[] = [];
-  for (const g of node.store.db.prepare("SELECT COALESCE(project_key, project) AS k, MIN(project) AS project FROM project_leads GROUP BY COALESCE(project_key, project) ORDER BY MIN(project)").all() as { k: string; project: string }[]) {
+export function activeLeads(node: MbxNode, now = new Date()): EffectiveLead[] {
+  const out: EffectiveLead[] = [];
+  // Seats written only by automatic appointments have no v1 row; their key stands in for the folder (T592).
+  for (const g of node.store.db.prepare(`SELECT k, MIN(project) AS project FROM (SELECT COALESCE(project_key, project) AS k, project FROM project_leads
+    UNION SELECT key, key FROM lead_seats) GROUP BY k ORDER BY MIN(project)`).all() as { k: string; project: string }[]) {
     const lead = leadFor(node, g.project, g.k, now);
-    if (lead) out.push(lead);
+    if (lead && !out.some((l) => l.id === lead.id)) out.push(lead);
   }
   return out;
 }

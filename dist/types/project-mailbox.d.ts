@@ -1,4 +1,4 @@
-import { type LeadRecord } from "./lead-record.ts";
+import { type EffectiveLead } from "./lead-record.ts";
 import type { MbxNode } from "./node.ts";
 import type { Store } from "./store.ts";
 export { isSlotName, slotFor } from "./project-slot.ts";
@@ -56,7 +56,7 @@ export declare function rewriteProjectAliases(node: MbxNode, to: string[], proje
 export declare function projectKeysOf(store: Pick<Store, "db">, name: string): string[];
 export interface ProjectReader {
     mailbox: ProjectMailbox;
-    lead: LeadRecord | null;
+    lead: EffectiveLead | null;
 }
 /**
  * The agent that leads the project mailbox `slot` on this host right now, or null: no such mailbox, no lead, a lead designated for
@@ -80,7 +80,7 @@ export declare const projectsLedBy: (node: MbxNode, agent: string, now?: Date) =
  * on (T495). The one lookup behind reading, waking and moving project mail, so the three can never disagree about who leads.
  */
 export declare function leadingReaders(node: MbxNode, agent: string, now?: Date): (ProjectReader & {
-    lead: LeadRecord;
+    lead: EffectiveLead;
 })[];
 /** A project mailbox named by its bare name, its slot or its key. */
 export declare function resolveProjectMailbox(store: Store, ref: string): ProjectMailbox | undefined;

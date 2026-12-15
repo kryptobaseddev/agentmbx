@@ -3,7 +3,7 @@
 // (the lease-fenced check in node.ts); nothing here grants access.
 import { basename } from "node:path";
 import { NAME_RE } from "./envelope.ts";
-import { leadFor, type LeadRecord } from "./lead-record.ts";
+import { leadFor, type EffectiveLead } from "./lead-record.ts";
 import type { MbxNode } from "./node.ts";
 import { resolveProject } from "./project-key.ts";
 import { assertSingleHome, resolveRemoteProject } from "./project-directory.ts";
@@ -145,7 +145,7 @@ export function projectKeysOf(store: Pick<Store, "db">, name: string): string[] 
   return [...new Set(rows.map((r) => r.project_key ?? r.project))].sort();
 }
 
-export interface ProjectReader { mailbox: ProjectMailbox; lead: LeadRecord | null }
+export interface ProjectReader { mailbox: ProjectMailbox; lead: EffectiveLead | null }
 
 /**
  * The agent that leads the project mailbox `slot` on this host right now, or null: no such mailbox, no lead, a lead designated for
@@ -176,9 +176,9 @@ export const projectsLedBy = (node: MbxNode, agent: string, now = new Date()): P
  * `projectsLedBy` with the lead record that makes `agent` the lead of each project, for an action that must name the record it acted
  * on (T495). The one lookup behind reading, waking and moving project mail, so the three can never disagree about who leads.
  */
-export function leadingReaders(node: MbxNode, agent: string, now = new Date()): (ProjectReader & { lead: LeadRecord })[] {
+export function leadingReaders(node: MbxNode, agent: string, now = new Date()): (ProjectReader & { lead: EffectiveLead })[] {
   const rows = node.store.db.prepare("SELECT key,slot,alias,home_host,source,folder,created_at FROM project_mailboxes WHERE home_host=?").all(node.host) as unknown as ProjectMailbox[];
-  const out: (ProjectReader & { lead: LeadRecord })[] = [];
+  const out: (ProjectReader & { lead: EffectiveLead })[] = [];
   for (const row of rows) {
     const lead = leadFor(node, row.folder ?? row.key, row.key, now);
     if (lead && lead.host === node.host && lead.agent === agent) out.push({ mailbox: { ...row }, lead });
