@@ -35,6 +35,7 @@ import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { messageReceipts, receiptsText } from "./receipt-query.js";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.js";
+import { isLead } from "./lead-record.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
 import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
@@ -1431,12 +1432,15 @@ async function configureMcp(server, node, startupClosed) {
         const depths = live.map((x) => x.hop);
         // An explicit origin "agent" cannot clear it, and neither can the owner's prompt (T104); the warning says so (T344).
         const taint = taintOf(state, now);
-        const draft = { hop: depths.length ? Math.min(MAX_RELAY_DEPTH, Math.max(...depths) + 1) : 0, origin: origin === "external" || taint ? "external" : "agent",
+        // B7 (cleocode-lead field report): an owner-designated project lead is the owner's hub for its project, so its own
+        // sends start a new chain at depth 0 instead of inheriting the fleet's depth. External origin is unaffected.
+        const hub = isLead(node, agent, project);
+        const draft = { hop: depths.length && !hub ? Math.min(MAX_RELAY_DEPTH, Math.max(...depths) + 1) : 0, origin: origin === "external" || taint ? "external" : "agent",
             // inherited taint carries its ROOT exposure; a declared send is first-hand, rooted at its own send time
             ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project, project_key: crossHostKey(project) };
         // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
         const top = live.reduce((a, x) => !a || x.hop > a.hop ? x : a, null);
-        const source = top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
+        const source = !hub && top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
             ? [`relay depth ${draft.hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
         return { draft, warnings: [...externalWarning(origin, taint), ...source] };
     };

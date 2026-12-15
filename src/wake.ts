@@ -467,7 +467,7 @@ export async function notifyDesktop(n: DesktopNote): Promise<WakeResult> {
  *  Request/task/decision/alert only, at most once per agent per STALL_ALERT_MS, never for the lead's own mail or system
  *  mail. Ids and senders only, never content. Returns the lead it alerted, or null. */
 export const STALL_ALERT_MS = 30 * 60_000;
-export function alertLeadOfStall(node: MbxNode, agent: string, rows: PendingRow[], now = Date.now()): string | null {
+export function alertLeadOfStall(node: MbxNode, agent: string, rows: PendingRow[], now = Date.now(), why: "stalled" | "untaken" = "stalled"): string | null {
   const work = rows.filter(r => ["request", "task", "decision", "alert"].includes(r.kind) && !r.from_addr.startsWith("mbx@"));
   if (!work.length) return null;
   const key = `stall-alert:${agent}`, last = Date.parse(node.store.get(key) ?? "");
@@ -477,11 +477,14 @@ export function alertLeadOfStall(node: MbxNode, agent: string, rows: PendingRow[
   node.store.set(key, new Date(now).toISOString());
   const list = work.slice(0, 10).map(r => `${r.id} (${r.kind} from ${r.from_addr})`).join(", ");
   try {
-    node.send({ from: "mbx", to: [lead], kind: "alert", subject: `Stalled mail: ${agent} cannot be woken`.slice(0, 200),
-      body: `${agent} has ${work.length} unread work message(s) that no session wake reached: ${list}. Its session is idle or has no push path, `
-        + `so the mail waits for its next prompt. Ask the owner to prompt ${agent}, or reassign the work.` });
+    node.send({ from: "mbx", to: [lead], kind: "alert", subject: (why === "untaken" ? `Stuck session: ${agent} was woken but has not read its mail` : `Stalled mail: ${agent} cannot be woken`).slice(0, 200),
+      body: why === "untaken"
+        ? `${agent} has ${work.length} unread work message(s) that a session wake reached ${Math.round(UNTAKEN_AFTER_MS / 60_000)}+ minutes ago without the session taking them up: ${list}. `
+          + `Its process is alive but the session may be stuck. Ask the owner to check ${agent}'s session, or reassign the work.`
+        : `${agent} has ${work.length} unread work message(s) that no session wake reached: ${list}. Its session is idle or has no push path, `
+          + `so the mail waits for its next prompt. Ask the owner to prompt ${agent}, or reassign the work.` });
   } catch { node.store.db.prepare("DELETE FROM kv WHERE k=?").run(key); return null; }
-  node.store.audit("wake.stall_alert", { agent, lead, count: work.length });
+  node.store.audit("wake.stall_alert", { agent, lead, count: work.length, why });
   return lead;
 }
 
@@ -531,6 +534,34 @@ function reconcileWakes(node: MbxNode, now: number) {
   }
 }
 
+// ---- T801 (B6): a wake the transport accepted but the session never took up ----------------------------------
+/** A successful wake still unread after this long counts as untaken (the session may be wedged while its process lives). */
+export const UNTAKEN_AFTER_MS = 15 * 60_000;
+const WORK_KINDS = ["request", "task", "decision", "alert"];
+/**
+ * Work mail that a session wake reached (state notified, no note) but that is still unread after UNTAKEN_AFTER_MS is
+ * marked `untaken`, audited, and reported to the agent's project lead once per STALL_ALERT_MS, so a session that shows
+ * live while stuck does not hide its mail behind "dispatcher admission pending". A later read moves it on as usual.
+ */
+export function flagUntakenWakes(node: MbxNode, now = Date.now()): { agent: string; count: number }[] {
+  const cutoff = new Date(now - UNTAKEN_AFTER_MS).toISOString();
+  const rows = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id
+    WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")})`)
+    .all(cutoff, ...WORK_KINDS) as unknown as PendingRow[];
+  const byAgent = new Map<string, PendingRow[]>();
+  for (const r of rows) byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+  const out: { agent: string; count: number }[] = [];
+  for (const [agent, list] of byAgent) {
+    // setDelivery only advances state; this is a note on a delivery that stays notified (guarded, so a read in between wins).
+    const mark = node.store.db.prepare("UPDATE deliveries SET note='untaken', updated_at=? WHERE msg_id=? AND agent=? AND state='notified' AND note IS NULL");
+    node.store.tx(() => list.forEach(r => mark.run(new Date(now).toISOString(), r.id, r.agent)));
+    node.store.audit("wake.untaken", { agent, count: list.length, oldest: list[0]?.id ?? null });
+    alertLeadOfStall(node, agent, list.filter(r => !isSlotName(r.agent)), now, "untaken");
+    out.push({ agent, count: list.length });
+  }
+  return out;
+}
+
 /** A live `agentmbx watch` process for this agent (T033): the session wakes itself when it exits, so the daemon defers. */
 export const watcherKey = (agent: string) => `watcher:${agent}`;
 export const WATCHER_FRESH_MS = 15_000;
@@ -561,6 +592,7 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
 export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[]> {
   const codexBlocked = await reconcileCodexQueue(node.store, CODEX(), p => keepCodexNotice(node, p));
   reconcileWakes(node, now);
+  flagUntakenWakes(node, now); // T801
   requeueWatchReported(node, now); // T667: a watcher-exit hint dropped mid-turn leaves mail 'notified'; requeue it once
   // T557: a project mailbox slot has no session of its own. Its mail is woken for the project's CURRENT lead on this host (the subject: whose
   // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).

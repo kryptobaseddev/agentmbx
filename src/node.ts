@@ -52,7 +52,9 @@ export const WAKE_LIMITS = { perAgentSeconds: 30 };
 
 export interface Config { host: string; port: number; bind: string;
   /** Observational only; defaults to >50 automated messages in 10 minutes. */
-  loop_detector?: { message_threshold?: number; window_minutes?: number } }
+  loop_detector?: { message_threshold?: number; window_minutes?: number };
+  /** Nexus host grant for one relay project (relay-grant.ts, T796): the grant file the daemon re-reads, and the relay base URL it may be sent to. */
+  relay_grant?: { file?: string; relay?: string } }
 /** One resolved recipient of a send (T205): a local mailbox (`name`), a paired host (`host`, with `name` when addressed).
  *  `lead` marks a target the `lead`/`role:lead` tokens resolved to (T491), so send-time receipts can queue it
  *  instead of reporting it like any plainly addressed mailbox. */
@@ -314,7 +316,7 @@ export class MbxNode {
         }
       }
       if (sessionWakeable({ ...s, session_id: id, channel }))
-        db.prepare("UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified' AND note IN ('desktop','stalled')").run(agent);
+        db.prepare("UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified' AND note IN ('desktop','stalled','untaken')").run(agent);
       return agent;
     });
     // T342/T341: a claude or opencode bind can change the session→agent mapping the post-tool hook resolves,
