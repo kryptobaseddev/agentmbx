@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Ranked automatic lead succession through the stable project office (T594, T588 S4; D050, D054).**
+  - **Vacancy.** When a project's lead seat is confirmed vacant (none, expired or revoked), the daemon's minute pass on the home host appoints the lone eligible live project member at once, or the first of several by the ranking. There is no ballot and no message.
+  - **Stale lead.** A lead stale on lease-lost evidence is replaced once its last heartbeat is 1800 s old (`LEAD_REPLACE_STALE_MS`), by a fresh appointment at the next epoch, never an older record.
+  - **Ranking.** The signed harness/role order (`lead mode set <mode> --order claude,role:lead`), then the oldest verified native run, then the lowest name.
+  - **Mode.** Strict records that the owner's approval is needed and appoints nothing; balanced appoints and records a digest entry; yolo appoints and audits. Two racing passes produce one head (epoch compare-and-swap).
+  - **Facade.** The appointed agent keeps its persona, lease, task and inbox; it also reads the project office.
+  - **One office.** The bare project name, `<project>-lead`, `lead` and `role:lead` now deliver once to the project office, from any checkout; the head reads it. A local lead is now reached through the office instead of its personal inbox. An existing mailbox named `<project>-lead` keeps its mail, and the sender is told. Details: docs/POLICY.md.
 - **Lead liveness from the shared native heartbeat (T593, T588 S3; D039).** `lead state`, `lead show` and `mbx_whoami` (`lead_state`) now judge a lead by the T583 liveness source, not the lease row alone: the exact native session, its holder generation and the MCP lease heartbeat (60 s cadence, stale at 600 s).
   - A new `liveness` field says `active`, `idle`, `stale`, `dead`, `pid-reused`, `released` or `unknown`, with the heartbeat age and the project's authoritative home.
   - Only positive evidence the lead is gone (heartbeat 600 s old, dead process, reused pid, released with its session ended) is `lease-lost` and replaceable under the mode. A paired-host lead, an unverifiable process or harness, a released lease whose session still runs, or a shared MCP renewing a quiet conversation is `unknown` and stays with the owner, so a partition cannot promote a second lead.

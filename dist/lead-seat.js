@@ -27,15 +27,21 @@ const LeadModeRecordSchema = z.object({
     mode: z.enum([...LEAD_MODES, "inherit"]), scope: z.string().min(1).max(1024),
     // Generation per scope: the record names the generation it creates, so a replayed or concurrently signed record loses the CAS.
     gen: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), iat: z.string().datetime(), owner_fp: z.string().min(4).max(64),
-}).strict().refine((r) => !(r.mode === "inherit" && r.scope === GLOBAL_SCOPE), "the global mode cannot inherit");
+    // T594: the succession ranking rule's first tier, signed with the mode: harness names (claude, codex) and roles (role:lead),
+    // best first. Absent: no preference, every candidate ties at that tier (D039/D040 consume it as configuration only).
+    order: z.array(z.string().regex(/^(role:)?[a-z0-9][a-z0-9._-]{0,39}$/)).min(1).max(16).optional(),
+}).strict().refine((r) => !(r.mode === "inherit" && r.scope === GLOBAL_SCOPE), "the global mode cannot inherit")
+    .refine((r) => !(r.mode === "inherit" && r.order), "an inherit record carries no ranking order");
 export function makeLeadMode(o) {
     const now = o.now ?? new Date();
-    return LeadModeRecordSchema.parse({ v: 1, type: "lead-mode", id: ulid(now.getTime()), mode: o.mode, scope: o.scope, gen: o.gen, iat: now.toISOString(), owner_fp: fingerprint(o.ownerPub) });
+    return LeadModeRecordSchema.parse({ v: 1, type: "lead-mode", id: ulid(now.getTime()), mode: o.mode, scope: o.scope, gen: o.gen, iat: now.toISOString(), owner_fp: fingerprint(o.ownerPub),
+        ...(o.order?.length ? { order: o.order } : {}) });
 }
-export const leadModeSummary = (r) => r.scope === GLOBAL_SCOPE
+const orderNote = (r) => r.order ? ` Succession prefers ${r.order.join(", ")}, in that order.` : "";
+export const leadModeSummary = (r) => (r.scope === GLOBAL_SCOPE
     ? `Set the AgentMBX lead autonomy mode to ${r.mode} for every project without its own setting (generation ${r.gen}).`
     : r.mode === "inherit" ? `Remove the lead autonomy override of project ${r.scope}; it inherits the global mode again (generation ${r.gen}).`
-        : `Set the lead autonomy mode of project ${r.scope} to ${r.mode} (generation ${r.gen}).`;
+        : `Set the lead autonomy mode of project ${r.scope} to ${r.mode} (generation ${r.gen}).`) + orderNote(r);
 /** The current generation of one mode scope (0 when none was ever signed). */
 export function modeGeneration(store, scope) {
     return store.db.prepare("SELECT MAX(gen) AS g FROM lead_modes WHERE scope=?").get(scope).g ?? 0;
@@ -82,12 +88,12 @@ export function effectiveMode(node, key) {
         const r = verifiedModeRow(node, modeRow(node.store, "scope=? AND gen=?", scope, gen));
         const source = scope === GLOBAL_SCOPE ? "global" : "project";
         if (!r)
-            return { mode: "balanced", source, authorized: false, id: null, gen, scope, fault: `the newest ${source} lead mode record (generation ${gen}) failed verification; the owner must sign a new one` };
+            return { mode: "balanced", source, authorized: false, id: null, gen, scope, order: [], fault: `the newest ${source} lead mode record (generation ${gen}) failed verification; the owner must sign a new one` };
         if (r.mode === "inherit")
             continue;
-        return { mode: r.mode, source, authorized: true, id: r.id, gen, scope, fault: null };
+        return { mode: r.mode, source, authorized: true, id: r.id, gen, scope, order: r.order ?? [], fault: null };
     }
-    return { mode: "balanced", source: "default", authorized: false, id: null, gen: 0, scope: GLOBAL_SCOPE, fault: "no owner-signed lead mode; balanced is the default, but nothing is automatic until the owner signs it (agentmbx lead mode set balanced)" };
+    return { mode: "balanced", source: "default", authorized: false, id: null, gen: 0, scope: GLOBAL_SCOPE, order: [], fault: "no owner-signed lead mode; balanced is the default, but nothing is automatic until the owner signs it (agentmbx lead mode set balanced)" };
 }
 // ---- the fixed control catalog -------------------------------------------------------------------------------------
 /** D040: ONE project-local catalog for every mode. Modes change approval and notification, never this list. */

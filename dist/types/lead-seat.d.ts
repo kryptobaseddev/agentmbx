@@ -21,6 +21,7 @@ declare const LeadModeRecordSchema: z.ZodObject<{
     gen: z.ZodNumber;
     iat: z.ZodString;
     owner_fp: z.ZodString;
+    order: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }, z.core.$strict>;
 export type LeadModeRecord = z.infer<typeof LeadModeRecordSchema>;
 export declare function makeLeadMode(o: {
@@ -28,6 +29,7 @@ export declare function makeLeadMode(o: {
     scope: string;
     gen: number;
     ownerPub: string;
+    order?: string[];
     now?: Date;
 }): LeadModeRecord;
 export declare const leadModeSummary: (r: LeadModeRecord) => string;
@@ -45,6 +47,8 @@ export interface EffectiveMode {
     gen: number;
     scope: string;
     fault: string | null;
+    /** T594: the signed ranking order of the record that set this mode (empty: no preference). */
+    order: string[];
 }
 /** The mode a project runs under now: its newest override, else the newest global record, else unsigned balanced.
  *  Only the newest generation of a scope counts: an invalid newest record is a fault, never a fallback to an older one. */

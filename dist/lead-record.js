@@ -6,7 +6,7 @@ import { canonical, fingerprint, ulid, verifyData } from "./crypto.js";
 import { ownerKeys } from "./policy.js";
 import { resolveProject } from "./project-key.js";
 import { identityProjects } from "./registry.js";
-import { allocateProjectMailbox } from "./project-mailbox.js";
+import { allocateProjectMailbox, projectMailboxByKey } from "./project-mailbox.js";
 import { currentHead, localLeadSeat, seatOf } from "./lead-seat.js";
 export const LEAD_DEFAULT_TTL_MS = 30 * 86_400_000;
 export const LEAD_MAX_TTL_MS = 180 * 86_400_000;
@@ -201,7 +201,8 @@ export function projectLeadLine(view) {
     return `lead: ${view.address} until ${view.exp}`;
 }
 const leadToken = (to) => to === "lead" || to === "role:lead";
-/** Expand `lead` and `role:lead` to the owner-designated lead before the envelope is signed.
+/** Expand `lead` and `role:lead` to the project's current lead before the envelope is signed: its project office on this host
+ *  (T594), else the lead's address on its paired host.
  *  Any other role stays a fan-out. Both tokens are one address and are de-duplicated. A prebuilt
  *  envelope is not passed here: its signature already commits to `to`. Holder liveness is NOT
  *  consulted here (that graph belongs to receipts); the returned leadAddress lets the caller mark
@@ -218,7 +219,10 @@ export function resolveLeadRecipients(node, fromName, to, project) {
     const approved = node.peers().some((p) => p.state === "approved" && p.host === host);
     if (host !== node.host && !approved)
         fail("NO_LEAD", `no owner-designated lead is reachable at ${agent}@${host}`);
-    const address = host === node.host ? agent : `${agent}@${host}`;
+    // T594 (AC3): a lead on this host reads its project office, so `lead` and `role:lead` deliver to the office slot, the same one
+    // destination as the bare project name and <project>-lead. The head reads it; a new head reads it next, with nothing to move.
+    const office = host === node.host ? projectMailboxByKey(node.store, resolveProject(folder).key) : undefined;
+    const address = office?.home_host === node.host ? office.slot : host === node.host ? agent : `${agent}@${host}`;
     const out = [];
     for (const token of to) {
         const next = leadToken(token) ? address : token;

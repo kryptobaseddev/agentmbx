@@ -65,6 +65,7 @@ import { approveKimi, decidePermission, opencodePermissionPass } from "./permiss
 import { diagnosticSnapshot } from "./diagnostics.js";
 import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
 import { housekeep, storeFootprint } from "./housekeeping.js";
+import { runLeadSuccession } from "./lead-succession.js";
 import { exportIdentity, identityInitialized, importIdentity } from "./identity-backup.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
@@ -200,7 +201,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
-  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>]
+  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
   agentmbx lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]
                   owner-signed grant on the lead's record: the named members may push non-default branches and open draft PRs with automatic approval while the lead is live and untainted
@@ -471,7 +472,7 @@ async function run(argv) {
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
             cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
-            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" },
+            backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" }, order: { type: "string" },
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
@@ -1585,6 +1586,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
             setInterval(beacon, 10_000).unref();
             setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
+            // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
             setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); try {
                 node.pruneDeadSessions();
             }
@@ -1599,6 +1601,9 @@ If the codes differ, do not approve: someone is in the middle.`);
             }
             catch { /* db busy: next minute */ } try {
                 sweepUnanswered(node);
+            }
+            catch { /* db busy: next minute */ } try {
+                runLeadSuccession(node);
             }
             catch { /* db busy: next minute */ } }, 60_000);
             void refreshDir(node);
@@ -1883,15 +1888,19 @@ async function lead(node, pos, str, o) {
         const scope = project ? resolveProject(project).key : GLOBAL_SCOPE;
         if (pos[1] === "show" || pos[1] === undefined) {
             const m = effectiveMode(node, scope);
-            return console.log(o.json ? JSON.stringify(m) : `${m.mode} (${m.source}${m.authorized ? `, generation ${m.gen}, id ${m.id}` : ""})${m.fault ? `: ${m.fault}` : ""}`);
+            return console.log(o.json ? JSON.stringify(m) : `${m.mode} (${m.source}${m.authorized ? `, generation ${m.gen}, id ${m.id}` : ""})${m.order.length ? `; succession prefers ${m.order.join(", ")}` : ""}${m.fault ? `: ${m.fault}` : ""}`);
         }
         if (pos[1] !== "set")
-            die("lead mode [show] [--project <dir>] | lead mode set <strict|balanced|yolo|inherit> [--project <dir>]");
+            die("lead mode [show] [--project <dir>] | lead mode set <strict|balanced|yolo|inherit> [--project <dir>] [--order claude,role:lead]");
         const mode = pos[2];
         if (![...LEAD_MODES, "inherit"].includes(mode) || (mode === "inherit" && !project))
             die("lead mode set <strict|balanced|yolo> [--project <dir>] | lead mode set inherit --project <dir>");
         const ownerPub = node.ownerPub ?? die("no owner key on this machine: run 'agentmbx owner init'");
-        const rec = makeLeadMode({ mode, scope, gen: modeGeneration(node.store, scope) + 1, ownerPub: ownerPub });
+        // T594: --order signs the succession ranking's first tier with the mode (harness names and role:<role>, best first).
+        const order = csv(str("order"));
+        if (order && mode === "inherit")
+            die("lead mode set inherit takes no --order: the project inherits the global ranking");
+        const rec = makeLeadMode({ mode, scope, gen: modeGeneration(node.store, scope) + 1, ownerPub: ownerPub, order });
         const { sig } = await ownerSignCanonical(node.home, canonical(rec), leadModeSummary(rec));
         storeLeadMode(node, rec, sig);
         return console.log(`lead mode ${rec.mode} for ${project ?? "every project"} (generation ${rec.gen}, id ${rec.id}).`);

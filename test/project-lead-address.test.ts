@@ -1,4 +1,5 @@
 // T393: `lead` and `role:lead` are the owner-designated lead, not a role fan-out and not an agent named lead.
+// T594: a lead on this host reads its project office, so the tokens deliver to the office slot it reads (one copy).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -9,6 +10,8 @@ import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { makeLead, projectLeadLine, projectLeadView, storeLead } from "../src/project-ledger.ts";
+import { projectMailboxBySlot, projectReader, slotFor } from "../src/project-mailbox.ts";
+import { resolveProject } from "../src/project-key.ts";
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "../src/receipts.ts";
 import { noteProject, registerIdentity } from "../src/registry.ts";
 import { escalateUnheldMail } from "../src/stranded.ts";
@@ -33,7 +36,7 @@ function codeOf(err: unknown): string | undefined {
   return (err as { code?: string }).code;
 }
 
-test("lead and role:lead reach only the designated agent, as that agent's address", async (t) => {
+test("lead and role:lead reach only the designated lead, through the project office it reads", async (t) => {
   const { n, owner, lead, projA } = ownerNode(t);
   n.registerAgent("agentmbx-lead");
   n.registerAgent("lead", { role: "decoy" });
@@ -43,15 +46,23 @@ test("lead and role:lead reach only the designated agent, as that agent's addres
   n.bindSession({ agent: "pretend", cli: "codex", session_id: "mcp-pretend", pid: process.pid, session_key: "pretend" });
   n.bindSession({ agent: "reviewer", cli: "codex", session_id: "mcp-reviewer", pid: process.pid, session_key: "reviewer" });
   const rec = lead("agentmbx-lead", projA);
+  const office = slotFor(resolveProject(projA).key);
+  assert.equal(projectMailboxBySlot(n.store, office)?.home_host, "alpha", "the lead set allocated the project office here");
+  assert.equal(projectReader(n, office)?.lead?.agent, "agentmbx-lead", "the head reads the office");
+  const slotCount = () => (n.store.db.prepare("SELECT count(*) c FROM deliveries WHERE agent=?").get(office) as { c: number }).c;
 
   const byToken = n.send({ from: "worker", to: ["lead"], subject: "direct", body: "one", project: projA });
   const byRole = n.send({ from: "worker", to: ["role:lead"], subject: "role", body: "two", project: projA });
-  const both = n.send({ from: "worker", to: ["lead", "role:lead", "agentmbx-lead"], subject: "once", body: "three", project: projA });
-  assert.deepEqual(byToken.envelope.to, ["agentmbx-lead"]);
-  assert.deepEqual(byRole.envelope.to, ["agentmbx-lead"]);
-  assert.deepEqual(both.envelope.to, ["agentmbx-lead"]);
-  assert.deepEqual(byToken.local, ["agentmbx-lead"]);
-  assert.equal(n.inbox("agentmbx-lead").length, 3);
+  const both = n.send({ from: "worker", to: ["lead", "role:lead"], subject: "once", body: "three", project: projA });
+  assert.deepEqual(byToken.envelope.to, [office]);
+  assert.deepEqual(byRole.envelope.to, [office]);
+  assert.deepEqual(both.envelope.to, [office], "both tokens are one office, delivered once");
+  assert.deepEqual(byToken.local, [office]);
+  assert.equal(slotCount(), 3);
+  // The lead's own persona is a separate mailbox: naming it explicitly is personal mail, not office mail.
+  const personal = n.send({ from: "worker", to: ["lead", "agentmbx-lead"], subject: "both", body: "personal too", project: projA });
+  assert.deepEqual(personal.envelope.to, [office, "agentmbx-lead"]);
+  assert.equal(n.inbox("agentmbx-lead").length, 1);
   assert.equal(n.inbox("lead").length, 0, "an agent named lead is not the token");
   assert.equal(n.inbox("pretend").length, 0, "a role label of lead is not the designated lead");
 
@@ -59,12 +70,12 @@ test("lead and role:lead reach only the designated agent, as that agent's addres
   assert.deepEqual(fan.envelope.to, ["role:reviewer"]);
   assert.deepEqual(fan.local, ["reviewer"]);
   assert.equal(n.inbox("pretend").length, 0);
-  assert.equal(n.inbox("agentmbx-lead").length, 3);
+  assert.equal(slotCount(), 4);
 
   const owned = await n.sendAsOwner({ from: "owner", to: ["lead"], subject: "from owner", body: "five", project: projA }, async (payload) => ({ sig: signData(owner.privateKey, payload) }));
   assert.equal(owned.envelope.from, "owner@alpha");
-  assert.deepEqual(owned.envelope.to, ["agentmbx-lead"]);
-  assert.equal(n.inbox("agentmbx-lead").some((m) => m.subject === "from owner"), true);
+  assert.deepEqual(owned.envelope.to, [office]);
+  assert.equal(slotCount(), 5);
   assert.equal(projectLeadLine(projectLeadView(n, projA)), `lead: agentmbx-lead@alpha until ${rec.exp}`);
 });
 
@@ -95,9 +106,8 @@ test("a send without a project field uses the sender's newest project", (t) => {
   lead("agentmbx-lead", projA);
   noteProject(n.store, "worker", projA, true);
   const sent = n.send({ from: "worker", to: ["role:lead"], subject: "remembered", body: "b" });
-  assert.deepEqual(sent.envelope.to, ["agentmbx-lead"]);
+  assert.deepEqual(sent.envelope.to, [slotFor(resolveProject(projA).key)]);
   assert.equal(sent.envelope.meta.project, undefined, "the fallback does not invent a project stamp");
-  assert.equal(n.inbox("agentmbx-lead").length, 1);
 });
 
 test("a remote lead is a paired address, and an unpaired one is refused", (t) => {
@@ -128,25 +138,26 @@ test("T491: lead mail with no live holder queues as queued-no-holder, warns the 
   const byRole = n.send({ from: "worker", to: ["role:lead"], kind: "request", needs_reply: true, subject: "pick one", body: "a or b", project: projA });
   const plain = n.send({ from: "worker", to: ["agentmbx-lead"], subject: "fyi", body: "no lead token" });
 
-  const stateOf = (r: ReturnType<MbxNode["send"]>) =>
-    recipientReceipts(n, r.envelope.id, r.targets).find((x) => x.address === "agentmbx-lead@alpha")!.state;
-  assert.equal(stateOf(alert), "queued-no-holder", "lead mail to an unheld lead mailbox is queued-no-holder");
-  assert.equal(stateOf(byRole), "queued-no-holder", "role:lead mail to an unheld lead mailbox is queued-no-holder");
-  assert.equal(stateOf(plain), "offline", "a plainly addressed unheld agent keeps the offline state");
+  // T594: the tokens deliver to the project office; with no live lead it is queued-no-holder there.
+  const office = slotFor(resolveProject(projA).key);
+  const stateOf = (r: ReturnType<MbxNode["send"]>, address: string) =>
+    recipientReceipts(n, r.envelope.id, r.targets).find((x) => x.address === address)!.state;
+  assert.equal(stateOf(alert, `${office}@alpha`), "queued-no-holder", "lead mail to an office whose lead is unheld is queued-no-holder");
+  assert.equal(stateOf(byRole, `${office}@alpha`), "queued-no-holder", "role:lead mail to an office whose lead is unheld is queued-no-holder");
+  assert.equal(stateOf(plain, "agentmbx-lead@alpha"), "offline", "a plainly addressed unheld agent keeps the offline state");
 
   const warnings = offlineWarnings(recipientReceipts(n, alert.envelope.id, alert.targets));
-  assert.ok(warnings.some((w) => w.includes("agentmbx-lead@alpha")), "the sender-facing warning names the lead recipient");
+  assert.ok(warnings.some((w) => w.includes(office)), "the sender-facing warning names the office recipient");
 
   const notes: string[] = [];
   const notify = (subtitle: string, body: string) => notes.push(`${subtitle} — ${body}`);
   const escalated = escalateUnheldMail(n, Date.now(), notify);
   assert.deepEqual(escalated.map((e) => `${e.mailbox}:${e.id}`).sort(),
-    [`agentmbx-lead:${alert.envelope.id}`, `agentmbx-lead:${byRole.envelope.id}`].sort(),
-    "alert and needs_reply copies to the unheld lead mailbox are escalated");
-  assert.ok(n.store.get(`escalated:${alert.envelope.id}:agentmbx-lead`), "an exactly-once kv marker is written");
+    [`${office}:${alert.envelope.id}`, `${office}:${byRole.envelope.id}`].sort(),
+    "alert and needs_reply copies to the office with an unheld lead are escalated");
+  assert.ok(n.store.get(`escalated:${alert.envelope.id}:${office}`), "an exactly-once kv marker is written");
   assert.equal(n.store.get(`escalated:${plain.envelope.id}:agentmbx-lead`), undefined, "mail with no urgency is not escalated");
   assert.equal(notes.length, 2, "the owner gets one desktop notice per escalated copy");
-  assert.ok(notes.every((x) => x.includes("agentmbx-lead")), "each notice names the unheld mailbox");
 
   assert.deepEqual(escalateUnheldMail(n, Date.now(), notify), [], "a second pass escalates nothing new");
   assert.equal(notes.length, 2, "exactly one notice per copy");

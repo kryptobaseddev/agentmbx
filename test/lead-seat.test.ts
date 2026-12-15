@@ -78,7 +78,7 @@ test("T592 AC2: every mode uses the same catalog; modes differ only in approval 
   const w = world(t);
   const decisions = new Map<string, string>();
   for (const m of ["strict", "balanced", "yolo"] as const) {
-    const mode: EffectiveMode = { mode: m, source: "global", authorized: true, id: ulid(), gen: 1, scope: GLOBAL_SCOPE, fault: null };
+    const mode: EffectiveMode = { mode: m, source: "global", authorized: true, id: ulid(), gen: 1, scope: GLOBAL_SCOPE, fault: null, order: [] };
     const allowed = LEAD_CONTROL_CATALOG.filter((c) => modeDecision(mode, c).approval === "mode");
     // The catalog is the same list; a mode either delegates all of it (balanced, yolo) or none of it (strict).
     assert.deepEqual(allowed, m === "strict" ? [] : [...LEAD_CONTROL_CATALOG]);
