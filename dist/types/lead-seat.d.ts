@@ -140,12 +140,18 @@ export declare function currentHead(node: MbxNode, project: string, key: string,
 export declare function leaseLive(store: Store, agent: string, now?: number): boolean;
 /** ADR-100 2.5 lease states. */
 export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
+/** What a stale verdict rests on. lease-lost: the lead's lease here was released or aged out (real staleness, replaceable under
+ *  the mode). unknown: the lead is on another host and its liveness is not visible here. unverified: the head failed verification.
+ *  Only lease-lost permits automatic replacement; the other two stay with the owner (or T593/T594 cross-host liveness). */
+export type StaleEvidence = "lease-lost" | "unknown" | "unverified";
 export interface LeadState {
     project: string;
     key: string;
     epoch: number;
     state: LeadSeatState;
     reason: string | null;
+    /** Set only when state is stale. */
+    evidence: StaleEvidence | null;
     head: {
         kind: SeatKind | "legacy";
         id: string;
@@ -161,6 +167,7 @@ export declare function leadState(node: MbxNode, project: string, now?: Date): L
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
 export declare function leadStateBrief(node: MbxNode, project: string | undefined): {
     state: LeadSeatState;
+    evidence: StaleEvidence | null;
     epoch: number;
     mode: LeadMode;
     mode_source: EffectiveMode["source"];
@@ -169,7 +176,8 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
 /**
  * Appoint `agent` as lead of `project` automatically, under the owner-signed mode: the primitive S4 succession calls.
  * One home transaction: the project's home must be this host, the candidate must hold a live lease here, the seat must be at
- * `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale (lead.replace-stale), and the effective mode must
+ * `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence (lead.replace-stale; a
+ * head that is only unseen from here or failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
  */

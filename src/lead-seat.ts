@@ -250,8 +250,14 @@ export function leaseLive(store: Store, agent: string, now = Date.now()): boolea
 
 /** ADR-100 2.5 lease states. */
 export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
+/** What a stale verdict rests on. lease-lost: the lead's lease here was released or aged out (real staleness, replaceable under
+ *  the mode). unknown: the lead is on another host and its liveness is not visible here. unverified: the head failed verification.
+ *  Only lease-lost permits automatic replacement; the other two stay with the owner (or T593/T594 cross-host liveness). */
+export type StaleEvidence = "lease-lost" | "unknown" | "unverified";
 export interface LeadState {
   project: string; key: string; epoch: number; state: LeadSeatState; reason: string | null;
+  /** Set only when state is stale. */
+  evidence: StaleEvidence | null;
   head: { kind: SeatKind | "legacy"; id: string; agent: string; host: string; exp: string; authority: "owner" | "mode" } | null;
   mode: EffectiveMode;
 }
@@ -261,28 +267,31 @@ export function leadState(node: MbxNode, project: string, now = new Date()): Lea
   const key = resolveProject(project).key;
   const h = currentHead(node, project, key, now), mode = effectiveMode(node, key);
   const base = { project, key, epoch: h?.epoch ?? 0, mode };
-  if (!h) return { ...base, state: "none", reason: "no lead was ever designated", head: null };
-  if (!h.record) return { ...base, state: "stale", reason: `the head at epoch ${h.epoch} failed verification; it still holds the seat until the owner replaces it`, head: null };
+  if (!h) return { ...base, state: "none", reason: "no lead was ever designated", evidence: null, head: null };
+  const unverified = { ...base, state: "stale" as const, reason: `the head at epoch ${h.epoch} failed verification; it still holds the seat until the owner replaces it`, evidence: "unverified" as const };
+  if (!h.record) return { ...unverified, head: null };
   const r = h.record;
   const head = { kind: h.kind, id: r.id, agent: r.agent, host: r.host, exp: r.exp, authority: r.v === 2 ? "mode" as const : "owner" as const };
-  if (h.validity !== "active") return { ...base, state: h.validity === "unverified" ? "stale" : h.validity, reason: h.validity === "expired" ? `expired ${r.exp}` : h.validity === "revoked" ? "revoked by the owner" : null, head };
-  if (r.host !== node.host) return { ...base, state: "stale", reason: `the lead is on ${r.host}; its lease is not visible from ${node.host}`, head };
+  if (h.validity === "unverified") return { ...unverified, head };
+  if (h.validity !== "active") return { ...base, state: h.validity, reason: h.validity === "expired" ? `expired ${r.exp}` : "revoked by the owner", evidence: null, head };
+  if (r.host !== node.host) return { ...base, state: "stale", reason: `the lead is on ${r.host}; its lease is not visible from ${node.host}`, evidence: "unknown", head };
   return leaseLive(node.store, r.agent, now.getTime())
-    ? { ...base, state: "live", reason: null, head }
-    : { ...base, state: "stale", reason: `${r.agent} holds no live identity lease (released or heartbeat past its idle TTL)`, head };
+    ? { ...base, state: "live", reason: null, evidence: null, head }
+    : { ...base, state: "stale", reason: `${r.agent} holds no live identity lease (released or heartbeat past its idle TTL)`, evidence: "lease-lost", head };
 }
 
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
-export function leadStateBrief(node: MbxNode, project: string | undefined): { state: LeadSeatState; epoch: number; mode: LeadMode; mode_source: EffectiveMode["source"]; mode_signed: boolean } | null {
+export function leadStateBrief(node: MbxNode, project: string | undefined): { state: LeadSeatState; evidence: StaleEvidence | null; epoch: number; mode: LeadMode; mode_source: EffectiveMode["source"]; mode_signed: boolean } | null {
   if (!project) return null;
   const s = leadState(node, project);
-  return { state: s.state, epoch: s.epoch, mode: s.mode.mode, mode_source: s.mode.source, mode_signed: s.mode.authorized };
+  return { state: s.state, evidence: s.evidence, epoch: s.epoch, mode: s.mode.mode, mode_source: s.mode.source, mode_signed: s.mode.authorized };
 }
 
 /**
  * Appoint `agent` as lead of `project` automatically, under the owner-signed mode: the primitive S4 succession calls.
  * One home transaction: the project's home must be this host, the candidate must hold a live lease here, the seat must be at
- * `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale (lead.replace-stale), and the effective mode must
+ * `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence (lead.replace-stale; a
+ * head that is only unseen from here or failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
  */
@@ -298,6 +307,9 @@ export function appointLead(node: MbxNode, o: { project: string; agent: string; 
     const state = leadState(node, o.project, now);
     if (state.epoch !== o.expectedEpoch) fail("LEAD_EPOCH_STALE", `the lead seat of ${key} is at epoch ${state.epoch}, not ${o.expectedEpoch}`);
     if (state.state === "live") fail("LEAD_SEAT_HELD", `${state.head!.agent}@${state.head!.host} holds the lead seat live at epoch ${state.epoch}`);
+    // D049/D050: succession replaces a stale lead, never one that is merely unseen from here or a verification fault.
+    if (state.evidence === "unknown") fail("LEAD_SEAT_UNKNOWN", `the lead's liveness is unknown here (${state.reason}); only the owner (lead set) can replace it`);
+    if (state.evidence === "unverified") fail("LEAD_SEAT_FAULT", `${state.reason}; only the owner (lead set) can replace it`);
     const control = state.state === "stale" ? "lead.replace-stale" : "lead.fill-vacancy";
     const decision = modeDecision(state.mode, control);
     if (decision.approval !== "mode") fail("LEAD_MODE_DENIED", `${control} needs the owner's approval: ${decision.reason}`);

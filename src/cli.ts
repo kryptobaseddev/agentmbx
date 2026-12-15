@@ -1509,7 +1509,7 @@ async function lead(node: MbxNode, pos: string[], str: (k: string) => string | u
   const csv = (x: string | undefined) => x?.split(",").map((p) => p.trim()).filter(Boolean);
   const dir = str("project") ?? (Array.isArray(o.project) ? (o.project as string[])[0] : undefined); // --project is a multiple option
   const project = dir ? (projectOf(resolve(dir)) ?? die(`${dir} is the home folder or /, not a project`)) : undefined;
-  const stateLine = (s: LeadState) => `${s.state}${s.reason ? ` (${s.reason})` : ""} at epoch ${s.epoch}${s.head ? `, head ${s.head.agent}@${s.head.host} (${s.head.authority === "mode" ? "appointed under the mode" : "owner-signed"}, id ${s.head.id})` : ""}; mode ${s.mode.mode} (${s.mode.source}${s.mode.authorized ? `, generation ${s.mode.gen}` : ", not signed: nothing is automatic"})`;
+  const stateLine = (s: LeadState) => `${s.state}${s.evidence ? ` [${s.evidence}]` : ""}${s.reason ? ` (${s.reason})` : ""} at epoch ${s.epoch}${s.head ? `, head ${s.head.agent}@${s.head.host} (${s.head.authority === "mode" ? "appointed under the mode" : "owner-signed"}, id ${s.head.id})` : ""}; mode ${s.mode.mode} (${s.mode.source}${s.mode.authorized ? `, generation ${s.mode.gen}` : ", not signed: nothing is automatic"})`;
   if (sub === "state") {
     // T592: the queryable lead state (ADR-100 2.5): live, stale, expired, revoked or none, with the seat epoch and the effective mode.
     const s = leadState(node, project ?? projectOf(process.cwd()) ?? die("lead state needs --project <dir> (or run it inside a project)"));

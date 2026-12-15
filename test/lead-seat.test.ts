@@ -104,14 +104,14 @@ test("T592 AC3: an automatic appointment attests the signed mode that allowed it
   assert.equal(activeLead(w.n, w.project)?.id, a.id);
   const s = leadState(w.n, w.project);
   assert.deepEqual([s.state, s.epoch, s.head?.authority, s.head?.agent], ["live", 1, "mode", "first-lead"]);
-  assert.deepEqual(leadStateBrief(w.n, w.project), { state: "live", epoch: 1, mode: "balanced", mode_source: "global", mode_signed: true });
+  assert.deepEqual(leadStateBrief(w.n, w.project), { state: "live", evidence: null, epoch: 1, mode: "balanced", mode_source: "global", mode_signed: true });
   const audit = w.n.store.db.prepare("SELECT detail FROM audit WHERE event='lead.appointed'").get() as { detail: string };
   assert.equal(JSON.parse(audit.detail).mode.id, m.id);
   // A live head is not taken over; lease loss makes it stale, and the same catalog then allows a fresh appointment.
   w.live("second-lead");
   assert.throws(() => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1 }), code("LEAD_SEAT_HELD"));
   w.n.store.db.prepare("UPDATE identity_leases SET released_at=? WHERE name='first-lead'").run(Date.now());
-  assert.equal(leadState(w.n, w.project).state, "stale");
+  assert.deepEqual(((s) => [s.state, s.evidence])(leadState(w.n, w.project)), ["stale", "lease-lost"]);
   const next = appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1 });
   assert.deepEqual([next.appointment.epoch, next.appointment.control], [2, "lead.replace-stale"]);
 });
@@ -160,7 +160,10 @@ test("T592 AC4: invalid signatures never set a mode, appoint a lead or shadow a 
   const forged = { ...appointment, id: ulid(), agent: "worker", epoch: 3, prev: 2 };
   localLeadSeat(w.n.store).compareAndSwap(w.project, 2, { kind: "appointment", ref: forged.id, record: JSON.stringify(forged), sig: w.sign(forged, w.stranger.privateKey) });
   assert.equal(activeLead(w.n, w.project), null);
-  assert.equal(leadState(w.n, w.project).state, "stale", "unverified is never vacant");
+  assert.deepEqual(((s) => [s.state, s.evidence])(leadState(w.n, w.project)), ["stale", "unverified"], "unverified is never vacant");
+  w.live("worker");
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "worker", expectedEpoch: 3 }), code("LEAD_SEAT_FAULT"), "a fault is not succession");
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 3);
   // A tampered newest mode record is a fault, never a fallback to the older generation.
   w.mode("yolo");
   w.n.store.db.prepare("UPDATE lead_modes SET record=replace(record,'\"yolo\"','\"strict\"') WHERE gen=2").run();
@@ -168,6 +171,33 @@ test("T592 AC4: invalid signatures never set a mode, appoint a lead or shadow a 
   assert.deepEqual([e.mode, e.authorized], ["balanced", false]);
   assert.match(e.fault!, /failed verification/);
   void m;
+});
+
+for (const m of ["balanced", "yolo"] as const) test(`T592 AC3: under ${m}, a lead on another host is unseen, not stale, and is never replaced automatically`, t => {
+  const w = world(t);
+  w.mode(m);
+  const rec = makeLead({ project: w.project, agent: "first-lead", host: "elsewhere", ownerPub: w.owner.publicKey });
+  storeLead(w.n, rec, w.sign(rec));
+  const s = leadState(w.n, w.project);
+  assert.deepEqual([s.state, s.evidence, s.epoch, s.head?.host], ["stale", "unknown", 1, "elsewhere"]);
+  assert.equal(leadStateBrief(w.n, w.project)?.evidence, "unknown");
+  w.live("second-lead");
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1 }), code("LEAD_SEAT_UNKNOWN"));
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 0 }), code("LEAD_EPOCH_STALE"), "the epoch CAS still applies first");
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 1, "nothing was written");
+  assert.equal(activeLead(w.n, w.project)?.id, rec.id);
+});
+
+test("T592 AC3: a local head whose lease was lost is replaceable at the expected epoch only", t => {
+  const w = world(t);
+  w.mode("balanced");
+  const rec = w.lead("first-lead"); // owner-signed, never claimed a lease here: lease-lost
+  assert.deepEqual(((s) => [s.state, s.evidence, s.epoch])(leadState(w.n, w.project)), ["stale", "lease-lost", 1]);
+  w.live("second-lead");
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 0 }), code("LEAD_EPOCH_STALE"));
+  const { appointment } = appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1 });
+  assert.deepEqual([appointment.epoch, appointment.control], [2, "lead.replace-stale"]);
+  assert.notEqual(activeLead(w.n, w.project)?.id, rec.id);
 });
 
 test("T592 AC4: a replayed older owner lead record is kept as history but cannot take the seat", t => {
@@ -236,6 +266,7 @@ test("T592: lead state and lead mode show are queryable from the CLI", t => {
   const state = JSON.parse(s.stdout);
   assert.deepEqual([state.epoch, state.head.agent, state.head.authority, state.mode.mode], [1, "first-lead", "mode", "yolo"]);
   assert.ok(["live", "stale"].includes(state.state), "a CLI process sees the lease from the database");
+  assert.ok(Object.hasOwn(state, "evidence"));
   assert.doesNotMatch(s.stdout, /"sig"|privateKey/);
   const m = run("mode", "show", "--project", w.project);
   assert.equal(m.status, 0, m.stderr);

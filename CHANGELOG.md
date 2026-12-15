@@ -10,7 +10,7 @@
   - **Lead seat.** Who leads is kept in a per-project seat. Every head change appends a row at the next epoch, and a writer holding an older epoch is refused.
   - **Pluggable seat.** The seat sits behind a `LeadSeat` interface. It is local now; the Nexus lease can replace it for linked projects without a protocol change.
   - **Automatic appointments.** An automatic appointment is a v2 record attested by the home host's key. It names the signed mode that allowed it and carries no owner signature and no grants.
-  - **Lead state.** `agentmbx lead state [--json]`, `lead show` and `mbx_whoami` (`lead_state`) report live, stale, expired, revoked or none, with the epoch and the effective mode.
+  - **Lead state.** `agentmbx lead state [--json]`, `lead show` and `mbx_whoami` (`lead_state`) report live, stale, expired, revoked or none, with the epoch and the effective mode. A stale state names its evidence: `lease-lost`, `unknown` (lead on another host) or `unverified`. Only `lease-lost` can be replaced automatically.
   - **Legacy records.** Signed v1 lead records are unchanged and still lead a project that has no seat yet (epoch 0).
   - **Rollback.** An older runtime can no longer write lead records behind the seat.
   - Succession, heartbeat liveness and inbox tooling are later slices (T593 to T598). Policy: docs/POLICY.md.

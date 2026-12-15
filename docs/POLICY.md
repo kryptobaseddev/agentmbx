@@ -203,6 +203,7 @@ The **autonomy mode** decides who approves lead lifecycle actions. The owner sig
   | balanced | the signed mode | a digest |
   | yolo | the signed mode | the audit log |
 
+- **Mode changes look forward.** A mode governs future actions only. Switching to strict does not void an appointment already made under balanced or yolo; the owner ends it with `lead revoke`.
 - **Protected in every mode.** Owner keys, credentials, policy grants, other projects and deletion are outside the catalog in every mode and keep their own owner signature.
 
 An **automatic appointment** (`appointLead`, called by succession in later slices) is a v2 `lead-appointment` record. Its home host attests it with the host key, and it names the signed mode record and generation that allowed it. It is never an owner signature and never carries one. It is refused unless all of these hold:
@@ -210,7 +211,7 @@ An **automatic appointment** (`appointLead`, called by succession in later slice
 - the project's home is this host;
 - the candidate holds a live identity lease here;
 - the seat is still at the expected epoch;
-- the head is vacant (none, expired or revoked) or stale;
+- the head is vacant (none, expired or revoked), or stale because its lease here was lost (evidence `lease-lost`). A lead on another host whose liveness is not visible here (`unknown`, refused with `LEAD_SEAT_UNKNOWN`) or a head that failed verification (`unverified`, `LEAD_SEAT_FAULT`) is never replaced automatically: only the owner's `lead set` replaces it until T593/T594 bring cross-host liveness;
 - the effective mode is a verified balanced or yolo record.
 
 An appointed lead carries no grants and never inherits an earlier record's. The owner revokes it with `lead revoke` like any lead. That revocation is appended to the seat at the next epoch.
@@ -218,7 +219,7 @@ An appointed lead carries no grants and never inherits an earlier record's. The 
 **Lead state.** `agentmbx lead state [--project <dir>] [--json]` and the `lead_state` field of `mbx_whoami` report the ADR-100 lease states:
 
 - `live`: a valid head whose identity lease here is unreleased with a fresh heartbeat;
-- `stale`: valid, but the lease is not live here, or the head failed verification (never treated as vacant);
+- `stale`, with `evidence` naming what the verdict rests on: `lease-lost` (its lease here was released or aged out), `unknown` (the lead is on another host) or `unverified` (the head failed verification; never treated as vacant);
 - `expired` or `revoked`;
 - `none`: never designated.
 
