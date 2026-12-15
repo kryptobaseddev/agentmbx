@@ -81,6 +81,7 @@ export declare function mbxProcessInventory(home: string, inspect?: typeof inspe
 /** Read-only: PID 1, missing records and unavailable evidence never prove an orphan. RSS from ps is KiB. */
 export declare function mcpOrphanCensus(home: string, inspect?: typeof inspectLeaseProcesses): McpOrphanCensus;
 export declare function mcpOrphanCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
+    id: "mcp-orphans";
     level: "ok" | "warn";
     label: string;
     fix?: string;

@@ -83,8 +83,10 @@ export type Authority = {
     grant?: undefined;
     session_sig?: undefined;
 };
+/** The wire envelope version this build signs and accepts (`v` of every envelope). */
+export declare const ENVELOPE_VERSION = 3;
 export interface Envelope {
-    v: 3;
+    v: typeof ENVELOPE_VERSION;
     id: string;
     ts: string;
     from: string;

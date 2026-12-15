@@ -19,7 +19,7 @@ import { tolerateBusy } from "./daemon-guard.js";
 import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.js";
 import { SqliteRelayStore } from "./relay-store.js";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
-import { daemonReadiness, doctor, failed, formatChecks, looksBusy, processChecks, storeBusyChecks } from "./doctor.js";
+import { configuredHost, daemonReadiness, doctor, doctorExitCode, doctorJson, failed, formatChecks, listenerPid, looksBusy, processChecks, storeBusyChecks, versionJson } from "./doctor.js";
 import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatus, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
@@ -89,7 +89,7 @@ Start here
   agentmbx codex-hooks enroll --manifest <file> --sha256 <digest>   enroll four reviewed AgentMBX hooks
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
                   init this host, install the daemon, wire every detected agent CLI (MCP + hooks + skill), create the owner key
-  agentmbx doctor [--fix] [--processes]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix)
+  agentmbx doctor [--fix] [--processes] [--json]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix); --json prints agentmbx.doctor/v1 (read-only; exit 0 ok, 2 warn, 1 fail)
   agentmbx doctor wake <recipient> [--from <sender>[@host]] [--json]   why mail from that sender would or would not wake the recipient (read-only)
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
@@ -206,7 +206,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx audit [--since 24h] [--json]      what agents did on peer requests, YOLO approvals, policy and owner changes
 
 Install
-  agentmbx version [--check]                    version, install kind (sea|npm|dev); --check asks the release server
+  agentmbx version [--check] [--json]           version, install kind (sea|npm|dev); --check asks the release server; --json prints agentmbx.version/v1 (install, daemon, harness setup, other installs; read-only)
   agentmbx update [--check] [--yes]             verify the signed release manifest and replace this binary (npm/dev: prints the command)
 
 Agent integration
@@ -491,6 +491,20 @@ async function run(argv) {
     if (cmd === "mcp")
         return runMcp();
     if (cmd === "version" || cmd === "--version" || cmd === "-v") {
+        if (o.json) { // T804 agentmbx.version/v1: read-only, never starts the daemon
+            if (o.check)
+                die("version --json does not combine with --check");
+            const home = defaultHome(), seen = await observeDiagnosticDaemon(home);
+            let port = null;
+            try {
+                port = Number(JSON.parse(readFileSync(join(home, "config.json"), "utf8")).port) || null;
+            }
+            catch { /* not initialized */ }
+            // running == reachable: both mean an AgentMBX daemon for this host answered /v1/status just now. No pid file is read.
+            const reachable = seen.state === "observed";
+            return console.log(JSON.stringify(versionJson(setupCtx(), home, { running: reachable, reachable, version: seen.observation?.version ?? null,
+                pid: reachable && port ? listenerPid(port) : null }), null, 2));
+        }
         console.log(`agentmbx ${version()} (${installKind()}, node ${process.versions.node}, ${process.platform}-${process.arch})`);
         if (o.check)
             process.exitCode = await updateCommand({ check: true });
@@ -520,11 +534,21 @@ async function run(argv) {
                 wn.close();
             }
         }
+        // T803 agentmbx.doctor/v1: one JSON object on stdout; exit 0 ok/info, 1 any fail, 2 worst is warn. Read-only.
+        const report = (checks) => {
+            if (!o.json)
+                return console.log(formatChecks(checks));
+            const doc = doctorJson(checks, configuredHost(defaultHome()));
+            console.log(JSON.stringify(doc, null, 2));
+            process.exitCode = doctorExitCode(doc.status);
+        };
         if (o.processes) {
             if (o.fix)
                 return die("doctor --processes is read-only; omit --fix");
-            return console.log(formatChecks(processChecks(defaultHome())));
+            return report(processChecks(defaultHome()));
         }
+        if (o.fix && o.json)
+            return die("doctor --json is read-only; omit --fix");
         if (o.fix) { // S2: retire phantom mailboxes (the only automatic repair doctor offers; it deletes nothing)
             const fixNode = new MbxNode();
             try {
@@ -545,8 +569,8 @@ async function run(argv) {
                 throw error;
             checks = [...done, ...storeBusyChecks(defaultHome(), error)]; // keep every check that finished before the lock appeared
         }
-        console.log(formatChecks(checks));
-        if (failed(checks))
+        report(checks);
+        if (!o.json && failed(checks))
             process.exitCode = 1;
         return;
     }

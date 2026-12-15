@@ -93,8 +93,10 @@ export interface Grant {
 /** Either a master session acting under an owner grant, or the owner signing one message directly (passphrase on a TTY). */
 export type Authority = { grant: Grant; session_sig: string; owner_sig?: undefined; owner_fp?: undefined } | { owner_sig: string; owner_fp: string; grant?: undefined; session_sig?: undefined };
 
+/** The wire envelope version this build signs and accepts (`v` of every envelope). */
+export const ENVELOPE_VERSION = 3;
 export interface Envelope {
-  v: 3; id: string; ts: string; from: string; to: string[]; thread: string; reply_to: string | null;
+  v: typeof ENVELOPE_VERSION; id: string; ts: string; from: string; to: string[]; thread: string; reply_to: string | null;
   kind: Kind; subject: string; body: string; needs_reply: boolean; refs: string[]; meta: Meta;
   authority: Authority | null; enc: EncBody | null;
   sig?: { alg: "ed25519"; host: string; key: string; value: string };
@@ -146,7 +148,7 @@ export function buildEnvelope(d: Draft, now = new Date()): Envelope {
   if (d.metadata !== undefined) { const bad = checkMetadata(d.metadata); if (bad) throw new Error(bad); }
   const id = ulid(now.getTime());
   return {
-    v: 3, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
+    v: ENVELOPE_VERSION, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
     kind: d.kind ?? "message", subject: fitSubject(d.subject).subject, body: d.body, needs_reply: d.needs_reply ?? false,
     refs: d.refs ?? [], meta: { ...parseMeta(d.body), ...(d.unverifiedSender ? { sender_verification: "unverified" as const } : {}), ...(d.origin === "external" ? { origin: "external" as const, external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" as const : "declared" as const } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
     authority: null, enc: null, ...(d.metadata !== undefined ? { metadata: structuredClone(d.metadata) } : {}),
@@ -205,7 +207,7 @@ export function fitSubject(raw: string): { subject: string; truncated: boolean; 
 export function checkShape(x: unknown): string | null {
   const e = x as Envelope;
   if (!e || typeof e !== "object") return "not an object";
-  if (e.v !== 3) return "unsupported version";
+  if (e.v !== ENVELOPE_VERSION) return "unsupported version";
   if (typeof e.id !== "string" || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(e.id)) return "bad id";
   if (typeof e.from !== "string" || !e.from.includes("@")) return "bad from";
   if (e.from.length > MAX_FIELD) return `from over ${MAX_FIELD} characters`;

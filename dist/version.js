@@ -1,6 +1,6 @@
 // Version and install kind. The single-executable build (scripts/build-sea.mjs) injects the version as a
 // compile-time constant; unbundled (dev checkout or npm install) it is read from package.json next to src/ or dist/.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { isSea } from "node:sea";
 import { fileURLToPath } from "node:url";
 let cached;
@@ -27,4 +27,16 @@ export function installKind() {
     if (typeof __AGENTMBX_VERSION__ !== "undefined")
         return "sea";
     return import.meta.url.endsWith(".ts") ? "dev" : "npm";
+}
+/** The realpath of the running entry: the binary itself for a single-executable build, else bin/agentmbx.js. */
+export function entryPath() {
+    if (installKind() === "sea")
+        return process.execPath;
+    const entry = fileURLToPath(new URL("../bin/agentmbx.js", import.meta.url));
+    try {
+        return realpathSync(entry);
+    }
+    catch {
+        return entry;
+    }
 }

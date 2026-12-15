@@ -3,10 +3,16 @@ import { readDesktopPlugin } from "./kimi-desktop.ts";
 import { MbxNode } from "./node.ts";
 import { type CliId, type SetupCtx } from "./setup.ts";
 export type Level = "ok" | "fail" | "warn" | "info";
+/** `id` names the check family and never changes when the label wording does (doctor --json, agentmbx.doctor/v1).
+ *  A family that repeats per harness, session, mailbox or peer shares its id and names the instance in `subject`. */
 export interface Check {
+    id: string;
+    subject?: string;
     level: Level;
     label: string;
     fix?: string;
+    /** The exact argv of `fix`, set only where the fix is one runnable agentmbx command (never parsed from the prose). */
+    fixArgv?: string[];
 }
 /** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
 export declare const DOCTOR_STORE_WAIT_MS = 1500;
@@ -125,6 +131,86 @@ export declare function doctor(ctx: SetupCtx, mbxHome: string, opts?: {
     into?: Check[];
 }): Promise<Check[]>;
 export declare const failed: (checks: Check[]) => boolean;
+/** agentmbx.doctor/v1 (T803, ADR-100 2.1): the machine contract of `doctor --json`, stable across 0.5.x. Fields are only
+ *  ever added. `status` is the worst severity; info counts as ok. Exit code: 0 ok, 1 any fail, 2 worst is warn. */
+export declare const DOCTOR_SCHEMA = "agentmbx.doctor/v1";
+export type DoctorStatus = "ok" | "warn" | "fail";
+export declare const doctorStatus: (checks: Check[]) => DoctorStatus;
+export declare const doctorExitCode: (status: DoctorStatus) => number;
+export declare function doctorJson(checks: Check[], host: string | null): {
+    schema: string;
+    version: string;
+    host: string | null;
+    status: DoctorStatus;
+    checks: {
+        id: string;
+        subject?: string | undefined;
+        severity: Level;
+        label: string;
+        fix?: string | undefined;
+        fix_command?: string[] | undefined;
+    }[];
+};
+/** This host's mailbox name from config.json, without opening the store (a locked store must not hide it). */
+export declare function configuredHost(mbxHome: string): string | null;
+/** T804: per-harness setup state for `version --json`, from the same edits and checks doctor reports. Read-only. */
+export interface HarnessState {
+    detected: boolean;
+    mcp_registered: boolean;
+    hooks_installed: boolean;
+    current: boolean;
+}
+export declare function harnessStates(ctx: SetupCtx): Record<string, HarnessState>;
+/** T804: every other agentmbx install reachable on PATH or in a known global location (install.sh's ~/.local/bin,
+ *  npm's bin beside node, Homebrew and /usr/local), deduplicated, excluding this one. Nothing is executed. */
+export declare function otherInstalls(opts?: {
+    pathEnv?: string;
+    home?: string;
+    self?: string;
+    extraDirs?: string[];
+}): {
+    path: string;
+    version: string | null;
+}[];
+/** agentmbx.version/v1 (T804, ADR-100 2.2). Bounded and read-only: the daemon is observed over HTTP, never started. */
+export declare const VERSION_SCHEMA = "agentmbx.version/v1";
+export declare function versionJson(ctx: SetupCtx, mbxHome: string, daemon: {
+    running: boolean;
+    reachable: boolean;
+    version: string | null;
+    pid: number | null;
+}): {
+    schema: string;
+    version: string;
+    protocol: string;
+    install_kind: import("./version.ts").InstallKind;
+    bin: string;
+    node: string;
+    platform: string;
+    daemon: {
+        running: boolean;
+        reachable: boolean;
+        version: string | null;
+        pid: number | null;
+    };
+    store: {
+        path: string;
+        schema_version: number | null;
+    };
+    harnesses: Record<string, HarnessState>;
+    other_installs: {
+        path: string;
+        version: string | null;
+    }[];
+};
+/** The store's layout version (PRAGMA user_version), read-only and without opening an MbxNode: no migration, no daemon.
+ *  Null when the store does not exist, or stays locked past doctor's bounded store wait. */
+export declare function storeVersion(mbxHome: string): {
+    path: string;
+    schema_version: number | null;
+};
+/** The pid listening on the daemon port (lsof, bounded). Null when it cannot be told. */
+export declare function listenerPid(port: number): number | null;
 export declare function formatChecks(checks: Check[]): string;
 /** The first word of a POSIX shell command line, unquoted: setup writes paths with shJoin (single quotes, `'\\''` for a
  *  quote); a hand-written command may use double quotes or a bare word. Null when the word is unterminated. */

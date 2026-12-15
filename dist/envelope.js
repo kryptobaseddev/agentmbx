@@ -82,6 +82,8 @@ export function checkMetadata(x) {
 export const EXTERNAL_TAINT_MS = 3_600_000;
 /** Instants as `Date.prototype.toISOString` writes them (years 0000-9999). */
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+/** The wire envelope version this build signs and accepts (`v` of every envelope). */
+export const ENVELOPE_VERSION = 3;
 export function parseMeta(body) {
     const uniq = (xs) => [...new Set(xs)];
     const all = (re) => uniq([...body.matchAll(re)].map((m) => m[1]));
@@ -113,7 +115,7 @@ export function buildEnvelope(d, now = new Date()) {
     }
     const id = ulid(now.getTime());
     return {
-        v: 3, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
+        v: ENVELOPE_VERSION, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
         kind: d.kind ?? "message", subject: fitSubject(d.subject).subject, body: d.body, needs_reply: d.needs_reply ?? false,
         refs: d.refs ?? [], meta: { ...parseMeta(d.body), ...(d.unverifiedSender ? { sender_verification: "unverified" } : {}), ...(d.origin === "external" ? { origin: "external", external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" : "declared" } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
         authority: null, enc: null, ...(d.metadata !== undefined ? { metadata: structuredClone(d.metadata) } : {}),
@@ -169,7 +171,7 @@ export function checkShape(x) {
     const e = x;
     if (!e || typeof e !== "object")
         return "not an object";
-    if (e.v !== 3)
+    if (e.v !== ENVELOPE_VERSION)
         return "unsupported version";
     if (typeof e.id !== "string" || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(e.id))
         return "bad id";
