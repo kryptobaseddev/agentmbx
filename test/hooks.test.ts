@@ -113,7 +113,7 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} hooks re
   const { n, call, agent, sid, run, send } = await holder(t, cli);
   const id = send();
   const prompt = run("prompt"); assert.equal(prompt.status, 0, prompt.stderr);
-  assert.match(prompt.stdout, /1 unread for .*: mbx_inbox/); assert.doesNotMatch(prompt.stdout, /PRIVATE SUBJECT|SECRET BODY|unrelated/);
+  assert.match(prompt.stdout, /1 unread/); assert.doesNotMatch(prompt.stdout, /PRIVATE SUBJECT|SECRET BODY|unrelated/);
   const rows = n.sessionsFor(agent); assert.equal(rows.length, 1); assert.equal(rows[0].session_id, sid); assert.ok(rows[0].session_key);
   assert.equal(n.inbox(agent)[0].state, "delivered");
   const startup = run("session-start"); assert.equal(startup.status, 0, startup.stderr);
@@ -387,16 +387,16 @@ test("lean notices: a wake prompt adds no second notice, and the policy recap is
   const { n, agent, run, send } = await holder(t, "claude");
   send();
   const first = run("prompt", "real-hook-session", "claude", {}, { prompt: "please continue" });
-  assert.match(first.stdout, /1 unread for .*: mbx_inbox\. Policies \(separate grants; each message.s mbx_read header applies\): autonomous/);
+  assert.match(first.stdout, /1 unread · policies \(separate grants; mbx_read header decides\): autonomous/);
   const second = run("prompt", "real-hook-session", "claude", {}, { prompt: "and now?" });
   assert.equal(second.stdout, "", "the same unread id is not named on the next prompt");
   const wake = run("prompt", "real-hook-session", "claude", {}, { prompt: `[mbx] 1 new message(s) for ${agent} from sender@alpha [local] (ids X). mbx_read, reply, ack.` });
-  assert.doesNotMatch(wake.stdout, /unread for/, "the wake prompt is the notice");
+  assert.doesNotMatch(wake.stdout, /\[mbx\] \d+ unread/, "the wake prompt is the notice");
   const afterWake = run("prompt", "real-hook-session", "claude", {}, { prompt: "still the same mail" });
   assert.equal(afterWake.stdout, "", "a wake prompt records the unread ids, so the next prompt does not repeat them");
   send();
   const third = run("prompt", "real-hook-session", "claude", {}, { prompt: "new mail" });
-  assert.match(third.stdout, /2 unread for .*: mbx_inbox\./);
+  assert.match(third.stdout, /2 unread/);
   assert.doesNotMatch(third.stdout, /Policies/, "recap only once per session");
   void n;
 });

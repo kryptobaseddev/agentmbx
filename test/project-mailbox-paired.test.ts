@@ -388,7 +388,7 @@ test("T493 S3: the lead's watcher wakes on project mail with a no-body hint that
   const req = sendLeased(n, { from: "boss", to: ["agentmbx"], subject: "please review", body: "secret project body", kind: "request", project } as never).envelope;
   assert.deepEqual((await dispatchWakes(n)).filter((r) => r.agent === "agentmbx-lead" || r.agent === slot), [], "the daemon dispatcher leaves slot rows alone and defers to the live watcher");
   assert.equal(await lead.exited, 0);
-  assert.match(lead.out(), /^\[mbx\] 1 new message\(s\) for agentmbx-lead in the project mailbox agentmbx from boss@alpha/);
+  assert.match(lead.out(), /^\[mbx\] 1 new: \S+ boss@alpha \S+ \(project agentmbx\)/);
   assert.ok(lead.out().includes(req.id) && !lead.out().includes("secret project body") && !lead.out().includes(status.id), "ids of wanted mail only, never bodies");
   assert.match(lead.out(), /mbx_ack project=agentmbx/);
   assert.equal(lead.out().includes(slot), false, "the reserved slot name is not shown");
@@ -405,7 +405,7 @@ test("T493 S3: a muted lead is not woken by project mail, and mail to the projec
   assert.deepEqual(stored(n, req.id), [{ agent: slot, state: "delivered" }]);
   muteWakes(n, "agentmbx-lead", null);
   assert.equal(await lead.exited, 0, "and unmuted, the same mail wakes it");
-  assert.match(lead.out(), /in the project mailbox agentmbx/);
+  assert.match(lead.out(), /\(project agentmbx\)/);
 });
 
 test("T493 S3: a recent wake of the lead batches project mail into the same window, so one lead is not woken twice", async (t) => {
@@ -423,7 +423,7 @@ test("T493 S3: a Claude lead's own MCP server pushes project mail through its se
   assert.ok(await until(() => pushed.length >= 2, 15_000), "the hint reaches the session socket");
   assert.deepEqual(pushed[0], { type: "auth", token: "tok" });
   const hint = pushed[1]!.message.content as string;
-  assert.match(hint, /^\[mbx\] 1 new message\(s\) for agentmbx-lead in the project mailbox agentmbx from boss@alpha/);
+  assert.match(hint, /^\[mbx\] 1 new: \S+ boss@alpha \S+ \(project agentmbx\)/);
   assert.ok(hint.includes(req.id) && !hint.includes("secret project body") && !hint.includes(slot), "ids only: no body and no reserved slot name");
   assert.ok(await until(() => stored(n, req.id)[0]?.state === "notified"), "the project copy is marked notified");
   assert.ok(n.store.db.prepare("SELECT 1 FROM audit WHERE event='wake.attempt' AND detail LIKE '%agentmbx-lead%' AND detail LIKE '%session socket%'").get());

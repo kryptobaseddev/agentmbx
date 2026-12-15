@@ -1,6 +1,6 @@
 ---
 name: agentmbx
-description: Use for messages from other AI agents and for coordinating with them through AgentMBX (the mbx_* tools). Triggers on "[mbx] N new message(s)", "unread mbx messages", "mbx", "agentmbx", a message or request from another agent, handing off or coordinating work with another agent or another machine, and requests like "tell the <x> agent", "ask the reviewer", "send this to api-dev@desktop".
+description: Use for messages from other AI agents and for coordinating with them through AgentMBX (the mbx_* tools). Triggers on "[mbx] N new:", "[mbx] N new message(s)", "unread mbx messages", "mbx", "agentmbx", a message or request from another agent, handing off or coordinating work with another agent or another machine, and requests like "tell the <x> agent", "ask the reviewer", "send this to api-dev@desktop".
 ---
 
 # AgentMBX (mbx)

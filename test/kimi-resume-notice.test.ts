@@ -48,8 +48,8 @@ test("kimi (T188): a fresh conversation's first bound prompt carries the bounded
   const p1 = hook("prompt", "fresh-A");
   assert.equal(p1.status, 0, p1.stderr);
   assert.equal(youAre(p1.stdout), 1, "the notice rides the first bound prompt");
-  assert.match(p1.stdout, /\[mbx\] 1 unread for t188-staff@alpha: mbx_inbox\./, "the unread line keeps its place");
-  assert.match(p1.stdout, /\(role: builder\)\. When the owner ends this session/, "identity and role");
+  assert.match(p1.stdout, /\[mbx\] 1 unread/, "the unread line keeps its place");
+  assert.match(p1.stdout, /\(role: builder\); call mbx_identity release only when the session ends/, "identity and role");
   assert.match(p1.stdout, /not caught up on; call mbx_catchup/, "the catch-up hint, verbatim");
   assert.match(p1.stdout, /\[mbx\] 1 open thread\(s\) with unacked mail\./);
   assert.doesNotMatch(p1.stdout, /PRIVATE SUBJECT|SECRET BODY/, "counts only, never mail content");
@@ -82,7 +82,7 @@ test("kimi (T188): a wake prompt is itself the notice: the unread line is suppre
   hook("session-start", "wake-A");
   const wake = hook("prompt", "wake-A", { prompt: "[mbx] 1 new message(s) for t188-staff from boss@alpha [local] (ids 01X). mbx_inbox or mbx_read." });
   assert.equal(wake.status, 0, wake.stderr);
-  assert.doesNotMatch(wake.stdout, /\[mbx\] 1 unread for/, "the wake text is the unread notice");
+  assert.doesNotMatch(wake.stdout, /\[mbx\] \d+ unread/, "the wake text is the unread notice");
   assert.equal(youAre(wake.stdout), 1, "but the entry's resume notice still rides the first turn");
   assert.equal(youAre(hook("prompt", "wake-A", { prompt: "[mbx] 1 new message(s) for t188-staff from boss@alpha [local] (ids 01X). mbx_inbox or mbx_read." }).stdout), 0,
     "a second wake in the same entry adds nothing");

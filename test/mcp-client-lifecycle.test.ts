@@ -142,7 +142,9 @@ test("proxy death preserves a reparented generation's live client pipe, and EOF 
   assert.equal(p.exitCode, null);
   p.kill("SIGTERM");
   await until(() => p.exitCode !== null, "proxy SIGTERM exit");
-  await until(() => procTable(0).get(child)?.ppid === 1, "generation reparented to PID 1");
+  // Linux reparents an orphan to PID 1, or to the nearest ancestor subreaper when the container set one
+  // (this box reparents to its supervisor, not PID 1). Either way the dead proxy is no longer the parent.
+  await until(() => { const ppid = procTable(0).get(child)?.ppid; return ppid !== undefined && ppid !== p.pid; }, "generation reparented away from the dead proxy");
   writer.write("ping\n");
   await until(() => output().includes(`pong ${child}\n`), `reparented generation serves: ${errors()}`);
   writer.end();

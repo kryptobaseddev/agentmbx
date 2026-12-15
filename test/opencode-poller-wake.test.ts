@@ -47,7 +47,7 @@ test("T659: an evicted MCP with a live standalone poller is woken, with ids only
   const dispatched = dispatchWakes(n);
   const text = await poll;
   assert.ok(text, "the poller received the wake");
-  assert.match(text, /\[mbx\] 1 new message\(s\) for worker/);
+  assert.match(text, /\[mbx\] 1 new: /);
   assert.ok(text.includes(sent.envelope.id), "the wake names the ids");
   assert.equal(text.includes("private body"), false, "a wake never carries message content");
   assert.equal(completeOpencodeWake(SESSION, "msg_plugin"), true); // the real plugin's receipt

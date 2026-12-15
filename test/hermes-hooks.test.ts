@@ -393,14 +393,14 @@ test("hermes hooks: on_session_start binds the real session id silently; the sam
   assert.equal(p1.status, 0, p1.stderr); assert.equal(p1.stderr, "");
   assert.equal(p1.stdout.trim().split("\n").length, 1, "one JSON object on one line");
   const c1 = ctx(p1.stdout);
-  assert.match(c1, /^\[mbx\] 1 unread for worker@alpha: mbx_inbox\./); assert.match(c1, /Policies \(separate grants/);
+  assert.match(c1, /^\[mbx\] 1 unread/); assert.match(c1, /policies \(separate grants; mbx_read header decides\): /);
   assert.ok(c1.includes(HERMES_WATCHER_INSTRUCTION), "the watcher instruction rides in the first prompt of the session");
   assert.doesNotMatch(c1, /PRIVATE SUBJECT|SECRET BODY/, "no mail content, only counts");
   const second = hook("prompt", "hermes-sess-A", { user_message: "and now?", platform: "tui" });
   assert.equal(second.stdout, "", "the same unread id is not named again, and the watcher stays inside its window");
   sendLeased(n, { from: "boss", to: [agent], subject: "next", body: "b", kind: "request" });
   const c3 = ctx(hook("prompt", "hermes-sess-A", { user_message: "new mail", platform: "tui" }).stdout);
-  assert.match(c3, /\[mbx\] 2 unread for worker@alpha: mbx_inbox\./);
+  assert.match(c3, /\[mbx\] 2 unread/);
   assert.doesNotMatch(c3, /Policies/);
   assert.ok(!c3.includes(HERMES_WATCHER_INSTRUCTION));
 });
@@ -424,7 +424,7 @@ test("hermes hooks: a Hermes watcher wake is not announced twice and is not a hu
   n.store.set(`watcher:${agent}`, JSON.stringify({ pid: process.pid, at: Date.now() }));
   const wake = `[IMPORTANT: Background process proc_1 completed normally (exit code 0).\nOutput:\n[mbx] 1 new message(s) for ${agent} from boss@alpha [local] (ids ${mail}). mbx_inbox or mbx_read, reply, ack.\n[mbx-watch] After handling the mail, start this watcher again in the background.\n]`;
   const r = hook("prompt", "s1", { user_message: wake, platform: "tui" });
-  assert.doesNotMatch(ctx(r.stdout), /unread for/, "the wake text is itself the notice");
+  assert.doesNotMatch(ctx(r.stdout), /\[mbx\] \d+ unread/, "the wake text is itself the notice");
   assert.match(ctx(r.stdout), /^\[mbx\] You are worker@alpha/, "T189: only the entry's resume notice rides the first turn");
   assert.equal(hook("prompt", "s1", { user_message: wake, platform: "tui" }).stdout, "", "a second wake in the same entry adds nothing");
   assert.equal(n.store.get(`human-prompt:${agent}`), undefined, "and it did not reset the relay chain as if the owner typed");
@@ -559,7 +559,7 @@ test("hermes hooks: mail arriving mid-turn is injected on the next pre_llm_call 
   sendLeased(n, { from: "boss", to: [agent], subject: "mid-turn", body: "b", kind: "request" });
   const mid = hook("prompt", "hermes-sess-midturn", { user_message: "tool result, keep going", platform: "tui" });
   assert.equal(mid.status, 0, mid.stderr);
-  assert.match(ctx(mid.stdout), /\[mbx\] 1 unread for worker@alpha: mbx_inbox\./, "mid-turn mail surfaces on the next pre_llm_call, in the same turn");
+  assert.match(ctx(mid.stdout), /\[mbx\] 1 unread/, "mid-turn mail surfaces on the next pre_llm_call, in the same turn");
   assert.doesNotMatch(ctx(mid.stdout), /mid-turn/, "counts only, never mail content");
 });
 
@@ -578,9 +578,9 @@ test("hermes hooks (T189): a fresh conversation's first bound turn carries the b
   hook("session-start", "fresh-A", { platform: "tui" });
   const before = state();
   const c1 = ctx(hook("prompt", "fresh-A", { user_message: "hi", is_first_turn: true, platform: "tui" }).stdout);
-  assert.match(c1, /^\[mbx\] 1 unread for worker@alpha: mbx_inbox\./m, "the unread line keeps its place");
+  assert.match(c1, /^\[mbx\] 1 unread/m, "the unread line keeps its place");
   assert.equal(youAre(c1), 1);
-  assert.match(c1, /\[mbx\] You are worker@alpha \(role: [^)]*\)\. When the owner ends this session/, "identity and role");
+  assert.match(c1, /\[mbx\] You are worker@alpha \(role: [^)]*\); call mbx_identity release only when the session ends/, "identity and role");
   assert.match(c1, /\[mbx\] worker has 1 message\(s\) since \S+ not caught up on; call mbx_catchup/, "the catch-up hint, verbatim");
   assert.match(c1, /\[mbx\] 1 open thread\(s\) with unacked mail\./);
   assert.doesNotMatch(c1, /PRIVATE SUBJECT|SECRET BODY/, "counts only, never mail content");

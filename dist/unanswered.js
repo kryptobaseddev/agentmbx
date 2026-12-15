@@ -40,7 +40,7 @@ export function unansweredReminder(node, agent, session, now = Date.now()) {
     if (Number.isFinite(last) && now - last < REMIND_AFTER_MS)
         return null;
     node.store.set(key, iso(now));
-    return `[mbx] ${due.length} work message(s) you read have no reply or ack: ${idList(due, 5)}. Answer each with mbx_reply, or mbx_ack with did="<what you did, or why not>".`;
+    return `[mbx] ${due.length} unanswered: ${idList(due, 5)} (mbx_reply, or mbx_ack did="...")`;
 }
 /** The project lead to alert about `agent`: the active lead of its latest project, on this host, and not `agent` itself. */
 export function leadToAlert(node, agent, now = Date.now()) {

@@ -21,7 +21,7 @@ import { completeOpencodeWake, listOpencodeWakeWaiters, resetOpencodeWakeQueue, 
 import { version } from "../src/version.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
-const NOTICE = "[mbx] 7 unread for worker@alpha: mbx_inbox before continuing.";
+const NOTICE = "[mbx] 7 unread.";
 type Note = { sessionID: string; id: string; text: string; resume: boolean; delivery: string };
 type Spawn = (bin: string[], args: string[], input: string, cb: (out: string) => void) => void;
 const g = globalThis as { __mbxSpawn?: Spawn; __mbxWakePort?: string | null };
@@ -143,7 +143,7 @@ test("AC3: a wake admitted while the session's turn runs is recorded queued-behi
   const row = node.store.db.prepare("SELECT * FROM messages WHERE id=?").get(m.id) as never;
   assert.equal(deliveryReceipts(node, row)[0].wake, undefined, "nothing claimed before a wake");
   const dispatched = dispatchWakes(node);
-  assert.match((await offered) ?? "", /new message/);
+  assert.match((await offered) ?? "", /\[mbx\] 1 new: /);
   assert.equal(completeOpencodeWake("ses_disp", "msg_disp", "2026-10-14T20:35:01.000Z"), true);
   const [out] = await dispatched;
   assert.equal(out?.result.ok, true, JSON.stringify(out));

@@ -90,7 +90,7 @@ test("grok stop continues an ending turn and ignores a session-end stop", () => 
     assert.equal(ending.status, 0, ending.stderr);
     const parsed = JSON.parse(ending.stdout) as { decision?: string; reason?: string };
     assert.equal(parsed.decision, "block");
-    assert.match(parsed.reason ?? "", /new message\(s\) for worker/);
+    assert.match(parsed.reason ?? "", /\[mbx\] 1 new: /);
     // T435: with no watcher, the next ending Stop asks for one. stopHookActive must not block again.
     const again = hook(home, "stop", { reason: "end_turn" });
     assert.equal(again.status, 0, again.stderr);
@@ -110,7 +110,7 @@ test("grok stop continues an ending turn and ignores a session-end stop", () => 
     assert.equal(later.status, 0, later.stderr);
     const continued = JSON.parse(later.stdout) as { decision?: string; reason?: string };
     assert.equal(continued.decision, "block", "shutdown must not consume the mail a later end_turn continues");
-    assert.match(continued.reason ?? "", /new message\(s\) for worker/);
+    assert.match(continued.reason ?? "", /\[mbx\] 1 new: /);
   } finally { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 

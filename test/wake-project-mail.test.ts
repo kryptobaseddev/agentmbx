@@ -78,7 +78,7 @@ test("T557 AC1/AC2: project mail wakes the current lead's own session and no oth
   assert.equal(f.woke("lead-sess").length, 1);
   for (const other of ["worker-sess", "decoy-sess", "foreign-sess"]) assert.equal(f.woke(other).length, 0, `${other} was not woken`);
   const hint = f.calls()[0]!.join(" ");
-  assert.match(hint, /1 new message\(s\) for agentmbx-lead in the project mailbox agentmbx from boss@alpha/);
+  assert.match(hint, /\[mbx\] 1 new: \S+ boss@alpha \S+ \(project agentmbx\)/);
   assert.ok(hint.includes(req.id), "ids");
   assert.equal(hint.includes("secret project body"), false, "never the body");
   assert.equal(hint.includes(SLOT), false, "never the reserved slot name");
@@ -148,7 +148,7 @@ test("T557: a lead with personal and project mail is woken once, with one hint t
   const out = await dispatchWakes(f.n);
   assert.equal(out.length, 1); assert.equal(f.calls().length, 1, "one wake for both");
   const hint = f.calls()[0]!.join(" ");
-  assert.match(hint, /new message\(s\) for agentmbx-lead from boss@alpha/); assert.match(hint, /in the project mailbox agentmbx/);
+  assert.match(hint, /\[mbx\] \d+ new: \S+ boss@alpha/); assert.match(hint, /\(project agentmbx\)/);
   assert.ok(hint.includes(personal.id) && hint.includes(project.id));
   assert.equal(f.rowOf(personal.id, "agentmbx-lead")?.state, "notified"); assert.equal(f.rowOf(project.id, SLOT)?.state, "notified");
 });
