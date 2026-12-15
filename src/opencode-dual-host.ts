@@ -23,8 +23,9 @@ export function findOpencodeDualHosts(node: MbxNode, host: (pid: number | null) 
   });
 }
 
-export function opencodeDualHostChecks(node: MbxNode, host?: (pid: number | null) => OpencodeHost): Array<{ level: "warn"; label: string; fix: string }> {
+export function opencodeDualHostChecks(node: MbxNode, host?: (pid: number | null) => OpencodeHost): Array<{ id: "opencode-dual-host"; subject: string; level: "warn"; label: string; fix: string }> {
   return findOpencodeDualHosts(node, host).map(x => ({
+    id: "opencode-dual-host" as const, subject: x.session_id,
     level: "warn" as const,
     label: `opencode: session ${x.session_id} (${x.agent}) is bound to the ${x.bound.host} serve pid ${x.bound.pid} but its control endpoint was published by the ${x.published.host} serve pid ${x.published.pid}; two OpenCode processes have this session loaded`,
     fix: "keep the session open in one OpenCode process only (close it in the other client); do not stop a serve based on this check alone",

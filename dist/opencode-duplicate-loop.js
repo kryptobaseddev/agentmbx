@@ -143,8 +143,9 @@ export function auditOpencodeDuplicateLoops(node, opts = {}) {
 export function opencodeDuplicateLoopChecks(node, opts = {}) {
     if (!boundSessions(node).length)
         return [];
-    return [{ level: "info", label: `opencode: overlap check covers the last hour and up to ${TURN_CAP} candidate messages per session; older overlaps are historical, not evidence of a current duplicate loop` },
+    return [{ id: "opencode-duplicate-loop-scope", level: "info", label: `opencode: overlap check covers the last hour and up to ${TURN_CAP} candidate messages per session; older overlaps are historical, not evidence of a current duplicate loop` },
         ...findOpencodeDuplicateLoops(node, opts).map((loop) => ({
+            id: "opencode-duplicate-loop", subject: loop.session_id,
             level: "warn",
             label: `opencode: overlapping assistant messages began within the last hour on bound session ${loop.session_id} (${loop.pairs} pair${loop.pairs === 1 ? "" : "s"} observed${loop.snapshots ? ", with snapshots" : ""})`,
             fix: "inspect the session's recent execution for possible concurrent loops; timestamps do not identify writer processes. Do not stop a serve based on this check alone",

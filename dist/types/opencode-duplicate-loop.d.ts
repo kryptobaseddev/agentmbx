@@ -29,6 +29,8 @@ export declare function opencodeDuplicateLoopChecks(node: MbxNode, opts?: {
     dbPath?: string;
     now?: number;
 }): Array<{
+    id: string;
+    subject?: string;
     level: "warn" | "info";
     label: string;
     fix?: string;

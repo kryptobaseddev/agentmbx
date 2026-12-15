@@ -175,7 +175,7 @@ subcommands are listed here even when the release's abbreviated help omits them.
 
 | Group | Published commands and important options |
 |---|---|
-| Install | `setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--no-owner] [--host <name>] [--policy ask\|collaborate\|autonomous\|yolo] [--uninstall]`; `doctor [--fix]`, `doctor --processes` (read-only; excludes `--fix`); `version [--check]`; `update [--check] [--yes]` |
+| Install | `setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--no-owner] [--host <name>] [--policy ask\|collaborate\|autonomous\|yolo] [--uninstall]`; `doctor [--fix] [--json]`, `doctor --processes [--json]` (read-only; excludes `--fix`); `version [--check] [--json]`; `update [--check] [--yes]` |
 | Mail | `send --as <held-name> --to <targets> --subject <text> [-m <body> \| --body-file <file> \| stdin] [--reply-to <id>] [--kind <kind>] [--needs-reply] [--origin agent\|external] [--ref <path>]`; `inbox [--all] [--json] [--needs-reply] [--from <agent>]`; `read <id>`; `ack <id>… \| --all \| --thread <id> [--note <text>] [--did <action>]`; `thread <id>`; `search <words>` |
 | History | `replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000] [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]`; limits are 1–200 messages, 2048–262144 bytes, and 1–2000 scanned positions |
 | Identity | `whoami [--as <held-name>] [--role <role>] [--description <text>]`; `identity list [--project <dir>] [--all] [--json]`; `identity claim [name]`, `identity release`, and `identity takeover <name> --force` require `--cli <provider> --session <id>` and accept `--wait-ms 0..10000`; `identity result <request-id> [--json]`; `identity prune [--days 7] [--apply]`; `identity bindings [--apply]`; `identity forward <from> <to>`; `identity migrate-basename --project <dir> [--apply] [--json]`; `identity export\|import <file> [--force]` |
@@ -261,6 +261,74 @@ four current levels, including YOLO. D045 accepts a change to refuse it for YOLO
 and have doctor report existing nonexpiring YOLO without revoking records;
 implementation T639 is pending. Finite policy defaults and maxima remain distinct
 from that current `exp:null` behavior. See [POLICY.md](POLICY.md#3-the-policy-record).
+
+### Machine contracts: `doctor --json` and `version --json` (T803, T804)
+
+Both are read-only and print exactly one JSON object on stdout (diagnostics go to
+stderr). Each document names its schema; within a schema fields are only added,
+never renamed or removed, and both schemas stay stable across 0.5.x. cleo reads
+them (`cleo doctor`, install adoption; ADR-100 sections 2.1 and 2.2).
+
+**`agentmbx doctor --json`: `agentmbx.doctor/v1`**
+
+```json
+{ "schema": "agentmbx.doctor/v1", "version": "0.5.67", "host": "macbook", "status": "warn",
+  "checks": [ { "id": "harness-mcp", "subject": "claude", "severity": "ok", "label": "claude: MCP server wired (~/.claude.json)" },
+              { "id": "skill", "severity": "warn", "label": "skill not installed (~/.agents/skills/agentmbx)", "fix": "agentmbx setup --only skill" } ] }
+```
+
+- `version`: this install's version. `host`: the mailbox host name from `config.json`, `null` before `agentmbx setup`.
+- `status`: the worst check severity, `fail` > `warn` > `ok` (`info` counts as `ok`).
+- `checks[].id`: stable kebab-case id of the check family. It does not change when a label is reworded. A family that
+  repeats per harness, session, mailbox, peer or host shares its id and names the instance in `subject`; `(id, subject)`
+  is unique within one document. Read the id, never the label.
+- `checks[].severity`: `ok`, `info`, `warn` or `fail`. `label`: human text, free to change. `fix`: the command or step
+  that repairs it, omitted when there is none.
+- Exit code: `0` healthy (only `ok`/`info`), `1` any `fail`, `2` worst is `warn`. Text mode (no `--json`) is unchanged:
+  exit 1 on a fail, else 0.
+- A locked store still yields a valid document: `store-busy` (`fail`) and its probes replace the checks that need the
+  store. `--fix` with `--json` is refused as a usage error (exit 2 with nothing on stdout, so read `status` from the
+  document: an exit without one is an error, not a warning). `doctor --processes --json` uses the same schema.
+
+Check ids: `agentmbx-version`, `mcp-orphans`, `mcp-startup-errors`, `node-version`, `launcher`, `legacy-mbx-shim`,
+`host-initialized`, `daemon`, `store-busy`, `store-files`, `load-average`, `store-busy-processes`, `store-busy-hooks`,
+`store-busy-open-files`, `hook-skips`; per harness (`subject` = cli): `harness-detect`, `harness-mcp`, `harness-hooks`,
+`harness-sidebar`, `hook-interpreter-drift`, `statusline`, `mcp-startup-timeout`, `mcp-command`, `session-readiness`;
+`claude-plugin`, `codex-hooks`, `hermes-hooks`, `grok-no-push`, `grok-watcher`, `grok-mcp-command`, `opencode-service`,
+`opencode-eviction`, `opencode-duplicate-loop-scope`, `opencode-duplicate-loop`, `opencode-dual-host`,
+`opencode-plugin-wiring`, `opencode-plugin-runtime`, `opencode-plugin-session`, `opencode-plugin-runtime-bounded`,
+`opencode-resume-surface`, `kimi-server-hooks`, `kimi-hook-evidence`, `kimi-desktop-plugin`, `yolo-policy-no-expiry`,
+`skill`, `skill-link`, `owner-key`, `relay-depth-suppressed`, `conversation-loop`, `connector-skew`,
+`connector-skew-unbound`, `connector-skew-more`, `connector-skew-unknown`, `opencode-plugin-skew`,
+`opencode-plugin-skew-more`, `stranded-mail`, `stranded-mail-more`, `device-expiry`, `pending-identity`, `stale-rows`,
+`identity-claim-churn`, `foreign-session-provider`, `identity-prune`, `stale-project-bindings`, `project-key`, `peers`,
+`peer`, `peer-roster`, `peer-heal`, `pairing-pending`, `codex-notice-withdrawal`, `relay`, `relay-grant`,
+`relay-key-mismatch`, `relay-state`, `relay-enc-ad`, `relay-v1-stale`, `relay-enc-rejected`, `relay-awaiting-receipt`,
+`relay-repush`, `relay-expired`, `relay-rejected`, `relay-unconfirmed`, `relay-rotation`, `relay-quarantine`;
+`doctor --processes`: `process-inventory`, `process`. New checks add ids; an existing id keeps its meaning.
+
+**`agentmbx version --json`: `agentmbx.version/v1`**
+
+```json
+{ "schema": "agentmbx.version/v1", "version": "0.5.67", "install_kind": "npm",
+  "bin": "/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js", "node": "24.11.0", "platform": "darwin-arm64",
+  "daemon": { "running": true, "version": "0.5.67", "pid": 4242 },
+  "harnesses": { "claude": { "detected": true, "mcp_registered": true, "hooks_installed": true, "current": true } },
+  "other_installs": [ { "path": "/Users/me/.local/bin/agentmbx", "version": null } ] }
+```
+
+- `install_kind`: `sea` (single binary, install.sh), `npm` (global npm install), `dev` (git checkout).
+  `bin`: the realpath of the running entry (the binary itself for `sea`).
+- `daemon`: observed on its loopback `/v1/status`, never started. `running` is true only when an AgentMBX daemon for
+  this host answers; `version` is what it reports; `pid` is the listener's pid when `lsof` can tell, else `null`.
+- `harnesses`: one entry per supported harness (`claude`, `codex`, `opencode`, `kimi`, `hermes`, `grok`, `agy`).
+  `detected`: the harness is installed. `mcp_registered` / `hooks_installed`: the wiring doctor reports as wired.
+  `current`: everything setup writes is in place for this install (wiring, the MCP command's package version, the hook
+  interpreter, and for Claude the loaded plugin cache version).
+- `other_installs`: every other `agentmbx` reachable on `PATH` or in a known global location (`~/.local/bin`, npm's bin
+  beside node, `/usr/local/bin`, `/opt/homebrew/bin`), deduplicated by the install it runs, never this one. `version` is
+  read from an npm/dev install's `package.json`; it is `null` for a binary or a shim, which is never executed.
+- `--json` with `--check` is refused. Exit 0.
 
 ## MCP tools
 

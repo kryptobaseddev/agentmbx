@@ -267,15 +267,15 @@ export function claudePluginStep(home: string, mode: "install" | "uninstall", dr
   return { action: mode === "install" ? "added" : "removed", path, note: CLAUDE_PLUGIN_ID };
 }
 
-export interface PluginCheck { level: "ok" | "warn" | "info"; label: string; fix?: string }
+export interface PluginCheck { id: "claude-plugin"; level: "ok" | "warn" | "info"; label: string; fix?: string }
 
 export function claudePluginChecks(home: string, opts: { useClis: boolean; runCli?: CliRunner; which: (c: string) => string | null }, root = packageRoot()): PluginCheck[] {
   const state = classifyClaudePlugin(home, root);
   const fix = "agentmbx setup --only claude";
-  if (state.kind === "foreign") return [{ level: "info", label: "claude: plugin marketplace is not ours and was left alone" }];
-  if (state.kind === "absent" && !shipsClaudePlugin(root)) return [{ level: "info", label: `claude: plugin not installed (${NOT_SHIPPED})` }];
-  if (state.kind === "absent" || state.kind === "partial") return [{ level: "warn", label: "claude: plugin not installed", fix }];
-  if (state.kind === "stale") return [{ level: "warn", label: "claude: plugin marketplace points at another agentmbx install", fix }];
+  if (state.kind === "foreign") return [{ id: "claude-plugin", level: "info", label: "claude: plugin marketplace is not ours and was left alone" }];
+  if (state.kind === "absent" && !shipsClaudePlugin(root)) return [{ id: "claude-plugin", level: "info", label: `claude: plugin not installed (${NOT_SHIPPED})` }];
+  if (state.kind === "absent" || state.kind === "partial") return [{ id: "claude-plugin", level: "warn", label: "claude: plugin not installed", fix }];
+  if (state.kind === "stale") return [{ id: "claude-plugin", level: "warn", label: "claude: plugin marketplace points at another agentmbx install", fix }];
   const dir = pluginDir(root);
   const hooks = existsSync(join(dir, "hooks", "hooks.json")) && existsSync(join(dir, "hooks", "register.js"));
   let pluginVersion = "";
@@ -292,8 +292,8 @@ export function claudePluginChecks(home: string, opts: { useClis: boolean; runCl
   }
   const installed = installedClaudePluginVersion(home);
   if (installed !== version())
-    return [{ level: "warn", label: `claude: loaded plugin is ${installed ?? "unknown"}, agentmbx is ${version()}`, fix }];
+    return [{ id: "claude-plugin", level: "warn", label: `claude: loaded plugin is ${installed ?? "unknown"}, agentmbx is ${version()}`, fix }];
   if (!hooks || !versionOk || (validated && !validateOk))
-    return [{ level: "warn", label: "claude: plugin installed but it does not load", fix }];
-  return [{ level: "ok", label: validated ? "claude: plugin installed and loads (agentmbx@agentmbx)" : "claude: plugin installed (agentmbx@agentmbx)" }];
+    return [{ id: "claude-plugin", level: "warn", label: "claude: plugin installed but it does not load", fix }];
+  return [{ id: "claude-plugin", level: "ok", label: validated ? "claude: plugin installed and loads (agentmbx@agentmbx)" : "claude: plugin installed (agentmbx@agentmbx)" }];
 }

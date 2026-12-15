@@ -23,6 +23,7 @@ export function findOpencodeDualHosts(node, host = opencodeHostClassifier()) {
 }
 export function opencodeDualHostChecks(node, host) {
     return findOpencodeDualHosts(node, host).map(x => ({
+        id: "opencode-dual-host", subject: x.session_id,
         level: "warn",
         label: `opencode: session ${x.session_id} (${x.agent}) is bound to the ${x.bound.host} serve pid ${x.bound.pid} but its control endpoint was published by the ${x.published.host} serve pid ${x.published.pid}; two OpenCode processes have this session loaded`,
         fix: "keep the session open in one OpenCode process only (close it in the other client); do not stop a serve based on this check alone",

@@ -390,8 +390,9 @@ export function mcpOrphanCensus(home, inspect = inspectLeaseProcesses) {
 export function mcpOrphanCheck(home, inspect = inspectLeaseProcesses) {
     const c = mcpOrphanCensus(home, inspect);
     if (c.unavailable)
-        return { level: "warn", label: "MCP orphan census unavailable (process inventory unreadable); nothing killed" };
+        return { id: "mcp-orphans", level: "warn", label: "MCP orphan census unavailable (process inventory unreadable); nothing killed" };
     return {
+        id: "mcp-orphans",
         level: c.orphans || c.unknown ? "warn" : "ok",
         label: `orphan MCP processes: ${c.orphans} (${(c.orphanRssBytes / 1024 ** 2).toFixed(1)} MiB RSS${c.unknownMemory ? ` + ${c.unknownMemory} unknown memory reading(s)` : ""}); ${c.unknown} unknown of ${c.total}; nothing killed`,
         ...(c.orphans || c.unknown ? { fix: "reconnect affected harness MCP connections; legacy or unreadable lifecycle records remain unknown" } : {}),

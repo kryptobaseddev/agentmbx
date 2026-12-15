@@ -16,14 +16,14 @@ import { expiringDevices, storedPolicies, policySummary } from "./policy.js";
 import { opencodeService } from "./wake.js";
 import { opencodeHostClassifier } from "./opencode-provider.js";
 import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.js";
-import { version } from "./version.js";
-import { activeLauncher, readLauncherTarget } from "./launcher.js";
+import { entryPath, installKind, version } from "./version.js";
+import { activeLauncher, launcherPath, readLauncherTarget } from "./launcher.js";
 import { GROK_NO_PUSH, MbxNode, RETRY_HOURS, staleMcpKvCensus } from "./node.js";
 import { isStoreBusy, withStoreBusyTimeout } from "./store.js";
 import { spawnSync } from "node:child_process";
 import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.js";
-import { claudePluginChecks } from "./claude-plugin.js";
+import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.js";
 import { currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
 import { mailboxLiveness } from "./receipts.js";
 import { liveWatcher } from "./wake.js";
@@ -49,7 +49,7 @@ export const looksBusy = (error) => isStoreBusy(error) || BUSY_TEXT.test(String(
  * Reads nothing from the database (it is what is locked); every probe is bounded and best effort.
  */
 export function storeBusyChecks(home, error) {
-    const out = [{ level: "fail", label: `store busy: ${join(home, "mbx.db")} is locked by another process${error ? ` (${error.message})` : ""}; the checks that need the store were skipped`,
+    const out = [{ id: "store-busy", level: "fail", label: `store busy: ${join(home, "mbx.db")} is locked by another process${error ? ` (${error.message})` : ""}; the checks that need the store were skipped`,
             fix: "retry in a few seconds. If it persists: look for a stuck holder below, then restart the sessions that use it" }];
     const size = (f) => { try {
         return statSync(f).size;
@@ -58,9 +58,9 @@ export function storeBusyChecks(home, error) {
         return null;
     } };
     const mb = (n) => n === null ? "none" : `${(n / 1048576).toFixed(1)} MiB`;
-    out.push({ level: "info", label: `store files: mbx.db ${mb(size(join(home, "mbx.db")))}, mbx.db-wal ${mb(size(join(home, "mbx.db-wal")))} (a large WAL means a long reader or writer is blocking checkpoints)` });
+    out.push({ id: "store-files", level: "info", label: `store files: mbx.db ${mb(size(join(home, "mbx.db")))}, mbx.db-wal ${mb(size(join(home, "mbx.db-wal")))} (a large WAL means a long reader or writer is blocking checkpoints)` });
     try {
-        out.push({ level: "info", label: `load average ${loadavg().map(n => n.toFixed(1)).join(" ")}` });
+        out.push({ id: "load-average", level: "info", label: `load average ${loadavg().map(n => n.toFixed(1)).join(" ")}` });
     }
     catch { /* unavailable */ }
     try {
@@ -75,64 +75,64 @@ export function storeBusyChecks(home, error) {
                 oldest.set(m[3], `pid ${m[1]} up ${m[2]}`);
         }
         const total = [...counts.values()].reduce((a, b) => a + b, 0);
-        out.push({ level: total ? "info" : "warn", label: total ? `${total} other agentmbx process(es): ${[...counts].map(([k, v]) => `${v} ${k}`).join(", ")}` : "no other agentmbx process found by ps (the holder may be a non-agentmbx tool, e.g. sqlite3 or a backup)" });
+        out.push({ id: "store-busy-processes", level: total ? "info" : "warn", label: total ? `${total} other agentmbx process(es): ${[...counts].map(([k, v]) => `${v} ${k}`).join(", ")}` : "no other agentmbx process found by ps (the holder may be a non-agentmbx tool, e.g. sqlite3 or a backup)" });
         const hooks = counts.get("hook") ?? 0;
         if (hooks > 2)
-            out.push({ level: "warn", label: `${hooks} hook processes are running right now (oldest ${oldest.get("hook")}): hooks pile up when the store is held` });
+            out.push({ id: "store-busy-hooks", level: "warn", label: `${hooks} hook processes are running right now (oldest ${oldest.get("hook")}): hooks pile up when the store is held` });
     }
     catch {
-        out.push({ level: "info", label: "process listing unavailable" });
+        out.push({ id: "store-busy-processes", level: "info", label: "process listing unavailable" });
     }
     try {
         const l = spawnSync("lsof", ["-t", join(home, "mbx.db")], { encoding: "utf8", timeout: 2000 });
         const pids = (l.stdout ?? "").split("\n").filter(Boolean);
         if (!l.error && l.status !== null)
-            out.push({ level: "info", label: `${pids.length} process(es) have mbx.db open${pids.length ? ` (pids ${pids.slice(0, 12).join(", ")}${pids.length > 12 ? ", …" : ""})` : ""}` });
+            out.push({ id: "store-busy-open-files", level: "info", label: `${pids.length} process(es) have mbx.db open${pids.length ? ` (pids ${pids.slice(0, 12).join(", ")}${pids.length > 12 ? ", …" : ""})` : ""}` });
     }
     catch { /* no lsof */ }
     try {
         const log = readFileSync(join(home, "hook-skips.log"), "utf8").trim().split("\n");
-        out.push({ level: "info", label: `${log.length} skipped hook(s) logged in ${join(home, "hook-skips.log")}; last: ${log.at(-1)}` });
+        out.push({ id: "hook-skips", level: "info", label: `${log.length} skipped hook(s) logged in ${join(home, "hook-skips.log")}; last: ${log.at(-1)}` });
     }
     catch { /* none */ }
     return out;
 }
 export async function kimiDesktopPluginChecks(desktop = kimiDesktop(), readPlugin = readDesktopPlugin) {
     if (!desktop)
-        return [{ level: "info", label: "kimi desktop: app not running; plugin status unverified" }];
+        return [{ id: "kimi-desktop-plugin", level: "info", label: "kimi desktop: app not running; plugin status unverified" }];
     const fix = "run agentmbx setup --only kimi with Kimi.app open; confirm mbx_whoami in a new desktop conversation";
     try {
         const plugin = await readPlugin(desktop);
         if (!plugin)
-            return [{ level: "warn", label: "kimi desktop: AgentMBX plugin missing", fix }];
+            return [{ id: "kimi-desktop-plugin", level: "warn", label: "kimi desktop: AgentMBX plugin missing", fix }];
         if (!plugin.enabled || plugin.state !== "ok" || plugin.hasErrors || plugin.enabledMcpServerCount < 1 || plugin.hookCount < 3)
-            return [{ level: "warn", label: "kimi desktop: AgentMBX plugin disabled or incomplete", fix }];
+            return [{ id: "kimi-desktop-plugin", level: "warn", label: "kimi desktop: AgentMBX plugin disabled or incomplete", fix }];
         if (plugin.version !== version())
-            return [{ level: "warn", label: `kimi desktop: AgentMBX plugin ${plugin.version} differs from CLI ${version()}`, fix }];
-        return [{ level: "ok", label: `kimi desktop: AgentMBX plugin installed and current (${plugin.version}); conversation tools and hooks still need confirmation` }];
+            return [{ id: "kimi-desktop-plugin", level: "warn", label: `kimi desktop: AgentMBX plugin ${plugin.version} differs from CLI ${version()}`, fix }];
+        return [{ id: "kimi-desktop-plugin", level: "ok", label: `kimi desktop: AgentMBX plugin installed and current (${plugin.version}); conversation tools and hooks still need confirmation` }];
     }
     catch {
-        return [{ level: "warn", label: "kimi desktop: plugin inventory unavailable; installation unverified", fix }];
+        return [{ id: "kimi-desktop-plugin", level: "warn", label: "kimi desktop: plugin inventory unavailable; installation unverified", fix }];
     }
 }
 /** --processes observes only the process inventory; it never initializes or repairs the host. */
 export function processChecks(home) {
     const inventory = mbxProcessInventory(home);
     if (inventory.unavailable)
-        return [{ level: "warn", label: "MCP/watch process inventory unavailable; nothing changed" }];
-    return [{ level: "info", label: `${inventory.processes.length} agentmbx MCP/watch process(es); read-only` },
-        ...inventory.processes.map(p => ({ level: "info",
+        return [{ id: "process-inventory", level: "warn", label: "MCP/watch process inventory unavailable; nothing changed" }];
+    return [{ id: "process-inventory", level: "info", label: `${inventory.processes.length} agentmbx MCP/watch process(es); read-only` },
+        ...inventory.processes.map(p => ({ id: "process", subject: String(p.pid), level: "info",
             label: `${p.kind} pid=${p.pid} ppid=${p.ppid} start=${p.start ?? "unknown"} client=${p.client}${p.clientPid ? ` (pid=${p.clientPid})` : ""} RSS=${p.rssBytes === null ? "unknown" : `${(p.rssBytes / 1024 ** 2).toFixed(1)} MiB`}` }))];
 }
 /** Observational only: doctor must never notify, mark deliveries or consume wake reservations. */
 export function conversationLoopChecks(node, now = Date.now()) {
     try {
         const loops = detectConversationLoops(node, now);
-        return loops.length ? loops.map(loop => ({ level: "warn", label: conversationLoopLabel(loop), fix: "review the thread with agentmbx thread; delivery and wakes remain enabled" }))
-            : [{ level: "ok", label: "no rapid automated conversation loops detected" }];
+        return loops.length ? loops.map(loop => ({ id: "conversation-loop", subject: loop.thread, level: "warn", label: conversationLoopLabel(loop), fix: "review the thread with agentmbx thread; delivery and wakes remain enabled" }))
+            : [{ id: "conversation-loop", level: "ok", label: "no rapid automated conversation loops detected" }];
     }
     catch (error) {
-        return [{ level: "warn", label: `conversation loop reporting: ${error.message}` }];
+        return [{ id: "conversation-loop", level: "warn", label: `conversation loop reporting: ${error.message}` }];
     }
 }
 export const CLAIM_CHURN_LIMIT = 5;
@@ -155,7 +155,7 @@ export function foreignSessionProvider(node) {
             continue;
         const last = new Date(row.heartbeat_at).toISOString();
         out.push({
-            level: "warn",
+            id: "foreign-session-provider", subject: row.session_id, level: "warn",
             label: `${row.cli} session ${row.session_id} is leased by pid ${row.holder_pid} under provider ${providerLabel(row.holder_pid)} (last activity ${last}), while this session's control endpoint is pid ${claimant.mcp_pid} under provider ${providerLabel(claimant.mcp_pid)}`,
             fix: `agentmbx identity takeover --force ${row.name} --cli ${row.cli} --session ${row.session_id}`,
         });
@@ -175,7 +175,7 @@ export function identityClaimChurn(node, now = Date.now()) {
         }
         catch { /* malformed historical audit is not a claim */ }
     }
-    return [...counts].filter(([, count]) => count > CLAIM_CHURN_LIMIT).map(([name, count]) => ({ level: "warn",
+    return [...counts].filter(([, count]) => count > CLAIM_CHURN_LIMIT).map(([name, count]) => ({ id: "identity-claim-churn", subject: name, level: "warn",
         label: `${name}: identity claim/release churn (${count} claims in 10 minutes; limit ${CLAIM_CHURN_LIMIT}); reconnecting or competing MCP connectors may be fighting the lease`,
         fix: "update AgentMBX and reconnect with the harness MCP controls; same-session connectors co-use the lease. Never kill MBX MCPs, hand-spawn agentmbx mcp, or force-takeover your own live session; use exact-session diagnostics and the mailbox CLI --as instead" }));
 }
@@ -188,7 +188,7 @@ export function staleRowCheck(node) {
     const kv = staleMcpKvCensus(node.store);
     const total = leases.leases.length + kv.mcpProcesses.length + kv.identityControls.length;
     return {
-        level: total ? "warn" : "ok",
+        id: "stale-rows", level: total ? "warn" : "ok",
         label: `stale rows of dead processes: ${leases.leases.length} unreleased lease(s), ${kv.mcpProcesses.length} mcp-process, ${kv.identityControls.length} identity-control`,
         fix: total ? "the daemon sweeps these within 60s; a persistent count means the daemon is not running (agentmbx setup) or the process table is unreadable" : undefined,
     };
@@ -214,7 +214,7 @@ export async function daemonAnswers(port, timeoutMs = 1500) {
 /** Diagnostic identity comparison, not authentication or proof of message receipt. No pairing side effects. */
 export async function daemonReadiness(node, timeoutMs = 1500) {
     const address = `127.0.0.1:${node.config.port}`;
-    const unknown = (reason) => ({ state: "unverified", level: "warn", label: `daemon identity unverified on ${address}: ${reason}`,
+    const unknown = (reason) => ({ state: "unverified", id: "daemon", level: "warn", label: `daemon identity unverified on ${address}: ${reason}`,
         fix: "check the process listening on this port; an older AgentMBX daemon may need restarting after update" });
     let response;
     try {
@@ -223,7 +223,7 @@ export async function daemonReadiness(node, timeoutMs = 1500) {
     catch (error) {
         // Only a refused connection establishes an absent listener. Timeout/reset/abort is uncertain.
         const refused = error.cause?.code === "ECONNREFUSED";
-        return { state: refused ? "unreachable" : "unverified", level: "fail", label: `daemon not answering on ${address}`,
+        return { state: refused ? "unreachable" : "unverified", id: "daemon", level: "fail", label: `daemon not answering on ${address}`,
             fix: refused ? `agentmbx daemon install   (log: ${join(node.home, "daemon.log")})` : "check the process listening on this port before installing or restarting the daemon" };
     }
     if (response.status !== 200) {
@@ -258,9 +258,9 @@ export async function daemonReadiness(node, timeoutMs = 1500) {
         if (r.host !== node.host || r.host_pubkey !== node.key.publicKey)
             return unknown("reported host or key differs from this mailbox");
         if (r.version !== version())
-            return { state: "unverified", level: "warn", label: `daemon reports expected host ${r.host} on ${address}, but version ${r.version} differs from CLI ${version()}`,
+            return { state: "unverified", id: "daemon", level: "warn", label: `daemon reports expected host ${r.host} on ${address}, but version ${r.version} differs from CLI ${version()}`,
                 fix: "restart the daemon after updating; existing MCP sessions may also need restarting" };
-        return { state: "matching", level: "ok", label: `daemon reports expected host ${r.host} on ${address} (version ${r.version}, started ${r.started_at}); receipt not tested` };
+        return { state: "matching", id: "daemon", level: "ok", label: `daemon reports expected host ${r.host} on ${address} (version ${r.version}, started ${r.started_at}); receipt not tested` };
     }
     catch {
         return unknown("malformed, interrupted, or timed-out status response");
@@ -271,9 +271,9 @@ export function sessionReadiness(node, cli) {
     const rows = node.store.db.prepare("SELECT pid,pid_start,updated_at,session_id,channel FROM sessions WHERE cli=?").all(cli);
     const live = rows.filter((s) => s.pid && node.sameSession(s.pid, s, { proof: true }));
     if (!rows.length)
-        return { level: "info", label: `${cli}: no mailbox session bindings; receipt not tested` };
+        return { id: "session-readiness", subject: cli, level: "info", label: `${cli}: no mailbox session bindings; receipt not tested` };
     if (!live.length)
-        return { level: "warn", label: `${cli}: no verified live mailbox binding (${rows.length} stale or unverified); receipt not tested`,
+        return { id: "session-readiness", subject: cli, level: "warn", label: `${cli}: no verified live mailbox binding (${rows.length} stale or unverified); receipt not tested`,
             fix: "open a provider session and check its AgentMBX session-start hook" };
     const real = live.filter((s) => !s.session_id.startsWith("mcp-")).length;
     const channels = live.filter((s) => s.channel).length;
@@ -282,10 +282,10 @@ export function sessionReadiness(node, cli) {
     const hostedPids = cli === "kimi" ? new Set([...kimiInstances().map(instance => instance?.pid), kimiDesktop()?.pid]) : new Set();
     const hostedProvisional = live.filter(s => s.session_id.startsWith("mcp-") && hostedPids.has(s.pid)).length;
     if (hostedProvisional)
-        return { level: "warn",
+        return { id: "session-readiness", subject: cli, level: "warn",
             label: `${cli}: ${hostedProvisional} hosted conversation(s) not linked to their mbx server yet; ${real} real session ID(s); receipt not tested`,
             fix: "each hosted conversation links itself on its next prompt (the [mbx] note asks it to call mbx_whoami with a bind ticket)" };
-    return { level: onlyProvisional ? "warn" : "info",
+    return { id: "session-readiness", subject: cli, level: onlyProvisional ? "warn" : "info",
         label: `${cli}: ${live.length} verified live mailbox binding(s), ${real} real session ID(s), ${channels} channel binding(s)`
             + (stale ? `, ${stale} stale or unverified` : "") + "; receipt not tested",
         ...(onlyProvisional ? { fix: "run the provider session-start hook to bind its real session ID" }
@@ -307,7 +307,7 @@ export function kimiServerHooks(home, kimiHome = process.env.KIMI_CODE_HOME || j
         return [];
     }
     return kimiInstances(kimiHome).filter(i => typeof i.pid === "number" && typeof i.started_at === "number" && i.started_at < wiredAt && kimiHostedServer(i.pid, kimiHome) !== null)
-        .map(i => ({ level: "warn", label: `kimi web server pid ${i.pid} (port ${i.port}) started before its AgentMBX hooks were last written: its sessions get no mbx hooks`,
+        .map(i => ({ id: "kimi-server-hooks", subject: String(i.pid), level: "warn", label: `kimi web server pid ${i.pid} (port ${i.port}) started before its AgentMBX hooks were last written: its sessions get no mbx hooks`,
         fix: "restart that kimi web server (stop it, then run kimi web again)" }));
 }
 /** T611: a live bound Kimi session whose process is past the grace period with no hook evidence recorded
@@ -339,7 +339,7 @@ export function kimiHookEvidence(node, kimiHome = process.env.KIMI_CODE_HOME || 
         const humanAt = Date.parse(node.store.get(`human-prompt:${r.agent}`) ?? "");
         if (Number.isFinite(humanAt) && humanAt >= start)
             continue;
-        out.push({ level: "warn",
+        out.push({ id: "kimi-hook-evidence", subject: r.session_id, level: "warn",
             label: `kimi session ${r.session_id} (pid ${r.pid}, ${r.agent}): no hook evidence since this process started ${new Date(start).toISOString().slice(0, 16).replace("T", " ")}Z — its configured mbx hooks may not be dispatching (terminal or app-restart-resumed Kimi sessions can silently run none); mail still arrives via mbx_whoami/MCP and the watcher`,
             fix: "restart the session from a Kimi desktop/Orca pane, or report to Kimi that this launch path does not dispatch configured hooks" });
     }
@@ -350,13 +350,13 @@ export function kimiHookEvidence(node, kimiHome = process.env.KIMI_CODE_HOME || 
 export function nonExpiringYoloPolicies(node) {
     return storedPolicies(node.store.db).valid
         .filter((p) => p.currentOwner && !p.revoked && p.rec.level === "yolo" && p.rec.exp === null)
-        .map((p) => ({ level: "warn",
+        .map((p) => ({ id: "yolo-policy-no-expiry", subject: p.rec.id, level: "warn",
         label: `yolo policy ${p.rec.id.slice(-6)} never expires: ${policySummary(p.rec)} — D045 refuses new non-expiring yolo policies (they approve their own permission prompts); this stored record still applies and is not revoked`,
         fix: `re-sign it with an expiry: agentmbx policy renew ${p.rec.id.slice(-6)} --ttl 168h (or revoke: agentmbx policy revoke ${p.rec.id.slice(-6)})` }));
 }
 /** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
 export function deviceExpiryChecks(node, now = Date.now()) {
-    return expiringDevices(node.store.db, now).map((d) => ({ level: "warn",
+    return expiringDevices(node.store.db, now).map((d) => ({ id: "device-expiry", subject: d.host, level: "warn",
         label: `device certificate for ${d.host} (device ${d.device_id}) expires ${d.exp.slice(0, 10)}; after that it no longer counts as one of your machines`,
         fix: `on the machine with your owner key: agentmbx owner add-device ${d.host}` }));
 }
@@ -379,18 +379,18 @@ export function strandedMail(node) {
         // T493: a project mailbox waits for its lead, not for a session to claim it.
         const project = projectMailboxBySlot(node.store, s.name);
         if (project)
-            return { level: "warn", label: `project mailbox ${projectLabel(project)}: ${s.unread} unread message(s) waiting — ${s.detail}${escLabel}`,
+            return { id: "stranded-mail", subject: s.name, level: "warn", label: `project mailbox ${projectLabel(project)}: ${s.unread} unread message(s) waiting — ${s.detail}${escLabel}`,
                 fix: "the project's lead reconnects (it reads this as a labelled section of its inbox), or the owner designates one: agentmbx lead set <agent> --project <dir>" };
         return p
-            ? { level: "warn", label: `${s.name}: phantom mailbox — ${s.unread} message(s) addressed to ${s.name}@${p.hosts.join(", ")}, which received them there; nobody holds ${s.name} here${escLabel}`,
+            ? { id: "stranded-mail", subject: s.name, level: "warn", label: `${s.name}: phantom mailbox — ${s.unread} message(s) addressed to ${s.name}@${p.hosts.join(", ")}, which received them there; nobody holds ${s.name} here${escLabel}`,
                 fix: "agentmbx doctor --fix   (marks these copies handled; nothing is deleted)" }
-            : { level: "warn",
+            : { id: "stranded-mail", subject: s.name, level: "warn",
                 label: `${s.name}: ${s.unread} unread message(s) stranded — ${s.detail}${escLabel}`,
                 fix: `the owning agent resumes it with mbx_identity {"action":"claim","name":"${s.name}"}, or the owner forwards the mail: agentmbx identity forward ${s.name} <to>`
                     + (days && !node.establishedLocalName(s.name) ? `; ${s.name} is not an agent here, so new mail to it goes back to its sender after ${days} days` : "") };
     });
     if (stranded.length > STRANDED_MAX)
-        out.push({ level: "warn", label: `… ${stranded.length - STRANDED_MAX} more mailbox(es) with stranded unread mail` });
+        out.push({ id: "stranded-mail-more", level: "warn", label: `… ${stranded.length - STRANDED_MAX} more mailbox(es) with stranded unread mail` });
     return out;
 }
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
@@ -409,7 +409,7 @@ export function pendingIdentities(node) {
             continue;
         const holder = `${lease.cli} session ${lease.session_id.slice(0, 12)}`;
         const fresh = Date.now() - lease.heartbeat_at;
-        out.push({ level: "warn",
+        out.push({ id: "pending-identity", subject: d.session_id, level: "warn",
             label: `${d.cli} session ${d.session_id.slice(0, 12)} is waiting for its remembered identity ${remembered}, held by ${holder} (heartbeat ${Math.max(0, Math.round(fresh / 1000))}s ago)`,
             fix: `the holder finishes and releases (mbx_identity action=release), or the owner replaces it: agentmbx identity takeover ${remembered} --force --cli <provider> --session <id>` });
     }
@@ -420,15 +420,15 @@ export function pruneSummary(node) {
     const { retire } = pruneCandidates(node);
     const forwarded = retire.filter((r) => r.forward).length;
     return retire.length
-        ? { level: "warn", label: `${retire.length} generated mailbox(es) with no holder and no recent traffic would be retired${forwarded ? ` (${forwarded} with unread mail that goes to its project mailbox)` : ""}`, fix: "review the list: agentmbx identity prune   (a dry run), then apply it: agentmbx identity prune --apply" }
-        : { level: "info", label: "no generated mailboxes eligible for prune" };
+        ? { id: "identity-prune", level: "warn", label: `${retire.length} generated mailbox(es) with no holder and no recent traffic would be retired${forwarded ? ` (${forwarded} with unread mail that goes to its project mailbox)` : ""}`, fix: "review the list: agentmbx identity prune   (a dry run), then apply it: agentmbx identity prune --apply" }
+        : { id: "identity-prune", level: "info", label: "no generated mailboxes eligible for prune" };
 }
 /** How many project bindings are older than another project for the same identity (T515). Read-only. */
 export function staleBindingSummary(node) {
     const stale = staleProjectBindings(node.store);
     return stale.length
-        ? { level: "warn", label: `${stale.length} project binding(s) are older than another project for the same identity`, fix: "review the list: agentmbx identity bindings   (a dry run), then apply it: agentmbx identity bindings --apply" }
-        : { level: "info", label: "no project bindings older than another project for the same identity" };
+        ? { id: "stale-project-bindings", level: "warn", label: `${stale.length} project binding(s) are older than another project for the same identity`, fix: "review the list: agentmbx identity bindings   (a dry run), then apply it: agentmbx identity bindings --apply" }
+        : { id: "stale-project-bindings", level: "info", label: "no project bindings older than another project for the same identity" };
 }
 /**
  * Which key names this folder's project, and where it came from (T543). A CLEO id from `.cleo/project-id` is shared by every
@@ -442,13 +442,13 @@ export function projectKeyChecks(node, cwd = process.cwd()) {
     const id = resolveProject(folder);
     const out = [];
     if (!id.cleoId) {
-        out.push({ level: "info",
+        out.push({ id: "project-key", level: "info",
             label: `project key is the folder path ${folder} (no .cleo/project-id): other checkouts of this project are not recognised${id.gitKey ? `; cross-host key ${id.gitKey} (git origin)` : "; no git origin either, so nothing matches it on another host"}`,
             fix: "cleo init, then commit .cleo/project-id" });
         return out;
     }
     const file = id.source === "cleo-project-id" ? ".cleo/project-id" : ".cleo/project.json";
-    out.push({ level: "ok", label: `project key ${id.cleoId} (source ${file} in ${id.cleoRoot}): the same on every checkout and host${id.gitKey ? `; the cloud keeps the git origin ${id.gitKey}` : ""}` });
+    out.push({ id: "project-key", level: "ok", label: `project key ${id.cleoId} (source ${file} in ${id.cleoRoot}): the same on every checkout and host${id.gitKey ? `; the cloud keeps the git origin ${id.gitKey}` : ""}` });
     const folders = node.store.db.prepare("SELECT project FROM identity_projects WHERE project_key=? UNION SELECT project FROM project_leads WHERE project_key=?")
         .all(id.cleoId, id.cleoId).map((r) => r.project);
     const origins = new Map();
@@ -458,7 +458,7 @@ export function projectKeyChecks(node, cwd = process.cwd()) {
             origins.set(g, [...(origins.get(g) ?? []), f]);
     }
     if (origins.size > 1)
-        out.push({ level: "warn",
+        out.push({ id: "project-key", level: "warn",
             label: `project key ${id.cleoId} is used by folders with different git origins (${[...origins.keys()].join(", ")}): a copied .cleo directory merges unrelated projects' members, leads and ledgers`,
             fix: "give the copy its own id: remove the copied .cleo/project-id there and run cleo init" });
     return out;
@@ -504,7 +504,7 @@ export function opencodeEvictionCheck(db) {
         if (!hourlyOpencodeEviction(events))
             continue;
         return {
-            level: "info",
+            id: "opencode-eviction", level: "info",
             label: "opencode: identity.release then identity.claim about every 61 minutes is OpenCode evicting its idle service (LocationActivity timeToLive). That is known upstream behaviour, not a broken install. During the gap, mailbox tools fail closed until the service is touched again; waking the agent still works.",
             fix: "Any OpenCode command restarts the service. The durable fix is upstream: a configurable LocationActivity timeToLive, or an exemption for the MCP server.",
         };
@@ -591,17 +591,17 @@ export async function opencodeServiceCheck(node, service = opencodeService, host
     ].filter(Boolean);
     const detail = parts.join("; ");
     if (!hosted && !unwakeable)
-        return { level: "ok", label: `opencode: ${detail}` };
+        return { id: "opencode-service", level: "ok", label: `opencode: ${detail}` };
     if (!hosted)
-        return { level: "warn", label: `opencode: ${detail}`, fix: UNWAKEABLE_FIX };
+        return { id: "opencode-service", level: "warn", label: `opencode: ${detail}`, fix: UNWAKEABLE_FIX };
     const svc = await service().catch(() => null);
     const extra = [plugin ? `${plugin} standalone binding(s) with a live plugin consumer` : "", unwakeable ? `${unwakeable} unwakeable binding(s): standalone with no plugin consumer, or an unknown host` : ""].filter(Boolean).join("; ");
     if (svc && !unwakeable)
-        return { level: "ok", label: `opencode: service reachable (${svc.url}) — wake path for ${hosted} service-hosted mailbox binding(s)${extra ? `; ${extra}` : ""}` };
+        return { id: "opencode-service", level: "ok", label: `opencode: service reachable (${svc.url}) — wake path for ${hosted} service-hosted mailbox binding(s)${extra ? `; ${extra}` : ""}` };
     if (svc)
-        return { level: "warn", label: `opencode: service reachable (${svc.url}) — wake path for ${hosted} service-hosted mailbox binding(s); ${extra}`, fix: UNWAKEABLE_FIX };
+        return { id: "opencode-service", level: "warn", label: `opencode: service reachable (${svc.url}) — wake path for ${hosted} service-hosted mailbox binding(s); ${extra}`, fix: UNWAKEABLE_FIX };
     return {
-        level: "warn",
+        id: "opencode-service", level: "warn",
         label: `opencode: service not reachable, so ${hosted} service-hosted OpenCode binding(s) cannot be woken${extra ? `; ${extra}` : ""}`,
         fix: unwakeable ? `run any opencode command (or \`opencode service start\`) so the service API comes up; config: ~/.config/opencode/service.json. ${UNWAKEABLE_FIX}` : "run any opencode command (or `opencode service start`) so the service API comes up; config: ~/.config/opencode/service.json",
     };
@@ -652,10 +652,10 @@ export async function opencodePluginChecks(ctx, node, options = {}) {
     const interpreterOnly = current && wiredNode !== null && wiredNode !== process.execPath;
     const foreign = wiring.some(w => w.state.startsWith("foreign"));
     const repair = foreign ? `Back up your local plugin edits, then run ${fix}; setup preserves foreign files.` : fix;
-    const checks = [{ level: current ? "ok" : "warn", label: `opencode: plugin wiring — ${wiring.map(w => `${w.item}: ${w.state}`).join("; ")}`, ...(current ? {} : { fix: repair }) }];
+    const checks = [{ id: "opencode-plugin-wiring", level: current ? "ok" : "warn", label: `opencode: plugin wiring — ${wiring.map(w => `${w.item}: ${w.state}`).join("; ")}`, ...(current ? {} : { fix: repair }) }];
     const rows = node.store.db.prepare("SELECT session_id, pid, agent FROM sessions WHERE cli='opencode' AND session_id NOT LIKE 'mcp-%' ORDER BY session_id LIMIT 21").all();
     if (!rows.length)
-        return [...checks, { level: "info", label: "opencode: plugin runtime unobserved — no session bindings; TUI load/read/render budget unobserved" }];
+        return [...checks, { id: "opencode-plugin-runtime", level: "info", label: "opencode: plugin runtime unobserved — no session bindings; TUI load/read/render budget unobserved" }];
     const waiting = new Set();
     let pollState = "unavailable";
     try {
@@ -697,7 +697,7 @@ export async function opencodePluginChecks(ctx, node, options = {}) {
     const heartbeat = !Number.isSafeInteger(stamp) || age < 0 ? "unknown" : age <= HUD_ALIVE_MAX_MS ? "fresh" : "stale";
     for (const row of rows.slice(0, 20)) {
         if (typeof row.session_id !== "string" || !/^ses_[a-zA-Z0-9]{1,124}$/.test(row.session_id)) {
-            checks.push({ level: "warn", label: "opencode: plugin session has an invalid identity — snapshot not read", fix });
+            checks.push({ id: "opencode-plugin-session", level: "warn", label: "opencode: plugin session has an invalid identity — snapshot not read", fix });
             continue;
         }
         let snapshot = "missing or unreadable";
@@ -720,12 +720,12 @@ export async function opencodePluginChecks(ctx, node, options = {}) {
         const sessionFix = interpreterOnly
             ? (healthy ? undefined : "reopen only the affected OpenCode TUI when the owner permits it.")
             : (foreign ? repair : `${fix}; reopen only the affected OpenCode TUI when the owner permits it.`);
-        checks.push({ level: healthy ? "info" : "warn", label: `opencode: plugin session ${row.session_id} — wiring ${current ? "present/current" : "incomplete"}; ${poll}; producer heartbeat ${heartbeat}; ${snapshot}; TUI load/read/render budget unobserved`,
+        checks.push({ id: "opencode-plugin-session", subject: row.session_id, level: healthy ? "info" : "warn", label: `opencode: plugin session ${row.session_id} — wiring ${current ? "present/current" : "incomplete"}; ${poll}; producer heartbeat ${heartbeat}; ${snapshot}; TUI load/read/render budget unobserved`,
             ...(sessionFix ? { fix: sessionFix } : {}) });
     }
     if (rows.length > 20) {
         const total = Number(node.store.db.prepare("SELECT COUNT(*) n FROM sessions WHERE cli='opencode' AND session_id NOT LIKE 'mcp-%'").get()?.n ?? rows.length);
-        checks.push({ level: "info", label: `opencode: plugin diagnostics bounded to 20 sessions; ${total - 20} additional bindings not assessed` });
+        checks.push({ id: "opencode-plugin-runtime-bounded", level: "info", label: `opencode: plugin diagnostics bounded to 20 sessions; ${total - 20} additional bindings not assessed` });
     }
     return checks;
 }
@@ -740,11 +740,11 @@ export function codexHooksChecks(ctx) {
         features = parseToml(readFileSync(join(ctx.home, ".codex", "config.toml"), "utf8")).features;
     }
     catch {
-        return [{ level: "warn", label: "codex: hooks are wired but ~/.codex/config.toml is unreadable or invalid; native hook support and consent are unverified", fix }];
+        return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but ~/.codex/config.toml is unreadable or invalid; native hook support and consent are unverified", fix }];
     }
     if (features && typeof features === "object" && "hooks" in features && features.hooks === false)
-        return [{ level: "warn", label: "codex: hooks are wired but disabled in ~/.codex/config.toml (features.hooks=false); runtime overrides and consent are unverified", fix }];
-    return [{ level: "info", label: "codex: hooks are wired; native hook support and consent are unverified from configuration alone", fix }];
+        return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but disabled in ~/.codex/config.toml (features.hooks=false); runtime overrides and consent are unverified", fix }];
+    return [{ id: "codex-hooks", level: "info", label: "codex: hooks are wired; native hook support and consent are unverified from configuration alone", fix }];
 }
 /** T460: Hermes runs a shell hook only after its (event, command) pair was approved, and in the TUI (no tty) it silently skips an
  *  unapproved one: hooks that are wired but not approved look installed and do nothing. Reads the same state setup writes. A warn
@@ -756,20 +756,20 @@ export function hermesHooksChecks(ctx) {
     const cur = existsSync(hooks.path) ? readFileSync(hooks.path, "utf8") : null;
     const why = cur !== null ? hooks.blocked?.(cur) ?? null : null;
     if (why)
-        return [{ level: "warn", label: `hermes: hooks cannot be wired automatically: ${why}`,
+        return [{ id: "hermes-hooks", level: "warn", label: `hermes: hooks cannot be wired automatically: ${why}`,
                 fix: `add them to ${hooks.path.replace(ctx.home, "~")} by hand: on_session_start and pre_llm_call running \`${ctx.cmd.join(" ")} hook session-start|prompt --cli hermes\`` }];
     if (!wired(hooks))
         return [];
     const c = hermesConsent(ctx);
     const where = hermesAllowlistPath(ctx.home).replace(ctx.home, "~");
     if (c.state === "approved")
-        return [{ level: "ok", label: `hermes: hooks approved to run (${where})` }];
+        return [{ id: "hermes-hooks", level: "ok", label: `hermes: hooks approved to run (${where})` }];
     if (c.state === "auto")
-        return [{ level: "ok", label: "hermes: hooks approved to run (hooks_auto_accept: true)" }];
+        return [{ id: "hermes-hooks", level: "ok", label: "hermes: hooks approved to run (hooks_auto_accept: true)" }];
     if (c.state === "unreadable")
-        return [{ level: "warn", label: `hermes: hooks are wired but ${where} cannot be read, so Hermes may skip them`,
+        return [{ id: "hermes-hooks", level: "warn", label: `hermes: hooks are wired but ${where} cannot be read, so Hermes may skip them`,
                 fix: "fix or remove that file, then: agentmbx setup --only hermes   (or approve them with `hermes hooks list`)" }];
-    return [{ level: "warn", label: `hermes: hooks are wired but not approved (${c.missing.join(", ")}), so Hermes skips them`,
+    return [{ id: "hermes-hooks", level: "warn", label: `hermes: hooks are wired but not approved (${c.missing.join(", ")}), so Hermes skips them`,
             fix: "agentmbx setup --only hermes   (writes the approvals), or set hooks_auto_accept: true in ~/.hermes/config.yaml" }];
 }
 /** The CLIs whose MCP config format has a real startup-timeout field (T502). Claude's ~/.claude.json
@@ -790,9 +790,9 @@ export function mcpTimeoutChecks(ctx, cli) {
     const fix = `agentmbx setup --only ${cli}`;
     const secs = mcpConfiguredTimeout(ctx.home, cli);
     if (secs === null)
-        return [{ level: "warn", label: `${cli}: MCP startup timeout is not set`, fix }];
+        return [{ id: "mcp-startup-timeout", subject: cli, level: "warn", label: `${cli}: MCP startup timeout is not set`, fix }];
     if (secs < MCP_STARTUP_TIMEOUT_MIN_SEC)
-        return [{ level: "warn", label: `${cli}: MCP startup timeout is ${secs}s (< ${MCP_STARTUP_TIMEOUT_MIN_SEC}s)`, fix }];
+        return [{ id: "mcp-startup-timeout", subject: cli, level: "warn", label: `${cli}: MCP startup timeout is ${secs}s (< ${MCP_STARTUP_TIMEOUT_MIN_SEC}s)`, fix }];
     return [];
 }
 /** The nearest package.json walking up from `dir` (null when none or it has no version string). T504
@@ -834,12 +834,12 @@ export function mcpCommandChecks(ctx, cli) {
     const [node, script] = [target[0], target[1]];
     const fix = `agentmbx setup --only ${cli}`;
     if (!existsSync(node))
-        return [{ level: "fail", label: `${cli}: MCP command node binary does not exist (${node})`, fix }];
+        return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command node binary does not exist (${node})`, fix }];
     if (!existsSync(script))
-        return [{ level: "fail", label: `${cli}: MCP command path does not exist (${script})`, fix }];
+        return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command path does not exist (${script})`, fix }];
     const v = packageVersionAt(dirname(script));
     if (v !== null && v !== VERSION)
-        return [{ level: "fail", label: `${cli}: MCP command resolves agentmbx ${v}, but this install is ${VERSION} (${script})`, fix }];
+        return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command resolves agentmbx ${v}, but this install is ${VERSION} (${script})`, fix }];
     return [];
 }
 /**
@@ -849,18 +849,18 @@ export function mcpCommandChecks(ctx, cli) {
  * A harness fact, like the grok push-path row: info only, and it never fails doctor (T435).
  */
 export function opencodeResumeSurfaceChecks() {
-    return [{ level: "info", label: "opencode: no native resume/re-attach event (session.created fires only for a new conversation); "
+    return [{ id: "opencode-resume-surface", level: "info", label: "opencode: no native resume/re-attach event (session.created fires only for a new conversation); "
                 + "a revisited conversation is noticed once per serve generation, and the manual fallback is mbx_whoami / mbx_inbox" }];
 }
 export function statuslineChecks(ctx, cli) {
     if (cli === "opencode")
-        return [{ level: "info", label: "opencode: no custom status line feature (built-in segments only: anomalyco/opencode#30295); nothing to verify" }];
+        return [{ id: "statusline", subject: cli, level: "info", label: "opencode: no custom status line feature (built-in segments only: anomalyco/opencode#30295); nothing to verify" }];
     // T527: Hermes has no status-line feature at all (agentmbx-hermes verified live in its terminal,
     // 2026-10-10). The daemon still writes hermes-<sid> HUD snapshots for `agentmbx status` and any
     // future surface; there is just nothing in the TUI to render a segment. Silent when Hermes is
     // not installed (the doctor loop only asks for detected CLIs; a direct call should stay quiet too).
     if (cli === "hermes" && existsSync(hermesConfigPath(ctx.home)))
-        return [{ level: "info", label: "hermes: no status line feature in Hermes (agentmbx-hermes verified live, 2026-10-10); nothing to verify" }];
+        return [{ id: "statusline", subject: cli, level: "info", label: "hermes: no status line feature in Hermes (agentmbx-hermes verified live, 2026-10-10); nothing to verify" }];
     if (cli !== "claude" && cli !== "kimi" && cli !== "grok" && cli !== "agy")
         return [];
     const out = [];
@@ -873,21 +873,21 @@ export function statuslineChecks(ctx, cli) {
     const scriptPath = configured?.startsWith("sh ") ? firstShellWord(configured.slice(3)) : null;
     if (state === "ours") {
         if (scriptPath && !existsSync(scriptPath))
-            out.push({ level: "warn", label: `${cli}: status line points at a missing script (${scriptPath})`, fix: "agentmbx setup --only skill" });
+            out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line points at a missing script (${scriptPath})`, fix: "agentmbx setup --only skill" });
         else if (configured !== null && !statuslineCurrent(ctx.home, cli, ctx.cmd, configured))
-            out.push({ level: "warn", label: `${cli}: status line uses an older AgentMBX form (${configured})`, fix });
+            out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line uses an older AgentMBX form (${configured})`, fix });
         else
-            out.push({ level: "ok", label: `${cli}: status line wired (${where})${cli === "claude"
+            out.push({ id: "statusline", subject: cli, level: "ok", label: `${cli}: status line wired (${where})${cli === "claude"
                     ? "; the command composes with Claude's built-in items" : cli === "agy" ? "; the command composes with the built-in items" : " — the command replaces the footer; other keys do not render"}` });
     }
     else if (state === "foreign") {
         const embedded = !!configured && ((configured.includes("agentmbx") && configured.includes("statusline"))
             || configured.includes(join(skillDest(ctx.home), "scripts")));
         if (embedded)
-            out.push({ level: "warn", label: `${cli}: status line is foreign but embeds the agentmbx render command (${configured}) — a partial AgentMBX write, not a user's own`,
+            out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line is foreign but embeds the agentmbx render command (${configured}) — a partial AgentMBX write, not a user's own`,
                 fix: `remove the agentmbx reference by hand, then: ${fix}` });
         else
-            out.push({ level: "info", label: `${cli}: a user's status line is left alone (MBX segment not wired)` });
+            out.push({ id: "statusline", subject: cli, level: "info", label: `${cli}: a user's status line is left alone (MBX segment not wired)` });
     }
     return out;
 }
@@ -941,7 +941,7 @@ export function legacyMbxShim(pathEnv = process.env.PATH ?? "") {
     if (agentAt >= 0 && sameFile(mbx, join(dirs[agentAt], "agentmbx")))
         return null;
     return {
-        level: "warn",
+        id: "legacy-mbx-shim", level: "warn",
         label: `legacy mbx shim is ahead of agentmbx on PATH (${mbx})`,
         fix: `mv ${shQuote(mbx)} ${shQuote(`${mbx}.legacy`)}`,
     };
@@ -987,23 +987,23 @@ function interpreterDrift(ctx, cli) {
     }
     if (!nodes.size)
         return null;
-    return { level: "warn", label: `${cli}: hooks use node ${[...nodes].join(", ")}; this process is ${here}` };
+    return { id: "hook-interpreter-drift", subject: cli, level: "warn", label: `${cli}: hooks use node ${[...nodes].join(", ")}; this process is ${here}` };
 }
 /** `into`: the caller's own list, filled as doctor goes, so that if the store locks part way through the checks already made are not lost (cli.ts). */
 export async function doctor(ctx, mbxHome, opts = {}) {
     const out = opts.into ?? [];
-    const add = (level, label, fix) => out.push({ level, label, fix });
-    add("info", `agentmbx ${VERSION} (node ${process.versions.node})`);
+    const add = (key, level, label, fix) => out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}) });
+    add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
     out.push(mcpOrphanCheck(mbxHome));
     try {
         const errors = recentMcpStartupErrors(mbxHome);
-        add(errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);
+        add("mcp-startup-errors", errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);
     }
     catch (error) {
-        add("warn", `MCP startup error log unavailable: ${error.message}`);
+        add("mcp-startup-errors", "warn", `MCP startup error log unavailable: ${error.message}`);
     }
     if (Number(process.versions.node.split(".")[0]) < NODE_ENGINES_FLOOR)
-        add("fail", `Node ${process.versions.node} is too old`, "install Node 24 or later");
+        add("node-version", "fail", `Node ${process.versions.node} is too old`, "install Node 24 or later");
     // T728: the launcher every config runs, and whether the install it records is still there.
     const launcher = activeLauncher(ctx.home);
     if (launcher) {
@@ -1011,9 +1011,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         const paths = "sea" in t ? [t.sea] : [t.node, t.entry];
         const gone = paths.filter((p) => !existsSync(p));
         if (gone.length)
-            add("warn", `launcher ${launcher} records ${gone.join(", ")}, which no longer exists; it falls back to node on PATH`, "run: agentmbx setup");
+            add("launcher", "warn", `launcher ${launcher} records ${gone.join(", ")}, which no longer exists; it falls back to node on PATH`, "run: agentmbx setup");
         else
-            add("ok", `launcher ${launcher} runs ${paths.join(" ")}`);
+            add("launcher", "ok", `launcher ${launcher} runs ${paths.join(" ")}`);
     }
     // T314: stay out of the grok block. OpenCode's own doctor function must not collide with this.
     const legacy = legacyMbxShim();
@@ -1022,7 +1022,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
     const initialized = existsSync(join(mbxHome, "config.json"));
     let node = null;
     if (!initialized)
-        add("fail", `host not initialized (${mbxHome})`, "agentmbx setup   (or: agentmbx init --host <name>)");
+        add("host-initialized", "fail", `host not initialized (${mbxHome})`, "agentmbx setup   (or: agentmbx init --host <name>)");
     else {
         try {
             node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => new MbxNode(mbxHome));
@@ -1033,14 +1033,14 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             out.push(...storeBusyChecks(mbxHome, error));
         }
         if (node) {
-            add("ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
+            add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
             out.push(await daemonReadiness(node));
         }
     }
     for (const d of detect(ctx)) {
         if (!d.found) {
             if (d.why !== "not found")
-                add("info", `${d.cli}: ${d.why}`);
+                add({ id: "harness-detect", subject: d.cli }, "info", `${d.cli}: ${d.why}`);
             continue;
         }
         const es = edits(ctx, d.cli);
@@ -1050,7 +1050,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 continue;
             const ok = e.every(wired);
             const what = kind === "mcp" ? "MCP server" : kind === "sidebar" ? "sidebar plugin" : "hooks";
-            add(ok ? "ok" : "fail", `${d.cli}: ${what} ${ok ? "wired" : "not wired"} (${e.map((x) => x.path.replace(ctx.home, "~")).join(", ")})`, ok ? undefined : `agentmbx setup --only ${d.cli}`);
+            add({ id: `harness-${kind}`, subject: d.cli }, ok ? "ok" : "fail", `${d.cli}: ${what} ${ok ? "wired" : "not wired"} (${e.map((x) => x.path.replace(ctx.home, "~")).join(", ")})`, ok ? undefined : `agentmbx setup --only ${d.cli}`);
         }
         const drift = interpreterDrift(ctx, d.cli);
         if (drift)
@@ -1100,18 +1100,18 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         // itself when that file is gone, including a stale …/agentmbx that install would rewrite.
         if (d.cli === "grok") {
             // T385: this is a fact about the harness, not a broken install. Setup cannot add a push path.
-            add("info", `grok: ${GROK_NO_PUSH}`);
+            add("grok-no-push", "info", `grok: ${GROK_NO_PUSH}`);
             // T435: stay inside this block. OpenCode (T391) adds its own doctor function and must not
             // collide with a new top-level grok check. A warn does not fail doctor.
             if (node) {
                 const held = node.store.db.prepare("SELECT agent, session_id FROM sessions WHERE cli='grok' AND session_id NOT LIKE 'mcp-%'").all();
                 for (const s of held)
                     if (!liveWatcher(node, s.agent))
-                        add("warn", `grok: ${s.agent} has no live mbx watcher`, `agentmbx watch --cli grok --session ${s.session_id}`);
+                        add({ id: "grok-watcher", subject: s.agent }, "warn", `grok: ${s.agent} has no live mbx watcher`, `agentmbx watch --cli grok --session ${s.session_id}`);
             }
             const command = grokMcpConfiguredCommand(ctx.home);
             if (command && command.includes("/") && !existsSync(command))
-                add("fail", `grok: MCP command path does not exist (${command})`, "agentmbx setup --only grok");
+                add("grok-mcp-command", "fail", `grok: MCP command path does not exist (${command})`, "agentmbx setup --only grok");
         }
     }
     if (node) {
@@ -1127,26 +1127,26 @@ export async function doctor(ctx, mbxHome, opts = {}) {
     out.push(...await kimiDesktopPluginChecks());
     const sk = skillStatus(ctx.home);
     // S1: an outdated copy AgentMBX wrote is refreshed by the next session or daemon start, so it is info, not a warning
-    add(sk.installed ? "ok" : sk.state === "outdated" ? "info" : "warn", `skill ${sk.detail} (~/.agents/skills/agentmbx)`, sk.installed || sk.state === "outdated" ? undefined : sk.state === "missing" ? "agentmbx setup --only skill (or: npx skills add kryptobaseddev/agentmbx -g)" : "agentmbx setup --only skill");
+    add("skill", sk.installed ? "ok" : sk.state === "outdated" ? "info" : "warn", `skill ${sk.detail} (~/.agents/skills/agentmbx)`, sk.installed || sk.state === "outdated" ? undefined : sk.state === "missing" ? "agentmbx setup --only skill (or: npx skills add kryptobaseddev/agentmbx -g)" : "agentmbx setup --only skill");
     for (const l of sk.links)
         if (!l.ok)
-            add("warn", `${l.cli}: skill not linked at ${l.path.replace(ctx.home, "~")}`, "agentmbx setup --only skill");
+            add({ id: "skill-link", subject: l.cli }, "warn", `${l.cli}: skill not linked at ${l.path.replace(ctx.home, "~")}`, "agentmbx setup --only skill");
     if (node) {
         const owner = ownerInfo(node.home);
         if (!owner)
-            add("info", `no owner key on this host (optional: agentmbx owner init${authHelperPath() ? ", approve the Touch ID prompt" : ", in a terminal"})`);
+            add("owner-key", "info", `no owner key on this host (optional: agentmbx owner init${authHelperPath() ? ", approve the Touch ID prompt" : ", in a terminal"})`);
         else if (owner.backend === "file")
-            add("ok", `owner key ${fingerprint(owner.public_key)} (passphrase file ${owner.path})`);
+            add("owner-key", "ok", `owner key ${fingerprint(owner.public_key)} (passphrase file ${owner.path})`);
         else {
             const st = await keychainOwnerStatus(node.home);
-            add(st.ok ? "ok" : "fail", `owner key ${fingerprint(owner.public_key)} (macOS Keychain, Touch ID)${st.ok ? "" : `: ${st.detail}`}`, st.ok ? undefined : "reinstall AgentMBX.app (agentmbx daemon install); if the Keychain key is gone, move owner.json aside and run agentmbx owner init");
+            add("owner-key", st.ok ? "ok" : "fail", `owner key ${fingerprint(owner.public_key)} (macOS Keychain, Touch ID)${st.ok ? "" : `: ${st.detail}`}`, st.ok ? undefined : "reinstall AgentMBX.app (agentmbx daemon install); if the Keychain key is gone, move owner.json aside and run agentmbx owner init");
         }
         // T104: mail that relay depth kept from waking its mailbox
         for (const a of node.agents().filter((x) => x.host === node.host)) {
             try {
                 const sup = node.depthSuppressed(a.name);
                 if (sup.length)
-                    add("warn", `${a.name}: ${sup.length} unread message(s) from ${[...new Set(sup.map((x) => x.from))].join(", ")} did not wake it (relay depth ${Math.max(...sup.map((x) => x.hop))} over the policy allowance)`, "the owner's next prompt in that session resets the depth; collaborate, autonomous and yolo have no relay limit");
+                    add({ id: "relay-depth-suppressed", subject: a.name }, "warn", `${a.name}: ${sup.length} unread message(s) from ${[...new Set(sup.map((x) => x.from))].join(", ")} did not wake it (relay depth ${Math.max(...sup.map((x) => x.hop))} over the policy allowance)`, "the owner's next prompt in that session resets the depth; collaborate, autonomous and yolo have no relay limit");
             }
             catch { /* unreadable mailbox: other checks report it */ }
         }
@@ -1171,34 +1171,34 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         const peers = node.peers();
         const approved = peers.filter((p) => p.state === "approved");
         if (!approved.length)
-            add("info", "no paired hosts (optional: agentmbx pair <host>:7373)");
+            add("peers", "info", "no paired hosts (optional: agentmbx pair <host>:7373)");
         await Promise.all(approved.map(async (p) => {
             try {
                 const path = "/v1/agents";
                 const res = await fetch(`http://${p.addr}${path}`, { headers: signHop(node, "GET", path, ""), signal: AbortSignal.timeout(opts.peerTimeoutMs ?? 3000) });
                 if (res.ok)
-                    add("ok", `peer ${p.host} (${p.addr}) reachable and accepts our signature`);
+                    add({ id: "peer", subject: p.host }, "ok", `peer ${p.host} (${p.addr}) reachable and accepts our signature`);
                 else
-                    add("warn", `peer ${p.host} (${p.addr}) answered ${res.status}: ${(await res.text()).slice(0, 120)}`, `re-pair: agentmbx peers remove ${p.host} && agentmbx pair ${p.addr}`);
+                    add({ id: "peer", subject: p.host }, "warn", `peer ${p.host} (${p.addr}) answered ${res.status}: ${(await res.text()).slice(0, 120)}`, `re-pair: agentmbx peers remove ${p.host} && agentmbx pair ${p.addr}`);
             }
             catch (e) {
                 const seen = node.store.get(`peer-lastseen:${p.host}`);
-                add("warn", `peer ${p.host} (${p.addr}) unreachable: ${e.message}${seen && seen !== p.addr ? `; last seen at ${seen}` : ""}`, seen && seen !== p.addr ? `the daemon re-checks it every minute; to move it now: agentmbx peers addr ${p.host} ${seen}` : `check that its daemon runs and TCP ${p.addr.split(":").pop()} is open`);
+                add({ id: "peer", subject: p.host }, "warn", `peer ${p.host} (${p.addr}) unreachable: ${e.message}${seen && seen !== p.addr ? `; last seen at ${seen}` : ""}`, seen && seen !== p.addr ? `the daemon re-checks it every minute; to move it now: agentmbx peers addr ${p.host} ${seen}` : `check that its daemon runs and TCP ${p.addr.split(":").pop()} is open`);
             }
             // T775: a peer whose roster never arrived (LAN-unreachable; the relay carries no rosters) leaves sends to it unchecked
             if (!peerDirectory(node, p.host))
-                add("warn", `peer ${p.host}: its agent roster has never reached this host, so sends to names there cannot be checked and mbx_agents shows only agents seen in mail`, `the roster is pulled from ${p.addr}/v1/agents over the LAN only; make that address reachable (agentmbx peers addr ${p.host} <host:port>), or wait for relay roster sync (T775)`);
+                add({ id: "peer-roster", subject: p.host }, "warn", `peer ${p.host}: its agent roster has never reached this host, so sends to names there cannot be checked and mbx_agents shows only agents seen in mail`, `the roster is pulled from ${p.addr}/v1/agents over the LAN only; make that address reachable (agentmbx peers addr ${p.host} <host:port>), or wait for relay roster sync (T775)`);
             // T201: how this peer's address was last healed, and how fresh its presence beacon is
             try {
                 const heal = JSON.parse(node.store.get(`peer-heal:${p.host}`) ?? "null");
                 const pres = node.store.get(`peer-presence-at:${p.host}`);
                 if (heal || pres)
-                    add("info", `peer ${p.host}: ${heal ? `address healed ${heal.from} -> ${heal.to} via ${heal.via} at ${heal.at}` : "address never healed"}; ${pres ? `last presence ${pres}` : "no presence beacon yet (peer runs an older AgentMBX)"}`);
+                    add({ id: "peer-heal", subject: p.host }, "info", `peer ${p.host}: ${heal ? `address healed ${heal.from} -> ${heal.to} via ${heal.via} at ${heal.at}` : "address never healed"}; ${pres ? `last presence ${pres}` : "no presence beacon yet (peer runs an older AgentMBX)"}`);
             }
             catch { /* malformed kv: nothing to report */ }
         }));
         for (const p of peers.filter((x) => x.state === "pending"))
-            add("warn", `pairing with ${p.host} pending (code ${p.code})`, `if ${p.host} shows the same code: agentmbx pair approve ${p.host} ${p.code}`);
+            add({ id: "pairing-pending", subject: p.host }, "warn", `pairing with ${p.host} pending (code ${p.code})`, `if ${p.host} shows the same code: agentmbx pair approve ${p.host} ${p.code}`);
         // T722: a Codex notice the daemon cannot withdraw blocks every automatic Codex wake for that mailbox.
         for (const r of node.store.db.prepare("SELECT k, v FROM kv WHERE k GLOB 'codex-queue-retry:*'").all()) {
             let retry = {};
@@ -1214,7 +1214,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             } })();
             if (!pending)
                 continue; // the notice was withdrawn since
-            add("warn", `codex: notice withdrawal unresolved (${retry.reason ?? "unknown"}) for ${pending.agent} thread ${pending.thread}, after ${retry.n ?? 0} attempt(s); automatic Codex wakes for it are held until it clears`, "the daemon retries with backoff; thread-missing usually means the thread's CODEX_HOME is not known to this host (T722)");
+            add({ id: "codex-notice-withdrawal", subject: String(pending.thread ?? pending.agent ?? "unknown") }, "warn", `codex: notice withdrawal unresolved (${retry.reason ?? "unknown"}) for ${pending.agent} thread ${pending.thread}, after ${retry.n ?? 0} attempt(s); automatic Codex wakes for it are held until it clears`, "the daemon retries with backoff; thread-missing usually means the thread's CODEX_HOME is not known to this host (T722)");
         }
         const relay = process.env.MBX_RELAY_URL ?? node.config.relay ?? null;
         if (relay) {
@@ -1225,17 +1225,17 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             const enrolled = get(`relay-enrolled:${relay}:${hostPub}`) ?? (pinned && epoch ? get(`relay-enrolled-v2:${relay}:${hostPub}:${pinned}:${epoch}`) : null);
             const keyNote = pinned ? `relay key ${fingerprint(pinned)} pinned ${src === "owner" ? "by the owner (relay set --key)" : src === "relay set" ? "at relay set" : "on first use"}`
                 : expect ? `relay key not pinned yet: only ${expect} will be accepted` : "relay key not pinned yet (pinned on first contact)";
-            add(enrolled ? "ok" : "warn", `relay configured: ${relay}${enrolled ? " (enrolled)" : " (not yet enrolled — the daemon enrols on its next pass)"}; ${keyNote}`, enrolled ? undefined : `check the relay is running: agentmbx relay serve --port …`);
+            add("relay", enrolled ? "ok" : "warn", `relay configured: ${relay}${enrolled ? " (enrolled)" : " (not yet enrolled — the daemon enrols on its next pass)"}; ${keyNote}`, enrolled ? undefined : `check the relay is running: agentmbx relay serve --port …`);
             { // T796: the Nexus grant sent to this relay, from the live source (never printed, only its dates)
                 const g = resolveRelayGrant(node, relay);
                 if (g.kind === "ok") {
                     const left = g.view.exp * 1000 - Date.now();
-                    add(left < 3_600_000 && !g.refreshable ? "warn" : "ok", `relay grant (${g.source}): sent to this relay, valid until ${new Date(g.view.exp * 1000).toISOString()}${g.refreshable ? ", re-read as the file changes" : ", a fixed value that nothing refreshes"}`, left < 3_600_000 && !g.refreshable ? "it expires within the hour: replace MBX_RELAY_GRANT, or use MBX_RELAY_GRANT_FILE so it refreshes" : undefined);
+                    add("relay-grant", left < 3_600_000 && !g.refreshable ? "warn" : "ok", `relay grant (${g.source}): sent to this relay, valid until ${new Date(g.view.exp * 1000).toISOString()}${g.refreshable ? ", re-read as the file changes" : ", a fixed value that nothing refreshes"}`, left < 3_600_000 && !g.refreshable ? "it expires within the hour: replace MBX_RELAY_GRANT, or use MBX_RELAY_GRANT_FILE so it refreshes" : undefined);
                 }
                 else if (g.kind === "bad")
-                    add("fail", `relay grant (${g.source}) is not sent: ${g.problem.message}; relay mail is paused`, g.problem.fix);
+                    add("relay-grant", "fail", `relay grant (${g.source}) is not sent: ${g.problem.message}; relay mail is paused`, g.problem.fix);
                 else if (g.kind === "other-relay")
-                    add("warn", `a relay grant (${g.source}) is configured for ${g.bound}, but this daemon uses ${relay}: it is not sent here`, "agentmbx relay grant set <file> --relay <this relay>, or agentmbx relay grant unset");
+                    add("relay-grant", "warn", `a relay grant (${g.source}) is configured for ${g.bound}, but this daemon uses ${relay}: it is not sent here`, "agentmbx relay grant set <file> --relay <this relay>, or agentmbx relay grant unset");
             }
             const n = (sql, ...a) => Number(db.prepare(sql).get(...a).c);
             const mismatch = (() => { try {
@@ -1245,28 +1245,28 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 return null;
             } })();
             if (mismatch)
-                add("fail", `relay ${relay} now serves a different key than the one ${mismatch.how === "expected" ? "relay set --key named" : "pinned"}: relay use is stopped (${mismatch.how} ${mismatch.pinned}, served ${mismatch.served}, since ${mismatch.at})`, `confirm with the relay operator that it rotated its key, then: agentmbx relay set ${relay} --key ${mismatch.served}`);
+                add("relay-key-mismatch", "fail", `relay ${relay} now serves a different key than the one ${mismatch.how === "expected" ? "relay set --key named" : "pinned"}: relay use is stopped (${mismatch.how} ${mismatch.pinned}, served ${mismatch.served}, since ${mismatch.at})`, `confirm with the relay operator that it rotated its key, then: agentmbx relay set ${relay} --key ${mismatch.served}`);
             // T168: what the daemon's last relay pass found. Every failure keeps mail queued; say so, with the reason.
             const st = relayState(node, relay), queued = n("SELECT COUNT(*) c FROM outbox");
             const held = queued ? `; ${queued} message(s) wait in the outbox (the LAN keeps trying; after ${RETRY_HOURS} h undelivered mail alerts its sender)` : "";
             if (st?.state === "enrol-failed")
-                add(st.status === 401 || st.status === 403 ? "fail" : "warn", `relay ${relay} refused this host's enrolment since ${st.at} (${st.detail}): relay mail is paused${held}`, st.status === 403 ? "this host key is revoked or not authorized on that relay: ask its operator (the daemon retries every pass)" : "the daemon re-enrols every pass; check the relay is reachable and runs a current agentmbx");
+                add("relay-state", st.status === 401 || st.status === 403 ? "fail" : "warn", `relay ${relay} refused this host's enrolment since ${st.at} (${st.detail}): relay mail is paused${held}`, st.status === 403 ? "this host key is revoked or not authorized on that relay: ask its operator (the daemon retries every pass)" : "the daemon re-enrols every pass; check the relay is reachable and runs a current agentmbx");
             else if (st?.state === "clock-skew")
-                add("fail", `relay ${relay} refuses this host's signed requests right after enrolling it (since ${st.at}): ${st.detail}; relay mail is paused${held}`, `set this host's clock right (turn on network time: macOS System Settings > General > Date & Time, Linux timedatectl set-ntp true); the daemon retries enrolment with backoff, next at ${st.next_at}`);
+                add("relay-state", "fail", `relay ${relay} refuses this host's signed requests right after enrolling it (since ${st.at}): ${st.detail}; relay mail is paused${held}`, `set this host's clock right (turn on network time: macOS System Settings > General > Date & Time, Linux timedatectl set-ntp true); the daemon retries enrolment with backoff, next at ${st.next_at}`);
             else if (st?.state === "refused-after-enrol")
-                add("fail", `relay ${relay} refuses this host's signed requests right after enrolling it (since ${st.at}): ${st.detail}; relay mail is paused${held}`, `check the relay's log and version with its operator; the daemon retries enrolment with backoff, next at ${st.next_at}`);
+                add("relay-state", "fail", `relay ${relay} refuses this host's signed requests right after enrolling it (since ${st.at}): ${st.detail}; relay mail is paused${held}`, `check the relay's log and version with its operator; the daemon retries enrolment with backoff, next at ${st.next_at}`);
             else if (st?.state === "enc-ad-failed")
-                add("warn", `relay ${relay} has not taken this host's encryption key ad since ${st.at} (${st.detail}): peers cannot seal relay mail for this host${held}`, "the daemon republishes every pass");
+                add("relay-state", "warn", `relay ${relay} has not taken this host's encryption key ad since ${st.at} (${st.detail}): peers cannot seal relay mail for this host${held}`, "the daemon republishes every pass");
             else if (st?.state === "grant-refused")
-                add("fail", `relay ${relay} refused this host's Nexus grant since ${st.at}: ${st.detail}; relay mail is paused${held}`, st.fix);
+                add("relay-state", "fail", `relay ${relay} refused this host's Nexus grant since ${st.at}: ${st.detail}; relay mail is paused${held}`, st.fix);
             else if (st?.state === "unreachable")
-                add("warn", `relay ${relay}: ${st.detail} since ${st.at}${held}`, "the daemon retries every pass");
+                add("relay-state", "warn", `relay ${relay}: ${st.detail} since ${st.at}${held}`, "the daemon retries every pass");
             else if (st?.state === "ok" && st.enc_ad_exp === null)
-                add("warn", `relay ${relay} runs an agentmbx too old to store expiring encryption ads: peers on this version cannot seal relay mail for this host unless they learned its key on the LAN`, "upgrade the relay");
+                add("relay-state", "warn", `relay ${relay} runs an agentmbx too old to store expiring encryption ads: peers on this version cannot seal relay mail for this host unless they learned its key on the LAN`, "upgrade the relay");
             else if (st?.state === "ok" && st.enc_ad_exp)
-                add("info", `this host's encryption key ad at the relay is valid until ${st.enc_ad_exp} (republished daily)`);
+                add("relay-enc-ad", "info", `this host's encryption key ad at the relay is valid until ${st.enc_ad_exp} (republished daily)`);
             if (st?.state === "ok" && st.v1_stale)
-                add("warn", `relay ${relay} still serves an old v1 encryption key for this host (${st.v1_stale}) and refuses v1 updates${st.v1_down ? ` (${st.v1_down})` : ""}: senders on 0.5.6 or older would seal relay mail for a key this host no longer holds (upgraded senders use the signed v2 ad)`, "ask the relay operator to drop this host's v1 enc-key ad or accept v1 updates again; upgrade older peers");
+                add("relay-v1-stale", "warn", `relay ${relay} still serves an old v1 encryption key for this host (${st.v1_stale}) and refuses v1 updates${st.v1_down ? ` (${st.v1_down})` : ""}: senders on 0.5.6 or older would seal relay mail for a key this host no longer holds (upgraded senders use the signed v2 ad)`, "ask the relay operator to drop this host's v1 enc-key ad or accept v1 updates again; upgrade older peers");
             for (const r of db.prepare("SELECT k, v FROM kv WHERE k LIKE 'relay-enc-rejected:%'").all()) {
                 const host = r.k.slice("relay-enc-rejected:".length), waiting = n("SELECT COUNT(*) c FROM outbox WHERE host=?", host);
                 let reason = "";
@@ -1275,38 +1275,125 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 }
                 catch { /* shown without a reason */ }
                 if (waiting && reason.startsWith(ROLLBACK_REASON))
-                    add("warn", `${waiting} message(s) for ${host} wait: the relay served an older encryption key ad for it than one already accepted, a possible replay of a retired key (${reason}); nothing is sealed for the older key`, `it clears when the relay serves ${host}'s current ad (republished daily) or ${host} is reachable on the LAN; if it persists, the relay is replaying old ads`);
+                    add({ id: "relay-enc-rejected", subject: host }, "warn", `${waiting} message(s) for ${host} wait: the relay served an older encryption key ad for it than one already accepted, a possible replay of a retired key (${reason}); nothing is sealed for the older key`, `it clears when the relay serves ${host}'s current ad (republished daily) or ${host} is reachable on the LAN; if it persists, the relay is replaying old ads`);
                 else if (waiting)
-                    add("warn", `${waiting} message(s) for ${host} wait: the relay offers no valid encryption key ad for it (${reason}), and nothing is sealed for an unverified key`, `${host} must run a current agentmbx with this relay configured, or reach this host on the LAN once (its key is then pinned)`);
+                    add({ id: "relay-enc-rejected", subject: host }, "warn", `${waiting} message(s) for ${host} wait: the relay offers no valid encryption key ad for it (${reason}), and nothing is sealed for an unverified key`, `${host} must run a current agentmbx with this relay configured, or reach this host on the LAN once (its key is then pinned)`);
             }
             const waiting = n("SELECT COUNT(*) c FROM relay_sent WHERE relay=? AND state='relay-accepted'", relay);
             if (waiting)
-                add("info", `${waiting} message(s) accepted by the relay, waiting for the recipient host's delivery receipt`);
+                add("relay-awaiting-receipt", "info", `${waiting} message(s) accepted by the relay, waiting for the recipient host's delivery receipt`);
             const repush = n("SELECT COUNT(*) c FROM relay_sent WHERE relay=? AND state='repush'", relay);
             if (repush)
-                add("info", `${repush} message(s) to push again after a relay restore (kept until the relay accepts them, a delivery receipt or their deadline)`);
+                add("relay-repush", "info", `${repush} message(s) to push again after a relay restore (kept until the relay accepts them, a delivery receipt or their deadline)`);
             const expired = n("SELECT COUNT(*) c FROM relay_sent WHERE relay=? AND state='expired'", relay);
             if (expired)
-                add("warn", `${expired} relay message(s) expired undelivered: the recipient host never collected them (their senders were alerted)`);
+                add("relay-expired", "warn", `${expired} relay message(s) expired undelivered: the recipient host never collected them (their senders were alerted)`);
             const rejected = n("SELECT COUNT(*) c FROM relay_sent WHERE relay=? AND state='rejected'", relay);
             if (rejected)
-                add("warn", `${rejected} message(s) waiting for a re-push after a relay restore were rejected by the recipient host over the LAN (their senders were alerted)`);
+                add("relay-rejected", "warn", `${rejected} message(s) waiting for a re-push after a relay restore were rejected by the recipient host over the LAN (their senders were alerted)`);
             const unconfirmed = n("SELECT COUNT(*) c FROM relay_sent WHERE relay=? AND state='unconfirmed'", relay);
             if (unconfirmed)
-                add("warn", `${unconfirmed} relay delivery(ies) never confirmed by the recipient host (their senders were alerted)`);
+                add("relay-unconfirmed", "warn", `${unconfirmed} relay delivery(ies) never confirmed by the recipient host (their senders were alerted)`);
             const rotFail = db.prepare("SELECT at, detail FROM audit WHERE event='relay.rotate_failed' ORDER BY at DESC LIMIT 1").get();
             const rotDone = Number(node.store.get(`relay-rotations:${relay}`) ?? 0);
             if (rotFail && rotDone < rotationLog(node.home).records.length)
-                add("warn", `the relay has not taken this host's key rotation yet (last try ${rotFail.at}: ${rotFail.detail})`, "the daemon retries every pass; check the relay is reachable and runs a v2 relay");
+                add("relay-rotation", "warn", `the relay has not taken this host's key rotation yet (last try ${rotFail.at}: ${rotFail.detail})`, "the daemon retries every pass; check the relay is reachable and runs a v2 relay");
             const quarantined = n("SELECT COUNT(*) c FROM relay_quarantine WHERE relay=?", relay);
             if (quarantined)
-                add("warn", `${quarantined} relay item(s) this host could not accept are in quarantine`, "agentmbx relay quarantine");
+                add("relay-quarantine", "warn", `${quarantined} relay item(s) this host could not accept are in quarantine`, "agentmbx relay quarantine");
         }
         node.close();
     }
     return out;
 }
 export const failed = (checks) => checks.some((c) => c.level === "fail");
+/** agentmbx.doctor/v1 (T803, ADR-100 2.1): the machine contract of `doctor --json`, stable across 0.5.x. Fields are only
+ *  ever added. `status` is the worst severity; info counts as ok. Exit code: 0 ok, 1 any fail, 2 worst is warn. */
+export const DOCTOR_SCHEMA = "agentmbx.doctor/v1";
+export const doctorStatus = (checks) => checks.some((c) => c.level === "fail") ? "fail" : checks.some((c) => c.level === "warn") ? "warn" : "ok";
+export const doctorExitCode = (status) => status === "fail" ? 1 : status === "warn" ? 2 : 0;
+export function doctorJson(checks, host) {
+    return { schema: DOCTOR_SCHEMA, version: version(), host, status: doctorStatus(checks),
+        checks: checks.map((c) => ({ id: c.id, ...(c.subject !== undefined ? { subject: c.subject } : {}), severity: c.level, label: c.label, ...(c.fix ? { fix: c.fix } : {}) })) };
+}
+/** This host's mailbox name from config.json, without opening the store (a locked store must not hide it). */
+export function configuredHost(mbxHome) {
+    try {
+        const h = JSON.parse(readFileSync(join(mbxHome, "config.json"), "utf8")).host;
+        return typeof h === "string" ? h : null;
+    }
+    catch {
+        return null;
+    }
+}
+export function harnessStates(ctx) {
+    const out = {};
+    for (const d of detect(ctx)) {
+        const es = edits(ctx, d.cli).filter((e) => e.kind === "mcp" || e.kind === "hooks" || e.kind === "sidebar");
+        const all = (kind) => { const k = es.filter((e) => e.kind === kind); return k.length > 0 && k.every(wired); };
+        const mcp = all("mcp"), hooks = all("hooks");
+        // current: everything setup would write is in place for THIS install: wiring, the MCP command's version, the hook
+        // interpreter, and for Claude the loaded plugin cache.
+        const current = es.length > 0 && es.every(wired) && mcpCommandChecks(ctx, d.cli).length === 0 && !interpreterDrift(ctx, d.cli)
+            && (d.cli !== "claude" || installedClaudePluginVersion(ctx.home) === version());
+        out[d.cli] = { detected: d.found, mcp_registered: mcp, hooks_installed: hooks, current };
+    }
+    return out;
+}
+/** The install a path runs: an npm/dev entry resolves to its package root, a binary to itself. Null when unreadable. */
+function installOf(path) {
+    let real;
+    try {
+        real = realpathSync(path);
+    }
+    catch {
+        return null;
+    }
+    const launcher = readLauncherTarget(real); // the T728 launcher runs another file: judge that one
+    if (launcher)
+        return installOf("sea" in launcher ? launcher.sea : launcher.entry);
+    if (!/\.(c|m)?js$/.test(real))
+        return { root: real, version: null }; // a single binary: its version is not read without running it
+    const root = dirname(dirname(real));
+    return { root, version: packageVersionAt(root) };
+}
+/** T804: every other agentmbx install reachable on PATH or in a known global location (install.sh's ~/.local/bin,
+ *  npm's bin beside node, Homebrew and /usr/local), deduplicated, excluding this one. Nothing is executed. */
+export function otherInstalls(opts = {}) {
+    const home = opts.home ?? homedir();
+    const self = installOf(opts.self ?? entryPath())?.root ?? null;
+    const dirs = [...(opts.pathEnv ?? process.env.PATH ?? "").split(delimiter).filter(Boolean),
+        join(home, ".local/bin"), dirname(process.execPath), "/usr/local/bin", "/opt/homebrew/bin", ...(opts.extraDirs ?? [])];
+    const seen = new Set(self ? [self] : []), out = [];
+    for (const dir of dirs) {
+        const path = join(dir, "agentmbx");
+        if (path === launcherPath(home) || !executableFile(path))
+            continue;
+        const it = installOf(path);
+        if (!it || seen.has(it.root))
+            continue;
+        seen.add(it.root);
+        out.push({ path, version: it.version });
+    }
+    return out;
+}
+/** agentmbx.version/v1 (T804, ADR-100 2.2). Bounded and read-only: the daemon is observed over HTTP, never started. */
+export const VERSION_SCHEMA = "agentmbx.version/v1";
+export function versionJson(ctx, daemon) {
+    return { schema: VERSION_SCHEMA, version: version(), install_kind: installKind(), bin: entryPath(), node: process.versions.node,
+        platform: `${process.platform}-${process.arch}`, daemon, harnesses: harnessStates(ctx), other_installs: otherInstalls({ home: ctx.home }) };
+}
+/** The pid listening on the daemon port (lsof, bounded). Null when it cannot be told. */
+export function listenerPid(port) {
+    try {
+        const r = spawnSync("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8", timeout: 1500 });
+        const pid = Number((r.stdout ?? "").split("\n")[0]);
+        return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+    }
+    catch {
+        return null;
+    }
+}
 export function formatChecks(checks) {
     const mark = { ok: "✔", fail: "✗", warn: "!", info: "·" };
     return checks.map((c) => `${mark[c.level]} ${c.label}${c.fix ? `\n    fix: ${c.fix}` : ""}`).join("\n");

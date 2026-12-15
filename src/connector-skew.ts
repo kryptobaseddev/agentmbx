@@ -133,7 +133,7 @@ const DOCTOR_LIMIT = 20;
 /** Doctor rows: one warn per live connector behind the installed build, naming its session and both versions. */
 export function connectorSkewChecks(node: MbxNode, opts: { installed?: string; inspect?: Inspect; ctx?: SetupCtx; plugin?: OpencodePluginState } = {}): Check[] {
   let live: ConnectorObservation[] = [];
-  try { live = liveConnectors(node, opts); } catch (error) { return [{ level: "info", label: `connectors: version skew not assessed (${(error as Error).message.slice(0, 120)})` }]; }
+  try { live = liveConnectors(node, opts); } catch (error) { return [{ id: "connector-skew", level: "info", label: `connectors: version skew not assessed (${(error as Error).message.slice(0, 120)})` }]; }
   const installed = opts.installed ?? version();
   const behind = live.filter(c => c.relation === "behind" && c.session_id), unknown = live.filter(c => c.relation === "unknown");
   // An unbound connector names no session; many old idle ones would bury the sessions, so they share one row.
@@ -149,7 +149,7 @@ export function connectorSkewChecks(node: MbxNode, opts: { installed?: string; i
       const step = opencodePluginStep(pluginOf(), (serveStart.get(c.session_id) as { pid_start: string | null } | undefined)?.pid_start);
       if (step) fix += `; for its OpenCode plugin, ${step}`;
     }
-    checks.push({ level: "warn", label: `${c.cli ?? "unknown cli"}: ${who} runs connector ${c.version}; installed ${installed}`, fix });
+    checks.push({ id: "connector-skew", subject: c.session_id!, level: "warn", label: `${c.cli ?? "unknown cli"}: ${who} runs connector ${c.version}; installed ${installed}`, fix });
   }
   // T669: a current connector says nothing about the plugin module a running serve already loaded. The in-place handover
   // switches the MCP, and nothing hands the plugin over, so a session can run an older plugin with a current connector.
@@ -158,15 +158,15 @@ export function connectorSkewChecks(node: MbxNode, opts: { installed?: string; i
   const stalePlugin = opencodeSessions(node).filter(s => !covered.has(s.session_id) && opencodePluginStep(pluginOf(), s.pid_start));
   for (const s of stalePlugin.slice(0, DOCTOR_LIMIT)) {
     const step = opencodePluginStep(pluginOf(), s.pid_start)!;
-    checks.push({ level: "warn", label: `opencode: session ${s.session_id} (${s.agent}) runs an older plugin module than the installed ${installed}`,
+    checks.push({ id: "opencode-plugin-skew", subject: s.session_id, level: "warn", label: `opencode: session ${s.session_id} (${s.agent}) runs an older plugin module than the installed ${installed}`,
       fix: `its mbx connector switches in place and needs no restart; the plugin does not: ${step}` });
   }
-  if (stalePlugin.length > DOCTOR_LIMIT) checks.push({ level: "info", label: `opencode: ${stalePlugin.length - DOCTOR_LIMIT} more session(s) with a stale plugin module not listed` });
-  if (unbound.length) checks.push({ level: "warn", label: `connectors: ${unbound.length} unbound connector(s) behind ${installed}: ${unbound.slice(0, 8).map(c => `${c.cli ?? "?"} pid ${c.pid} on ${c.version}`).join(", ")}${unbound.length > 8 ? ", …" : ""}`,
+  if (stalePlugin.length > DOCTOR_LIMIT) checks.push({ id: "opencode-plugin-skew-more", level: "info", label: `opencode: ${stalePlugin.length - DOCTOR_LIMIT} more session(s) with a stale plugin module not listed` });
+  if (unbound.length) checks.push({ id: "connector-skew-unbound", level: "warn", label: `connectors: ${unbound.length} unbound connector(s) behind ${installed}: ${unbound.slice(0, 8).map(c => `${c.cli ?? "?"} pid ${c.pid} on ${c.version}`).join(", ")}${unbound.length > 8 ? ", …" : ""}`,
     fix: "an unbound connector holds no mailbox; it switches on its next mbx tool call, or ends with its session" });
-  if (behind.length > DOCTOR_LIMIT) checks.push({ level: "info", label: `connectors: ${behind.length - DOCTOR_LIMIT} more behind ${installed} not listed` });
-  if (unknown.length) checks.push({ level: "info", label: `connectors: ${unknown.length} live connector(s) report no comparable version (pid ${unknown.slice(0, 5).map(c => c.pid).join(", ")})` });
-  if (!behind.length && !unbound.length && live.length) checks.push({ level: "ok", label: `connectors: ${live.length - unknown.length} live connector(s), none behind ${installed}` });
+  if (behind.length > DOCTOR_LIMIT) checks.push({ id: "connector-skew-more", level: "info", label: `connectors: ${behind.length - DOCTOR_LIMIT} more behind ${installed} not listed` });
+  if (unknown.length) checks.push({ id: "connector-skew-unknown", level: "info", label: `connectors: ${unknown.length} live connector(s) report no comparable version (pid ${unknown.slice(0, 5).map(c => c.pid).join(", ")})` });
+  if (!behind.length && !unbound.length && live.length) checks.push({ id: "connector-skew", level: "ok", label: `connectors: ${live.length - unknown.length} live connector(s), none behind ${installed}` });
   return checks;
 }
 

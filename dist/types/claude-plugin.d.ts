@@ -32,6 +32,7 @@ export declare function installedClaudePluginVersion(home: string): string | nul
 export declare function classifyClaudePlugin(home: string, root?: string): Classified;
 export declare function claudePluginStep(home: string, mode: "install" | "uninstall", dryRun: boolean, runner: CliRunner, root?: string): PluginStep;
 export interface PluginCheck {
+    id: "claude-plugin";
     level: "ok" | "warn" | "info";
     label: string;
     fix?: string;
