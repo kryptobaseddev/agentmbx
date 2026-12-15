@@ -87,6 +87,8 @@ export function allocateProjectMailbox(node: MbxNode, folder: string, now = new 
 }
 
 export interface RewrittenRecipients { to: string[]; notes: string[] }
+/** <project>-lead: the office's second alias (T594). */
+const LEAD_SUFFIX = "-lead";
 
 /**
  * Replace a bare project name (or name@this-host) with the project's slot BEFORE the envelope is signed, so the signed bytes name the
@@ -121,6 +123,20 @@ export function rewriteProjectAliases(node: MbxNode, to: string[], project?: str
       if (!out.includes(local.slot)) out.push(local.slot);
       const held = node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(raw);
       notes.push(`${raw} is the project mailbox${held ? ` (a live mailbox of the same name exists; it does not receive this)` : ""}: delivered once to the project, read by its lead`);
+      continue;
+    }
+    // T594 (AC3): <project>-lead is the office too, unless a mailbox of that name already exists here (a persona, a lease, mail or a
+    // rename alias). That collision is never silently overwritten: the persona keeps its name and its mail, and the sender is told.
+    const office = plain && (host === undefined || host === node.host) && raw.endsWith(LEAD_SUFFIX) ? bySlot.get(raw.slice(0, -LEAD_SUFFIX.length)) : undefined;
+    if (office !== undefined) {
+      if (node.knownLocalName(raw)) {
+        notes.push(`${raw} is an existing mailbox on ${node.host}, so it receives this; the ${office.alias} project office is addressed as ${office.alias} or lead`);
+        if (!out.includes(raw)) out.push(raw);
+        continue;
+      }
+      if (office.source === "cleo") assertSingleHome(node, office.key, office.alias);
+      if (!out.includes(office.slot)) out.push(office.slot);
+      notes.push(`${raw} is the ${office.alias} project office: delivered once to the project, read by its lead`);
       continue;
     }
     // T493 S3: a project mailbox that lives on a paired host. Its slot comes from that host's signed directory, never from the sender.

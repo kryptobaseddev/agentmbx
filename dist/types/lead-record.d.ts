@@ -95,7 +95,8 @@ export interface LeadResolution {
     to: string[];
     leadAddress: string | null;
 }
-/** Expand `lead` and `role:lead` to the owner-designated lead before the envelope is signed.
+/** Expand `lead` and `role:lead` to the project's current lead before the envelope is signed: its project office on this host
+ *  (T594), else the lead's address on its paired host.
  *  Any other role stays a fan-out. Both tokens are one address and are de-duplicated. A prebuilt
  *  envelope is not passed here: its signature already commits to `to`. Holder liveness is NOT
  *  consulted here (that graph belongs to receipts); the returned leadAddress lets the caller mark
