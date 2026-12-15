@@ -14,6 +14,7 @@ import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead
 import { GLOBAL_SCOPE, effectiveMode, makeLeadMode, storeLeadMode, type LeadMode } from "../src/lead-seat.ts";
 import { runLeadSuccession } from "../src/lead-succession.ts";
 import { MbxNode } from "../src/node.ts";
+import { buildEnvelope, signEnvelope } from "../src/envelope.ts";
 import { applyCutover, closedKey, cutoverJournal, planCutover, readCutover, resumeCutover, type CutoverAuth, type CutoverOp, type CutoverPlan } from "../src/project-inbox.ts";
 import { allocateProjectMailbox, projectKeysOf, slotFor } from "../src/project-mailbox.ts";
 import { resolveProject } from "../src/project-key.ts";
@@ -368,4 +369,31 @@ test("T595: the CLI previews dispositions and lists members without changing any
   const { plan, decision } = JSON.parse(json.stdout);
   assert.deepEqual([plan.op, plan.source, plan.dest, plan.preview.pending, decision.approval], ["forward-retire", "gone", w.office, 1, "mode"]);
   assert.match(cli("lead", "inbox", "journal", "--project", w.A).stdout, /no inbox cutovers/);
+});
+
+test("T595: mail from a paired host to a closed mailbox is refused, never stored undeliverable; mixed lists deliver to the open recipients", (t) => {
+  const w = world(t); w.mode("balanced");
+  w.dead("shut"); w.live("heir");
+  assert.equal(w.asLead(w.plan("close", "shut").plan).outcome, "closed");
+  const beta = generateKeyPair();
+  w.n.addApprovedPeer({ host: "beta", pubkey: beta.publicKey, owner_pubkey: beta.publicKey, addr: "unused" }, "fixture");
+  const from = (to: string[], subject: string) => signEnvelope(buildEnvelope({ from: "remote@beta", to, subject, body: subject }), "beta", beta.publicKey, beta.privateKey);
+  const stored = (id: string) => !!w.n.store.db.prepare("SELECT 1 FROM messages WHERE id=?").get(id);
+  // Every recipient closed: rejected (the sending host's outbox alerts its sender), nothing stored.
+  const only = from(["shut@alpha"], "to the closed one");
+  assert.equal(w.n.receive(only, "beta"), "rejected:shut is closed to new mail by its project");
+  assert.equal(stored(only.id), false);
+  assert.ok(w.audits("receive.skipped").some((x) => x.msg === only.id && /shut is closed to new mail/.test(x.notes.join(" "))));
+  // Mixed: the open recipient gets it, the closed one is audited as skipped.
+  const mixed = from(["shut@alpha", "heir@alpha"], "to both");
+  assert.equal(w.n.receive(mixed, "beta"), "accepted");
+  assert.deepEqual(w.deliveries(mixed.id), ["heir:delivered"]);
+  assert.ok(w.audits("receive.skipped").some((x) => x.msg === mixed.id && /shut is closed to new mail/.test(x.notes.join(" "))));
+  // A local send still tells its sender.
+  const local = w.n.send({ from: "outsider", to: ["shut"], subject: "local", body: "local" });
+  assert.deepEqual(local.local, []);
+  assert.ok(local.warnings.some((x) => /shut is closed to new mail by its project; not delivered here/.test(x)));
+  // Reopened: the same kind of peer mail is accepted again.
+  assert.equal(w.asLead(w.plan("reopen", "shut").plan).outcome, "reopened");
+  assert.equal(w.n.receive(from(["shut@alpha"], "after reopen"), "beta"), "accepted");
 });

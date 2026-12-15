@@ -5,6 +5,7 @@
 - **Mode-gated project inbox dispositions and membership tools (T595, T588 S5).** `agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir>` and `agentmbx lead members [list|add|remove]` preview first and act with `--apply`.
   - **Authority.** Strict needs the owner's signature over the exact plan. Balanced and yolo let the project's current lead act from its own session, with a digest or an audit entry.
   - **Promotion keeps.** An automatic lead appointment records `keep`: the persona keeps its lease and inbox.
+  - **Closed mailboxes.** A closed mailbox refuses new mail with a reason. If every recipient on this host is closed, mail from a paired host is rejected (not stored), and the sending host alerts its sender.
   - **Boundaries.** A live or unknown-held inbox never moves or closes. Lease tokens are never copied, and no grant changes. Nothing crosses projects, and nothing is deleted. Moved mail keeps its message ids, sender and provenance.
   - **Journal.** Each operation is a cutover journaled as prepared, committed and finalized, guarded by the seat epoch and head, the mode generation and the source's lease generation. A stale cutover aborts with nothing moved. `lead inbox resume <id>` finishes one interrupted by a crash, and a retry never moves mail twice. Details: docs/POLICY.md.
 

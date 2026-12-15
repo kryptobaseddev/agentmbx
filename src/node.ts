@@ -65,6 +65,8 @@ export interface Session { priv: string; pub: string; grant: Grant | null }
 export interface SendProvenanceScope { cli: string; session_id: string; context?: string; sources?: string[]; payload?: "agent" | "firsthand-outside" | "derived-outside" }
 interface InputContext { v: 1; id: string; parents: string[]; unknown: boolean }
 const provenanceId = (id: unknown): id is string => typeof id === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
+/** T595: the note route() gives for a mailbox its project closed (receive() turns an all-closed delivery into a rejection). */
+const CLOSED_NOTE = " is closed to new mail by its project";
 export type ReceiveResult = "accepted" | "duplicate" | `rejected:${string}`;
 
 /** Session rows refresh every 60 s while the MCP server lives; older rows (or dead pids) are not trusted for identity. */
@@ -709,7 +711,7 @@ export class MbxNode {
       const renamed = name !== raw ? { renamed_from: raw } : {};
       // T595: a mailbox its project closed refuses new mail visibly; what it already accepted, and its history, stay.
       if ((!host || host === this.host) && this.store.get(`inbox-closed:${name}`) !== undefined) {
-        warnings.push(`${name} is closed to new mail by its project; not delivered (its accepted mail and history stay)`);
+        warnings.push(`${name}${CLOSED_NOTE}; not delivered here (its accepted mail and history stay)`);
         continue;
       }
       if (host) {
@@ -926,6 +928,9 @@ export class MbxNode {
     }
     const skipped = r.warnings.filter((w) => w.includes("not delivered here"));
     if (skipped.length) this.store.audit("receive.skipped", { msg: e.id, from: e.from, notes: skipped.slice(0, 10) });
+    // T595: every recipient here closed its inbox. Refuse the envelope (nothing stored), so the sending host's rejection path tells its sender.
+    const closed = skipped.filter((w) => w.includes(CLOSED_NOTE)).map((w) => w.slice(0, w.indexOf(CLOSED_NOTE)));
+    if (!r.local.size && closed.length) return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
     const stored = this.store.tx(() => {
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
       for (const a of r.local) this.store.addDelivery(e.id, a);
