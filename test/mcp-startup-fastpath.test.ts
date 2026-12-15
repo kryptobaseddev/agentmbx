@@ -19,6 +19,9 @@ const INITIALIZE_LOCK_MS = 10_000;
 // well before the writer releases, while local performance keeps its strict budget.
 const INITIALIZE_MAX_MS = process.env.CI ? INITIALIZE_LOCK_MS * 0.3 : 500;
 const COLD_START_P99_MAX_MS = process.env.CI ? 6000 : 2000;
+// The hook's own startup deadline is 1500ms (src/cli.ts). The rest of this budget is node spawn and module
+// load, which on shared macos-15-intel runners has exceeded 1.5s on its own (release run 49164360329).
+const HOOK_MAX_MS = process.env.CI ? 6000 : 3000;
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "mbx-startup-")), home = join(root, "mail");
@@ -129,7 +132,8 @@ for (const recover of [true, false]) test(`a separate session-start hook ${recov
   if (resumed) assert.equal((await resumed).result?.structuredContent?.agent, "reader", server.stderr());
   const result = await hook;
   assert.equal(result.code, 0, result.stderr);
-  assert.ok(performance.now() - started < 3000, "the hook must not wait indefinitely for MCP readiness");
+  const hookMs = performance.now() - started;
+  assert.ok(hookMs < HOOK_MAX_MS, `the hook must not wait indefinitely for MCP readiness: ${hookMs.toFixed(0)}ms (limit ${HOOK_MAX_MS}ms)`);
   assert.doesNotMatch(result.stdout, /no mailbox identity|action.*claim|action.*register/);
   if (recover) assert.match(result.stdout, /You are reader@alpha/);
   else { assert.match(result.stdout, /identity is still resuming/); writeFileSync(release, "ready"); }
