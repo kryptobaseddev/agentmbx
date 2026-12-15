@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { type LeadRecord } from "./lead-record.ts";
-import type { MbxNode } from "./node.ts";
+import { type ProcessEvidence } from "./identity-leases.ts";
+import { type MbxNode } from "./node.ts";
 import type { Store } from "./store.ts";
 export declare const LEAD_MODES: readonly ["strict", "balanced", "yolo"];
 export type LeadMode = (typeof LEAD_MODES)[number];
@@ -136,13 +137,56 @@ export interface SeatHead {
 export declare function seatHead(node: MbxNode, project: string, e: SeatEntry, now: Date): SeatHead;
 /** The current head of `project` from its seat, or the legacy v1 head (epoch 0) when the seat was never written. */
 export declare function currentHead(node: MbxNode, project: string, key: string, now: Date): SeatHead | null;
-/** Live = an unreleased identity lease whose heartbeat is inside its idle TTL (database evidence only; T593 adds native-session proof). */
+/** Live = an unreleased identity lease whose heartbeat is inside its idle TTL (database evidence only). Lead grants use it;
+ *  the lead seat itself uses leadLiveness, which adds the T583 native-session proof (T593). */
 export declare function leaseLive(store: Store, agent: string, now?: number): boolean;
+/** The renewal cadence: the shared MCP lease heartbeat (no lead-specific timer exists). */
+export declare const LEAD_HEARTBEAT_MS = 60000;
+/** D039: a lead whose heartbeat is this old (600 s, ten missed beats) is stale. The same threshold as T583's idle conversation. */
+export declare const LEAD_STALE_MS: number;
+/** active/idle: a verified holder with a fresh heartbeat (idle = alive, no mbx activity for 600 s). stale: heartbeat at or past
+ *  600 s. released: no current lease. dead/pid-reused: the holder process is gone or its pid is another process. unknown: no
+ *  usable evidence (a paired host, a harness without a native session id, unreadable process, a shared MCP renewing for a quiet
+ *  conversation, a clock step). An assessment only: it grants no authority and never takes, renews or releases a lease. */
+export type LeadLivenessState = "active" | "idle" | "stale" | "unknown" | "released" | "dead" | "pid-reused";
+export interface LeadLiveness {
+    state: LeadLivenessState;
+    reason: string;
+    /** native: this host's own lease, process and session evidence. peer: the head is on another host; nothing native crosses. */
+    scope: "native" | "peer";
+    /** The project's authoritative home (its mailbox home, else this host) and whether this host is it. */
+    home: string;
+    authoritative: boolean;
+    /** The exact native session and holder generation the evidence is about (sha256 of the lease token; the token never leaves). */
+    session: {
+        cli: string;
+        session_id: string;
+    } | null;
+    generation: string | null;
+    heartbeat_at: string | null;
+    heartbeat_age_s: number | null;
+    /** Released only: the same native session still runs (T699), so release alone is not proof the lead is gone. */
+    session_running?: boolean;
+    cadence_s: number;
+    stale_after_s: number;
+}
+export interface LivenessProbe {
+    inspect?: (pid: number) => ProcessEvidence;
+}
+/** One holder's liveness, read from the T583 source: the identity lease the shared MCP heartbeat renews, the holder process, and
+ *  the T583/T699 availability rule. Read-only. */
+export declare function leadLiveness(node: MbxNode, o: {
+    agent: string;
+    host: string;
+    key: string;
+    now: number;
+} & LivenessProbe): LeadLiveness;
 /** ADR-100 2.5 lease states. */
 export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
-/** What a stale verdict rests on. lease-lost: the lead's lease here was released or aged out (real staleness, replaceable under
- *  the mode). unknown: the lead is on another host and its liveness is not visible here. unverified: the head failed verification.
- *  Only lease-lost permits automatic replacement; the other two stay with the owner (or T593/T594 cross-host liveness). */
+/** What a stale verdict rests on. lease-lost: positive evidence the lead is gone (heartbeat 600 s old, released with its session
+ *  ended, dead process or reused pid); replaceable under the mode. unknown: no usable evidence (a paired host, an unverifiable
+ *  process or harness, a quiet shared conversation). unverified: the head failed verification. Only lease-lost permits
+ *  automatic replacement; the other two stay with the owner. */
 export type StaleEvidence = "lease-lost" | "unknown" | "unverified";
 export interface LeadState {
     project: string;
@@ -160,14 +204,18 @@ export interface LeadState {
         exp: string;
         authority: "owner" | "mode";
     } | null;
+    /** T593: the head holder's liveness behind live/stale (null when there is no valid head to observe). */
+    liveness: LeadLiveness | null;
     mode: EffectiveMode;
 }
 /** The queryable lead state of one project. Metadata only: no keys, lease tokens, signatures or mail. */
-export declare function leadState(node: MbxNode, project: string, now?: Date): LeadState;
+export declare function leadState(node: MbxNode, project: string, now?: Date, probe?: LivenessProbe): LeadState;
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
 export declare function leadStateBrief(node: MbxNode, project: string | undefined): {
     state: LeadSeatState;
     evidence: StaleEvidence | null;
+    liveness: LeadLivenessState | null;
+    heartbeat_age_s: number | null;
     epoch: number;
     mode: LeadMode;
     mode_source: EffectiveMode["source"];
@@ -175,9 +223,9 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
 } | null;
 /**
  * Appoint `agent` as lead of `project` automatically, under the owner-signed mode: the primitive S4 succession calls.
- * One home transaction: the project's home must be this host, the candidate must hold a live lease here, the seat must be at
- * `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence (lead.replace-stale; a
- * head that is only unseen from here or failed verification is refused and left to the owner), and the effective mode must
+ * One home transaction: the project's home must be this host, the candidate must have verified live native liveness here (T593),
+ * the seat must be at `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence
+ * (lead.replace-stale; a head whose liveness is unknown or that failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
  */
@@ -187,7 +235,7 @@ export declare function appointLead(node: MbxNode, o: {
     expectedEpoch: number;
     ttlMs?: number;
     now?: Date;
-}): {
+} & LivenessProbe): {
     appointment: LeadAppointment;
     entry: SeatEntry;
     decision: ModeDecision;

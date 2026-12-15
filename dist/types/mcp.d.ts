@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type Envelope, type ExternalExposure } from "./envelope.ts";
+import { MCP_HEARTBEAT_MS } from "./identity-availability.ts";
 import { MbxNode, type RouteTarget } from "./node.ts";
 import { type RecipientReceipt } from "./receipts.ts";
 /** Scripted mailbox access. `reply` is not a CLI command; an answer is `send --reply-to`. */
@@ -125,6 +126,5 @@ export declare const taintCause: (t: Taint) => string;
 /** Tell the sender why its message went out external and when that ends (T344): agents were re-tainting each other silently. */
 export declare const externalWarning: (origin: "agent" | "external" | undefined, taint: Taint | null) => string[];
 export declare function runMcp(existing?: MbxNode): Promise<void>;
-/** The MCP lease heartbeat cadence (T343 review nit: one constant shared by mcp.ts and cli.ts's watcher). */
-export declare const MCP_HEARTBEAT_MS = 60000;
+export { MCP_HEARTBEAT_MS };
 export type { Envelope };

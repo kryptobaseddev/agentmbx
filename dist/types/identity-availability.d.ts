@@ -5,6 +5,8 @@ import { type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
  * its lease never expires on its own. A dedicated session process (Claude, terminal Kimi) is never taken over this way.
  */
 export declare const SHARED_IDLE_MS: number;
+/** The MCP lease heartbeat cadence (T343 review nit: one constant shared by mcp.ts, cli.ts's watcher and lead liveness, T593). */
+export declare const MCP_HEARTBEAT_MS = 60000;
 export declare const activityKey: (name: string) => string;
 export interface LeaseActivity {
     at: number;

@@ -17,7 +17,7 @@ import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } f
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, IdentityLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
-import { activityKey, holderProviderView, identityAvailability, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.ts";
+import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.ts";
 import { CodexActivity } from "./codex-activity.ts";
 import { reviveMailbox } from "./identity-cleanup.ts";
 import { AUTO_NAME_RE, crossHostKey, linkedKey, noteProject, projectOf, registeredIdentity, registerIdentity, renameRegistration, ROLE_RE, sessionHint, UNSPECIFIED_ROLE } from "./registry.ts";
@@ -2240,7 +2240,6 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   }, MCP_HEARTBEAT_MS));
 }
 
-/** The MCP lease heartbeat cadence (T343 review nit: one constant shared by mcp.ts and cli.ts's watcher). */
-export const MCP_HEARTBEAT_MS = 60_000;
+export { MCP_HEARTBEAT_MS };
 
 export type { Envelope };

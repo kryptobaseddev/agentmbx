@@ -11,6 +11,8 @@ import { procStartEpochMs } from "./proc.js";
  * its lease never expires on its own. A dedicated session process (Claude, terminal Kimi) is never taken over this way.
  */
 export const SHARED_IDLE_MS = 10 * 60_000;
+/** The MCP lease heartbeat cadence (T343 review nit: one constant shared by mcp.ts, cli.ts's watcher and lead liveness, T593). */
+export const MCP_HEARTBEAT_MS = 60_000;
 export const activityKey = (name) => `lease-activity:${name}`;
 export function parseActivity(raw) {
     if (!raw)
