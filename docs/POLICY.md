@@ -209,21 +209,36 @@ The **autonomy mode** decides who approves lead lifecycle actions. The owner sig
 An **automatic appointment** (`appointLead`, called by succession in later slices) is a v2 `lead-appointment` record. Its home host attests it with the host key, and it names the signed mode record and generation that allowed it. It is never an owner signature and never carries one. It is refused unless all of these hold:
 
 - the project's home is this host;
-- the candidate holds a live identity lease here;
+- the candidate has verified live native liveness here (`active` or `idle`, below; T593), not just an unexpired lease row;
 - the seat is still at the expected epoch;
-- the head is vacant (none, expired or revoked), or stale because its lease here was lost (evidence `lease-lost`). A lead on another host whose liveness is not visible here (`unknown`, refused with `LEAD_SEAT_UNKNOWN`) or a head that failed verification (`unverified`, `LEAD_SEAT_FAULT`) is never replaced automatically: only the owner's `lead set` replaces it until T593/T594 bring cross-host liveness;
+- the head is vacant (none, expired or revoked), or stale on positive evidence that its lead is gone (evidence `lease-lost`). A lead whose liveness is `unknown` (another host, unverifiable process or harness, a quiet shared conversation; refused with `LEAD_SEAT_UNKNOWN`) or a head that failed verification (`unverified`, `LEAD_SEAT_FAULT`) is never replaced automatically: only the owner's `lead set` replaces it;
 - the effective mode is a verified balanced or yolo record.
 
 An appointed lead carries no grants and never inherits an earlier record's. The owner revokes it with `lead revoke` like any lead. That revocation is appended to the seat at the next epoch.
 
 **Lead state.** `agentmbx lead state [--project <dir>] [--json]` and the `lead_state` field of `mbx_whoami` report the ADR-100 lease states:
 
-- `live`: a valid head whose identity lease here is unreleased with a fresh heartbeat;
-- `stale`, with `evidence` naming what the verdict rests on: `lease-lost` (its lease here was released or aged out), `unknown` (the lead is on another host) or `unverified` (the head failed verification; never treated as vacant);
+- `live`: a valid head whose holder is verified alive (liveness `active` or `idle`);
+- `stale`, with `evidence` naming what the verdict rests on: `lease-lost` (positive evidence the lead is gone), `unknown` (no usable evidence) or `unverified` (the head failed verification; never treated as vacant);
 - `expired` or `revoked`;
 - `none`: never designated.
 
-Each also reports the epoch and the effective mode. Liveness is lease evidence only until T593 adds native-session proof.
+Each also reports the epoch and the effective mode.
+
+**Lead liveness (T593).** A live or stale verdict carries a `liveness` object read from the shared T583 source: the identity lease that the MCP server renews every 60 s (`MCP_HEARTBEAT_MS`), the holder process, and the T583/T699 availability rule. There is no lead registry and no lead timer. It names the exact native session (`cli`, `session_id`), the holder generation (sha256 of the lease token; the token is never shown), the heartbeat time and age, the project's authoritative home and whether this host is it. Liveness is an assessment: it never grants authority and never takes, renews or releases a lease. Reading it writes nothing.
+
+| Liveness | Evidence | Lead state |
+|---|---|---|
+| `active` | verified holder, heartbeat under 600 s, mbx activity under 600 s | `live` |
+| `idle` | verified holder, heartbeat under 600 s, quiet for 600 s or more | `live` |
+| `stale` | heartbeat 600 s old or more (ten missed beats), or the lease expired idle | `stale`, `lease-lost` |
+| `dead` | the holder process exited | `stale`, `lease-lost` |
+| `pid-reused` | the holder pid is now another process | `stale`, `lease-lost` |
+| `released` | no current lease and the session is not running (or never held one here) | `stale`, `lease-lost` |
+| `released` + `session_running` | released, but the same native session still runs (an evicted MCP, T699) | `stale`, `unknown` |
+| `unknown` | a paired-host head (scope `peer`; native evidence does not cross hosts), an unreadable process, a harness with no native session id, a shared MCP renewing a conversation quiet for 600 s (connector health, not proof the conversation is open), or a clock step back | `stale`, `unknown` |
+
+Only the shared MCP heartbeat renews liveness; mbx activity alone does not. The 600 s threshold is D039's. A paired-host lead stays `unknown` at any age, never `stale`, so a partition cannot promote a second lead. The signed peer roster is not used: it names no session or holder generation.
 
 **Legacy and rollback.** Signed v1 lead records stay valid and unchanged. A project with no seat yet is at epoch 0 and is led by its newest authenticated v1 record, including an expired or revoked one, exactly as before. Its first seat write is epoch 1. Writes to `project_leads`, `lead_seats` and `lead_modes` need a database function that only seat-aware runtimes register, so an older runtime cannot set, revoke or grant a lead behind the seat. It can still open and read the store: a reader cannot be fenced, so a downgraded runtime may still show the old v1 head. Seat rows cannot be updated or deleted.
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Lead liveness from the shared native heartbeat (T593, T588 S3; D039).** `lead state`, `lead show` and `mbx_whoami` (`lead_state`) now judge a lead by the T583 liveness source, not the lease row alone: the exact native session, its holder generation and the MCP lease heartbeat (60 s cadence, stale at 600 s).
+  - A new `liveness` field says `active`, `idle`, `stale`, `dead`, `pid-reused`, `released` or `unknown`, with the heartbeat age and the project's authoritative home.
+  - Only positive evidence the lead is gone (heartbeat 600 s old, dead process, reused pid, released with its session ended) is `lease-lost` and replaceable under the mode. A paired-host lead, an unverifiable process or harness, a released lease whose session still runs, or a shared MCP renewing a quiet conversation is `unknown` and stays with the owner, so a partition cannot promote a second lead.
+  - An automatic appointment's candidate now needs verified live native liveness here, not just an unexpired lease row.
+  - Liveness is read-only: it grants nothing and takes, renews or releases no lease. Table: docs/POLICY.md.
 - **Owner-signed lead autonomy modes and an epoch-fenced lead seat (T592, T588 S2; ADR-100 invariant 3; D049, D054).**
   - **Mode.** `agentmbx lead mode set <strict|balanced|yolo>` signs one global mode, and every project inherits it. `--project` signs an override; `inherit` removes it.
   - **Generations.** Each change is a compare-and-swap on its scope's generation, so replays and concurrent losers are refused.

@@ -104,7 +104,9 @@ test("T592 AC3: an automatic appointment attests the signed mode that allowed it
   assert.equal(activeLead(w.n, w.project)?.id, a.id);
   const s = leadState(w.n, w.project);
   assert.deepEqual([s.state, s.epoch, s.head?.authority, s.head?.agent], ["live", 1, "mode", "first-lead"]);
-  assert.deepEqual(leadStateBrief(w.n, w.project), { state: "live", evidence: null, epoch: 1, mode: "balanced", mode_source: "global", mode_signed: true });
+  const { heartbeat_age_s, ...brief } = leadStateBrief(w.n, w.project)!;
+  assert.deepEqual(brief, { state: "live", evidence: null, liveness: "idle", epoch: 1, mode: "balanced", mode_source: "global", mode_signed: true });
+  assert.ok(heartbeat_age_s !== null && heartbeat_age_s >= 0 && heartbeat_age_s < 600);
   const audit = w.n.store.db.prepare("SELECT detail FROM audit WHERE event='lead.appointed'").get() as { detail: string };
   assert.equal(JSON.parse(audit.detail).mode.id, m.id);
   // A live head is not taken over; lease loss makes it stale, and the same catalog then allows a fresh appointment.

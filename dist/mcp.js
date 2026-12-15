@@ -17,7 +17,7 @@ import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } f
 import { kimiMultiHost } from "./kimi-web.js";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.js";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, IdentityLeases, inspectLeaseProcess } from "./identity-leases.js";
-import { activityKey, holderProviderView, identityAvailability, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.js";
+import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.js";
 import { CodexActivity } from "./codex-activity.js";
 import { reviveMailbox } from "./identity-cleanup.js";
 import { AUTO_NAME_RE, crossHostKey, linkedKey, noteProject, projectOf, registeredIdentity, registerIdentity, renameRegistration, ROLE_RE, sessionHint, UNSPECIFIED_ROLE } from "./registry.js";
@@ -2570,5 +2570,4 @@ async function configureMcp(server, node, startupClosed) {
         }
     }, MCP_HEARTBEAT_MS));
 }
-/** The MCP lease heartbeat cadence (T343 review nit: one constant shared by mcp.ts and cli.ts's watcher). */
-export const MCP_HEARTBEAT_MS = 60_000;
+export { MCP_HEARTBEAT_MS };
