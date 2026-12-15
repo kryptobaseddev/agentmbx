@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A reply reaches the persona that asked, even when its name matches a project mailbox (T806).** A live persona named like its project (for example axiom-app) could send but never be answered: replies to it went to the project mailbox of the same name. A reply now goes back to the exact mailbox that sent the message it answers, checked only among messages the replier can see. New mail to the bare project name, or name@this-host without a reply, still goes to the project mailbox (T493).
+
 ## 0.5.66 (2026-12-14)
 
 - **`cleo login` can sign this host in to the AgentMBX cloud (T799, owner decision D048).** The AgentMBX half of single sign-on, built with the CLEO lead (cleocode T14917):

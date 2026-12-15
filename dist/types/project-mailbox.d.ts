@@ -47,7 +47,7 @@ export interface RewrittenRecipients {
  * divert project mail into a personal inbox. Anything that is not an allocated alias passes through untouched; a prebuilt,
  * already-signed envelope is never passed here. Two spellings of one project collapse to one recipient.
  */
-export declare function rewriteProjectAliases(node: MbxNode, to: string[], project?: string): RewrittenRecipients;
+export declare function rewriteProjectAliases(node: MbxNode, to: string[], project?: string, replySender?: string | null): RewrittenRecipients;
 /**
  * The project keys a mailbox name belongs to. A project mailbox slot belongs to its own project. A persona belongs to the projects
  * in its identity_projects bindings (T515: the explicit membership, never a cwd or a folder name): the CLEO id stored with the

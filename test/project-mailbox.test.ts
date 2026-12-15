@@ -135,6 +135,30 @@ test("T493 AC1: only an allocated alias is rewritten; broadcast, role, owner and
   assert.match(note, /live mailbox of the same name exists/);
 });
 
+test("T806: a reply to a live persona named like the project mailbox reaches that persona; new mail to the bare name still goes to the project", (t) => {
+  const w = world(t);
+  const { mailbox } = allocateProjectMailbox(w.n, w.folder);
+  w.n.store.db.prepare("DELETE FROM kv WHERE k='alias:agentmbx'").run(); // a live persona of this name is not a forward
+  w.n.registerAgent("agentmbx"); w.hold("agentmbx", "persona-session");
+  const asked = w.n.send({ from: "agentmbx", to: ["agentmbx-builder"], subject: "proof", body: "answer me", kind: "request" });
+  assert.equal(asked.envelope.from, "agentmbx@testhost");
+  // mbx_reply answers m.from_addr; a CLI reply may name the bare name. Both reach the persona that asked.
+  for (const to of [["agentmbx@testhost"], ["agentmbx"]]) {
+    const r = w.n.send(w.draft(to, { kind: "reply", reply_to: asked.envelope.id, thread: asked.envelope.thread }));
+    assert.deepEqual(r.envelope.to, ["agentmbx@testhost"], `reply to ${to[0]} names the persona in the signed envelope`);
+    assert.deepEqual(w.deliveriesOf(r.envelope.id).map((d) => d.agent), ["agentmbx"], "delivered to the persona, not the project slot");
+  }
+  // Without reply_to, the bare name and name@this-host keep their T493 meaning: the project mailbox.
+  assert.deepEqual(w.n.send(w.draft(["agentmbx"])).envelope.to, [mailbox.slot]);
+  assert.deepEqual(w.n.send(w.draft(["agentmbx@testhost"])).envelope.to, [mailbox.slot]);
+  // A reply to a message from someone else does not open the exemption for the alias.
+  const other = w.n.send({ from: "agentmbx-lead", to: ["agentmbx-builder"], subject: "x", body: "y", kind: "message" });
+  assert.deepEqual(w.n.send(w.draft(["agentmbx"], { reply_to: other.envelope.id })).envelope.to, [mailbox.slot]);
+  // A reply_to the sender cannot see grants nothing.
+  const hidden = w.n.send({ from: "agentmbx", to: ["agentmbx-lead"], subject: "private", body: "z", kind: "message" });
+  assert.deepEqual(w.n.send(w.draft(["agentmbx"], { reply_to: hidden.envelope.id })).envelope.to, [mailbox.slot]);
+});
+
 // ── allocation and names ────────────────────────────────────────────────────────────────────────────────────
 
 test("T493: allocation is idempotent, keeps the first alias and home host, and one CLEO project is one mailbox from every checkout", (t) => {

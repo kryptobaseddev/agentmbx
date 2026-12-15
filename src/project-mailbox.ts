@@ -94,7 +94,7 @@ export interface RewrittenRecipients { to: string[]; notes: string[] }
  * divert project mail into a personal inbox. Anything that is not an allocated alias passes through untouched; a prebuilt,
  * already-signed envelope is never passed here. Two spellings of one project collapse to one recipient.
  */
-export function rewriteProjectAliases(node: MbxNode, to: string[], project?: string): RewrittenRecipients {
+export function rewriteProjectAliases(node: MbxNode, to: string[], project?: string, replySender?: string | null): RewrittenRecipients {
   const rows = node.store.db.prepare("SELECT alias,slot,key,source FROM project_mailboxes WHERE alias IS NOT NULL").all() as { alias: string; slot: string; key: string; source: string }[];
   const anyPeer = !!node.store.db.prepare("SELECT 1 FROM peer_project_mailboxes LIMIT 1").get();
   const remoteSlots = to.some((t) => { const at = t.indexOf("@"); return at > 0 && isSlotName(t.slice(0, at)) && t.slice(at + 1) !== node.host; });
@@ -107,6 +107,14 @@ export function rewriteProjectAliases(node: MbxNode, to: string[], project?: str
     const at = t.indexOf("@");
     const raw = at === -1 ? t : t.slice(0, at), host = at === -1 ? undefined : t.slice(at + 1);
     const plain = !t.includes(":") && t !== "*" && t !== "owner";
+    // T806: a reply goes back to the mailbox that sent the message it answers. A persona whose name equals a project alias
+    // sent from its own mailbox, so its reply must not be diverted into the project mailbox of the same name.
+    if (plain && replySender && (host === undefined || host === node.host) && replySender === `${raw}@${node.host}`) {
+      if (bySlot.has(raw)) notes.push(`${raw}@${node.host} sent the message this answers, so the reply goes to it, not to the project mailbox of the same name`);
+      const exact = `${raw}@${node.host}`;
+      if (!out.includes(exact)) out.push(exact);
+      continue;
+    }
     const local = plain && (host === undefined || host === node.host) ? bySlot.get(raw) : undefined;
     if (local !== undefined) {
       if (local.source === "cleo") assertSingleHome(node, local.key, raw); // two hosts that both allocated this project: no guess
