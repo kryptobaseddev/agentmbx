@@ -1,5 +1,6 @@
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.js";
 import { mailboxLiveness } from "./receipts.js";
+import { coalesceUrgentNotice } from "./lead-escalation.js";
 export const DEFAULT_RETURN_DAYS = 7;
 const SINCE_KEY = "stranded-return-since";
 const NOTICE_FROM = "mbx";
@@ -123,12 +124,16 @@ export function escalateUnheldMail(node, now = Date.now(), notify) {
         node.store.set(escalatedKey(r.id, r.mailbox), new Date(now).toISOString()); // before the notice: at most one per copy
         // T493: a project mailbox has no holder to claim; its reader is the project's lead, so the remedy is the lead's, not "claim pm-...".
         const project = projectMailboxBySlot(node.store, r.mailbox);
-        notify?.("AgentMBX: urgent mail with no live holder", project
-            ? `${r.subject} — the project mailbox ${projectLabel(project)}@${node.host} has no live reader, so an ${why} from ${r.sender} waits unread. `
-                + `The owner sees this notice once. Remedy: reconnect the project's lead, or designate one (agentmbx lead set <agent> --project <dir>).`
-            : `${r.subject} — ${r.mailbox}@${node.host} has no live holder, so an ${why} from ${r.sender} waits unread. `
-                + `The owner sees this notice once. Remedies: claim the mailbox (mbx_identity action=claim name=${r.mailbox}) or forward it (agentmbx identity forward ${r.mailbox} <to>).`);
-        node.store.audit("mailbox.escalated", { msg: r.id, mailbox: r.mailbox, from: r.sender, urgent: why });
+        // T596: urgent office copies share the project's escalation episode: the first one reaches the owner, a pile-up coalesces
+        // (counted on the episode, reported at its owner rung). Every copy still gets its exactly-once marker and audit row.
+        const coalesced = !!project && !coalesceUrgentNotice(node, project.key, now);
+        if (!coalesced)
+            notify?.("AgentMBX: urgent mail with no live holder", project
+                ? `${r.subject} — the project mailbox ${projectLabel(project)}@${node.host} has no live reader, so an ${why} from ${r.sender} waits unread. `
+                    + `The owner sees this notice once per episode; more urgent mail to this office is counted there. Remedy: reconnect the project's lead, or designate one (agentmbx lead set <agent> --project <dir>).`
+                : `${r.subject} — ${r.mailbox}@${node.host} has no live holder, so an ${why} from ${r.sender} waits unread. `
+                    + `The owner sees this notice once. Remedies: claim the mailbox (mbx_identity action=claim name=${r.mailbox}) or forward it (agentmbx identity forward ${r.mailbox} <to>).`);
+        node.store.audit("mailbox.escalated", { msg: r.id, mailbox: r.mailbox, from: r.sender, urgent: why, ...(coalesced ? { coalesced: true } : {}) });
         out.push({ id: r.id, mailbox: r.mailbox, from: r.sender, subject: r.subject, urgent: why });
     }
     return out;

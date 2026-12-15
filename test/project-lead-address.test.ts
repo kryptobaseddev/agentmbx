@@ -157,10 +157,11 @@ test("T491: lead mail with no live holder queues as queued-no-holder, warns the 
     "alert and needs_reply copies to the office with an unheld lead are escalated");
   assert.ok(n.store.get(`escalated:${alert.envelope.id}:${office}`), "an exactly-once kv marker is written");
   assert.equal(n.store.get(`escalated:${plain.envelope.id}:agentmbx-lead`), undefined, "mail with no urgency is not escalated");
-  assert.equal(notes.length, 2, "the owner gets one desktop notice per escalated copy");
+  // T596: urgent copies to one office coalesce: the first reaches the owner, the pile-up is counted, not re-notified.
+  assert.equal(notes.length, 1, "one owner desktop notice for the office's urgent copies");
 
   assert.deepEqual(escalateUnheldMail(n, Date.now(), notify), [], "a second pass escalates nothing new");
-  assert.equal(notes.length, 2, "exactly one notice per copy");
+  assert.equal(notes.length, 1, "every copy is marked exactly once; no repeat notice");
 });
 
 test("projectLeadView and agentmbx status show none, no project, and the address until exp", (t) => {

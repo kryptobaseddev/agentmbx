@@ -7,7 +7,7 @@
 //   reads; tests feed it directly.
 // - runLeadSuccession: the daemon's once-a-minute pass on the home host. It gathers that evidence from the local seat (T592) and
 //   T593 liveness, and commits through appointLead, whose epoch compare-and-swap makes two racing passes produce one head.
-import { appointLead, leadLiveness, leadState, modeDecision, type EffectiveMode, type LeadControl, type LeadSeatState, type LivenessProbe, type ModeDecision, type StaleEvidence } from "./lead-seat.ts";
+import { appointLead, escalationLadder, LEAD_ESCALATION_DEFAULT, leadLiveness, leadState, modeDecision, type EffectiveMode, type LeadControl, type LeadSeatState, type LivenessProbe, type ModeDecision, type StaleEvidence } from "./lead-seat.ts";
 import { inspectLeaseProcesses, UNKNOWN_PROCESS } from "./identity-leases.ts";
 import type { MbxNode } from "./node.ts";
 import { recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
@@ -17,9 +17,9 @@ import { isSlotName } from "./project-slot.ts";
 import { recordPromotionKeep } from "./project-inbox.ts";
 
 /** The T589 escalation list's 30-minute rung (D039/D040): a lead still stale on lease-lost evidence this long after its last
- *  usable heartbeat is replaced by the ranked rule. The one tunable for that rung; the 600 s stale and 60 m owner rungs live in
- *  T593 (LEAD_STALE_MS) and S6. */
-export const LEAD_REPLACE_STALE_MS = 1_800_000;
+ *  usable heartbeat is replaced by the ranked rule. The default of the one list (lead-seat.ts LEAD_ESCALATION_DEFAULT, T596);
+ *  runLeadSuccession reads the project's signed list. */
+export const LEAD_REPLACE_STALE_MS = LEAD_ESCALATION_DEFAULT.reassign_s * 1000;
 
 export interface SuccessionCandidate {
   agent: string;
@@ -137,6 +137,14 @@ export interface SuccessionOutcome {
   notify?: ModeDecision["notify"];
 }
 
+/** One batched process read for a whole pass: every unreleased lease holder and every session process. */
+export function passProbe(node: MbxNode, inspect?: LivenessProbe["inspect"]): Required<LivenessProbe> {
+  if (inspect) return { inspect };
+  const pids = (node.store.db.prepare("SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL UNION SELECT pid FROM sessions WHERE pid IS NOT NULL").all() as { pid: number }[]).map((r) => r.pid);
+  const table = inspectLeaseProcesses(pids);
+  return { inspect: (pid) => table.get(pid) ?? UNKNOWN_PROCESS };
+}
+
 /** A stable key per (project, epoch, candidate): strict records its approval request once per episode, not once a minute. */
 const askKey = (key: string) => `lead-succession-ask:${key}`;
 
@@ -149,21 +157,15 @@ export function runLeadSuccession(node: MbxNode, o: { now?: Date; replaceAfterMs
   const now = o.now ?? new Date();
   const boxes = node.store.db.prepare("SELECT key,slot,alias,home_host,source,folder,created_at FROM project_mailboxes WHERE home_host=? ORDER BY key").all(node.host) as unknown as ProjectMailbox[];
   if (!boxes.length) return [];
-  let inspect = o.inspect;
-  if (!inspect) {
-    // One batched process read for the whole pass: every unreleased lease holder and every session process.
-    const pids = (node.store.db.prepare("SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL UNION SELECT pid FROM sessions WHERE pid IS NOT NULL").all() as { pid: number }[]).map((r) => r.pid);
-    const table = inspectLeaseProcesses(pids);
-    inspect = (pid) => table.get(pid) ?? UNKNOWN_PROCESS;
-  }
-  const probe = { inspect };
+  const probe = passProbe(node, o.inspect), inspect = probe.inspect;
   const out: SuccessionOutcome[] = [];
   for (const box of boxes) {
     const project = box.folder ?? box.key;
     const base = { key: box.key, project };
     if (resolveProject(project).key !== box.key) { out.push({ ...base, epoch: 0, outcome: "skipped", reason: `${project} no longer resolves to project ${box.key}` }); continue; }
     const s = leadState(node, project, now, probe);
-    const plan = planSuccession({ seat: seatViewOf(s), mode: s.mode, candidates: successionCandidates(node, box.key, now.getTime(), probe), replaceAfterMs: o.replaceAfterMs });
+    const plan = planSuccession({ seat: seatViewOf(s), mode: s.mode, candidates: successionCandidates(node, box.key, now.getTime(), probe),
+      replaceAfterMs: o.replaceAfterMs ?? escalationLadder(node, box.key).reassign_s * 1000 });
     if (plan.action === "hold") { out.push({ ...base, epoch: s.epoch, outcome: "held", reason: plan.reason, control: plan.control }); continue; }
     const ranked = plan.ranked.map((c) => c.agent);
     if (plan.action === "ask-owner") {
@@ -180,7 +182,7 @@ export function runLeadSuccession(node: MbxNode, o: { now?: Date; replaceAfterMs
     }
     try {
       const { entry, decision } = appointLead(node, { project, agent: plan.agent, expectedEpoch: plan.expectedEpoch, now, inspect });
-      // Balanced: a digest entry for the owner; yolo: audit only. Both are this one audit row (S6 delivers the digest).
+      // Balanced: a digest entry for the owner; yolo: audit only. Both are this one audit row (T596 deliverOwnerDigest sends it).
       node.store.audit("lead.succession", { key: box.key, project, epoch: entry.epoch, outcome: "appointed", control: plan.control, agent: `${plan.agent}@${node.host}`, ranked, notify: decision.notify });
       // T595: the facade promotion default is keep: the appointed persona keeps its lease and inbox; nothing moves.
       recordPromotionKeep(node, { project, key: box.key, agent: plan.agent, epoch: entry.epoch, head: entry.ref, notify: decision.notify, now });

@@ -64,6 +64,10 @@ export declare function deviceExpiryChecks(node: MbxNode, now?: number): Check[]
 /** Mailboxes with unhandled mail no live session will see (T211). Read-only; never claims, forwards or prunes.
  *  Phantom mailboxes (S2) get their own line and the `doctor --fix` hint. */
 export declare function strandedMail(node: MbxNode): Check[];
+/** T596: the owner-visible project-lead signal, one check per project office homed here (subject = the project). warn: stale,
+ *  expired or revoked lead, no lead with office mail waiting, or office mail unread past the notice rung under a live lead;
+ *  info: no lead and nothing waiting. Read-only: it never appoints, moves or notifies. */
+export declare function projectLeadChecks(node: MbxNode, now?: Date): Check[];
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
 export declare function pendingIdentities(node: MbxNode): Check[];
 /** One line on how much `agentmbx identity prune` would retire (T211). Read-only. */

@@ -1,0 +1,354 @@
+// T596 (T588 S6): progressive no-lead, stale-lead and backlog escalation through ONE tunable list (lead-seat.ts
+// LEAD_ESCALATION_DEFAULT: 600 s notice, 1800 s reassign, 3600 s owner; an owner-signed mode record may override it, inherited
+// global -> project exactly like the mode). It adds no timer, registry or notification system of its own:
+// - the clock is T593 liveness (the last usable heartbeat), the seat's own expiry, or the oldest unread office copy;
+// - the 1800 s ranked replacement is T594 runLeadSuccession (it reads the same list); the work forwarding is a T595 transfer
+//   cutover of the former lead's project inbox to the office, under the same mode gate and boundaries (a held source never moves);
+// - every notice is ordinary mbx mail from `mbx` with a T735 idempotency key, so a crash between send and bookkeeping never sends
+//   twice, and the T491 urgent-copy notices for an office coalesce into the open episode.
+// An episode is one contiguous problem of one project (reason, head epoch, holder generation): each rung fires once per episode,
+// recovery closes it, and a new head or holder starts a new one (no inherited timer). Budgets cap flapping: at most one notice per
+// 15 minutes and three per day per project and channel. Detection reads metadata only (counts, kinds, times, needs_reply), never a body.
+import { createHash } from "node:crypto";
+import type { MbxNode } from "./node.ts";
+import { escalationLadder, leadState, LEAD_STALE_MS, type EscalationLadder, type LeadState, type LivenessProbe } from "./lead-seat.ts";
+import { passProbe, successionCandidates } from "./lead-succession.ts";
+import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.ts";
+import { projectLabel, projectMailboxByKey, type ProjectMailbox } from "./project-mailbox.ts";
+import { resolveProject } from "./project-key.ts";
+import { isSlotName } from "./project-slot.ts";
+
+export const RUNGS = ["notice", "reassign", "owner"] as const;
+export type Rung = (typeof RUNGS)[number];
+export type EpisodeReason = "stale" | "vacant" | "backlog";
+/** Notification budget per project and channel (members, lead, owner, urgent): one per 15 minutes, three per UTC day. */
+export const NOTICE_GAP_MS = 15 * 60_000;
+export const NOTICES_PER_DAY = 3;
+/** Owner digests (balanced successes, strict approval requests) go out at most this often; requests are not held back by it. */
+export const DIGEST_GAP_MS = 15 * 60_000;
+const FROM = "mbx";
+const iso = (ms: number) => new Date(ms).toISOString();
+const episodeKey = (key: string) => `lead-episode:${key}`;
+const RUNG_FIELD: Record<Rung, keyof EscalationLadder> = { notice: "notice_s", reassign: "reassign_s", owner: "owner_s" };
+
+export interface Episode {
+  id: string; key: string; project: string; reason: EpisodeReason;
+  /** Identity: a different head epoch or holder generation is a new episode, never the old timer. */
+  epoch: number; holder: string | null;
+  since: string; opened_at: string;
+  /** due: claimed and not yet confirmed sent (retried on the next pass, deduplicated by its idempotency key). */
+  rungs: Partial<Record<Rung, { at: string; outcome: string }>>;
+  /** The first T491 urgent copy of this episode already reached the owner; later ones coalesce here. */
+  urgent_at?: string;
+  urgent_coalesced?: number;
+}
+
+export interface OfficeBacklog {
+  /** Unacked copies in the office (read or not). */
+  pending: number;
+  /** Copies nobody has opened (queued, delivered, notified). */
+  unread: number;
+  needs_reply: number;
+  alerts: number;
+  oldest_unread_at: string | null;
+  oldest_pending_at: string | null;
+}
+
+/** Office backlog from delivery and message metadata only: states, kinds, receive times and the needs_reply flag. */
+export function officeBacklog(node: MbxNode, slot: string): OfficeBacklog {
+  const r = node.store.db.prepare(`SELECT COUNT(*) pending,
+      COALESCE(SUM(d.state IN ('queued','delivered','notified')),0) unread,
+      COALESCE(SUM(COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=1),0) needs_reply,
+      COALESCE(SUM(m.kind='alert'),0) alerts,
+      MIN(CASE WHEN d.state IN ('queued','delivered','notified') THEN m.received_at END) oldest_unread_at,
+      MIN(m.received_at) oldest_pending_at
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked'`).get(slot) as unknown as OfficeBacklog;
+  return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts), oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at };
+}
+
+export const readEpisode = (node: MbxNode, key: string): Episode | null => {
+  const raw = node.store.get(episodeKey(key));
+  try { return raw ? JSON.parse(raw) as Episode : null; } catch { return null; }
+};
+const writeEpisode = (node: MbxNode, ep: Episode) => node.store.set(episodeKey(ep.key), JSON.stringify(ep));
+
+interface Condition { reason: EpisodeReason; since: number; epoch: number; holder: string | null }
+
+/** The project's current problem, or null when it has a live lead with no unread office mail (or no lead and nothing waiting). */
+function conditionOf(s: LeadState, backlog: OfficeBacklog | null, prior: Episode | null, now: number): Condition | null {
+  const keep = (reason: EpisodeReason, holder: string | null) =>
+    prior && prior.reason === reason && prior.epoch === s.epoch && prior.holder === holder ? Date.parse(prior.since) : now;
+  const holder = s.liveness?.generation ?? null;
+  if (s.state === "live") {
+    if (!backlog?.oldest_unread_at) return null;
+    return { reason: "backlog", since: Date.parse(backlog.oldest_unread_at), epoch: s.epoch, holder };
+  }
+  if (s.state === "stale") {
+    // The last usable heartbeat starts the clock (T593); without one, the first time this host saw it stale.
+    const beat = s.liveness?.heartbeat_at ? Date.parse(s.liveness.heartbeat_at) : NaN;
+    return { reason: "stale", since: Number.isFinite(beat) ? beat : keep("stale", holder), epoch: s.epoch, holder };
+  }
+  // A vacancy's clock starts when this home first sees it, not at an expiry long past: succession (T594) fills a confirmed vacancy
+  // at once, so the rungs only run for one that stays unfilled. none is only a problem while mail waits for a reader.
+  if (s.state === "none" && !backlog?.pending) return null;
+  return { reason: "vacant", since: keep("vacant", null), epoch: s.epoch, holder: null };
+}
+
+/** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
+function takeBudget(node: MbxNode, key: string, channel: string, now: number): boolean {
+  const k = `lead-notice-budget:${channel}:${key}`, day = iso(now).slice(0, 10);
+  let b: { day: string; count: number; last: number };
+  try { b = JSON.parse(node.store.get(k) ?? "") as typeof b; } catch { b = { day, count: 0, last: 0 }; }
+  if (b.day !== day) b = { day, count: 0, last: b.last ?? 0 };
+  if (now - b.last < NOTICE_GAP_MS || b.count >= NOTICES_PER_DAY) return false;
+  node.store.set(k, JSON.stringify({ day, count: b.count + 1, last: now }));
+  return true;
+}
+
+/**
+ * T491 coalescing: should this urgent office copy produce its own owner notice? Within an open episode only the first one does
+ * (the rest are counted on the episode, which the 60-minute owner escalation reports); without an episode the project's urgent
+ * budget decides. The caller still writes its exactly-once marker for every copy.
+ */
+export function coalesceUrgentNotice(node: MbxNode, key: string, now = Date.now()): boolean {
+  return node.store.tx(() => {
+    const ep = readEpisode(node, key);
+    if (!ep) return takeBudget(node, key, "urgent", now);
+    if (ep.urgent_at) { ep.urgent_coalesced = (ep.urgent_coalesced ?? 0) + 1; writeEpisode(node, ep); return false; }
+    ep.urgent_at = iso(now); writeEpisode(node, ep);
+    return true;
+  });
+}
+
+const ago = (ms: number) => `${Math.round(ms / 1000)} s`;
+function headline(s: LeadState, ep: Episode, now: number): string {
+  const who = s.head ? `${s.head.agent}@${s.head.host}` : null;
+  const since = `${ep.since} (${ago(now - Date.parse(ep.since))} ago)`;
+  if (ep.reason === "backlog") return `office mail unread since ${since} while the lead ${who} is live`;
+  if (s.state === "stale") return `the lead ${who} is stale (${s.evidence}) since ${since}; it is still the designated lead`;
+  if (s.state === "expired") return `the lead claim of ${who} expired ${s.head!.exp}; the project has no lead`;
+  if (s.state === "revoked") return `the lead claim of ${who} was revoked; the project has no lead`;
+  return `the project has no lead and office mail waits since ${since}`;
+}
+const backlogLine = (b: OfficeBacklog | null) => b
+  ? `office backlog: ${b.pending} unacked (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}`
+  : "no office mailbox";
+
+export interface EscalationOutcome { key: string; project: string; episode: string | null; reason: EpisodeReason | null; fired: { rung: Rung; outcome: string }[]; closed?: string }
+
+/** Send one notice exactly once per (episode, rung): the T735 idempotency key makes a retry after an uncertain send a no-op. */
+function sendOnce(node: MbxNode, key: string, d: { to: string[]; kind: "status" | "alert"; subject: string; body: string }): "sent" | "already sent" {
+  try { node.send({ from: FROM, to: d.to, kind: d.kind, subject: d.subject.slice(0, 200), body: d.body }, undefined, undefined, undefined, undefined, { key }); return "sent"; }
+  catch (e) { if ((e as { code?: string }).code === "IDEMPOTENT_DUPLICATE") return "already sent"; throw e; }
+}
+
+/**
+ * One escalation pass over every project office homed on this host. The daemon runs it every minute, before succession, so the
+ * 1800 s rung forwards the stale lead's project work to the office the successor then reads. `notify` is the T491 desktop channel
+ * (the daemon passes notifyDesktop; tests capture it). Safe to call by hand; every write is idempotent per episode and rung.
+ */
+export function runLeadEscalation(node: MbxNode, o: { now?: Date; notify?: (subtitle: string, body: string) => void } & LivenessProbe = {}): EscalationOutcome[] {
+  const now = o.now ?? new Date(), t = now.getTime();
+  const boxes = node.store.db.prepare("SELECT key,slot,alias,home_host,source,folder,created_at FROM project_mailboxes WHERE home_host=? ORDER BY key").all(node.host) as unknown as ProjectMailbox[];
+  if (!boxes.length) return [];
+  const probe = passProbe(node, o.inspect);
+  const out: EscalationOutcome[] = [];
+  for (const box of boxes) {
+    const project = box.folder ?? box.key;
+    if (resolveProject(project).key !== box.key) continue;
+    const s = leadState(node, project, now, probe), backlog = officeBacklog(node, box.slot);
+    const prior = readEpisode(node, box.key);
+    const c = conditionOf(s, backlog, prior, t);
+    const res: EscalationOutcome = { key: box.key, project, episode: null, reason: c?.reason ?? null, fired: [] };
+    out.push(res);
+    const same = prior && c && prior.reason === c.reason && prior.epoch === c.epoch && prior.holder === c.holder;
+    if (prior && !same) {
+      // Recovery (or a new head/holder): the episode closes; a new one never inherits its timer or its sent rungs.
+      node.store.tx(() => {
+        node.store.db.prepare("DELETE FROM kv WHERE k=?").run(episodeKey(box.key));
+        node.store.audit("lead.episode", { key: box.key, project, id: prior.id, reason: prior.reason, outcome: c ? "superseded" : "closed", rungs: Object.keys(prior.rungs),
+          // The owner hears that a problem it was told about ended (in the digest); otherwise this is audit only.
+          notify: prior.rungs.owner?.outcome === "sent" ? "digest" : "audit" });
+      });
+      res.closed = prior.id;
+    }
+    if (!c) continue;
+    const ladder = escalationLadder(node, box.key), age = t - c.since;
+    // Unread office mail under a live lead is ordinary until the notice rung; only then is it an episode.
+    if (!same && c.reason === "backlog" && age < ladder.notice_s * 1000) { res.reason = null; continue; }
+    // The id names the project by a hash of its key (keys are long paths or uuids; a prefix is not unique), the epoch and the open time.
+    let ep: Episode = same ? prior! : { id: `${createHash("sha256").update(box.key).digest("hex").slice(0, 16)}:${c.epoch}:${t}`, key: box.key, project, reason: c.reason, epoch: c.epoch, holder: c.holder, since: iso(c.since), opened_at: iso(t), rungs: {} };
+    if (!same) node.store.tx(() => { writeEpisode(node, ep); node.store.audit("lead.episode", { key: box.key, project, id: ep.id, reason: ep.reason, outcome: "opened", since: ep.since, epoch: ep.epoch, notify: "audit" }); });
+    res.episode = ep.id;
+    for (const rung of RUNGS) {
+      if (age < ladder[RUNG_FIELD[rung]] * 1000) break;
+      const prev = ep.rungs[rung];
+      if (prev && prev.outcome !== "due") continue;
+      // Progressive: the owner rung never fires in the pass that fired an earlier one, so a daemon that was down does not jump
+      // straight to the owner before succession (which runs right after this pass) had its chance.
+      if (rung === "owner" && res.fired.length) break;
+      const outcome = fire(node, { rung, ep, s, box, backlog, now, probe, notify: o.notify });
+      ep = readEpisode(node, box.key) ?? ep;
+      if (outcome === "due") break; // not delivered now (uncertain or failed): the next pass retries this rung first
+      ep.rungs[rung] = { at: prev?.at ?? iso(t), outcome };
+      node.store.tx(() => { writeEpisode(node, ep); node.store.audit("lead.escalation", { key: box.key, project, episode: ep.id, reason: ep.reason, rung, outcome, notify: "audit" }); });
+      res.fired.push({ rung, outcome });
+    }
+  }
+  try { deliverOwnerDigest(node, t); } catch { /* the cursor stays: the next pass retries */ }
+  return out;
+}
+
+/** Run one rung. Returns its final outcome, or "due" when its notice could not be confirmed (retried next pass). */
+function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: ProjectMailbox; backlog: OfficeBacklog | null; now: Date; probe: Required<LivenessProbe>; notify?: (subtitle: string, body: string) => void }): string {
+  const { rung, ep, s, box, backlog } = a, t = a.now.getTime(), label = projectLabel(box);
+  const what = headline(s, ep, t);
+  // The budget is taken once, when the rung is first claimed; a retry of a claimed rung does not take it again.
+  const claim = (channel: string): boolean => {
+    if (ep.rungs[rung]?.outcome === "due") return true;
+    const ok = node.store.tx(() => {
+      if (!takeBudget(node, ep.key, channel, t)) return false;
+      const cur = readEpisode(node, ep.key) ?? ep;
+      cur.rungs[rung] = { at: iso(t), outcome: "due" }; writeEpisode(node, cur);
+      return true;
+    });
+    return ok;
+  };
+  const deliver = (to: string[], kind: "status" | "alert", subject: string, body: string): string => {
+    try { return sendOnce(node, `lead-ep:${ep.id}:${rung}`.slice(0, 100), { to, kind, subject, body }); }
+    catch { return "due"; }
+  };
+  if (rung === "notice") {
+    // Members hear it as status (no wake, no storm); a live lead hears its own backlog as an alert. Never the office itself,
+    // never the owner (that is the 60-minute rung), never another project's office: no notice can bounce between offices.
+    const head = s.head && s.head.host === node.host ? s.head.agent : null;
+    const to = ep.reason === "backlog" ? (head ? [head] : [])
+      : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && !isSlotName(m) && node.knownLocalName(m));
+    if (!to.length) return "no recipients";
+    if (!claim(ep.reason === "backlog" ? "lead" : "members")) return "coalesced (notice budget)";
+    const body = `${label}: ${what}. ${backlogLine(backlog)}. `
+      + (ep.reason === "backlog" ? `Read the project section of your inbox (mbx_inbox), or reassign the work.`
+        : ep.reason === "stale" ? "The lead is still designated: this is not a free seat to take. Mail to the project is queued, not lost; a ranked replacement runs at the next rung if the mode allows it."
+          : "Mail to the project is queued, not lost. A live project member is appointed by the mode, or the owner designates a lead.")
+      + " Metadata only; no message content.";
+    return deliver(to, ep.reason === "backlog" ? "alert" : "status", `Project ${label}: ${ep.reason === "backlog" ? "office mail waiting" : "no live lead"}`, body);
+  }
+  if (rung === "reassign") {
+    if (ep.reason === "backlog") return "the lead is live; nothing to reassign";
+    const parts = ["ranked stale-office replacement: lead succession (T594) at this rung"];
+    const former = s.head && s.head.host === node.host ? s.head.agent : null;
+    if (!former) return `${parts[0]}; no former lead inbox to forward`;
+    let plan;
+    try { plan = planCutover(node, { project: box.folder ?? box.key, op: "transfer", source: former, dest: box.slot, now: a.now, inspect: a.probe.inspect }); }
+    catch (e) { return `${parts[0]}; forwarding not planned: ${(e as Error).message}`; }
+    if (!plan.plan.preview.pending) return `${parts[0]}; ${former} holds no unread project work`;
+    if (plan.plan.preview.blocked.length) {
+      node.store.audit("lead.escalation", { key: ep.key, episode: ep.id, rung, outcome: "forward-refused", source: former, blocked: plan.plan.preview.blocked, notify: "audit" });
+      return `${parts[0]}; forwarding ${former}'s project work refused: ${plan.plan.preview.blocked.join("; ")}`;
+    }
+    if (plan.decision.approval !== "mode") {
+      // Strict (or an unsigned mode): nothing moves; the owner gets an approval request in its digest.
+      node.store.audit("lead.escalation", { key: ep.key, project: box.folder ?? box.key, episode: ep.id, rung, outcome: "approval-needed", plan: plan.plan.id,
+        summary: cutoverSummary(plan.plan), command: `agentmbx lead inbox transfer ${former} --to ${box.slot} --project ${box.folder ?? box.key} --apply`, notify: "owner-request" });
+      return `${parts[0]}; forwarding ${former}'s ${plan.plan.preview.pending} message(s) needs the owner's approval (${plan.decision.reason})`;
+    }
+    try {
+      const r = applyCutover(node, plan.plan, { kind: "home" }, { now: a.now, inspect: a.probe.inspect });
+      return `${parts[0]}; ${former}'s project work: ${r.outcome} to ${box.slot} (cutover ${r.id})`;
+    } catch (e) { return `${parts[0]}; forwarding refused: ${(e as Error).message}`; }
+  }
+  // owner: blocked recovery in every mode (yolo included).
+  if (!claim("owner")) return "coalesced (owner budget)";
+  let eligible = 0;
+  try { eligible = successionCandidates(node, ep.key, t, a.probe).length; } catch { /* counted as none */ }
+  const done = Object.entries(ep.rungs).filter(([r]) => r !== "owner").map(([r, v]) => `${r}: ${v!.outcome}`).join("; ");
+  const body = `${label}: ${what}. ${backlogLine(backlog)}. ${eligible ? `${eligible} eligible live member(s) on ${node.host}` : `no eligible reader: no project member has a verified live session on ${node.host}`}.`
+    + `${ep.urgent_at ? ` ${1 + (ep.urgent_coalesced ?? 0)} urgent office message(s) in this episode.` : ""} Mode ${s.mode.mode}${s.mode.authorized ? "" : " (unsigned: nothing is automatic)"}.`
+    + `${done ? ` Earlier rungs: ${done}.` : ""} Remedies: reconnect the lead, appoint one (agentmbx lead set <agent> --project ${box.folder ?? box.key}), or move the work (agentmbx lead inbox transfer ...). Metadata only.`;
+  const r = deliver(["owner"], "alert", `Project ${label}: lead recovery blocked`, body);
+  if (r !== "due") a.notify?.(`AgentMBX: project ${label} is blocked`, `${what}. ${backlogLine(backlog)}.`);
+  return r;
+}
+
+const DIGEST_EVENTS = ["lead.succession", "project.cutover", "lead.escalation", "lead.episode"];
+interface DigestRow { rowid: number; event: string; detail: string | null }
+
+/**
+ * Deliver the owner digest (balanced) and approval requests (strict, or an unsigned mode) from the audit rows that already record
+ * them (T594 succession, T595 cutovers, these rungs). yolo rows say notify=audit and are never sent. One coalesced message per
+ * DIGEST_GAP_MS; a request does not wait for the gap. The cursor advances only after the send is confirmed, under an idempotency
+ * key, so a crash or a failed send neither loses nor repeats a digest.
+ */
+export function deliverOwnerDigest(node: MbxNode, now = Date.now()): string | null {
+  const cursorKey = "lead-digest-cursor", atKey = "lead-digest-at";
+  const max = (node.store.db.prepare("SELECT COALESCE(MAX(rowid),0) m FROM audit").get() as { m: number }).m;
+  const raw = node.store.get(cursorKey);
+  if (raw === undefined) { node.store.set(cursorKey, String(max)); return null; } // first run: history is not news
+  const cursor = Number(raw) || 0;
+  const rows = node.store.db.prepare(`SELECT rowid, event, detail FROM audit WHERE rowid>? AND event IN (${DIGEST_EVENTS.map(() => "?").join(",")}) ORDER BY rowid LIMIT 200`)
+    .all(cursor, ...DIGEST_EVENTS) as unknown as DigestRow[];
+  if (!rows.length) return null;
+  const last = rows.at(-1)!.rowid;
+  const items: { request: boolean; line: string }[] = [];
+  for (const r of rows) {
+    let d: Record<string, unknown>;
+    try { d = JSON.parse(r.detail ?? "{}") as Record<string, unknown>; } catch { continue; }
+    if (d.notify !== "digest" && d.notify !== "owner-request") continue;
+    if (r.event === "project.cutover" && (d.step !== "finalized" || d.default)) continue; // the promotion keep rides on its appointment
+    const p = String(d.project ?? d.key ?? "");
+    const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
+      : r.event === "project.cutover" ? `${p}: ${d.op} ${d.source}${d.dest ? ` -> ${d.dest}` : ""}: ${d.outcome}`
+        : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
+          : `${p}: ${d.summary ?? d.outcome}${d.command ? ` Approve: ${d.command}` : ""}`;
+    items.push({ request: d.notify === "owner-request", line });
+  }
+  const advance = () => node.store.tx(() => { node.store.set(cursorKey, String(last)); node.store.set(atKey, iso(now)); });
+  if (!items.length) { node.store.set(cursorKey, String(last)); return null; }
+  const requests = items.filter((i) => i.request), digest = items.filter((i) => !i.request);
+  const lastAt = Date.parse(node.store.get(atKey) ?? "");
+  if (!requests.length && Number.isFinite(lastAt) && now - lastAt < DIGEST_GAP_MS) return null; // coalesce into the next digest
+  const body = [requests.length ? `Needs your approval (${requests.length}):\n${requests.map((i) => `- ${i.line}`).join("\n")}` : "",
+    digest.length ? `Done under the lead mode (${digest.length}):\n${digest.map((i) => `- ${i.line}`).join("\n")}` : ""].filter(Boolean).join("\n\n");
+  try {
+    sendOnce(node, `lead-digest:${cursor}-${last}`, { to: ["owner"], kind: requests.length ? "alert" : "status",
+      subject: requests.length ? `Lead lifecycle: ${requests.length} approval request(s)` : `Lead lifecycle digest: ${digest.length} change(s)`, body });
+  } catch { return null; }
+  advance();
+  return body;
+}
+
+export type LeadSignalName = "ok" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
+export interface ProjectLeadSignal {
+  project: string; key: string; signal: LeadSignalName; level: "ok" | "info" | "warn";
+  /** One line an owner understands at a glance: NO LEAD, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
+  summary: string;
+  backlog: OfficeBacklog | null;
+  episode: { id: string; reason: EpisodeReason; since: string; rungs: Rung[] } | null;
+}
+
+/**
+ * The owner-visible project-lead signal (lead state/show, mbx_whoami, doctor project-lead). warn: the lead is stale, expired or
+ * revoked, the project has no lead while office mail waits, or a live lead let office mail sit past the notice rung. info: no lead
+ * and nothing waiting. Read-only.
+ */
+export function projectLeadSignal(node: MbxNode, project: string, now = new Date(), probe: LivenessProbe = {}, s = leadState(node, project, now, probe)): ProjectLeadSignal {
+  const box = projectMailboxByKey(node.store, s.key);
+  const backlog = box ? officeBacklog(node, box.slot) : null;
+  const ep = readEpisode(node, s.key);
+  const episode = ep ? { id: ep.id, reason: ep.reason, since: ep.since, rungs: (Object.keys(ep.rungs) as Rung[]).filter((r) => ep.rungs[r]!.outcome !== "due") } : null;
+  const who = s.head ? `${s.head.agent}@${s.head.host}` : "";
+  const waiting = backlog?.pending ? `; ${backlog.pending} office message(s) waiting${backlog.oldest_pending_at ? ` since ${backlog.oldest_pending_at}` : ""}` : "";
+  const base = { project, key: s.key, backlog, episode };
+  if (s.state === "live") {
+    const late = backlog?.oldest_unread_at && now.getTime() - Date.parse(backlog.oldest_unread_at) >= escalationLadder(node, s.key).notice_s * 1000;
+    return late ? { ...base, signal: "backlog", level: "warn", summary: `BACKLOG: the lead ${who} is live, but office mail has been unread since ${backlog!.oldest_unread_at}` }
+      : { ...base, signal: "ok", level: "ok", summary: `OK: ${who} leads${waiting}` };
+  }
+  if (s.state === "stale") {
+    const beat = s.liveness?.heartbeat_at, age = s.liveness?.heartbeat_age_s;
+    return { ...base, signal: "stale", level: "warn", summary: `LEAD STALE: ${who || "the head"} (${s.evidence}${beat ? `, last heartbeat ${beat}${age !== null && age !== undefined ? `, ${age} s ago` : ""}` : ""}; stale at ${LEAD_STALE_MS / 1000} s)${waiting}` };
+  }
+  if (s.state === "expired") return { ...base, signal: "expired", level: "warn", summary: `LEAD EXPIRED: the claim of ${who} expired ${s.head!.exp}; no lead${waiting}` };
+  if (s.state === "revoked") return { ...base, signal: "revoked", level: "warn", summary: `LEAD REVOKED: ${who} was revoked by the owner; no lead${waiting}` };
+  return { ...base, signal: "no-lead", level: backlog?.pending ? "warn" : "info", summary: `NO LEAD: no lead was ever designated${waiting || "; nothing waiting"}` };
+}

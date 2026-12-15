@@ -67,7 +67,9 @@ export interface CutoverPlan {
   control: "inbox.disposition" | "project.membership"; guards: CutoverGuards; preview: CutoverPreview;
   iat: string; exp: string;
 }
-export type CutoverAuth = { kind: "mode"; caller: string } | { kind: "owner"; sig: string };
+/** mode: the project's current lead acts under the signed mode. owner: an owner signature over the exact plan. home: the home
+ *  host's own escalation pass (T596 reassign rung) acts under the signed mode, like T594 succession; no persona, no owner key. */
+export type CutoverAuth = { kind: "mode"; caller: string } | { kind: "owner"; sig: string } | { kind: "home" };
 export type CutoverStep = "prepared" | "committed" | "finalized" | "aborted";
 export interface CutoverJournal {
   plan: CutoverPlan; step: CutoverStep;
@@ -78,7 +80,8 @@ export interface CutoverResult { id: string; op: CutoverOp; step: CutoverStep; o
 
 const leaseGen = (node: MbxNode, name: string): string | null =>
   identityGeneration((node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(name) as { token: string } | undefined)?.token);
-const membersOf = (node: MbxNode, key: string): string[] =>
+/** The explicit members of project `key` (identity_projects bindings). */
+export const membersOf = (node: MbxNode, key: string): string[] =>
   (node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key) as { name: string }[]).map((r) => r.name);
 
 /** The office this host may manage for `project`: its project mailbox, homed here (one home writer, never a remote move). */
@@ -208,6 +211,10 @@ function authorize(node: MbxNode, plan: CutoverPlan, auth: CutoverAuth, now: Dat
     if (Date.parse(plan.exp) <= now.getTime() || Date.parse(plan.iat) > now.getTime() + 60_000) fail("CUTOVER_AUTH", `the owner approval of plan ${plan.id} expired ${plan.exp}; preview again`);
     return { kind: "owner", caller: null, caller_lease: null, notify: "audit" };
   }
+  if (auth.kind === "home") {
+    if (decision.approval !== "mode") fail("CUTOVER_MODE_DENIED", `${plan.control} needs the owner's approval: ${decision.reason}`);
+    return { kind: "mode", caller: null, caller_lease: null, notify: decision.notify };
+  }
   if (!hasHeldIdentity(node.store, auth.caller)) fail("CUTOVER_AUTH", "this is not running inside the caller's own session lease");
   if (!leadingReaders(node, auth.caller, now).some((r) => r.mailbox.key === plan.key)) fail("CUTOVER_AUTH", `${auth.caller} is not the current lead of ${plan.project} on ${node.host}`);
   if (decision.approval !== "mode") fail("CUTOVER_MODE_DENIED", `${plan.control} needs the owner's approval: ${decision.reason}`);
@@ -268,7 +275,7 @@ export function applyCutover(node: MbxNode, plan: CutoverPlan, auth: CutoverAuth
         const why = recheck(node, cur, now, probe);
         if (why) fail("CUTOVER_REFUSED", why);
         const p = cur.plan, lead = cur.authority.caller && p.guards.head ? { agent: cur.authority.caller, record: p.guards.head.split(":")[0]! } : undefined;
-        const by = cur.authority.kind === "owner" ? "owner" : "lead";
+        const by = cur.authority.kind === "owner" ? "owner" : cur.authority.caller ? "lead" : "mode";
         if (p.op === "transfer" || p.op === "forward-retire")
           cur.moved = moveUnread(node, p.source, p.dest!, { authority: by, project: p.key, lead, route: p.op === "forward-retire", extra: { cutover: p.id } }).ids;
         else if (p.op === "close") node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? "owner" }));

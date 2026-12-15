@@ -13,6 +13,7 @@ import { remoteReceipts } from "./remote-receipts.js";
 import { isSlotName } from "./project-slot.js";
 import { projectLabel, projectMailboxBySlot, projectReader } from "./project-mailbox.js";
 import { peerProjectBySlot } from "./project-directory.js";
+import { leadAvailabilityNote, QUEUED_NOT_READ } from "./lead-seat.js";
 const iso = (ms) => new Date(ms).toISOString();
 /** A holder renews its lease every minute; three missed beats mean its session is suspended or gone. Receipts are
  *  stricter than the 30-minute lease idle TTL: mail nobody is polling should read as undelivered sooner (T204). */
@@ -86,9 +87,15 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             // T493: the recipient is the project, not a session. With no live lead it is queued exactly like mail to `lead` with no holder
             // (T491); with one, the lead sees it in its project inbox section on its next prompt (waking it is the wake path's, not claimed here).
             const box = projectMailboxBySlot(node.store, name), label = box ? projectLabel(box) : name;
+            // T596 AC1: the seat's own availability (stale since, none, expired, revoked, unknown) goes to the sender at once.
+            let seat = null;
+            try {
+                seat = box ? leadAvailabilityNote(node, box.folder ?? box.key, new Date(now)) : null;
+            }
+            catch { /* store busy: the liveness detail stands */ }
             const here = live.live
-                ? { state: "live-next-prompt", detail: `addressed to the project mailbox ${label}; ${live.detail}; it sees this in its project inbox on its next prompt` }
-                : { state: "queued-no-holder", detail: `addressed to the project mailbox ${label}; ${live.detail}; it waits here until the project's lead reconnects or the owner designates one, and urgent mail is reported to the owner` };
+                ? { state: "live-next-prompt", detail: `addressed to the project mailbox ${label}; ${live.detail}${seat ? `; ${seat}` : ""}; it sees this in its project inbox on its next prompt` }
+                : { state: "queued-no-holder", detail: `addressed to the project mailbox ${label}; queued durably: ${seat ?? live.detail}${seat ? ` (${live.detail})` : ""}; it waits here until the project's lead reconnects or a lead is appointed; ${QUEUED_NOT_READ}` };
             // T495: a retired generated name whose unread mail went to the project mailbox still routes there; the sender is told.
             out.push(t.renamed_from ? { to: t.to, address, state: "forwarded", detail: `${t.renamed_from} was renamed to the project mailbox ${label}; ${here.state}: ${here.detail}` } : { to: t.to, address, ...here });
             continue;
@@ -99,7 +106,7 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             // send is queued, not just "offline": the sender must hear that the project's lead will not see this
             // until a session claims the mailbox or the owner acts, and urgent copies escalate to the owner.
             state = "queued-no-holder";
-            detail = `addressed to the owner-designated lead; ${live.detail}; it waits here until a session claims ${name} or the owner forwards it, and the owner is notified`;
+            detail = `addressed to the owner-designated lead; queued durably: ${live.detail}; it waits here until a session claims ${name} or the owner forwards it; ${QUEUED_NOT_READ}`;
         }
         else if (!live.live) {
             state = "offline";
@@ -160,7 +167,7 @@ export const OPENCODE_BEHIND_TURN_NOTE = "wake queued behind the session's runni
 /** Warning lines for recipients nobody will read soon. */
 export const offlineWarnings = (rs) => rs.filter((r) => r.state === "offline" || r.state === "queued-no-holder" || (r.state === "forwarded" && /offline: /.test(r.detail)))
     .map((r) => r.state === "queued-no-holder"
-    ? `${r.address} is the owner-designated lead but has no live holder: ${r.detail}. The message is queued here, not delivered; the owner is notified. Tell your user it needs the lead back or an owner forward.`
+    ? `${r.address} has no live lead to read it: ${r.detail}. The project is told on its escalation schedule (10, 30 and 60 min) and the owner if it stays blocked; urgent mail reaches the owner sooner. Tell your user if it needs the lead back now.`
     : `${r.address} is offline: ${r.detail.replace(/^.*offline: /, "")}. The message waits in its mailbox; tell your user if it is urgent.`);
 /** Levenshtein distance, capped (names are at most 40 characters). */
 function distance(a, b) {

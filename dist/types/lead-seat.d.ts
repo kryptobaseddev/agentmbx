@@ -7,6 +7,17 @@ export declare const LEAD_MODES: readonly ["strict", "balanced", "yolo"];
 export type LeadMode = (typeof LEAD_MODES)[number];
 /** The scope of the one global setting. Any other scope is a project key (resolveProject(folder).key). */
 export declare const GLOBAL_SCOPE = "*";
+/** Seconds after the last usable heartbeat (or the start of a vacancy or backlog) at which each rung fires. D039/D040. */
+export interface EscalationLadder {
+    /** Metadata notice to the project members (or a live lead about its backlog). */
+    notice_s: number;
+    /** Guarded forwarding of the stale lead's project work to the office, and ranked stale-office replacement (T594). */
+    reassign_s: number;
+    /** Blocked-recovery escalation to the owner, in every mode. */
+    owner_s: number;
+}
+/** The accepted defaults: 600 s, 1800 s, 3600 s. The ONE place these rungs live; an owner-signed mode record may override them. */
+export declare const LEAD_ESCALATION_DEFAULT: Readonly<EscalationLadder>;
 declare const LeadModeRecordSchema: z.ZodObject<{
     v: z.ZodLiteral<1>;
     type: z.ZodLiteral<"lead-mode">;
@@ -22,6 +33,11 @@ declare const LeadModeRecordSchema: z.ZodObject<{
     iat: z.ZodString;
     owner_fp: z.ZodString;
     order: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    ladder: z.ZodOptional<z.ZodObject<{
+        notice_s: z.ZodNumber;
+        reassign_s: z.ZodNumber;
+        owner_s: z.ZodNumber;
+    }, z.core.$strict>>;
 }, z.core.$strict>;
 export type LeadModeRecord = z.infer<typeof LeadModeRecordSchema>;
 export declare function makeLeadMode(o: {
@@ -30,6 +46,7 @@ export declare function makeLeadMode(o: {
     gen: number;
     ownerPub: string;
     order?: string[];
+    ladder?: EscalationLadder;
     now?: Date;
 }): LeadModeRecord;
 export declare const leadModeSummary: (r: LeadModeRecord) => string;
@@ -53,6 +70,14 @@ export interface EffectiveMode {
 /** The mode a project runs under now: its newest override, else the newest global record, else unsigned balanced.
  *  Only the newest generation of a scope counts: an invalid newest record is a fault, never a fallback to an older one. */
 export declare function effectiveMode(node: MbxNode, key: string): EffectiveMode;
+/**
+ * The escalation list `key` runs under: the newest verified record of the project scope that carries one, else of the global
+ * scope, else the defaults. Inherited exactly like the mode (same owner signature, same generations); an unverifiable newest
+ * record contributes nothing (never a fallback to an older generation).
+ */
+export declare function escalationLadder(node: MbxNode, key: string): EscalationLadder & {
+    source: "project" | "global" | "default";
+};
 /** D040: ONE project-local catalog for every mode. Modes change approval and notification, never this list. */
 export declare const LEAD_CONTROL_CATALOG: readonly ["lead.fill-vacancy", "lead.replace-stale", "inbox.acceptance", "inbox.response-availability", "inbox.auto-response", "inbox.forward-target", "inbox.pileup-alerts", "inbox.disposition", "project.membership", "project.routing"];
 export type LeadControl = (typeof LEAD_CONTROL_CATALOG)[number];
@@ -214,6 +239,11 @@ export interface LeadState {
 }
 /** The queryable lead state of one project. Metadata only: no keys, lease tokens, signatures or mail. */
 export declare function leadState(node: MbxNode, project: string, now?: Date, probe?: LivenessProbe): LeadState;
+/** T596 AC1: every queued-notice ends with this. Queued mail is stored, not read; the notice is not a reply or a completion. */
+export declare const QUEUED_NOT_READ = "queued is not read: nobody has opened it yet, and this notice is not a reply or a completion";
+/** T596 AC1: what a sender is told about a project office (or `lead`) whose lead is not live, with the time it went away.
+ *  Null when the lead is live. Metadata only. */
+export declare function leadAvailabilityNote(node: MbxNode, project: string, now?: Date, probe?: LivenessProbe): string | null;
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
 export declare function leadStateBrief(node: MbxNode, project: string | undefined): {
     state: LeadSeatState;
