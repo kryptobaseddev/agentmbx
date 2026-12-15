@@ -883,7 +883,14 @@ export class MbxNode {
         // resolve lead tokens before that signature.
         const lead = prebuilt ? { to: d.to, leadAddress: null } : resolveLeadRecipients(this, fromName, d.to, d.project);
         // T493: a bare project name becomes the project mailbox's slot here, before the envelope is signed (a prebuilt one already is).
-        const project = prebuilt ? { to: lead.to, notes: [] } : rewriteProjectAliases(this, lead.to, d.project);
+        // T806: the sender of the message being answered, looked up only among messages this sender can see.
+        let replySender = null;
+        if (!prebuilt && d.reply_to)
+            try {
+                replySender = this.message(d.reply_to, fromName)?.from_addr ?? null;
+            }
+            catch { /* unknown or ambiguous parent: no exemption */ }
+        const project = prebuilt ? { to: lead.to, notes: [] } : rewriteProjectAliases(this, lead.to, d.project, replySender);
         const to = project.to;
         let e = prebuilt ?? buildEnvelope({ ...d, to, from: `${fromName}@${this.host}` });
         // Positive host attestation comes from the current lease operation, never a draft flag.
