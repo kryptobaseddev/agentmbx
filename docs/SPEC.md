@@ -274,7 +274,8 @@ them (`cleo doctor`, install adoption; ADR-100 sections 2.1 and 2.2).
 ```json
 { "schema": "agentmbx.doctor/v1", "version": "0.5.67", "host": "macbook", "status": "warn",
   "checks": [ { "id": "harness-mcp", "subject": "claude", "severity": "ok", "label": "claude: MCP server wired (~/.claude.json)" },
-              { "id": "skill", "severity": "warn", "label": "skill not installed (~/.agents/skills/agentmbx)", "fix": "agentmbx setup --only skill" } ] }
+              { "id": "statusline", "subject": "claude", "severity": "warn", "label": "claude: status line uses an older AgentMBX form (...)",
+                "fix": "agentmbx setup --only claude", "fix_command": ["agentmbx", "setup", "--only", "claude"] } ] }
 ```
 
 - `version`: this install's version. `host`: the mailbox host name from `config.json`, `null` before `agentmbx setup`.
@@ -284,6 +285,9 @@ them (`cleo doctor`, install adoption; ADR-100 sections 2.1 and 2.2).
   is unique within one document. Read the id, never the label.
 - `checks[].severity`: `ok`, `info`, `warn` or `fail`. `label`: human text, free to change. `fix`: the command or step
   that repairs it, omitted when there is none.
+- `checks[].fix_command`: optional exact argv (`["agentmbx", "setup", "--only", "claude"]`), present only beside a `fix`
+  that is exactly one runnable agentmbx command. It is set where the check is built, never parsed from the prose, and
+  omitted when the fix is prose, a choice, a sequence, or must run elsewhere (for example on the owner-key machine).
 - Exit code: `0` healthy (only `ok`/`info`), `1` any `fail`, `2` worst is `warn`. Text mode (no `--json`) is unchanged:
   exit 1 on a fail, else 0.
 - A locked store still yields a valid document: `store-busy` (`fail`) and its probes replace the checks that need the
@@ -310,17 +314,25 @@ Check ids: `agentmbx-version`, `mcp-orphans`, `mcp-startup-errors`, `node-versio
 **`agentmbx version --json`: `agentmbx.version/v1`**
 
 ```json
-{ "schema": "agentmbx.version/v1", "version": "0.5.67", "install_kind": "npm",
+{ "schema": "agentmbx.version/v1", "version": "0.5.67", "protocol": "3", "install_kind": "npm",
   "bin": "/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js", "node": "24.11.0", "platform": "darwin-arm64",
-  "daemon": { "running": true, "version": "0.5.67", "pid": 4242 },
+  "daemon": { "running": true, "reachable": true, "version": "0.5.67", "pid": 4242 },
+  "store": { "path": "/Users/me/.local/share/agentmbx/mbx.db", "schema_version": 3 },
   "harnesses": { "claude": { "detected": true, "mcp_registered": true, "hooks_installed": true, "current": true } },
   "other_installs": [ { "path": "/Users/me/.local/bin/agentmbx", "version": null } ] }
 ```
 
 - `install_kind`: `sea` (single binary, install.sh), `npm` (global npm install), `dev` (git checkout).
   `bin`: the realpath of the running entry (the binary itself for `sea`).
-- `daemon`: observed on its loopback `/v1/status`, never started. `running` is true only when an AgentMBX daemon for
-  this host answers; `version` is what it reports; `pid` is the listener's pid when `lsof` can tell, else `null`.
+- `protocol`: the wire envelope version this build signs and accepts (`ENVELOPE_VERSION`, the envelope's `v`), as a
+  string.
+- `daemon`: observed on its loopback `/v1/status`, never started. `reachable` is true only when an AgentMBX daemon for
+  this host answered just now; `running` always equals `reachable` (no pid file is read, so a stale pid or a dead
+  process can never make it true). `version` is what the daemon reported; `pid` is the listener's pid when `lsof` can
+  tell, else `null`; both are `null` when it did not answer.
+- `store`: `path` of `mbx.db` and its `schema_version` (SQLite `user_version`, the store layout version), read through a
+  read-only connection with doctor's bounded 1.5 s store wait. No migration runs and nothing is created. `null` when the
+  store does not exist yet or stays locked past that wait.
 - `harnesses`: one entry per supported harness (`claude`, `codex`, `opencode`, `kimi`, `hermes`, `grok`, `agy`).
   `detected`: the harness is installed. `mcp_registered` / `hooks_installed`: the wiring doctor reports as wired.
   `current`: everything setup writes is in place for this install (wiring, the MCP command's package version, the hook

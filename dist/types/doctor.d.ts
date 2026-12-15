@@ -11,6 +11,8 @@ export interface Check {
     level: Level;
     label: string;
     fix?: string;
+    /** The exact argv of `fix`, set only where the fix is one runnable agentmbx command (never parsed from the prose). */
+    fixArgv?: string[];
 }
 /** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
 export declare const DOCTOR_STORE_WAIT_MS = 1500;
@@ -146,6 +148,7 @@ export declare function doctorJson(checks: Check[], host: string | null): {
         severity: Level;
         label: string;
         fix?: string | undefined;
+        fix_command?: string[] | undefined;
     }[];
 };
 /** This host's mailbox name from config.json, without opening the store (a locked store must not hide it). */
@@ -171,27 +174,40 @@ export declare function otherInstalls(opts?: {
 }[];
 /** agentmbx.version/v1 (T804, ADR-100 2.2). Bounded and read-only: the daemon is observed over HTTP, never started. */
 export declare const VERSION_SCHEMA = "agentmbx.version/v1";
-export declare function versionJson(ctx: SetupCtx, daemon: {
+export declare function versionJson(ctx: SetupCtx, mbxHome: string, daemon: {
     running: boolean;
+    reachable: boolean;
     version: string | null;
     pid: number | null;
 }): {
     schema: string;
     version: string;
+    protocol: string;
     install_kind: import("./version.ts").InstallKind;
     bin: string;
     node: string;
     platform: string;
     daemon: {
         running: boolean;
+        reachable: boolean;
         version: string | null;
         pid: number | null;
+    };
+    store: {
+        path: string;
+        schema_version: number | null;
     };
     harnesses: Record<string, HarnessState>;
     other_installs: {
         path: string;
         version: string | null;
     }[];
+};
+/** The store's layout version (PRAGMA user_version), read-only and without opening an MbxNode: no migration, no daemon.
+ *  Null when the store does not exist, or stays locked past doctor's bounded store wait. */
+export declare function storeVersion(mbxHome: string): {
+    path: string;
+    schema_version: number | null;
 };
 /** The pid listening on the daemon port (lsof, bounded). Null when it cannot be told. */
 export declare function listenerPid(port: number): number | null;

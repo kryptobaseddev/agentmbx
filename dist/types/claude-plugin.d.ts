@@ -36,6 +36,7 @@ export interface PluginCheck {
     level: "ok" | "warn" | "info";
     label: string;
     fix?: string;
+    fixArgv?: string[];
 }
 export declare function claudePluginChecks(home: string, opts: {
     useClis: boolean;

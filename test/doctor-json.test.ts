@@ -11,6 +11,9 @@ import { DOCTOR_SCHEMA, doctorExitCode, doctorJson, doctorStatus, storeBusyCheck
 import { version } from "../src/version.ts";
 
 const CLI = resolve("bin/agentmbx.js");
+/** A loopback port nothing listens on (fetch refuses "bad" ports like 1 before connecting, so pick a real one). */
+const closedPort = (): number => Number(spawnSync(process.execPath, ["-e",
+  "const s=require('node:net').createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>console.log(p))})"], { encoding: "utf8" }).stdout.trim());
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SEVERITIES = new Set(["ok", "info", "warn", "fail"]);
 
@@ -18,7 +21,7 @@ function fixture(t: { after: (fn: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), "mbx-doctor-json-"));
   const home = join(root, "home"), mbx = join(root, "mbx");
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-  new MbxNode(mbx, { host: "alpha", port: 1 }).close(); // port 1: no daemon answers, so the daemon check is a fail
+  new MbxNode(mbx, { host: "alpha", port: closedPort() }).close(); // nothing listens there: the daemon check is a refused fail
   return { home, mbx, env: { ...process.env, AGENTMBX_DEV: "1", HOME: home, MBX_HOME: mbx, MBX_NO_DESKTOP: "1" } };
 }
 
@@ -37,7 +40,12 @@ function assertContract(doc: Record<string, unknown>) {
     assert.equal(typeof c.label, "string");
     assert.ok(c.fix === undefined || (typeof c.fix === "string" && c.fix.length > 0), "fix is a command or omitted");
     assert.ok(c.subject === undefined || typeof c.subject === "string");
-    for (const k of Object.keys(c)) assert.ok(["id", "subject", "severity", "label", "fix"].includes(k), `unexpected key ${k}`);
+    if (c.fix_command !== undefined) {
+      assert.ok(typeof c.fix === "string", "fix_command only accompanies a prose fix");
+      assert.ok(Array.isArray(c.fix_command) && c.fix_command.length > 1 && c.fix_command.every((a: unknown) => typeof a === "string" && a.length > 0));
+      assert.equal(c.fix_command[0], "agentmbx");
+    }
+    for (const k of Object.keys(c)) assert.ok(["id", "subject", "severity", "label", "fix", "fix_command"].includes(k), `unexpected key ${k}`);
     const key = `${c.id}\0${c.subject ?? ""}`;
     assert.ok(!keys.has(key), `id ${c.id} repeats for subject ${c.subject ?? "(none)"}`);
     keys.add(key);
@@ -52,9 +60,11 @@ test("status is the worst severity and maps to the exit code; info counts as ok"
   assert.equal(doctorStatus([c("a", "ok"), c("b", "warn"), c("c", "info")]), "warn");
   assert.equal(doctorStatus([c("a", "warn"), c("b", "fail")]), "fail");
   assert.deepEqual([doctorExitCode("ok"), doctorExitCode("warn"), doctorExitCode("fail")], [0, 2, 1]);
-  const doc = doctorJson([{ id: "statusline", subject: "claude", level: "warn", label: "claude: x", fix: "agentmbx setup --only skill" }, c("skill", "ok")], "alpha");
+  const doc = doctorJson([{ id: "statusline", subject: "claude", level: "warn", label: "claude: x", fix: "agentmbx setup --only skill", fixArgv: ["agentmbx", "setup", "--only", "skill"] },
+    { id: "mcp-orphans", level: "warn", label: "y", fix: "reconnect affected harness MCP connections" }, c("skill", "ok")], "alpha");
   assert.deepEqual(doc.checks, [
-    { id: "statusline", subject: "claude", severity: "warn", label: "claude: x", fix: "agentmbx setup --only skill" },
+    { id: "statusline", subject: "claude", severity: "warn", label: "claude: x", fix: "agentmbx setup --only skill", fix_command: ["agentmbx", "setup", "--only", "skill"] },
+    { id: "mcp-orphans", severity: "warn", label: "y", fix: "reconnect affected harness MCP connections" },
     { id: "skill", severity: "ok", label: "skill" }]);
   assert.equal(doc.host, "alpha");
   assertContract(doc as unknown as Record<string, unknown>);
@@ -75,7 +85,11 @@ test("doctor --json prints one agentmbx.doctor/v1 object and exits by its status
   assert.equal(r.status, doctorExitCode(doc.status), r.stderr);
   const ids = new Set(doc.checks.map((c: { id: string }) => c.id));
   for (const id of ["agentmbx-version", "host-initialized", "daemon", "skill"]) assert.ok(ids.has(id), `missing ${id}`);
-  assert.equal(doc.checks.find((c: { id: string }) => c.id === "daemon").severity, "fail");
+  const daemon = doc.checks.find((c: { id: string }) => c.id === "daemon");
+  assert.equal(daemon.severity, "fail");
+  assert.deepEqual(daemon.fix_command, ["agentmbx", "daemon", "install"], "a refused port: the fix is exactly one command");
+  const skill = doc.checks.find((c: { id: string }) => c.id === "skill");
+  assert.equal(skill.fix_command, undefined, "a fix that offers a choice has no fix_command");
   assert.equal(r.status, 1);
 
   const text = spawnSync(process.execPath, [CLI, "doctor"], { encoding: "utf8", env, timeout: 120_000 });

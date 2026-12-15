@@ -500,8 +500,10 @@ async function run(argv) {
                 port = Number(JSON.parse(readFileSync(join(home, "config.json"), "utf8")).port) || null;
             }
             catch { /* not initialized */ }
-            const running = seen.state === "observed";
-            return console.log(JSON.stringify(versionJson(setupCtx(), { running, version: seen.observation?.version ?? null, pid: running && port ? listenerPid(port) : null }), null, 2));
+            // running == reachable: both mean an AgentMBX daemon for this host answered /v1/status just now. No pid file is read.
+            const reachable = seen.state === "observed";
+            return console.log(JSON.stringify(versionJson(setupCtx(), home, { running: reachable, reachable, version: seen.observation?.version ?? null,
+                pid: reachable && port ? listenerPid(port) : null }), null, 2));
         }
         console.log(`agentmbx ${version()} (${installKind()}, node ${process.versions.node}, ${process.platform}-${process.arch})`);
         if (o.check)

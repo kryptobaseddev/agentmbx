@@ -21,6 +21,8 @@ import { activeLauncher, launcherPath, readLauncherTarget } from "./launcher.ts"
 import { GROK_NO_PUSH, MbxNode, RETRY_HOURS, staleMcpKvCensus } from "./node.ts";
 import { isStoreBusy, withStoreBusyTimeout } from "./store.ts";
 import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { ENVELOPE_VERSION } from "./envelope.ts";
 import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.ts";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.ts";
@@ -44,7 +46,9 @@ import { peerDirectory } from "./peer-directory.ts";
 export type Level = "ok" | "fail" | "warn" | "info";
 /** `id` names the check family and never changes when the label wording does (doctor --json, agentmbx.doctor/v1).
  *  A family that repeats per harness, session, mailbox or peer shares its id and names the instance in `subject`. */
-export interface Check { id: string; subject?: string; level: Level; label: string; fix?: string }
+export interface Check { id: string; subject?: string; level: Level; label: string; fix?: string;
+  /** The exact argv of `fix`, set only where the fix is one runnable agentmbx command (never parsed from the prose). */
+  fixArgv?: string[] }
 
 /** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
 export const DOCTOR_STORE_WAIT_MS = 1500;
@@ -135,6 +139,7 @@ export function foreignSessionProvider(node: MbxNode): Check[] {
       id: "foreign-session-provider", subject: row.session_id, level: "warn",
       label: `${row.cli} session ${row.session_id} is leased by pid ${row.holder_pid} under provider ${providerLabel(row.holder_pid)} (last activity ${last}), while this session's control endpoint is pid ${claimant.mcp_pid} under provider ${providerLabel(claimant.mcp_pid)}`,
       fix: `agentmbx identity takeover --force ${row.name} --cli ${row.cli} --session ${row.session_id}`,
+      fixArgv: ["agentmbx", "identity", "takeover", "--force", row.name, "--cli", row.cli, "--session", row.session_id],
     });
   }
   return out;
@@ -191,7 +196,8 @@ export async function daemonReadiness(node: MbxNode, timeoutMs = 1500): Promise<
     // Only a refused connection establishes an absent listener. Timeout/reset/abort is uncertain.
     const refused = (error as { cause?: { code?: string } }).cause?.code === "ECONNREFUSED";
     return { state: refused ? "unreachable" : "unverified", id: "daemon", level: "fail", label: `daemon not answering on ${address}`,
-      fix: refused ? `agentmbx daemon install   (log: ${join(node.home, "daemon.log")})` : "check the process listening on this port before installing or restarting the daemon" };
+      fix: refused ? `agentmbx daemon install   (log: ${join(node.home, "daemon.log")})` : "check the process listening on this port before installing or restarting the daemon",
+      ...(refused ? { fixArgv: ["agentmbx", "daemon", "install"] } : {}) };
   }
   if (response.status !== 200) { await response.body?.cancel(); return unknown(`HTTP ${response.status} (unsupported status endpoint or another service)`); }
   try {
@@ -322,7 +328,7 @@ export function strandedMail(node: MbxNode): Check[] {
       fix: "the project's lead reconnects (it reads this as a labelled section of its inbox), or the owner designates one: agentmbx lead set <agent> --project <dir>" };
     return p
     ? { id: "stranded-mail", subject: s.name, level: "warn" as Level, label: `${s.name}: phantom mailbox — ${s.unread} message(s) addressed to ${s.name}@${p.hosts.join(", ")}, which received them there; nobody holds ${s.name} here${escLabel}`,
-      fix: "agentmbx doctor --fix   (marks these copies handled; nothing is deleted)" }
+      fix: "agentmbx doctor --fix   (marks these copies handled; nothing is deleted)", fixArgv: ["agentmbx", "doctor", "--fix"] }
     : { id: "stranded-mail", subject: s.name, level: "warn" as Level,
     label: `${s.name}: ${s.unread} unread message(s) stranded — ${s.detail}${escLabel}`,
     fix: `the owning agent resumes it with mbx_identity {"action":"claim","name":"${s.name}"}, or the owner forwards the mail: agentmbx identity forward ${s.name} <to>`
@@ -553,7 +559,7 @@ export async function opencodePluginChecks(ctx: SetupCtx, node: MbxNode, options
   const interpreterOnly = current && wiredNode !== null && wiredNode !== process.execPath;
   const foreign = wiring.some(w => w.state.startsWith("foreign"));
   const repair = foreign ? `Back up your local plugin edits, then run ${fix}; setup preserves foreign files.` : fix;
-  const checks: Check[] = [{ id: "opencode-plugin-wiring", level: current ? "ok" : "warn", label: `opencode: plugin wiring — ${wiring.map(w => `${w.item}: ${w.state}`).join("; ")}`, ...(current ? {} : { fix: repair }) }];
+  const checks: Check[] = [{ id: "opencode-plugin-wiring", level: current ? "ok" : "warn", label: `opencode: plugin wiring — ${wiring.map(w => `${w.item}: ${w.state}`).join("; ")}`, ...(current ? {} : { fix: repair, ...(foreign ? {} : { fixArgv: ["agentmbx", "setup", "--only", "opencode"] }) }) }];
   const rows = node.store.db.prepare("SELECT session_id, pid, agent FROM sessions WHERE cli='opencode' AND session_id NOT LIKE 'mcp-%' ORDER BY session_id LIMIT 21").all();
   if (!rows.length) return [...checks, { id: "opencode-plugin-runtime", level: "info", label: "opencode: plugin runtime unobserved — no session bindings; TUI load/read/render budget unobserved" }];
   const waiting = new Set<string>();
@@ -589,7 +595,7 @@ export async function opencodePluginChecks(ctx: SetupCtx, node: MbxNode, options
   const heartbeat = !Number.isSafeInteger(stamp) || age < 0 ? "unknown" : age <= HUD_ALIVE_MAX_MS ? "fresh" : "stale";
   for (const row of rows.slice(0, 20)) {
     if (typeof row.session_id !== "string" || !/^ses_[a-zA-Z0-9]{1,124}$/.test(row.session_id)) {
-      checks.push({ id: "opencode-plugin-session", level: "warn", label: "opencode: plugin session has an invalid identity — snapshot not read", fix }); continue;
+      checks.push({ id: "opencode-plugin-session", level: "warn", label: "opencode: plugin session has an invalid identity — snapshot not read", fix, fixArgv: ["agentmbx", "setup", "--only", "opencode"] }); continue;
     }
     let snapshot = "missing or unreadable";
     try {
@@ -670,8 +676,8 @@ export function mcpTimeoutChecks(ctx: SetupCtx, cli: CliId): Check[] {
   if (!mcp || !wired(mcp)) return [];
   const fix = `agentmbx setup --only ${cli}`;
   const secs = mcpConfiguredTimeout(ctx.home, cli);
-  if (secs === null) return [{ id: "mcp-startup-timeout", subject: cli, level: "warn", label: `${cli}: MCP startup timeout is not set`, fix }];
-  if (secs < MCP_STARTUP_TIMEOUT_MIN_SEC) return [{ id: "mcp-startup-timeout", subject: cli, level: "warn", label: `${cli}: MCP startup timeout is ${secs}s (< ${MCP_STARTUP_TIMEOUT_MIN_SEC}s)`, fix }];
+  if (secs === null) return [{ id: "mcp-startup-timeout", subject: cli, level: "warn", label: `${cli}: MCP startup timeout is not set`, fix, fixArgv: ["agentmbx", "setup", "--only", cli] }];
+  if (secs < MCP_STARTUP_TIMEOUT_MIN_SEC) return [{ id: "mcp-startup-timeout", subject: cli, level: "warn", label: `${cli}: MCP startup timeout is ${secs}s (< ${MCP_STARTUP_TIMEOUT_MIN_SEC}s)`, fix, fixArgv: ["agentmbx", "setup", "--only", cli] }];
   return [];
 }
 
@@ -707,10 +713,10 @@ export function mcpCommandChecks(ctx: SetupCtx, cli: CliId): Check[] {
   if (target.length < 2) return [];
   const [node, script] = [target[0], target[1]];
   const fix = `agentmbx setup --only ${cli}`;
-  if (!existsSync(node)) return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command node binary does not exist (${node})`, fix }];
-  if (!existsSync(script)) return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command path does not exist (${script})`, fix }];
+  if (!existsSync(node)) return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command node binary does not exist (${node})`, fix, fixArgv: ["agentmbx", "setup", "--only", cli] }];
+  if (!existsSync(script)) return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command path does not exist (${script})`, fix, fixArgv: ["agentmbx", "setup", "--only", cli] }];
   const v = packageVersionAt(dirname(script));
-  if (v !== null && v !== VERSION) return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command resolves agentmbx ${v}, but this install is ${VERSION} (${script})`, fix }];
+  if (v !== null && v !== VERSION) return [{ id: "mcp-command", subject: cli, level: "fail", label: `${cli}: MCP command resolves agentmbx ${v}, but this install is ${VERSION} (${script})`, fix, fixArgv: ["agentmbx", "setup", "--only", cli] }];
   return [];
 }
 
@@ -744,9 +750,9 @@ export function statuslineChecks(ctx: SetupCtx, cli: string): Check[] {  if (cli
   const scriptPath = configured?.startsWith("sh ") ? firstShellWord(configured.slice(3)) : null;
   if (state === "ours") {
     if (scriptPath && !existsSync(scriptPath))
-      out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line points at a missing script (${scriptPath})`, fix: "agentmbx setup --only skill" });
+      out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line points at a missing script (${scriptPath})`, fix: "agentmbx setup --only skill", fixArgv: ["agentmbx", "setup", "--only", "skill"] });
     else if (configured !== null && !statuslineCurrent(ctx.home, cli, ctx.cmd, configured))
-      out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line uses an older AgentMBX form (${configured})`, fix });
+      out.push({ id: "statusline", subject: cli, level: "warn", label: `${cli}: status line uses an older AgentMBX form (${configured})`, fix, fixArgv: ["agentmbx", "setup", "--only", cli] });
     else out.push({ id: "statusline", subject: cli, level: "ok", label: `${cli}: status line wired (${where})${cli === "claude"
       ? "; the command composes with Claude's built-in items" : cli === "agy" ? "; the command composes with the built-in items" : " — the command replaces the footer; other keys do not render"}` });
   } else if (state === "foreign") {
@@ -842,8 +848,8 @@ function interpreterDrift(ctx: SetupCtx, cli: CliId): Check | null {
 /** `into`: the caller's own list, filled as doctor goes, so that if the store locks part way through the checks already made are not lost (cli.ts). */
 export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeoutMs?: number; into?: Check[] } = {}): Promise<Check[]> {
   const out: Check[] = opts.into ?? [];
-  const add = (key: string | { id: string; subject: string }, level: Level, label: string, fix?: string) =>
-    out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}) });
+  const add = (key: string | { id: string; subject: string }, level: Level, label: string, fix?: string, fixArgv?: string[]) =>
+    out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}), ...(fix && fixArgv ? { fixArgv } : {}) });
   add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
   out.push(mcpOrphanCheck(mbxHome));
   try {
@@ -857,7 +863,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     const t = readLauncherTarget(launcher)!;
     const paths = "sea" in t ? [t.sea] : [t.node, t.entry];
     const gone = paths.filter((p) => !existsSync(p));
-    if (gone.length) add("launcher", "warn", `launcher ${launcher} records ${gone.join(", ")}, which no longer exists; it falls back to node on PATH`, "run: agentmbx setup");
+    if (gone.length) add("launcher", "warn", `launcher ${launcher} records ${gone.join(", ")}, which no longer exists; it falls back to node on PATH`, "run: agentmbx setup", ["agentmbx", "setup"]);
     else add("launcher", "ok", `launcher ${launcher} runs ${paths.join(" ")}`);
   }
 
@@ -885,7 +891,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       if (!e.length) continue;
       const ok = e.every(wired);
       const what = kind === "mcp" ? "MCP server" : kind === "sidebar" ? "sidebar plugin" : "hooks";
-      add({ id: `harness-${kind}`, subject: d.cli }, ok ? "ok" : "fail", `${d.cli}: ${what} ${ok ? "wired" : "not wired"} (${e.map((x) => x.path.replace(ctx.home, "~")).join(", ")})`, ok ? undefined : `agentmbx setup --only ${d.cli}`);
+      add({ id: `harness-${kind}`, subject: d.cli }, ok ? "ok" : "fail", `${d.cli}: ${what} ${ok ? "wired" : "not wired"} (${e.map((x) => x.path.replace(ctx.home, "~")).join(", ")})`, ok ? undefined : `agentmbx setup --only ${d.cli}`, ["agentmbx", "setup", "--only", d.cli]);
     }
     const drift = interpreterDrift(ctx, d.cli);
     if (drift) out.push(drift);
@@ -921,11 +927,11 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
           "SELECT agent, session_id FROM sessions WHERE cli='grok' AND session_id NOT LIKE 'mcp-%'"
         ).all() as { agent: string; session_id: string }[];
         for (const s of held) if (!liveWatcher(node, s.agent))
-          add({ id: "grok-watcher", subject: s.agent }, "warn", `grok: ${s.agent} has no live mbx watcher`, `agentmbx watch --cli grok --session ${s.session_id}`);
+          add({ id: "grok-watcher", subject: s.agent }, "warn", `grok: ${s.agent} has no live mbx watcher`, `agentmbx watch --cli grok --session ${s.session_id}`, ["agentmbx", "watch", "--cli", "grok", "--session", s.session_id]);
       }
       const command = grokMcpConfiguredCommand(ctx.home);
       if (command && command.includes("/") && !existsSync(command))
-        add("grok-mcp-command", "fail", `grok: MCP command path does not exist (${command})`, "agentmbx setup --only grok");
+        add("grok-mcp-command", "fail", `grok: MCP command path does not exist (${command})`, "agentmbx setup --only grok", ["agentmbx", "setup", "--only", "grok"]);
     }
   }
 
@@ -941,8 +947,9 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
   const sk = skillStatus(ctx.home);
   // S1: an outdated copy AgentMBX wrote is refreshed by the next session or daemon start, so it is info, not a warning
   add("skill", sk.installed ? "ok" : sk.state === "outdated" ? "info" : "warn", `skill ${sk.detail} (~/.agents/skills/agentmbx)`,
-    sk.installed || sk.state === "outdated" ? undefined : sk.state === "missing" ? "agentmbx setup --only skill (or: npx skills add kryptobaseddev/agentmbx -g)" : "agentmbx setup --only skill");
-  for (const l of sk.links) if (!l.ok) add({ id: "skill-link", subject: l.cli }, "warn", `${l.cli}: skill not linked at ${l.path.replace(ctx.home, "~")}`, "agentmbx setup --only skill");
+    sk.installed || sk.state === "outdated" ? undefined : sk.state === "missing" ? "agentmbx setup --only skill (or: npx skills add kryptobaseddev/agentmbx -g)" : "agentmbx setup --only skill",
+    sk.state === "missing" ? undefined : ["agentmbx", "setup", "--only", "skill"]);
+  for (const l of sk.links) if (!l.ok) add({ id: "skill-link", subject: l.cli }, "warn", `${l.cli}: skill not linked at ${l.path.replace(ctx.home, "~")}`, "agentmbx setup --only skill", ["agentmbx", "setup", "--only", "skill"]);
 
   if (node) {
     const owner = ownerInfo(node.home);
@@ -1071,7 +1078,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       const rotDone = Number(node.store.get(`relay-rotations:${relay}`) ?? 0);
       if (rotFail && rotDone < rotationLog(node.home).records.length) add("relay-rotation", "warn", `the relay has not taken this host's key rotation yet (last try ${rotFail.at}: ${rotFail.detail})`, "the daemon retries every pass; check the relay is reachable and runs a v2 relay");
       const quarantined = n("SELECT COUNT(*) c FROM relay_quarantine WHERE relay=?", relay);
-      if (quarantined) add("relay-quarantine", "warn", `${quarantined} relay item(s) this host could not accept are in quarantine`, "agentmbx relay quarantine");
+      if (quarantined) add("relay-quarantine", "warn", `${quarantined} relay item(s) this host could not accept are in quarantine`, "agentmbx relay quarantine", ["agentmbx", "relay", "quarantine"]);
     }
     node.close();
   }
@@ -1089,7 +1096,7 @@ export const doctorStatus = (checks: Check[]): DoctorStatus =>
 export const doctorExitCode = (status: DoctorStatus): number => status === "fail" ? 1 : status === "warn" ? 2 : 0;
 export function doctorJson(checks: Check[], host: string | null) {
   return { schema: DOCTOR_SCHEMA, version: version(), host, status: doctorStatus(checks),
-    checks: checks.map((c) => ({ id: c.id, ...(c.subject !== undefined ? { subject: c.subject } : {}), severity: c.level, label: c.label, ...(c.fix ? { fix: c.fix } : {}) })) };
+    checks: checks.map((c) => ({ id: c.id, ...(c.subject !== undefined ? { subject: c.subject } : {}), severity: c.level, label: c.label, ...(c.fix ? { fix: c.fix } : {}), ...(c.fix && c.fixArgv ? { fix_command: c.fixArgv } : {}) })) };
 }
 
 /** This host's mailbox name from config.json, without opening the store (a locked store must not hide it). */
@@ -1147,9 +1154,24 @@ export function otherInstalls(opts: { pathEnv?: string; home?: string; self?: st
 
 /** agentmbx.version/v1 (T804, ADR-100 2.2). Bounded and read-only: the daemon is observed over HTTP, never started. */
 export const VERSION_SCHEMA = "agentmbx.version/v1";
-export function versionJson(ctx: SetupCtx, daemon: { running: boolean; version: string | null; pid: number | null }) {
-  return { schema: VERSION_SCHEMA, version: version(), install_kind: installKind(), bin: entryPath(), node: process.versions.node,
-    platform: `${process.platform}-${process.arch}`, daemon, harnesses: harnessStates(ctx), other_installs: otherInstalls({ home: ctx.home }) };
+export function versionJson(ctx: SetupCtx, mbxHome: string, daemon: { running: boolean; reachable: boolean; version: string | null; pid: number | null }) {
+  return { schema: VERSION_SCHEMA, version: version(), protocol: String(ENVELOPE_VERSION), install_kind: installKind(), bin: entryPath(),
+    node: process.versions.node, platform: `${process.platform}-${process.arch}`, daemon, store: storeVersion(mbxHome),
+    harnesses: harnessStates(ctx), other_installs: otherInstalls({ home: ctx.home }) };
+}
+
+/** The store's layout version (PRAGMA user_version), read-only and without opening an MbxNode: no migration, no daemon.
+ *  Null when the store does not exist, or stays locked past doctor's bounded store wait. */
+export function storeVersion(mbxHome: string): { path: string; schema_version: number | null } {
+  const path = join(mbxHome, "mbx.db");
+  if (!existsSync(path)) return { path, schema_version: null };
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true, timeout: DOCTOR_STORE_WAIT_MS });
+    const v = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    return { path, schema_version: Number.isSafeInteger(v) ? v : null };
+  } catch { return { path, schema_version: null }; }
+  finally { try { db?.close(); } catch { /* already closed */ } }
 }
 
 /** The pid listening on the daemon port (lsof, bounded). Null when it cannot be told. */

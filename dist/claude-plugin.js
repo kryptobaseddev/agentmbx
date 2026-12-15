@@ -292,9 +292,9 @@ export function claudePluginChecks(home, opts, root = packageRoot()) {
     if (state.kind === "absent" && !shipsClaudePlugin(root))
         return [{ id: "claude-plugin", level: "info", label: `claude: plugin not installed (${NOT_SHIPPED})` }];
     if (state.kind === "absent" || state.kind === "partial")
-        return [{ id: "claude-plugin", level: "warn", label: "claude: plugin not installed", fix }];
+        return [{ id: "claude-plugin", level: "warn", label: "claude: plugin not installed", fix, fixArgv: ["agentmbx", "setup", "--only", "claude"] }];
     if (state.kind === "stale")
-        return [{ id: "claude-plugin", level: "warn", label: "claude: plugin marketplace points at another agentmbx install", fix }];
+        return [{ id: "claude-plugin", level: "warn", label: "claude: plugin marketplace points at another agentmbx install", fix, fixArgv: ["agentmbx", "setup", "--only", "claude"] }];
     const dir = pluginDir(root);
     const hooks = existsSync(join(dir, "hooks", "hooks.json")) && existsSync(join(dir, "hooks", "register.js"));
     let pluginVersion = "";
@@ -314,8 +314,8 @@ export function claudePluginChecks(home, opts, root = packageRoot()) {
     }
     const installed = installedClaudePluginVersion(home);
     if (installed !== version())
-        return [{ id: "claude-plugin", level: "warn", label: `claude: loaded plugin is ${installed ?? "unknown"}, agentmbx is ${version()}`, fix }];
+        return [{ id: "claude-plugin", level: "warn", label: `claude: loaded plugin is ${installed ?? "unknown"}, agentmbx is ${version()}`, fix, fixArgv: ["agentmbx", "setup", "--only", "claude"] }];
     if (!hooks || !versionOk || (validated && !validateOk))
-        return [{ id: "claude-plugin", level: "warn", label: "claude: plugin installed but it does not load", fix }];
+        return [{ id: "claude-plugin", level: "warn", label: "claude: plugin installed but it does not load", fix, fixArgv: ["agentmbx", "setup", "--only", "claude"] }];
     return [{ id: "claude-plugin", level: "ok", label: validated ? "claude: plugin installed and loads (agentmbx@agentmbx)" : "claude: plugin installed (agentmbx@agentmbx)" }];
 }

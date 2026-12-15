@@ -7,6 +7,9 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, chmodSync, 
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { CLIS } from "../src/setup.ts";
+import { ENVELOPE_VERSION } from "../src/envelope.ts";
+import { SCHEMA_VERSION } from "../src/store.ts";
+import { MbxNode } from "../src/node.ts";
 import { otherInstalls, VERSION_SCHEMA } from "../src/doctor.ts";
 import { version } from "../src/version.ts";
 
@@ -43,14 +46,16 @@ test("version --json reports this install, the daemon, harness setup state and a
     env: { ...process.env, AGENTMBX_DEV: "1", HOME: home, MBX_HOME: mbx, PATH: [selfDir, other.dir, twice].join(delimiter) } });
   assert.equal(r.status, 0, r.stderr);
   const doc = JSON.parse(r.stdout);
-  assert.deepEqual(Object.keys(doc), ["schema", "version", "install_kind", "bin", "node", "platform", "daemon", "harnesses", "other_installs"]);
+  assert.deepEqual(Object.keys(doc), ["schema", "version", "protocol", "install_kind", "bin", "node", "platform", "daemon", "store", "harnesses", "other_installs"]);
+  assert.equal(doc.protocol, String(ENVELOPE_VERSION));
+  assert.deepEqual(doc.store, { path: join(mbx, "mbx.db"), schema_version: null }, "no store yet: null, and none is created");
   assert.equal(doc.schema, VERSION_SCHEMA);
   assert.equal(doc.version, version());
   assert.equal(doc.install_kind, "dev");
   assert.equal(doc.bin, realpathSync(CLI));
   assert.equal(doc.node, process.versions.node);
   assert.equal(doc.platform, `${process.platform}-${process.arch}`);
-  assert.deepEqual(doc.daemon, { running: false, version: null, pid: null }, "an uninitialized home has no daemon, and none is started");
+  assert.deepEqual(doc.daemon, { running: false, reachable: false, version: null, pid: null }, "an uninitialized home has no daemon, and none is started");
   assert.deepEqual(Object.keys(doc.harnesses).sort(), [...CLIS].sort());
   for (const [cli, h] of Object.entries(doc.harnesses as Record<string, Record<string, unknown>>)) {
     assert.deepEqual(Object.keys(h), ["detected", "mcp_registered", "hooks_installed", "current"], cli);
@@ -60,6 +65,19 @@ test("version --json reports this install, the daemon, harness setup state and a
   }
   const mine = doc.other_installs.filter((i: { path: string }) => i.path.startsWith(root));
   assert.deepEqual(mine, [{ path: other.bin, version: "0.0.1" }], "the second install, once, with its path and version; never this one");
+});
+
+test("version --json reads the store's schema version read-only; a daemon that does not answer is not running", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-version-json-store-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const mbx = join(root, "mbx");
+  new MbxNode(mbx, { host: "alpha", port: 1 }).close(); // port 1: nothing answers there
+  const r = spawnSync(process.execPath, [CLI, "version", "--json"], { encoding: "utf8", timeout: 60_000,
+    env: { ...process.env, AGENTMBX_DEV: "1", HOME: root, MBX_HOME: mbx } });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(r.stdout);
+  assert.deepEqual(doc.store, { path: join(mbx, "mbx.db"), schema_version: SCHEMA_VERSION });
+  assert.deepEqual(doc.daemon, { running: false, reachable: false, version: null, pid: null }, "running only when the daemon answered");
 });
 
 test("otherInstalls: none when only this install is reachable", (t) => {
