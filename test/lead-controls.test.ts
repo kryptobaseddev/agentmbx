@@ -309,7 +309,7 @@ test("T597 AC2: opt-in sender-scoped push, coalesced in the T596 budget, dedupli
 test("T597 AC2: inspection, administrative return and forwarding never become a read, an agent ACK or proof of work", (t) => {
   const w = world(t);
   w.member("sam"); w.member("bob"); w.member("carl");
-  subscribeReceipts(w.n, "sam", { states: ["read", "acked"], by: "sam@alpha", now: new Date(w.T0) });
+  subscribeReceipts(w.n, "sam", { states: ["read", "acked"], by: "sam@alpha" });
   const peek = w.mail("bob", { from: "sam", kind: "request" });
   const real = w.mail("carl", { from: "sam", kind: "request" });
   w.n.markRead([{ id: real }], "carl");
@@ -339,7 +339,7 @@ test("T597 AC2: inspection, administrative return and forwarding never become a 
 test("T597 AC2: a project office read names its actual reader; a peer's duplicate receipt is pushed once", (t) => {
   const w = world(t);
   const boss = w.member("boss"); w.lead("boss"); w.member("sam");
-  subscribeReceipts(w.n, "sam", { states: ["read"], by: "sam@alpha", now: new Date(w.T0) });
+  subscribeReceipts(w.n, "sam", { states: ["read"], by: "sam@alpha" });
   const id = w.mail(w.office, { from: "sam", kind: "request" });
   w.leases().withHeld("boss", boss, () => w.n.markRead([{ id }], "boss"));
   runReceiptPush(w.n, w.T0 + S);
