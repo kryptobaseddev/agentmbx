@@ -1,7 +1,7 @@
 // Owner-signed project lead records (T208) and the `lead` / `role:lead` address (T393).
 // Kept off the receipts graph: node.send resolves the address while node.ts is still initializing,
 // and receipts reads DID_MAX from node at module scope.
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { canonical, fingerprint, ulid, verifyData } from "./crypto.js";
 import { ownerKeys } from "./policy.js";
 import { resolveProject } from "./project-key.js";
@@ -19,6 +19,7 @@ const LeadRevocation = z.object({
     v: z.literal(1), type: z.literal("lead-revoke"), id: z.string().min(10).max(40), target: z.string().min(10).max(40),
     iat: z.string().datetime(), owner_fp: z.string().min(4).max(64),
 }).strict();
+/** @internal */
 export const LeadRevocationSchema = LeadRevocation;
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 export function makeLead(o) {

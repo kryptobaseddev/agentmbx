@@ -1,76 +1,31 @@
-import { z } from "zod";
 import type { Store } from "./store.ts";
 import { type IdentityTakeoverApproval } from "./identity-takeover.ts";
-declare const descriptorSchema: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    cli: z.ZodString;
-    session_id: z.ZodString;
-    lease_session_id: z.ZodString;
-    control_key: z.ZodString;
-    mcp_pid: z.ZodNumber;
-    mcp_start: z.ZodString;
-    parent_pid: z.ZodNumber;
-    parent_start: z.ZodString;
-    agent: z.ZodUnion<readonly [z.ZodString, z.ZodLiteral<"">]>;
-    generation: z.ZodNullable<z.ZodString>;
-}, z.core.$strict>;
-export type IdentityControlDescriptor = z.infer<typeof descriptorSchema>;
-declare const requestSchema: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    id: z.ZodString;
-    action: z.ZodEnum<{
-        claim: "claim";
-        release: "release";
-        takeover: "takeover";
-    }>;
-    name: z.ZodOptional<z.ZodString>;
-    approval: z.ZodOptional<z.ZodObject<{
-        payload: z.ZodObject<{
-            v: z.ZodLiteral<1>;
-            type: z.ZodLiteral<"identity-takeover">;
-            id: z.ZodString;
-            owner_fp: z.ZodString;
-            host: z.ZodString;
-            host_fp: z.ZodString;
-            name: z.ZodString;
-            previous: z.ZodObject<{
-                generation: z.ZodString;
-                cli: z.ZodString;
-                session_id: z.ZodString;
-                key_fp: z.ZodString;
-                pid: z.ZodNumber;
-                start: z.ZodString;
-            }, z.core.$strict>;
-            claimant_hash: z.ZodString;
-            claimant_cli: z.ZodString;
-            claimant_session: z.ZodString;
-            claimant_lease_session: z.ZodString;
-            claimant_key: z.ZodString;
-            issued_at: z.ZodNumber;
-            expires_at: z.ZodNumber;
-        }, z.core.$strict>;
-        sig: z.ZodString;
-    }, z.core.$strict>>;
-    target: z.ZodObject<{
-        v: z.ZodLiteral<1>;
-        cli: z.ZodString;
-        session_id: z.ZodString;
-        lease_session_id: z.ZodString;
-        control_key: z.ZodString;
-        mcp_pid: z.ZodNumber;
-        mcp_start: z.ZodString;
-        parent_pid: z.ZodNumber;
-        parent_start: z.ZodString;
-        agent: z.ZodUnion<readonly [z.ZodString, z.ZodLiteral<"">]>;
-        generation: z.ZodNullable<z.ZodString>;
-    }, z.core.$strict>;
-    requester_pid: z.ZodNumber;
-    requester_start: z.ZodString;
-    created_at: z.ZodNumber;
-    expires_at: z.ZodNumber;
-    status: z.ZodLiteral<"pending">;
-}, z.core.$strict>;
-export type IdentityControlRequest = z.infer<typeof requestSchema>;
+export type IdentityControlDescriptor = {
+    v: 1;
+    cli: string;
+    session_id: string;
+    lease_session_id: string;
+    control_key: string;
+    mcp_pid: number;
+    mcp_start: string;
+    parent_pid: number;
+    parent_start: string;
+    agent: string;
+    generation: string | null;
+};
+export type IdentityControlRequest = {
+    v: 1;
+    id: string;
+    action: "claim" | "release" | "takeover";
+    name?: string | undefined;
+    approval?: IdentityTakeoverApproval | undefined;
+    target: IdentityControlDescriptor;
+    requester_pid: number;
+    requester_start: string;
+    created_at: number;
+    expires_at: number;
+    status: "pending";
+};
 export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
     status: "pending" | "completed" | "failed";
     completed_at?: number;
@@ -108,4 +63,3 @@ export declare function identityControlReceipt(store: Store, id: string): Identi
 export declare function readIdentityControlReceipt(home: string, id: string): IdentityControlReceipt | null;
 /** Settle an abandoned request only after excluding an in-flight writer. Never execute it. */
 export declare function resolveIdentityControlReceipt(home: string, id: string): IdentityControlReceipt | null;
-export {};

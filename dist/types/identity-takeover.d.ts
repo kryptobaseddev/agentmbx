@@ -1,60 +1,34 @@
-import { z } from "zod";
 import type { IdentityControlDescriptor } from "./identity-control.ts";
 import { type IdentityLease, type IdentityLeases } from "./identity-leases.ts";
 import type { MbxNode } from "./node.ts";
-export declare const identityTakeoverPayloadSchema: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    type: z.ZodLiteral<"identity-takeover">;
-    id: z.ZodString;
-    owner_fp: z.ZodString;
-    host: z.ZodString;
-    host_fp: z.ZodString;
-    name: z.ZodString;
-    previous: z.ZodObject<{
-        generation: z.ZodString;
-        cli: z.ZodString;
-        session_id: z.ZodString;
-        key_fp: z.ZodString;
-        pid: z.ZodNumber;
-        start: z.ZodString;
-    }, z.core.$strict>;
-    claimant_hash: z.ZodString;
-    claimant_cli: z.ZodString;
-    claimant_session: z.ZodString;
-    claimant_lease_session: z.ZodString;
-    claimant_key: z.ZodString;
-    issued_at: z.ZodNumber;
-    expires_at: z.ZodNumber;
-}, z.core.$strict>;
-export declare const identityTakeoverApprovalSchema: z.ZodObject<{
-    payload: z.ZodObject<{
-        v: z.ZodLiteral<1>;
-        type: z.ZodLiteral<"identity-takeover">;
-        id: z.ZodString;
-        owner_fp: z.ZodString;
-        host: z.ZodString;
-        host_fp: z.ZodString;
-        name: z.ZodString;
-        previous: z.ZodObject<{
-            generation: z.ZodString;
-            cli: z.ZodString;
-            session_id: z.ZodString;
-            key_fp: z.ZodString;
-            pid: z.ZodNumber;
-            start: z.ZodString;
-        }, z.core.$strict>;
-        claimant_hash: z.ZodString;
-        claimant_cli: z.ZodString;
-        claimant_session: z.ZodString;
-        claimant_lease_session: z.ZodString;
-        claimant_key: z.ZodString;
-        issued_at: z.ZodNumber;
-        expires_at: z.ZodNumber;
-    }, z.core.$strict>;
-    sig: z.ZodString;
-}, z.core.$strict>;
-export type IdentityTakeoverPayload = z.infer<typeof identityTakeoverPayloadSchema>;
-export type IdentityTakeoverApproval = z.infer<typeof identityTakeoverApprovalSchema>;
+export type IdentityTakeoverPayload = {
+    v: 1;
+    type: "identity-takeover";
+    id: string;
+    owner_fp: string;
+    host: string;
+    host_fp: string;
+    name: string;
+    previous: {
+        generation: string;
+        cli: string;
+        session_id: string;
+        key_fp: string;
+        pid: number;
+        start: string;
+    };
+    claimant_hash: string;
+    claimant_cli: string;
+    claimant_session: string;
+    claimant_lease_session: string;
+    claimant_key: string;
+    issued_at: number;
+    expires_at: number;
+};
+export type IdentityTakeoverApproval = {
+    payload: IdentityTakeoverPayload;
+    sig: string;
+};
 /**
  * True when the live holder is this control endpoint, or another MCP under the same OpenCode serve.
  * A different serve (opencodeProviderPid, or the holder's parent when that walk cannot name one) is not this session's own MCP.

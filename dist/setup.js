@@ -10,7 +10,7 @@ import { homedir, hostname } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { insertMember, member, parseJsonc, removeMember, replaceValue, valueOf } from "./jsonc.js";
-import { parse as parseToml } from "smol-toml";
+import { parse as parseToml } from "./vendor/smol-toml.js";
 import { fingerprint } from "./crypto.js";
 import { claudePluginStep, execCli } from "./claude-plugin.js";
 import { version } from "./version.js";

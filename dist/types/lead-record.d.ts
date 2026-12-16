@@ -1,37 +1,26 @@
-import { z } from "zod";
 import type { MbxNode } from "./node.ts";
 import { type LeadAppointment } from "./lead-seat.ts";
 export declare const LEAD_DEFAULT_TTL_MS: number;
 export declare const LEAD_MAX_TTL_MS: number;
-declare const LeadRecord: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    type: z.ZodLiteral<"lead">;
-    id: z.ZodString;
-    project: z.ZodString;
-    agent: z.ZodString;
-    host: z.ZodString;
-    iat: z.ZodString;
-    exp: z.ZodString;
-    owner_fp: z.ZodString;
-}, z.core.$strict>;
-export type LeadRecord = z.infer<typeof LeadRecord>;
-declare const LeadRevocation: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    type: z.ZodLiteral<"lead-revoke">;
-    id: z.ZodString;
-    target: z.ZodString;
-    iat: z.ZodString;
-    owner_fp: z.ZodString;
-}, z.core.$strict>;
-export type LeadRevocation = z.infer<typeof LeadRevocation>;
-export declare const LeadRevocationSchema: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    type: z.ZodLiteral<"lead-revoke">;
-    id: z.ZodString;
-    target: z.ZodString;
-    iat: z.ZodString;
-    owner_fp: z.ZodString;
-}, z.core.$strict>;
+export type LeadRecord = {
+    v: 1;
+    type: "lead";
+    id: string;
+    project: string;
+    agent: string;
+    host: string;
+    iat: string;
+    exp: string;
+    owner_fp: string;
+};
+export type LeadRevocation = {
+    v: 1;
+    type: "lead-revoke";
+    id: string;
+    target: string;
+    iat: string;
+    owner_fp: string;
+};
 /** The current lead: a v1 owner-signed record, or a v2 appointment made automatically under a signed mode (T592). */
 export type EffectiveLead = LeadRecord | LeadAppointment;
 export declare function makeLead(o: {

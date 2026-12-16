@@ -3,8 +3,8 @@
 // other's X25519 keys (derived from Ed25519 at pairing, or enrolled alongside it) is a caller concern
 // decided when the send path wires in (see docs/research/BODY-ENCRYPTION-DESIGN.md).
 import { createHmac, createHash, randomBytes } from "node:crypto";
-import { x25519 } from "@noble/curves/ed25519.js";
-import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
+import { x25519 } from "./vendor/noble-curves-ed25519.js";
+import { xchacha20poly1305 } from "./vendor/noble-ciphers-chacha.js";
 export const ENC_ALG = "x25519+xchacha20poly1305";
 export const encBody = (epk, nonce, ciphertext) => ({ v: 1, alg: ENC_ALG, epk: Buffer.from(epk).toString("base64"), nonce: Buffer.from(nonce).toString("base64"), body: Buffer.from(ciphertext).toString("base64") });
 const b64 = (s, bytes) => typeof s === "string" && Buffer.from(s, "base64").length === bytes;

@@ -2,7 +2,7 @@
 // busy host collected hundreds of mailboxes nobody will hold again. `prune` retires the ones that are provably dead weight;
 // `forward` moves one mailbox's unread mail to another with the owner's signature. Neither ever deletes a message.
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { canonical, fingerprint, verifyData } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
 import { inLedger } from "./project-ledger.js";

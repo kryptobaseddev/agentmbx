@@ -42,7 +42,10 @@ const RUNG = z.number().int().min(60).max(7 * 86_400);
 const LadderSchema = z.object({ notice_s: RUNG, reassign_s: RUNG, owner_s: RUNG }).strict()
   .refine((l) => l.notice_s < l.reassign_s && l.reassign_s < l.owner_s, "escalation rungs must increase: notice < reassign < owner");
 
-const LeadModeRecordSchema = z.object({
+// T813: plain TypeScript public types, so the published .d.ts never imports zod.
+export type LeadModeRecord = { v: 1; type: "lead-mode"; id: string; mode: LeadMode | "inherit"; scope: string; gen: number; iat: string; owner_fp: string;
+  order?: string[] | undefined; ladder?: EscalationLadder | undefined };
+const LeadModeRecordSchema: z.ZodType<LeadModeRecord> = z.object({
   v: z.literal(1), type: z.literal("lead-mode"), id: ULID,
   // "inherit" ends a project override; it is meaningless (and refused) for the global setting.
   mode: z.enum([...LEAD_MODES, "inherit"]), scope: z.string().min(1).max(1024),
@@ -56,7 +59,6 @@ const LeadModeRecordSchema = z.object({
 }).strict().refine((r) => !(r.mode === "inherit" && r.scope === GLOBAL_SCOPE), "the global mode cannot inherit")
   .refine((r) => !(r.mode === "inherit" && r.order), "an inherit record carries no ranking order")
   .refine((r) => !(r.mode === "inherit" && r.ladder), "an inherit record carries no escalation list");
-export type LeadModeRecord = z.infer<typeof LeadModeRecordSchema>;
 
 export function makeLeadMode(o: { mode: LeadMode | "inherit"; scope: string; gen: number; ownerPub: string; order?: string[]; ladder?: EscalationLadder; now?: Date }): LeadModeRecord {
   const now = o.now ?? new Date();
@@ -220,15 +222,17 @@ export function seatOf(store: Store, project: string, key: string): { seat: Lead
 }
 
 // ---- automatic appointments ----------------------------------------------------------------------------------------
-const LeadAppointmentSchema = z.object({
+/** v2: a lead appointed automatically under a signed mode, attested by the home host's key (never an owner signature). */
+export type LeadAppointment = { v: 2; type: "lead-appointment"; id: string; project: string; key: string; agent: string; host: string; epoch: number; prev: number;
+  mode: { id: string; gen: number; mode: "balanced" | "yolo"; scope: string }; control: "lead.fill-vacancy" | "lead.replace-stale";
+  iat: string; exp: string; attester_fp: string };
+const LeadAppointmentSchema: z.ZodType<LeadAppointment> = z.object({
   v: z.literal(2), type: z.literal("lead-appointment"), id: ULID, project: z.string().min(1).max(1024), key: z.string().min(1).max(1024),
   agent: AGENT, host: z.string().min(1).max(40), epoch: z.number().int().min(1), prev: z.number().int().min(0),
   mode: z.object({ id: ULID, gen: z.number().int().min(1), mode: z.enum(["balanced", "yolo"]), scope: z.string().min(1).max(1024) }).strict(),
   control: z.enum(["lead.fill-vacancy", "lead.replace-stale"]),
   iat: z.string().datetime(), exp: z.string().datetime(), attester_fp: z.string().min(4).max(64),
 }).strict();
-/** v2: a lead appointed automatically under a signed mode, attested by the home host's key (never an owner signature). */
-export type LeadAppointment = z.infer<typeof LeadAppointmentSchema>;
 
 /** Verify an appointment head: shape, the home host's attestation, its seat position, and the owner-signed mode that allowed it. */
 function verifiedAppointment(node: MbxNode, e: SeatEntry): LeadAppointment | null {

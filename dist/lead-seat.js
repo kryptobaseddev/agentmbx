@@ -4,7 +4,7 @@
 // T14935) can replace the local one for linked projects without changing this protocol.
 // Modes are owner-signed: one global record, inherited, with an optional per-project override. They name WHO approves a
 // fixed catalog of project-local lifecycle controls and how the owner hears of it, never which powers exist.
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { canonical, fingerprint, signData, ulid, verifyData } from "./crypto.js";
 import { LEAD_DEFAULT_TTL_MS, LEAD_MAX_TTL_MS, LeadRevocationSchema, legacyHead, signedBy } from "./lead-record.js";
 import { activityKey, MCP_HEARTBEAT_MS, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
@@ -167,7 +167,6 @@ export function seatOf(store, project, key) {
     const old = seat.read(project);
     return old ? { seat, key: project, head: old } : { seat, key, head: null };
 }
-// ---- automatic appointments ----------------------------------------------------------------------------------------
 const LeadAppointmentSchema = z.object({
     v: z.literal(2), type: z.literal("lead-appointment"), id: ULID, project: z.string().min(1).max(1024), key: z.string().min(1).max(1024),
     agent: AGENT, host: z.string().min(1).max(40), epoch: z.number().int().min(1), prev: z.number().int().min(0),

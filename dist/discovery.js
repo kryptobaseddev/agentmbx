@@ -2,7 +2,7 @@
 // Discovery only finds addresses. Trust never comes from mDNS: it comes from the pairing token and the host keys
 // pinned at pairing. When multicast is blocked, everything still works with explicit addresses.
 import { announcedIPv4 } from "./http.js";
-import makeMdns from "multicast-dns";
+import makeMdns from "./vendor/multicast-dns.js";
 import { networkInterfaces } from "node:os";
 export const SERVICE = "_agentmbx._tcp.local";
 const SERVICES_META = "_services._dns-sd._udp.local";
