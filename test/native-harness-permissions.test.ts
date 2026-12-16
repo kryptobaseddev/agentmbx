@@ -7,10 +7,13 @@ test("OpenCode native harness preserves permission prompts without approving or 
   execFileSync("python3", [join(import.meta.dirname, "../scripts/e2e/test_wake_opencode.py")], { timeout: 10_000, stdio: "pipe" });
 });
 
+// The job's own interpreter, as an absolute path: with PATH=/usr/bin:/bin macOS would pick the Xcode CLT shim, which can stall.
+const python = execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8", timeout: 30_000 }).trim();
+
 for (const provider of ["claude", "codex"]) {
   test(`${provider} legacy harness blocks before starting a provider`, () => {
-    const result = spawnSync("python3", [join(import.meta.dirname, `../scripts/e2e/wake-${provider}.py`)], {
-      timeout: 5_000, encoding: "utf8",
+    const result = spawnSync(python, [join(import.meta.dirname, `../scripts/e2e/wake-${provider}.py`)], {
+      timeout: 30_000, encoding: "utf8",
       // No CLI binaries or user configuration are available to the harness.
       env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent-agentmbx-harness-home" },
     });

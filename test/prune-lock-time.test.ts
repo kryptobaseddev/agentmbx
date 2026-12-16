@@ -67,7 +67,8 @@ function trackTx(store: Store): number[] {
   return holds;
 }
 /** Runner calibration, as in #423: one failed BEGIN IMMEDIATE behind a held writer slot with a 150 ms busy timeout. SQLite's busy
- *  handler can overshoot the timeout on a slow or loaded runner, and the lock-hold bound moves with it. */
+ *  handler can overshoot the timeout on a slow or loaded runner, and the lock-hold bound moves with it. The bound never drops
+ *  below 600 ms, so scheduler noise on a loaded runner passes while a hold near a second (seconds when unindexed) still fails. */
 function calibrate(home: string): number {
   const holder = new DatabaseSync(join(home, "mbx.db")), cal = new DatabaseSync(join(home, "mbx.db"));
   try {
@@ -82,7 +83,7 @@ test("lock hold: pruning a 50k-message store never holds the write lock anywhere
   const f = seeded(t);
   assert.equal(count(f.db, "SELECT count(*) n FROM mailbox_visibility"), 100_000);
   assert.equal(hasIndex(f.db, VISIBILITY_INDEX), false, "a store from 0.5.61 has no index on mailbox_visibility(message_id)");
-  const calMs = calibrate(f.home), bound = 2 * calMs + 100;
+  const calMs = calibrate(f.home), bound = Math.max(2 * calMs + 100, 600);
   const holds = trackTx(f.store);
   const r = pruneBatched(f.store, 30, { budgetMs: 4000, pauseMs: 0 });
   const max = Math.max(...holds);
@@ -97,7 +98,7 @@ test("lock hold: pruning a 50k-message store never holds the write lock anywhere
 
 test("lock hold: with the index missing the batch size alone keeps each transaction short (it shrinks instead of locking for seconds)", { timeout: 120_000 }, (t) => {
   const f = seeded(t);
-  const calMs = calibrate(f.home), bound = 2 * calMs + 100;
+  const calMs = calibrate(f.home), bound = Math.max(2 * calMs + 100, 600);
   const holds = trackTx(f.store);
   const r = pruneBatched(f.store, 30, { budgetMs: 3000, pauseMs: 0, ensureIndex: false });
   const max = Math.max(...holds);
