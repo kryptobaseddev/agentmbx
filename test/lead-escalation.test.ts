@@ -39,7 +39,8 @@ function world(t: TestContext) {
   const key = resolveProject(project).key, office = slotFor(key);
   const sign = (rec: unknown) => signData(owner.privateKey, canonical(rec));
   // One hour into the current UTC day: every scenario stays inside one budget day.
-  const T0 = Math.floor(Date.now() / 86_400_000) * 86_400_000 + 3_600 * S;
+  // 01:00 UTC of a day at least an hour in the past: the CLI checks use the real clock, so T0 must never be ahead of it.
+  const T0 = Math.floor((Date.now() - 7_200 * S) / 86_400_000) * 86_400_000 + 3_600 * S;
   let clock = T0;
   const procs = new Map<number, ProcessEvidence>([[HEAD_PID, { alive: true, start: "head-birth" }]]);
   const inspect = (pid: number): ProcessEvidence => procs.get(pid) ?? { alive: null, start: null };
