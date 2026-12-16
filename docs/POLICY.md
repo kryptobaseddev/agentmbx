@@ -59,15 +59,17 @@ It is stored with `owner_sig`.
 - An explicit expiry field is required:
   - Finite `ask`, `collaborate` and `autonomous` policies default to 7 days, 30 days at most.
   - Finite `yolo` policies default to 8 hours, 7 days at most.
-  - **Current npm 0.5.32:** `--ttl never` signs `exp: null`, valid until revoked, at all actual CLI levels: `ask`, `collaborate`, `autonomous`, and `yolo`. It never means an omitted, empty, or malformed expiry. `read` is an action class, not a policy level.
+  - `--ttl never` signs `exp: null`, valid until revoked, at every CLI level: `ask`, `collaborate`, `autonomous` and `yolo`. It never means an omitted, empty or malformed expiry. `read` is an action class, not a policy level.
   - An expired or unverifiable policy fails closed to `ask`.
 
-**Accepted change, not shipped (D045; T639 pending).** The owner decided to refuse
-`--ttl never` for YOLO while keeping nonexpiring non-YOLO policies available.
-Finite YOLO policies retain their existing default and maximum. Doctor will report
-existing nonexpiring YOLO with a re-sign command, without revoking it. Until T639
-is implemented and published, 0.5.32 still accepts YOLO `never`; the decided refusal
-and doctor finding mustn't be treated as current enforcement.
+**Permanent YOLO (D055, T817; supersedes D045).** The owner decided that an
+owner-signed YOLO policy may be non-expiring: `agentmbx policy set '*' yolo --ttl never`
+(or `policy renew <id> --ttl never`). Only an explicit `never` is unbounded; a finite
+YOLO TTL keeps its 8 h default and 168 h maximum, so `--ttl 200h` is refused. The
+grant is still owner-signed and ends with `agentmbx policy revoke <id>` or the kill
+switch `agentmbx policy revoke --all`. Its policy line reads `YOLO [...] · owner-signed
+<id> · never expires`, and `agentmbx doctor` shows it as a standing warn
+(`yolo-policy-no-expiry`) with its id and the revoke command until it is revoked.
 
 - **Resolution.** For a message from `S@H` to agent `A` on this host, take every unrevoked, unexpired policy that matches `A` and `S@H`. Each policy's classes apply only within that policy's own projects, so scopes never mix across policies. The header lists each grant separately.
 - **Owner on other machines.** A machine takes policies only from its own owner key, or from the owner key that signed a *device record* for it. You create that record on your owner machine with `agentmbx owner add-device <host>`, which needs one Touch ID / passphrase approval.

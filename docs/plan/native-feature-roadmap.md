@@ -29,7 +29,7 @@ Replay, explicit catch-up checkpoint commits, handoff notes and bounded own-mail
 1. Preserve current mailbox identity, permission and exact-session boundaries while qualifying provider startup/resume. Reuse T162/T185–T189 and later harness regressions; unsupported paths stay explicit.
 2. Finish production relay operations and enrollment before claiming WAN readiness. T172 requires another physical host; a second local daemon is useful transport coverage, not physical home/work proof.
 3. Complete reviewed contracts before new local console, topics, cards or gateway runtime work. Reuse existing tasks rather than treating old proposal labels as new tasks.
-4. Keep trust-design changes separate from current policy behavior. D044 is accepted design for T579/T580; its seven ordered implementation slices are pending. D045's accepted YOLO lifetime correction is pending T639: npm 0.5.32 still permits `--ttl never` at every actual CLI level. The proposed refusal for YOLO and report of existing non-expiring records are not shipped; see [current security status](../security-status.md).
+4. Keep trust-design changes separate from current policy behavior. D044 is accepted design for T579/T580; its seven ordered implementation slices are pending. D055 (superseding D045) accepts owner-signed `--ttl never` at every CLI level, YOLO included; doctor reports permanent YOLO grants (T817); see [current security status](../security-status.md).
 
 ## Complete task trace
 
@@ -85,7 +85,7 @@ The original 39-task trace now contains **17 done and 22 pending tasks**. Five o
 | Cross-network/cloud T002 | T146, T221–T231 | Relay, accounts, console, owner authority, sharing, commercial and operational gates |
 | Identity/conduit follow-up | T586, T587 | T065/T066/T068 signed immutable principals/cards and real CLEO contract integration |
 | Security/trust design | T579, T580; T628→T629→T630→T631→T632→T627→T626 | D044 implementation and proven task isolation; no runtime authority widening yet |
-| Policy lifetime correction | T639 | D045 accepted; YOLO `never` refusal and report-only doctor diagnostic remain pending |
+| Policy lifetime | T639, T817 | D045 superseded by D055: YOLO `never` is accepted, owner-signed and revocable; doctor reports it as a standing warn |
 
 T574 consolidated T007 into T221, T147 into T231, T073 into T002 and T039 into T173 while preserving unmet criteria and historical evidence. T078 retains legacy security/cutover closeout. T073 is no longer a separate active commercial saga. Cancellation or reparenting is not a claim that a service was decommissioned.
 

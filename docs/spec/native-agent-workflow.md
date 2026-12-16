@@ -147,10 +147,9 @@ Live validation records exact provider and AgentMBX versions, message IDs, sessi
 bindings, and before/after mail/read/ACK state. Keep unsupported providers and
 physical paths visible, and don't complete pending gates from source presence.
 Preserve historical provenance and license audits. No imported framework or
-runtime implementation is introduced by this documentation update. The accepted
-D045 policy-expiry change is tracked by pending T639; current 0.5.32 still accepts
-owner-signed nonexpiring YOLO. The decided refusal and doctor warning aren't
-shipped protections yet.
+runtime implementation is introduced by this documentation update. Owner-signed
+nonexpiring YOLO is accepted (D055, superseding D045); doctor reports it as a
+standing warn with its revoke command.
 
 ## Non-Goals
 

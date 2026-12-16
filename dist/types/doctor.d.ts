@@ -56,8 +56,8 @@ export declare function kimiServerHooks(home: string, kimiHome?: string): Check[
  *  Kimi fails hook errors open, so nothing surfaces. Read-only advisory; mail still reaches the agent
  *  through the MCP fallback and the watcher wake path. */
 export declare function kimiHookEvidence(node: MbxNode, kimiHome?: string, now?: number): Check[];
-/** T639 (owner decision D045): non-expiring yolo grants cannot be created anymore, but records made
- *  before the rule may still be stored. Report them with the re-sign command; never revoke here. */
+/** T817 (owner decision D055, superseding D045): a non-expiring yolo grant is allowed but stays visible. Report each
+ *  one as a standing warn with its id and the kill switch; never revoke here. */
 export declare function nonExpiringYoloPolicies(node: MbxNode): Check[];
 /** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
 export declare function deviceExpiryChecks(node: MbxNode, now?: number): Check[];
