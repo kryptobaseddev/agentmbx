@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.69 (unreleased)
+## 0.5.69 (2026-12-16)
 
 - **Permanent YOLO is allowed again, owner-signed (T817; D055 supersedes D045).** `agentmbx policy set <agents> yolo --ttl never` (and `policy renew <id> --ttl never`) signs `exp: null`; the policy line shows `YOLO [...] · never expires`. Only an explicit `never` is unbounded: a finite YOLO TTL keeps its 8 h default and 168 h maximum, so `--ttl 200h` is still refused. `policy revoke <id>` and `policy revoke --all` end it. `agentmbx doctor` reports each permanent YOLO grant as a standing warn (`yolo-policy-no-expiry`) with its id and the revoke command instead of asking to re-sign it with an expiry.
 
