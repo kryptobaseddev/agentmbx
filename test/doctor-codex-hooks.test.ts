@@ -81,3 +81,23 @@ test("T186: unwired Codex hooks leave the generic wiring diagnostic in charge", 
   writeFileSync(join(ctx.home, ".codex", "hooks.json"), "{}\n");
   assert.deepEqual(codexHooksChecks(ctx), []);
 });
+
+test("T821: doctor reports a Codex version native enrollment has not reviewed, with the fix, and stays quiet for reviewed ones", (t) => {
+  const ctx = fixture(t);
+  writeFileSync(join(ctx.home, ".codex", "config.toml"), "");
+  const bin = join(ctx.home, "codex-bin");
+  const before = snapshot(ctx.home);
+  for (const [reported, warns] of [["0.172.0", false], ["0.178.0", false], ["0.180.0", true]] as const) {
+    writeFileSync(bin, `#!/bin/sh\necho "codex-cli ${reported}"\n`, { mode: 0o700 });
+    const checks = codexHooksChecks({ ...ctx, which: (b) => b === "codex" ? bin : null });
+    const row = checks.find((c) => c.id === "codex-hooks-version");
+    assert.equal(!!row, warns, reported);
+    if (row) {
+      assert.equal(row.level, "warn");
+      assert.match(row.label, /Codex 0\.180\.0 is not a reviewed.*0\.172\.0, 0\.178\.0.*refuses it/);
+      assert.match(row.fix!, /Hooks need review.*upgrade agentmbx.*mbx_whoami then mbx_catchup/);
+    }
+  }
+  rmSync(bin);
+  assert.deepEqual(snapshot(ctx.home), before, "doctor never writes Codex trust state");
+});

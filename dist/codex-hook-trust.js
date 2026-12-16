@@ -7,7 +7,11 @@ import { StringDecoder } from "node:string_decoder";
 import { clearTimeout, setTimeout } from "node:timers";
 import { hookCommand, resolveCommand, SETUP_HOOK_TIMEOUT_SEC, STOP_EVENTS } from "./setup.js";
 import { version } from "./version.js";
-const CODEX_VERSION = "0.172.0";
+/** Codex releases whose native hook trust was reviewed against the openai/codex source. 0.172.0 and 0.178.0 share one
+ *  format: hooks/list keys are `<absolute hooks.json>:<snake_event>:<group>:<handler>`, currentHash is `sha256:` over the
+ *  normalized declaration (0.178.0's new onFailure/includeWorkspaceRoots fields are omitted at their defaults), and
+ *  config/batchWrite splits composite plugin `declaration/content` hashes. Any other version is refused, never trusted. */
+export const CODEX_VERSIONS = ["0.172.0", "0.178.0"];
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_MANIFEST = 64 * 1024;
 const MAX_AGE = 30 * 60 * 1000;
@@ -104,12 +108,12 @@ async function withServer(options, use) {
         const init = await rpc("initialize", {
             clientInfo: { name: "agentmbx", version: version() }, capabilities: { experimentalApi: true },
         });
-        if (init.codexHome !== options.home || typeof init.userAgent !== "string" ||
-            !init.userAgent.startsWith(`agentmbx/${CODEX_VERSION} `)) {
-            throw new Error(`Unsupported Codex version or Codex home mismatch. Native enrollment supports Codex ${CODEX_VERSION}. ${MANUAL}`);
+        const codexVersion = typeof init.userAgent === "string" ? /^agentmbx\/(\S+) /.exec(init.userAgent)?.[1] : undefined;
+        if (init.codexHome !== options.home || !codexVersion || !CODEX_VERSIONS.includes(codexVersion)) {
+            throw new Error(`Unsupported Codex version${codexVersion ? ` ${codexVersion}` : ""} or Codex home mismatch. Native enrollment supports Codex ${CODEX_VERSIONS.join(", ")}. ${MANUAL}`);
         }
         child.stdin.write('{"method":"initialized"}\n');
-        const result = await use(rpc);
+        const result = await use(rpc, codexVersion);
         if (failure)
             throw failure;
         child.stdin.end();
@@ -132,7 +136,7 @@ function definition(hook) {
     const { trustStatus: _trustStatus, ...rest } = hook;
     return rest;
 }
-async function inventory(rpc, options) {
+async function inventory(rpc, options, codexVersion) {
     const { home, cwd, command } = options;
     const configPath = join(home, "config.toml");
     const sourcePath = join(home, "hooks.json");
@@ -206,10 +210,10 @@ async function inventory(rpc, options) {
         ? { ...layer, version: undefined, config: next ? { ...user.config, hooks: { ...hookConfig, state: nextState } } : user.config }
         : layer));
     return {
-        hooks, configVersion: user.version, otherHooksNeedingReview, edits,
+        hooks, codexVersion, configVersion: user.version, otherHooksNeedingReview, edits,
         otherDigest: digest(other), configDigest: layerDigest(false), expectedConfigDigest: layerDigest(true),
         trusted: hooks.every(hook => hook.trustStatus === "trusted"),
-        // Codex 0.172.0 splits legacy composite hashes anywhere in the table on write.
+        // Codex 0.172.0 and 0.178.0 split legacy composite hashes anywhere in the table on write.
         wouldMigrateHookState: Object.values(state).some(entry => object(entry) && typeof entry.trusted_hash === "string" && entry.trusted_hash.includes("/")),
         persisted: hooks.every(hook => {
             const entry = state[hook.key];
@@ -219,7 +223,7 @@ async function inventory(rpc, options) {
 }
 function manifestFor(options, current) {
     return {
-        schema: 1, reviewedProtocol: "codex-app-server-experimental", codexVersion: CODEX_VERSION,
+        schema: 1, reviewedProtocol: "codex-app-server-experimental", codexVersion: current.codexVersion,
         agentmbxVersion: version(), codexHome: options.home, cwd: options.cwd, inspectedAt: new Date().toISOString(),
         configVersion: current.configVersion, hooks: current.hooks,
         manualReviewRequired: !current.trusted || current.otherHooksNeedingReview > 0,
@@ -358,7 +362,7 @@ export async function codexHooks(action, overrides = {}) {
         throw new Error("CODEX_HOME must be absolute for native hook review.");
     options.home = realpathSync(options.home);
     options.cwd = realpathSync(resolve(options.cwd));
-    const scan = () => withServer(options, rpc => inventory(rpc, options));
+    const scan = () => withServer(options, (rpc, codexVersion) => inventory(rpc, options, codexVersion));
     const dir = join(options.home, "agentmbx-hook-enrollment");
     const pending = join(dir, "pending.json");
     if (!reviewed || !reviewedHash)
@@ -367,11 +371,11 @@ export async function codexHooks(action, overrides = {}) {
     let receipt;
     let nativeRefusal;
     try {
-        const result = await withServer(options, async (rpc) => {
+        const result = await withServer(options, async (rpc, codexVersion) => {
             const prior = priorReceipt(dir);
             let current;
             try {
-                current = await inventory(rpc, options);
+                current = await inventory(rpc, options, codexVersion);
             }
             catch (error) {
                 if (!prior)
