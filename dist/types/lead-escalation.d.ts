@@ -40,6 +40,8 @@ export interface OfficeBacklog {
 /** Office backlog from delivery and message metadata only: states, kinds, receive times and the needs_reply flag. */
 export declare function officeBacklog(node: MbxNode, slot: string): OfficeBacklog;
 export declare const readEpisode: (node: MbxNode, key: string) => Episode | null;
+/** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
+export declare function takeBudget(node: MbxNode, key: string, channel: string, now: number): boolean;
 /**
  * T491 coalescing: should this urgent office copy produce its own owner notice? Within an open episode only the first one does
  * (the rest are counted on the episode, which the 60-minute owner escalation reports); without an episode the project's urgent
@@ -57,6 +59,15 @@ export interface EscalationOutcome {
     }[];
     closed?: string;
 }
+/** Send one notice exactly once per (episode, rung): the T735 idempotency key makes a retry after an uncertain send a no-op. */
+export declare function sendOnce(node: MbxNode, key: string, d: {
+    to: string[];
+    kind: "status" | "alert";
+    subject: string;
+    body: string;
+    reply_to?: string;
+    thread?: string;
+}): "sent" | "already sent";
 /**
  * One escalation pass over every project office homed on this host. The daemon runs it every minute, before succession, so the
  * 1800 s rung forwards the stale lead's project work to the office the successor then reads. `notify` is the T491 desktop channel

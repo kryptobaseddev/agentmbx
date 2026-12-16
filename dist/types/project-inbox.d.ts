@@ -1,5 +1,6 @@
 import { type LivenessProbe, type ModeDecision } from "./lead-seat.ts";
 import type { MbxNode } from "./node.ts";
+import { type ProjectMailbox } from "./project-mailbox.ts";
 export declare const DISPOSITIONS: readonly ["keep", "transfer", "forward-retire", "close", "reopen"];
 export declare const MEMBERSHIP_OPS: readonly ["member-add", "member-remove"];
 export type CutoverOp = (typeof DISPOSITIONS)[number] | (typeof MEMBERSHIP_OPS)[number];
@@ -80,6 +81,15 @@ export interface CutoverResult {
 }
 /** The explicit members of project `key` (identity_projects bindings). */
 export declare const membersOf: (node: MbxNode, key: string) => string[];
+/** The office this host may manage for `project`: its project mailbox, homed here (one home writer, never a remote move). */
+export declare function officeOf(node: MbxNode, project: string): {
+    key: string;
+    box: ProjectMailbox;
+};
+/** The current guards of `key`: seat epoch and head, mode generation, the source's lease generation. */
+export declare function guardsNow(node: MbxNode, project: string, key: string, source: string, now: Date, probe: LivenessProbe): CutoverGuards;
+/** A destination name as the plan will use it: this project's bare alias means its office slot. */
+export declare function destOf(node: MbxNode, box: ProjectMailbox, dest: string): string;
 /**
  * Preview one operation: the plan an owner would sign (strict) or the current lead would apply (balanced/yolo), with the mode
  * decision. Read-only. `preview.blocked` lists every boundary that refuses it as planned.
@@ -99,6 +109,17 @@ export declare function cutoverSummary(p: CutoverPlan): string;
 export declare const readCutover: (node: MbxNode, id: string) => CutoverJournal | null;
 /** The journal of one project (newest first), or of every project. */
 export declare function cutoverJournal(node: MbxNode, key?: string): CutoverJournal[];
+/** The fields every mode-gated lead plan carries (T595 cutovers, T597 lead controls): what an owner signs and the mode gates. */
+export interface GatedPlan {
+    id: string;
+    project: string;
+    key: string;
+    control: string;
+    iat: string;
+    exp: string;
+}
+/** Who may run `plan` now. Throws CUTOVER_AUTH / CUTOVER_MODE_DENIED; returns the authority to journal. */
+export declare function authorize(node: MbxNode, plan: GatedPlan, auth: CutoverAuth, now: Date): CutoverJournal["authority"];
 /** Test seam: stop after a step's transaction committed, as a crash would. */
 export type CrashPoint = "prepared" | "committed";
 /**

@@ -1003,7 +1003,8 @@ export class MbxNode {
       // A metadata read showed no content: its note keeps the daemon's auto-ack sweep off it (T765).
       const note = opts.mode === "metadata" ? "metadata" : null;
       if (this.store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND agent=?").get(r.id, agent)) { this.setDelivery(r.id, agent, "read", note); continue; }
-      for (const slot of slots) this.setDelivery(r.id, slot, "read", note);
+      // T597: a project copy names its actual reader (the lead that opened it), so the sender's receipt says who read it.
+      for (const slot of slots) this.setDelivery(r.id, slot, "read", note ?? `read by lead ${agent}`);
     }
     if ((opts.mode ?? "full") === "full") for (const name of [agent, ...slots]) autoAckRead(this.store, rows.map((r) => r.id), name);
   }

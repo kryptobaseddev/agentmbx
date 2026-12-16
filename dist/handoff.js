@@ -119,7 +119,7 @@ export function handoffContext(node, name) {
         threads: threads.slice(0, HANDOFF_CONTEXT_THREADS).map((t) => {
             const h = head.get(t.newest);
             return { thread: t.thread, subject: h.subject, from: h.from_addr, unacked: Number(t.unacked), oldest_unacked_id: t.oldest,
-                newest_unacked_id: t.newest, needs_reply: !!t.needs_reply };
+                newest_unacked_id: t.newest, last_activity: t.last, needs_reply: !!t.needs_reply };
         }),
         unread: node.unreadCount(name),
         missed: missedCount(node.store, name).missed,

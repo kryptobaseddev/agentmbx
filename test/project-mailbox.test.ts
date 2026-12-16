@@ -461,6 +461,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/cli.ts": { max: 7, category: "by name (the caller's own mailbox)", why: "inbox/read/status/watch/hook paths all take an agent; the whole-store counter in `status` is an owner-level aggregate" },
   "src/diagnostics.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "scoped to one mailbox argument" },
   "src/lead-escalation.ts": { max: 1, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "officeBacklog counts one office's unacked copies (metadata only); it lists no mailbox names (d.agent = one office slot; test/lead-escalation.test.ts)" },
+  "src/lead-controls.ts": { max: 1, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "T597 runAutoResponse reads one office's unread copies (d.agent = one office slot) for their senders; it lists no mailbox names (test/lead-controls.test.ts)" },
   "src/doctor.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "strandedMail recognises slots and shows the lead's remedy instead of 'claim'" },
   "src/handoff.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T159: mbx_handoff's open-thread context for the held identity (d.agent=?); lists threads, never mailbox names" },
   "src/hud.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "counts for the session's own agent" },

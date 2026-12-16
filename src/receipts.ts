@@ -15,6 +15,7 @@ import { isSlotName } from "./project-slot.ts";
 import { projectLabel, projectMailboxBySlot, projectReader } from "./project-mailbox.ts";
 import { peerProjectBySlot } from "./project-directory.ts";
 import { leadAvailabilityNote, QUEUED_NOT_READ } from "./lead-seat.ts";
+import { responsesNote } from "./lead-controls.ts";
 
 export type RecipientState = "live-wake" | "live-next-prompt" | "offline" | "queued-no-holder" | "forwarded" | "remote";
 export interface RecipientReceipt { to: string; address: string; state: RecipientState; detail: string }
@@ -107,6 +108,9 @@ export function recipientReceipts(node: MbxNode, msgId: string, targets: RouteTa
       // T596 AC1: the seat's own availability (stale since, none, expired, revoked, unknown) goes to the sender at once.
       let seat: string | null = null;
       try { seat = box ? leadAvailabilityNote(node, box.folder ?? box.key, new Date(now)) : null; } catch { /* store busy: the liveness detail stands */ }
+      // T597: a paused office (inbox.response-availability) tells the sender at once; it changes guidance, not read or ACK truth.
+      const paused = box ? responsesNote(node, box.key) : null;
+      if (paused) seat = seat ? `${seat}; ${paused}` : paused;
       const here: { state: RecipientState; detail: string } = live.live
         ? { state: "live-next-prompt", detail: `addressed to the project mailbox ${label}; ${live.detail}${seat ? `; ${seat}` : ""}; it sees this in its project inbox on its next prompt` }
         : { state: "queued-no-holder", detail: `addressed to the project mailbox ${label}; queued durably: ${seat ?? live.detail}${seat ? ` (${live.detail})` : ""}; it waits here until the project's lead reconnects or a lead is appointed; ${QUEUED_NOT_READ}` };

@@ -17,6 +17,7 @@ import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-
 import { projectLabel, projectMailboxByKey, type ProjectMailbox } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
 import { isSlotName } from "./project-slot.ts";
+import { readControls, runAutoResponse } from "./lead-controls.ts";
 
 export const RUNGS = ["notice", "reassign", "owner"] as const;
 export type Rung = (typeof RUNGS)[number];
@@ -95,7 +96,7 @@ function conditionOf(s: LeadState, backlog: OfficeBacklog | null, prior: Episode
 }
 
 /** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
-function takeBudget(node: MbxNode, key: string, channel: string, now: number): boolean {
+export function takeBudget(node: MbxNode, key: string, channel: string, now: number): boolean {
   const k = `lead-notice-budget:${channel}:${key}`, day = iso(now).slice(0, 10);
   let b: { day: string; count: number; last: number };
   try { b = JSON.parse(node.store.get(k) ?? "") as typeof b; } catch { b = { day, count: 0, last: 0 }; }
@@ -137,8 +138,8 @@ const backlogLine = (b: OfficeBacklog | null) => b
 export interface EscalationOutcome { key: string; project: string; episode: string | null; reason: EpisodeReason | null; fired: { rung: Rung; outcome: string }[]; closed?: string }
 
 /** Send one notice exactly once per (episode, rung): the T735 idempotency key makes a retry after an uncertain send a no-op. */
-function sendOnce(node: MbxNode, key: string, d: { to: string[]; kind: "status" | "alert"; subject: string; body: string }): "sent" | "already sent" {
-  try { node.send({ from: FROM, to: d.to, kind: d.kind, subject: d.subject.slice(0, 200), body: d.body }, undefined, undefined, undefined, undefined, { key }); return "sent"; }
+export function sendOnce(node: MbxNode, key: string, d: { to: string[]; kind: "status" | "alert"; subject: string; body: string; reply_to?: string; thread?: string }): "sent" | "already sent" {
+  try { node.send({ from: FROM, to: d.to, kind: d.kind, subject: d.subject.slice(0, 200), body: d.body, ...(d.reply_to ? { reply_to: d.reply_to } : {}), ...(d.thread ? { thread: d.thread } : {}) }, undefined, undefined, undefined, undefined, { key }); return "sent"; }
   catch (e) { if ((e as { code?: string }).code === "IDEMPOTENT_DUPLICATE") return "already sent"; throw e; }
 }
 
@@ -158,6 +159,8 @@ export function runLeadEscalation(node: MbxNode, o: { now?: Date; notify?: (subt
     if (resolveProject(project).key !== box.key) continue;
     const s = leadState(node, project, now, probe), backlog = officeBacklog(node, box.slot);
     const prior = readEpisode(node, box.key);
+    // T597: the office's deterministic auto-response (off unless the lead control turned it on).
+    try { runAutoResponse(node, box, s, now); } catch { /* the next pass retries; markers keep it once per sender */ }
     const c = conditionOf(s, backlog, prior, t);
     const res: EscalationOutcome = { key: box.key, project, episode: null, reason: c?.reason ?? null, fired: [] };
     out.push(res);
@@ -225,6 +228,8 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
     const to = ep.reason === "backlog" ? (head ? [head] : [])
       : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && !isSlotName(m) && node.knownLocalName(m));
     if (!to.length) return "no recipients";
+    // T597: inbox.pileup-alerts off silences the backlog alert to a live lead only; member and owner notices stay on.
+    if (ep.reason === "backlog" && readControls(node, ep.key).pileup_alerts === "off") return "pile-up alerts off (lead control); the owner rung still runs";
     if (!claim(ep.reason === "backlog" ? "lead" : "members")) return "coalesced (notice budget)";
     const body = `${label}: ${what}. ${backlogLine(backlog)}. `
       + (ep.reason === "backlog" ? `Read the project section of your inbox (mbx_inbox), or reassign the work.`
@@ -239,7 +244,9 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
     const former = s.head && s.head.host === node.host ? s.head.agent : null;
     if (!former) return `${parts[0]}; no former lead inbox to forward`;
     let plan;
-    try { plan = planCutover(node, { project: box.folder ?? box.key, op: "transfer", source: former, dest: box.slot, now: a.now, inspect: a.probe.inspect }); }
+    // T597: the forward target lead control names where the work goes (default: the office); the cutover re-checks it.
+    const dest = readControls(node, ep.key).forward_target ?? box.slot;
+    try { plan = planCutover(node, { project: box.folder ?? box.key, op: "transfer", source: former, dest, now: a.now, inspect: a.probe.inspect }); }
     catch (e) { return `${parts[0]}; forwarding not planned: ${(e as Error).message}`; }
     if (!plan.plan.preview.pending) return `${parts[0]}; ${former} holds no unread project work`;
     if (plan.plan.preview.blocked.length) {
@@ -249,12 +256,12 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
     if (plan.decision.approval !== "mode") {
       // Strict (or an unsigned mode): nothing moves; the owner gets an approval request in its digest.
       node.store.audit("lead.escalation", { key: ep.key, project: box.folder ?? box.key, episode: ep.id, rung, outcome: "approval-needed", plan: plan.plan.id,
-        summary: cutoverSummary(plan.plan), command: `agentmbx lead inbox transfer ${former} --to ${box.slot} --project ${box.folder ?? box.key} --apply`, notify: "owner-request" });
+        summary: cutoverSummary(plan.plan), command: `agentmbx lead inbox transfer ${former} --to ${dest} --project ${box.folder ?? box.key} --apply`, notify: "owner-request" });
       return `${parts[0]}; forwarding ${former}'s ${plan.plan.preview.pending} message(s) needs the owner's approval (${plan.decision.reason})`;
     }
     try {
       const r = applyCutover(node, plan.plan, { kind: "home" }, { now: a.now, inspect: a.probe.inspect });
-      return `${parts[0]}; ${former}'s project work: ${r.outcome} to ${box.slot} (cutover ${r.id})`;
+      return `${parts[0]}; ${former}'s project work: ${r.outcome} to ${dest} (cutover ${r.id})`;
     } catch (e) { return `${parts[0]}; forwarding refused: ${(e as Error).message}`; }
   }
   // owner: blocked recovery in every mode (yolo included).
@@ -270,7 +277,7 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
   return r;
 }
 
-const DIGEST_EVENTS = ["lead.succession", "project.cutover", "lead.escalation", "lead.episode"];
+const DIGEST_EVENTS = ["lead.succession", "project.cutover", "lead.escalation", "lead.episode", "lead.control"];
 interface DigestRow { rowid: number; event: string; detail: string | null }
 
 /**
@@ -299,6 +306,7 @@ export function deliverOwnerDigest(node: MbxNode, now = Date.now()): string | nu
     const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
       : r.event === "project.cutover" ? `${p}: ${d.op} ${d.source}${d.dest ? ` -> ${d.dest}` : ""}: ${d.outcome}`
         : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
+          : r.event === "lead.control" ? `${p}: ${d.control} ${d.before ?? "default"} -> ${d.after ?? "office"} by ${d.by ?? "the mode"}`
           : `${p}: ${d.summary ?? d.outcome}${d.command ? ` Approve: ${d.command}` : ""}`;
     items.push({ request: d.notify === "owner-request", line });
   }

@@ -1124,8 +1124,9 @@ export class MbxNode {
                 this.setDelivery(r.id, agent, "read", note);
                 continue;
             }
+            // T597: a project copy names its actual reader (the lead that opened it), so the sender's receipt says who read it.
             for (const slot of slots)
-                this.setDelivery(r.id, slot, "read", note);
+                this.setDelivery(r.id, slot, "read", note ?? `read by lead ${agent}`);
         }
         if ((opts.mode ?? "full") === "full")
             for (const name of [agent, ...slots])

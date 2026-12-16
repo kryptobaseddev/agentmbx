@@ -14,6 +14,7 @@ import { isSlotName } from "./project-slot.js";
 import { projectLabel, projectMailboxBySlot, projectReader } from "./project-mailbox.js";
 import { peerProjectBySlot } from "./project-directory.js";
 import { leadAvailabilityNote, QUEUED_NOT_READ } from "./lead-seat.js";
+import { responsesNote } from "./lead-controls.js";
 const iso = (ms) => new Date(ms).toISOString();
 /** A holder renews its lease every minute; three missed beats mean its session is suspended or gone. Receipts are
  *  stricter than the 30-minute lease idle TTL: mail nobody is polling should read as undelivered sooner (T204). */
@@ -93,6 +94,10 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
                 seat = box ? leadAvailabilityNote(node, box.folder ?? box.key, new Date(now)) : null;
             }
             catch { /* store busy: the liveness detail stands */ }
+            // T597: a paused office (inbox.response-availability) tells the sender at once; it changes guidance, not read or ACK truth.
+            const paused = box ? responsesNote(node, box.key) : null;
+            if (paused)
+                seat = seat ? `${seat}; ${paused}` : paused;
             const here = live.live
                 ? { state: "live-next-prompt", detail: `addressed to the project mailbox ${label}; ${live.detail}${seat ? `; ${seat}` : ""}; it sees this in its project inbox on its next prompt` }
                 : { state: "queued-no-holder", detail: `addressed to the project mailbox ${label}; queued durably: ${seat ?? live.detail}${seat ? ` (${live.detail})` : ""}; it waits here until the project's lead reconnects or a lead is appointed; ${QUEUED_NOT_READ}` };
