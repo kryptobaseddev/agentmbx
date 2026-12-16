@@ -29,6 +29,7 @@ import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.ts";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.ts";
 import { currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired, type CliId, type SetupCtx } from "./setup.ts";
 import { mailboxLiveness } from "./receipts.ts";
+import { CODEX_VERSIONS } from "./codex-hook-trust.ts";
 import { liveWatcher } from "./wake.ts";
 import { findIdentityControl, listIdentityControls } from "./identity-control.ts";
 import { pruneCandidates } from "./identity-cleanup.ts";
@@ -656,7 +657,15 @@ export function codexHooksChecks(ctx: SetupCtx): Check[] {
   }
   if (features && typeof features === "object" && "hooks" in features && features.hooks === false)
     return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but disabled in ~/.codex/config.toml (features.hooks=false); runtime overrides and consent are unverified", fix }];
-  return [{ id: "codex-hooks", level: "info", label: "codex: hooks are wired; native hook support and consent are unverified from configuration alone", fix }];
+  const checks: Check[] = [{ id: "codex-hooks", level: "info", label: "codex: hooks are wired; native hook support and consent are unverified from configuration alone", fix }];
+  // T821: native enrollment trusts only reviewed Codex releases; a self-updated Codex is reported, never trusted blindly.
+  const bin = ctx.which("codex");
+  const codexVersion = bin ? /\bcodex-cli (\d+\.\d+\.\d+\S*)/.exec(spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 }).stdout ?? "")?.[1] : undefined;
+  if (codexVersion && !CODEX_VERSIONS.includes(codexVersion))
+    checks.push({ id: "codex-hooks-version", level: "warn",
+      label: `codex: Codex ${codexVersion} is not a reviewed native hook enrollment version (reviewed: ${CODEX_VERSIONS.join(", ")}); agentmbx codex-hooks refuses it`,
+      fix: `Approve the AgentMBX hooks in Codex's own "Hooks need review" prompt, or upgrade agentmbx to a release that supports Codex ${codexVersion}. If hooks are unavailable, use MCP mbx_whoami then mbx_catchup` });
+  return checks;
 }
 
 /** T460: Hermes runs a shell hook only after its (event, command) pair was approved, and in the TUI (no tty) it silently skips an

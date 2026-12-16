@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.70 (unreleased)
+
+- **Native Codex hook enrollment supports Codex 0.178.0 (T821).** `agentmbx codex-hooks inspect` and `enroll` accept Codex 0.172.0 and 0.178.0, reviewed against the openai/codex source: both use the same `<hooks.json path>:<event>:<group>:<handler>` key and the same `sha256:` declaration hash, and 0.178.0's new `onFailure`/`includeWorkspaceRoots` hook fields are left out of the hash at their defaults, so hooks already trusted under 0.172.0 stay trusted. The manifest records the Codex version it was reviewed on, so a review from one version cannot enroll on another. Any other version is still refused, and `agentmbx doctor` now reports it (`codex-hooks-version`) with the fix: approve the hooks in Codex's own review prompt or upgrade agentmbx.
+
 ## 0.5.69 (2026-12-16)
 
 - **Permanent YOLO is allowed again, owner-signed (T817; D055 supersedes D045).** `agentmbx policy set <agents> yolo --ttl never` (and `policy renew <id> --ttl never`) signs `exp: null`; the policy line shows `YOLO [...] · never expires`. Only an explicit `never` is unbounded: a finite YOLO TTL keeps its 8 h default and 168 h maximum, so `--ttl 200h` is still refused. `policy revoke <id>` and `policy revoke --all` end it. `agentmbx doctor` reports each permanent YOLO grant as a standing warn (`yolo-policy-no-expiry`) with its id and the revoke command instead of asking to re-sign it with an expiry.

@@ -35,7 +35,7 @@ function fixture(t: TestContext) {
   const foreign = { ...hooks[3], key: `${path}:stop:1:0`, command: "FOREIGN_SECRET", currentHash: nativeHash("foreign") };
   const baseline = { mcp_servers: { other: { token: "CONFIG_SECRET" } },
     hooks: { state: { [foreign.key]: { enabled: true, trusted_hash: nativeHash("previous foreign") } } } };
-  const data = { config: baseline, hooks: [...hooks, foreign], mode: "normal", starts: 0 };
+  const data = { config: baseline, hooks: [...hooks, foreign], mode: "normal", starts: 0, codexVersion: "0.172.0" };
   writeFileSync(config, "");
   writeFileSync(path, "{}");
   writeFileSync(bin, `#!${process.execPath}
@@ -65,7 +65,7 @@ lines.on("line", line => {
     if (d.mode === "hang") return;
     if (d.mode === "exit") process.exit(12);
     if (d.mode === "malformed") return console.log("{ bad JSON SECRET");
-    return send(id, {codexHome:home, userAgent:"agentmbx/" + (d.mode === "version" ? "9.0.0" : "0.172.0") + " (fixture)"});
+    return send(id, {codexHome:home, userAgent:"agentmbx/" + (d.mode === "version" ? "9.0.0" : d.codexVersion) + " (fixture)"});
   }
   if (method === "initialized") { initialized = true; return; }
   assert.equal(initialized, true);
@@ -159,6 +159,37 @@ test("inventory redacts unrelated material and enrollment verifies four hashes i
   assert.ok("status" in noOp && noOp.status === "verified" && noOp.operation === "no-op");
   assert.equal(f.attempts(), 1);
   assert.deepEqual(readdirSync(f.dir), [archive]);
+});
+
+// T821: currentHash values Codex 0.178.0 (rust-v0.178.0) reported over app-server hooks/list for the four hooks setup writes
+// with command /opt/agentmbx; keys are `<hooks.json>:<snake_event>:<group>:<handler>`, exactly as in 0.172.0.
+const CODEX_178_HASHES: Record<string, string> = {
+  session_start: "sha256:b896826bc84f9a691c1d84ab8e8e74e5da118ddc9e4344606ca621aad57abc19",
+  user_prompt_submit: "sha256:759989ae1e284ee03cb3149d7413baff4aebfc5fe4aed55e59442ac6d4d73d18",
+  permission_request: "sha256:a00b5cb7ebbae3da65ba7d1ac09a30b8b8403eda3e754756f1dd32b3eae70152",
+  stop: "sha256:e9edff56ae0766cd765c3296901c57e80009cd35d357cb5801fb141fccab54e5",
+};
+
+test("T821: Codex 0.178.0 enrolls its real hashes under the same key format, and a 0.172.0 review cannot cross versions", async t => {
+  const f = fixture(t);
+  const old = await f.review();
+  const data = f.read();
+  data.codexVersion = "0.178.0";
+  for (const hook of data.hooks.slice(0, 4)) hook.currentHash = CODEX_178_HASHES[hook.key.split(":").at(-3)!];
+  f.save(data);
+  await assert.rejects(f.enroll(old.args), /identity or exact hook definitions changed/);
+  const { result, args } = await f.review();
+  assert.ok("codexVersion" in result && result.codexVersion === "0.178.0");
+  for (const hook of result.hooks) {
+    const [, event, group, handler] = /^(.*\/hooks\.json):([a-z_]+):(\d+):(\d+)$/.exec(hook.key)!.slice(1);
+    assert.equal(hook.key, `${hook.sourcePath}:${event}:${group}:${handler}`);
+    assert.equal(hook.currentHash, CODEX_178_HASHES[event]);
+  }
+  const applied = await f.enroll(args);
+  assert.ok("status" in applied && applied.status === "verified" && applied.operation === "enrolled");
+  const state = f.read().config.hooks.state as Record<string, { trusted_hash?: string }>;
+  assert.deepEqual(Object.values(CODEX_178_HASHES).sort(),
+    result.hooks.map(h => state[h.key].trusted_hash).sort());
 });
 
 test("modified, substituted, and out-of-scope AgentMBX definitions cannot be enrolled", async t => {
