@@ -13,6 +13,7 @@ import { loadSyncSnapshot } from "../src/sync-daemon.ts";
 import { acceptSigned, activePolicies, delegationNote, dueReminders, effectivePolicy, hasClass, LEVEL_MAX_HOP,
   makePolicy, makeRevocation, parsePolicyTtl, parseTtl, policyLine, storedPolicies, type PolicyRecord } from "../src/policy.ts";
 import { dispatchWakes, hasWakeAuthority } from "../src/wake.ts";
+import { nonExpiringYoloPolicies } from "../src/doctor.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
@@ -140,7 +141,7 @@ test("depth diagnostics only report a real effective downgrade; mixed grants and
   assert.equal(n.depthSuppressed("worker").length, 0, "ask already could not act before depth bookkeeping");
 });
 
-test("policy CLI: yolo refuses --ttl never (D045); finite yolo and never-expiring lower levels sign, display and renew as before", t => {
+test("policy CLI: yolo accepts --ttl never (D055), refuses a finite 200h, and revoke <id> / --all end it; lower levels sign, display and renew as before", t => {
   const { n, owner } = fixture(t), helper = join(n.home, "test-auth.mjs");
   writeFileSync(helper, `#!${process.execPath}\nimport {readFileSync} from 'node:fs'; import {signData} from ${JSON.stringify(resolve("src/crypto.ts"))};
     const [cmd,file]=process.argv.slice(2); if(cmd==='pubkey') console.log(${JSON.stringify(owner.publicKey)});
@@ -157,12 +158,26 @@ test("policy CLI: yolo refuses --ttl never (D045); finite yolo and never-expirin
     assert.notEqual(result.status, 0, `expected refusal: ${args.join(" ")}`);
     return `${result.stdout}${result.stderr}`;
   };
-  // D045: creation and renewal refuse a non-expiring yolo
-  assert.match(refused("policy", "set", "worker", "yolo", "--ttl", "never"), /yolo policies must expire/);
+  // D055: a non-expiring yolo signs exp null and shows as never expiring; a finite yolo above 168 h is refused
+  assert.match(refused("policy", "set", "worker", "yolo", "--ttl", "200h"), /yolo policies last at most 168 h/);
+  assert.match(cli("policy", "set", "worker", "yolo", "--ttl", "never"), /never expires/);
+  const forever = (JSON.parse(cli("policy", "list", "--json")) as PolicyRecord[]).find((r) => r.level === "yolo")!;
+  assert.equal(forever.exp, null);
+  assert.equal(hasClass(n.store.db, "worker", "alpha", "permissions", {}, new Date("2099-01-01")).exp, null);
+  assert.match(policyLine(effectivePolicy(n.store.db, { agent: "worker", host: "alpha", fromAgent: "builder", fromHost: "alpha" })),
+    new RegExp(`^policy: YOLO \\[[^\\]]*permissions\\] .* owner-signed ${forever.id.slice(-6)} · never expires`));
+  assert.deepEqual(nonExpiringYoloPolicies(n).map((c) => c.subject), [forever.id], "doctor reports the permanent grant");
+  cli("policy", "revoke", forever.id.slice(-6));
+  assert.equal(hasClass(n.store.db, "worker", "alpha", "permissions").ok, false, "policy revoke <id> ends it");
+  assert.deepEqual(nonExpiringYoloPolicies(n), [], "a revoked grant leaves doctor");
+  assert.match(cli("policy", "set", "worker", "yolo", "--ttl", "never"), /never expires/);
+  assert.equal(hasClass(n.store.db, "worker", "alpha", "permissions").ok, true);
+  cli("policy", "revoke", "--all");
+  assert.equal(hasClass(n.store.db, "worker", "alpha", "permissions").ok, false, "policy revoke --all ends it");
   assert.match(cli("policy", "set", "worker", "yolo", "--ttl", "8h"), /expires/);
-  assert.equal(refused("policy", "renew", (JSON.parse(cli("policy", "list", "--json")) as PolicyRecord[])[0].id, "--ttl", "never").match(/yolo policies must expire/) !== null, true);
-  // a finite yolo carries permissions; never-expiring lower levels sign, display and renew as before
-  assert.equal(hasClass(n.store.db, "worker", "alpha", "permissions", {}, new Date("2099-01-01")).exp === null, false);
+  assert.match(cli("policy", "renew", (JSON.parse(cli("policy", "list", "--json")) as PolicyRecord[]).find((r) => r.level === "yolo")!.id, "--ttl", "never"), /never expires/);
+  assert.equal(hasClass(n.store.db, "worker", "alpha", "permissions", {}, new Date("2099-01-01")).exp, null, "renew --ttl never makes a finite yolo permanent");
+  // never-expiring lower levels sign, display and renew as before
   assert.match(cli("policy", "set", "friend", "collaborate", "--ttl", "never"), /never expires/);
   let rows = JSON.parse(cli("policy", "list", "--json")) as PolicyRecord[];
   const never = rows.find((r) => r.level === "collaborate")!;

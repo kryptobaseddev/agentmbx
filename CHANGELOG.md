@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.69 (2026-12-16)
+
+- **Permanent YOLO is allowed again, owner-signed (T817; D055 supersedes D045).** `agentmbx policy set <agents> yolo --ttl never` (and `policy renew <id> --ttl never`) signs `exp: null`; the policy line shows `YOLO [...] · never expires`. Only an explicit `never` is unbounded: a finite YOLO TTL keeps its 8 h default and 168 h maximum, so `--ttl 200h` is still refused. `policy revoke <id>` and `policy revoke --all` end it. `agentmbx doctor` reports each permanent YOLO grant as a standing warn (`yolo-policy-no-expiry`) with its id and the revoke command instead of asking to re-sign it with an expiry.
+
 ## 0.5.68 (2026-12-16)
 
 - **The npm package installs alone (T813).** `npm i agentmbx` no longer pulls in zod, the MCP SDK, @noble/*, multicast-dns or smol-toml: `npm run build` bundles them with esbuild into `dist/vendor/` (ESM, shared chunks, so zod ships once) and points `dist/*.js` at those files, and `package.json` has no `dependencies`. A consumer such as @cleocode/cleo keeps its own single zod. The public types of `agentmbx`, `agentmbx/core` and `agentmbx/relay` are plain TypeScript and import no bundled package. `test/npm-pack.test.ts` packs the tarball, installs it offline into an empty directory and runs `version --json`, `doctor --json`, an MCP start and the three ESM imports.

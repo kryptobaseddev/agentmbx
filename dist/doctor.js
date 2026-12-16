@@ -350,14 +350,14 @@ export function kimiHookEvidence(node, kimiHome = process.env.KIMI_CODE_HOME || 
     }
     return out;
 }
-/** T639 (owner decision D045): non-expiring yolo grants cannot be created anymore, but records made
- *  before the rule may still be stored. Report them with the re-sign command; never revoke here. */
+/** T817 (owner decision D055, superseding D045): a non-expiring yolo grant is allowed but stays visible. Report each
+ *  one as a standing warn with its id and the kill switch; never revoke here. */
 export function nonExpiringYoloPolicies(node) {
     return storedPolicies(node.store.db).valid
         .filter((p) => p.currentOwner && !p.revoked && p.rec.level === "yolo" && p.rec.exp === null)
         .map((p) => ({ id: "yolo-policy-no-expiry", subject: p.rec.id, level: "warn",
-        label: `yolo policy ${p.rec.id.slice(-6)} never expires: ${policySummary(p.rec)} — D045 refuses new non-expiring yolo policies (they approve their own permission prompts); this stored record still applies and is not revoked`,
-        fix: `re-sign it with an expiry: agentmbx policy renew ${p.rec.id.slice(-6)} --ttl 168h (or revoke: agentmbx policy revoke ${p.rec.id.slice(-6)})` }));
+        label: `permanent YOLO grant ${p.rec.id} never expires: ${policySummary(p.rec)} — owner-signed (D055); those agents approve their own permission prompts until it is revoked`,
+        fix: `agentmbx policy revoke ${p.rec.id} (or every policy: agentmbx policy revoke --all)` }));
 }
 /** T790: a device certificate that lapses within 30 days stops that machine counting as yours (wakes, policies). */
 export function deviceExpiryChecks(node, now = Date.now()) {

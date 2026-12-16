@@ -256,11 +256,12 @@ preview by default; `--apply` changes their respective state. Pairing, rotation,
 owner signatures, retention deletion, and relay restoration have their own
 operator authority requirements; a command listing grants no permission.
 
-The published 0.5.32 policy parser accepts an owner-signed `--ttl never` at all
-four current levels, including YOLO. D045 accepts a change to refuse it for YOLO
-and have doctor report existing nonexpiring YOLO without revoking records;
-implementation T639 is pending. Finite policy defaults and maxima remain distinct
-from that current `exp:null` behavior. See [POLICY.md](POLICY.md#3-the-policy-record).
+The policy parser accepts an owner-signed `--ttl never` (`exp: null`, valid until
+revoked) at all four levels, including YOLO (D055, T817; supersedes D045 and the
+T639 refusal). Finite TTLs keep their defaults and maxima (YOLO: 8 h default,
+168 h maximum). Doctor reports each permanent YOLO grant as a standing warn
+(`yolo-policy-no-expiry`) with its id and `agentmbx policy revoke <id>` (or
+`--all`); it never revokes it. See [POLICY.md](POLICY.md#3-the-policy-record).
 
 ### Machine contracts: `doctor --json` and `version --json` (T803, T804)
 
