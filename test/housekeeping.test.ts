@@ -180,8 +180,10 @@ test("B1: with the default 5 s busy timeout, a pass behind another writer return
   const hkMs = performance.now() - hk0;
   const pb0 = performance.now(); const p = pruneBatched(f.node.store, 30);
   const pbMs = performance.now() - pb0;
-  // One short busy wait per pass: allow twice the calibrated wait plus 100 ms of fixed overhead.
-  const bound = 2 * calMs + 100;
+  // One short busy wait per pass: allow twice the calibrated wait plus 100 ms of fixed overhead, floored at 1000 ms
+  // because a single calibration sample can undershoot on a loaded runner (macos-15-intel release run 49751925633:
+  // housekeep 734 ms vs bound 682 ms). The old 5 s default wait still fails the < 2500 ms assertion below.
+  const bound = Math.max(2 * calMs + 100, 1000);
   const detail = (name: string, ms: number) => `${name} took ${ms.toFixed(0)} ms; one calibrated 150 ms busy wait took ${calMs.toFixed(0)} ms, bound ${bound.toFixed(0)} ms`;
   assert.equal(h.busy, true); assert.equal(h.more, true);
   assert.ok(hkMs < bound, detail("housekeep", hkMs));

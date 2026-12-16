@@ -182,7 +182,10 @@ test("pruneBatched keeps its 150 ms busy wait: behind another writer it returns 
   holder.exec("BEGIN IMMEDIATE");
   const t0 = performance.now(); const r = pruneBatched(f.store, 30), ms = performance.now() - t0;
   assert.equal(r.busy, true); assert.equal(r.messages, 0);
-  assert.ok(ms < 2 * calMs + 200, `busy pass took ${ms.toFixed(0)} ms, calibrated wait ${calMs.toFixed(0)} ms`); // one busy wait, plus the eligibility peek and the index count
+  // One busy wait plus the eligibility peek and the index count, floored at 1000 ms so a low calibration sample on a loaded
+  // runner passes (T818, as housekeeping B1); a pass waiting like the old 5 s default still fails.
+  const bound = Math.max(2 * calMs + 200, 1000);
+  assert.ok(ms < bound, `busy pass took ${ms.toFixed(0)} ms, calibrated wait ${calMs.toFixed(0)} ms, bound ${bound.toFixed(0)} ms`);
   assert.equal(count(f.db, "SELECT count(*) n FROM messages"), 50_000);
 });
 
