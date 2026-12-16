@@ -6,13 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const BIN = join(import.meta.dirname, "../bin/agentmbx.js");
-const sdk = new URL("../node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js", import.meta.url).href;
+// The source launcher loads the SDK from node_modules; dist loads the copy bundled into dist/vendor (T813).
+const sdkFor = (dev: boolean) => new URL(dev ? "../node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js"
+  : "../dist/vendor/modelcontextprotocol-sdk-server-mcp.js", import.meta.url).href;
 const message = "T556 injected startup connection failure";
 
 for (const dev of [true, false]) for (const connected of [false, true])
   test(`${dev ? "source" : "dist"} launcher exits after ${connected ? "partially connected" : "early"} MCP startup failure`, async t => {
     const root = mkdtempSync(join(tmpdir(), "mbx-startup-error-")), home = join(root, "mail"), preload = join(root, "fail-connect.mjs");
-    writeFileSync(preload, `import { McpServer } from ${JSON.stringify(sdk)};
+    writeFileSync(preload, `import { McpServer } from ${JSON.stringify(sdkFor(dev))};
       const connect = McpServer.prototype.connect;
       McpServer.prototype.connect = async function(transport) {
         ${connected ? "await connect.call(this, transport);" : ""}

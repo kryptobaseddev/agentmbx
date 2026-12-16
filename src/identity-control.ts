@@ -14,15 +14,19 @@ import { identityTakeoverApprovalSchema, type IdentityTakeoverApproval } from ".
 import { SCHEMA_VERSION } from "./store.ts";
 
 const pid = z.number().int().positive(), label = z.string().min(1).max(300);
-const descriptorSchema = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
+// T813: plain TypeScript public types, so the published .d.ts never imports zod.
+export type IdentityControlDescriptor = { v: 1; cli: string; session_id: string; lease_session_id: string; control_key: string;
+  mcp_pid: number; mcp_start: string; parent_pid: number; parent_start: string; agent: string; generation: string | null };
+export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined;
+  approval?: IdentityTakeoverApproval | undefined; target: IdentityControlDescriptor; requester_pid: number; requester_start: string;
+  created_at: number; expires_at: number; status: "pending" };
+const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
   // "" = an unbound session (T204): reachable for owner claim/takeover, never matched as a mailbox holder.
   mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
   generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
-export type IdentityControlDescriptor = z.infer<typeof descriptorSchema>;
-const requestSchema = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
+const requestSchema: z.ZodType<IdentityControlRequest> = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
   name: z.string().regex(NAME_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
   created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval");
-export type IdentityControlRequest = z.infer<typeof requestSchema>;
 export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
   status: "pending" | "completed" | "failed"; completed_at?: number; result?: unknown; error?: string;
 };

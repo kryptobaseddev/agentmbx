@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { type LeadRecord } from "./lead-record.ts";
 import { type ProcessEvidence } from "./identity-leases.ts";
 import { type MbxNode } from "./node.ts";
@@ -18,28 +17,18 @@ export interface EscalationLadder {
 }
 /** The accepted defaults: 600 s, 1800 s, 3600 s. The ONE place these rungs live; an owner-signed mode record may override them. */
 export declare const LEAD_ESCALATION_DEFAULT: Readonly<EscalationLadder>;
-declare const LeadModeRecordSchema: z.ZodObject<{
-    v: z.ZodLiteral<1>;
-    type: z.ZodLiteral<"lead-mode">;
-    id: z.ZodString;
-    mode: z.ZodEnum<{
-        balanced: "balanced";
-        inherit: "inherit";
-        strict: "strict";
-        yolo: "yolo";
-    }>;
-    scope: z.ZodString;
-    gen: z.ZodNumber;
-    iat: z.ZodString;
-    owner_fp: z.ZodString;
-    order: z.ZodOptional<z.ZodArray<z.ZodString>>;
-    ladder: z.ZodOptional<z.ZodObject<{
-        notice_s: z.ZodNumber;
-        reassign_s: z.ZodNumber;
-        owner_s: z.ZodNumber;
-    }, z.core.$strict>>;
-}, z.core.$strict>;
-export type LeadModeRecord = z.infer<typeof LeadModeRecordSchema>;
+export type LeadModeRecord = {
+    v: 1;
+    type: "lead-mode";
+    id: string;
+    mode: LeadMode | "inherit";
+    scope: string;
+    gen: number;
+    iat: string;
+    owner_fp: string;
+    order?: string[] | undefined;
+    ladder?: EscalationLadder | undefined;
+};
 export declare function makeLeadMode(o: {
     mode: LeadMode | "inherit";
     scope: string;
@@ -126,35 +115,28 @@ export declare function seatOf(store: Store, project: string, key: string): {
     key: string;
     head: SeatEntry | null;
 };
-declare const LeadAppointmentSchema: z.ZodObject<{
-    v: z.ZodLiteral<2>;
-    type: z.ZodLiteral<"lead-appointment">;
-    id: z.ZodString;
-    project: z.ZodString;
-    key: z.ZodString;
-    agent: z.ZodString;
-    host: z.ZodString;
-    epoch: z.ZodNumber;
-    prev: z.ZodNumber;
-    mode: z.ZodObject<{
-        id: z.ZodString;
-        gen: z.ZodNumber;
-        mode: z.ZodEnum<{
-            balanced: "balanced";
-            yolo: "yolo";
-        }>;
-        scope: z.ZodString;
-    }, z.core.$strict>;
-    control: z.ZodEnum<{
-        "lead.fill-vacancy": "lead.fill-vacancy";
-        "lead.replace-stale": "lead.replace-stale";
-    }>;
-    iat: z.ZodString;
-    exp: z.ZodString;
-    attester_fp: z.ZodString;
-}, z.core.$strict>;
 /** v2: a lead appointed automatically under a signed mode, attested by the home host's key (never an owner signature). */
-export type LeadAppointment = z.infer<typeof LeadAppointmentSchema>;
+export type LeadAppointment = {
+    v: 2;
+    type: "lead-appointment";
+    id: string;
+    project: string;
+    key: string;
+    agent: string;
+    host: string;
+    epoch: number;
+    prev: number;
+    mode: {
+        id: string;
+        gen: number;
+        mode: "balanced" | "yolo";
+        scope: string;
+    };
+    control: "lead.fill-vacancy" | "lead.replace-stale";
+    iat: string;
+    exp: string;
+    attester_fp: string;
+};
 export type HeadValidity = "active" | "expired" | "revoked";
 export interface SeatHead {
     record: LeadRecord | LeadAppointment | null;
@@ -274,4 +256,3 @@ export declare function appointLead(node: MbxNode, o: {
     entry: SeatEntry;
     decision: ModeDecision;
 };
-export {};

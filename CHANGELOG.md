@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.68 (2026-12-16)
+
+- **The npm package installs alone (T813).** `npm i agentmbx` no longer pulls in zod, the MCP SDK, @noble/*, multicast-dns or smol-toml: `npm run build` bundles them with esbuild into `dist/vendor/` (ESM, shared chunks, so zod ships once) and points `dist/*.js` at those files, and `package.json` has no `dependencies`. A consumer such as @cleocode/cleo keeps its own single zod. The public types of `agentmbx`, `agentmbx/core` and `agentmbx/relay` are plain TypeScript and import no bundled package. `test/npm-pack.test.ts` packs the tarball, installs it offline into an empty directory and runs `version --json`, `doctor --json`, an MCP start and the three ESM imports.
+
 ## 0.5.67 (2026-12-15)
 
 - **Fixed lead controls, receipt push and the new-lead context (T597, T588 S7; D040, ADR-100 2.7).**

@@ -13,17 +13,19 @@ import { currentHead, localLeadSeat, seatOf, type LeadAppointment } from "./lead
 export const LEAD_DEFAULT_TTL_MS = 30 * 86_400_000;
 export const LEAD_MAX_TTL_MS = 180 * 86_400_000;
 
-const LeadRecord = z.object({
+// T813: plain TypeScript public types, so the published .d.ts never imports zod.
+export type LeadRecord = { v: 1; type: "lead"; id: string; project: string; agent: string; host: string; iat: string; exp: string; owner_fp: string };
+export type LeadRevocation = { v: 1; type: "lead-revoke"; id: string; target: string; iat: string; owner_fp: string };
+const LeadRecord: z.ZodType<LeadRecord> = z.object({
   v: z.literal(1), type: z.literal("lead"), id: z.string().min(10).max(40), project: z.string().min(1).max(1024),
   agent: z.string().regex(/^[a-z0-9][a-z0-9-]{1,39}$/), host: z.string().min(1).max(40), iat: z.string().datetime(), exp: z.string().datetime(),
   owner_fp: z.string().min(4).max(64),
 }).strict();
-export type LeadRecord = z.infer<typeof LeadRecord>;
-const LeadRevocation = z.object({
+const LeadRevocation: z.ZodType<LeadRevocation> = z.object({
   v: z.literal(1), type: z.literal("lead-revoke"), id: z.string().min(10).max(40), target: z.string().min(10).max(40),
   iat: z.string().datetime(), owner_fp: z.string().min(4).max(64),
 }).strict();
-export type LeadRevocation = z.infer<typeof LeadRevocation>;
+/** @internal */
 export const LeadRevocationSchema = LeadRevocation;
 /** The current lead: a v1 owner-signed record, or a v2 appointment made automatically under a signed mode (T592). */
 export type EffectiveLead = LeadRecord | LeadAppointment;

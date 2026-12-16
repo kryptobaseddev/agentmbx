@@ -8,7 +8,7 @@
 // Use is a check in the permission lookup, not a message: `withLeadGrants` answers for class outward-reversible when the owner's own
 // policies do not. Everything it reads is the database, because the lookup runs inside the persona's lease transaction (permission.ts
 // withAuthority), which may not inspect processes or do I/O.
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { fingerprint, ulid } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
 import { leadFor, signedBy } from "./lead-record.js";

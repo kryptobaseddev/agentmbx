@@ -13,13 +13,19 @@ import { procTable } from "./proc.ts";
 const label = z.string().min(1).max(300).regex(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u), fp = z.string().regex(/^[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/), hash = z.string().regex(/^[a-f0-9]{64}$/);
 const previousSchema = z.object({ generation: hash, cli: label, session_id: label, key_fp: fp,
   pid: z.number().int().positive(), start: label }).strict();
-export const identityTakeoverPayloadSchema = z.object({ v: z.literal(1), type: z.literal("identity-takeover"), id: z.string().uuid(),
+// T813: the public types are plain TypeScript, so the published .d.ts never imports zod (it is bundled, not a dependency).
+export type IdentityTakeoverPayload = { v: 1; type: "identity-takeover"; id: string; owner_fp: string; host: string; host_fp: string; name: string;
+  previous: { generation: string; cli: string; session_id: string; key_fp: string; pid: number; start: string };
+  claimant_hash: string; claimant_cli: string; claimant_session: string; claimant_lease_session: string; claimant_key: string;
+  issued_at: number; expires_at: number };
+export type IdentityTakeoverApproval = { payload: IdentityTakeoverPayload; sig: string };
+/** @internal */
+export const identityTakeoverPayloadSchema: z.ZodType<IdentityTakeoverPayload> = z.object({ v: z.literal(1), type: z.literal("identity-takeover"), id: z.string().uuid(),
   owner_fp: fp, host: label, host_fp: fp, name: z.string().regex(NAME_RE), previous: previousSchema,
   claimant_hash: hash, claimant_cli: label, claimant_session: label, claimant_lease_session: label, claimant_key: fp,
   issued_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative() }).strict();
-export const identityTakeoverApprovalSchema = z.object({ payload: identityTakeoverPayloadSchema, sig: z.string().min(1).max(200) }).strict();
-export type IdentityTakeoverPayload = z.infer<typeof identityTakeoverPayloadSchema>;
-export type IdentityTakeoverApproval = z.infer<typeof identityTakeoverApprovalSchema>;
+/** @internal */
+export const identityTakeoverApprovalSchema: z.ZodType<IdentityTakeoverApproval> = z.object({ payload: identityTakeoverPayloadSchema, sig: z.string().min(1).max(200) }).strict();
 const refused = (message: string) => Object.assign(new Error(message), { code: "IDENTITY_TAKEOVER_REFUSED" });
 const previousHolder = (row: IdentityLease) => ({ generation: sha256(row.token), cli: row.cli, session_id: row.session_id,
   key_fp: row.key_fp, pid: row.holder_pid, start: row.holder_start });

@@ -4,7 +4,7 @@ import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, wr
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { inspectLeaseProcess, inspectLeaseProcesses, processGone } from "./identity-leases.js";
 import { procSeams, recordedStartMatches, stdioEndpoint } from "./proc.js";
 const pid = z.number().int().min(2).max(2 ** 31 - 1);

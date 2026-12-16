@@ -1,5 +1,5 @@
 // S4 validates evidence only. S6 owns authorization; S7 must demonstrate an adapter before enabling one.
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { realpathSync } from "node:fs";
 import { canonical, fingerprint, nonce, sha256, verifyData } from "./crypto.js";
 import { checkShape, verifyEnvelope } from "./envelope.js";

@@ -12,7 +12,7 @@
 //   pull ?after&limit&epoch -> { epoch, head_seq, items: [{ seq, kind, item_id, sender_pubkey, wire_b64 }], last_seq, more };
 //   ack { epoch, through }. An envelope wire is the UTF-8 JSON of a SEALED, host-signed v3 envelope whose id is the item_id.
 import { createPrivateKey, createPublicKey, createHash, randomBytes } from "node:crypto";
-import { x25519 } from "@noble/curves/ed25519.js";
+import { x25519 } from "./vendor/noble-curves-ed25519.js";
 import { canonical, fingerprint, keyPairFromPrivate, signData, verifyData } from "./crypto.js";
 import { openBody, sealBody } from "./body-encryption.js";
 import { checkEncAd, ENC_AD_TTL_MS } from "./enc-ad.js";

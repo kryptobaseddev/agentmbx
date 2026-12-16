@@ -7,7 +7,7 @@ import { escalatedCount, phantomMailboxes, returnDays } from "./stranded.js";
 import { projectLeadSignal } from "./lead-escalation.js";
 import { delimiter, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { parse as parseToml } from "smol-toml";
+import { parse as parseToml } from "./vendor/smol-toml.js";
 import { fingerprint } from "./crypto.js";
 import { signHop } from "./http.js";
 import { relayState, ROLLBACK_REASON } from "./relay-v2.js";

@@ -3,7 +3,7 @@
 // sender. Now every delivery state change of a remote-origin message is queued (by a trigger on deliveries, so every path
 // that moves a delivery is covered, old runtimes included) and pushed back to the sending host as a receipt signed by
 // this host's key. The record is the relay receipt envelope agreed for T164, so the relay carries the same bytes.
-import { z } from "zod";
+import { z } from "./vendor/zod.js";
 import { canonical, signData, verifyData } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
 import { DID_MAX, RETRY_HOURS } from "./node.js";
