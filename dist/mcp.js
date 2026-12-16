@@ -52,6 +52,7 @@ import { isStoreBusy, withStoreBusyTimeout } from "./store.js";
 import { markMcpStarting } from "./mcp-startup.js";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.js";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.js";
+import { CONTEXT_ORDER } from "./lead-context.js";
 import { isSlotName } from "./project-slot.js";
 import { recordMcpStartupError } from "./logs.js";
 import { recordCodexHome } from "./codex-home.js";
@@ -1954,6 +1955,9 @@ async function configureMcp(server, node, startupClosed) {
             lead_signal: leadSignalBrief(node, project), // T596: NO LEAD / LEAD STALE / LEAD EXPIRED / LEAD REVOKED / BACKLOG / OK
             // T493: the project mailboxes this session reads as the project's lead, with their unread counts. Absent for everyone else.
             ...((ps) => ps.length ? { project_mailboxes: ps } : {})(node.projectInboxes(agent, { limit: 1 }).map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread }))),
+            // T597: a lead rebuilds its context in the ADR-100 2.7 order (pointer only: whoami runs no cleo and stores nothing).
+            ...((led) => led.length ? { lead_context: { read: `agentmbx lead context --project ${led[0].folder ?? led[0].key} --as ${agent}`, order: [...CONTEXT_ORDER],
+                    note: "read-only: no ACK, no read mark, nothing stored; keep your current task and load it progressively" } } : {})(projectsLedBy(node, agent)),
             // T548: `session` keeps its historical meaning (the lease key fingerprint) for old clients; the id the
             // statusline/HUD key on is the sessions-table session id, reported as `harness_session`; `lease_key` labels it.
             // T571: with a provisional lease id, that is the hook-bound real session when exactly one proves out.

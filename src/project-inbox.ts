@@ -85,7 +85,7 @@ export const membersOf = (node: MbxNode, key: string): string[] =>
   (node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key) as { name: string }[]).map((r) => r.name);
 
 /** The office this host may manage for `project`: its project mailbox, homed here (one home writer, never a remote move). */
-function officeOf(node: MbxNode, project: string): { key: string; box: ProjectMailbox } {
+export function officeOf(node: MbxNode, project: string): { key: string; box: ProjectMailbox } {
   const key = resolveProject(project).key;
   const box = projectMailboxByKey(node.store, key);
   if (!box) fail("PROJECT_NO_OFFICE", `project ${project} has no project mailbox yet (agentmbx lead set)`);
@@ -94,14 +94,14 @@ function officeOf(node: MbxNode, project: string): { key: string; box: ProjectMa
 }
 
 /** The current guards of `key`: seat epoch and head, mode generation, the source's lease generation. */
-function guardsNow(node: MbxNode, project: string, key: string, source: string, now: Date, probe: LivenessProbe): CutoverGuards {
+export function guardsNow(node: MbxNode, project: string, key: string, source: string, now: Date, probe: LivenessProbe): CutoverGuards {
   const s = leadState(node, project, now, probe), m = effectiveMode(node, key);
   // A revoked or expired head keeps its epoch and id: its terminal state is part of the guard, so a revocation mid-cutover is a change.
   return { epoch: s.epoch, head: s.head ? `${s.head.id}${s.state === "revoked" || s.state === "expired" ? `:${s.state}` : ""}` : null, mode_id: m.id, mode_gen: m.gen, source_lease: leaseGen(node, source) };
 }
 
 /** A destination name as the plan will use it: this project's bare alias means its office slot. */
-function destOf(node: MbxNode, box: ProjectMailbox, dest: string): string { return dest === box.alias && !node.knownLocalName(dest) ? box.slot : dest; }
+export function destOf(node: MbxNode, box: ProjectMailbox, dest: string): string { return dest === box.alias && !node.knownLocalName(dest) ? box.slot : dest; }
 
 /** Everything that blocks `op` right now. Read-only; run at preview and again inside the commit transaction. */
 function boundaries(node: MbxNode, o: { project: string; key: string; box: ProjectMailbox; op: CutoverOp; source: string; dest: string | null; now: Date; probe: LivenessProbe }): CutoverPreview {
@@ -203,8 +203,11 @@ export function cutoverJournal(node: MbxNode, key?: string): CutoverJournal[] {
 }
 const writeJournal = (node: MbxNode, j: CutoverJournal, now: Date) => { j.updated_at = now.toISOString(); node.store.set(journalKey(j.plan.id), JSON.stringify(j)); };
 
+/** The fields every mode-gated lead plan carries (T595 cutovers, T597 lead controls): what an owner signs and the mode gates. */
+export interface GatedPlan { id: string; project: string; key: string; control: string; iat: string; exp: string }
+
 /** Who may run `plan` now. Throws CUTOVER_AUTH / CUTOVER_MODE_DENIED; returns the authority to journal. */
-function authorize(node: MbxNode, plan: CutoverPlan, auth: CutoverAuth, now: Date): CutoverJournal["authority"] {
+export function authorize(node: MbxNode, plan: GatedPlan, auth: CutoverAuth, now: Date): CutoverJournal["authority"] {
   const decision = modeDecision(effectiveMode(node, plan.key), plan.control);
   if (auth.kind === "owner") {
     if (!trustedOwners(node).some((k) => verifyData(k, canonical(plan), auth.sig))) fail("CUTOVER_AUTH", "the plan is not signed by an owner key this host trusts");

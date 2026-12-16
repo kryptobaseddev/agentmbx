@@ -68,6 +68,9 @@ import { configuredRetention, prune, pruneBatched, retentionDays } from "./reten
 import { housekeep, storeFootprint } from "./housekeeping.ts";
 import { runLeadSuccession } from "./lead-succession.ts";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.ts";
+import { applyControl, controlCatalog, controlSummary, planControl } from "./lead-controls.ts";
+import { cleoResume, leadContext, runCleo } from "./lead-context.ts";
+import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.ts";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover, type CutoverAuth, type CutoverOp, type CutoverPlan, type CutoverResult } from "./project-inbox.ts";
 import { exportIdentity, identityInitialized, importIdentity } from "./identity-backup.ts";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
@@ -110,6 +113,7 @@ Messages
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
   agentmbx owner revoke-agent --relay <url> <enrolment id>     owner-signed (Touch ID / passphrase)
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+  agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
            sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
@@ -205,7 +209,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
-  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>] [--ladder <notice,reassign,owner s>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]
+  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>] [--ladder <notice,reassign,owner s>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]     agentmbx lead control [list|<name> <value>] --project <dir> [--mailbox <name>] [--apply]     agentmbx lead context --project <dir> [--json] [--no-cleo]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
   agentmbx lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]
                   owner-signed grant on the lead's record: the named members may push non-default branches and open draft PRs with automatic approval while the lead is live and untainted
@@ -438,7 +442,7 @@ async function run(argv: string[]) {
     "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
     "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
-    target: { type: "string" }, seq: { type: "string" }, via: { type: "string" } } });
+    target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" } } });
   if (o.help) return console.log(commandHelp(cmd));
   // T769: a repeated --to used to keep only the last value (exit 0, other recipients silently dropped). Every --to
   // counts: they join into the documented comma list that the rest of the CLI reads.
@@ -1014,6 +1018,17 @@ async function run(argv: string[]) {
       return show(s);
     }
     case "receipts": {
+      if (pos[0] === "subscribe" || pos[0] === "unsubscribe" || pos[0] === "subscription") {
+        // T597: opt-in, coalesced push over these same receipts, scoped to the caller's own sent mail (its own lease).
+        const sel = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
+        return withCliIdentity(node, { ...sel, readOnly: pos[0] === "subscription" }, (me, d) => {
+          const agent = me.split("@")[0]!, by = `${agent}@${node.host} (${d.cli} ${d.session_id})`;
+          if (pos[0] === "subscription") { const x = receiptSubscription(node, agent); return console.log(o.json ? JSON.stringify(x) : x ? `subscribed to ${x.states.join(", ")} since ${x.created_at}` : "not subscribed"); }
+          if (pos[0] === "unsubscribe") return console.log(unsubscribeReceipts(node, agent, by) ? "unsubscribed" : "not subscribed");
+          const x = subscribeReceipts(node, agent, { states: str("states")?.split(",").map((v) => v.trim()).filter(Boolean), by });
+          console.log(o.json ? JSON.stringify(x) : `subscribed: one coalesced status (no wake) per change set, at most one per 15 minutes and three per day, for ${x.states.join(", ")} on mail you send from now on; polling (agentmbx receipts <id>, mbx_receipts) is unchanged`);
+        });
+      }
       // TBD-RCPT: one message's receipts for its sender (lease) or the holder of its receipt token (lease-free sends).
       const id = pos[0] ?? die("receipts needs a message id");
       if (pos.length > 1) die("receipts takes one message id");
@@ -1304,7 +1319,7 @@ If the codes differ, do not approve: someone is in the middle.`);
       const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
       setInterval(beacon, 10_000).unref(); setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
       // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
-      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); try { node.pruneDeadSessions(); } catch { /* db busy: next minute */ } try { node.sweepStaleRows(); } catch { /* db busy: next minute */ } try { node.expirePendingPeers(); } catch { /* db busy: next minute */ } try { escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })); } catch { /* db busy: next minute */ } try { sweepUnanswered(node); } catch { /* db busy: next minute */ } try { runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }); } catch { /* db busy: next minute */ } try { runLeadSuccession(node); } catch { /* db busy: next minute */ } }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
+      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); try { node.pruneDeadSessions(); } catch { /* db busy: next minute */ } try { node.sweepStaleRows(); } catch { /* db busy: next minute */ } try { node.expirePendingPeers(); } catch { /* db busy: next minute */ } try { escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })); } catch { /* db busy: next minute */ } try { sweepUnanswered(node); } catch { /* db busy: next minute */ } try { runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }); } catch { /* db busy: next minute */ } try { runLeadSuccession(node); } catch { /* db busy: next minute */ } try { runReceiptPush(node); } catch { /* db busy: next minute */ } }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
       // a policy about to lapse: one desktop reminder, 48 h ahead, with the renew command (only where the owner key is)
       const remind = () => { try { if (!node.ownerPub) return; for (const p of dueReminders(node.store.db)) void notifyDesktop({ subtitle: "Policy expires soon",
         body: `${policySummary(p)} expires ${p.exp.slice(0, 16).replace("T", " ")}Z. Renew: agentmbx policy renew ${p.id.slice(-6)}` }); } catch { /* db busy */ } };
@@ -1509,7 +1524,7 @@ export async function ownerInit(home: string, backend: OwnerBackend = defaultOwn
 
 /** `agentmbx lead`: owner-signed project leads (T208). Signed like policies; verified again on every read. */
 async function lead(node: MbxNode, pos: string[], str: (k: string) => string | undefined, o: Record<string, unknown>) {
-  const sub = pos[0];
+  let sub = pos[0];
   const csv = (x: string | undefined) => x?.split(",").map((p) => p.trim()).filter(Boolean);
   const dir = str("project") ?? (Array.isArray(o.project) ? (o.project as string[])[0] : undefined); // --project is a multiple option
   const project = dir ? (projectOf(resolve(dir)) ?? die(`${dir} is the home folder or /, not a project`)) : undefined;
@@ -1575,6 +1590,72 @@ async function lead(node: MbxNode, pos: string[], str: (k: string) => string | u
     if (rows.length > maxProjects) console.log("project list truncated (50 projects); use --project to narrow it");
     return;
   }
+  const selection = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
+  /** Run under the caller's lead lease when the mode allows it; otherwise (strict, unsigned mode, a plain shell) ask the owner. */
+  const runGated = async <R>(plan: object, summary: string, apply: (auth: CutoverAuth) => R): Promise<R> => {
+    const outcome: { r?: R; failure?: unknown; denied?: string } = {};
+    try {
+      withCliIdentity(node, selection, (caller) => {
+        try { outcome.r = apply({ kind: "mode", caller }); }
+        catch (e) {
+          const c = (e as { code?: string }).code;
+          if (c === "CUTOVER_AUTH" || c === "CUTOVER_MODE_DENIED") outcome.denied = (e as Error).message; else { outcome.failure = e; throw e; }
+        }
+      });
+    } catch (e) { if (outcome.failure) throw outcome.failure; }
+    if (outcome.r !== undefined) return outcome.r;
+    if (outcome.denied) console.error(`Not applied under the lead mode: ${outcome.denied}. Asking for the owner's signature instead.`);
+    if (!node.ownerPub) die("no owner key on this machine: run 'agentmbx owner init'");
+    const { sig } = await ownerSignCanonical(node.home, canonical(plan), summary);
+    return apply({ kind: "owner", sig });
+  };
+  if (sub === "context") {
+    // T597: the new-lead rebuild (ADR-100 2.7), read-only: identity and seat, cleo resume, decisions, digest, threads, receipts, handoff.
+    const proj = project ?? projectOf(process.cwd()) ?? die("lead context needs --project <dir> (or run it inside a project)");
+    const ctx = withCliIdentity(node, { ...selection, readOnly: true }, (me) => leadContext(node, { project: proj!, agent: me.split("@")[0]! }));
+    ctx.cleo.resume = cleoResume(proj!, o["no-cleo"] ? null : runCleo); // outside the store read: a slow cleo never holds it
+    if (o.json) return console.log(JSON.stringify(ctx));
+    const i = ctx.identity, t = ctx.threads, r = ctx.cleo.resume;
+    const lines = [`${ctx.project}: context for ${i.agent}@${i.host} (${i.is_head ? "lead seat holder" : "not the lead"}), seat ${i.seat.state} at epoch ${i.seat.epoch}, mode ${i.mode.mode}${i.mode.signed ? "" : " (unsigned)"}`,
+      `1 identity: head ${i.seat.head ? `${i.seat.head.agent}@${i.seat.head.host} (${i.seat.head.authority}, ${i.seat.head.id})` : "none"}${i.office ? `; office ${i.office.label} (${i.office.slot})` : ""}`,
+      `2 cleo: ${r.command}: ${r.status}${r.tasks ? ` (${r.tasks.length} task(s): ${r.tasks.map((x) => `${x.id} ${x.state}${x.claimed_by ? ` @${x.claimed_by}` : ""}`).join(", ")})` : ""}; ${r.note}. Then: ${ctx.cleo.commands.join("; ")}`,
+      `3 decisions: ${ctx.decisions.commands.join("; ")}`,
+      `4 digest: ${ctx.digest.signal}${ctx.digest.latest_owner_digest ? `; latest owner digest ${ctx.digest.latest_owner_digest.id} ${ctx.digest.latest_owner_digest.ts}` : ""}`,
+      `5 threads: own ${t.own.open} open, ${t.own.unacked} unacked${t.office ? `; office ${t.office.open} open, ${t.office.unacked} unacked` : ""}`,
+      ...[...t.own.threads, ...(t.office?.threads ?? [])].map((x) => `  ${x.thread}  ${x.last_activity}  ${x.unacked} unacked${x.needs_reply ? " (needs reply)" : ""}  ${x.subject}`),
+      `  replay: own ${t.own.replay.cursor ?? "(no replay epoch)"}${t.office ? `; office ${t.office.replay.cursor ?? "(none)"}` : ""}`,
+      `6 receipts: ${ctx.receipts.total} outstanding${ctx.receipts.items.length ? `: ${ctx.receipts.items.map((x) => `${x.id} -> ${x.recipient} ${x.truth}`).join(", ")}` : ""}`,
+      `7 handoff: ${ctx.handoff.note ? `saved ${ctx.handoff.saved_at}: ${ctx.handoff.note}` : `none (${ctx.handoff.reason})`}`,
+      ...ctx.missing.map((m) => `missing: ${m}`), ctx.guarantees];
+    return console.log(lines.join("\n"));
+  }
+  if (sub === "control") {
+    // T597: the fixed control catalog, the same in every mode; the mode decides only who approves and how the owner hears of it.
+    const usage = "lead control [list] --project <dir> | lead control <inbox.response-availability|inbox.auto-response|inbox.forward-target|inbox.pileup-alerts> <value> --project <dir> [--apply] | lead control inbox.acceptance <open|closed> --mailbox <name> --project <dir> [--apply]";
+    if (!project) die(usage);
+    const name = pos[1];
+    if (name === undefined || name === "list") {
+      const cat = controlCatalog(node, project!);
+      if (o.json) return console.log(JSON.stringify(cat));
+      return console.log([`mode ${cat.mode}${cat.signed ? "" : " (unsigned: every change needs the owner)"}`,
+        ...cat.controls.map((c) => `${c.control}${c.value !== null ? ` = ${c.value}` : ""}\t${c.approval === "mode" ? `lead under the mode; owner ${c.notify}` : "owner approval"}${c.settable ? "" : " (lifecycle)"}`),
+        `protected in every mode: ${cat.protected.join(", ")}`].join("\n"));
+    }
+    if (name === "inbox.acceptance") {
+      const v = pos[2], box = str("mailbox");
+      if ((v !== "open" && v !== "closed") || !box) die(usage);
+      pos = ["inbox", v === "closed" ? "close" : "reopen", box!]; sub = "inbox"; // the T595 close/reopen cutover, audited with its actor
+    } else {
+      const value = pos[2] ?? die(usage);
+      let planned;
+      try { planned = planControl(node, { project: project!, control: name, value: value! }); }
+      catch (e) { return die((e as Error).message); }
+      const { plan, decision } = planned;
+      if (!o.apply) return console.log(o.json ? JSON.stringify({ plan, decision }) : `${controlSummary(plan)}\n  authority: ${decision.approval === "mode" ? `the current lead under the mode (${decision.reason}); owner ${decision.notify}` : `owner approval (${decision.reason})`}\n(preview only: add --apply)`);
+      const r = await runGated(plan, controlSummary(plan), (auth) => applyControl(node, plan, auth));
+      return console.log(o.json ? JSON.stringify(r) : `${r.id}: ${r.control} ${r.before ?? "default"} -> ${r.after ?? "office"}: ${r.outcome} (by ${r.by ?? "the mode"}; owner notice: ${r.notify})`);
+    }
+  }
   if (sub === "inbox" || sub === "members") {
     // T595: mode-gated inbox dispositions and project membership, previewed, then applied as a journaled cutover.
     const usage = "lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply] | lead inbox resume <id> --project <dir> | lead inbox journal [--project <dir>] | lead members [list|add <name>|remove <name>] --project <dir> [--apply]";
@@ -1591,25 +1672,7 @@ async function lead(node: MbxNode, pos: string[], str: (k: string) => string | u
       const members = (node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key!) as { name: string }[]).map((r) => r.name);
       return console.log(o.json ? JSON.stringify({ project, key, members }) : members.length ? members.join("\n") : `no members of ${project}`);
     }
-    const selection = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
-    /** Run under the caller's lead lease when the mode allows it; otherwise (strict, unsigned mode, a plain shell) ask the owner. */
-    const run = async (plan: CutoverPlan, apply: (auth: CutoverAuth) => CutoverResult): Promise<CutoverResult> => {
-      const outcome: { r?: CutoverResult; failure?: unknown; denied?: string } = {};
-      try {
-        withCliIdentity(node, selection, (caller) => {
-          try { outcome.r = apply({ kind: "mode", caller }); }
-          catch (e) {
-            const c = (e as { code?: string }).code;
-            if (c === "CUTOVER_AUTH" || c === "CUTOVER_MODE_DENIED") outcome.denied = (e as Error).message; else { outcome.failure = e; throw e; }
-          }
-        });
-      } catch (e) { if (outcome.failure) throw outcome.failure; }
-      if (outcome.r) return outcome.r;
-      if (outcome.denied) console.error(`Not applied under the lead mode: ${outcome.denied}. Asking for the owner's signature instead.`);
-      if (!node.ownerPub) die("no owner key on this machine: run 'agentmbx owner init'");
-      const { sig } = await ownerSignCanonical(node.home, canonical(plan), cutoverSummary(plan));
-      return apply({ kind: "owner", sig });
-    };
+    const run = (plan: CutoverPlan, apply: (auth: CutoverAuth) => CutoverResult): Promise<CutoverResult> => runGated(plan, cutoverSummary(plan), apply);
     const show = (r: CutoverResult) => console.log(o.json ? JSON.stringify(r) : `${r.id}: ${r.op} ${r.step}: ${r.outcome}${r.moved.length ? ` (${r.moved.length} message id(s) kept)` : ""}${r.notify ? `; owner notice: ${r.notify}` : ""}`);
     if (sub === "inbox" && pos[1] === "resume") {
       const j = readCutover(node, pos[2] ?? die(usage)) ?? die(`no cutover ${pos[2]}`);

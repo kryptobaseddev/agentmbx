@@ -44,7 +44,7 @@ const leaseGen = (node, name) => identityGeneration(node.store.db.prepare("SELEC
 /** The explicit members of project `key` (identity_projects bindings). */
 export const membersOf = (node, key) => node.store.db.prepare("SELECT DISTINCT name FROM identity_projects WHERE COALESCE(project_key, project)=? ORDER BY name").all(key).map((r) => r.name);
 /** The office this host may manage for `project`: its project mailbox, homed here (one home writer, never a remote move). */
-function officeOf(node, project) {
+export function officeOf(node, project) {
     const key = resolveProject(project).key;
     const box = projectMailboxByKey(node.store, key);
     if (!box)
@@ -54,13 +54,13 @@ function officeOf(node, project) {
     return { key, box: box };
 }
 /** The current guards of `key`: seat epoch and head, mode generation, the source's lease generation. */
-function guardsNow(node, project, key, source, now, probe) {
+export function guardsNow(node, project, key, source, now, probe) {
     const s = leadState(node, project, now, probe), m = effectiveMode(node, key);
     // A revoked or expired head keeps its epoch and id: its terminal state is part of the guard, so a revocation mid-cutover is a change.
     return { epoch: s.epoch, head: s.head ? `${s.head.id}${s.state === "revoked" || s.state === "expired" ? `:${s.state}` : ""}` : null, mode_id: m.id, mode_gen: m.gen, source_lease: leaseGen(node, source) };
 }
 /** A destination name as the plan will use it: this project's bare alias means its office slot. */
-function destOf(node, box, dest) { return dest === box.alias && !node.knownLocalName(dest) ? box.slot : dest; }
+export function destOf(node, box, dest) { return dest === box.alias && !node.knownLocalName(dest) ? box.slot : dest; }
 /** Everything that blocks `op` right now. Read-only; run at preview and again inside the commit transaction. */
 function boundaries(node, o) {
     const { key, box, op, source, dest } = o;
@@ -183,7 +183,7 @@ export function cutoverJournal(node, key) {
 }
 const writeJournal = (node, j, now) => { j.updated_at = now.toISOString(); node.store.set(journalKey(j.plan.id), JSON.stringify(j)); };
 /** Who may run `plan` now. Throws CUTOVER_AUTH / CUTOVER_MODE_DENIED; returns the authority to journal. */
-function authorize(node, plan, auth, now) {
+export function authorize(node, plan, auth, now) {
     const decision = modeDecision(effectiveMode(node, plan.key), plan.control);
     if (auth.kind === "owner") {
         if (!trustedOwners(node).some((k) => verifyData(k, canonical(plan), auth.sig)))

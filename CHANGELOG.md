@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fixed lead controls, receipt push and the new-lead context (T597, T588 S7; D040, ADR-100 2.7).**
+  - **One catalog.** `agentmbx lead control [list] --project <dir>` shows the same controls in strict, balanced and yolo: inbox acceptance (T595 close/reopen), response availability, auto-response, forward target and pile-up alerts. The mode changes only who approves (owner signature or the current lead) and how the owner hears of it; protected powers stay refused in yolo. `lead control <name> <value> --project <dir> --apply` applies a guarded plan, audited as `lead.control` with the actual actor.
+  - **Auto-response.** Off by default. When on and the project is not answering, one fixed metadata-only `status` per sender and episode: no LLM, no body or subject echo, never to a notice, bounce or another auto-response.
+  - **Receipt push.** `agentmbx receipts subscribe` opts in to one coalesced `status` per change set over the existing receipts, within the T596 budget, deduplicated per recipient, with the sub-agent label and the actual office reader. Metadata reads are `inspected` and administrative returns `returned`, never a read or an agent ACK.
+  - **New-lead context.** `agentmbx lead context --project <dir>` (pointer in `mbx_whoami` as `lead_context`) rebuilds in the ADR-100 2.7 order from a bounded `cleo resume` (or the command when cleo is missing or slow) and metadata-only mailbox history with replay cursors. Read-only: no ACK, nothing stored. Details: docs/POLICY.md.
+
 - **No-lead, stale-lead and backlog escalation with a visible project-lead signal (T596, T588 S6; D039, D040).**
   - **Queued, not read.** Mail to a project office (or `lead`) whose lead is offline, unknown or missing is stored and the sender is told at once: "queued durably: the lead X is offline since <time>", never that it was read or done. Only closed or retired destinations refuse.
   - **One escalation list.** 600 s metadata notice to the members, 1800 s ranked stale-lead replacement (T594) plus a guarded forward of the stale lead's unread project mail to the office, 3600 s blocked-recovery alert to the owner in every mode. Defaults live in one place; `lead mode set <mode> --ladder 600,1800,3600` signs a change, inherited by projects.

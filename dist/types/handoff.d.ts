@@ -90,6 +90,7 @@ export declare function handoffContext(node: MbxNode, name: string): {
         unacked: number;
         oldest_unacked_id: string;
         newest_unacked_id: string;
+        last_activity: string;
         needs_reply: boolean;
     }[];
     unread: number;

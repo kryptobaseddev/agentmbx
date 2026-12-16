@@ -116,14 +116,14 @@ export function handoffContext(node: MbxNode, name: string) {
   const threads = node.store.db.prepare(`SELECT m.thread thread, COUNT(*) unacked, MIN(m.id) oldest, MAX(m.id) newest, MAX(m.received_at) last,
       MAX(COALESCE(json_extract(m.envelope, '$.needs_reply'), 0)) needs_reply
     FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked' GROUP BY m.thread ORDER BY last DESC`)
-    .all(name) as { thread: string; unacked: number; oldest: string; newest: string; needs_reply: number }[];
+    .all(name) as { thread: string; unacked: number; oldest: string; newest: string; last: string; needs_reply: number }[];
   const head = node.store.db.prepare("SELECT subject, from_addr FROM messages WHERE id=?");
   return {
     open_threads: threads.length,
     threads: threads.slice(0, HANDOFF_CONTEXT_THREADS).map((t) => {
       const h = head.get(t.newest) as { subject: string; from_addr: string };
       return { thread: t.thread, subject: h.subject, from: h.from_addr, unacked: Number(t.unacked), oldest_unacked_id: t.oldest,
-        newest_unacked_id: t.newest, needs_reply: !!t.needs_reply };
+        newest_unacked_id: t.newest, last_activity: t.last, needs_reply: !!t.needs_reply };
     }),
     unread: node.unreadCount(name),
     missed: missedCount(node.store, name).missed,
