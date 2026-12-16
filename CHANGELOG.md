@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.67 (2026-12-15)
 
 - **Fixed lead controls, receipt push and the new-lead context (T597, T588 S7; D040, ADR-100 2.7).**
   - **One catalog.** `agentmbx lead control [list] --project <dir>` shows the same controls in strict, balanced and yolo: inbox acceptance (T595 close/reopen), response availability, auto-response, forward target and pile-up alerts. The mode changes only who approves (owner signature or the current lead) and how the owner hears of it; protected powers stay refused in yolo. `lead control <name> <value> --project <dir> --apply` applies a guarded plan, audited as `lead.control` with the actual actor.
