@@ -6,6 +6,8 @@ export declare const PRESENCE_PATH = "/v1/host/presence";
 export declare const PROJECT_IDS_FIELD = "project_ids";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */
 export declare const MAX_AGENTS_PER_POST = 50;
+/** cleo-nexus T197: at most 32 project ids per agent (an absent field means none). */
+export declare const MAX_PROJECT_IDS = 32;
 export declare const NOTE_MAX = 140;
 /** Timing: the doc's listener posts every 60 s with ttl 180, so one missed post does not flap an agent offline. */
 export declare const HEARTBEAT_MS = 60000;

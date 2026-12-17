@@ -31,7 +31,7 @@ const bodyOf = (agent: z.ZodTypeAny) => z.object({
 /** What is deployed today: unknown keys are 400. */
 const HostPresenceBody = bodyOf(z.object(agentShape).strict());
 /** What cleo-nexus will accept once it adds the field. */
-const WithProjectIds = bodyOf(z.object({ ...agentShape, [PROJECT_IDS_FIELD]: z.array(z.string()).max(64).optional() }).strict());
+const WithProjectIds = bodyOf(z.object({ ...agentShape, [PROJECT_IDS_FIELD]: z.array(z.string()).max(32).optional() }).strict());
 
 const ENROLMENT = "0190f5c2-7b1e-7a00-8000-000000000001";
 
@@ -106,6 +106,7 @@ test("link file: private, validated, removable; core export", async (t) => {
   assert.throws(() => writeNexusLink(node.home, "not-a-uuid", "https://api.cleocode.dev"), /enrolment/);
   assert.throws(() => writeNexusLink(node.home, ENROLMENT, "http://api.cleocode.dev"), /https/);
   assert.throws(() => writeNexusLink(node.home, ENROLMENT, "https://api.cleocode.dev/v1"), /origin only/);
+  assert.equal(writeNexusLink(node.home, ENROLMENT, "https://api.staging.cleocode.dev").api_url, "https://api.staging.cleocode.dev");
   writeNexusLink(node.home, ENROLMENT, "https://api.cleocode.dev/");
   assert.equal(statSync(join(node.home, NEXUS_LINK_FILE)).mode & 0o777, 0o600);
   assert.deepEqual({ ...readNexusLink(node.home)!, linked_at: "" }, { enrolment_id: ENROLMENT, api_url: "https://api.cleocode.dev", linked_at: "" });
@@ -151,6 +152,13 @@ test("every mailbox is posted with harness, status, note and project ids; the bo
   assert.equal(st.last_result, "ok");
   assert.equal(st.accepted, 4);
   assert.equal(nexusPresenceCheck(node).level, "ok");
+});
+
+test("project_ids are capped at 32 per agent (cleo-nexus T197)", async (t) => {
+  const node = home(t);
+  for (let i = 0; i < 40; i++) node.store.db.prepare("INSERT INTO identity_projects (name, project, project_key, first_seen, last_seen) VALUES ('claude-dev', ?, ?, 'x', 'x')").run("/work/p" + i, "proj" + String(i).padStart(4, "0"));
+  addMailbox(node, "claude-dev", { cli: "claude" });
+  assert.equal(presenceAgents(node)[0]!.project_ids.length, 32);
 });
 
 test("batches of 50", async (t) => {

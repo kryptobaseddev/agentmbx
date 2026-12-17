@@ -21,6 +21,8 @@ export const PRESENCE_PATH = "/v1/host/presence";
 export const PROJECT_IDS_FIELD = "project_ids";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */
 export const MAX_AGENTS_PER_POST = 50;
+/** cleo-nexus T197: at most 32 project ids per agent (an absent field means none). */
+export const MAX_PROJECT_IDS = 32;
 export const NOTE_MAX = 140;
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HARNESS_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -137,7 +139,7 @@ export function presenceAgents(node, nowMs = Date.now()) {
         const lease = leases.get(name);
         const status = !lease || lease.released_at != null ? "away" : nowMs - lease.heartbeat_at < LIVE_MS ? "online" : "idle";
         const harness = harnessOf(lease?.cli ?? a.cli), note = noteOf(a.role, a.description);
-        out.push({ name, ...(harness ? { harness } : {}), status, ...(note ? { note } : {}), ttl_seconds: TTL_SECONDS, project_ids: projects.get(name) ?? [] });
+        out.push({ name, ...(harness ? { harness } : {}), status, ...(note ? { note } : {}), ttl_seconds: TTL_SECONDS, project_ids: (projects.get(name) ?? []).slice(0, MAX_PROJECT_IDS) });
     }
     return out;
 }
