@@ -52,6 +52,10 @@ export declare function keychainOwnerStatus(home: string, helper?: string | null
 export declare function ownerSession(action: "start" | "end" | "status"): Promise<{
     until: string | null;
 }>;
+/** T831: owner autonomy. on prompts once; then every recognised owner request signs with no prompt until off. Never prompts for off or status. */
+export declare function ownerAutonomy(action: "on" | "off" | "status"): Promise<{
+    on: boolean;
+}>;
 export declare function createOwnerKey(home: string, passphrase: string): string;
 export declare function unlockOwnerKey(home: string, passphrase: string): KeyPair;
 /** Read a passphrase from the controlling terminal with echo off. Throws when there is no terminal
