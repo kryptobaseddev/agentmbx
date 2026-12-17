@@ -38,6 +38,8 @@ const BACKOFF_BASE_MS = 30_000, BACKOFF_MAX_MS = 30 * 60_000;
 export const PROJECT_IDS_RETRY_MS = 6 * 60 * 60_000;
 /** A lease heartbeat this recent means a live session (sync-daemon's LIVE_MS). */
 const LIVE_MS = 60_000;
+/** A released mailbox is still posted (as away) for this long; older ones, and never-held ones, are left out and age off Nexus by ttl. */
+export const RECENT_RELEASE_MS = 24 * 60 * 60_000;
 export const STATE_KEY = "nexus.presence.state";
 export const LINK_COMMAND = "cleo login (it enrols this host's key, then runs: agentmbx nexus link --enrolment <id> --api-url <url>)";
 const EMPTY_STATE = { last_attempt_at: null, last_ok_at: null, last_result: null, last_error: null, failures: 0, next_attempt_ms: 0, accepted: null, project_ids_rejected_at: null };
@@ -115,7 +117,7 @@ function noteOf(role, description) {
         return undefined;
     return text.length > NOTE_MAX ? text.slice(0, NOTE_MAX - 3).trimEnd() + "..." : text;
 }
-/** Every local mailbox as a presence entry: live lease = online, held but silent = idle, released or never held = away. */
+/** Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away. Never-held and long-released mailboxes are left out. */
 export function presenceAgents(node, nowMs = Date.now()) {
     const db = node.store.db;
     const ids = db.prepare(`SELECT name, role, description FROM identities WHERE ${notSlot("name")}`).all();
@@ -137,8 +139,10 @@ export function presenceAgents(node, nowMs = Date.now()) {
         if (!NAME_RE.test(name) || name === "cleo-rpc")
             continue; // Nexus lists the host's cleo-rpc mailbox itself
         const lease = leases.get(name);
-        const status = !lease || lease.released_at != null ? "away" : nowMs - lease.heartbeat_at < LIVE_MS ? "online" : "idle";
-        const harness = harnessOf(lease?.cli ?? a.cli), note = noteOf(a.role, a.description);
+        if (!lease || (lease.released_at != null && nowMs - lease.released_at > RECENT_RELEASE_MS))
+            continue;
+        const status = lease.released_at != null ? "away" : nowMs - lease.heartbeat_at < LIVE_MS ? "online" : "idle";
+        const harness = harnessOf(lease.cli ?? a.cli), note = noteOf(a.role, a.description);
         out.push({ name, ...(harness ? { harness } : {}), status, ...(note ? { note } : {}), ttl_seconds: TTL_SECONDS, project_ids: (projects.get(name) ?? []).slice(0, MAX_PROJECT_IDS) });
     }
     return out;

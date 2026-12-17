@@ -12,7 +12,7 @@ import { z } from "zod";
 import { keyPairFromPrivate } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
 import {
-  DEBOUNCE_MS, HEARTBEAT_MS, NEXUS_LINK_FILE, PROJECT_IDS_FIELD, hostRequestMessage, nexusPresenceCheck, postPresence, presenceAgents,
+  DEBOUNCE_MS, HEARTBEAT_MS, RECENT_RELEASE_MS, NEXUS_LINK_FILE, PROJECT_IDS_FIELD, hostRequestMessage, nexusPresenceCheck, postPresence, presenceAgents,
   presenceTick, newPresenceTimer, readNexusLink, readPresenceState, removeNexusLink, signHostRequest, writeNexusLink,
 } from "../src/nexus-presence.ts";
 
@@ -74,12 +74,12 @@ function home(t: { after: (fn: () => unknown) => void }) {
 }
 const hostPubOf = (node: MbxNode) => () => Buffer.from(node.key.publicKey, "base64").toString("base64url");
 
-function addMailbox(node: MbxNode, name: string, o: { cli?: string; live?: boolean; released?: boolean; project?: string; description?: string } = {}) {
+function addMailbox(node: MbxNode, name: string, o: { cli?: string; live?: boolean; released?: boolean; releasedAgoMs?: number; project?: string; description?: string } = {}) {
   const db = node.store.db, now = Date.now();
   db.prepare("INSERT INTO identities (name, role, description, registered_at, registered_by) VALUES (?, 'dev', ?, ?, NULL)").run(name, o.description ?? null, new Date().toISOString());
   if (o.cli) {
     db.prepare("INSERT INTO identity_leases (name, token, holder_pid, holder_start, key_fp, cli, session_id, claimed_at, heartbeat_at, idle_ttl, released_at, release_reason) VALUES (?, 't', 1, 's', 'fp', ?, 'sess', ?, ?, 60000, ?, NULL)")
-      .run(name, o.cli, now, o.live === false ? now - 600_000 : now, o.released ? now : null);
+      .run(name, o.cli, now - (o.releasedAgoMs ?? 0), o.live === false ? now - 600_000 : now - (o.releasedAgoMs ?? 0), o.released ? now - (o.releasedAgoMs ?? 0) : null);
   }
   if (o.project) db.prepare("INSERT INTO identity_projects (name, project, project_key, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)").run(name, "/work/" + o.project, o.project, new Date().toISOString(), new Date().toISOString());
 }
@@ -143,14 +143,13 @@ test("every mailbox is posted with harness, status, note and project ids; the bo
   assert.equal(await presenceTick(node, newPresenceTimer()), "posted");
   assert.equal(nexus.seen.length, 1);
   const byName = Object.fromEntries(nexus.seen[0]!.body.agents.map((a) => [a.name, a]));
-  assert.deepEqual(Object.keys(byName), ["claude-dev", "codex-dev", "kimi-old", "never-claimed"], "cleo-rpc is Nexus's own");
+  assert.deepEqual(Object.keys(byName), ["claude-dev", "codex-dev", "kimi-old"], "cleo-rpc is Nexus's own; never-held mailboxes are left out");
   assert.deepEqual(byName["claude-dev"], { name: "claude-dev", harness: "claude-code", status: "online", note: "dev: works on T827", ttl_seconds: 180, project_ids: ["019a1b2c3d4e"] });
   assert.equal(byName["codex-dev"]!.status, "idle");
   assert.equal(byName["kimi-old"]!.status, "away");
-  assert.equal(byName["never-claimed"]!.harness, undefined);
   const st = readPresenceState(node);
   assert.equal(st.last_result, "ok");
-  assert.equal(st.accepted, 4);
+  assert.equal(st.accepted, 3);
   assert.equal(nexusPresenceCheck(node).level, "ok");
 });
 
@@ -161,9 +160,20 @@ test("project_ids are capped at 32 per agent (cleo-nexus T197)", async (t) => {
   assert.equal(presenceAgents(node)[0]!.project_ids.length, 32);
 });
 
+test("only held mailboxes and those released within 24 h are posted", (t) => {
+  const node = home(t);
+  addMailbox(node, "held-live", { cli: "claude" });
+  addMailbox(node, "held-silent", { cli: "codex", live: false });
+  addMailbox(node, "released-recent", { cli: "kimi", released: true, releasedAgoMs: RECENT_RELEASE_MS - 60_000 });
+  addMailbox(node, "released-old", { cli: "kimi", released: true, releasedAgoMs: RECENT_RELEASE_MS + 60_000 });
+  addMailbox(node, "never-held");
+  assert.deepEqual(presenceAgents(node).map((a) => [a.name, a.status]),
+    [["held-live", "online"], ["held-silent", "idle"], ["released-recent", "away"]]);
+});
+
 test("batches of 50", async (t) => {
   const node = home(t), nexus = await fakeNexus(t, { hostPub: hostPubOf(node), acceptsProjectIds: true });
-  for (let i = 0; i < 120; i++) addMailbox(node, `agent-${String(i).padStart(3, "0")}`);
+  for (let i = 0; i < 120; i++) addMailbox(node, `agent-${String(i).padStart(3, "0")}`, { cli: "codex" });
   writeNexusLink(node.home, ENROLMENT, nexus.url);
   const r = await postPresence(node, readNexusLink(node.home)!, presenceAgents(node));
   assert.equal(r.ok, true);

@@ -17,6 +17,8 @@ export declare const DEBOUNCE_MS = 2000;
 export declare const CHECK_MS = 5000;
 /** A rejected project_ids field is left out for this long, then tried again (the deployed schema may catch up). */
 export declare const PROJECT_IDS_RETRY_MS: number;
+/** A released mailbox is still posted (as away) for this long; older ones, and never-held ones, are left out and age off Nexus by ttl. */
+export declare const RECENT_RELEASE_MS: number;
 export declare const STATE_KEY = "nexus.presence.state";
 export declare const LINK_COMMAND = "cleo login (it enrols this host's key, then runs: agentmbx nexus link --enrolment <id> --api-url <url>)";
 export interface NexusLink {
@@ -66,7 +68,7 @@ export declare function signHostRequest(key: KeyPair, r: {
 }): Record<string, string>;
 /** agentmbx cli names to Nexus harness names; anything that is not a known harness is left out. */
 export declare function harnessOf(cli: string | null | undefined): string | undefined;
-/** Every local mailbox as a presence entry: live lease = online, held but silent = idle, released or never held = away. */
+/** Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away. Never-held and long-released mailboxes are left out. */
 export declare function presenceAgents(node: MbxNode, nowMs?: number): PresenceAgent[];
 export declare function readPresenceState(node: MbxNode): PresenceState;
 /** nowMs is the scheduler clock (backoff, debounce, state); requests are always signed with the real clock. */
