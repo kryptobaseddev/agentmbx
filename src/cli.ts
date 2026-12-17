@@ -49,7 +49,7 @@ import { explainWake, formatWakeExplanation } from "./wake-explain.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
-import { installService, serviceLabel, uninstallService } from "./service.ts";
+import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
 import { dispatchWakes, hasWakeAuthority, humanPromptKey, inboxCommand, isHumanPrompt, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, isWakePrompt, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
@@ -2811,6 +2811,12 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
   console.log(`agents will run: ${shJoin(ctx.cmd)} mcp`);
 
   const wantDaemon = !only || only.includes("daemon");
+  // T832: npm updates the CLI but not AgentMBX.app (the Touch ID owner-key helper): install the matching signed release
+  // app. A sandbox HOME (tests) is never touched.
+  if (process.platform === "darwin" && !uninstall && wantDaemon && resolve(homedir()) === resolve(accountHome() ?? homedir())) {
+    if (!dryRun) console.log((await refreshAppBundle()).line);
+    else if (!appVersion(installedAppPath()) || appVersionWarning()) console.log(`app: would install ${APP_NAME} ${version()} from the signed release`);
+  }
   if (!uninstall && wantDaemon) {
     const home = defaultHome();
     if (!existsSync(join(home, "config.json"))) {
