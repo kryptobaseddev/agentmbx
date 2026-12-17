@@ -25,8 +25,8 @@ const agentShape = {
   note: z.string().max(140).regex(/^[^\p{Cc}]*$/u).optional(),
   ttl_seconds: z.number().int().min(30).max(3600).default(300),
 };
-const bodyOf = (agent: z.ZodTypeAny) => z.object({
-  agents: z.array(agent).max(50).refine((a) => new Set(a.map((x: { name: string }) => x.name)).size === a.length, "duplicate agent names"),
+const bodyOf = (agent: z.ZodType<{ name: string }>) => z.object({
+  agents: z.array(agent).max(50).refine((a) => new Set(a.map((x) => x.name)).size === a.length, "duplicate agent names"),
 }).strict();
 /** What is deployed today: unknown keys are 400. */
 const HostPresenceBody = bodyOf(z.object(agentShape).strict());
