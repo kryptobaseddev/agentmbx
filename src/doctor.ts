@@ -44,6 +44,7 @@ import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.ts";
 import { recentMcpStartupErrors } from "./logs.ts";
 import { connectorSkewChecks } from "./connector-skew.ts";
 import { peerDirectory } from "./peer-directory.ts";
+import { nexusPresenceCheck } from "./nexus-presence.ts";
 
 export type Level = "ok" | "fail" | "warn" | "info";
 /** `id` names the check family and never changes when the label wording does (doctor --json, agentmbx.doctor/v1).
@@ -1045,6 +1046,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       add({ id: "codex-notice-withdrawal", subject: String(pending.thread ?? pending.agent ?? "unknown") }, "warn", `codex: notice withdrawal unresolved (${retry.reason ?? "unknown"}) for ${pending.agent} thread ${pending.thread}, after ${retry.n ?? 0} attempt(s); automatic Codex wakes for it are held until it clears`,
         "the daemon retries with backoff; thread-missing usually means the thread's CODEX_HOME is not known to this host (T722)");
     }
+    { const c = nexusPresenceCheck(node); add(c.id, c.level, c.label, c.fix); } // T827
     const relay = process.env.MBX_RELAY_URL ?? (node.config as { relay?: string }).relay ?? null;
     if (relay) {
       // G13, T168: the client keys its enrolment by host key (v1) or by host key, relay key and epoch (v2). Only the flag

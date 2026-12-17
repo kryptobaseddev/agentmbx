@@ -5,6 +5,7 @@ import { type RecipientReceipt } from "./receipts.ts";
 import { type IdentityControlReceipt } from "./identity-control.ts";
 import { type RelayState } from "./relay-v2.ts";
 import { FLEET_SOURCE, type FleetRead, type FleetReadAgent, type FleetReadHost } from "./fleet.ts";
+import { nexusStatus as nexusStatusImpl } from "./nexus-presence.ts";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
@@ -186,6 +187,15 @@ export declare function status(node: MbxNode, sel?: Selection): CoreStatus;
  * `age_seconds` says how old the copy is; null until this host has synced at contract 4. A view, never authority.
  */
 export declare function fleet(node: MbxNode, now?: number): FleetRead | null;
+/**
+ * T827: link this host to a Cleo Nexus host enrolment (what `agentmbx nexus link` does; CLEO calls either after it enrols
+ * this host's Ed25519 key). Only the public enrolment id and the API origin are stored. nexusStatus also returns the
+ * host name and public keys CLEO enrols (ed25519_pub, x25519_pub, base64url).
+ */
+export declare function nexusLink(node: MbxNode, enrolmentId: string, apiUrl: string): NexusStatus;
+export declare function nexusUnlink(node: MbxNode): boolean;
+export declare function nexusStatus(node: MbxNode): NexusStatus;
+export type NexusStatus = ReturnType<typeof nexusStatusImpl>;
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export declare function openNode(opts?: {

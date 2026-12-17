@@ -44,6 +44,7 @@ import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.js";
 import { recentMcpStartupErrors } from "./logs.js";
 import { connectorSkewChecks } from "./connector-skew.js";
 import { peerDirectory } from "./peer-directory.js";
+import { nexusPresenceCheck } from "./nexus-presence.js";
 /** How long doctor waits for the store before it reports "store busy" instead (the normal wait is 5 s per statement). */
 export const DOCTOR_STORE_WAIT_MS = 1500;
 const BUSY_TEXT = /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i;
@@ -1253,6 +1254,10 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 continue; // the notice was withdrawn since
             add({ id: "codex-notice-withdrawal", subject: String(pending.thread ?? pending.agent ?? "unknown") }, "warn", `codex: notice withdrawal unresolved (${retry.reason ?? "unknown"}) for ${pending.agent} thread ${pending.thread}, after ${retry.n ?? 0} attempt(s); automatic Codex wakes for it are held until it clears`, "the daemon retries with backoff; thread-missing usually means the thread's CODEX_HOME is not known to this host (T722)");
         }
+        {
+            const c = nexusPresenceCheck(node);
+            add(c.id, c.level, c.label, c.fix);
+        } // T827
         const relay = process.env.MBX_RELAY_URL ?? node.config.relay ?? null;
         if (relay) {
             // G13, T168: the client keys its enrolment by host key (v1) or by host key, relay key and epoch (v2). Only the flag
