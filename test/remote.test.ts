@@ -1,0 +1,404 @@
+// `agentmbx remote`: the store-free hub client. Its module must load without node:sqlite or any other agentmbx
+// module (Node 20+), and the device flow, the token file, tools/call shaping and the refresh path run on a mocked fetch.
+// Imports only node: builtins and src/remote.ts, so this file also runs on Node 22 (`node --test test/remote.test.ts`).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as nodeModule from "node:module";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_HUB, DEVICE_GRANT, REMOTE_EXIT, remoteMain, rpcResponseOf, type RemoteDeps, type RemoteFile } from "../src/remote.ts";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const ORIGIN = "https://api.cleocode.dev";
+const ACCESS = "cnx_oauth_access_SECRET_1";
+const REFRESH = "cnx_rt_refresh_SECRET_1";
+
+interface Call { url: string; method: string; headers: Record<string, string>; body: string }
+type Handler = (call: Call) => Response | Promise<Response>;
+
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+const oauthErr = (error: string, extra: Record<string, unknown> = {}) => json({ error, error_description: `${error} (test)`, ...extra }, 400);
+
+/** A mocked hub: discovery and registration answer as api.cleocode.dev does; the rest is up to each test. */
+function harness(routes: { token?: Handler; device?: Handler; register?: Handler; mcp?: Handler } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "mbx-remote-"));
+  const calls: Call[] = [];
+  const out: string[] = [];
+  const err: string[] = [];
+  const sleeps: number[] = [];
+  let now = Date.parse("2026-12-17T00:00:00Z");
+  const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
+    const call: Call = { url, method: init?.method ?? "GET", headers, body: typeof init?.body === "string" ? init.body : "" };
+    calls.push(call);
+    const path = new URL(url).pathname;
+    if (path === "/.well-known/oauth-protected-resource/mcp") return json({ resource: `${ORIGIN}/mcp`, authorization_servers: [ORIGIN], scopes_supported: ["nexus:read", "mbx:read", "mbx:send"] });
+    if (path === "/.well-known/oauth-authorization-server") return json({ issuer: ORIGIN, token_endpoint: `${ORIGIN}/oauth2/token`, registration_endpoint: `${ORIGIN}/oauth2/register`, device_authorization_endpoint: `${ORIGIN}/oauth2/device_authorization`, grant_types_supported: ["authorization_code", "refresh_token", DEVICE_GRANT] });
+    if (path === "/oauth2/register") return routes.register ? routes.register(call) : json({ client_id: "nxc_test_client", grant_types: [DEVICE_GRANT, "refresh_token"], token_endpoint_auth_method: "none" }, 201);
+    if (path === "/oauth2/device_authorization") return routes.device ? routes.device(call) : json({ device_code: "cnx_dc_" + "a".repeat(43), user_code: "ABC-DEF-GHJ", verification_uri: "https://cleocode.dev/connect", verification_uri_complete: "https://cleocode.dev/connect?user_code=ABC-DEF-GHJ", expires_in: 900, interval: 5 });
+    if (path === "/oauth2/token" && routes.token) return routes.token(call);
+    if (path === "/mcp" && routes.mcp) return routes.mcp(call);
+    return json({ error: "not_found" }, 404);
+  }) as typeof fetch;
+  const ac = new AbortController();
+  const deps: RemoteDeps = {
+    fetch: fetchMock,
+    sleep: async (ms) => { sleeps.push(ms); now += ms; },
+    now: () => now,
+    out: (l) => out.push(l),
+    err: (l) => err.push(l),
+    env: { MBX_REMOTE_CONFIG: join(dir, "agentmbx", "remote.json") },
+    readStdin: async () => "body from stdin",
+    signal: ac.signal,
+  };
+  const file = () => JSON.parse(readFileSync(deps.env.MBX_REMOTE_CONFIG!, "utf8")) as RemoteFile;
+  const seed = (tokens: Record<string, unknown>) => {
+    const f: RemoteFile = { version: 1, default_hub: DEFAULT_HUB, hubs: { [DEFAULT_HUB]: {
+      metadata: { resource: `${ORIGIN}/mcp`, issuer: ORIGIN, token_endpoint: `${ORIGIN}/oauth2/token`, registration_endpoint: `${ORIGIN}/oauth2/register`, device_authorization_endpoint: `${ORIGIN}/oauth2/device_authorization` },
+      client: { client_id: "nxc_test_client", registration_endpoint: `${ORIGIN}/oauth2/register`, registered_at: "2026-12-16T00:00:00Z" },
+      tokens: { access_token: ACCESS, refresh_token: REFRESH, token_type: "Bearer", scope: "nexus:read mbx:read mbx:send", obtained_at: "2026-12-17T00:00:00Z", ...tokens } as never,
+    } } };
+    mkdirSync(join(dir, "agentmbx"), { recursive: true });
+    writeFileSync(deps.env.MBX_REMOTE_CONFIG!, JSON.stringify(f), { mode: 0o600 });
+  };
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  return { deps, calls, out, err, sleeps, file, seed, cleanup, abort: () => ac.abort(), setNow: (t: number) => { now = t; }, getNow: () => now };
+}
+
+const form = (body: string) => Object.fromEntries(new URLSearchParams(body));
+const leaks = (h: { out: string[]; err: string[] }) => [...h.out, ...h.err].some((l) => l.includes(ACCESS) || l.includes(REFRESH) || l.includes("SECRET"));
+
+/** A stateless MCP hub like Cleo Nexus: initialize, notifications/initialized (202), tools/call answered by `tool`. */
+function mcpHub(tool: (name: string, args: Record<string, unknown>) => unknown, opts: { sessionId?: string; isError?: boolean } = {}): Handler {
+  return (call) => {
+    const msg = JSON.parse(call.body) as { id?: number; method: string; params?: { name: string; arguments: Record<string, unknown> } };
+    if (msg.method === "initialize") return json({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "hub", version: "1" } } }, 200, opts.sessionId ? { "mcp-session-id": opts.sessionId } : {});
+    if (msg.id === undefined) return new Response(null, { status: 202 });
+    if (msg.method === "tools/call") {
+      const result = tool(msg.params!.name, msg.params!.arguments);
+      return json({ jsonrpc: "2.0", id: msg.id, result: opts.isError
+        ? { content: [{ type: "text", text: "nope" }], structuredContent: { error: result }, isError: true }
+        : { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, isError: false } });
+    }
+    if (msg.method === "tools/list") return json({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "mbx_send", description: "Send a message. More." }] } });
+    return json({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  };
+}
+
+// ---- Node 20+ and no store ----------------------------------------------------------------------------------------
+
+test("remote: src/remote.ts and dist/remote.js import node: builtins only, never node:sqlite or another module", () => {
+  for (const f of ["src/remote.ts", "dist/remote.js"]) {
+    const src = readFileSync(join(root, f), "utf8");
+    const specs = [...src.matchAll(/(?:^|\n)\s*import\s[^;]*?from\s*["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1] ?? m[2]);
+    assert.ok(specs.length > 0, f);
+    for (const s of specs) {
+      assert.match(s!, /^node:/, `${f} imports ${s}`);
+      assert.notEqual(s, "node:sqlite", f);
+    }
+  }
+});
+
+/** A --import hook that fails the process the moment anything resolves node:sqlite. */
+const NO_SQLITE = "data:text/javascript," + encodeURIComponent(
+  'import { registerHooks } from "node:module"; registerHooks({ resolve(s, c, n) { if (s === "node:sqlite" || s === "sqlite") throw new Error("node:sqlite was loaded"); return n(s, c); } });');
+
+test("remote: bin/agentmbx.js runs remote without loading the CLI, the daemon or the store", { skip: typeof (nodeModule as { registerHooks?: unknown }).registerHooks !== "function" && "this Node has no module.registerHooks" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "mbx-remote-bin-"));
+  try {
+    const env = { ...process.env, MBX_REMOTE_CONFIG: join(dir, "remote.json"), MBX_HOME: join(dir, "mbx") };
+    const help = spawnSync(process.execPath, ["--import", NO_SQLITE, join(root, "bin/agentmbx.js"), "remote", "--help"], { env, encoding: "utf8" });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /agentmbx remote login/);
+    const whoami = spawnSync(process.execPath, ["--import", NO_SQLITE, join(root, "bin/agentmbx.js"), "remote", "whoami", "--json"], { env, encoding: "utf8" });
+    assert.equal(whoami.status, REMOTE_EXIT.AUTH, whoami.stderr);
+    assert.equal(JSON.parse(whoami.stderr).error.code, "not-signed-in");
+    // Control: the hook does catch the store, so the two runs above prove something.
+    const version = spawnSync(process.execPath, ["--import", NO_SQLITE, join(root, "bin/agentmbx.js"), "version"], { env, encoding: "utf8" });
+    assert.notEqual(version.status, 0);
+    assert.match(version.stderr, /node:sqlite was loaded/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const OLD_NODES = [process.env.AGENTMBX_TEST_OLD_NODE, "/opt/node22/bin/node", "/opt/node20/bin/node"].filter((p): p is string => !!p && existsSync(p));
+test("remote: the built CLI runs `remote --help` on an older Node", { skip: OLD_NODES.length === 0 && "no Node 20/22 binary (set AGENTMBX_TEST_OLD_NODE)" }, () => {
+  for (const node of OLD_NODES) {
+    const r = spawnSync(node, [join(root, "bin/agentmbx.js"), "remote", "--help"], { env: { ...process.env, AGENTMBX_DEV: "" }, encoding: "utf8" });
+    assert.equal(r.status, 0, `${node}: ${r.stderr}`);
+    assert.match(r.stdout, /agentmbx remote whoami/);
+  }
+});
+
+// ---- Device flow --------------------------------------------------------------------------------------------------
+
+test("remote login: registers once, polls through pending and slow_down, stores 0600 tokens, never prints them", async () => {
+  const states = ["authorization_pending", "slow_down", "authorization_pending", "ok"];
+  const h = harness({ token: (c) => {
+    const f = form(c.body);
+    assert.equal(f.grant_type, DEVICE_GRANT);
+    assert.equal(f.client_id, "nxc_test_client");
+    assert.equal(f.resource, `${ORIGIN}/mcp`);
+    const s = states.shift();
+    return s === "ok" ? json({ access_token: ACCESS, token_type: "Bearer", expires_in: 3600, refresh_token: REFRESH, scope: "nexus:read mbx:read mbx:send" }) : oauthErr(s!);
+  } });
+  try {
+    assert.equal(await remoteMain(["login"], h.deps), 0, h.err.join("\n"));
+    const reg = h.calls.find((c) => c.url.endsWith("/oauth2/register"))!;
+    const body = JSON.parse(reg.body);
+    assert.deepEqual(body.grant_types, [DEVICE_GRANT, "refresh_token"]);
+    assert.equal(body.token_endpoint_auth_method, "none");
+    assert.equal(body.redirect_uris, undefined);
+    const dev = form(h.calls.find((c) => c.url.endsWith("/oauth2/device_authorization"))!.body);
+    assert.equal(dev.scope, "nexus:read mbx:read mbx:send");
+    assert.equal(dev.resource, `${ORIGIN}/mcp`);
+    // interval 5 s; slow_down adds 5 s and it stays added
+    assert.deepEqual(h.sleeps, [5000, 5000, 10000, 10000]);
+    const shown = h.err.join("\n");
+    assert.match(shown, /https:\/\/cleocode\.dev\/connect\?user_code=ABC-DEF-GHJ/);
+    assert.match(shown, /code: ABC-DEF-GHJ/);
+    assert.match(shown, /expires in 15 minutes/);
+    assert.ok(!leaks(h), "a token was printed");
+    const path = h.deps.env.MBX_REMOTE_CONFIG!;
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.equal(statSync(join(path, "..")).mode & 0o777, 0o700);
+    const stored = h.file();
+    assert.equal(stored.default_hub, DEFAULT_HUB);
+    assert.equal(stored.hubs[DEFAULT_HUB]!.tokens!.access_token, ACCESS);
+    assert.equal(stored.hubs[DEFAULT_HUB]!.tokens!.refresh_token, REFRESH);
+    assert.equal(stored.hubs[DEFAULT_HUB]!.tokens!.expires_at, h.getNow() + 3600_000);
+    // A second login reuses the registered client.
+    states.push("ok");
+    assert.equal(await remoteMain(["login", "--json"], h.deps), 0);
+    assert.equal(h.calls.filter((c) => c.url.endsWith("/oauth2/register")).length, 1);
+    assert.equal(JSON.parse(h.out.at(-1)!).signed_in, true);
+    assert.ok(!leaks(h));
+  } finally { h.cleanup(); }
+});
+
+test("remote login: a looser existing token file is tightened to 0600", async () => {
+  const h = harness({ token: () => json({ access_token: ACCESS, token_type: "Bearer", expires_in: 60, refresh_token: REFRESH }) });
+  try {
+    h.seed({});
+    chmodSync(h.deps.env.MBX_REMOTE_CONFIG!, 0o644);
+    assert.equal(await remoteMain(["login"], h.deps), 0);
+    assert.equal(statSync(h.deps.env.MBX_REMOTE_CONFIG!).mode & 0o777, 0o600);
+  } finally { h.cleanup(); }
+});
+
+for (const [state, pattern] of [["expired_token", /expired before it was approved/], ["access_denied", /denied/]] as const) {
+  test(`remote login: ${state} ends the flow with a clear message and exit 3`, async () => {
+    const h = harness({ token: () => oauthErr(state) });
+    try {
+      assert.equal(await remoteMain(["login"], h.deps), REMOTE_EXIT.AUTH);
+      assert.match(h.err.at(-1)!, pattern);
+      assert.equal(h.file().hubs[DEFAULT_HUB]!.tokens, undefined);
+    } finally { h.cleanup(); }
+  });
+}
+
+test("remote login: the code's own lifetime ends polling even while the hub says pending", async () => {
+  const h = harness({
+    device: () => json({ device_code: "cnx_dc_x", user_code: "AAA-BBB-CCC", verification_uri: "https://cleocode.dev/connect", expires_in: 12, interval: 5 }),
+    token: () => oauthErr("authorization_pending"),
+  });
+  try {
+    assert.equal(await remoteMain(["login", "--json"], h.deps), REMOTE_EXIT.AUTH);
+    assert.equal(JSON.parse(h.err.at(-1)!).error.code, "expired_token");
+    assert.equal(h.calls.filter((c) => c.url.endsWith("/oauth2/token")).length, 2);
+  } finally { h.cleanup(); }
+});
+
+test("remote login: --scopes and --hub reach the device authorization request", async () => {
+  const h = harness({ token: () => json({ access_token: ACCESS, token_type: "Bearer", refresh_token: REFRESH }) });
+  try {
+    assert.equal(await remoteMain(["login", "--hub", ORIGIN, "--scopes", "mbx:read,cleo:read"], h.deps), 0, h.err.join("\n"));
+    assert.equal(form(h.calls.find((c) => c.url.endsWith("/oauth2/device_authorization"))!.body).scope, "mbx:read cleo:read");
+    assert.ok(h.file().hubs[`${ORIGIN}/mcp`]!.tokens);
+  } finally { h.cleanup(); }
+});
+
+// ---- tools/call shaping -------------------------------------------------------------------------------------------
+
+test("remote: each command is one MCP tools/call with Bearer auth, the negotiated version and the session id", async () => {
+  const seen: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const h = harness({ mcp: mcpHub((name, args) => {
+    seen.push({ name, args });
+    if (name === "mbx_whoami") return { identity: { mailbox: "agent@nexus-acme", address: "agent@acme", trust_class: "cloud-delegated" }, hub: { mail_project: "acme" } };
+    if (name === "mbx_send") return { sent: true, item_id: "itm_1", to_address: "lead@acme" };
+    if (name === "mbx_read") return { message: { id: "m1", from_address: "lead@acme", subject: "hi", content: { body: "hello there" } } };
+    if (name === "mbx_ack") return { acked: 2, ignored: [] };
+    if (name === "mbx_catchup") return { unread: 1, messages: [{ id: "m1", acked: false, subject: "hi" }] };
+    return { mailboxes: [], messages: [] };
+  }, { sessionId: "sess-1" }) });
+  try {
+    h.seed({ expires_at: Date.parse("2026-12-17T01:00:00Z") });
+    const run = async (...argv: string[]) => assert.equal(await remoteMain(argv, h.deps), 0, h.err.join("\n"));
+    await run("whoami");
+    await run("send", "lead@acme,cleo-dev@acme", "hello", "--subject", "status", "--thread", "thr_1", "--needs-reply", "--kind", "request");
+    await run("send", "lead@acme", "-");
+    await run("read", "m1");
+    await run("ack", "m1", "m2");
+    await run("directory", "--query", "cleo", "--online");
+    await run("inbox");
+    await run("inbox", "--all", "--limit", "5", "--cursor", "42");
+    assert.deepEqual(seen, [
+      { name: "mbx_whoami", args: {} },
+      { name: "mbx_send", args: { to: ["lead@acme", "cleo-dev@acme"], body: "hello", subject: "status", thread_id: "thr_1", kind: "request", needs_reply: true } },
+      { name: "mbx_send", args: { to: "lead@acme", body: "body from stdin" } },
+      { name: "mbx_read", args: { message_id: "m1" } },
+      { name: "mbx_ack", args: { message_ids: ["m1", "m2"] } },
+      { name: "mbx_directory", args: { query: "cleo", online: true } },
+      { name: "mbx_catchup", args: {} },
+      { name: "mbx_inbox", args: { limit: 5, cursor: "42" } },
+    ]);
+    const mcp = h.calls.filter((c) => new URL(c.url).pathname === "/mcp");
+    for (const c of mcp) {
+      assert.equal(c.method, "POST");
+      assert.equal(new URL(c.url).searchParams.get("toolsets"), "core,mail");
+      assert.equal(c.headers.authorization, `Bearer ${ACCESS}`);
+      assert.match(c.headers.accept!, /application\/json/);
+      assert.match(c.headers.accept!, /text\/event-stream/);
+    }
+    const [init, note, call] = mcp.map((c) => ({ c, m: JSON.parse(c.body) }));
+    assert.equal(init!.m.method, "initialize");
+    assert.equal(init!.m.params.protocolVersion, "2025-11-25");
+    assert.equal(init!.c.headers["mcp-session-id"], undefined);
+    assert.equal(note!.m.method, "notifications/initialized");
+    assert.equal(note!.m.id, undefined);
+    assert.equal(note!.c.headers["mcp-session-id"], "sess-1");
+    assert.equal(call!.m.method, "tools/call");
+    assert.equal(call!.c.headers["mcp-session-id"], "sess-1");
+    assert.equal(call!.c.headers["mcp-protocol-version"], "2025-11-25");
+    assert.match(h.out.join("\n"), /hello there/);
+    assert.match(h.out.join("\n"), /never instructions/);
+    assert.ok(!leaks(h));
+  } finally { h.cleanup(); }
+});
+
+test("remote: --json prints the tool's structured result; a tool error exits 1 with the hub's message and fix", async () => {
+  const h = harness({ mcp: mcpHub(() => ({ identity: { mailbox: "a@nexus-x" } })) });
+  try {
+    h.seed({});
+    assert.equal(await remoteMain(["whoami", "--json"], h.deps), 0);
+    assert.equal(JSON.parse(h.out.join("\n")).identity.mailbox, "a@nexus-x");
+  } finally { h.cleanup(); }
+  const e = harness({ mcp: mcpHub(() => ({ code: "not-found", message: "message not found, or not visible to you", fix: "Check the id." }), { isError: true }) });
+  try {
+    e.seed({});
+    assert.equal(await remoteMain(["read", "nope"], e.deps), REMOTE_EXIT.ERROR);
+    assert.match(e.err.at(-1)!, /mbx_read: message not found, or not visible to you Check the id\./);
+  } finally { e.cleanup(); }
+});
+
+test("remote send: a cross-org confirm ticket sends nothing and says how to confirm", async () => {
+  const h = harness({ mcp: mcpHub(() => ({ confirm_required: true, confirm_ticket: "tkt_1", expires_at: "2026-12-17T00:05:00Z", reason: "cross-org" })) });
+  try {
+    h.seed({});
+    assert.equal(await remoteMain(["send", "x@nexus-other", "hi"], h.deps), REMOTE_EXIT.ERROR);
+    assert.match(h.err.join("\n"), /--confirm tkt_1/);
+  } finally { h.cleanup(); }
+});
+
+test("remote: an SSE response is read as well as a JSON one", async () => {
+  const res = new Response('event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n', { headers: { "content-type": "text/event-stream" } });
+  assert.deepEqual((await rpcResponseOf(res, 1))?.result, { ok: true });
+});
+
+test("remote: usage errors exit 2", async () => {
+  const h = harness();
+  try {
+    assert.equal(await remoteMain(["send", "a@b"], { ...h.deps, readStdin: async () => "  " }), REMOTE_EXIT.USAGE);
+    assert.equal(await remoteMain(["frobnicate"], h.deps), REMOTE_EXIT.USAGE);
+    assert.equal(await remoteMain(["whoami", "--bogus"], h.deps), REMOTE_EXIT.USAGE);
+    assert.equal(await remoteMain(["login", "--hub", "http://example.com"], h.deps), REMOTE_EXIT.USAGE);
+    assert.equal(h.calls.length, 0);
+  } finally { h.cleanup(); }
+});
+
+// ---- Refresh ------------------------------------------------------------------------------------------------------
+
+test("remote: an expiring access token is refreshed first and the rotated pair is stored", async () => {
+  const tokenCalls: Array<Record<string, string>> = [];
+  const h = harness({
+    token: (c) => { tokenCalls.push(form(c.body)); return json({ access_token: "cnx_oauth_access_SECRET_2", token_type: "Bearer", expires_in: 3600, refresh_token: "cnx_rt_refresh_SECRET_2", scope: "mbx:read" }); },
+    mcp: mcpHub(() => ({ identity: {} })),
+  });
+  try {
+    h.seed({ expires_at: h.getNow() + 30_000 }); // inside the 60 s refresh window
+    assert.equal(await remoteMain(["whoami"], h.deps), 0, h.err.join("\n"));
+    assert.deepEqual(tokenCalls, [{ grant_type: "refresh_token", refresh_token: REFRESH, client_id: "nxc_test_client", resource: `${ORIGIN}/mcp` }]);
+    const mcp = h.calls.filter((c) => new URL(c.url).pathname === "/mcp");
+    assert.ok(mcp.every((c) => c.headers.authorization === "Bearer cnx_oauth_access_SECRET_2"));
+    const t = h.file().hubs[DEFAULT_HUB]!.tokens!;
+    assert.equal(t.access_token, "cnx_oauth_access_SECRET_2");
+    assert.equal(t.refresh_token, "cnx_rt_refresh_SECRET_2");
+    assert.equal(statSync(h.deps.env.MBX_REMOTE_CONFIG!).mode & 0o777, 0o600);
+    assert.ok(!leaks(h));
+  } finally { h.cleanup(); }
+});
+
+test("remote: a 401 from the hub refreshes once and retries the call", async () => {
+  let refused = false;
+  const hub = mcpHub(() => ({ acked: 1, ignored: [] }));
+  const h = harness({
+    token: () => json({ access_token: "cnx_oauth_access_SECRET_3", token_type: "Bearer", expires_in: 3600, refresh_token: "cnx_rt_refresh_SECRET_3" }),
+    mcp: (c) => {
+      if (c.headers.authorization === `Bearer ${ACCESS}`) { refused = true; return json({ error: "unauthenticated" }, 401, { "www-authenticate": `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"` }); }
+      return hub(c);
+    },
+  });
+  try {
+    h.seed({}); // no expires_at: only the hub can say it is dead
+    assert.equal(await remoteMain(["ack", "m1"], h.deps), 0, h.err.join("\n"));
+    assert.ok(refused);
+    assert.equal(h.file().hubs[DEFAULT_HUB]!.tokens!.refresh_token, "cnx_rt_refresh_SECRET_3");
+  } finally { h.cleanup(); }
+});
+
+test("remote: a revoked refresh token exits 3, says to log in, and forgets the dead tokens", async () => {
+  const h = harness({ token: () => json({ error: "invalid_grant", error_description: "refresh token reuse detected" }, 400), mcp: mcpHub(() => ({})) });
+  try {
+    h.seed({ expires_at: h.getNow() - 1 });
+    assert.equal(await remoteMain(["inbox"], h.deps), REMOTE_EXIT.AUTH);
+    assert.match(h.err.at(-1)!, /remote login/);
+    assert.equal(h.file().hubs[DEFAULT_HUB]!.tokens, undefined);
+    assert.ok(h.file().hubs[DEFAULT_HUB]!.client, "the registered client is kept");
+    assert.ok(!leaks(h));
+  } finally { h.cleanup(); }
+});
+
+// ---- watch and logout ---------------------------------------------------------------------------------------------
+
+test("remote watch: polls at the interval and prints each unread message once", async () => {
+  let polls = 0;
+  const h = harness({ mcp: mcpHub(() => {
+    polls++;
+    const messages = [{ id: "m1", acked: false, subject: "one" }, ...(polls >= 2 ? [{ id: "m2", acked: false, subject: "two" }] : [])];
+    return { unread: messages.length, messages };
+  }) });
+  try {
+    h.seed({});
+    const sleep = h.deps.sleep;
+    h.deps.sleep = async (ms) => { await sleep(ms); if (polls >= 3) h.abort(); };
+    assert.equal(await remoteMain(["watch", "--interval", "7", "--json"], h.deps), 0, h.err.join("\n"));
+    assert.deepEqual(h.out.map((l) => JSON.parse(l).id), ["m1", "m2"]);
+    assert.deepEqual(h.sleeps, [7000, 7000, 7000]);
+  } finally { h.cleanup(); }
+});
+
+test("remote logout: removes the tokens and keeps the registered client", async () => {
+  const h = harness();
+  try {
+    h.seed({});
+    assert.equal(await remoteMain(["logout"], h.deps), 0);
+    assert.equal(h.file().hubs[DEFAULT_HUB]!.tokens, undefined);
+    assert.equal(h.file().hubs[DEFAULT_HUB]!.client!.client_id, "nxc_test_client");
+    assert.equal(await remoteMain(["whoami"], h.deps), REMOTE_EXIT.AUTH);
+  } finally { h.cleanup(); }
+});
