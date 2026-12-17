@@ -17,6 +17,9 @@ import {
   ownerPublicKey, ownerSignCanonical, runAuthHelper,
 } from "../src/owner.ts";
 import { ownerStep } from "../src/setup.ts";
+import { makeLeadGrants } from "../src/lead-grants.ts";
+import { makeLead } from "../src/lead-record.ts";
+import { GLOBAL_SCOPE, leadModeSummary, makeLeadMode } from "../src/lead-seat.ts";
 
 const tmp = (p = "mbx-owner-") => mkdtempSync(join(tmpdir(), p));
 const CRYPTO = fileURLToPath(new URL("../src/crypto.ts", import.meta.url));
@@ -356,6 +359,34 @@ test("real helper: lead, lead revocation and identity forward prompts (T208, T20
   assert.equal(summary(canonical({ ...forward, to: "x‮evil" })).code, 5);
 });
 
+test("T826 real helper: lead-mode and lead-grants records from makeLeadMode/makeLeadGrants have prompts, malformed ones are refused", { skip }, () => {
+  const ownerPub = generateKeyPair().publicKey, now = new Date(iat), project = "/Users/k/projects/agentmbx";
+  const mode = (o: Partial<Parameters<typeof makeLeadMode>[0]>) => makeLeadMode({ mode: "balanced", scope: GLOBAL_SCOPE, gen: 1, ownerPub, now, ...o });
+  assert.equal(ok(mode({})), "Set the AgentMBX lead autonomy mode to balanced for every project without its own setting (generation 1).");
+  assert.equal(ok(mode({ mode: "strict", scope: project, gen: 3 })), `Set the lead autonomy mode of project ${project} to strict (generation 3).`);
+  assert.equal(ok(mode({ mode: "inherit", scope: project, gen: 4 })), `Remove the lead autonomy override of project ${project}; it inherits the global mode again (generation 4).`);
+  const yolo = mode({ mode: "yolo", order: ["claude", "role:lead"], ladder: { notice_s: 600, reassign_s: 1800, owner_s: 3600 } });
+  assert.equal(ok(yolo), "!!! YOLO LEAD MODE !!! Project leads will be appointed, replaced and given mail without asking you; you only see the audit.\n"
+    + leadModeSummary(yolo));
+  assert.match(leadModeSummary(yolo), /Succession prefers claude, role:lead, in that order\. Escalation: notice at 600 s, reassign at 1800 s, owner at 3600 s\.$/);
+  for (const r of [mode({}), mode({ mode: "strict", scope: project }), mode({ mode: "inherit", scope: project })]) assert.equal(ok(r), leadModeSummary(r));
+  const m = mode({});
+  for (const bad of [{ ...m, mode: "inherit" }, { ...m, mode: "chaos" }, { ...m, gen: 0 }, { ...m, scope: "/a\nSet strict" }, { ...m, extra: 1 },
+    { ...m, ladder: { notice_s: 1800, reassign_s: 600, owner_s: 3600 } }, { ...m, order: ["Bad Name"] }, { ...mode({ mode: "inherit", scope: project }), order: ["claude"] }]) {
+    assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
+  }
+
+  const lead = makeLead({ project, agent: "agentmbx-lead", host: "macbook", ownerPub, now });
+  const grants = (classes: string[], agents: string[]) => makeLeadGrants({ lead, classes, agents, ownerPub, ttlMs: 24 * 3_600_000, now });
+  const named = grants(["read", "edit"], ["agentmbx-dev", "drum"]);
+  assert.equal(ok(named), `Let agentmbx-dev, drum, as members of the lead's project inspect, verify and test and make reversible changes inside the project on that lead's requests, while the lead of lead record ${lead.id} is live and not tainted by outside content, until ${hours(24)}. It ends with that record or with a policy kill switch.`);
+  assert.match(ok(grants(["outward-reversible"], ["*"])), /^Let ANY persona that is a member of the lead's project .* push a non-default branch and open a draft PR with automatic approval, /);
+  for (const bad of [{ ...named, classes: ["read", "outward"] }, { ...named, classes: ["permissions"] }, { ...named, agents: ["*", "drum"] }, { ...named, agents: ["drum", "drum"] },
+    { ...named, lead: "01J‮0000000000" }, { ...named, exp: hours(721) }, { ...named, exp: iat }, { ...named, owner_fp: undefined }]) {
+    assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
+  }
+});
+
 // ---- T760 owner session ------------------------------------------------------------------------------------------
 test("T760 real helper: only routine payloads may sign under an owner session", { skip }, () => {
   const routine = (payload: unknown) => {
@@ -369,7 +400,7 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 1, type: "policy", level: "collaborate", classes: ["read", "outward"], iat, exp: hours(1) }), "prompt", "outward always asks");
   assert.equal(routine({ v: 1, type: "policy", level: "yolo", classes: ["read"], iat, exp: hours(1) }), "prompt", "YOLO always asks");
   assert.equal(routine({ v: 1, type: "policy", level: "collaborate", classes: ["permissions"], iat, exp: hours(1) }), "prompt");
-  for (const type of ["device", "member", "revocation", "identity-takeover"]) assert.equal(routine({ v: 1, type }), "prompt", type);
+  for (const type of ["device", "member", "revocation", "identity-takeover", "lead-mode", "lead-grants"]) assert.equal(routine({ v: 1, type }), "prompt", type);
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
 });
 
