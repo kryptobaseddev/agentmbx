@@ -172,16 +172,17 @@ test("TBD-SEND a write transaction held past MBX_SLOW_TX_MS is logged with its p
     process.env.MBX_SLOW_TX_MS = "off";
     store.tx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80); store.set("a", "1"); });
     assert.equal(existsSync(join(home, "slow-tx.log")), false, "off disables the log");
-    process.env.MBX_SLOW_TX_MS = "50";
+    // T829: a wide margin, so a slow runner's ordinary write (ubuntu-24.04-arm took >50 ms) never crosses the threshold.
+    process.env.MBX_SLOW_TX_MS = "400";
     store.tx(() => { store.set("b", "1"); }); // fast: not logged
-    store.readTx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80); }); // read snapshots hold no write lock
-    store.tx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120); store.set("c", "1"); });
+    store.readTx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); }); // read snapshots hold no write lock
+    store.tx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); store.set("c", "1"); });
   } finally { process.stderr.write = write; }
   const lines = readFileSync(join(home, "slow-tx.log"), "utf8").trim().split("\n");
   assert.equal(lines.length, 1);
   const detail = JSON.parse(lines[0].slice(lines[0].indexOf(" ") + 1)) as { pid: number; held_ms: number; command: string };
   assert.equal(detail.pid, process.pid);
-  assert.ok(detail.held_ms >= 100, "held " + detail.held_ms + " ms");
+  assert.ok(detail.held_ms >= 480, "held " + detail.held_ms + " ms");
   assert.equal(stderr.filter((l) => l.includes("[mbx] slow write transaction")).length, 1);
 });
 
