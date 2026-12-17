@@ -20,6 +20,7 @@ import { relayState } from "./relay-v2.js";
 import { FLEET_SOURCE, fleetRead } from "./fleet.js";
 import { fingerprint } from "./crypto.js";
 import { version } from "./version.js";
+import { nexusStatus as nexusStatusImpl, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export { FLEET_SOURCE };
 // task/v1 task-coordination helpers (pure; also exported from agentmbx/relay).
@@ -343,6 +344,14 @@ function statusImpl(node, sel) {
  * `age_seconds` says how old the copy is; null until this host has synced at contract 4. A view, never authority.
  */
 export function fleet(node, now = Date.now()) { return guard(() => fleetRead((k) => node.store.get(k), now)); }
+/**
+ * T827: link this host to a Cleo Nexus host enrolment (what `agentmbx nexus link` does; CLEO calls either after it enrols
+ * this host's Ed25519 key). Only the public enrolment id and the API origin are stored. nexusStatus also returns the
+ * host name and public keys CLEO enrols (ed25519_pub, x25519_pub, base64url).
+ */
+export function nexusLink(node, enrolmentId, apiUrl) { return guard(() => { writeNexusLink(node.home, enrolmentId, apiUrl); return nexusStatusImpl(node); }); }
+export function nexusUnlink(node) { return guard(() => removeNexusLink(node)); }
+export function nexusStatus(node) { return guard(() => nexusStatusImpl(node)); }
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export function openNode(opts = {}) { return guard(() => openNodeImpl(opts)); }

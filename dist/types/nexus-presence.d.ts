@@ -1,0 +1,125 @@
+import { type KeyPair } from "./crypto.ts";
+import type { MbxNode } from "./node.ts";
+export declare const NEXUS_LINK_FILE = "nexus.json";
+export declare const PRESENCE_PATH = "/v1/host/presence";
+/** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
+export declare const PROJECT_IDS_FIELD = "project_ids";
+/** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */
+export declare const MAX_AGENTS_PER_POST = 50;
+export declare const NOTE_MAX = 140;
+/** Timing: the doc's listener posts every 60 s with ttl 180, so one missed post does not flap an agent offline. */
+export declare const HEARTBEAT_MS = 60000;
+export declare const TTL_SECONDS = 180;
+/** A change is posted once it has held this long (and the daemon checks every CHECK_MS). */
+export declare const DEBOUNCE_MS = 2000;
+export declare const CHECK_MS = 5000;
+/** A rejected project_ids field is left out for this long, then tried again (the deployed schema may catch up). */
+export declare const PROJECT_IDS_RETRY_MS: number;
+export declare const STATE_KEY = "nexus.presence.state";
+export declare const LINK_COMMAND = "cleo login (it enrols this host's key, then runs: agentmbx nexus link --enrolment <id> --api-url <url>)";
+export interface NexusLink {
+    enrolment_id: string;
+    api_url: string;
+    linked_at: string;
+}
+export type PresenceStatus = "online" | "busy" | "idle" | "away";
+export interface PresenceAgent {
+    name: string;
+    harness?: string;
+    status: PresenceStatus;
+    note?: string;
+    ttl_seconds: number;
+    project_ids: string[];
+}
+export interface PresenceState {
+    last_attempt_at: string | null;
+    last_ok_at: string | null;
+    last_result: "ok" | "error" | null;
+    last_error: string | null;
+    failures: number;
+    next_attempt_ms: number;
+    accepted: number | null;
+    project_ids_rejected_at: string | null;
+}
+/** The API origin, https only (plain http for a loopback test server). Throws with the reason. */
+export declare function parseApiUrl(url: string): string;
+export declare function readNexusLink(home: string): NexusLink | null;
+export declare function writeNexusLink(home: string, enrolmentId: string, apiUrl: string, now?: Date): NexusLink;
+/** Remove the link (and the post state). True when there was one. */
+export declare function removeNexusLink(node: MbxNode): boolean;
+/** The canonical message a host signs (docs/ops/host-enrolments.md "Host request signature"), UTF-8. */
+export declare function hostRequestMessage(m: {
+    method: string;
+    target: string;
+    timestamp: string;
+    nonce: string;
+}): string;
+/** The four X-Nexus-Host-* headers for one request, signed with the host key. The nonce is single use. */
+export declare function signHostRequest(key: KeyPair, r: {
+    enrolmentId: string;
+    method: string;
+    target: string;
+    nowMs: number;
+    nonce?: string;
+}): Record<string, string>;
+/** agentmbx cli names to Nexus harness names; anything that is not a known harness is left out. */
+export declare function harnessOf(cli: string | null | undefined): string | undefined;
+/** Every local mailbox as a presence entry: live lease = online, held but silent = idle, released or never held = away. */
+export declare function presenceAgents(node: MbxNode, nowMs?: number): PresenceAgent[];
+export declare function readPresenceState(node: MbxNode): PresenceState;
+/** nowMs is the scheduler clock (backoff, debounce, state); requests are always signed with the real clock. */
+export interface PostDeps {
+    fetch?: typeof fetch;
+    nowMs?: number;
+    timeoutMs?: number;
+}
+export interface PostOutcome {
+    ok: boolean;
+    posts: number;
+    accepted: number;
+    error?: string;
+    projectIdsDropped: boolean;
+}
+/** A 400 that names the project ids field: the deployed schema refuses unknown keys. */
+export declare const rejectsProjectIds: (status: number, text: string) => boolean;
+/** Post the agents to Nexus in batches of 50 (an empty list is one heartbeat). Never throws. */
+export declare function postPresence(node: MbxNode, link: NexusLink, agents: PresenceAgent[], deps?: PostDeps): Promise<PostOutcome>;
+/** The scheduler's memory between ticks (in process: a restart posts at once). */
+export interface PresenceTimer {
+    digest: string | null;
+    changedAt: number;
+    lastPostMs: number;
+    busy: boolean;
+}
+export declare const newPresenceTimer: () => PresenceTimer;
+/**
+ * One scheduler pass. Unlinked: returns "unlinked" before any network call. Otherwise posts when the mailbox set changed
+ * and has held for DEBOUNCE_MS, or when the heartbeat is due, unless a failure backoff is still running.
+ */
+export declare function presenceTick(node: MbxNode, timer: PresenceTimer, deps?: PostDeps): Promise<"unlinked" | "skipped" | "posted" | "failed">;
+/** The daemon's presence timer (unref'd). Nothing it does can throw into the daemon or delay mail. */
+export declare function armNexusPresence(node: MbxNode, deps?: PostDeps): void;
+/** What `nexus status` and doctor show. Public keys only: what CLEO enrols. */
+export declare function nexusStatus(node: MbxNode): {
+    linked: boolean;
+    enrolment_id: string | null;
+    api_url: string | null;
+    linked_at: string | null;
+    host_name: string;
+    ed25519_pub: string;
+    x25519_pub: string;
+    last_attempt_at: string | null;
+    last_ok_at: string | null;
+    last_result: "error" | "ok" | null;
+    last_error: string | null;
+    failures: number;
+    accepted: number | null;
+    project_ids_rejected_at: string | null;
+};
+/** doctor's nexus-presence line. */
+export declare function nexusPresenceCheck(node: MbxNode): {
+    id: "nexus-presence";
+    level: "ok" | "info" | "warn";
+    label: string;
+    fix?: string;
+};
