@@ -46,12 +46,16 @@ else if (cmd === "check") { if (process.env.FAKE_AUTH_MODE === "nogui") { consol
 else if (cmd === "init") { if (key) process.exit(4); const k = generateKeyPair(); writeFileSync(keyFile, JSON.stringify(k)); console.log(k.publicKey); }
 else if (cmd === "sign") {
   if (!key) process.exit(3);
-  if (process.env.FAKE_AUTH_MODE === "cancel") { console.error("agentmbx-auth: not approved (Canceled by user.)"); process.exit(6); }
+  if (existsSync(dir + "/autonomy") && readFileSync(dir + "/autonomy", "utf8") === "on") console.error("agentmbx-auth: signed under owner autonomy (no prompt)");
+  else if (process.env.FAKE_AUTH_MODE === "cancel") { console.error("agentmbx-auth: not approved (Canceled by user.)"); process.exit(6); }
   const priv = process.env.FAKE_AUTH_MODE === "wrongkey" ? generateKeyPair().privateKey : key.privateKey;
   console.log(signData(priv, readFileSync(file)));
 } else if (cmd === "session-status") console.log(existsSync(dir + "/session") ? readFileSync(dir + "/session", "utf8") : "none");
 else if (cmd === "session-start") { writeFileSync(dir + "/session", "1893456000"); console.log("1893456000"); }
 else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSync(dir + "/session", "none"); console.log("ended"); }
+else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
+else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
+else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
 else process.exit(2);
 `);
   chmodSync(path, 0o755);
@@ -402,6 +406,36 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 1, type: "policy", level: "collaborate", classes: ["permissions"], iat, exp: hours(1) }), "prompt");
   for (const type of ["device", "member", "revocation", "identity-takeover", "lead-mode", "lead-grants"]) assert.equal(routine({ v: 1, type }), "prompt", type);
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
+});
+
+test("T831: owner autonomy on/status/off go through the Keychain helper, signing reports it, and each action is audited", async () => {
+  const fake = fakeHelper(), h = tmp();
+  await createKeychainOwner(h, fake.path);
+  const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path };
+  assert.match((await cli(env, ["owner", "autonomy", "status"])).out, /owner autonomy off/);
+  assert.deepEqual(JSON.parse((await cli(env, ["owner", "autonomy", "on", "--json"])).out), { action: "on", on: true });
+  assert.match((await cli(env, ["owner", "autonomy", "status"])).out, /owner autonomy ON/);
+  const signed = await cli({ ...env, FAKE_AUTH_MODE: "cancel" }, ["lead", "mode", "set", "yolo"]);
+  assert.equal(signed.code, 0, signed.err);
+  assert.match(signed.err, /signed under owner autonomy/, "a signature made under autonomy is reported, and no approval was needed");
+  assert.match((await cli(env, ["owner", "autonomy", "off"])).out, /owner autonomy off/);
+  assert.notEqual((await cli({ ...env, FAKE_AUTH_MODE: "cancel" }, ["lead", "mode", "set", "strict"])).code, 0, "after off, a refused approval signs nothing");
+  assert.notEqual((await cli(env, ["owner", "autonomy", "maybe"])).code, 0);
+  const n = new MbxNode(h);
+  try {
+    const events = (n.store.db.prepare("SELECT event FROM audit WHERE event LIKE 'owner.autonomy_%' ORDER BY rowid").all() as { event: string }[]).map((r) => r.event);
+    assert.deepEqual(events, ["owner.autonomy_status", "owner.autonomy_on", "owner.autonomy_status", "owner.autonomy_off"]);
+  } finally { n.close(); }
+});
+
+test("T831 real helper: autonomy commands exist and take no arguments; still refuses unknown payloads", { skip }, () => {
+  for (const c of ["autonomy-start", "autonomy-end", "autonomy-status"]) {
+    const r = spawnSync(REAL!, [c, "extra"], { encoding: "utf8" });
+    assert.equal(r.status, 2, `${c}: ${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`usage: agentmbx-auth ${c}`));
+  }
+  assert.match(spawnSync(REAL!, ["bogus"], { encoding: "utf8" }).stderr, /autonomy-start \| autonomy-end \| autonomy-status/);
+  assert.equal(summary(canonical({ v: 1, type: "no-such-type" })).code, 5);
 });
 
 test("T760: owner session start/status/end go through the Keychain helper and are audited", async () => {

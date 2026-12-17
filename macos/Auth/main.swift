@@ -13,12 +13,20 @@
 //   agentmbx-auth session-end       end the owner session now (no prompt)
 //   agentmbx-auth session-status    print the session's expiry (epoch seconds) or "none" (no prompt)
 //   agentmbx-auth routine <file>    print "routine" or "prompt": whether a live session covers this payload (no prompt)
+//   agentmbx-auth autonomy-start    prompt once, then EVERY recognised request signs without a prompt until ended (T831)
+//   agentmbx-auth autonomy-end      end owner autonomy now (no prompt)
+//   agentmbx-auth autonomy-status   print "on" or "off" (no prompt)
 //
 // Owner session (T760, owner decision 2026-10-28): after one approval, ROUTINE requests (identity forward, project lead
 // record or revocation, a read/edit policy, a session clearance) sign without a prompt until it expires. Everything else
 // (YOLO, permissions or outward policies, revocations, devices, members, takeovers, unknown types) always prompts. The
 // session record is a second Keychain item whose content is signed by the owner key itself, so a record another
 // process wrote cannot open a session: an unreadable, unsigned or expired record is simply no session.
+//
+// Owner autonomy (T831, owner decision 2026-12-17: "fully autonomous, no owner gate"): after one approval, every
+// payload summarize() accepts signs with no prompt, on headless sessions too, until autonomy-end. Like the session, the
+// record is a Keychain item signed by the owner key, so no other process can switch it on. Malformed or unknown payloads
+// are still refused, and delete still prompts.
 //
 // The Keychain item (generic password, service "com.agentmbx.owner", account "owner") is created by this binary, so its
 // access list trusts only this binary: any other process that asks for it gets a Keychain dialog. The public key is kept
@@ -36,6 +44,7 @@ let service = "com.agentmbx.owner"
 let account = "owner"
 let sessionService = "com.agentmbx.owner-session"
 let sessionSeconds: Double = 8 * 3600
+let autonomyService = "com.agentmbx.owner-autonomy"
 
 enum Code: Int32 { case ok = 0, error = 1, usage = 2, noKey = 3, exists = 4, refused = 5, cancelled = 6, keychain = 7, wrongKey = 8, noGUI = 9 }
 
@@ -456,6 +465,25 @@ func startSession(_ key: Curve25519.Signing.PrivateKey) -> Int? {
   return SecItemAdd(add as CFDictionary, nil) == errSecSuccess ? exp : nil
 }
 
+// ---- owner autonomy (T831) --------------------------------------------------------------------------------------
+func autonomyQuery() -> [String: Any] {
+  [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: autonomyService, kSecAttrAccount as String: account]
+}
+func autonomyMessage(_ pub: Data) -> Data { "agentmbx-owner-autonomy/v1:\(pub.base64EncodedString())".data(using: .utf8)! }
+
+/** True only for an autonomy record signed by this owner key: missing, unreadable or unsigned is off. */
+func autonomyOn(_ pub: Data) -> Bool {
+  var q = autonomyQuery()
+  q[kSecReturnData as String] = true
+  q[kSecMatchLimit as String] = kSecMatchLimitOne
+  var out: CFTypeRef?
+  guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let raw = out as? Data,
+    let o = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+    let sigB64 = o["sig"] as? String, let sig = Data(base64Encoded: sigB64),
+    let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pub) else { return false }
+  return key.isValidSignature(sig, for: autonomyMessage(pub))
+}
+
 func isoSeconds(_ t: Int) -> String { ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double(t))) }
 
 // ---- commands ---------------------------------------------------------------------------------------------------
@@ -508,7 +536,9 @@ case "sign":
     die("refused: the payload names owner key \(clean(claimed, 40)), but this Keychain holds \(fingerprint(pub))", .wrongKey)
   }
   let routine = isRoutine(obj)
-  if routine, let exp = liveSession(pub) {
+  if autonomyOn(pub) {
+    FileHandle.standardError.write("agentmbx-auth: signed under owner autonomy (no prompt)\n".data(using: .utf8)!)
+  } else if routine, let exp = liveSession(pub) {
     // stderr line the CLI audits; stdout stays the bare signature
     FileHandle.standardError.write("agentmbx-auth: signed under the owner session (until \(isoSeconds(exp)))\n".data(using: .utf8)!)
   } else {
@@ -517,7 +547,7 @@ case "sign":
   let key = privateKey()
   guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
   guard let sig = try? key.signature(for: data) else { die("signing failed", .error) }
-  if routine, liveSession(pub) == nil, let exp = startSession(key) {
+  if routine, !autonomyOn(pub), liveSession(pub) == nil, let exp = startSession(key) {
     FileHandle.standardError.write("agentmbx-auth: owner session started (until \(isoSeconds(exp)))\n".data(using: .utf8)!)
   }
   print(sig.base64EncodedString())
@@ -547,6 +577,34 @@ case "session-status":
   guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
   print(liveSession(pub).map(String.init) ?? "none")
 
+case "autonomy-start":
+  guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-start", .usage) }
+  guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
+  approve("!!! FULL AUTONOMY !!! Agents on this Mac sign EVERY AgentMBX owner request (YOLO and outward policies, devices, members, revocations, takeovers, lead mode) with no further prompt, until you run: agentmbx owner autonomy off")
+  let key = privateKey()
+  guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
+  guard let sig = try? key.signature(for: autonomyMessage(pub)),
+    let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "sig": sig.base64EncodedString()]) else { die("signing failed", .error) }
+  SecItemDelete(autonomyQuery() as CFDictionary)
+  var add = autonomyQuery()
+  add[kSecValueData as String] = data
+  add[kSecAttrLabel as String] = "AgentMBX owner autonomy"
+  add[kSecAttrComment as String] = "Every AgentMBX owner request signs without a prompt while this exists. Delete it (agentmbx owner autonomy off) to end it."
+  let st = SecItemAdd(add as CFDictionary, nil)
+  guard st == errSecSuccess else { keychainDie(st) }
+  print("on")
+
+case "autonomy-end":
+  guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-end", .usage) }
+  let st = SecItemDelete(autonomyQuery() as CFDictionary)
+  guard st == errSecSuccess || st == errSecItemNotFound else { keychainDie(st) }
+  print("off")
+
+case "autonomy-status":
+  guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-status", .usage) }
+  guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
+  print(autonomyOn(pub) ? "on" : "off")
+
 case "delete":
   guard argv.count == 1 else { die("usage: agentmbx-auth delete", .usage) }
   guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
@@ -562,5 +620,5 @@ case "selftest":
   print("{\"pub\":\"\(key.publicKey.rawRepresentation.base64EncodedString())\",\"sig\":\"\(sig.base64EncodedString())\"}")
 
 default:
-  die("usage: agentmbx-auth pubkey | init | sign <file> | summary <file> | check | delete | session-start | session-end | session-status", .usage)
+  die("usage: agentmbx-auth pubkey | init | sign <file> | summary <file> | check | delete | session-start | session-end | session-status | autonomy-start | autonomy-end | autonomy-status", .usage)
 }

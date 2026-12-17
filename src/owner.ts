@@ -152,6 +152,15 @@ export async function ownerSession(action: "start" | "end" | "status"): Promise<
   return { until: /^\d+$/.test(out) ? new Date(Number(out) * 1000).toISOString() : null };
 }
 
+/** T831: owner autonomy. on prompts once; then every recognised owner request signs with no prompt until off. Never prompts for off or status. */
+export async function ownerAutonomy(action: "on" | "off" | "status"): Promise<{ on: boolean }> {
+  const helper = authHelperPath();
+  if (!helper) throw new Error("owner autonomy needs AgentMBX.app's agentmbx-auth helper (macOS Keychain owner key)");
+  const r = await runAuthHelper(helper, [`autonomy-${action === "on" ? "start" : action === "off" ? "end" : "status"}`]);
+  if (r.code !== 0) throw helperError(`owner autonomy ${action} failed`, r);
+  return { on: r.stdout.trim() === "on" };
+}
+
 // ---- file backend -----------------------------------------------------------------------------------------------
 export function createOwnerKey(home: string, passphrase: string): string {
   if (ownerInfo(home)) throw new Error("owner key already exists");
