@@ -26,6 +26,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ENVELOPE_VERSION } from "./envelope.js";
 import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.js";
+import { appVersionWarning } from "./service.js";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.js";
 import { currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
 import { mailboxLiveness } from "./receipts.js";
@@ -1178,6 +1179,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             const st = await keychainOwnerStatus(node.home);
             add("owner-key", st.ok ? "ok" : "fail", `owner key ${fingerprint(owner.public_key)} (macOS Keychain, Touch ID)${st.ok ? "" : `: ${st.detail}`}`, st.ok ? undefined : "reinstall AgentMBX.app (agentmbx daemon install); if the Keychain key is gone, move owner.json aside and run agentmbx owner init");
         }
+        const stale = appVersionWarning();
+        if (stale)
+            add("app-version", "warn", stale, "agentmbx setup", ["agentmbx", "setup"]);
         // T104: mail that relay depth kept from waking its mailbox
         for (const a of node.agents().filter((x) => x.host === node.host)) {
             try {
