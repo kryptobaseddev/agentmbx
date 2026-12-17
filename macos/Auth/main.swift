@@ -108,6 +108,11 @@ func clean(_ s: String, _ max: Int = 80) -> String {
 }
 
 func str(_ v: Any?) -> String? { (v as? String).map { clean($0) } }
+/** An integer JSON number, never a boolean (canonical() has already refused fractions). */
+func int(_ v: Any?) -> Int? {
+  guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+  return n.intValue
+}
 /** Security-bearing values (names, hosts, paths) are never shortened: the human must see exactly what is granted. */
 func strs(_ v: Any?) -> [String] {
   if let s = v as? String { return [clean(s, Int.max)] }
@@ -275,6 +280,55 @@ func summarizeRaw(_ o: [String: Any]) throws -> String {
     guard [from, to, host, hostKey].allSatisfy({ !$0.isEmpty && clean($0, Int.max) == $0 }) else { throw Refusal(reason: "identity forward contains ambiguous display text") }
     let date = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: expiry / 1000))
     return "Forward \(unread) unread message(s) from \(from)@\(host) to \(to)@\(host) (host key \(hostKey)); \(from) routes to \(to) from now on. Approval expires \(date)."
+  }
+  if type == "lead-mode" { // src/lead-seat.ts makeLeadMode, leadModeSummary (T594-T596)
+    let base: Set<String> = ["v", "type", "id", "mode", "scope", "gen", "iat", "owner_fp"], keys = Set(o.keys)
+    guard keys.isSuperset(of: base), keys.subtracting(base).isSubset(of: ["order", "ladder"]), int(o["v"]) == 1,
+      let id = o["id"] as? String, (10...40).contains(id.count), let mode = o["mode"] as? String, ["strict", "balanced", "yolo", "inherit"].contains(mode),
+      let scope = o["scope"] as? String, (1...1024).contains(scope.count), let gen = int(o["gen"]), gen >= 1,
+      parseDate(o["iat"] as? String) != nil, let owner = o["owner_fp"] as? String, (4...64).contains(owner.count)
+    else { throw Refusal(reason: "incomplete lead mode record") }
+    guard [id, scope, owner].allSatisfy({ clean($0, Int.max) == $0 }) else { throw Refusal(reason: "lead mode record contains ambiguous display text") }
+    let global = scope == "*"
+    if mode == "inherit" && (global || keys.count != base.count) { throw Refusal(reason: "only a project lead mode can inherit, and an inherit record carries no order or escalation list") }
+    var note = ""
+    if keys.contains("order") {
+      guard let order = o["order"] as? [String], (1...16).contains(order.count),
+        order.allSatisfy({ $0.range(of: "^(role:)?[a-z0-9][a-z0-9._-]{0,39}$", options: .regularExpression) != nil })
+      else { throw Refusal(reason: "invalid lead succession order") }
+      note += " Succession prefers \(order.joined(separator: ", ")), in that order."
+    }
+    if keys.contains("ladder") {
+      guard let l = o["ladder"] as? [String: Any], Set(l.keys) == Set(["notice_s", "reassign_s", "owner_s"]),
+        let notice = int(l["notice_s"]), let reassign = int(l["reassign_s"]), let ownerS = int(l["owner_s"]),
+        [notice, reassign, ownerS].allSatisfy({ (60...7 * 86_400).contains($0) }), notice < reassign, reassign < ownerS
+      else { throw Refusal(reason: "invalid lead escalation list") }
+      note += " Escalation: notice at \(notice) s, reassign at \(reassign) s, owner at \(ownerS) s."
+    }
+    let text = global ? "Set the AgentMBX lead autonomy mode to \(mode) for every project without its own setting (generation \(gen))."
+      : mode == "inherit" ? "Remove the lead autonomy override of project \(scope); it inherits the global mode again (generation \(gen))."
+      : "Set the lead autonomy mode of project \(scope) to \(mode) (generation \(gen))."
+    let warn = mode == "yolo" ? "!!! YOLO LEAD MODE !!! Project leads will be appointed, replaced and given mail without asking you; you only see the audit.\n" : ""
+    return warn + text + note
+  }
+  if type == "lead-grants" { // src/lead-grants.ts makeLeadGrants, leadGrantsSummary (T597)
+    guard Set(o.keys) == Set(["v", "type", "id", "lead", "classes", "agents", "iat", "exp", "owner_fp"]), int(o["v"]) == 1,
+      let id = o["id"] as? String, (10...40).contains(id.count), let lead = o["lead"] as? String, (10...40).contains(lead.count),
+      let owner = o["owner_fp"] as? String, (4...64).contains(owner.count),
+      let classes = o["classes"] as? [String], (1...8).contains(classes.count),
+      let agents = o["agents"] as? [String], (1...50).contains(agents.count),
+      let issued = parseDate(o["iat"] as? String), let exp = o["exp"] as? String, let expires = parseDate(exp),
+      expires > issued, expires.timeIntervalSince(issued) <= 720 * 3600
+    else { throw Refusal(reason: "incomplete lead grants") }
+    guard [id, lead, owner].allSatisfy({ clean($0, Int.max) == $0 }) else { throw Refusal(reason: "lead grants contain ambiguous display text") }
+    let acts: [String: String] = ["outward-reversible": "push a non-default branch and open a draft PR", "read": "inspect, verify and test", "edit": "make reversible changes inside the project"]
+    guard classes.allSatisfy({ acts[$0] != nil }), Set(classes).count == classes.count else { throw Refusal(reason: "lead grants delegate only read, edit and outward-reversible, each once") }
+    guard Set(agents).count == agents.count, agents == ["*"] || agents.allSatisfy({ $0.range(of: "^[a-z0-9][a-z0-9-]{1,39}$", options: .regularExpression) != nil })
+    else { throw Refusal(reason: "lead grants name \"*\" alone or mailbox names, each once") }
+    let who = agents == ["*"] ? "ANY persona that is a member of the lead's project (a session becomes a member by registering itself with mbx_identity)"
+      : "\(agents.joined(separator: ", ")), as members of the lead's project"
+    let how = classes == ["outward-reversible"] ? "with automatic approval" : "on that lead's requests"
+    return "Let \(who) \(classes.map { acts[$0]! }.joined(separator: " and ")) \(how), while the lead of lead record \(lead) is live and not tainted by outside content, until \(exp). It ends with that record or with a policy kill switch."
   }
   if type != nil { throw Refusal(reason: "unknown record type \(clean(type!, 40))") }
   // owner grant (src/envelope.ts Grant without sig)

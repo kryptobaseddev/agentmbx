@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.5.70 (unreleased)
+## 0.5.70 (2026-12-16)
 
+- **Keychain owners can sign lead modes and lead grants (T826).** `agentmbx lead mode set <mode>` and lead grants failed on a macOS Keychain owner with "refused: unknown record type lead-mode": the Touch ID helper (`agentmbx-auth`) had no prompt for `lead-mode` or `lead-grants` records. It now shows each exactly: the global mode, a project mode or a project returning to the global mode, with the succession order and escalation list when signed; a YOLO lead mode opens with a warning line. Lead grants name the classes (only read, edit and outward-reversible), the members or ANY member, the lead record id and the expiry. Both are strictly validated (anything malformed or with ambiguous text is refused) and neither signs under an owner session: they always prompt. Tests now feed `makeLeadMode` and `makeLeadGrants` output to the real helper.
 - **Native Codex hook enrollment supports Codex 0.178.0 (T821).** `agentmbx codex-hooks inspect` and `enroll` accept Codex 0.172.0 and 0.178.0, reviewed against the openai/codex source: both use the same `<hooks.json path>:<event>:<group>:<handler>` key and the same `sha256:` declaration hash, and 0.178.0's new `onFailure`/`includeWorkspaceRoots` hook fields are left out of the hash at their defaults, so hooks already trusted under 0.172.0 stay trusted. The manifest records the Codex version it was reviewed on, so a review from one version cannot enroll on another. Any other version is still refused, and `agentmbx doctor` now reports it (`codex-hooks-version`) with the fix: approve the hooks in Codex's own review prompt or upgrade agentmbx.
 
 ## 0.5.69 (2026-12-16)
