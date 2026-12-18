@@ -1,0 +1,4062 @@
+{
+ "surfaces": {
+  "cli:ack": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:940-954 acks ids, --all or --thread under the caller's lease (withCliIdentity) with a busy-retry store open (cli.ts:786); the CLI fallback for mbx_ack.",
+   "tests": [
+    "cli-ergonomics.test.ts",
+    "cli-lease.test.ts"
+   ]
+  },
+  "cli:agent-key init": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1003-1009 calls agentKeyInit (relay-lease.ts) to create a remote agent's 0600 Ed25519 key for H2 relay enrolment; nothing else creates it.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
+  },
+  "cli:agent-lease renew": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1010-1028 calls renewLease and audits relay_lease.renewed; manual counterpart of the daemon's renewDueLeases (cli.ts:1326). Only 'agent-lease show' is run by relay-leases.test.ts; renewLease is unit-tested there, the CLI path is not.",
+   "tests": []
+  },
+  "cli:agents": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1076-1083 prints the local directory with agentDirectoryStates liveness (T699, same answer as mbx_agents). Listed tests only mention the word 'agents' as a field name; none runs the command.",
+   "tests": []
+  },
+  "cli:audit": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1444-1451 reads audit rows (peer_action, yolo_allow, policy.*, owner.*, principal.*) since --since; the only CLI view of the owner audit log. No listed test runs it (they mock store.audit or use 'audit' as a notify value).",
+   "tests": []
+  },
+  "cli:claude": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "launchClaude (cli.ts:315-323) spawns claude with claudeChannelArgs (--dangerously-load-development-channels server:mbx) so idle sessions wake; claude-launcher.test.ts spawns 'agentmbx claude' with a stub. Most of the 130 listed tests only mention the word claude.",
+   "tests": [
+    "claude-launcher.test.ts"
+   ]
+  },
+  "cli:codex-hooks enroll": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:422-437 parses its own args and calls codexHooks({manifest, sha256}) in codex-hook-trust.ts, exit 1 unless verified with no concurrent drift. codex-hook-trust.test.ts calls codexHooks directly; no test runs the CLI wrapper or its exit-code mapping.",
+   "tests": []
+  },
+  "cli:codex-hooks inspect": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:428-429 prints codexHooks({inspect:true}), the redacted manifest enroll needs. Covered only at module level (codex-hook-trust.test.ts calls codexHooks directly).",
+   "tests": []
+  },
+  "cli:daemon": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1302-1383 is the long-running host process: HTTP server, 2 s tick (outbox, receipts, wakes, relay), MCP relay (T836), sync, presence, housekeeping. startup-logs.test.ts spawns 'agentmbx daemon'.",
+   "tests": [
+    "startup-logs.test.ts"
+   ]
+  },
+  "cli:daemon install": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1303 calls installService (launchd/systemd user service); also reached from setup (cli.ts:2844). setup-daemon.test.ts asserts install is NOT run (canary); doctor-json.test.ts only names the fix command. No test installs a service.",
+   "tests": []
+  },
+  "cli:diagnostics": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:531-554 builds diagnosticSnapshot + observeDiagnosticDaemon for one mailbox, read-only, with recovery guidance; distinct from doctor (host-wide).",
+   "tests": [
+    "cli-diagnostics.test.ts"
+   ]
+  },
+  "cli:discover": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1216-1228 browses mDNS for 3 s and labels each host paired/pending/KEY MISMATCH against pinned keys; only LAN discovery view. No test runs it.",
+   "tests": []
+  },
+  "cli:doctor": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:482-524: checklist via doctor(), --processes (processChecks), --json (agentmbx.doctor/v1, exit 0/2/1), --fix (retirePhantoms).",
+   "tests": [
+    "doctor-json.test.ts",
+    "doctor-processes.test.ts"
+   ]
+  },
+  "cli:doctor wake": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:483-494 explainWake/formatWakeExplanation: read-only reason a sender would or would not wake a recipient; policy wake output points to it (cli.ts:2026).",
+   "tests": [
+    "wake-policy.test.ts"
+   ]
+  },
+  "cli:fleet": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1084-1095 prints fleetRead (cloud contract-4 fleet view, T791). fleet.test.ts tests fleetRead/applyFleet directly; no test runs the CLI.",
+   "tests": []
+  },
+  "cli:hook permission": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook() cli.ts:2133-2137 calls decidePermission with permissionLookup (owner policy + lead grants), fail-closed; installed by setup for claude/codex/kimi.",
+   "tests": [
+    "permission.test.ts"
+   ]
+  },
+  "cli:hook post-tool": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook() post-tool branch surfaces unread mail between tool calls (cli.ts ~2270-2375); setup installs it.",
+   "tests": [
+    "spawn-budget.test.ts"
+   ]
+  },
+  "cli:hook prompt": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook() prompt branch adds the unread notice and resume notices to the next turn (cli.ts ~2310-2375); installed for every harness.",
+   "tests": [
+    "cli-send-busy.test.ts"
+   ]
+  },
+  "cli:hook session-end": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook() session-end (cli.ts ~2145) releases the exact Claude session on exit while keeping /clear and /resume bindings.",
+   "tests": [
+    "hooks.test.ts"
+   ]
+  },
+  "cli:hook session-start": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook() session-start binds the running session, self-heals the skill (cli.ts:2141) and emits SessionStart guidance.",
+   "tests": [
+    "codex-hooks.test.ts"
+   ]
+  },
+  "cli:host rotate": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1163-1171 node.rotateKeys then announceRotations to peers. key-rotation.test.ts covers rotateKeys/announceRotations as functions; no test runs the CLI.",
+   "tests": []
+  },
+  "cli:identity bindings": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:609-620 staleProjectBindings/removeStaleProjectBindings (T515), dry run by default.",
+   "tests": [
+    "project-membership.test.ts"
+   ]
+  },
+  "cli:identity claim": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:656-683 submitIdentityControl + receipt polling for a provider session; CLI counterpart of mbx_identity claim.",
+   "tests": [
+    "identity-control.test.ts",
+    "control-republish.test.ts",
+    "identity-status.test.ts"
+   ]
+  },
+  "cli:identity export": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:684 -> identityBackup export (cli.ts:1467-1478): passphrase-sealed host keys/config/peers for machine replacement.",
+   "tests": [
+    "retention.test.ts"
+   ]
+  },
+  "cli:identity forward": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:621-650: leadForward under the caller's lead lease (T495), else buildForward + owner signature + applyForward.",
+   "tests": [
+    "identity-forward-project-cli.test.ts"
+   ]
+  },
+  "cli:identity import": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:684 -> identityBackup import (cli.ts:1480-1484) restores the bundle, backing up an existing identity with --force.",
+   "tests": [
+    "retention.test.ts"
+   ]
+  },
+  "cli:identity list": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:582-590 listIdentityStatus: role, holder, claimable and unread per local identity. Overlaps 'agents' only partly (agents lists remote hosts too, no claimability).",
+   "tests": [
+    "identity-status.test.ts"
+   ]
+  },
+  "cli:identity migrate-basename": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:557-574 readBasenameMigrationPlan preview; --apply migrateBasename under the project-lead lease.",
+   "tests": [
+    "identity-basename-migration.test.ts",
+    "identity-forward-project-cli.test.ts"
+   ]
+  },
+  "cli:identity prune": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:591-608 pruneCandidates/applyPrune (T209/T495) retires unheld generated mailboxes, forwarding unread to the project mailbox. Unit-tested in identity-cleanup.test.ts and identity-forward-project.test.ts; no test runs the CLI.",
+   "tests": []
+  },
+  "cli:identity release": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:656-683 release branch of submitIdentityControl for a --cli/--session pair.",
+   "tests": [
+    "identity-control.test.ts",
+    "control-republish.test.ts"
+   ]
+  },
+  "cli:identity result": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:651-655 resolveIdentityControlReceipt; the only way to settle a pending (exit 75) claim/release/takeover.",
+   "tests": [
+    "identity-control.test.ts",
+    "identity-expiry.test.ts"
+   ]
+  },
+  "cli:identity takeover": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:656-683 with buildIdentityTakeover + owner signature before submitIdentityControl.",
+   "tests": [
+    "identity-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "control-republish.test.ts"
+   ]
+  },
+  "cli:import-v2": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "importV2 (cli.ts:2769-2798) imports a MAILBOX/v2 archive as unsigned legacy messages for the leased caller; one-off migration tool, still reachable and tested.",
+   "tests": [
+    "import-v2.test.ts"
+   ]
+  },
+  "cli:inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:921-931 (leased) and cli.ts:903-909 (--owner-grant, ownerGrantInbox); CLI fallback for mbx_inbox.",
+   "tests": [
+    "cli-ergonomics.test.ts",
+    "cli-lease.test.ts",
+    "owner-inbox-read.test.ts"
+   ]
+  },
+  "cli:init": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "cli.ts:525-530 creates the host identity (MbxNode with --host/--port/--bind) and prints it; setup already does the same when config.json is missing (cli.ts:2830-2835) but takes only --host. Merge: give setup --port/--bind and keep init as an alias. None of the 11 listed tests runs it (they run git init).",
+   "tests": []
+  },
+  "cli:join": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1205-1215 resolveJoinAddr (mDNS or host:port) + pairJoin with the token from 'pair'. pair.test.ts tests the join protocol in-process; no test runs the CLI.",
+   "tests": []
+  },
+  "cli:lead context": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1650-1669 leadContext + cleoResume (T597 new-lead rebuild), read-only. No CLI test.",
+   "tests": []
+  },
+  "cli:lead control": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1670-1696 controlCatalog/planControl/applyControl under runGated (lead mode or owner signature); inbox.acceptance is rerouted to lead inbox close/reopen (cli.ts:1685).",
+   "tests": [
+    "lead-controls.test.ts"
+   ]
+  },
+  "cli:lead grant": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1754-1764 makeLeadGrants on the active owner-signed v1 lead record, owner-signed. No CLI test (lead-grants.test.ts works on records directly).",
+   "tests": []
+  },
+  "cli:lead inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1697-1733 planCutover/applyCutover/resumeCutover/cutoverJournal (T595), previewed then applied.",
+   "tests": [
+    "project-inbox.test.ts"
+   ]
+  },
+  "cli:lead members": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1709-1712 lists identity_projects members; add/remove go through the same cutover path (MEMBERSHIP_OPS).",
+   "tests": [
+    "project-inbox.test.ts"
+   ]
+  },
+  "cli:lead mode": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1577-1602 effectiveMode/escalationLadder show, owner-signed makeLeadMode set with --order/--ladder.",
+   "tests": [
+    "lead-seat.test.ts",
+    "lead-escalation.test.ts",
+    "owner.test.ts"
+   ]
+  },
+  "cli:lead revoke": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1765-1771 makeLeadRevocation + owner signature + revokeLead. No CLI test.",
+   "tests": []
+  },
+  "cli:lead set": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1736-1753 makeLead (+ optional makeLeadGrants), owner-signed, storeLead. No CLI test runs it.",
+   "tests": []
+  },
+  "cli:lead show": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1603-1630 per-project lead history, seat state (leadState) and signal (projectLeadSignal), grants.",
+   "tests": [
+    "lead-record.test.ts",
+    "lead-escalation.test.ts"
+   ]
+  },
+  "cli:lead state": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1570-1576 prints leadState + projectLeadSignal for one project; lead show already prints the same seat line (stateLine) and signal per project (cli.ts:1621-1624). Merge into 'lead show --project <dir> [--json]' (add --json to show).",
+   "tests": [
+    "lead-seat.test.ts",
+    "lead-escalation.test.ts"
+   ]
+  },
+  "cli:login": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:733-780 RFC 8628 device login (runLogin), --print-host-jwk and --from-cleo (runCleoLogin) for CLEO, defers to cleo login unless --standalone.",
+   "tests": [
+    "login.test.ts"
+   ]
+  },
+  "cli:maintenance": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1397-1419 storeFootprint + bounded housekeep + pruneBatched under one --budget-ms.",
+   "tests": [
+    "housekeeping.test.ts",
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "cli:mcp": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:464 runMcp: the stdio MCP server every harness config launches.",
+   "tests": [
+    "mcp.test.ts",
+    "catchup.test.ts",
+    "cli-ergonomics.test.ts"
+   ]
+  },
+  "cli:nexus link": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1231-1236 writeNexusLink + audit nexus.linked (T827); cleo login runs it. nexus-presence.test.ts tests the link file and posting as functions; no CLI test.",
+   "tests": []
+  },
+  "cli:nexus status": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1242-1247 nexusStatus. No CLI test.",
+   "tests": []
+  },
+  "cli:nexus unlink": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1237-1241 removeNexusLink + audit. No CLI test.",
+   "tests": []
+  },
+  "cli:notify-test": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:555 -> notifyTest (cli.ts:1528-1541): reports the macOS notifier and sends a sample wake notice; the only manual check of desktop notifications. No test.",
+   "tests": []
+  },
+  "cli:owner add-device": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1863-1878 makeDevice certificate (T790 v2 renew/rotation), issueSigned + pushPolicy to peers. wake-policy.test.ts only matches the hint text and uses makeDevice directly; no CLI test.",
+   "tests": []
+  },
+  "cli:owner autonomy": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1812-1823 ownerAutonomy (owner.ts:156) via the agentmbx-auth helper (T831, owner decision 2026-12-17): one approval, then every owner request signs without a prompt.",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:owner clear": {
+   "verdict": "remove",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1824-1847 records a signed session clearance/attestation, but nothing consumes it: currentSessionClearance (src/session-taint.ts:265) has no caller in src, and the command itself prints 'Automatic approval remains conservative until the fresh v2 contract is activated' (cli.ts:1846). Remove (or hide) until the v2 contract reads it.",
+   "tests": [
+    "provenance-reads-clear.test.ts"
+   ]
+  },
+  "cli:owner enrol-agent": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1777-1798 owner-signed makeEnrolment posted to the relay /v2/agents/enrol (H2). relay-leases.test.ts runs only its project-mismatch refusal.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
+  },
+  "cli:owner grant": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1900-1917 buildGrant for one live session key; grants are still read at send time (mcp.ts:1286, node.ts:795).",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:owner init": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1894-1898 -> ownerInit (cli.ts:1545-1561): Keychain or passphrase owner key.",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:owner relay-move": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1929-1960 owner-signed relay move notice (0.5.64), optional immediate push via --via (relayPushOutbox). Migration tool; keep while legacy relays remain.",
+   "tests": [
+    "relay-move.test.ts"
+   ]
+  },
+  "cli:owner revoke": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1961-1972 owner-signed revocation of a session grant (UPDATE grants SET revoked=1).",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:owner revoke-agent": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1783-1790 makeEnrolmentRevocation posted to /v2/agents/revoke. No test runs it.",
+   "tests": []
+  },
+  "cli:owner revoke-clearance": {
+   "verdict": "remove",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1848-1858 revokes a session clearance made by 'owner clear'; since no code reads clearances (currentSessionClearance has no caller), it goes with owner clear.",
+   "tests": [
+    "provenance-reads-clear.test.ts"
+   ]
+  },
+  "cli:owner revoke-device": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1879-1893 makeDeviceRevocation + pushPolicy (T790). No CLI test.",
+   "tests": []
+  },
+  "cli:owner send": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1918-1928 node.sendAsOwner: one OWNER-signed message.",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:owner session": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1799-1811 ownerSession (owner.ts:146, T760) unlocks routine owner signatures for 8 h; owner autonomy (owner.ts:156, T831) unlocks all owner signatures until off through the same helper. Merge into one command, e.g. 'owner autonomy on --scope routine --ttl 8h'.",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:owner show": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1859-1862 ownerInfo fingerprint and backend.",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
+  "cli:pair": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1188-1204: no address -> pairToken (cli.ts:1491-1510, one-time token); --compare -> pairWith code compare. lan.test.ts calls pairWith in-process; no CLI test.",
+   "tests": []
+  },
+  "cli:pair approve": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1189-1193 node.approvePeer after the manual code compare; needed by the --compare flow only. No CLI test.",
+   "tests": []
+  },
+  "cli:peers": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1186 lists peers with state, address, key and owner fingerprints. No test runs it.",
+   "tests": []
+  },
+  "cli:peers addr": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1173-1179 healPeerAddr with key check; manual override of the daemon's automatic healing (healStuckPeers, cli.ts:1357). peer-addr-heal.test.ts tests the function only.",
+   "tests": []
+  },
+  "cli:peers remove": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1180-1185 notifyUnpair + removePeer. key-rotation.test.ts calls both functions; no CLI test.",
+   "tests": []
+  },
+  "cli:policy inbox-read": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:2004-2013 makeInboxReadGrant, owner-signed; enables inbox/read --owner-grant and mbx_owner_inbox. owner-inbox-read.test.ts builds the record directly; no test runs this command.",
+   "tests": []
+  },
+  "cli:policy list": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:2049-2057 storedPolicies, warns on invalid rows.",
+   "tests": [
+    "policy-caps.test.ts"
+   ]
+  },
+  "cli:policy renew": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:2029-2040 re-signs a policy (same capability) then revokes the old one.",
+   "tests": [
+    "policy-caps.test.ts",
+    "policy-records.test.ts"
+   ]
+  },
+  "cli:policy revoke": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:2041-2048 one id or --all kill switch pushed to peers.",
+   "tests": [
+    "policy-caps.test.ts"
+   ]
+  },
+  "cli:policy set": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1990-2003 makePolicy + publish (issueSigned, pushPolicy).",
+   "tests": [
+    "policy-caps.test.ts"
+   ]
+  },
+  "cli:policy wake": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:2014-2028 makeWakePolicy (allow/deny, rate, --any-depth). wake-policy.test.ts uses makeWakePolicy directly; no test runs this command.",
+   "tests": []
+  },
+  "cli:probe": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:798-864 runProbe as the caller's held identity (T388/T392/T445 autonomy gate).",
+   "tests": [
+    "probe.test.ts"
+   ]
+  },
+  "cli:prune": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1420-1429 prune(store, days, {vacuum:true}) overlaps maintenance, which already prunes settled mail with pruneBatched when retention is set (cli.ts:1409), and the daemon now gives space back by incremental vacuum (compactStore, T837, cli.ts:1378). Merge as 'maintenance --older-than <days> [--vacuum]'.",
+   "tests": [
+    "retention.test.ts"
+   ]
+  },
+  "cli:read": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:932-939 (leased, marks read, metadata/quarantine views) and cli.ts:910 (--owner-grant ownerGrantRead).",
+   "tests": [
+    "cli-ergonomics.test.ts",
+    "cli-lease.test.ts",
+    "owner-inbox-read.test.ts"
+   ]
+  },
+  "cli:receipts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1041-1059 messageReceipts by lease or receipt token, --wait with exit 7.",
+   "tests": [
+    "delivery-receipts.test.ts"
+   ]
+  },
+  "cli:receipts subscribe": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1030-1040 subscribeReceipts/unsubscribeReceipts/receiptSubscription (T597). lead-controls.test.ts calls the functions; no CLI test.",
+   "tests": []
+  },
+  "cli:relay": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand (cli.ts:331-417) serve: lock, relay key, optional restore at start, startRelayServer.",
+   "tests": [
+    "relay-crash-drills.test.ts"
+   ]
+  },
+  "cli:relay backup": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:347-352 backupStore online, prints a receipt.",
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay grant": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1268-1292 stores relay_grant {file, relay} in config.json and reports resolveRelayGrant status (T796).",
+   "tests": [
+    "relay-grant.test.ts"
+   ]
+  },
+  "cli:relay log": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:360-376 readOps receipts of backups, restores, epoch rotations and sweeps.",
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay restore": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:353-359 restoreStore with rollback copy and new epoch.",
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay set": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1251-1266 relayPin (fail closed on key mismatch) then writes config.relay.",
+   "tests": [
+    "relay-client.test.ts",
+    "relay-enrolment.test.ts"
+   ]
+  },
+  "cli:relay unset": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1251-1266 removes config.relay.",
+   "tests": [
+    "relay-client.test.ts"
+   ]
+  },
+  "cli:replay": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:866-890 node.replay under the caller's lease, recording disclosure for returned envelopes.",
+   "tests": [
+    "cli-replay.test.ts"
+   ]
+  },
+  "cli:retention": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1384-1396 shows or sets config retention_days that the daemon's maintain pass uses (cli.ts:1371-1375).",
+   "tests": [
+    "retention.test.ts",
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "cli:search": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:965 node.search under the caller's read-only lease. The listed search.test.ts does not run the CLI; cli-lease.test.ts does.",
+   "tests": [
+    "cli-lease.test.ts"
+   ]
+  },
+  "cli:send": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:971-1002 -> sendMessage (core.ts), shared with in-process callers; busy-retry open (cli.ts:786).",
+   "tests": [
+    "cli-ergonomics.test.ts",
+    "cli-send-busy.test.ts",
+    "cli-repeated-to.test.ts"
+   ]
+  },
+  "cli:setup": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "setup (cli.ts:2807-2877): launcher, app refresh, host init, daemon, owner key, policy, Kimi desktop, runSetup for every CLI. Only setup --only daemon is run as a CLI (setup-daemon.test.ts); setup.test.ts tests runSetup directly.",
+   "tests": [
+    "setup-daemon.test.ts"
+   ]
+  },
+  "cli:status": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1096-1162: host summary, --session counts (lease), mbx.status/v1 HUD (T311), mbx.status/v2 (T406).",
+   "tests": [
+    "status-json.test.ts",
+    "status-v2.test.ts",
+    "session-status.test.ts",
+    "policy-records.test.ts"
+   ]
+  },
+  "cli:statusline": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:687-732 renders the daemon's pre-rendered HUD line per CLI/session; 'statusline suggest' at cli.ts:690.",
+   "tests": [
+    "claude-statusline.test.ts",
+    "hud.test.ts",
+    "grok-statusline.test.ts",
+    "statusline-suggest.test.ts"
+   ]
+  },
+  "cli:thread": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:955-964 node.thread with full/metadata/quarantine views.",
+   "tests": [
+    "cli-lease.test.ts"
+   ]
+  },
+  "cli:update": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:480 updateCommand: verify signed manifest and replace the binary. update.test.ts tests checkForUpdate/verify functions; no CLI test.",
+   "tests": []
+  },
+  "cli:version": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:465-479 version line, --check, --json agentmbx.version/v1 (T804).",
+   "tests": [
+    "version-json.test.ts",
+    "npm-pack.test.ts"
+   ]
+  },
+  "cli:wake mute": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1433-1443 muteWakes until N minutes. project-mailbox-paired.test.ts calls muteWakes directly; no CLI test.",
+   "tests": []
+  },
+  "cli:wake unmute": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1436 muteWakes(node, agent, null). No CLI test.",
+   "tests": []
+  },
+  "cli:watch": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "watch (cli.ts:2559+) blocks until mail for the pinned lease, then prints the hint and exits; Grok/Kimi/Hermes background watcher.",
+   "tests": [
+    "watch-midturn.test.ts",
+    "hermes-hooks.test.ts",
+    "spawn-budget.test.ts"
+   ]
+  },
+  "cli:whoami": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts:1061-1075 identity, lead line, delivery mode, provenance and delegation note; --role/--description register the agent (distinct from status --session, which is counts only).",
+   "tests": [
+    "hook-unread-read.test.ts",
+    "session-status.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/enrolments": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Cloud key enrolment POST (src/cloud-key.ts:223); agentmbx-cloud serves it (apps/api/src/host-enrolment.ts:112, routes.ts:252 enrolHost).",
+   "tests": [
+    "cloud-key.test.ts",
+    "login.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/enrolments/challenge": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Called by exchangeDeviceSession (src/cloud-key.ts:203) from `agentmbx login`; agentmbx-cloud serves it (apps/api/src/host-enrolment.ts:13, 95 HOST_CHALLENGE_PATH).",
+   "tests": [
+    "cloud-key.test.ts",
+    "login.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/enrolments/nexus": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "`agentmbx login --from-cleo` exchanges the Nexus assertion here (src/login.ts:340, 368); agentmbx-cloud serves it (apps/api/src/nexus-identity.ts:18, 141).",
+   "tests": [
+    "login.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/presence": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Nexus presence post armed by armNexusPresence (src/nexus-presence.ts:21, cli.ts daemon block). Not an agentmbx-cloud route: served by cleo-nexus (apps/api/src/routes/host-presence.ts in recent cleo-nexus worktrees; absent from the stale local cleo-nexus main checkout).",
+   "tests": [
+    "nexus-presence.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/sync": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Daemon up-channel to the cloud (src/sync-client.ts:115, armDaemonSync); agentmbx-cloud serves it (apps/api/src/sync.ts:10 SYNC_PATH = HOST_SYNC_PATH).",
+   "tests": [
+    "sync-client.test.ts",
+    "cloud-key.test.ts",
+    "fleet.test.ts"
+   ]
+  },
+  "daemon-http:/v1/agents": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Signed agent directory (signedDirectory, src/http.ts:565) pulled by refreshDirectory (http.ts:827) every minute for remote rows in mbx_agents.",
+   "tests": [
+    "agents-directory.test.ts",
+    "lan.test.ts",
+    "limits-fuzz.test.ts",
+    "project-mailbox-paired.test.ts"
+   ]
+  },
+  "daemon-http:/v1/enc-key": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Pairwise body-encryption key, signed (src/http.ts:569); fetched by refreshPeerEncKeys (http.ts:870) on the 60 s timer.",
+   "tests": [
+    "enc-key-exchange.test.ts",
+    "lan-encryption.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "daemon-http:/v1/opencode-permission": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Loopback decision route for the OpenCode serve plugin's permission hook (opencodePermissionDecision, src/http.ts:472); the generated plugin source calls it.",
+   "tests": [
+    "opencode-permission-host.test.ts"
+   ]
+  },
+  "daemon-http:/v1/opencode-wake": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Loopback long-poll + receipt queue that wakes standalone OpenCode serves (src/http.ts:437); the plugin polls it (T519/T642/T672).",
+   "tests": [
+    "opencode-plugin-wake.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-dual-host-wake.test.ts"
+   ]
+  },
+  "daemon-http:/v1/opencode-wake/waiters": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Loopback list of unoffered OpenCode pollers (src/http.ts:432) read by doctor (src/doctor.ts:517, 601). Heuristic missed its tests.",
+   "tests": [
+    "opencode-plugin-wake.test.ts",
+    "opencode-plugin-doctor.test.ts"
+   ]
+  },
+  "daemon-http:/v1/pair": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Code-compare (v2 commit/reveal) pairing step called by pairWith (src/http.ts:307, 496).",
+   "tests": [
+    "pair.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "daemon-http:/v1/pair/hello": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Token pairing hello nonce (src/http.ts:483) called by pairJoin (http.ts:331); distinct from the code-compare /v1/pair flow.",
+   "tests": [
+    "pair.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "daemon-http:/v1/pair/join": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Token pairing join with HMAC transcript (handleJoin, src/http.ts:480) called by pairJoin (http.ts:341).",
+   "tests": [
+    "pair.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "daemon-http:/v1/policies": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Paged signed-record feed (src/http.ts:559) pulled by pullPolicies (http.ts:922) on the 60 s timer.",
+   "tests": [
+    "policy.test.ts",
+    "limits-fuzz.test.ts",
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "daemon-http:/v1/policy": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Receives pushed owner-signed records (acceptSigned, src/http.ts:554) from pushPolicy (http.ts:907) used by the policy CLI.",
+   "tests": [
+    "policy.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "daemon-http:/v1/presence": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Signed address beacon receiver (acceptPresence, src/http.ts:530) fed by sendPresence (http.ts:224) from the 10 s beacon and 60 s heal pass.",
+   "tests": [
+    "peer-addr-heal.test.ts"
+   ]
+  },
+  "daemon-http:/v1/receipts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Accepts host-signed delivery receipts (acceptReceipt, src/http.ts:548) pushed by flushReceipts (http.ts:651) every tick; feeds mbx_sent/mbx_receipts for paired hosts. Heuristic found no tests; these drive it over a real server.",
+   "tests": [
+    "delivery-receipts.test.ts",
+    "remote-receipts.test.ts",
+    "project-mailbox-paired.test.ts"
+   ]
+  },
+  "daemon-http:/v1/rotate": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Self-authenticating key-rotation announcement (src/http.ts:515) sent by announceRotations (http.ts:673) every tick.",
+   "tests": [
+    "key-rotation.test.ts"
+   ]
+  },
+  "daemon-http:/v1/status": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Public runtime/challenge probe for peers (signedStatus, probePeer http.ts:140) plus loopback session-scoped HUD status for the Claude mod and OpenCode sidebar (src/http.ts:395).",
+   "tests": [
+    "status-endpoint.test.ts",
+    "peer-addr-heal.test.ts",
+    "doctor-daemon.test.ts",
+    "claude-mod.test.ts",
+    "opencode-sidebar.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "daemon-http:/v1/unpair": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Peer-removal notice (src/http.ts:534) sent by notifyUnpair (http.ts:697) from `agentmbx peers remove` (src/cli.ts:1182). Heuristic missed its test.",
+   "tests": [
+    "key-rotation.test.ts"
+   ]
+  },
+  "daemon-job:beacon@10s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Sends presence when the address signature changes or every 5 min (src/cli.ts:1352); inline change-detection closure is untested, sendPresence itself is.",
+   "tests": [
+    "peer-addr-heal.test.ts"
+   ]
+  },
+  "daemon-job:closeIdlePersonas@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T841 closes finished worker personas through the T595 cutover (src/persona-gc.ts).",
+   "tests": [
+    "project-inbox.test.ts"
+   ]
+  },
+  "daemon-job:escalateUnheldMail@60s": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Scans the same unacked deliveries in unheld mailboxes as surfaceStrandedToLead (src/stranded.ts:114 vs 177, separate full SQL scans each minute) and already defers to its surfacedHold marker. Run both as one pass: surface to the office, then the owner notice once the hold lapses.",
+   "tests": [
+    "lead-escalation.test.ts",
+    "project-lead-address.test.ts",
+    "project-mailbox.test.ts"
+   ]
+  },
+  "daemon-job:expirePendingPeers@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Drops unapproved pairing requests past their TTL (src/node.ts).",
+   "tests": [
+    "pair.test.ts"
+   ]
+  },
+  "daemon-job:healStuckPeers@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Re-finds peers whose address went stale via mDNS (src/http.ts:242), chained in the minute pass (src/cli.ts:1357).",
+   "tests": [
+    "peer-addr-heal.test.ts"
+   ]
+  },
+  "daemon-job:maintain@600s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Housekeeping, opt-in retention and T837 incremental compaction (src/cli.ts:1372). Heuristic found no tests.",
+   "tests": [
+    "housekeeping.test.ts",
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "daemon-job:pruneDeadSessions@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Removes session bindings whose process is gone (src/node.ts), feeding liveness everywhere.",
+   "tests": [
+    "session-prune.test.ts"
+   ]
+  },
+  "daemon-job:pullPol@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "pullPolicies (src/http.ts:922) brings peers' owner-signed records here. Heuristic found no tests.",
+   "tests": [
+    "policy.test.ts",
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "daemon-job:refreshDir@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "refreshDirectory (src/http.ts:827) keeps remote rows for mbx_agents and routing current. Heuristic found no tests.",
+   "tests": [
+    "agents-directory.test.ts",
+    "lan.test.ts",
+    "peer-directory-roster.test.ts",
+    "project-mailbox-paired.test.ts"
+   ]
+  },
+  "daemon-job:refreshEnc@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "refreshPeerEncKeys (src/http.ts:870) pins peers' body-encryption keys. Heuristic found no tests.",
+   "tests": [
+    "enc-key-exchange.test.ts"
+   ]
+  },
+  "daemon-job:remind@3600s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Desktop reminder 48 h before an owner policy lapses (dueReminders, src/cli.ts:1359). Heuristic found no tests; dueReminders is tested, the notify wrapper is not.",
+   "tests": [
+    "policy-records.test.ts",
+    "policy-caps.test.ts"
+   ]
+  },
+  "daemon-job:returns@3600s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "S2 returns never-claimed mail to its sender (returnNeverClaimed, src/stranded.ts:70; src/cli.ts:1363).",
+   "tests": [
+    "stranded.test.ts",
+    "project-mailbox.test.ts",
+    "lead-escalation.test.ts",
+    "lead-controls.test.ts"
+   ]
+  },
+  "daemon-job:runLeadEscalation@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T596 no-lead/stale-lead/backlog ladder for the lead seat (src/lead-escalation.ts).",
+   "tests": [
+    "lead-escalation.test.ts",
+    "lead-controls.test.ts"
+   ]
+  },
+  "daemon-job:runLeadSuccession@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T594 ranked automatic succession for offices homed here (src/lead-succession.ts).",
+   "tests": [
+    "lead-succession.test.ts",
+    "lead-escalation.test.ts",
+    "project-inbox.test.ts"
+   ]
+  },
+  "daemon-job:runReceiptPush@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T597 opt-in coalesced receipt push to subscribed senders (src/receipt-push.ts).",
+   "tests": [
+    "lead-controls.test.ts"
+   ]
+  },
+  "daemon-job:sendPresence@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Targeted presence to just-healed stuck hosts (sendPresence(node, fetch, stuckHosts), src/cli.ts:1356); same function as the 10 s beacon but a different trigger and target set.",
+   "tests": [
+    "peer-addr-heal.test.ts"
+   ]
+  },
+  "daemon-job:surfaceStrandedToLead@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T835 digest of unread mail in unheld member mailboxes to the project office (src/stranded.ts:177); merge target for escalateUnheldMail.",
+   "tests": [
+    "lead-escalation.test.ts",
+    "project-mailbox.test.ts"
+   ]
+  },
+  "daemon-job:sweepStaleRows@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Expires stale lease/session rows (src/node.ts).",
+   "tests": [
+    "stale-lease-sweep.test.ts"
+   ]
+  },
+  "daemon-job:sweepUnanswered@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T765 read-but-unanswered work mail reminder and lead alert (src/unanswered.ts); a distinct trigger (read, not unheld).",
+   "tests": [
+    "unanswered.test.ts",
+    "lead-escalation.test.ts"
+   ]
+  },
+  "daemon-job:tick@2s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Core delivery loop (src/cli.ts:1306): HUD heartbeat, key rotations, relay pass, LAN outbox, receipts, wake dispatch, OpenCode permissions, relay settle/move/leases. The tick closure itself is not run by any test; its steps are tested separately (listed).",
+   "tests": [
+    "relay-poll-interval.test.ts",
+    "delivery-receipts.test.ts",
+    "key-rotation.test.ts",
+    "wake-dispatch.test.ts",
+    "relay-v2.test.ts",
+    "relay-move.test.ts",
+    "relay-leases.test.ts",
+    "opencode-permission-host.test.ts",
+    "hooks.test.ts"
+   ]
+  },
+  "daemon-job:updCheck@3600s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Signed update check gated to once per 24 h (periodicUpdateCheck, src/cli.ts:1365). Heuristic found no tests.",
+   "tests": [
+    "update.test.ts"
+   ]
+  },
+  "mcp-prompt:mbx_guide": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Same guide() text as mbx://guide exposed as a prompt (src/mcp.ts:2128) for clients that support prompts but not resources; one-line wrapper.",
+   "tests": [
+    "skill-selfheal.test.ts"
+   ]
+  },
+  "mcp-resource:mbx://guide": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Serves the version-matched SKILL.md via guide() (src/mcp.ts:2124) for clients that read resources; shares its body with the mbx_guide prompt, so no duplicate logic.",
+   "tests": [
+    "skill-selfheal.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_ack": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Only ack path with the did audit line and project-copy selection (node.ack, src/mcp.ts:1981).",
+   "tests": [
+    "chosen-identity.test.ts",
+    "codex-binding.test.ts",
+    "handoff.test.ts",
+    "mcp-connector-report.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-lifecycle.test.ts",
+    "mcp-update-handoff.test.ts",
+    "mcp.test.ts",
+    "message-prefix.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "probe.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-replay.test.ts",
+    "same-session-sibling.test.ts",
+    "sender-receipts.test.ts",
+    "spawn-budget.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_agents": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Roster with liveness, roles and lead_of (buildRoster, src/mcp.ts:2041); the only discovery tool that mbx_send's description points to.",
+   "tests": [
+    "liveness-agreement.test.ts",
+    "mcp.test.ts",
+    "project-lead-mcp.test.ts",
+    "roster-mcp.test.ts",
+    "spawn-budget.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_catchup": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Same replay page machinery as mbx_replay (node.replay/replayQuery, discloseHistory, same cursor encoding and project_mailbox option, src/mcp.ts:1699) plus a stored checkpoint (commit/restart). Merge into mbx_replay as a checkpoint mode (checkpoint:true, commit, restart) so one history tool remains.",
+   "tests": [
+    "catchup.test.ts",
+    "project-replay.test.ts",
+    "provenance-send-context.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_delivery": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Second view of the same sender receipt rows as mbx_sent (ownDelivery over deliveryReceipts, src/mcp.ts:2056; receipt-push.ts header says mbx_receipts/mbx_sent/agentmbx receipts poll the same rows); its own description says 'Next: mbx_sent'. Fold the bounded state summary and connector guidance into mbx_sent's page.",
+   "tests": [
+    "delivery-guidance.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_forward": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Lead-only audited re-delivery (forwardMessage, src/mcp.ts:2110); distinct authority path, referenced by mbx_project.",
+   "tests": [
+    "project-ledger.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_handoff": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Only read/save path for the handoff note and computed resume context (handoffContext/saveHandoff, src/mcp.ts:1773); mbx_identity release writes the same note via the shared helpers.",
+   "tests": [
+    "handoff.test.ts",
+    "tool-shape.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_identity": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Only tool that lists/claims/registers/releases a persona lease (identityOperation, src/mcp.ts:1552); the server instructions route every unbound session through it. Overlaps mbx_whoami's name/role register path (mcp.ts:1615), which delegates to identityOperation.",
+   "tests": [
+    "agy-mcp-conversations.test.ts",
+    "chosen-identity.test.ts",
+    "cli-identity-handover.test.ts",
+    "cli-lease.test.ts",
+    "cli-replay.test.ts",
+    "codex-activity.test.ts",
+    "codex-binding.test.ts",
+    "codex-hooks.test.ts",
+    "control-republish.test.ts",
+    "external-taint.test.ts",
+    "grok-hooks.test.ts",
+    "handoff.test.ts",
+    "hermes-hook-large-payload.test.ts",
+    "hermes-hooks.test.ts",
+    "hooks.test.ts",
+    "identity-claim-known.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-control.test.ts",
+    "identity-recovery.test.ts",
+    "identity-takeover.test.ts",
+    "import-v2.test.ts",
+    "kimi-hosted-bind.test.ts",
+    "kimi-resume-notice.test.ts",
+    "mcp-connection-gate.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-policy-context.test.ts",
+    "mcp-relay-context.test.ts",
+    "mcp-replay.test.ts",
+    "mcp-update-handoff.test.ts",
+    "native-opencode-binding.test.ts",
+    "opencode-binding.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "opencode-reconnect.test.ts",
+    "provenance-send-context.test.ts",
+    "recipient-truth.test.ts",
+    "repo-association.test.ts",
+    "resume-binding.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts",
+    "session-status.test.ts",
+    "tool-shape.test.ts",
+    "wake-dispatch.test.ts",
+    "whoami-harness-session.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Unacked-mail list plus project-office sections for a lead (node.inbox/node.projectInboxes, src/mcp.ts:1920); the entry point every wake text points to.",
+   "tests": [
+    "capability-inventory.test.ts",
+    "chosen-identity.test.ts",
+    "cli-identity-handover.test.ts",
+    "control-republish.test.ts",
+    "diagnostics.test.ts",
+    "handover-rollback.test.ts",
+    "hermes-hook-large-payload.test.ts",
+    "hooks.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-recovery.test.ts",
+    "identity-takeover.test.ts",
+    "mcp-connection-gate.test.ts",
+    "mcp-lifecycle.test.ts",
+    "mcp-policy-context.test.ts",
+    "mcp-preflight.test.ts",
+    "mcp-relay-daemon.test.ts",
+    "mcp-update-handoff.test.ts",
+    "mcp.test.ts",
+    "native-opencode-binding.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "outward-reversible.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "resume-binding.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts",
+    "spawn-budget.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_owner_inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Lease-free read under an owner-signed inbox-read grant (ownerGrantInbox/ownerGrantRead, src/mcp.ts:2024); distinct authority path from mbx_inbox.",
+   "tests": [
+    "owner-inbox-read.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_project": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Project ledger with lead-only bodies (ledgerPage, src/mcp.ts:2090); no other tool gives the project-wide traffic view.",
+   "tests": [
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "provenance-send-context.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_read": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Only full/metadata/quarantine message reader with current computed policy framing (src/mcp.ts:1939); required before acting on replayed mail.",
+   "tests": [
+    "chosen-identity.test.ts",
+    "codex-binding.test.ts",
+    "duet-lessons.test.ts",
+    "envelope-metadata.test.ts",
+    "external-taint.test.ts",
+    "handoff.test.ts",
+    "identity-recovery.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-preflight.test.ts",
+    "mcp-relay-context.test.ts",
+    "mcp.test.ts",
+    "message-prefix.test.ts",
+    "opencode-binding.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "opencode-reconnect.test.ts",
+    "outward-reversible.test.ts",
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "relay-depth-conversation.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts",
+    "sender-receipts.test.ts",
+    "session-status.test.ts",
+    "spawn-budget.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_receipts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Per-message slice of the same receipts mbx_sent pages (messageReceipts, src/mcp.ts:2079) plus a host-signed attestation. Merge as mbx_sent {id} returning the attested single-message view.",
+   "tests": [
+    "delivery-receipts.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_replay": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Bounded history pages including acked mail for own or led project mailbox (src/mcp.ts:1952); the merge target for mbx_catchup.",
+   "tests": [
+    "chosen-identity.test.ts",
+    "cli-replay.test.ts",
+    "mcp-lifecycle.test.ts",
+    "mcp-replay.test.ts",
+    "mcp-update-handoff.test.ts",
+    "outward-reversible.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-replay.test.ts",
+    "provenance-send-context.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_reply": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Thin wrapper over the single sendReply path (src/mcp.ts:1906) shared with mbx_send; distinct, most-used answer verb that the server instructions and skill name.",
+   "tests": [
+    "duet-lessons.test.ts",
+    "external-taint.test.ts",
+    "mcp-relay-context.test.ts",
+    "mcp.test.ts",
+    "message-prefix.test.ts",
+    "on-behalf-of.test.ts",
+    "probe.test.ts",
+    "provenance-send-context.test.ts",
+    "relay-depth-conversation.test.ts",
+    "same-session-sibling.test.ts",
+    "send-urgent.test.ts",
+    "subject-truncate.test.ts",
+    "tool-shape.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_search": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Only full-text search over the caller's mail (node.search, src/mcp.ts:2013); small and distinct.",
+   "tests": [
+    "mcp.test.ts",
+    "project-mailbox-mcp.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_send": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Primary new-conversation path (node.send with recipient receipts, idempotency, provenance, src/mcp.ts:1833); also forwards reply-shaped calls to the shared sendReply path (T652).",
+   "tests": [
+    "chosen-identity.test.ts",
+    "delivery-receipts.test.ts",
+    "diagnostics.test.ts",
+    "duet-lessons.test.ts",
+    "envelope-metadata.test.ts",
+    "external-taint.test.ts",
+    "handoff.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-preflight.test.ts",
+    "mcp-relay-context.test.ts",
+    "mcp-relay-daemon.test.ts",
+    "mcp-startup-fastpath.test.ts",
+    "mcp.test.ts",
+    "npm-pack.test.ts",
+    "on-behalf-of.test.ts",
+    "opencode-binding.test.ts",
+    "outward-reversible.test.ts",
+    "project-key-store.test.ts",
+    "project-ledger.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "recipient-truth.test.ts",
+    "relay-depth-conversation.test.ts",
+    "same-session-sibling.test.ts",
+    "send-urgent.test.ts",
+    "sender-receipts.test.ts",
+    "spawn-budget.test.ts",
+    "subject-truncate.test.ts",
+    "tool-shape.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_sent": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Paged sender receipts for everything this identity sent (sentPage, src/mcp.ts:2067); proposed merge target for mbx_delivery and mbx_receipts.",
+   "tests": [
+    "delivery-guidance.test.ts",
+    "sender-receipts.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_thread": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Whole-thread view with per-message delivery receipts (node.thread + deliveryReceipts, src/mcp.ts:1994); mbx_handoff tells agents to verify threads with it.",
+   "tests": [
+    "external-taint.test.ts",
+    "mcp-preflight.test.ts",
+    "mcp.test.ts",
+    "message-prefix.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "sender-receipts.test.ts"
+   ]
+  },
+  "mcp-tool:mbx_whoami": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Startup identity/policy/provenance snapshot (src/mcp.ts:1599); every hook and the server instructions tell agents to call it first. Its rename/register side path reuses identityOperation.",
+   "tests": [
+    "agy-mcp-conversations.test.ts",
+    "catchup.test.ts",
+    "chosen-identity.test.ts",
+    "cli-diagnostics.test.ts",
+    "cli-identity-handover.test.ts",
+    "cli-lease.test.ts",
+    "cli-replay.test.ts",
+    "cli-send-taint.test.ts",
+    "codex-binding.test.ts",
+    "codex-hooks.test.ts",
+    "control-republish.test.ts",
+    "core-export.test.ts",
+    "delivery-guidance.test.ts",
+    "delivery-receipts.test.ts",
+    "duet-lessons.test.ts",
+    "external-taint.test.ts",
+    "grok-hooks.test.ts",
+    "handoff.test.ts",
+    "handover-lease-session.test.ts",
+    "handover-rollback.test.ts",
+    "hermes-hook-large-payload.test.ts",
+    "hermes-hooks.test.ts",
+    "hermes-restart-first-turn.test.ts",
+    "hooks.test.ts",
+    "identity-claim-known.test.ts",
+    "identity-control.test.ts",
+    "identity-recovery.test.ts",
+    "identity-takeover.test.ts",
+    "import-v2.test.ts",
+    "kimi-hosted-bind.test.ts",
+    "kimi-resume-notice.test.ts",
+    "lead-delegated-policy.test.ts",
+    "mcp-connection-gate.test.ts",
+    "mcp-connector-report.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-lifecycle.test.ts",
+    "mcp-policy-context.test.ts",
+    "mcp-preflight.test.ts",
+    "mcp-relay-daemon.test.ts",
+    "mcp-reload-tools-list.test.ts",
+    "mcp-replay.test.ts",
+    "mcp-startup-fastpath.test.ts",
+    "mcp-update-handoff.test.ts",
+    "mcp.test.ts",
+    "native-opencode-binding.test.ts",
+    "npm-pack.test.ts",
+    "on-behalf-of.test.ts",
+    "opencode-binding.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "opencode-reconnect.test.ts",
+    "outward-reversible.test.ts",
+    "owner-inbox-read.test.ts",
+    "project-lead-mcp.test.ts",
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-replay.test.ts",
+    "prompt-hook.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "recipient-truth.test.ts",
+    "relay-depth-conversation.test.ts",
+    "replay-ledger.test.ts",
+    "resume-binding.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts",
+    "send-urgent.test.ts",
+    "sender-receipts.test.ts",
+    "session-socket.test.ts",
+    "session-status.test.ts",
+    "spawn-budget.test.ts",
+    "store-version.test.ts",
+    "wake-dispatch.test.ts",
+    "whoami-harness-session.test.ts"
+   ]
+  },
+  "module:src/action-context.ts": {
+   "verdict": "remove",
+   "review": "source-reviewed",
+   "reason": "No src module imports it (bin and dynamic imports checked); only test/action-context.test.ts uses ActionContextBoundary, and PRODUCTION_ISOLATION_ADAPTERS is a frozen empty list, so challenge/consume can never succeed in production. It is a deliberate T631 scaffold for a future adapter: remove, or keep only if that adapter is still planned.",
+   "tests": [
+    "action-context.test.ts"
+   ]
+  },
+  "module:src/agy-hook.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts and mcp.ts; holds the Antigravity hook wire translation (agyHookInput, agyStopEligible, agyHookOutput, watcher texts). It has the same shape as hermes-hook.ts, but each maps a different provider protocol.",
+   "tests": [
+    "agy-harness.test.ts"
+   ]
+  },
+  "module:src/bind-ticket.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts (issues tickets from hooks) and mcp.ts (mbx_whoami bind consumes them). It is the only mechanism that links a hosted Kimi conversation to its MCP server.",
+   "tests": [
+    "kimi-hosted-bind.test.ts"
+   ]
+  },
+  "module:src/body-encryption.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "X25519 + XChaCha20 body sealing, imported by envelope.ts (sealEnvelope), node.ts (openBody), relay-stateless.ts and key-rotation.ts. Its header comment saying it is 'not wired into send/receive yet' is stale.",
+   "tests": [
+    "body-encryption.test.ts",
+    "content-provenance-records.test.ts",
+    "relay-client.test.ts",
+    "relay-conformance.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-recovery.test.ts",
+    "relay-stateless.test.ts",
+    "relay-store.test.ts",
+    "relay-v2.test.ts"
+   ]
+  },
+  "module:src/catchup.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Catch-up checkpoints, imported by mcp.ts, cli.ts, handoff.ts, lead-context.ts, resume-notice.ts and sync-daemon.ts. Internally, the project-slot functions (readProject/commitProjectCatchup/restartProjectCatchup) duplicate the identity versions line for line and could share one key-parameterised implementation.",
+   "tests": [
+    "catchup.test.ts",
+    "handoff.test.ts",
+    "opencode-resume-notice.test.ts",
+    "project-replay.test.ts"
+   ]
+  },
+  "module:src/claude-plugin.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Claude Code plugin install/uninstall through the claude CLI with foreign-record preservation, plus doctor checks; imported by setup.ts and doctor.ts.",
+   "tests": [
+    "claude-plugin.test.ts"
+   ]
+  },
+  "module:src/cleo-presence.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Fills session task/lane from CLEO_TASK_ID or `cleo current` at session start; one importer (cli.ts), small and distinct.",
+   "tests": [
+    "cleo-presence.test.ts"
+   ]
+  },
+  "module:src/cli-identity.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The caller-lease gate for CLI and hook mailbox operations (withCliIdentity, withHookIdentity), imported by cli.ts, core.ts, mcp.ts, hook-connection.ts and status-identity.ts. It contains three dead private 'Deprecated' wrappers with no callers (opencodeHolderLive, liveOpencode, restoreOpencode) that can be deleted.",
+   "tests": [
+    "cli-lease.test.ts",
+    "hermes-hooks.test.ts",
+    "identity-unknown-retry.test.ts",
+    "opencode-hook-identity.test.ts",
+    "opencode-serve-ancestor.test.ts"
+   ]
+  },
+  "module:src/cli.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "The command-line entry point (main) that bin/agentmbx.js loads; mcp.ts also imports it. At 2935 lines it is the largest module but has a distinct responsibility.",
+   "tests": [
+    "claude-launcher.test.ts",
+    "cli-ergonomics.test.ts",
+    "cli-identity-handover.test.ts",
+    "handover-rollback.test.ts",
+    "launcher-src-guard.test.ts",
+    "lead-grants.test.ts",
+    "load-resilience.test.ts",
+    "login.test.ts",
+    "owner.test.ts",
+    "project-mailbox.test.ts",
+    "prompt-hook.test.ts",
+    "setup.test.ts",
+    "startup-logs.test.ts"
+   ]
+  },
+  "module:src/cloud-key.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Per-host cloud key, certificate and device-session enrolment exchange, imported by login.ts, cli.ts and sync-daemon.ts. Its header says the cloud server is not deployed, yet sync-daemon uses the enrolment, so that comment may be stale.",
+   "tests": [
+    "cloud-key.test.ts",
+    "login.test.ts",
+    "sync-client.test.ts"
+   ]
+  },
+  "module:src/codex-activity.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "CodexActivity derives open-turn evidence from a thread's rollout file for the MCP heartbeat; mcp.ts is the only importer. It shares the rollout lookup with codex-home.ts (see that entry).",
+   "tests": [
+    "codex-activity.test.ts"
+   ]
+  },
+  "module:src/codex-home.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "39 lines that record and resolve a Codex thread's CODEX_HOME; imported by mcp.ts and codex-queue.ts. The same THREAD regex and `sessions/*/*/*/rollout-*-<thread>.jsonl` glob are repeated in codex-activity.ts (CodexActivity.record) and identity-availability.ts (codexRolloutActivity). Merge them into one codex rollout module that codex-activity and identity-availability use, so Orca-home threads resolve the same way everywhere.",
+   "tests": [
+    "codex-queue.test.ts"
+   ]
+  },
+  "module:src/codex-hook-trust.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Reviews and records Codex native hook trust against pinned CODEX_VERSIONS through the app-server API; imported by cli.ts and doctor.ts.",
+   "tests": [
+    "codex-hook-trust.test.ts"
+   ]
+  },
+  "module:src/codex-queue.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Codex experimental queue wake path (enqueue and reconcile pending notices with durable receipts); imported by wake.ts.",
+   "tests": [
+    "codex-queue.test.ts",
+    "wake-outcomes.test.ts"
+   ]
+  },
+  "module:src/connector-skew.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Detects live MCP connectors and OpenCode plugin modules older than the installed build, for doctor rows and one-time wake notes; imported by doctor.ts and wake.ts. compareVersions duplicates update.ts compareSemver and could reuse it.",
+   "tests": [
+    "connector-skew.test.ts"
+   ]
+  },
+  "module:src/core.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "The public library entry (package.json main/exports) with sendMessage, inbox, read, ack, identity and status; the CLI send path uses it too. It redeclares KINDS, which duplicates envelope.ts KINDS.",
+   "tests": [
+    "fleet.test.ts",
+    "nexus-presence.test.ts",
+    "task-coord.test.ts"
+   ]
+  },
+  "module:src/crypto.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Canonical JSON, Ed25519, fingerprints, pairing tokens/MACs, sha256, nonce and ulid primitives, imported by 49 src modules.",
+   "tests": [
+    "action-context.test.ts",
+    "agents-directory.test.ts",
+    "app-refresh.test.ts",
+    "authority-lifetime.test.ts",
+    "body-encryption.test.ts",
+    "cli-identity-handover.test.ts",
+    "cloud-key.test.ts",
+    "codex-hooks.test.ts",
+    "conduit-transport.test.ts",
+    "connector-skew.test.ts",
+    "content-provenance-records.test.ts",
+    "control-republish.test.ts",
+    "delegation-note.test.ts",
+    "delivery-guidance.test.ts",
+    "delivery-receipts.test.ts",
+    "device-review-regressions.test.ts",
+    "doctor-identities.test.ts",
+    "duet-lessons.test.ts",
+    "envelope-fields.test.ts",
+    "envelope.test.ts",
+    "external-taint.test.ts",
+    "fleet.test.ts",
+    "grant-validity.test.ts",
+    "handoff.test.ts",
+    "handover-lease-session.test.ts",
+    "hermes-hooks.test.ts",
+    "hook-stop-read.test.ts",
+    "hooks.test.ts",
+    "identity-basename-migration.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-forward-project-cli.test.ts",
+    "identity-forward-project.test.ts",
+    "identity-takeover.test.ts",
+    "key-rotation.test.ts",
+    "kimi-lease-session.test.ts",
+    "kimi-web.test.ts",
+    "lan-encryption.test.ts",
+    "lead-controls.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-escalation.test.ts",
+    "lead-grants.test.ts",
+    "lead-liveness.test.ts",
+    "lead-record.test.ts",
+    "lead-seat.test.ts",
+    "lead-succession.test.ts",
+    "lean-notices.test.ts",
+    "login.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-policy-context.test.ts",
+    "mcp-relay-context.test.ts",
+    "nexus-presence.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "outward-reversible.test.ts",
+    "owner-inbox-read.test.ts",
+    "owner.test.ts",
+    "pair.test.ts",
+    "peer-addr-heal.test.ts",
+    "peer-directory-roster.test.ts",
+    "permission-leases.test.ts",
+    "permission.test.ts",
+    "policy-caps.test.ts",
+    "policy-notices.test.ts",
+    "policy-records.test.ts",
+    "policy-review-regressions.test.ts",
+    "policy-revocation-time.test.ts",
+    "policy-ttl.test.ts",
+    "policy.test.ts",
+    "principal-policy.test.ts",
+    "project-inbox.test.ts",
+    "project-key-store.test.ts",
+    "project-lead-address.test.ts",
+    "project-lead-mcp.test.ts",
+    "project-ledger-crosshost.test.ts",
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "project-replay.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "receipts-watcher.test.ts",
+    "recipient-truth.test.ts",
+    "relay-conformance.test.ts",
+    "relay-crash-drills.test.ts",
+    "relay-depth-conversation.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-leases.test.ts",
+    "relay-move.test.ts",
+    "relay-recovery.test.ts",
+    "relay-stateless.test.ts",
+    "relay-store.test.ts",
+    "relay-v2.test.ts",
+    "remote-receipts.test.ts",
+    "retention.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts",
+    "sender-receipts.test.ts",
+    "sender-verification.test.ts",
+    "session-binding.test.ts",
+    "session-status.test.ts",
+    "stall-alert.test.ts",
+    "sync-client.test.ts",
+    "sync-projection.test.ts",
+    "task-address.test.ts",
+    "task-coord.test.ts",
+    "trust.test.ts",
+    "unanswered.test.ts",
+    "update.test.ts",
+    "validation-t1-t5.test.ts",
+    "wake-policy.test.ts",
+    "wake-project-mail.test.ts"
+   ]
+  },
+  "module:src/daemon-guard.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "tolerateBusy/noteBusySkip keep a busy store from crashing daemon tasks; imported by cli.ts (daemon loop) and nexus-presence.ts.",
+   "tests": [
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "module:src/diagnostics.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Read-only diagnostic snapshot that opens the store without migrating it, plus connectorKey and retryErrorClass; imported by mcp.ts, cli.ts, receipts.ts and connector-skew.ts.",
+   "tests": [
+    "delivery-guidance.test.ts",
+    "diagnostics.test.ts",
+    "mcp-connector-report.test.ts",
+    "project-mailbox.test.ts"
+   ]
+  },
+  "module:src/discovery.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "mDNS/DNS-SD advertise and browse for LAN peers; imported by cli.ts. It depends on http.ts only for announcedIPv4.",
+   "tests": [
+    "pair.test.ts"
+   ]
+  },
+  "module:src/doctor.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "The `agentmbx doctor` checklist and version JSON (doctor, doctorJson, versionJson and many check functions); imported by cli.ts and connector-skew.ts.",
+   "tests": [
+    "agy-harness.test.ts",
+    "claude-plugin.test.ts",
+    "codex-queue.test.ts",
+    "doctor-codex-hooks.test.ts",
+    "doctor-daemon.test.ts",
+    "doctor-identities.test.ts",
+    "doctor-json.test.ts",
+    "doctor-kimi-desktop.test.ts",
+    "doctor-kimi-hook-evidence.test.ts",
+    "doctor-legacy-shim.test.ts",
+    "doctor-sessions.test.ts",
+    "doctor-shell-word.test.ts",
+    "doctor-statusline.test.ts",
+    "grok-hooks.test.ts",
+    "grok-wake.test.ts",
+    "hermes-consent-node.test.ts",
+    "hermes-hook-large-payload.test.ts",
+    "hermes-hooks.test.ts",
+    "housekeeping.test.ts",
+    "identity-forward-project.test.ts",
+    "interpreter-node.test.ts",
+    "kimi-hosted-bind.test.ts",
+    "lead-escalation.test.ts",
+    "loop-detector.test.ts",
+    "mcp-client-lifecycle.test.ts",
+    "opencode-duplicate-loop.test.ts",
+    "opencode-eviction.test.ts",
+    "opencode-hooks.test.ts",
+    "opencode-no-duplicate-loop.test.ts",
+    "opencode-plugin-doctor.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "opencode-resume-surface.test.ts",
+    "policy-caps.test.ts",
+    "policy-ttl.test.ts",
+    "project-key-store.test.ts",
+    "project-mailbox.test.ts",
+    "project-membership.test.ts",
+    "prompt-hook.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-recovery.test.ts",
+    "relay-v2.test.ts",
+    "setup-daemon.test.ts",
+    "setup-unmarked-hooks.test.ts",
+    "setup.test.ts",
+    "skill-links.test.ts",
+    "stale-lease-sweep.test.ts",
+    "startup-logs.test.ts",
+    "version-json.test.ts"
+   ]
+  },
+  "module:src/enc-ad.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Signed, expiring encryption-key advertisements (signEncAd, checkEncAd, encFromRelayAnswer); imported by relay.ts, relay-v2.ts, relay-client.ts and relay-stateless.ts.",
+   "tests": [
+    "relay-enrolment.test.ts"
+   ]
+  },
+  "module:src/envelope.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "The signed envelope, metadata, provenance and owner grants (buildEnvelope, signEnvelope, verifyEnvelope, checkShape, checkAuthority); imported by 35 src modules.",
+   "tests": [
+    "action-context.test.ts",
+    "authority-lifetime.test.ts",
+    "body-encryption.test.ts",
+    "cli-lease.test.ts",
+    "cli-send-taint.test.ts",
+    "conduit-transport.test.ts",
+    "content-provenance-records.test.ts",
+    "duet-lessons.test.ts",
+    "envelope-fields.test.ts",
+    "envelope-metadata.test.ts",
+    "envelope.test.ts",
+    "external-taint.test.ts",
+    "grant-validity.test.ts",
+    "key-rotation.test.ts",
+    "kimi-web.test.ts",
+    "lean-notices.test.ts",
+    "limits-fuzz.test.ts",
+    "loop-detector.test.ts",
+    "mcp-relay-context.test.ts",
+    "on-behalf-of.test.ts",
+    "outward-reversible.test.ts",
+    "owner.test.ts",
+    "project-inbox.test.ts",
+    "project-key-store.test.ts",
+    "project-ledger-crosshost.test.ts",
+    "project-mailbox.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "relay-conformance.test.ts",
+    "relay-leases.test.ts",
+    "relay-recovery.test.ts",
+    "relay-stateless.test.ts",
+    "relay-store.test.ts",
+    "relay-v2.test.ts",
+    "replay-ledger.test.ts",
+    "replay.test.ts",
+    "send-urgent.test.ts",
+    "sender-verification.test.ts",
+    "session-status.test.ts",
+    "stranded.test.ts",
+    "subject-truncate.test.ts",
+    "task-address.test.ts",
+    "task-coord.test.ts",
+    "transport-compat.test.ts",
+    "trust.test.ts",
+    "validation-t1-t5.test.ts",
+    "version-json.test.ts"
+   ]
+  },
+  "module:src/fleet.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Validated cache of the cloud's fleet view from SyncAck (parseFleet, applyFleet, fleetRead); imported by sync-client.ts, roster.ts, core.ts and cli.ts.",
+   "tests": [
+    "fleet.test.ts"
+   ]
+  },
+  "module:src/handoff.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The handoff note (save/read/validate/move) and the mailbox context computed at read time; imported by mcp.ts, lead-context.ts and resume-notice.ts.",
+   "tests": [
+    "handoff.test.ts",
+    "hook-unread-read.test.ts",
+    "lead-controls.test.ts",
+    "project-mailbox.test.ts",
+    "tool-shape.test.ts"
+   ]
+  },
+  "module:src/hermes-hook.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Hermes hook wire translation and side-agent filtering (hermesHookInput, hermesIsSideAgent); imported by cli.ts. It parallels agy-hook.ts for a different provider.",
+   "tests": [
+    "hermes-hooks.test.ts"
+   ]
+  },
+  "module:src/hook-connection.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Advisory resuming/disconnected notes for hooks (hookResumingNote, hookDisconnectedNote); imported by cli.ts.",
+   "tests": [
+    "hook-connection.test.ts"
+   ]
+  },
+  "module:src/hook-entry.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "No src importer, but bin/agentmbx.js dynamically imports it for every `agentmbx hook` call: it is the deadline supervisor (fail-open, hook-skips.log, forwarding of complete output) and the Claude prompt fast path.",
+   "tests": [
+    "prompt-hook.test.ts"
+   ]
+  },
+  "module:src/housekeeping.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Bounded audit and wake trimming, hot indexes, store footprint and incremental compaction; imported by cli.ts, doctor.ts and retention.ts.",
+   "tests": [
+    "housekeeping.test.ts",
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "module:src/http.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Host-to-host HTTP server and client: pairing, signed hops, outbox and receipt flush, presence, directory and policy push/pull; imported by cli.ts, doctor.ts and discovery.ts. healPeersViaDiscovery is only an alias of healStuckPeers.",
+   "tests": [
+    "agents-directory.test.ts",
+    "delivery-receipts.test.ts",
+    "doctor-daemon.test.ts",
+    "enc-key-exchange.test.ts",
+    "key-rotation.test.ts",
+    "lan-encryption.test.ts",
+    "lan.test.ts",
+    "limits-fuzz.test.ts",
+    "opencode-dual-host-wake.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-plugin-wake.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "pair.test.ts",
+    "peer-addr-heal.test.ts",
+    "peer-directory-roster.test.ts",
+    "policy-caps.test.ts",
+    "policy-records.test.ts",
+    "policy-review-regressions.test.ts",
+    "policy.test.ts",
+    "project-mailbox-paired.test.ts",
+    "prune-lock-time.test.ts",
+    "relay-leases.test.ts",
+    "relay-recovery.test.ts",
+    "relay-v2.test.ts",
+    "remote-receipts.test.ts",
+    "retention.test.ts",
+    "status-endpoint.test.ts",
+    "transport-compat.test.ts"
+   ]
+  },
+  "module:src/hud.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Writes HUD/status snapshot files for statusline adapters (writeHud, hudStatus, hudStatusV2, hudLine); imported by cli.ts, doctor.ts and http.ts.",
+   "tests": [
+    "claude-statusline.test.ts",
+    "grok-statusline.test.ts",
+    "hermes-hook-large-payload.test.ts",
+    "hooks.test.ts",
+    "hud-new-vs-read.test.ts",
+    "hud-v2.test.ts",
+    "hud.test.ts",
+    "opencode-plugin-doctor.test.ts",
+    "project-mailbox.test.ts",
+    "status-inbox.test.ts",
+    "status-json.test.ts",
+    "status-surface.test.ts",
+    "whoami-harness-session.test.ts"
+   ]
+  },
+  "module:src/identity-availability.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "The single claimability verdict shared by listing and claim (identityAvailability), plus activity and provider records; imported by 10 modules including mcp.ts, cli.ts, liveness.ts and identity-status.ts.",
+   "tests": [
+    "agy-harness.test.ts",
+    "chosen-identity.test.ts",
+    "codex-activity.test.ts",
+    "identity-recovery.test.ts",
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts",
+    "lead-liveness.test.ts",
+    "lead-succession.test.ts",
+    "liveness-activity.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-reconnect.test.ts",
+    "project-inbox.test.ts",
+    "prompt-hook.test.ts",
+    "roster.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts"
+   ]
+  },
+  "module:src/identity-backup.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Passphrase-sealed host identity export/import for machine replacement; imported by cli.ts.",
+   "tests": [
+    "key-rotation.test.ts",
+    "retention.test.ts"
+   ]
+  },
+  "module:src/identity-cleanup.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Mailbox prune/retire/revive, owner-signed forward, lead forward and basename migration; imported by mcp.ts, cli.ts, doctor.ts, lead-controls.ts, project-inbox.ts and persona-gc.ts.",
+   "tests": [
+    "handoff.test.ts",
+    "hooks.test.ts",
+    "identity-basename-migration.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-forward-project.test.ts",
+    "lead-controls.test.ts",
+    "project-inbox.test.ts",
+    "project-mailbox.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts"
+   ]
+  },
+  "module:src/identity-control.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "CLI-to-MCP identity control descriptors, requests and receipts (publish, find, submit, consume); imported by 14 modules.",
+   "tests": [
+    "cli-send-taint.test.ts",
+    "codex-hooks.test.ts",
+    "control-republish.test.ts",
+    "doctor-identities.test.ts",
+    "handover-rollback.test.ts",
+    "hermes-hooks.test.ts",
+    "hermes-restart-first-turn.test.ts",
+    "hook-connection.test.ts",
+    "identity-control.test.ts",
+    "identity-expiry.test.ts",
+    "identity-takeover.test.ts",
+    "identity-unknown-retry.test.ts",
+    "kimi-lease-session.test.ts",
+    "lead-liveness.test.ts",
+    "mcp-update-handoff.test.ts",
+    "opencode-hook-identity.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "opencode-resume-notice.test.ts",
+    "opencode-serve-ancestor.test.ts",
+    "opencode-wake-capture.test.ts",
+    "prompt-hook.test.ts",
+    "resume-binding.test.ts",
+    "same-session-takeover.test.ts",
+    "sender-receipts.test.ts",
+    "stale-lease-sweep.test.ts",
+    "wake-dispatch.test.ts",
+    "watch.test.ts"
+   ]
+  },
+  "module:src/identity-leases.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Identity lease state, process evidence, dead-holder sweep and the IdentityLeases class; imported by 32 modules.",
+   "tests": [
+    "action-context.test.ts",
+    "agents-directory.test.ts",
+    "agy-harness.test.ts",
+    "catchup.test.ts",
+    "chosen-identity.test.ts",
+    "claude-statusline.test.ts",
+    "cli-identity-handover.test.ts",
+    "codex-activity.test.ts",
+    "connector-skew.test.ts",
+    "control-republish.test.ts",
+    "doctor-identities.test.ts",
+    "grok-hooks.test.ts",
+    "grok-statusline.test.ts",
+    "handover-lease-session.test.ts",
+    "hermes-hooks.test.ts",
+    "hook-connection.test.ts",
+    "hooks.test.ts",
+    "housekeeping.test.ts",
+    "hud-new-vs-read.test.ts",
+    "hud-v2.test.ts",
+    "hud.test.ts",
+    "identity-basename-migration.test.ts",
+    "identity-control.test.ts",
+    "identity-forward-project.test.ts",
+    "identity-leases.test.ts",
+    "identity-recovery.test.ts",
+    "identity-status.test.ts",
+    "identity-takeover.test.ts",
+    "identity-unknown-retry.test.ts",
+    "kimi-lease-session.test.ts",
+    "lead-controls.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-escalation.test.ts",
+    "lead-grants.test.ts",
+    "lead-liveness.test.ts",
+    "lead-seat.test.ts",
+    "lead-succession.test.ts",
+    "liveness-activity.test.ts",
+    "liveness-agreement.test.ts",
+    "load-resilience.test.ts",
+    "mcp-client-lifecycle.test.ts",
+    "mcp-connection-collision.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-lifecycle.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "opencode-serve-ancestor.test.ts",
+    "opencode-wake-capture.test.ts",
+    "permission-leases.test.ts",
+    "permission.test.ts",
+    "proc-evidence.test.ts",
+    "proc-linux.test.ts",
+    "project-inbox.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "provenance-send-context.test.ts",
+    "receipts-watcher.test.ts",
+    "recipient-truth.test.ts",
+    "replay.test.ts",
+    "retention.test.ts",
+    "roster.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts",
+    "session-binding.test.ts",
+    "session-start-mailboxes.test.ts",
+    "stale-lease-sweep.test.ts",
+    "status-identity.test.ts",
+    "status-json.test.ts",
+    "status-surface.test.ts",
+    "status-v2.test.ts",
+    "statusline-suggest.test.ts",
+    "watch.test.ts"
+   ]
+  },
+  "module:src/identity-status.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Read-only identity inventory (listIdentityStatus), name suggestion and unbound session-start text; imported by mcp.ts, cli.ts, core.ts, http.ts, probe.ts and roster.ts.",
+   "tests": [
+    "identity-cleanup.test.ts",
+    "identity-name-suggest.test.ts",
+    "identity-status.test.ts",
+    "kimi-lease-session.test.ts",
+    "probe.test.ts",
+    "project-mailbox.test.ts",
+    "project-membership.test.ts",
+    "repo-association.test.ts"
+   ]
+  },
+  "module:src/identity-takeover.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Owner-signed single-use identity takeover (build, apply, refuseSelfTakeover); imported by mcp.ts, cli.ts, doctor.ts and identity-control.ts.",
+   "tests": [
+    "identity-takeover.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts"
+   ]
+  },
+  "module:src/jsonc.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Minimal comment-preserving JSONC parser and editor; imported by setup.ts and claude-plugin.ts. It is a small, distinct utility.",
+   "tests": [
+    "claude-plugin.test.ts",
+    "setup-opencode-sidebar.test.ts",
+    "setup.test.ts"
+   ]
+  },
+  "module:src/key-rotation.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Host and enc key rotation with crash-safe staging and retired keys; imported by node.ts, http.ts, relay.ts, relay-v2.ts, identity-backup.ts and doctor.ts.",
+   "tests": [
+    "key-rotation.test.ts",
+    "relay-store.test.ts"
+   ]
+  },
+  "module:src/kimi-desktop.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Kimi desktop daimon discovery, JSON-RPC control and plugin install/read/remove; imported by wake.ts, doctor.ts, cli.ts and kimi-web.ts.",
+   "tests": [
+    "doctor-kimi-desktop.test.ts",
+    "kimi-hosted-bind.test.ts"
+   ]
+  },
+  "module:src/kimi-web.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "`kimi web` server discovery and the hosted check (kimiMultiHost, registered into wake-check); imported by 7 modules including wake.ts, mcp.ts and permission.ts.",
+   "tests": [
+    "kimi-web.test.ts"
+   ]
+  },
+  "module:src/launcher.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, setup.ts, service.ts and doctor.ts; owns the stable ~/.local/share/agentmbx/bin/agentmbx launcher (install, read, heal) so a Node upgrade does not break harness configs. No other module writes it.",
+   "tests": [
+    "launcher.test.ts",
+    "mcp-relay-daemon.test.ts"
+   ]
+  },
+  "module:src/lead-context.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by mcp.ts and cli.ts; builds the ADR-100 2.7 new-lead context (leadContext, bounded cleoResume). Read-only, distinct from catchup/handoff which it composes.",
+   "tests": [
+    "lead-controls.test.ts"
+   ]
+  },
+  "module:src/lead-controls.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, receipts.ts and lead-escalation.ts; the T597 settable project-office controls (planControl/applyControl, auto-response, responsesNote). Distinct from lead-seat's catalog definition, which it consumes.",
+   "tests": [
+    "lead-controls.test.ts"
+   ]
+  },
+  "module:src/lead-escalation.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by mcp.ts, cli.ts, doctor.ts, stranded.ts, receipt-push.ts, lead-context.ts, lead-controls.ts; the T596 notice/reassign/owner ladder (runLeadEscalation, sendOnce, coalesceUrgentNotice, projectLeadSignal).",
+   "tests": [
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts"
+   ]
+  },
+  "module:src/lead-grants.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by node.ts, mcp.ts, cli.ts, permission.ts, wake-explain.ts; owner-signed lead grants for members (withLeadGrants, leadGrantForSender). Note: its exported leadLiveness(store, lead) shares a name with lead-seat.ts leadLiveness(node, ...) but answers a different question (grant liveness plus taint); a rename would avoid confusion.",
+   "tests": [
+    "lead-delegated-policy.test.ts",
+    "lead-grants.test.ts",
+    "owner.test.ts"
+   ]
+  },
+  "module:src/lead-record.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by 13 src modules (node, mcp, cli, roster, project-inbox, project-mailbox, lead-seat, ...); owner-signed v1 lead records, revocation, history and the lead/role:lead address. Kept off the receipts graph on purpose (see header).",
+   "tests": [
+    "action-context.test.ts",
+    "duet-lessons.test.ts",
+    "identity-forward-project-cli.test.ts",
+    "identity-forward-project.test.ts",
+    "lead-controls.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-escalation.test.ts",
+    "lead-grants.test.ts",
+    "lead-liveness.test.ts",
+    "lead-record.test.ts",
+    "lead-seat.test.ts",
+    "lead-succession.test.ts",
+    "owner.test.ts",
+    "project-inbox.test.ts",
+    "project-key-store.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "project-replay.test.ts",
+    "provenance-send-context.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts",
+    "stall-alert.test.ts",
+    "unanswered.test.ts",
+    "wake-project-mail.test.ts"
+   ]
+  },
+  "module:src/lead-seat.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by 11 modules (project-inbox, cli, mcp, lead-*, stranded, receipts); the epoch-fenced lead seat, owner-signed modes, escalation ladder and T593 lead liveness.",
+   "tests": [
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts",
+    "lead-liveness.test.ts",
+    "lead-seat.test.ts",
+    "lead-succession.test.ts",
+    "owner.test.ts",
+    "project-inbox.test.ts"
+   ]
+  },
+  "module:src/lead-succession.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts and lead-escalation.ts; T594 ranked succession (pure planSuccession plus runLeadSuccession committing through appointLead).",
+   "tests": [
+    "lead-escalation.test.ts",
+    "lead-succession.test.ts",
+    "project-inbox.test.ts"
+   ]
+  },
+  "module:src/liveness.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, receipts.ts, identity-status.ts, lead-seat.ts; the single T699 answer to whether a mailbox is served (live/idle/unknown/offline). Different question from lead-seat's lead liveness.",
+   "tests": [
+    "liveness-agreement.test.ts"
+   ]
+  },
+  "module:src/login.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts; RFC 8628 device login plus the CLEO/Nexus login path (runLogin, runCleoLogin, hostJwk). No overlap elsewhere.",
+   "tests": [
+    "login.test.ts"
+   ]
+  },
+  "module:src/logs.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by mcp.ts and doctor.ts; private capped MCP startup-error log and daemon output timestamps. Deliberately import-free (isBusyError duplicates store.ts by design, pinned by prune-lock-time.test.ts).",
+   "tests": [
+    "prune-lock-time.test.ts",
+    "startup-logs.test.ts"
+   ]
+  },
+  "module:src/loop-detector.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts and doctor.ts; T537 observational conversation-loop detection and reporting, and it arms the OpenCode duplicate-loop audit.",
+   "tests": [
+    "loop-detector.test.ts",
+    "opencode-duplicate-loop.test.ts"
+   ]
+  },
+  "module:src/maintenance-clock.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by retention.ts, housekeeping.ts and cli.ts; the maintenance budget clock with the AGENTMBX_DEV virtual-clock hook. Exercised by test/prune-lock-time.test.ts through MBX_TEST_MAINT_BATCH_MS without importing it.",
+   "tests": [
+    "prune-lock-time.test.ts"
+   ]
+  },
+  "module:src/mcp-lifecycle.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by mcp.ts, mcp-relay.ts and doctor.ts; MCP connection claims, generation records, orphan census and the mcp-relay doctor check.",
+   "tests": [
+    "mcp-client-lifecycle.test.ts",
+    "mcp-connection-collision.test.ts",
+    "mcp-connection.test.ts",
+    "mcp-relay-daemon.test.ts"
+   ]
+  },
+  "module:src/mcp-relay.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader).",
+   "tests": [
+    "mcp-relay-daemon.test.ts"
+   ]
+  },
+  "module:src/mcp-startup.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts and mcp.ts; advisory mcp-starting markers that let hooks wait for an MCP mid-initialize. Small and distinct.",
+   "tests": [
+    "mcp-startup-fastpath.test.ts"
+   ]
+  },
+  "module:src/mcp.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Imported by cli.ts, core.ts and mcp-relay.ts; the MCP server (runMcp and every mbx_* tool). Core surface; read header, imports and exports only (2261 lines).",
+   "tests": [
+    "agy-harness.test.ts",
+    "channel-detection.test.ts",
+    "cli-instruction-commands.test.ts",
+    "hermes-hooks.test.ts",
+    "lead-liveness.test.ts",
+    "lean-notices.test.ts",
+    "opencode-reconnect.test.ts",
+    "project-names.test.ts",
+    "same-session-takeover.test.ts",
+    "send-urgent.test.ts",
+    "session-socket.test.ts",
+    "setup.test.ts",
+    "startup-logs.test.ts",
+    "store-version.test.ts",
+    "wake-outcomes.test.ts",
+    "watch.test.ts"
+   ]
+  },
+  "module:src/nexus-presence.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, core.ts, doctor.ts; T827 signed host presence posts to Cleo Nexus with backoff and its doctor check.",
+   "tests": [
+    "nexus-presence.test.ts"
+   ]
+  },
+  "module:src/node.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Imported by about 60 src modules; MbxNode, the mailbox core (send, read, ack, identities). Central; read header and exports only (1693 lines).",
+   "tests": [
+    "ack-survives-restart.test.ts",
+    "ack.test.ts",
+    "action-context.test.ts",
+    "agents-directory.test.ts",
+    "agy-harness.test.ts",
+    "agy-mcp-conversations.test.ts",
+    "authority-lifetime.test.ts",
+    "body-encryption.test.ts",
+    "catchup.test.ts",
+    "chosen-identity.test.ts",
+    "claude-plugin.test.ts",
+    "claude-statusline.test.ts",
+    "cleo-presence.test.ts",
+    "cli-diagnostics.test.ts",
+    "cli-ergonomics.test.ts",
+    "cli-identity-handover.test.ts",
+    "cli-lease.test.ts",
+    "cli-repeated-to.test.ts",
+    "cli-replay.test.ts",
+    "cli-send-busy.test.ts",
+    "cli-send-taint.test.ts",
+    "cloud-key.test.ts",
+    "codex-activity.test.ts",
+    "codex-binding.test.ts",
+    "codex-hooks.test.ts",
+    "codex-queue.test.ts",
+    "conduit-transport.test.ts",
+    "connector-skew.test.ts",
+    "control-republish.test.ts",
+    "core-export.test.ts",
+    "delegation-note.test.ts",
+    "delivery-guidance.test.ts",
+    "delivery-receipts.test.ts",
+    "device-review-regressions.test.ts",
+    "diagnostics.test.ts",
+    "doctor-daemon.test.ts",
+    "doctor-identities.test.ts",
+    "doctor-json.test.ts",
+    "doctor-kimi-hook-evidence.test.ts",
+    "doctor-sessions.test.ts",
+    "doctor-statusline.test.ts",
+    "duet-lessons.test.ts",
+    "empty-body.test.ts",
+    "enc-key-exchange.test.ts",
+    "envelope-fields.test.ts",
+    "envelope-metadata.test.ts",
+    "external-taint.test.ts",
+    "fleet.test.ts",
+    "grok-hooks.test.ts",
+    "grok-statusline.test.ts",
+    "grok-wake.test.ts",
+    "handoff.test.ts",
+    "handover-lease-session.test.ts",
+    "handover-rollback.test.ts",
+    "hermes-consent-node.test.ts",
+    "hermes-hook-large-payload.test.ts",
+    "hermes-hooks.test.ts",
+    "hermes-restart-first-turn.test.ts",
+    "hook-connection.test.ts",
+    "hook-stop-read.test.ts",
+    "hook-unread-read.test.ts",
+    "hooks.test.ts",
+    "housekeeping.test.ts",
+    "hud-new-vs-read.test.ts",
+    "hud-v2.test.ts",
+    "hud.test.ts",
+    "identity-basename-migration.test.ts",
+    "identity-claim-known.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-control.test.ts",
+    "identity-expiry.test.ts",
+    "identity-forward-project-cli.test.ts",
+    "identity-forward-project.test.ts",
+    "identity-leases.test.ts",
+    "identity-name-suggest.test.ts",
+    "identity-recovery.test.ts",
+    "identity-status.test.ts",
+    "identity-takeover.test.ts",
+    "identity-unknown-retry.test.ts",
+    "import-v2.test.ts",
+    "interpreter-node.test.ts",
+    "key-rotation.test.ts",
+    "kimi-hosted-bind.test.ts",
+    "kimi-lease-session.test.ts",
+    "kimi-resume-notice.test.ts",
+    "kimi-web.test.ts",
+    "lan-encryption.test.ts",
+    "lan.test.ts",
+    "lead-controls.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-escalation.test.ts",
+    "lead-grants.test.ts",
+    "lead-liveness.test.ts",
+    "lead-record.test.ts",
+    "lead-seat.test.ts",
+    "lead-succession.test.ts",
+    "lean-notices.test.ts",
+    "limits-fuzz.test.ts",
+    "liveness-agreement.test.ts",
+    "load-resilience.test.ts",
+    "login.test.ts",
+    "loop-detector.test.ts",
+    "mcp-connection-gate.test.ts",
+    "mcp-connector-report.test.ts",
+    "mcp-leases.test.ts",
+    "mcp-lifecycle.test.ts",
+    "mcp-policy-context.test.ts",
+    "mcp-preflight.test.ts",
+    "mcp-relay-context.test.ts",
+    "mcp-relay-daemon.test.ts",
+    "mcp-reload-tools-list.test.ts",
+    "mcp-replay.test.ts",
+    "mcp-startup-fastpath.test.ts",
+    "mcp-update-handoff.test.ts",
+    "mcp.test.ts",
+    "message-prefix.test.ts",
+    "native-harness-permissions.test.ts",
+    "native-opencode-binding.test.ts",
+    "nexus-presence.test.ts",
+    "on-behalf-of.test.ts",
+    "opencode-binding.test.ts",
+    "opencode-dual-host-wake.test.ts",
+    "opencode-duplicate-loop.test.ts",
+    "opencode-eviction.test.ts",
+    "opencode-hook-identity.test.ts",
+    "opencode-hooks.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-no-duplicate-loop.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-plugin-doctor.test.ts",
+    "opencode-plugin-wake.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "opencode-resume-notice.test.ts",
+    "opencode-resume-surface.test.ts",
+    "opencode-serve-ancestor.test.ts",
+    "opencode-wake-capture.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "outward-reversible.test.ts",
+    "owner-inbox-read.test.ts",
+    "owner.test.ts",
+    "pair.test.ts",
+    "peer-addr-heal.test.ts",
+    "peer-directory-roster.test.ts",
+    "permission-leases.test.ts",
+    "permission.test.ts",
+    "policy-caps.test.ts",
+    "policy-followup-regressions.test.ts",
+    "policy-notices.test.ts",
+    "policy-records.test.ts",
+    "policy-review-regressions.test.ts",
+    "policy-revocation-time.test.ts",
+    "policy-ttl.test.ts",
+    "policy-wake-integrity.test.ts",
+    "policy.test.ts",
+    "principal-policy.test.ts",
+    "private-files.test.ts",
+    "probe.test.ts",
+    "proc-evidence.test.ts",
+    "project-inbox.test.ts",
+    "project-key-store.test.ts",
+    "project-lead-address.test.ts",
+    "project-lead-mcp.test.ts",
+    "project-ledger-crosshost.test.ts",
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "project-membership.test.ts",
+    "project-replay.test.ts",
+    "prompt-hook.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "prune-lock-time.test.ts",
+    "receipts-watcher.test.ts",
+    "recipient-truth.test.ts",
+    "relay-client.test.ts",
+    "relay-crash-drills.test.ts",
+    "relay-depth-conversation.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-grant.test.ts",
+    "relay-leases.test.ts",
+    "relay-move.test.ts",
+    "relay-poll-interval.test.ts",
+    "relay-recovery.test.ts",
+    "relay-stateless.test.ts",
+    "relay-v2.test.ts",
+    "remote-receipts.test.ts",
+    "rename.test.ts",
+    "replay-ledger.test.ts",
+    "replay.test.ts",
+    "repo-association.test.ts",
+    "resume-binding.test.ts",
+    "retention.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts",
+    "same-session-sibling.test.ts",
+    "same-session-takeover.test.ts",
+    "search.test.ts",
+    "send-idempotency.test.ts",
+    "send-urgent.test.ts",
+    "sender-receipts.test.ts",
+    "sender-verification.test.ts",
+    "session-binding.test.ts",
+    "session-prune.test.ts",
+    "session-socket.test.ts",
+    "session-start-mailboxes.test.ts",
+    "session-status.test.ts",
+    "setup-daemon.test.ts",
+    "setup.test.ts",
+    "spawn-budget.test.ts",
+    "stale-lease-sweep.test.ts",
+    "stall-alert.test.ts",
+    "status-endpoint.test.ts",
+    "status-identity.test.ts",
+    "status-inbox.test.ts",
+    "status-json.test.ts",
+    "status-surface.test.ts",
+    "status-v2.test.ts",
+    "statusline-suggest.test.ts",
+    "store-delivery.test.ts",
+    "store-version.test.ts",
+    "stranded.test.ts",
+    "subject-truncate.test.ts",
+    "sync-client.test.ts",
+    "task-address.test.ts",
+    "task-coord.test.ts",
+    "tool-shape.test.ts",
+    "transport-compat.test.ts",
+    "trust.test.ts",
+    "unanswered.test.ts",
+    "validation-t1-t5.test.ts",
+    "version-json.test.ts",
+    "wake-dispatch.test.ts",
+    "wake-outcomes.test.ts",
+    "wake-policy.test.ts",
+    "wake-project-mail.test.ts",
+    "watch-midturn.test.ts",
+    "watch.test.ts",
+    "whoami-harness-session.test.ts"
+   ]
+  },
+  "module:src/opencode-dual-host.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Its only importer is opencode-duplicate-loop.ts, which appends opencodeDualHostChecks to its own doctor checks. Both are 33/177-line doctor-only diagnostics for 'two OpenCode processes on one session'. Merge findOpencodeDualHosts and opencodeDualHostChecks into opencode-duplicate-loop.ts.",
+   "tests": [
+    "opencode-wake-capture.test.ts"
+   ]
+  },
+  "module:src/opencode-duplicate-loop.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by doctor.ts and loop-detector.ts; T522 overlapping-assistant-turn scan of opencode.db, audit on change, doctor checks. It should absorb opencode-dual-host.ts.",
+   "tests": [
+    "opencode-duplicate-loop.test.ts"
+   ]
+  },
+  "module:src/opencode-permission.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "21 lines with one function, opencodePermissionDecision, imported only by http.ts for /v1/opencode-permission. It already imports resolveAgent from permission.ts, which holds the other OpenCode permission path (opencodePermissionPass). Move the function into permission.ts.",
+   "tests": []
+  },
+  "module:src/opencode-poller.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by wake.ts, http.ts, liveness.ts; T659/T688 lease-free wake targets for evicted OpenCode MCPs (pollerWakeTargets, serveBindingLive, wakeBindingsByAgent).",
+   "tests": [
+    "opencode-poller-wake.test.ts"
+   ]
+  },
+  "module:src/opencode-provider.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by wake.ts, mcp.ts, doctor.ts, identity-control.ts, identity-takeover.ts, liveness.ts, permission.ts, opencode-poller.ts, opencode-dual-host.ts; resolves the OpenCode serve pid and the service-versus-standalone host.",
+   "tests": [
+    "connector-skew.test.ts",
+    "liveness-agreement.test.ts",
+    "mcp.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-no-duplicate-loop.test.ts",
+    "opencode-no-meta-context.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-provider-boundary.test.ts",
+    "opencode-provider-takeover.test.ts",
+    "opencode-reconnect.test.ts",
+    "opencode-serve-ancestor.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "wake-dispatch.test.ts",
+    "wake-outcomes.test.ts"
+   ]
+  },
+  "module:src/opencode-sidebar.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by setup.ts; generates the OpenCode TUI sidebar plugin package and the mbx.status/v2 renderer types.",
+   "tests": [
+    "hud-new-vs-read.test.ts",
+    "opencode-sidebar.test.ts",
+    "setup-backup-prune.test.ts",
+    "setup-opencode-sidebar.test.ts"
+   ]
+  },
+  "module:src/opencode-wake-queue.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by wake.ts, http.ts, opencode-poller.ts; the per-(session, pid) loopback wake queue: poll, offer, msg_ receipt, busy/idle receipts.",
+   "tests": [
+    "connector-skew.test.ts",
+    "liveness-agreement.test.ts",
+    "opencode-dual-host-wake.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-plugin-wake.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-wake-receipt.test.ts"
+   ]
+  },
+  "module:src/outward-reversible.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by permission.ts; parses and preflights the single-command branch-push/draft-PR grammar for the outward-reversible class.",
+   "tests": [
+    "outward-reversible.test.ts"
+   ]
+  },
+  "module:src/owner-inbox.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by mcp.ts and cli.ts; the owner-granted, lease-free read-only inbox (mbx_owner_inbox, --owner-grant).",
+   "tests": [
+    "owner-inbox-read.test.ts"
+   ]
+  },
+  "module:src/owner.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by node.ts, cli.ts, doctor.ts, setup.ts, identity-backup.ts; the owner key (Keychain helper or passphrase file), owner session, autonomy and signing.",
+   "tests": [
+    "codex-hooks.test.ts",
+    "duet-lessons.test.ts",
+    "external-taint.test.ts",
+    "handoff.test.ts",
+    "hook-stop-read.test.ts",
+    "hooks.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-forward-project-cli.test.ts",
+    "identity-forward-project.test.ts",
+    "kimi-web.test.ts",
+    "lead-record.test.ts",
+    "opencode-permission-host.test.ts",
+    "outward-reversible.test.ts",
+    "owner-inbox-read.test.ts",
+    "owner.test.ts",
+    "policy.test.ts",
+    "project-key-store.test.ts",
+    "project-lead-address.test.ts",
+    "project-lead-mcp.test.ts",
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "project-replay.test.ts",
+    "provenance-reads-clear.test.ts",
+    "relay-leases.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts",
+    "stall-alert.test.ts",
+    "sync-client.test.ts",
+    "trust.test.ts",
+    "unanswered.test.ts",
+    "validation-t1-t5.test.ts",
+    "wake-policy.test.ts",
+    "wake-project-mail.test.ts"
+   ]
+  },
+  "module:src/peer-directory.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by roster.ts, http.ts, mcp.ts, doctor.ts, core.ts; T775 per-peer roster freshness and send warnings.",
+   "tests": [
+    "peer-directory-roster.test.ts"
+   ]
+  },
+  "module:src/permission.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, lead-grants.ts, opencode-permission.ts; the permission-hook decision path (decidePermission, approveKimi, opencodePermissionPass). Should absorb opencode-permission.ts.",
+   "tests": [
+    "action-context.test.ts",
+    "lead-grants.test.ts",
+    "opencode-permission-host.test.ts",
+    "permission-leases.test.ts",
+    "permission.test.ts",
+    "policy-followup-regressions.test.ts",
+    "policy-review-regressions.test.ts",
+    "session-binding.test.ts"
+   ]
+  },
+  "module:src/persona-gc.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts; T841 closes idle finished worker personas through the journaled T595 cutover.",
+   "tests": [
+    "project-inbox.test.ts"
+   ]
+  },
+  "module:src/policy.ts": {
+   "verdict": "keep",
+   "review": "inventoried",
+   "reason": "Imported by 15 src modules (node, mcp, cli, http, hud, lead-*, owner-inbox, ...); owner-signed policy, device, wake and inbox-read records and the computed policy line. Read header and exports only (729 lines).",
+   "tests": [
+    "codex-hooks.test.ts",
+    "delegation-note.test.ts",
+    "device-review-regressions.test.ts",
+    "duet-lessons.test.ts",
+    "external-taint.test.ts",
+    "hook-stop-read.test.ts",
+    "hooks.test.ts",
+    "kimi-web.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-grants.test.ts",
+    "lean-notices.test.ts",
+    "mcp-policy-context.test.ts",
+    "mcp-relay-context.test.ts",
+    "opencode-permission-host.test.ts",
+    "outward-reversible.test.ts",
+    "owner-inbox-read.test.ts",
+    "permission.test.ts",
+    "policy-caps.test.ts",
+    "policy-followup-regressions.test.ts",
+    "policy-notices.test.ts",
+    "policy-records.test.ts",
+    "policy-review-regressions.test.ts",
+    "policy-revocation-time.test.ts",
+    "policy-ttl.test.ts",
+    "policy.test.ts",
+    "principal-policy.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "relay-depth-conversation.test.ts",
+    "relay-leases.test.ts",
+    "sender-verification.test.ts",
+    "skill-relay-depth.test.ts",
+    "sync-client.test.ts",
+    "validation-t1-t5.test.ts",
+    "wake-policy.test.ts"
+   ]
+  },
+  "module:src/posttool.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by node.ts, cli.ts, hud.ts, project-inbox.ts, project-ledger.ts, identity-cleanup.ts; the post-tool hook fast-path markers that let the sh wrapper skip node.",
+   "tests": [
+    "hooks.test.ts",
+    "spawn-budget.test.ts"
+   ]
+  },
+  "module:src/presence.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by node.ts (TASK_RE), mcp.ts and cleo-presence.ts; 17-line leaf that writes session task/lane. Kept separate so node.ts does not load cleo-presence's child_process code.",
+   "tests": [
+    "cleo-presence.test.ts",
+    "roster.test.ts",
+    "task-address.test.ts"
+   ]
+  },
+  "module:src/private-files.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by node.ts, store.ts, cloud-key.ts, identity-backup.ts, nexus-presence.ts; the one symlink-refusing 0600/0700 permission enforcer.",
+   "tests": [
+    "private-files.test.ts"
+   ]
+  },
+  "module:src/probe.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts and roster.ts; `agentmbx probe`, the cross-harness autonomy check, plus cwdInProject used by roster.",
+   "tests": [
+    "probe.test.ts",
+    "project-key-store.test.ts"
+   ]
+  },
+  "module:src/proc.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by 22 src modules; process identity (pid plus start time), the proc table and session-id trackers.",
+   "tests": [
+    "control-republish.test.ts",
+    "handover-lease-session.test.ts",
+    "hook-connection.test.ts",
+    "hud.test.ts",
+    "identity-status.test.ts",
+    "identity-unknown-retry.test.ts",
+    "lead-liveness.test.ts",
+    "liveness-agreement.test.ts",
+    "load-resilience.test.ts",
+    "mcp-client-lifecycle.test.ts",
+    "mcp-connection-collision.test.ts",
+    "mcp-connection-endpoint.test.ts",
+    "mcp-connection.test.ts",
+    "mcp-lifecycle.test.ts",
+    "mcp-startup-fastpath.test.ts",
+    "opencode-serve-ancestor.test.ts",
+    "policy-followup-regressions.test.ts",
+    "proc-evidence.test.ts",
+    "proc-linux.test.ts",
+    "resume-binding.test.ts",
+    "session-prune.test.ts",
+    "setup.test.ts",
+    "stale-lease-sweep.test.ts",
+    "watch.test.ts"
+   ]
+  },
+  "module:src/project-directory.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by http.ts, project-mailbox.ts, receipts.ts; the signed cross-host project-mailbox advertisement and remote bare-name resolution.",
+   "tests": [
+    "project-mailbox-paired.test.ts"
+   ]
+  },
+  "module:src/project-inbox.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, persona-gc.ts, lead-escalation.ts, lead-succession.ts, lead-controls.ts; T595 mode-gated, journaled inbox cutovers and membership.",
+   "tests": [
+    "lead-escalation.test.ts",
+    "project-inbox.test.ts"
+   ]
+  },
+  "module:src/project-key.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by 18 src modules; the one project-key resolver (CLEO id, folder, git origin).",
+   "tests": [
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts",
+    "lead-succession.test.ts",
+    "project-inbox.test.ts",
+    "project-key-store.test.ts",
+    "project-key.test.ts",
+    "project-lead-address.test.ts",
+    "project-mailbox-paired.test.ts"
+   ]
+  },
+  "module:src/project-ledger.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports.",
+   "tests": [
+    "project-key-store.test.ts",
+    "project-lead-address.test.ts",
+    "project-lead-mcp.test.ts",
+    "project-ledger-crosshost.test.ts",
+    "project-ledger.test.ts",
+    "project-membership.test.ts",
+    "sync-client.test.ts"
+   ]
+  },
+  "module:src/project-mailbox.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by 16 src modules; the project mailbox registry, bare-name rewrite and reader lookup.",
+   "tests": [
+    "identity-basename-migration.test.ts",
+    "identity-forward-project-cli.test.ts",
+    "identity-forward-project.test.ts",
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts",
+    "lead-succession.test.ts",
+    "project-inbox.test.ts",
+    "project-lead-address.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "wake-project-mail.test.ts"
+   ]
+  },
+  "module:src/project-slot.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by 21 src modules; a leaf (no store or node imports) defining the pm- slot name, so modules that enumerate deliveries can import it without a cycle. project-mailbox.ts re-exports it on purpose.",
+   "tests": [
+    "identity-forward-project.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "project-replay.test.ts",
+    "wake-project-mail.test.ts"
+   ]
+  },
+  "module:src/prompt-hook.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by hook-entry.ts and wake.ts; the Claude UserPromptSubmit fast path (read-only store, per-session state file).",
+   "tests": [
+    "lean-notices.test.ts",
+    "prompt-hook.test.ts"
+   ]
+  },
+  "module:src/receipt-push.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts (daemon minute pass, receipts subscribe) and lead-context.ts; opt-in coalesced receipt push (subscribeReceipts, runReceiptPush, outstandingReceipts) built on receipts.ts deliveryReceipts. Its TRUTH_ORDER ladder (inspected, returned) is stricter than receipt-query's RECEIPT_ORDER; see receipt-query.",
+   "tests": [
+    "lead-controls.test.ts"
+   ]
+  },
+  "module:src/receipt-query.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, mcp.ts, core.ts for `agentmbx receipts`/mbx_receipts (messageReceipts, waitForReceipts, receipt tokens). It keeps its own RECEIPT_ORDER rank ladder over the same deliveryReceipts rows that receipt-push ranks with TRUTH_ORDER, so `receipts --wait read` counts a metadata-only read or administrative return as read while receipt-push calls it inspected/returned; share one ladder (move receiptTruth/TRUTH_ORDER here or into receipts.ts).",
+   "tests": [
+    "delivery-receipts.test.ts",
+    "duet-lessons.test.ts"
+   ]
+  },
+  "module:src/receipts.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts.",
+   "tests": [
+    "delivery-guidance.test.ts",
+    "grok-wake.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-forward-project.test.ts",
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts",
+    "liveness-agreement.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-poll-liveness.test.ts",
+    "peer-directory-roster.test.ts",
+    "project-lead-address.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "receipts-watcher.test.ts",
+    "recipient-truth.test.ts",
+    "remote-receipts.test.ts",
+    "send-urgent.test.ts",
+    "sender-receipts.test.ts",
+    "stall-alert.test.ts",
+    "task-address.test.ts",
+    "wake-dispatch.test.ts",
+    "wake-policy.test.ts"
+   ]
+  },
+  "module:src/registry.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Chosen-identity registry (registerIdentity, noteProject, projectIdentities, session hints, stale binding cleanup); imported by 12 modules incl. node.ts, mcp.ts, cli.ts, http.ts, sync-daemon.ts.",
+   "tests": [
+    "chosen-identity.test.ts",
+    "duet-lessons.test.ts",
+    "grok-hooks.test.ts",
+    "hook-connection.test.ts",
+    "identity-basename-migration.test.ts",
+    "identity-claim-known.test.ts",
+    "identity-cleanup.test.ts",
+    "identity-forward-project-cli.test.ts",
+    "identity-forward-project.test.ts",
+    "identity-name-suggest.test.ts",
+    "lead-controls.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-escalation.test.ts",
+    "lead-grants.test.ts",
+    "lead-succession.test.ts",
+    "opencode-resume-notice.test.ts",
+    "probe.test.ts",
+    "project-inbox.test.ts",
+    "project-key-store.test.ts",
+    "project-key.test.ts",
+    "project-lead-address.test.ts",
+    "project-lead-mcp.test.ts",
+    "project-ledger-crosshost.test.ts",
+    "project-ledger.test.ts",
+    "project-mailbox-mcp.test.ts",
+    "project-membership.test.ts",
+    "project-replay.test.ts",
+    "repo-association.test.ts",
+    "resume-binding.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts",
+    "session-start-mailboxes.test.ts",
+    "stall-alert.test.ts",
+    "stranded.test.ts",
+    "sync-client.test.ts",
+    "unanswered.test.ts"
+   ]
+  },
+  "module:src/relay-client.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts, core.ts, hud.ts, relay-move.ts, sync-daemon.ts, but mostly for the one-liner relayFor; the rest is the legacy v1 transport (relayEnrol, relayDrainOutbox, relayPull) used only when relayTick reports a v1-only relay (cli.ts:1319). It has its own third copy of hop signing (pathname only) and deletes the outbox row on any HTTP 200 with no signed accept. Move relayFor into relay-v2.ts (or config) and retire the v1 path once no v1 relay remains.",
+   "tests": [
+    "relay-client.test.ts",
+    "relay-move.test.ts"
+   ]
+  },
+  "module:src/relay-grant.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Nexus grant_v1 attachment for relay hops (resolveRelayGrant, relayTarget, GRANT_RELAY_CODES); imported by relay-v2.ts, cli.ts (relay grant set/status) and doctor.ts. Distinct concern, well tested.",
+   "tests": [
+    "relay-grant.test.ts"
+   ]
+  },
+  "module:src/relay-lease.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Relay-issued agent identity leases (H2): enrolment/lease chain verification (checkRelayLease used by node.ts receive), attachRelayLease on send (node.ts), renewDueLeases in the daemon (cli.ts). No overlap with relay-v2 transport.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
+  },
+  "module:src/relay-move.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Owner-signed relay move (parseRelayMove, applyRelayMove, relayMovePass) imported by cli.ts daemon and owner command; distinct trust rule (owner-only, *.cleocode.dev, pinned key). Depends on relay-client only for relayFor.",
+   "tests": [
+    "relay-move.test.ts"
+   ]
+  },
+  "module:src/relay-ops.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Relay operator operations for `agentmbx relay` (lockStore, backupStore, restoreStore, rotateEpochOp, readOps); imported by cli.ts only, operates on relay-store's relay.db. Server-side ops, no overlap with the client modules.",
+   "tests": [
+    "relay-enrolment.test.ts",
+    "relay-recovery.test.ts"
+   ]
+  },
+  "module:src/relay-pace.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Daemon relay pass pacing (relayTick, relayDue, Retry-After, idle backoff); imported by cli.ts and relay-v2.ts (rememberMinPoll). It is the orchestrator of the v2 pass and small; could fold into relay-v2 but has a distinct, tested responsibility.",
+   "tests": [
+    "relay-poll-interval.test.ts"
+   ]
+  },
+  "module:src/relay-stateless.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Public package export `agentmbx/relay` (package.json exports) for node-less clients (Cleo Nexus); only internal importer is relay-grant.ts (RELAY_LIMITS). Overlap: signRelayRequest/relayRequestPayload duplicate relay-v2.ts's private hop() signing; relay-v2 should reuse this module's signer so the byte-for-byte relay-cf test covers the daemon too.",
+   "tests": [
+    "relay-stateless.test.ts",
+    "task-coord.test.ts",
+    "npm-pack.test.ts"
+   ]
+  },
+  "module:src/relay-store.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Durable SQLite store for the reference relay (SqliteRelayStore, RelayStore interface); imported by relay.ts, relay-ops.ts and cli.ts (relay serve). Server side.",
+   "tests": [
+    "relay-client.test.ts",
+    "relay-crash-drills.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-recovery.test.ts",
+    "relay-store.test.ts",
+    "relay-v2.test.ts"
+   ]
+  },
+  "module:src/relay-v2.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer.",
+   "tests": [
+    "relay-crash-drills.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-grant.test.ts",
+    "relay-recovery.test.ts",
+    "relay-v2.test.ts"
+   ]
+  },
+  "module:src/relay.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Reference store-and-forward relay server (RelayCore, startRelayServer) behind `agentmbx relay serve` (cli.ts) and the in-process relay every relay test runs against. Still serves the v1 routes that relay-client uses.",
+   "tests": [
+    "limits-fuzz.test.ts",
+    "relay-client.test.ts",
+    "relay-conformance.test.ts",
+    "relay-crash-drills.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-grant.test.ts",
+    "relay-poll-interval.test.ts",
+    "relay-recovery.test.ts",
+    "relay-store.test.ts",
+    "relay-v2.test.ts"
+   ]
+  },
+  "module:src/release-key.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Pinned release-manifest public key (9 lines), imported by update.ts and scripts/sign-manifest.mjs; trust anchor for self-update.",
+   "tests": [
+    "update.test.ts"
+   ]
+  },
+  "module:src/remote-receipts.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Cross-host signed delivery receipts (signReceipt, dueReceipts, acceptReceipt, remoteReceipts); imported by http.ts (LAN), relay.ts, relay-v2.ts (relay path) and receipts.ts.",
+   "tests": [
+    "project-ledger-crosshost.test.ts",
+    "project-mailbox-paired.test.ts",
+    "relay-v2.test.ts",
+    "remote-receipts.test.ts"
+   ]
+  },
+  "module:src/replay.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Bounded replay cursor paging (replayQuery, frames, epochs); imported by node.ts, mcp.ts (mbx_replay), lead-context.ts, catchup.ts.",
+   "tests": [
+    "catchup.test.ts",
+    "mcp-replay.test.ts",
+    "project-replay.test.ts",
+    "replay.test.ts"
+   ]
+  },
+  "module:src/repo-association.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Folder-to-git repo association without spawning git (readRepoAssociation, recordRepoAssociation, project_repos table); imported by node.ts, registry.ts, identity-status.ts, sync-daemon.ts.",
+   "tests": [
+    "repo-association.test.ts"
+   ]
+  },
+  "module:src/resume-notice.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Bounded harness-neutral resume notice (resumeNotice, takeServeEntry, takeResumeEntry); imported by cli.ts hook paths and exercised through each harness hook test.",
+   "tests": [
+    "codex-hooks.test.ts",
+    "handoff.test.ts",
+    "hermes-hooks.test.ts",
+    "hooks.test.ts",
+    "kimi-resume-notice.test.ts",
+    "opencode-resume-surface.test.ts"
+   ]
+  },
+  "module:src/retention.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Opt-in pruning of settled mail with tombstones (prune, pruneBatched, configuredRetention); imported by cli.ts (prune, daemon housekeeping) and scripts/measure-prune-lock.mjs.",
+   "tests": [
+    "housekeeping.test.ts",
+    "prune-lock-time.test.ts",
+    "relay-recovery.test.ts",
+    "retention.test.ts"
+   ]
+  },
+  "module:src/roster.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Live agent roster for mbx_agents (buildRoster, rosterText); imported by mcp.ts. Distinct from status-schema, which only defines the AgentsV1 shape it fills.",
+   "tests": [
+    "agents-directory.test.ts",
+    "fleet.test.ts",
+    "liveness-agreement.test.ts",
+    "peer-directory-roster.test.ts",
+    "roster.test.ts"
+   ]
+  },
+  "module:src/service.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "launchd/systemd service install, app bundle install/refresh (installService, refreshAppBundle, serviceLabel); imported by cli.ts, doctor.ts, owner.ts.",
+   "tests": [
+    "app-refresh.test.ts",
+    "desktop.test.ts"
+   ]
+  },
+  "module:src/session-taint.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Conversation external-taint and exposure/clearance records (readSessionTaint, recordSessionExposure, acceptSessionClearance); imported by node.ts, cli.ts, mcp.ts, core.ts, lead-grants.ts, owner.ts, action-context.ts, permission.ts. Security-relevant.",
+   "tests": [
+    "action-context.test.ts",
+    "cli-send-taint.test.ts",
+    "content-provenance-records.test.ts",
+    "external-taint.test.ts",
+    "lead-delegated-policy.test.ts",
+    "lead-grants.test.ts",
+    "mcp-startup-fastpath.test.ts",
+    "outward-reversible.test.ts",
+    "permission.test.ts",
+    "provenance-reads-clear.test.ts",
+    "provenance-send-context.test.ts",
+    "same-session-sibling.test.ts"
+   ]
+  },
+  "module:src/setup.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge.",
+   "tests": [
+    "agy-harness.test.ts",
+    "claude-plugin.test.ts",
+    "doctor-codex-hooks.test.ts",
+    "doctor-shell-word.test.ts",
+    "doctor-statusline.test.ts",
+    "grok-hooks.test.ts",
+    "grok-wake.test.ts",
+    "hermes-consent-node.test.ts",
+    "hermes-hooks.test.ts",
+    "interpreter-node.test.ts",
+    "launcher.test.ts",
+    "opencode-dual-host-wake.test.ts",
+    "opencode-duplicate-loop.test.ts",
+    "opencode-hooks.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-no-duplicate-loop.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-plugin-doctor.test.ts",
+    "opencode-plugin-wake.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-resume-surface.test.ts",
+    "opencode-resume.test.ts",
+    "opencode-start-note.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "owner.test.ts",
+    "permission.test.ts",
+    "setup-backup-prune.test.ts",
+    "setup-opencode-sidebar.test.ts",
+    "setup-unmarked-hooks.test.ts",
+    "setup.test.ts",
+    "skill-links.test.ts",
+    "skill-selfheal.test.ts",
+    "spawn-budget.test.ts",
+    "statusline-suggest.test.ts",
+    "version-json.test.ts"
+   ]
+  },
+  "module:src/status-identity.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Exact status-display identity resolution (resolveStatusIdentity, 38 lines); imported by cli.ts, hud.ts, http.ts, statusline-suggest.ts.",
+   "tests": [
+    "hermes-hook-large-payload.test.ts",
+    "opencode-hook-identity.test.ts",
+    "status-identity.test.ts",
+    "status-inbox.test.ts"
+   ]
+  },
+  "module:src/status-inbox.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "16 lines of types only (StatusInboxMessage, StatusV2WithInbox), imported only by hud.ts; it extends status-schema's StatusV2. Merge into status-schema.ts as the optional inbox.recent field type.",
+   "tests": [
+    "opencode-sidebar.test.ts"
+   ]
+  },
+  "module:src/status-schema.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "mbx.status/v2 and mbx.agents/v1 contract types plus validateAgentsV1; imported by roster.ts, cli.ts, hud.ts, http.ts, opencode-sidebar.ts, status-inbox.ts and pinned by the cloud repo.",
+   "tests": [
+    "agents-directory.test.ts",
+    "claude-statusline.test.ts",
+    "opencode-sidebar.test.ts",
+    "roster-mcp.test.ts",
+    "roster.test.ts",
+    "status-surface.test.ts"
+   ]
+  },
+  "module:src/status-sync.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Allowlist of status fields that may leave the machine (allowStatus); imported by sync-daemon.ts and sync-projection.ts. Privacy boundary; covered indirectly by sync-projection.test (T423 status case).",
+   "tests": [
+    "sync-projection.test.ts"
+   ]
+  },
+  "module:src/statusline-suggest.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "`agentmbx statusline suggest` proposal and apply (statuslineSuggest, applyStatuslineProposal); imported by cli.ts, reuses setup.ts helpers.",
+   "tests": [
+    "statusline-suggest.test.ts"
+   ]
+  },
+  "module:src/stdin.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Non-blocking-safe stdin reads for hook/CLI payloads (readStdin, stdinIsTTY, primeStdin); imported by cli.ts, prompt-hook.ts, hook-entry.ts.",
+   "tests": [
+    "stdin.test.ts"
+   ]
+  },
+  "module:src/store.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The SQLite store every module uses (Store, MessageRow); 30+ importers incl. node.ts, wake.ts, mcp.ts, cli.ts.",
+   "tests": [
+    "agents-directory.test.ts",
+    "cli-diagnostics.test.ts",
+    "cli-send-busy.test.ts",
+    "codex-activity.test.ts",
+    "content-provenance-records.test.ts",
+    "diagnostics.test.ts",
+    "identity-lease-process-races.test.ts",
+    "identity-leases.test.ts",
+    "mcp-startup-fastpath.test.ts",
+    "policy-caps.test.ts",
+    "policy.test.ts",
+    "private-files.test.ts",
+    "project-mailbox.test.ts",
+    "prompt-hook.test.ts",
+    "prune-lock-time.test.ts",
+    "replay-ledger.test.ts",
+    "replay.test.ts",
+    "session-status.test.ts",
+    "store-delivery.test.ts",
+    "store-version.test.ts",
+    "task-address.test.ts",
+    "version-json.test.ts"
+   ]
+  },
+  "module:src/stranded.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Phantom mailboxes, never-claimed returns, escalation and lead surfacing for unheld mail; imported by cli.ts, doctor.ts, sync-daemon.ts, persona-gc.ts. Different trigger from unanswered.ts (unheld mailbox vs read-but-unanswered).",
+   "tests": [
+    "lead-controls.test.ts",
+    "lead-escalation.test.ts",
+    "project-inbox.test.ts",
+    "project-lead-address.test.ts",
+    "project-mailbox.test.ts",
+    "stranded.test.ts"
+   ]
+  },
+  "module:src/sync-client.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Cloud sync POST writer (syncOnce, link records, PoP signing); imported by sync-daemon.ts and fleet.ts.",
+   "tests": [
+    "cloud-key.test.ts",
+    "fleet.test.ts",
+    "sync-client.test.ts"
+   ]
+  },
+  "module:src/sync-daemon.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Host sync tick (loadSyncSnapshot, syncTick, armDaemonSync, policyScope); imported by cli.ts daemon.",
+   "tests": [
+    "policy-caps.test.ts",
+    "project-mailbox.test.ts",
+    "repo-association.test.ts",
+    "sync-client.test.ts"
+   ]
+  },
+  "module:src/sync-projection.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Allowlisted SyncBatch projection per contract version (projectSync, projectLocalPath); imported by sync-client.ts and sync-daemon.ts.",
+   "tests": [
+    "fleet.test.ts",
+    "repo-association.test.ts",
+    "sync-client.test.ts",
+    "sync-projection.test.ts"
+   ]
+  },
+  "module:src/task-coord.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Pure task/v1 coordination metadata (checkTaskMeta, buildTaskMetadata, readTaskMeta); re-exported by core.ts and relay-stateless.ts (both public package entries).",
+   "tests": [
+    "task-coord.test.ts"
+   ]
+  },
+  "module:src/unanswered.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Read-but-unanswered reminders and lead alerts (autoAckRead, unansweredReminder, leadToAlert, sweepUnanswered); imported by node.ts, wake.ts, cli.ts.",
+   "tests": [
+    "lead-escalation.test.ts",
+    "unanswered.test.ts"
+   ]
+  },
+  "module:src/update.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Signed self-update (verifyManifest, checkForUpdate, updateCommand), imported by cli.ts, mcp.ts, hud.ts, service.ts; keep the module but its SERVICE_LABEL constant duplicates service.ts serviceLabel() and ignores MBX_SERVICE_LABEL, so restartDaemon kickstarts the default job even when a custom label is installed. Use serviceLabel and service.ts's plist/unit path helper.",
+   "tests": [
+    "update.test.ts"
+   ]
+  },
+  "module:src/version.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "version(), installKind(), entryPath() (31 lines); imported by 17 modules.",
+   "tests": [
+    "claude-plugin.test.ts",
+    "connector-skew.test.ts",
+    "doctor-daemon.test.ts",
+    "doctor-json.test.ts",
+    "doctor-kimi-desktop.test.ts",
+    "hud-new-vs-read.test.ts",
+    "interpreter-node.test.ts",
+    "mcp-connector-report.test.ts",
+    "opencode-dual-host-wake.test.ts",
+    "opencode-duplicate-loop.test.ts",
+    "opencode-hooks.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-no-duplicate-loop.test.ts",
+    "opencode-permission-host.test.ts",
+    "opencode-plugin-wake.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-resume.test.ts",
+    "opencode-sidebar.test.ts",
+    "opencode-start-note.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "setup-backup-prune.test.ts",
+    "setup-daemon.test.ts",
+    "setup-opencode-sidebar.test.ts",
+    "spawn-budget.test.ts",
+    "store-version.test.ts",
+    "update.test.ts",
+    "version-json.test.ts"
+   ]
+  },
+  "module:src/wake-check.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "6-line adapter-boundary registry (setKimiHostedCheck/kimiHostedCheck) so node.ts never imports kimi-web.ts; imported by node.ts and kimi-web.ts. Intentional DI seam (T067), not dead.",
+   "tests": [
+    "kimi-web.test.ts"
+   ]
+  },
+  "module:src/wake-contract.ts": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Imported only by wake.ts, and only for the WakeOutcome/WakeReceipt types. Header still says 'Not wired into wake.ts yet (T178)'; CURRENT_CAPABILITIES, retryAdvice, isTerminal, WakeAdapter, SubmitGuard and WakeSkip have no src importer (tests only). Keep the outcome/receipt types (here or in wake.ts) and either wire or remove the unused adapter-capability contract.",
+   "tests": [
+    "hermes-hooks.test.ts",
+    "wake-contract.test.ts",
+    "wake-outcomes.test.ts"
+   ]
+  },
+  "module:src/wake-explain.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Read-only `agentmbx doctor wake` explanation (explainWake, formatWakeExplanation) reusing policy.ts and node.wakeDecision; imported by cli.ts.",
+   "tests": [
+    "wake-policy.test.ts"
+   ]
+  },
+  "module:src/wake-identity.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Exact lease/binding capture and recheck around a wake (captureWakeIdentity); imported by wake.ts and receipts.ts. Security fence distinct from wake.ts adapters.",
+   "tests": [
+    "cli-identity-handover.test.ts",
+    "codex-queue.test.ts",
+    "control-republish.test.ts",
+    "kimi-lease-session.test.ts",
+    "opencode-wake-capture.test.ts",
+    "wake-dispatch.test.ts",
+    "wake-outcomes.test.ts",
+    "wake-project-mail.test.ts",
+    "opencode-dual-host-wake.test.ts"
+   ]
+  },
+  "module:src/wake.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Wake adapters and dispatcher (dispatchWakes, wakeCodex/Opencode/Kimi, notifyDesktop, mute/stall/untaken logic); imported by cli.ts, mcp.ts, http.ts, doctor.ts, receipts.ts, loop-detector.ts.",
+   "tests": [
+    "authority-lifetime.test.ts",
+    "codex-queue.test.ts",
+    "connector-skew.test.ts",
+    "desktop.test.ts",
+    "envelope-metadata.test.ts",
+    "external-taint.test.ts",
+    "grok-wake.test.ts",
+    "hermes-hooks.test.ts",
+    "kimi-hosted-bind.test.ts",
+    "kimi-response-contract.test.ts",
+    "kimi-web.test.ts",
+    "lean-notices.test.ts",
+    "limits-fuzz.test.ts",
+    "mcp-relay-context.test.ts",
+    "opencode-dual-host-wake.test.ts",
+    "opencode-lost-receipt.test.ts",
+    "opencode-midturn-busy.test.ts",
+    "opencode-midturn.test.ts",
+    "opencode-no-duplicate-loop.test.ts",
+    "opencode-plugin-wake.test.ts",
+    "opencode-poller-wake.test.ts",
+    "opencode-post-turn.test.ts",
+    "opencode-response-contract.test.ts",
+    "opencode-wake-capture.test.ts",
+    "opencode-wake-receipt.test.ts",
+    "policy-caps.test.ts",
+    "policy-wake-integrity.test.ts",
+    "project-mailbox-paired.test.ts",
+    "project-mailbox.test.ts",
+    "prompt-hook.test.ts",
+    "receipts-watcher.test.ts",
+    "sender-receipts.test.ts",
+    "session-socket.test.ts",
+    "spawn-budget.test.ts",
+    "stall-alert.test.ts",
+    "wake-dispatch.test.ts",
+    "wake-outcomes.test.ts",
+    "wake-policy.test.ts",
+    "wake-project-mail.test.ts",
+    "watch-midturn.test.ts",
+    "watch.test.ts"
+   ]
+  },
+  "relay-http:/v1/relay/ack": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Legacy v1 cursor ack (src/relay.ts:599); the daemon calls it only when relayRoute reports a v1-only relay (src/cli.ts:1319 via relay-client.ts:110). Every relay in use runs this repo's `relay serve` (agentmbx-cloud apps/relay pins it, healthcheck /v2/relay/info), so fold into /v2/relay/ack and retire after old clients age out.",
+   "tests": [
+    "relay-conformance.test.ts",
+    "relay-client.test.ts"
+   ]
+  },
+  "relay-http:/v1/relay/challenge": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Enrolment challenge used by both the v1 client (relay-client.ts:38) and the v2 session (relay-v2.ts:340); no v2 replacement exists.",
+   "tests": [
+    "relay-enrolment.test.ts",
+    "relay-store.test.ts",
+    "limits-fuzz.test.ts"
+   ]
+  },
+  "relay-http:/v1/relay/enc-key": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "v1 enc-key pair (src/relay.ts:624, GET at 635) still published best effort by ensureEncAd (relay-v2.ts:382) only for pre-T168 senders; upgraded senders ignore it (relay-v2.ts comment). Merge into /v2/relay/enc-key and retire the v1 publish.",
+   "tests": [
+    "relay-enrolment.test.ts",
+    "relay-store.test.ts",
+    "relay-recovery.test.ts"
+   ]
+  },
+  "relay-http:/v1/relay/enrol": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Enrolment step for both v1 and v2 clients (relay-v2.ts:344, relay-client.ts:42); no v2 path replaces it.",
+   "tests": [
+    "relay-enrolment.test.ts",
+    "relay-grant.test.ts",
+    "relay-store.test.ts"
+   ]
+  },
+  "relay-http:/v1/relay/messages": {
+   "verdict": "consolidate",
+   "review": "source-reviewed",
+   "reason": "Legacy v1 push/pull queue (src/relay.ts:592, 598) used only by relayDrainOutbox/relayPull for a v1-only relay (src/cli.ts:1319); /v2/relay/items supersedes it with epochs, accept receipts and sender lists. Merge into /v2/relay/items and retire with /v1/relay/ack.",
+   "tests": [
+    "relay-conformance.test.ts",
+    "relay-client.test.ts",
+    "relay-store.test.ts"
+   ]
+  },
+  "relay-http:/v2/relay/ack": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Epoch-checked ack of pulled items (src/relay.ts:614) used by relay-v2.ts:713 and the stateless client (relay-stateless.ts:215).",
+   "tests": [
+    "relay-v2.test.ts",
+    "relay-stateless.test.ts"
+   ]
+  },
+  "relay-http:/v2/relay/enc-key": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Signed, expiring enc-key ad publish and lookup (src/relay.ts:630) used by ensureEncAd and peerEnc (relay-v2.ts:376, 463).",
+   "tests": [
+    "relay-enrolment.test.ts",
+    "relay-grant.test.ts"
+   ]
+  },
+  "relay-http:/v2/relay/info": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Relay key/epoch/poll-floor discovery and the hosted relay's healthcheck (src/relay.ts:564; relay-v2.ts:119, relay-pace.ts).",
+   "tests": [
+    "relay-v2.test.ts",
+    "relay-stateless.test.ts",
+    "relay-store.test.ts",
+    "relay-enrolment.test.ts",
+    "relay-poll-interval.test.ts",
+    "relay-grant.test.ts",
+    "relay-move.test.ts",
+    "relay-recovery.test.ts"
+   ]
+  },
+  "relay-http:/v2/relay/items": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Current push/pull queue for envelopes and receipts (src/relay.ts:604, 609) used by relayPushOutbox/relayReceive (relay-v2.ts:506, 550).",
+   "tests": [
+    "relay-v2.test.ts",
+    "relay-stateless.test.ts",
+    "relay-store.test.ts",
+    "relay-crash-drills.test.ts",
+    "relay-grant.test.ts"
+   ]
+  },
+  "relay-http:/v2/relay/rotate": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Moves a host's relay queue to its rotated key (core.rotate, src/relay.ts:570) called by announceRotationsToRelay (relay-v2.ts:402).",
+   "tests": [
+    "relay-store.test.ts"
+   ]
+  },
+  "relay-http:/v2/relay/senders": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Signed allow-list of sender keys (publishSenders, src/relay.ts:619) pushed by relay-v2.ts:422 whenever the peer set changes. Heuristic found no tests; relay-v2 drives it end to end.",
+   "tests": [
+    "relay-v2.test.ts",
+    "relay-store.test.ts"
+   ]
+  }
+ },
+ "gaps": [
+  {
+   "id": "cli-pairing-two-hosts",
+   "detail": "pair, join, pair approve, peers, peers addr, peers remove and discover have no CLI test. Pairing two machines through the commands is unproven; only the protocol functions run in-process (pair.test.ts pairJoin, lan.test.ts pairWith, peer-addr-heal.test.ts, key-rotation.test.ts notifyUnpair)."
+  },
+  {
+   "id": "cross-device-send-two-daemons",
+   "detail": "No test sends with 'agentmbx send --to name@otherhost' and proves arrival on a second host. Cross-host delivery (lan.test.ts, project-mailbox-paired.test.ts, remote-receipts.test.ts) uses in-process nodes with startServer+flushOutbox, never two 'agentmbx daemon' processes running their 2 s tick."
+  },
+  {
+   "id": "provider-to-provider-cross-host-wake",
+   "detail": "No test proves that mail from one provider's session (e.g. Claude) on host A wakes a different provider's session (Codex, Kimi, OpenCode, Grok) on paired host B. Wake tests are single-host or cover only the watcher on the home host (project-mailbox-paired.test.ts)."
+  },
+  {
+   "id": "owner-device-cert-push",
+   "detail": "owner add-device and revoke-device claim that the certificate is pushed to peers and that the peer then takes your policies. Neither CLI path is tested; wake-policy.test.ts only issues makeDevice records locally."
+  },
+  {
+   "id": "policy-wake-inbox-read-cli",
+   "detail": "policy wake (including --from-hosts and --any-depth) and policy inbox-read are never run as commands. Cross-host wake authority from a paired host's sender is shown only on records built directly."
+  },
+  {
+   "id": "lead-set-grant-revoke-cli",
+   "detail": "lead set, lead grant, lead revoke and lead context have no CLI test. That includes the owner-signature flow and the outward-reversible grants that help says members get."
+  },
+  {
+   "id": "host-rotate-cli",
+   "detail": "host rotate claims peers accept the rotation without re-pairing. Tested only as functions (key-rotation.test.ts); the command and its announce output are not."
+  },
+  {
+   "id": "identity-import-replacement-machine",
+   "detail": "identity import claims paired peers accept the restored host. retention.test.ts only round-trips export/import in one home; no peer is shown accepting the restored key."
+  },
+  {
+   "id": "nexus-cli",
+   "detail": "nexus link, status and unlink are never run as commands. Presence posting is tested only as functions (nexus-presence.test.ts)."
+  },
+  {
+   "id": "relay-lease-cli",
+   "detail": "agent-lease renew, owner revoke-agent and the success path of owner enrol-agent are not run as commands. relay-leases.test.ts covers agent-key init, agent-lease show and one enrol-agent refusal."
+  },
+  {
+   "id": "receipts-subscribe-cli",
+   "detail": "receipts subscribe, unsubscribe and subscription have no CLI test (lead-controls.test.ts calls the functions)."
+  },
+  {
+   "id": "daemon-install-service",
+   "detail": "daemon install and uninstall (launchd/systemd) are never exercised; setup-daemon.test.ts asserts the install does NOT run."
+  },
+  {
+   "id": "update-binary-replace",
+   "detail": "update --yes replacing the SEA binary, and update --check through the CLI, are untested; update.test.ts covers manifest and verify functions only."
+  },
+  {
+   "id": "claude-channel-idle-wake",
+   "detail": "agentmbx claude claims that an idle session wakes when mail arrives. claude-launcher.test.ts only checks that the channel flag is injected."
+  },
+  {
+   "id": "untested-read-views",
+   "detail": "agents, audit, fleet, discover, notify-test, wake mute and wake unmute have no test that runs the command."
+  },
+  {
+   "id": "codex-hooks-cli-exit",
+   "detail": "codex-hooks enroll is meant to exit 1 on unverified or concurrent drift (cli.ts:434-435). That mapping is untested; codex-hook-trust.test.ts calls codexHooks directly."
+  },
+  {
+   "id": "owner-clear-inert",
+   "detail": "owner clear/attest stores a signed clearance that no code reads (currentSessionClearance has no caller), so the help line's 'session-wide exposure snapshot' does nothing yet."
+  },
+  {
+   "id": "cross-device-wake-e2e",
+   "detail": "Only wake-policy.test.ts AC6/AC7 cover a paired host's mail waking a session, and they call alpha.receive() in-process then dispatchWakes with a stub wake. No test carries mail over the real /v1/envelopes LAN hop or the /v2/relay/items relay and then wakes an idle session through a provider adapter (claude/codex/kimi/opencode/hermes/grok); relay tests (relay-v2, relay-stateless) never call dispatchWakes."
+  },
+  {
+   "id": "per-provider-receipt-truth",
+   "detail": "Receipts expose delivered/notified/read/acked plus wake outcomes (admitted/not_submitted), and mbx_delivery reports task_completion: not-reported, so completed work is never recorded or distinguished from an ack for any provider. No test walks each of claude, codex, kimi, opencode, hermes and grok through notified -> read -> acked and asserts the states stay distinct; hermes has wake-outcome tests (hermes-hooks.test.ts) but no sender-receipt state test, and grok/kimi only appear in HUD/watch read tests."
+  },
+  {
+   "id": "office-wake-receipt-mismatch",
+   "detail": "recipientReceipts (src/receipts.ts:114) reports a project-office recipient with a live lead as live-next-prompt regardless of kind or needs_reply, and wakeWarnings (src/mcp.ts:432) then tells a needs_reply sender the office 'will not be woken'; yet the T557 dispatcher does wake the lead for office mail (wake-project-mail.test.ts AC1). Direct-address mail to the same lead reports live-wake. No test sends the same needs_reply request both direct and to the office and checks the receipt and warning against the actual wake."
+  },
+  {
+   "id": "mcp-relay-non-macos",
+   "detail": "The daemon starts startMcpRelay only on darwin (src/cli.ts:1332) and the launcher defaults MBX_MCP_RELAY to 1 only on darwin (src/launcher.ts:41). The only relay round-trip test is skipped off macOS (test/mcp-relay-daemon.test.ts:29), so required CI (ubuntu-24.04) never runs it. Untested off macOS: MBX_MCP_RELAY=1 forced on Linux (no mcp.sock, shim must fall back; only the no-daemon fallback test runs there), the lsof unix-socket peer check (mcp-relay.ts:51) on Linux lsof, and nc -U variants (OpenBSD, GNU, busybox). (The macOS shards of the release workflow do run test/mcp-relay-daemon.test.ts; only PR CI, which is Ubuntu, never does.)"
+  },
+  {
+   "id": "daemon-loop-untested",
+   "detail": "The daemon tick, the 10 s beacon change detection, the 60 s pass ordering and the remind/updCheck notify wrappers are inline closures in src/cli.ts that no test runs; only the functions they call are tested."
+  },
+  {
+   "id": "kimi-desktop-plugin-install",
+   "detail": "No test calls writeDesktopPlugin, installDesktopPlugin or removeDesktopPlugin (src/kimi-desktop.ts): no test proves the generated kimi.plugin.json/bin wrapper, the hasErrors refusal, or the tolerated reloadActiveSessions failure."
+  },
+  {
+   "id": "action-context-unreachable",
+   "detail": "src/action-context.ts is tested only in isolation: no production path constructs ActionContextBoundary and the adapter registry is empty, so the tests prove no runtime behaviour."
+  },
+  {
+   "id": "cli-identity-agy-env-select",
+   "detail": "withCliIdentity's CLI-path choice of an agy candidate by ANTIGRAVITY_CONVERSATION_ID (and its refusal when it mismatches) is not exercised by the cli-identity test importers; only agy-mcp-conversations.test.ts sets that variable, at the MCP level."
+  },
+  {
+   "id": "codex-rollout-lookup-drift",
+   "detail": "The rollout-file lookup is implemented three times (codex-home.ts, codex-activity.ts, identity-availability.ts). No test proves they agree for a thread in a non-default (Orca) CODEX_HOME; codex-queue.test.ts covers only codexHomeFor."
+  },
+  {
+   "id": "opencode-wake-poll-cancel",
+   "detail": "Nothing asserts that the plugin's long poll closing before an offer (http.ts onClose -> cancelOpencodeWake) frees the slot, or that waitForOpencodeWake's 20 s timeout resolves null and removes it. opencode-poll-liveness.test.ts aborts a poll, but it checks only the activity record."
+  },
+  {
+   "id": "opencode-wake-idle-eviction",
+   "detail": "completeOpencodeWake's idle receipts are capped at 512 sessions (IDLE_MAX), dropping the oldest. No test covers the cap or eviction. Only opencodeIdleAt's basic post-turn behaviour is tested (opencode-post-turn.test.ts)."
+  },
+  {
+   "id": "project-mailbox-test-static-scan",
+   "detail": "project-mailbox.test.ts appears in the test lists of lead-controls, lead-escalation, loop-detector, mcp, persona-gc, probe, project-inbox, project-ledger and prompt-hook only because its enumeration contract greps their source text. It proves query shape, not behaviour, and is excluded from tests_verified for those modules."
+  },
+  {
+   "id": "relay-v2-hop-signing-unchecked-against-relay-cf",
+   "detail": "Every daemon relay test (relay-v2, relay-crash-drills, relay-grant, relay-poll-interval) runs against the in-process reference RelayCore (src/relay.ts), not the production relay-cf. Only relay-stateless.test checks hop signing byte for byte against relay-cf, and relay-v2.ts signs hops with its own private hop() copy, so wire drift in the daemon's cross-device path would go unnoticed."
+  },
+  {
+   "id": "relay-v1-drain-deletes-on-200",
+   "detail": "relay-client.ts relayDrainOutbox drops the outbox row on any HTTP 200 with no signed relay accept, and relayPull acks the cursor regardless of receive outcome; relay-client.test covers only the happy path. No test proves mail is not lost when a v1 relay answers 200 without storing, or when receive rejects an item before the ack."
+  },
+  {
+   "id": "daemon-relay-pass-composition",
+   "detail": "The daemon's composed relay pass in cli.ts (relayTick, then the v1 fallback, relaySettle, renewDueLeases, relayMovePass) is only exercised piecewise; no test drives one daemon tick end to end across two hosts to prove ordering (for example a relay move mid-pass, or lease renewal failure leaving mail queued)."
+  },
+  {
+   "id": "receipt-ladders-disagree",
+   "detail": "receipt-query RECEIPT_ORDER and receipt-push TRUTH_ORDER rank the same delivery rows differently (metadata-only read, administrative return); no test pins what `agentmbx receipts --wait read` reports for a body-withheld read or a stranded-mail return."
+  },
+  {
+   "id": "wake-contract-capabilities-unenforced",
+   "detail": "wake-contract.test checks CURRENT_CAPABILITIES and retryAdvice as data, but nothing in src uses them, so no test proves each real adapter in wake.ts (codex exit-status, opencode, kimi, desktop notice-only) emits outcomes and receipt strengths consistent with its declared capabilities."
+  },
+  {
+   "id": "update-restart-custom-service-label",
+   "detail": "update.ts restartDaemon uses the hardcoded SERVICE_LABEL com.agentmbx.daemon while service.ts installs under serviceLabel() (MBX_SERVICE_LABEL). No test covers restart after self-update for a non-default label, so an update could restart nothing or the wrong job."
+  },
+  {
+   "id": "direct-lead-admission-pending",
+   "detail": "Reported by axiom-recovery-verifier (mbx 01MA58KJV9M53VR2F42MTRD0HG): direct requests to cleocode-lead@macbook returned wake/dispatcher admission pending and stayed read 0, while the cleocode project office answered live-next-prompt with no wake even with needs_reply. No test sends the same request both ways and checks wake, read and completion."
+  },
+  {
+   "id": "orca-same-name-binding",
+   "detail": "A same-name Orca status is not proof that the mailbox is bound to the currently leased Claude harness; no test distinguishes an Orca worker presence from the leased provider session holding the identity."
+  }
+ ]
+}
