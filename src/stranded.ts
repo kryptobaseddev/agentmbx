@@ -9,7 +9,7 @@ import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot 
 import { mailboxLiveness } from "./receipts.ts";
 import { coalesceUrgentNotice, sendOnce } from "./lead-escalation.ts";
 import { effectiveMode, escalationLadder } from "./lead-seat.ts";
-import { isSlotName } from "./project-slot.ts";
+import { isSlotName, SLOT_GLOB } from "./project-slot.ts";
 
 export const DEFAULT_RETURN_DAYS = 7;
 const SINCE_KEY = "stranded-return-since";
@@ -123,6 +123,7 @@ export function escalateUnheldMail(node: MbxNode, now = Date.now(), notify?: (su
     const urgent = r.kind === "alert" || (JSON.parse(r.envelope) as Envelope).needs_reply === true;
     if (!urgent) continue;
     if (node.store.get(escalatedKey(r.id, r.mailbox))) continue;
+    if (surfacedHold(node, r.id, r.mailbox, now)) continue; // T835: the project's live lead has it; the owner hears only if it is still unacked later
     const why: EscalatedCopy["urgent"] = r.kind === "alert" ? "alert" : "needs-reply";
     node.store.set(escalatedKey(r.id, r.mailbox), new Date(now).toISOString()); // before the notice: at most one per copy
     // T493: a project mailbox has no holder to claim; its reader is the project's lead, so the remedy is the lead's, not "claim pm-...".
@@ -149,57 +150,92 @@ export function escalatedCount(node: MbxNode, mailbox: string): number {
 // ---- T835: stranded persona mail reaches the project's live lead ---------------------------------------------------------
 // A member persona whose session ended leaves its mail unread for weeks, and the owner gets desktop notices they cannot act on.
 // Under an owner-signed balanced or yolo lead mode, once the mailbox has had no live holder for the ladder's reassign time, the
-// project's live lead office gets one digest per mailbox (ids, senders, subjects: the lead already reads every project body) and
-// can mbx_forward or reassign. Nothing moves or is acked: originals stay with their own mailbox and policy comes from each
-// original sender. The urgent copies listed are marked escalated, so the owner is not also notified for them.
+// project's live lead office gets one digest per mailbox and can mbx_forward or reassign. Nothing moves or is acked: originals
+// stay with their own mailbox and policy comes from each original sender.
+// - Subjects are listed only where the project ledger would show them: never for outside content (quarantined elsewhere too)
+//   and never for mail also delivered to another project's office (private to that office, project-ledger.ts).
+// - At most one digest per mailbox per reassign time, and only when new mail arrived; a newer digest acks the older one.
+// - Listed urgent copies hold their owner notice for the ladder's owner time (not for good): if they are still unacked then,
+//   escalateUnheldMail notifies the owner as before. A digest that lists urgent mail asks for a reply, so a read does not ack it.
 
 export const SURFACE_LIST_MAX = 50;
 const surfacedKey = (mailbox: string) => `stranded-surfaced:${mailbox}`;
+const heldKey = (id: string, mailbox: string) => `surfaced-hold:${id}:${mailbox}`;
 
-export interface SurfacedMailbox { mailbox: string; office: string; project: string; unread: number; urgent: number; newest: string }
+/** True while a T835 digest holds this copy's owner notice. */
+export function surfacedHold(node: MbxNode, id: string, mailbox: string, now: number): boolean {
+  const until = Number(node.store.get(heldKey(id, mailbox)) ?? 0);
+  return now < until;
+}
+
+export interface SurfacedMailbox { mailbox: string; office: string; project: string; unread: number; urgent: number; newest: string; digest: string }
+
+type Row = { mailbox: string; id: string; sender: string; subject: string; kind: string; ts: string; needs_reply: number | null; outside: number; slots: string | null };
 
 export function surfaceStrandedToLead(node: MbxNode, now = Date.now(), o: { inspect?: (pid: number) => ProcessEvidence } = {}): SurfacedMailbox[] {
-  const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.ts ts, m.envelope envelope
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' ORDER BY d.agent, m.id`).all() as
-    { mailbox: string; id: string; sender: string; subject: string; kind: string; ts: string; envelope: string }[];
-  const by = new Map<string, typeof rows>();
-  for (const r of rows) by.set(r.mailbox, [...(by.get(r.mailbox) ?? []), r]);
+  const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.ts ts,
+      json_extract(m.envelope, '$.needs_reply') needs_reply, json_extract(m.envelope, '$.meta.origin')='external' outside,
+      (SELECT group_concat(x.agent) FROM deliveries x WHERE x.msg_id=m.id AND x.agent GLOB '${SLOT_GLOB}') slots
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND d.agent NOT GLOB '${SLOT_GLOB}' ORDER BY d.agent, m.id`).all() as Row[];
+  const by = new Map<string, Row[]>();
+  for (const r of rows) { const list = by.get(r.mailbox); if (list) list.push(r); else by.set(r.mailbox, [r]); }
   const out: SurfacedMailbox[] = [];
   for (const [mailbox, msgs] of by) {
-    if (isSlotName(mailbox) || !node.establishedLocalName(mailbox)) continue;
-    const keys = projectKeysOf(node.store, mailbox);
-    if (keys.length !== 1) continue; // no project, or several: no single lead to hand it to
-    const box = projectMailboxByKey(node.store, keys[0]!);
-    if (!box || box.home_host !== node.host) continue;
-    const mode = effectiveMode(node, box.key);
-    if (!mode.authorized || (mode.mode !== "balanced" && mode.mode !== "yolo")) continue; // strict or unsigned: today's path
-    const holder = mailboxLiveness(node, mailbox, now, o);
-    if (holder.live) continue;
-    if (!mailboxLiveness(node, box.slot, now, o).live) continue; // no live lead: the owner notice stays the remedy
-    const oldest = Date.parse(msgs[0]!.ts);
-    if (!(now - oldest >= escalationLadder(node, box.key).reassign_s * 1000)) continue;
-    const newest = msgs[msgs.length - 1]!.id;
-    if (node.store.get(surfacedKey(mailbox)) === newest) continue;
-    const urgentOf = (m: (typeof msgs)[number]) => m.kind === "alert" || (JSON.parse(m.envelope) as Envelope).needs_reply === true;
-    const urgent = msgs.filter(urgentOf);
-    const listed = [...msgs].reverse().slice(0, SURFACE_LIST_MAX);
-    const label = projectLabel(box);
-    const body = [
-      `${mailbox}@${node.host} is a member of project ${label} and has no live holder (${holder.detail}).`,
-      `${msgs.length} message(s) wait unacked there (${urgent.length} urgent), the oldest since ${msgs[0]!.ts}.`,
-      `As the project lead you can read each one (mbx_project, mbx_read) and re-deliver it to a live member (mbx_forward {id, to}), or move the whole mailbox (agentmbx lead inbox forward-retire ${mailbox} --to <agent> --project <dir>).`,
-      `Nothing was moved or acked; each message keeps its own sender's policy. This digest repeats only when new mail arrives there.`,
-      ``, `Newest first${msgs.length > SURFACE_LIST_MAX ? ` (${SURFACE_LIST_MAX} of ${msgs.length})` : ""}:`,
-      ...listed.map((m) => `- ${m.id} ${m.ts} from ${m.sender}${urgentOf(m) ? " [urgent]" : ""}: ${m.subject.replace(/\s+/g, " ").slice(0, 120)}`),
-    ].join("\n");
-    sendOnce(node, `stranded-surface:${mailbox}:${newest}`, { to: [box.slot], kind: "status",
-      subject: `${msgs.length} unread in ${mailbox} (no live holder): for the ${label} lead` , body });
-    node.store.tx(() => {
-      node.store.set(surfacedKey(mailbox), newest);
-      for (const m of urgent) if (!node.store.get(escalatedKey(m.id, mailbox))) node.store.set(escalatedKey(m.id, mailbox), new Date(now).toISOString());
-      node.store.audit("mailbox.surfaced", { mailbox, project: box.key, office: box.slot, unread: msgs.length, urgent: urgent.length, newest, mode: mode.mode });
-    });
-    out.push({ mailbox, office: box.slot, project: box.key, unread: msgs.length, urgent: urgent.length, newest });
+    try {
+      const done = surfaceOne(node, mailbox, msgs, now, o);
+      if (done) out.push(done);
+    } catch { /* one mailbox never stops the pass; the next minute retries it */ }
   }
   return out;
+}
+
+function surfaceOne(node: MbxNode, mailbox: string, msgs: Row[], now: number, o: { inspect?: (pid: number) => ProcessEvidence }): SurfacedMailbox | null {
+  if (isSlotName(mailbox) || !node.establishedLocalName(mailbox)) return null;
+  const keys = projectKeysOf(node.store, mailbox);
+  if (keys.length !== 1) return null; // no project, or several: no single lead to hand it to
+  const box = projectMailboxByKey(node.store, keys[0]!);
+  if (!box || box.home_host !== node.host) return null;
+  const mode = effectiveMode(node, box.key);
+  if (!mode.authorized || (mode.mode !== "balanced" && mode.mode !== "yolo")) return null; // strict or unsigned: today's path
+  const ladder = escalationLadder(node, box.key);
+  if (!(now - Date.parse(msgs[0]!.ts) >= ladder.reassign_s * 1000)) return null;
+  const newest = msgs[msgs.length - 1]!.id;
+  const last = (() => { try { return JSON.parse(node.store.get(surfacedKey(mailbox)) ?? "null") as { newest: string; at: number; digest: string } | null; } catch { return null; } })();
+  if (last && (last.newest === newest || now - last.at < ladder.reassign_s * 1000)) return null;
+  const holder = mailboxLiveness(node, mailbox, now, o);
+  if (holder.live) return null;
+  if (!mailboxLiveness(node, box.slot, now, o).live) return null; // no live lead: the owner notice stays the remedy
+  const urgentOf = (m: Row) => m.kind === "alert" || m.needs_reply === 1;
+  const urgent = msgs.filter(urgentOf);
+  const label = projectLabel(box);
+  const line = (m: Row) => {
+    const otherOffice = !!m.slots && m.slots.split(",").some((s) => s !== box.slot);
+    const what = m.outside ? "[outside content: open it with mbx_read]" : otherOffice ? "[another project office's mail: withheld]"
+      : `from ${m.sender}: ${m.subject.replace(/\s+/g, " ").slice(0, 120)}`;
+    return `- ${m.id} ${m.ts}${urgentOf(m) ? " [urgent]" : ""} ${what}`;
+  };
+  const body = [
+    `${mailbox}@${node.host} is a member of project ${label} and has no live holder (${holder.detail}).`,
+    `${msgs.length} message(s) wait unacked there (${urgent.length} urgent), the oldest since ${msgs[0]!.ts}.`,
+    `As the project lead you can read each one (mbx_project, mbx_read) and re-deliver it to a live member (mbx_forward {id, to}), or move the whole mailbox (agentmbx lead inbox forward-retire ${mailbox} --to <agent> --project <dir>).`,
+    `Nothing was moved or acked; each message keeps its own sender's policy.${urgent.length ? ` If the urgent ones are still unacked in ${ladder.owner_s} s, the owner is notified.` : ""} This digest replaces the previous one and repeats at most every ${ladder.reassign_s} s, only when new mail arrives.`,
+    ``, `Newest first${msgs.length > SURFACE_LIST_MAX ? ` (${SURFACE_LIST_MAX} of ${msgs.length})` : ""}:`,
+    ...[...msgs].reverse().slice(0, SURFACE_LIST_MAX).map(line),
+  ].join("\n");
+  let digest: string;
+  try {
+    digest = node.send({ from: "mbx", to: [box.slot], kind: urgent.length ? "request" : "status", ...(urgent.length ? { needs_reply: true } : {}),
+      subject: `${msgs.length} unread in ${mailbox} (no live holder): for the ${label} lead`, body }, undefined, undefined, undefined, undefined, { key: `stranded-surface:${mailbox}:${newest}` }).envelope.id;
+  } catch (e) {
+    if ((e as { code?: string }).code !== "IDEMPOTENT_DUPLICATE") throw e;
+    digest = last?.digest ?? "";
+  }
+  node.store.tx(() => {
+    node.store.set(surfacedKey(mailbox), JSON.stringify({ newest, at: now, digest }));
+    const until = String(now + ladder.owner_s * 1000);
+    for (const m of urgent) node.store.set(heldKey(m.id, mailbox), until);
+    node.store.audit("mailbox.surfaced", { mailbox, project: box.key, office: box.slot, unread: msgs.length, urgent: urgent.length, newest, digest, mode: mode.mode });
+  });
+  if (last?.digest && last.digest !== digest) try { node.ack(last.digest, box.slot, "superseded by a newer stranded-mail digest"); } catch { /* already acked or gone */ }
+  return { mailbox, office: box.slot, project: box.key, unread: msgs.length, urgent: urgent.length, newest, digest };
 }
