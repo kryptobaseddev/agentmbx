@@ -397,3 +397,32 @@ test("T595: mail from a paired host to a closed mailbox is refused, never stored
   assert.equal(w.asLead(w.plan("reopen", "shut").plan).outcome, "reopened");
   assert.equal(w.n.receive(from(["shut@alpha"], "after reopen"), "beta"), "accepted");
 });
+
+test("T841: the daemon closes idle member personas once the lead office was shown their mail; never the lead, never under strict", async (t) => {
+  const { closeIdlePersonas } = await import("../src/persona-gc.ts");
+  const { surfacedKey } = await import("../src/stranded.ts");
+  const w = world(t); w.mode("yolo");
+  w.dead("quiet"); w.dead("unshown"); w.dead("shown"); w.live("busy");
+  w.mail("unshown", "never surfaced");
+  const shownId = w.mail("shown", "surfaced");
+  w.n.store.set(surfacedKey("shown"), JSON.stringify({ newest: shownId, at: Date.now(), digest: "" }));
+  const later = Date.now() + 15 * 86_400_000;
+  assert.deepEqual(closeIdlePersonas(w.n, Date.now() + 86_400_000, { force: true, inspect: w.inspect }), [], "one idle day is not enough");
+  // A live session keeps heartbeating its lease; the lead's and busy's stay current.
+  for (const a of ["busy", "boss"]) w.n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=? WHERE name=?").run(later - 30_000, a);
+  w.set(later);
+  const closed = closeIdlePersonas(w.n, later, { force: true, inspect: w.inspect });
+  assert.deepEqual(closed.map((c) => c.name).sort(), ["quiet", "shown"], "unshown mail keeps a persona open; live and lead personas stay");
+  assert.equal(closed.find((c) => c.name === "shown")!.unread, 1);
+  for (const name of ["quiet", "shown"]) assert.notEqual(w.n.store.get(closedKey(name)), undefined);
+  for (const name of ["unshown", "busy", "boss"]) assert.equal(w.n.store.get(closedKey(name)), undefined);
+  assert.deepEqual(w.deliveries(shownId), ["shown:delivered"], "accepted mail stays");
+  const sent = w.n.send({ from: "outsider", to: ["quiet"], subject: "late", body: "late" });
+  assert.deepEqual(sent.local, []);
+  assert.ok(sent.warnings.some((x) => /quiet is closed to new mail.*write to the project office orbit/.test(x)), sent.warnings.join("; "));
+  assert.equal(w.audits("persona.closed").length, 2);
+  assert.deepEqual(closeIdlePersonas(w.n, later + 60_000, { inspect: w.inspect }), [], "at most one sweep an hour");
+
+  const s = world(t); s.mode("strict"); s.dead("quiet");
+  assert.deepEqual(closeIdlePersonas(s.n, later, { force: true, inspect: s.inspect }), [], "strict needs the owner: nothing closes");
+});

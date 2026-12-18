@@ -25,7 +25,7 @@ import { ensureRepoTable, recordRepoAssociation } from "./repo-association.js";
 import { resolveLeadRecipients } from "./lead-record.js";
 import { isSlotName } from "./project-slot.js";
 import { autoAckRead } from "./unanswered.js";
-import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases } from "./project-mailbox.js";
+import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases } from "./project-mailbox.js";
 import { Store } from "./store.js";
 export const DEFAULT_PORT = 7373;
 export const RETRY_HOURS = 72;
@@ -758,7 +758,8 @@ export class MbxNode {
             const renamed = name !== raw ? { renamed_from: raw } : {};
             // T595: a mailbox its project closed refuses new mail visibly; what it already accepted, and its history, stay.
             if ((!host || host === this.host) && this.store.get(`inbox-closed:${name}`) !== undefined) {
-                warnings.push(`${name}${CLOSED_NOTE}; not delivered here (its accepted mail and history stay)`);
+                const office = projectKeysOf(this.store, name).map((k) => projectMailboxByKey(this.store, k)).find((b) => b);
+                warnings.push(`${name}${CLOSED_NOTE}; not delivered here (its accepted mail and history stay)${office ? `; write to the project office ${projectLabel(office)} instead` : ""}`);
                 continue;
             }
             if (host) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.74 (2026-12-18)
+
+- **Finished worker personas close themselves (T841).** An Orca or cleo worker persona (`t14xxx-worker`, `-reviewer`) outlived its task with no holder, and its mail was surfaced to the lead office on every new arrival. Once a member persona has had no holder and no activity for 14 days (kv `persona-close-days`, 0 turns it off), and the lead office has already been shown everything still unread in it (T840 digest), the daemon closes it hourly. It does this through the journaled T595 cutover under the project's signed mode (balanced or yolo; strict and unsigned projects are left to the owner). New mail to a closed persona is refused with a warning that names the project office. Accepted mail and history stay, closed mailboxes leave the digests and owner notices, and `agentmbx lead inbox reopen <persona> --project <dir> --apply` undoes it. The lead, the owner, project offices, anyone a lead record names and a persona with a live or unknown holder are never closed. A merge sweep can close one persona on demand with `agentmbx lead inbox close <persona> --project <dir> --apply`.
+
 ## 0.5.73 (2026-12-18)
 
 - **One stranded-mail digest per project office (T840).** The first 0.5.72 pass sent one digest per stranded mailbox, 82 of them to a single office (most for one-message throwaway worker personas). A pass now sends each office one digest listing every surfaced member mailbox (unacked and urgent counts, oldest, holder state, up to 10 ids each and 50 in all, the mailboxes with urgent mail first), and acks the earlier digests of those mailboxes. Per-mailbox rate limits, owner-notice holds and `mailbox.surfaced` audit rows are unchanged.
