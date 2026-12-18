@@ -16,6 +16,10 @@ const command = (home: string, ...args: string[]) => spawnSync(process.execPath,
 
 for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI commands reach the existing MCP holder and retain exact receipts`, async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-control-")), node = new MbxNode(home, { host: "alpha" }), client = new Client({ name: cli, version: "test" });
+  // The MCP child heartbeats every 50 ms here (preload below), so this test's own writes contend with it for the write
+  // lock. On a starved macos-15-intel runner one wait passed the 5 s default (T843): give the test's connection the
+  // 30 s that production writers get through MBX_BUSY_DEADLINE_MS.
+  node.store.setBusyTimeout(30_000);
   const preload = join(home, "heartbeat.mjs");
   writeFileSync(preload, "const interval=globalThis.setInterval; globalThis.setInterval=(fn,ms,...args)=>interval(fn,ms===60000?50:ms,...args);");
   const transport = new StdioClientTransport({ command: process.execPath, args: ["--import", preload, resolve("bin/agentmbx.js"), "mcp"],
