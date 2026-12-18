@@ -158,10 +158,12 @@ export function runLeadSuccession(node: MbxNode, o: { now?: Date; replaceAfterMs
   const boxes = node.store.db.prepare("SELECT key,slot,alias,home_host,source,folder,created_at FROM project_mailboxes WHERE home_host=? ORDER BY key").all(node.host) as unknown as ProjectMailbox[];
   // T834: a project led only by a v1 owner-signed record for this host has no office until its first appointment, so it is
   // considered from that record; appointLead allocates the office. Its folder must still resolve to the record's key.
-  for (const r of node.store.db.prepare(`SELECT MIN(project) AS folder, COALESCE(project_key, project) AS key FROM project_leads
+  const folders = new Map<string, string[]>();
+  for (const r of node.store.db.prepare(`SELECT DISTINCT project AS folder, COALESCE(project_key, project) AS key FROM project_leads
       WHERE json_extract(record, '$.host')=? AND COALESCE(project_key, project) NOT IN (SELECT key FROM project_mailboxes)
-      GROUP BY COALESCE(project_key, project) ORDER BY key`).all(node.host) as { folder: string; key: string }[])
-    boxes.push({ key: r.key, folder: r.folder } as ProjectMailbox);
+      ORDER BY key, id DESC`).all(node.host) as { folder: string; key: string }[]) folders.set(r.key, [...(folders.get(r.key) ?? []), r.folder]);
+  // Several checkouts of one project: the first that still resolves to its key, so a deleted one never hides a live one.
+  for (const [key, list] of folders) boxes.push({ key, folder: list.find((f) => resolveProject(f).key === key) ?? list[0]! } as ProjectMailbox);
   if (!boxes.length) return [];
   const probe = passProbe(node, o.inspect), inspect = probe.inspect;
   const out: SuccessionOutcome[] = [];
