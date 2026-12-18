@@ -34,6 +34,7 @@ import { CODEX_VERSIONS } from "./codex-hook-trust.ts";
 import { liveWatcher } from "./wake.ts";
 import { findIdentityControl, listIdentityControls } from "./identity-control.ts";
 import { pruneCandidates } from "./identity-cleanup.ts";
+import { COMPACT_DEFAULTS, storeSpace } from "./housekeeping.ts";
 import { projectOf, staleProjectBindings } from "./registry.ts";
 import { resolveProject } from "./project-key.ts";
 import { deadHolderLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
@@ -377,6 +378,15 @@ export function pendingIdentities(node: MbxNode): Check[] {
       fix: `the holder finishes and releases (mbx_identity action=release), or the owner replaces it: agentmbx identity takeover ${remembered} --force --cli <provider> --session <id>` });
   }
   return out;
+}
+
+/** T837: store size and how much of it is free pages; the daemon returns them once the store is INCREMENTAL. Read-only. */
+export function storeSpaceCheck(node: MbxNode): Check {
+  const s = storeSpace(node.store), pct = Math.round(s.free_fraction * 100);
+  const label = `store ${Math.round(s.bytes / 1_048_576)} MB, ${pct}% free pages, auto_vacuum ${s.auto_vacuum}`;
+  return s.auto_vacuum !== "incremental" && s.free_fraction > COMPACT_DEFAULTS.minFreeFraction
+    ? { id: "store-space", level: "warn", label: `${label}: the daemon compacts it once on its next maintenance pass (one VACUUM, about a second)`, fix: "nothing to do: keep the daemon running (agentmbx daemon install)" }
+    : { id: "store-space", level: "info", label };
 }
 
 /** One line on how much `agentmbx identity prune` would retire (T211). Read-only. */
@@ -1013,6 +1023,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     for (const c of identityClaimChurn(node)) out.push(c);
     for (const c of foreignSessionProvider(node)) out.push(c);
     out.push(pruneSummary(node));
+    out.push(storeSpaceCheck(node));
     out.push(staleBindingSummary(node));
     for (const c of projectKeyChecks(node)) out.push(c);
     const peers = node.peers();

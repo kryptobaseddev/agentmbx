@@ -66,7 +66,7 @@ import { installDesktopPlugin, kimiDesktop, kimiDesktopDir, removeDesktopPlugin,
 import { approveKimi, decidePermission, opencodePermissionPass, type Lookup } from "./permission.ts";
 import { diagnosticSnapshot, type RuntimeObservation } from "./diagnostics.ts";
 import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.ts";
-import { housekeep, storeFootprint } from "./housekeeping.ts";
+import { compactStore, housekeep, storeFootprint } from "./housekeeping.ts";
 import { runLeadSuccession } from "./lead-succession.ts";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.ts";
 import { applyControl, controlCatalog, controlSummary, planControl } from "./lead-controls.ts";
@@ -1361,13 +1361,16 @@ If the codes differ, do not approve: someone is in the middle.`);
       // Housekeeping (store durability): every 10 min, one bounded pass (2 s budget, 2000-row transactions) trims audit
       // older than 30 days and wakes older than 24 h, and builds the hot-path indexes once the tables are small enough.
       // Retention stays opt-in (config retention_days) and now runs online: 500 messages per transaction, 2 s per pass.
-      // No VACUUM here: it would lock out live writers; agentmbx prune does it by hand.
+      // T837: compaction runs after them; its one VACUUM happens only on an old store more than a quarter free (about a second).
       const retention = configuredRetention(node.config);
       const maintain = () => {
         try { const h = housekeep(node.store); if (h.audit.deleted || h.wakes.deleted || h.indexes.created.length) process.stderr.write(`[agentmbx] housekeeping: ${h.audit.deleted} audit, ${h.wakes.deleted} wake rows trimmed${h.indexes.created.length ? `, built ${h.indexes.created.join(", ")}` : ""}${h.more ? " (more next pass)" : ""}\n`); }
         catch (e) { process.stderr.write(`[agentmbx] housekeeping: ${(e as Error).message}\n`); }
         if (retention) try { const r = pruneBatched(node.store, retention); if (r.messages) process.stderr.write(`[agentmbx] retention: pruned ${r.messages} settled messages older than ${retention} days${r.more ? " (more next pass)" : ""}\n`); }
           catch (e) { process.stderr.write(`[agentmbx] retention: ${(e as Error).message}\n`); }
+        // T837: return free pages to the filesystem (one VACUUM to switch an old store to INCREMENTAL, then bounded steps).
+        try { const c = compactStore(node.store); if (c.vacuumed || c.released_pages) process.stderr.write(`[agentmbx] compaction: ${Math.round(c.before.bytes / 1_048_576)} -> ${Math.round(c.after.bytes / 1_048_576)} MB${c.vacuumed ? " (switched to incremental vacuum)" : ""}\n`); }
+        catch (e) { process.stderr.write(`[agentmbx] compaction: ${(e as Error).message}\n`); }
       };
       setInterval(maintain, 600_000).unref(); setTimeout(maintain, 120_000).unref();
       return;

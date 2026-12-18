@@ -34,6 +34,7 @@ import { CODEX_VERSIONS } from "./codex-hook-trust.js";
 import { liveWatcher } from "./wake.js";
 import { findIdentityControl, listIdentityControls } from "./identity-control.js";
 import { pruneCandidates } from "./identity-cleanup.js";
+import { COMPACT_DEFAULTS, storeSpace } from "./housekeeping.js";
 import { projectOf, staleProjectBindings } from "./registry.js";
 import { resolveProject } from "./project-key.js";
 import { deadHolderLeases, inspectLeaseProcess } from "./identity-leases.js";
@@ -444,6 +445,14 @@ export function pendingIdentities(node) {
             fix: `the holder finishes and releases (mbx_identity action=release), or the owner replaces it: agentmbx identity takeover ${remembered} --force --cli <provider> --session <id>` });
     }
     return out;
+}
+/** T837: store size and how much of it is free pages; the daemon returns them once the store is INCREMENTAL. Read-only. */
+export function storeSpaceCheck(node) {
+    const s = storeSpace(node.store), pct = Math.round(s.free_fraction * 100);
+    const label = `store ${Math.round(s.bytes / 1_048_576)} MB, ${pct}% free pages, auto_vacuum ${s.auto_vacuum}`;
+    return s.auto_vacuum !== "incremental" && s.free_fraction > COMPACT_DEFAULTS.minFreeFraction
+        ? { id: "store-space", level: "warn", label: `${label}: the daemon compacts it once on its next maintenance pass (one VACUUM, about a second)`, fix: "nothing to do: keep the daemon running (agentmbx daemon install)" }
+        : { id: "store-space", level: "info", label };
 }
 /** One line on how much `agentmbx identity prune` would retire (T211). Read-only. */
 export function pruneSummary(node) {
@@ -1207,6 +1216,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         for (const c of foreignSessionProvider(node))
             out.push(c);
         out.push(pruneSummary(node));
+        out.push(storeSpaceCheck(node));
         out.push(staleBindingSummary(node));
         for (const c of projectKeyChecks(node))
             out.push(c);

@@ -65,7 +65,7 @@ import { installDesktopPlugin, kimiDesktop, kimiDesktopDir, removeDesktopPlugin,
 import { approveKimi, decidePermission, opencodePermissionPass } from "./permission.js";
 import { diagnosticSnapshot } from "./diagnostics.js";
 import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
-import { housekeep, storeFootprint } from "./housekeeping.js";
+import { compactStore, housekeep, storeFootprint } from "./housekeeping.js";
 import { runLeadSuccession } from "./lead-succession.js";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.js";
 import { applyControl, controlCatalog, controlSummary, planControl } from "./lead-controls.js";
@@ -1704,7 +1704,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             // Housekeeping (store durability): every 10 min, one bounded pass (2 s budget, 2000-row transactions) trims audit
             // older than 30 days and wakes older than 24 h, and builds the hot-path indexes once the tables are small enough.
             // Retention stays opt-in (config retention_days) and now runs online: 500 messages per transaction, 2 s per pass.
-            // No VACUUM here: it would lock out live writers; agentmbx prune does it by hand.
+            // T837: compaction runs after them; its one VACUUM happens only on an old store more than a quarter free (about a second).
             const retention = configuredRetention(node.config);
             const maintain = () => {
                 try {
@@ -1724,6 +1724,15 @@ If the codes differ, do not approve: someone is in the middle.`);
                     catch (e) {
                         process.stderr.write(`[agentmbx] retention: ${e.message}\n`);
                     }
+                // T837: return free pages to the filesystem (one VACUUM to switch an old store to INCREMENTAL, then bounded steps).
+                try {
+                    const c = compactStore(node.store);
+                    if (c.vacuumed || c.released_pages)
+                        process.stderr.write(`[agentmbx] compaction: ${Math.round(c.before.bytes / 1_048_576)} -> ${Math.round(c.after.bytes / 1_048_576)} MB${c.vacuumed ? " (switched to incremental vacuum)" : ""}\n`);
+                }
+                catch (e) {
+                    process.stderr.write(`[agentmbx] compaction: ${e.message}\n`);
+                }
             };
             setInterval(maintain, 600_000).unref();
             setTimeout(maintain, 120_000).unref();

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.76 (2026-12-18)
+
+- **The store gives freed space back (T837).** The live store was 733 MB with 380 MB of it free pages, because pruning freed pages without returning them (auto_vacuum off), and every backup, copy and cold read paid for the dead space.
+  - New stores are created with `auto_vacuum=INCREMENTAL`.
+  - An existing store more than a quarter free switches with one VACUUM on the daemon's next 10-minute maintenance pass. On a copy of that store the VACUUM took 1.2 s and shrank it from 733 to 331 MB. If another writer holds the store, the pass reports busy and the next one retries.
+  - After that, each pass returns free pages in bounded `PRAGMA incremental_vacuum` steps.
+  - `agentmbx doctor` reports store size, the free-page share and the vacuum mode.
+
 ## 0.5.75 (2026-12-18)
 
 - **A persona closed for idleness reopens when it is claimed again (T842).** The first live 0.5.74 sweep closed 11 personas idle 59 to 69 days, including harness personas such as `agentmbx-kimi` that can come back. A lease claim now reopens an inbox the T841 sweep closed (recorded `by: "mode"`) and audits `persona.reopened`. A close made by a lead or the owner stays closed.
