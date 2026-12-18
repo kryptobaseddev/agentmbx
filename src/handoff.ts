@@ -99,6 +99,21 @@ export function handoffPointer(store: Store, name: string): { saved_at: string; 
   return note ? { saved_at: new Date(note.saved_at).toISOString(), task_refs: note.task_refs.length, msg_refs: note.msg_refs.length, read: "mbx_handoff" } : null;
 }
 
+/** How to save a note; named wherever a missing note is reported (T833). */
+export const HANDOFF_SAVE_HINT = "mbx_handoff {action:\"save\", note, task_refs, msg_refs}, or mbx_identity {action:\"release\", note}";
+
+/** This identity's open threads (unacked mail), counted by thread. */
+export function openThreadCount(store: Store, name: string): number {
+  return Number((store.db.prepare("SELECT COUNT(DISTINCT m.thread) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked'").get(name) as { n: number }).n);
+}
+
+/** T833: why there is no note, beside a null handoff_note on claim and whoami, so a successor knows the triage is missing
+ *  rather than reading null as "nothing to hand over". Null when a note exists. */
+export function handoffAbsence(store: Store, name: string): { reason: "none" | "expired" | "malformed"; open_threads: number; save: string } | null {
+  const { note, reason } = readHandoff(store, name);
+  return note ? null : { reason: reason!, open_threads: openThreadCount(store, name), save: HANDOFF_SAVE_HINT };
+}
+
 /** The note as mbx_handoff returns it: every ref with how to re-verify it, never a status. */
 export function presentHandoff(read: HandoffRead) {
   if (!read.note) return { note: null, reason: read.reason };

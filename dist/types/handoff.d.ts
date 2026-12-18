@@ -54,6 +54,17 @@ export declare function handoffPointer(store: Store, name: string): {
     msg_refs: number;
     read: string;
 } | null;
+/** How to save a note; named wherever a missing note is reported (T833). */
+export declare const HANDOFF_SAVE_HINT = "mbx_handoff {action:\"save\", note, task_refs, msg_refs}, or mbx_identity {action:\"release\", note}";
+/** This identity's open threads (unacked mail), counted by thread. */
+export declare function openThreadCount(store: Store, name: string): number;
+/** T833: why there is no note, beside a null handoff_note on claim and whoami, so a successor knows the triage is missing
+ *  rather than reading null as "nothing to hand over". Null when a note exists. */
+export declare function handoffAbsence(store: Store, name: string): {
+    reason: "none" | "expired" | "malformed";
+    open_threads: number;
+    save: string;
+} | null;
 /** The note as mbx_handoff returns it: every ref with how to re-verify it, never a status. */
 export declare function presentHandoff(read: HandoffRead): {
     note: null;
