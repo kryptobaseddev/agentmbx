@@ -13,7 +13,8 @@ export type LauncherTarget = {
 export declare function stableNodePath(execPath?: string, candidates?: string[]): string;
 /** The install this process runs. */
 export declare function currentLauncherTarget(sea: boolean): LauncherTarget;
-export declare function launcherScript(t: LauncherTarget): string;
+/** T836: the relay is on by default on macOS, whose nc speaks -U and passes end of input on; elsewhere MBX_MCP_RELAY=1 turns it on. */
+export declare function launcherScript(t: LauncherTarget, platform?: NodeJS.Platform): string;
 /** The target recorded in an existing launcher, or null when there is none or it is not ours. */
 export declare function readLauncherTarget(path: string): LauncherTarget | null;
 /** Write the launcher atomically when its content differs. Returns whether it changed. */

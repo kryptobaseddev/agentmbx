@@ -86,4 +86,13 @@ export declare function mcpOrphanCheck(home: string, inspect?: typeof inspectLea
     label: string;
     fix?: string;
 };
+/** T836: where the daemon keeps one socket per relayed session (`<pid>.sock`); a file means that session is live. */
+export declare const relaySessionDir: (home: string) => string;
+/** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
+export declare function mcpRelayCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
+    id: "mcp-relay";
+    level: "ok" | "warn";
+    label: string;
+    fix?: string;
+};
 export {};

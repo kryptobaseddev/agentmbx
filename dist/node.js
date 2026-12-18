@@ -250,8 +250,9 @@ export class MbxNode {
                 db.prepare("UPDATE sessions SET session_key=NULL, channel=0 WHERE cli=? AND session_key=?").run(s.cli, key);
                 db.prepare("DELETE FROM kv WHERE k=?").run(`mcp-process:${key}`);
             }
-            if (s.session_key && s.mcp_pid === process.pid)
-                this.store.set(`mcp-process:${s.session_key}`, JSON.stringify({ pid: process.pid, start: procStart(process.pid) }));
+            // The serving session process: this one, or under the daemon's relay (T836) the session's shim.
+            if (s.session_key && s.mcp_pid && Number.isSafeInteger(s.mcp_pid) && s.mcp_pid > 0)
+                this.store.set(`mcp-process:${s.session_key}`, JSON.stringify({ pid: s.mcp_pid, start: procStart(s.mcp_pid) }));
             const live = s.pid ? db.prepare("SELECT agent,session_id,session_key,channel,cwd,pid_start,updated_at FROM sessions WHERE cli=? AND pid=?")
                 .all(s.cli, s.pid).filter((r) => this.sameSession(s.pid, r, { proof: true })) : [];
             const provisional = (id) => id.startsWith("mcp-");

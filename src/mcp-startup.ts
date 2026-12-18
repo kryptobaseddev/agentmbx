@@ -8,17 +8,17 @@ const directory = (home: string) => join(home, "mcp-starting");
 const MAX_AGE_MS = 30_000;
 
 /** Publish before initialize without opening SQLite or inspecting processes; remove on readiness, error or EOF. */
-export function markMcpStarting(home: string): () => void {
-  const path = join(directory(home), `${process.pid}.json`), generation = randomUUID();
+export function markMcpStarting(home: string, who = { pid: process.pid, parent: process.ppid, cli: process.env.MBX_CLI ?? null }, ownProcess = true): () => void {
+  const path = join(directory(home), `${who.pid}.json`), generation = randomUUID();
   const clear = () => {
     process.off("exit", clear);
     try { if (JSON.parse(readFileSync(path, "utf8")).generation === generation) unlinkSync(path); } catch { /* advisory */ }
   };
   try {
     mkdirSync(directory(home), { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify({ pid: process.pid, parent: process.ppid, cli: process.env.MBX_CLI ?? null,
+    writeFileSync(path, JSON.stringify({ pid: who.pid, parent: who.parent, cli: who.cli,
       createdAt: Date.now(), generation }), { mode: 0o600 });
-    process.once("exit", clear);
+    if (ownProcess) process.once("exit", clear); // T836: a relayed session's marker is the shim's, cleared by its server
   } catch { /* a failed advisory write must not hold up initialize */ }
   return clear;
 }

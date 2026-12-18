@@ -39,7 +39,9 @@ export function currentLauncherTarget(sea) {
         return { sea: realpathSync(process.execPath) };
     return { node: stableNodePath(), entry: realpathSync(fileURLToPath(new URL("../bin/agentmbx.js", import.meta.url))) };
 }
-export function launcherScript(t) {
+/** T836: the relay is on by default on macOS, whose nc speaks -U and passes end of input on; elsewhere MBX_MCP_RELAY=1 turns it on. */
+export function launcherScript(t, platform = process.platform) {
+    const relayDefault = platform === "darwin" ? 1 : 0;
     const sea = "sea" in t ? t.sea : "", node = "node" in t ? t.node : "", entry = "entry" in t ? t.entry : "";
     return `#!/bin/sh
 ${LAUNCHER_MARKER}. Written by \`agentmbx setup\`; do not edit.
@@ -48,6 +50,24 @@ ${LAUNCHER_MARKER}. Written by \`agentmbx setup\`; do not edit.
 AGENTMBX_SEA=${q(sea)}
 AGENTMBX_NODE=${q(node)}
 AGENTMBX_ENTRY=${q(entry)}
+# T836: with MBX_MCP_RELAY=1 (the default on macOS; 0 turns it off) the session's MCP server runs inside the daemon and this shell stays as a thin relay
+# (sh and nc, a few MB instead of a node process). The session socket disappears when the daemon ends the session;
+# while it exists a dropped connection means the daemon restarted, so the relay registers again.
+if [ "$1" = "mcp" ] && [ $# -eq 1 ] && [ "\${MBX_MCP_RELAY:-${relayDefault}}" = 1 ] && command -v nc >/dev/null 2>&1; then
+  _h="\${MBX_HOME:-$HOME/.local/share/agentmbx}"; _c="$_h/mcp.sock"; _s="$_h/r/$$.sock"; _n=0; _t=0
+  _d="$(pwd -P | base64 | tr -d '\\n')"; _e="$(env -0 | base64 | tr -d '\\n')"
+  while :; do
+    if [ -S "$_c" ] && [ "$(printf 'MBXRELAY1 %s %s %s %s %s\\n' "$$" "$PPID" "$_n" "$_d" "$_e" | nc -U "$_c" 2>/dev/null)" = ok ]; then
+      _t=0; nc -U "$_s" 2>/dev/null
+      [ -S "$_s" ] || exit 0
+      _n=$((_n + 1))
+    else
+      [ "$_n" -eq 0 ] && break
+      _t=$((_t + 1)); if [ "$_t" -gt 60 ]; then MBX_MCP_RESUMED=1; export MBX_MCP_RESUMED; break; fi
+      sleep 1
+    fi
+  done
+fi
 if [ -n "$AGENTMBX_SEA" ] && [ -x "$AGENTMBX_SEA" ]; then exec "$AGENTMBX_SEA" "$@"; fi
 node="$AGENTMBX_NODE"
 if [ ! -x "$node" ]; then

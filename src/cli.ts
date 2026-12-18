@@ -52,6 +52,7 @@ import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts
 import { installKind, version } from "./version.ts";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
+import { startMcpRelay } from "./mcp-relay.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
 import { dispatchWakes, hasWakeAuthority, humanPromptKey, inboxCommand, isHumanPrompt, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, isWakePrompt, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
@@ -1327,6 +1328,11 @@ If the codes differ, do not approve: someone is in the middle.`);
         } catch (e) { process.stderr.write(`[mbx] ${(e as Error).message}\n`); } finally { busy = false; }
       };
       await startServer(node, node.config.port, node.config.bind, () => void tick());
+      // T836: sessions' MCP servers live here; their shims relay stdio. macOS only: the peer check reads lsof's unix-socket peers.
+      if (process.platform === "darwin") {
+        const relay = startMcpRelay(node);
+        process.once("SIGTERM", () => { try { relay.stop(); } finally { process.exit(143); } }); // retire hosted sessions; the shims resume with the next daemon
+      }
       selfHealSkill(homedir()); // S1: an upgrade restarts the daemon, which refreshes our own skill copy
       try { healLauncher(isSea()); } catch { /* T728: best effort; doctor reports a launcher whose install is gone */ }
       console.log(`[agentmbx] daemon for ${node.host} listening on ${node.config.bind}:${node.config.port}`);

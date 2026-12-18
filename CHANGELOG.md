@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.77 (2026-12-18)
+
+- **Agent sessions' MCP servers run inside the daemon (T836).** Each agent session used to run its own `agentmbx mcp` node process: about 50 MB of real memory each (macOS footprint), 25 of them at once on a busy Mac. On macOS the launcher now starts a thin relay instead: the shell and `nc`, about 3.6 MB. It registers on `<home>/mcp.sock` with the session's process, parent, folder and environment, then relays the client's stdio over `<home>/r/<pid>.sock`. The daemon serves the session with the same server code against its own store connection.
+  - Measured with 10 sessions: 8.2 MB per session (shim plus the daemon's growth) instead of 51.2 MB, and connect, tools/list and whoami in 107 ms instead of 314 ms. Tool calls take the same time (`mbx_inbox` about 0.7 ms).
+  - Identity, lease, taint and the harness session stay per session. The lease holder is the session's own shim process. Only the shim itself (its `nc`, checked with lsof) can register or connect as that shim, and a session that is already live cannot be registered again, so no other process can take one over through the sockets.
+  - A daemon restart keeps the sessions. The shim sees its session file still there, registers again, and the session resumes its name. When the client closes, the daemon ends the session, removes the file and releases the lease, and the shim exits.
+  - No daemon, an older daemon, or no `nc`: the launcher runs the in-process server as before. `MBX_MCP_RELAY=0` turns the relay off. macOS only for now: the daemon checks with lsof that the process on each socket is the shim it names, and Linux reports unix-socket peers differently.
+  - `agentmbx doctor` reports how many sessions are relayed and how many run in-process, with their RSS.
+  - Sessions started before this release keep their in-process server until they restart.
+
 ## 0.5.76 (2026-12-18)
 
 - **Release build pins Node 24.23.0.** Node 24.24.0 writes a darwin-x64 single executable that dyld refuses to load ("unsupported thread-local, larger than 4GB"), so the release build stays on 24.23.0.

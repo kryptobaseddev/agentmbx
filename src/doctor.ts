@@ -41,7 +41,7 @@ import { deadHolderLeases, inspectLeaseProcess, type IdentityLease } from "./ide
 import { providerLabel, sameLiveProvider } from "./identity-takeover.ts";
 import { conversationLoopLabel, detectConversationLoops } from "./loop-detector.ts";
 import { opencodeDuplicateLoopChecks } from "./opencode-duplicate-loop.ts";
-import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.ts";
+import { mbxProcessInventory, mcpOrphanCheck, mcpRelayCheck } from "./mcp-lifecycle.ts";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.ts";
 import { recentMcpStartupErrors } from "./logs.ts";
 import { connectorSkewChecks } from "./connector-skew.ts";
@@ -893,6 +893,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}), ...(fix && fixArgv ? { fixArgv } : {}) });
   add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
   out.push(mcpOrphanCheck(mbxHome));
+  out.push(mcpRelayCheck(mbxHome));
   try {
     const errors = recentMcpStartupErrors(mbxHome);
     add("mcp-startup-errors", errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);
