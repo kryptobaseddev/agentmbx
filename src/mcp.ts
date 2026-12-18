@@ -182,7 +182,7 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
       return false;
     }
     const replace = () => {
-      try { retired?.(); process.execve!(process.execPath, [process.execPath, ...process.argv.slice(1)], env); }
+      try { retired?.(); process.execve!(process.execPath, [process.execPath, ...process.execArgv, ...process.argv.slice(1)], env); } // T838: keep node flags (the launcher's semi-space)
       catch (error) { process.stderr.write(`[mbx] exec failed after retirement; closing the transport: ${(error as Error).message}\n`); }
       lifecycle!.shutdown(1); // A throwing/returning implementation must never leave a half-retired server.
     };
@@ -244,7 +244,7 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
  */
 function handoverSpawn(parentAgent: string | undefined, providerPid: number | undefined, detached: DetachedReload | undefined, originalPid?: number): ReturnType<typeof spawn> {
   const mode = process.env.AGENTMBX_DEV ? process.env.MBX_TEST_SPAWN_FAIL : undefined;
-  if (!mode) return spawn(process.execPath, process.argv.slice(1), { stdio: "inherit", env: reexecEnv(parentAgent, providerPid, detached, originalPid) });
+  if (!mode) return spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { stdio: "inherit", env: reexecEnv(parentAgent, providerPid, detached, originalPid) });
   if (mode === "throw") throw new Error("injected synchronous spawn failure");
   const fake = new EventEmitter() as unknown as ReturnType<typeof spawn>;
   setImmediate(() => {

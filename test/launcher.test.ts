@@ -38,7 +38,8 @@ test("T728 the launcher runs the recorded node and entry with the caller's argum
   const node = fakeNode(join(dir, "rec/bin")), entry = join(dir, "rec/agentmbx.js");
   writeFileSync(entry, "");
   writeFileSync(join(dir, "l"), launcherScript({ node, entry }));
-  assert.equal(run(join(dir, "l"), ["mcp", "--x"]).stdout.trim(), `ran ${node} ${entry} mcp --x`);
+  assert.equal(run(join(dir, "l"), ["mcp", "--x"]).stdout.trim(), `ran ${node} --max-semi-space-size=1 ${entry} mcp --x`, "T838: an MCP server gets the small young generation");
+  assert.equal(run(join(dir, "l"), ["status", "mcp"]).stdout.trim(), `ran ${node} ${entry} status mcp`, "every other subcommand runs unchanged");
 });
 
 test("T728 when the recorded node and package are gone, the launcher finds node on PATH and the package beside it", (t) => {

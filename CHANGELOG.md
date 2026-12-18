@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Lead succession sees projects led by an older lead record (T834).** The every-minute succession pass looked only at projects with a project office. A project whose lead was set by an owner-signed record from before offices existed (such as the agentmbx project itself) was never considered, so an expired lead stayed expired even in YOLO mode with a live member. The pass now also considers projects with a lead record for this host and no office; the first appointment allocates the office. A record whose folder no longer resolves to its project is skipped.
+- **Each agent session's MCP server uses about 20% less memory (T838).** The launcher now starts `agentmbx mcp` with a 1 MiB V8 semi-space (`--max-semi-space-size=1`): measured on macOS with node 26, an MCP server after 20 tool calls dropped from 109-113 MB to 89-91 MB RSS, with no change to the heap it actually uses. On a host with 48 sessions that is about 1 GB. The MCP self re-exec now keeps node's flags, so the setting survives a handover. Other subcommands are unchanged. Run `agentmbx setup` after upgrading so the launcher is rewritten. (The larger fix, a thin stdio relay to the daemon, is tracked as T836.)
 
 ## 0.5.71 (2026-12-17)
 
