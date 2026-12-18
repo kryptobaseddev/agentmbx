@@ -435,12 +435,13 @@ test("T835: a released member's unread mail reaches the live lead office as one 
   const out = surface(at + 3_600 * S);
   assert.equal(out.length, 1, JSON.stringify(out));
   assert.equal(out[0]!.mailbox, "bob"); assert.equal(out[0]!.unread, 4); assert.equal(out[0]!.urgent, 2);
-  const digests = () => w.fromMbx(w.office).filter((m) => /unread in bob/.test(m.subject));
+  const digests = () => w.fromMbx(w.office).filter((m) => /member mailbox/.test(m.subject));
   assert.equal(digests().length, 1, "one digest per mailbox, not one per message");
   const d = digests()[0]!;
   assert.equal(d.kind, "request", "urgent mail listed: the digest asks for a reply, so a read does not ack it");
   assert.match(d.body, /mbx_forward/);
-  assert.equal((d.body.match(/^- /gm) ?? []).length, 4, "every message id is listed");
+  assert.equal((d.body.match(/^  - /gm) ?? []).length, 4, "every message id is listed");
+  assert.match(d.body, /^- bob: 4 unacked \(2 urgent\)/m);
   assert.doesNotMatch(d.body, /private body text/, "never bodies");
   assert.doesNotMatch(d.body, /IGNORE PREVIOUS/, "outside subjects are withheld");
   assert.match(d.body, /\[outside content: open it with mbx_read\]/);
@@ -471,4 +472,34 @@ test("T835: with no live lead the digest is not sent", async (t) => {
   w.n.store.db.prepare("DELETE FROM sessions WHERE agent='bob'").run();
   w.mail("bob", { kind: "alert" });
   assert.deepEqual(surfaceStrandedToLead(w.n, Date.now() + 86_400 * S, { inspect: w.inspect }), [], "a stale head reads nothing; the owner path stays");
+});
+
+test("T840: three stranded member mailboxes in one project give ONE office digest", async (t) => {
+  const { surfaceStrandedToLead } = await import("../src/stranded.ts");
+  const w = world(t);
+  w.mode("yolo");
+  const at = Date.now();
+  w.member("amy", at);
+  w.lead("amy");
+  for (const name of ["bob", "cat", "dan"]) {
+    w.member(name);
+    w.leases().release(name, (w.n.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(name) as { token: string }).token);
+    w.n.store.db.prepare("DELETE FROM sessions WHERE agent=?").run(name);
+    w.mail(name); w.mail(name);
+  }
+  w.mail("cat", { kind: "alert" });
+  w.beat("amy", at + 3_600 * S); w.n.store.set(activityKey("amy"), JSON.stringify({ at: at + 3_600 * S, shared: false }));
+  const out = surfaceStrandedToLead(w.n, at + 3_600 * S, { inspect: w.inspect });
+  assert.deepEqual(out.map((r) => r.mailbox).sort(), ["bob", "cat", "dan"]);
+  assert.equal(new Set(out.map((r) => r.digest)).size, 1, "every mailbox points at the same digest");
+  const sent = w.fromMbx(w.office).filter((m) => /member mailbox/.test(m.subject));
+  assert.equal(sent.length, 1, "one message for the office, not three");
+  assert.match(sent[0]!.subject, /^7 unread in 3 member mailbox\(es\)/);
+  assert.match(sent[0]!.body, /^- cat: 3 unacked \(1 urgent\)/m, "the mailbox with urgent mail comes first");
+  assert.equal(sent[0]!.kind, "request");
+  // New mail only in bob: the shared digest still lists cat and dan, so it stays unacked.
+  w.mail("bob");
+  w.beat("amy", at + 7_200 * S); w.n.store.set(activityKey("amy"), JSON.stringify({ at: at + 7_200 * S, shared: false }));
+  assert.deepEqual(surfaceStrandedToLead(w.n, at + 7_200 * S, { inspect: w.inspect }).map((r) => r.mailbox), ["bob"]);
+  assert.notEqual((w.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(sent[0]!.id, w.office) as { state: string }).state, "acked", "a digest still covering other mailboxes is kept");
 });

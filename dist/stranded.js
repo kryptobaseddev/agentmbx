@@ -1,3 +1,8 @@
+// Stranded mail handling (S2): mail that sits in a mailbox nobody will ever read is either a phantom (created on this host
+// for a name that lives on the sending host, by the receive-side routing gap fixed in S2) or addressed to a name no agent
+// has ever held. Phantoms are retired on the owner's request (`agentmbx doctor --fix`); never-claimed mail goes back to
+// its sender after a while, so the sender can redirect it instead of believing it was delivered.
+import { createHash } from "node:crypto";
 import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot } from "./project-mailbox.js";
 import { mailboxLiveness } from "./receipts.js";
 import { coalesceUrgentNotice, sendOnce } from "./lead-escalation.js";
@@ -177,18 +182,32 @@ export function surfaceStrandedToLead(node, now = Date.now(), o = {}) {
         else
             by.set(r.mailbox, [r]);
     }
-    const out = [];
+    // T840: plan every mailbox, then send ONE digest per office for this pass (a pass once sent 82 to one office).
+    const plans = new Map();
     for (const [mailbox, msgs] of by) {
         try {
-            const done = surfaceOne(node, mailbox, msgs, now, o);
-            if (done)
-                out.push(done);
+            const plan = planOne(node, mailbox, msgs, now, o);
+            if (plan) {
+                const list = plans.get(plan.box.slot);
+                if (list)
+                    list.push(plan);
+                else
+                    plans.set(plan.box.slot, [plan]);
+            }
         }
         catch { /* one mailbox never stops the pass; the next minute retries it */ }
     }
+    const out = [];
+    for (const [office, list] of plans) {
+        try {
+            out.push(...sendOfficeDigest(node, office, list, now));
+        }
+        catch { /* one office never stops the pass */ }
+    }
     return out;
 }
-function surfaceOne(node, mailbox, msgs, now, o) {
+const urgentOf = (m) => m.kind === "alert" || m.needs_reply === 1;
+function planOne(node, mailbox, msgs, now, o) {
     if (isSlotName(mailbox) || !node.establishedLocalName(mailbox))
         return null;
     const keys = projectKeysOf(node.store, mailbox);
@@ -217,44 +236,59 @@ function surfaceOne(node, mailbox, msgs, now, o) {
         return null;
     if (!mailboxLiveness(node, box.slot, now, o).live)
         return null; // no live lead: the owner notice stays the remedy
-    const urgentOf = (m) => m.kind === "alert" || m.needs_reply === 1;
-    const urgent = msgs.filter(urgentOf);
-    const label = projectLabel(box);
-    const line = (m) => {
-        const otherOffice = !!m.slots && m.slots.split(",").some((s) => s !== box.slot);
+    return { mailbox, box, label: projectLabel(box), ladder, mode: mode.mode, msgs, urgent: msgs.filter(urgentOf), newest, last, detail: holder.detail };
+}
+function sendOfficeDigest(node, office, plans, now) {
+    plans.sort((a, b) => b.urgent.length - a.urgent.length || b.msgs.length - a.msgs.length || (a.mailbox < b.mailbox ? -1 : 1));
+    const { label, ladder } = plans[0];
+    const total = plans.reduce((n, p) => n + p.msgs.length, 0), urgent = plans.reduce((n, p) => n + p.urgent.length, 0);
+    const line = (p, m) => {
+        const otherOffice = !!m.slots && m.slots.split(",").some((s) => s !== office);
         const what = m.outside ? "[outside content: open it with mbx_read]" : otherOffice ? "[another project office's mail: withheld]"
             : `from ${m.sender}: ${m.subject.replace(/\s+/g, " ").slice(0, 120)}`;
-        return `- ${m.id} ${m.ts}${urgentOf(m) ? " [urgent]" : ""} ${what}`;
+        return `  - ${m.id} ${m.ts}${urgentOf(m) ? " [urgent]" : ""} ${what}`;
     };
+    let budget = SURFACE_LIST_MAX;
+    const sections = plans.flatMap((p) => {
+        const ids = [...p.msgs].reverse().slice(0, Math.max(0, Math.min(budget, 10)));
+        budget -= ids.length;
+        return [`- ${p.mailbox}: ${p.msgs.length} unacked (${p.urgent.length} urgent), oldest ${p.msgs[0].ts}; ${p.detail}`,
+            ...ids.map((m) => line(p, m)), ...(p.msgs.length > ids.length ? [`  … ${p.msgs.length - ids.length} more: mbx_project lists them`] : [])];
+    });
     const body = [
-        `${mailbox}@${node.host} is a member of project ${label} and has no live holder (${holder.detail}).`,
-        `${msgs.length} message(s) wait unacked there (${urgent.length} urgent), the oldest since ${msgs[0].ts}.`,
-        `As the project lead you can read each one (mbx_project, mbx_read) and re-deliver it to a live member (mbx_forward {id, to}), or move the whole mailbox (agentmbx lead inbox forward-retire ${mailbox} --to <agent> --project <dir>).`,
-        `Nothing was moved or acked; each message keeps its own sender's policy.${urgent.length ? ` If the urgent ones are still unacked in ${ladder.owner_s} s, the owner is notified.` : ""} This digest replaces the previous one and repeats at most every ${ladder.reassign_s} s, only when new mail arrives.`,
-        ``, `Newest first${msgs.length > SURFACE_LIST_MAX ? ` (${SURFACE_LIST_MAX} of ${msgs.length})` : ""}:`,
-        ...[...msgs].reverse().slice(0, SURFACE_LIST_MAX).map(line),
+        `${plans.length} member mailbox(es) of project ${label} have no live holder and ${total} message(s) wait unacked in them (${urgent} urgent).`,
+        `As the project lead you can read each one (mbx_project, mbx_read) and re-deliver it to a live member (mbx_forward {id, to}), or move a whole mailbox (agentmbx lead inbox forward-retire <mailbox> --to <agent> --project <dir>).`,
+        `Nothing was moved or acked; each message keeps its own sender's policy.${urgent ? ` If the urgent ones are still unacked in ${ladder.owner_s} s, the owner is notified.` : ""} This digest replaces the earlier ones for these mailboxes; a mailbox reappears at most every ${ladder.reassign_s} s, only when new mail arrives.`,
+        ``, `Most urgent first:`, ...sections,
     ].join("\n");
+    const key = `stranded-office:${createHash("sha256").update(plans.map((p) => `${p.mailbox}:${p.newest}`).sort().join("|")).digest("hex").slice(0, 40)}`;
     let digest;
     try {
-        digest = node.send({ from: "mbx", to: [box.slot], kind: urgent.length ? "request" : "status", ...(urgent.length ? { needs_reply: true } : {}),
-            subject: `${msgs.length} unread in ${mailbox} (no live holder): for the ${label} lead`, body }, undefined, undefined, undefined, undefined, { key: `stranded-surface:${mailbox}:${newest}` }).envelope.id;
+        digest = node.send({ from: "mbx", to: [office], kind: urgent ? "request" : "status", ...(urgent ? { needs_reply: true } : {}),
+            subject: `${total} unread in ${plans.length} member mailbox(es) with no live holder: for the ${label} lead`, body }, undefined, undefined, undefined, undefined, { key }).envelope.id;
     }
     catch (e) {
         if (e.code !== "IDEMPOTENT_DUPLICATE")
             throw e;
-        digest = last?.digest ?? "";
+        digest = e.id ?? ""; // the digest an interrupted earlier pass already sent
     }
     node.store.tx(() => {
-        node.store.set(surfacedKey(mailbox), JSON.stringify({ newest, at: now, digest }));
-        const until = String(now + ladder.owner_s * 1000);
-        for (const m of urgent)
-            node.store.set(heldKey(m.id, mailbox), until);
-        node.store.audit("mailbox.surfaced", { mailbox, project: box.key, office: box.slot, unread: msgs.length, urgent: urgent.length, newest, digest, mode: mode.mode });
-    });
-    if (last?.digest && last.digest !== digest)
-        try {
-            node.ack(last.digest, box.slot, "superseded by a newer stranded-mail digest");
+        for (const p of plans) {
+            node.store.set(surfacedKey(p.mailbox), JSON.stringify({ newest: p.newest, at: now, digest }));
+            const until = String(now + p.ladder.owner_s * 1000);
+            for (const m of p.urgent)
+                node.store.set(heldKey(m.id, p.mailbox), until);
+            node.store.audit("mailbox.surfaced", { mailbox: p.mailbox, project: p.box.key, office, unread: p.msgs.length, urgent: p.urgent.length, newest: p.newest, digest, mode: p.mode });
         }
-        catch { /* already acked or gone */ }
-    return { mailbox, office: box.slot, project: box.key, unread: msgs.length, urgent: urgent.length, newest, digest };
+    });
+    // An earlier digest is acked only once no mailbox still points at it: one that also listed a mailbox not in this pass stays.
+    for (const old of new Set(plans.map((p) => p.last?.digest).filter((d) => !!d && d !== digest))) {
+        const still = node.store.db.prepare("SELECT 1 FROM kv WHERE k LIKE 'stranded-surfaced:%' AND json_valid(v) AND json_extract(v, '$.digest')=? LIMIT 1").get(old);
+        if (!still)
+            try {
+                node.ack(old, office, "superseded by a newer stranded-mail digest");
+            }
+            catch { /* already acked or gone */ }
+    }
+    return plans.map((p) => ({ mailbox: p.mailbox, office, project: p.box.key, unread: p.msgs.length, urgent: p.urgent.length, newest: p.newest, digest }));
 }

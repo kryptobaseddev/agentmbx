@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.73 (2026-12-18)
+
+- **One stranded-mail digest per project office (T840).** The first 0.5.72 pass sent one digest per stranded mailbox, 82 of them to a single office (most for one-message throwaway worker personas). A pass now sends each office one digest listing every surfaced member mailbox (unacked and urgent counts, oldest, holder state, up to 10 ids each and 50 in all, the mailboxes with urgent mail first), and acks the earlier digests of those mailboxes. Per-mailbox rate limits, owner-notice holds and `mailbox.surfaced` audit rows are unchanged.
+
 ## 0.5.72 (2026-12-18)
 
 - **Lead succession sees projects led by an older lead record (T834).** The every-minute succession pass looked only at projects with a project office. A project whose lead was set by an owner-signed record from before offices existed (such as the agentmbx project itself) was never considered, so an expired lead stayed expired even in YOLO mode with a live member. The pass now also considers projects with a lead record for this host and no office; the first appointment allocates the office. A record whose folder no longer resolves to its project is skipped.
