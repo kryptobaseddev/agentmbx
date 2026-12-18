@@ -2,6 +2,7 @@
 
 ## 0.5.76 (2026-12-18)
 
+- **Release build pins Node 24.23.0.** Node 24.24.0 writes a darwin-x64 single executable that dyld refuses to load ("unsupported thread-local, larger than 4GB"), so the release build stays on 24.23.0.
 - **The store gives freed space back (T837).** The live store was 733 MB with 380 MB of it free pages, because pruning freed pages without returning them (auto_vacuum off), and every backup, copy and cold read paid for the dead space.
   - New stores are created with `auto_vacuum=INCREMENTAL`.
   - An existing store more than a quarter free switches with one VACUUM on the daemon's next 10-minute maintenance pass. On a copy of that store the VACUUM took 1.2 s and shrank it from 733 to 331 MB. If another writer holds the store, the pass reports busy and the next one retries.
