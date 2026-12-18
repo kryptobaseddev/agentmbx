@@ -1,4 +1,5 @@
 import type { MbxNode } from "./node.ts";
+import type { ProcessEvidence } from "./identity-leases.ts";
 export declare const DEFAULT_RETURN_DAYS = 7;
 export interface Phantom {
     name: string;
@@ -39,3 +40,18 @@ export interface EscalatedCopy {
 export declare function escalateUnheldMail(node: MbxNode, now?: number, notify?: (subtitle: string, body: string) => void): EscalatedCopy[];
 /** How many unacked copies of `mailbox` the T491 pass has escalated (doctor's stranded row names it). */
 export declare function escalatedCount(node: MbxNode, mailbox: string): number;
+export declare const SURFACE_LIST_MAX = 50;
+/** True while a T835 digest holds this copy's owner notice. */
+export declare function surfacedHold(node: MbxNode, id: string, mailbox: string, now: number): boolean;
+export interface SurfacedMailbox {
+    mailbox: string;
+    office: string;
+    project: string;
+    unread: number;
+    urgent: number;
+    newest: string;
+    digest: string;
+}
+export declare function surfaceStrandedToLead(node: MbxNode, now?: number, o?: {
+    inspect?: (pid: number) => ProcessEvidence;
+}): SurfacedMailbox[];
