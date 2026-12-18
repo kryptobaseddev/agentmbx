@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.79 (2026-12-18)
+
+- **MCP relay works under the installed daemon (T890).** In 0.5.77 and 0.5.78 no session on an installed Mac was relayed: every one fell back to its own node process. The launchd daemon's PATH has no /usr/sbin, where macOS keeps lsof, so the daemon's check of who is connecting could not run and refused every shim. lsof now runs by absolute path in the relay check, in the MCP lifecycle's socket check and in doctor. The relay test now runs the daemon side with a launchd-style PATH.
+- **Test fix: identity-control waits for the write lock like production (T847).** On slow Intel runners this test hit `database is locked`; its own connection now waits 30 s, the busy budget production writers already get.
+- **Capability inventory (T846).** `scripts/capability-inventory.mjs` lists 308 CLI, MCP, HTTP, relay, cloud, daemon-job and module surfaces from source. Each has a reviewed verdict in `inventory/verdicts.json`, and `test/capability-inventory.test.ts` fails when the two drift apart.
+
 ## 0.5.78 (2026-12-18)
 
 - **Compact MCP instructions (T845).** Some clients repeat the server instructions in every tool description: a Codex session hosted by Orca carried the 4373-byte text 19 times, 83 KB of tool metadata per session. The instructions are now 1498 bytes, a 66% cut (about 28 KB in that client).

@@ -14,7 +14,7 @@ import { inspectLeaseProcess, IdentityLeases } from "./identity-leases.js";
 import { runMcp } from "./mcp.js";
 import { relaySessionDir } from "./mcp-lifecycle.js";
 export { relaySessionDir };
-import { procTable } from "./proc.js";
+import { LSOF, procTable } from "./proc.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
@@ -45,7 +45,7 @@ export function peerUnder(sock, pid, t) {
     const candidates = [...t.keys()].filter(under);
     if (!candidates.length)
         return Promise.resolve(false);
-    return new Promise((resolve) => execFile("lsof", ["-n", "-U", "-F", "pfdn", "-a", "-p", [process.pid, ...candidates].join(",")], { timeout: 3_000, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
+    return new Promise((resolve) => execFile(LSOF, ["-n", "-U", "-F", "pfdn", "-a", "-p", [process.pid, ...candidates].join(",")], { timeout: 3_000, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
         // lsof exits 1 when some pid has no unix socket; its output still lists the rest.
         let p = 0, f = "", own = "";
         const peers = [];

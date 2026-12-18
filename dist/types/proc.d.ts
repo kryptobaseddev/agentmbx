@@ -3,6 +3,8 @@ export interface Proc {
     ppid: number;
     start: string;
 }
+/** lsof by absolute path: it lives in /usr/sbin on macOS, which a launchd or systemd service's PATH usually lacks (T890). */
+export declare const LSOF: string;
 /** fstat identity of both client pipe ends; inherited fds and exec keep it. On macOS separate live socket connections can share it, so claimMcpConnection confirms a collision with lsof (T564). */
 export declare function stdioEndpoint(): string | null;
 /** Count of ps spawns for process evidence (T206 measurement); never reset by production code. */

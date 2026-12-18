@@ -29,6 +29,8 @@ test("parseRelayHeader reads the shim's line and refuses anything else", () => {
 test("the shim relays a session to the daemon, which serves it and survives a daemon restart", { skip: process.platform !== "darwin" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-relayd-")), home = join(root, "mail"), launcher = join(root, "agentmbx");
   writeFileSync(launcher, launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
+  // T890: the launchd daemon's PATH has no /usr/sbin, where macOS keeps lsof; the peer check must still run.
+  const path = process.env.PATH; process.env.PATH = "/usr/bin:/bin"; t.after(() => { process.env.PATH = path; });
   const node = new MbxNode(home, { host: "alpha" });
   node.registerAgent("peer");
   let relay = startMcpRelay(node);
