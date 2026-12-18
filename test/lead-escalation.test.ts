@@ -391,3 +391,23 @@ test("T596: the owner-visible signal: projectLeadSignal (whoami lead_signal), le
   assert.match(run("show", "--project", w2.project).stdout, /signal warn: LEAD EXPIRED/);
   assert.match(run("mode", "show").stdout, /escalation notice 600 s, reassign 1800 s, owner 3600 s \(default\)/);
 });
+
+test("T834: an expired v1 head with no project office is replaced under yolo; the office is allocated; a moved folder is skipped", (t) => {
+  const w = world(t);
+  w.mode("yolo");
+  w.lead("gone-lead", 60 * S);
+  // A record stored before T592 allocated offices (the live agentmbx project, 2026-11): no project_mailboxes row.
+  w.n.store.db.prepare("DELETE FROM project_mailboxes").run();
+  w.member("amy", w.T0 + 120 * S);
+  const moved = w.checkout("moved");
+  w.lead("other-lead", 60 * S, moved);
+  w.n.store.db.prepare("DELETE FROM project_mailboxes").run();
+  rmSync(moved, { recursive: true, force: true });
+  const out = runLeadSuccession(w.n, { now: new Date(w.T0 + 120 * S), inspect: w.inspect });
+  const mine = out.find((r) => r.key === w.key)!;
+  assert.equal(mine.outcome, "appointed", JSON.stringify(out));
+  assert.equal(mine.agent, "amy");
+  assert.equal(mine.control, "lead.fill-vacancy");
+  assert.ok(w.n.store.db.prepare("SELECT key FROM project_mailboxes WHERE key=?").get(w.key), "the first appointment allocates the office");
+  assert.ok(!out.some((r) => r.outcome === "appointed" && r.key !== w.key), "the moved folder appoints nobody");
+});

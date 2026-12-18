@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Lead succession sees projects led by an older lead record (T834).** The every-minute succession pass looked only at projects with a project office. A project whose lead was set by an owner-signed record from before offices existed (such as the agentmbx project itself) was never considered, so an expired lead stayed expired even in YOLO mode with a live member. The pass now also considers projects with a lead record for this host and no office; the first appointment allocates the office. A record whose folder no longer resolves to its project is skipped.
+
 ## 0.5.71 (2026-12-17)
 
 - **Owner autonomy: one approval, then no more Touch ID prompts (T831; owner decision 2026-12-17).** `agentmbx owner autonomy on` shows one Touch ID / password prompt ("FULL AUTONOMY"); from then on the Keychain helper signs every owner request it recognises (YOLO and outward policies, lead mode and lead grants, devices, members, revocations, takeovers) with no prompt, in any session on this Mac, until `agentmbx owner autonomy off` (never prompts). The switch is a Keychain item signed by the owner key, so no other process can turn it on; malformed or unknown payloads are still refused, and deleting the owner key still prompts. Each signature made this way says `signed under owner autonomy` on stderr, and on, off and status are audited (`owner.autonomy_*`).
