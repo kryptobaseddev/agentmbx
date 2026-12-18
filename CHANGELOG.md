@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Stranded mail reaches the project's live lead (T835).** Mail to a member persona whose session ended used to sit unread for weeks (216 mailboxes on one host), and its urgent copies only raised desktop notices the owner could not act on. Under an owner-signed balanced or yolo lead mode, once such a mailbox has had no live holder for the escalation ladder's reassign time (30 min by default), the daemon sends the project's live lead office one digest per mailbox: the count, the oldest, and up to 50 message ids with sender and subject (never bodies), plus how to re-deliver them (`mbx_forward`) or move the mailbox (`agentmbx lead inbox forward-retire`). Nothing is moved or acked, and each message keeps its own sender's policy. A new digest is sent only when new mail arrives. The urgent copies it lists no longer notify the owner. Strict mode, a project with no live lead, and a persona in no project or in several keep today's behaviour. Audited as `mailbox.surfaced`.
+
 ## 0.5.71 (2026-12-17)
 
 - **Owner autonomy: one approval, then no more Touch ID prompts (T831; owner decision 2026-12-17).** `agentmbx owner autonomy on` shows one Touch ID / password prompt ("FULL AUTONOMY"); from then on the Keychain helper signs every owner request it recognises (YOLO and outward policies, lead mode and lead grants, devices, members, revocations, takeovers) with no prompt, in any session on this Mac, until `agentmbx owner autonomy off` (never prompts). The switch is a Keychain item signed by the owner key, so no other process can turn it on; malformed or unknown payloads are still refused, and deleting the owner key still prompts. Each signature made this way says `signed under owner autonomy` on stderr, and on, off and status are audited (`owner.autonomy_*`).
