@@ -70,6 +70,8 @@ export declare function strandedMail(node: MbxNode): Check[];
 export declare function projectLeadChecks(node: MbxNode, now?: Date): Check[];
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
 export declare function pendingIdentities(node: MbxNode): Check[];
+/** T837: store size and how much of it is free pages; the daemon returns them once the store is INCREMENTAL. Read-only. */
+export declare function storeSpaceCheck(node: MbxNode): Check;
 /** One line on how much `agentmbx identity prune` would retire (T211). Read-only. */
 export declare function pruneSummary(node: MbxNode): Check;
 /** How many project bindings are older than another project for the same identity (T515). Read-only. */

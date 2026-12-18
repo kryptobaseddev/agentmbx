@@ -335,6 +335,8 @@ export class Store {
       assertMigrationAllowed();
       privatePath(home, 0o700);
       privatePath(join(home, "mbx.db"), 0o600, false, existed);
+      // T837: a new store returns freed pages (housekeeping.ts compactStore); the mode only takes effect before the first table.
+      if (!existed) this.db.exec("PRAGMA auto_vacuum=INCREMENTAL");
       if (this.db.prepare("PRAGMA journal_mode").get()!.journal_mode !== "wal") this.db.exec("PRAGMA journal_mode=WAL");
       this.db.exec("PRAGMA foreign_keys=ON");
       const configPath = join(home, "config.json");
