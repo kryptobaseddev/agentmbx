@@ -122,6 +122,16 @@ const askKey = (key) => `lead-succession-ask:${key}`;
 export function runLeadSuccession(node, o = {}) {
     const now = o.now ?? new Date();
     const boxes = node.store.db.prepare("SELECT key,slot,alias,home_host,source,folder,created_at FROM project_mailboxes WHERE home_host=? ORDER BY key").all(node.host);
+    // T834: a project led only by a v1 owner-signed record for this host has no office until its first appointment, so it is
+    // considered from that record; appointLead allocates the office. Its folder must still resolve to the record's key.
+    const folders = new Map();
+    for (const r of node.store.db.prepare(`SELECT DISTINCT project AS folder, COALESCE(project_key, project) AS key FROM project_leads
+      WHERE json_extract(record, '$.host')=? AND COALESCE(project_key, project) NOT IN (SELECT key FROM project_mailboxes)
+      ORDER BY key, id DESC`).all(node.host))
+        folders.set(r.key, [...(folders.get(r.key) ?? []), r.folder]);
+    // Several checkouts of one project: the first that still resolves to its key, so a deleted one never hides a live one.
+    for (const [key, list] of folders)
+        boxes.push({ key, folder: list.find((f) => resolveProject(f).key === key) ?? list[0] });
     if (!boxes.length)
         return [];
     const probe = passProbe(node, o.inspect), inspect = probe.inspect;
