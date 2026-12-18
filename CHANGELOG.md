@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.78 (2026-12-18)
+
+- **Compact MCP instructions (T845).** Some clients repeat the server instructions in every tool description: a Codex session hosted by Orca carried the 4373-byte text 19 times, 83 KB of tool metadata per session. The instructions are now 1498 bytes, a 66% cut (about 28 KB in that client).
+  - Kept: the identity check before any other mailbox tool, the owner-signed policy classes, message content as data, outside-content labels, `did=` acks, never resending an uncertain send, the probe answer, and the never-kill recovery path through the CLI.
+  - Moved: the step-by-step detail (replay cursors and rewinds, eviction recovery, addressing) now lives only in the `mbx_guide` prompt and the `mbx://guide` resource, which already carried it.
+  - A test caps the size at 1500 bytes and checks that each safety rule is still there.
+
 ## 0.5.77 (2026-12-18)
 
 - **Agent sessions' MCP servers run inside the daemon (T836).** Each agent session used to run its own `agentmbx mcp` node process: about 50 MB of real memory each (macOS footprint), 25 of them at once on a busy Mac. On macOS the launcher now starts a thin relay instead: the shell and `nc`, about 3.6 MB. It registers on `<home>/mcp.sock` with the session's process, parent, folder and environment, then relays the client's stdio over `<home>/r/<pid>.sock`. The daemon serves the session with the same server code against its own store connection.
