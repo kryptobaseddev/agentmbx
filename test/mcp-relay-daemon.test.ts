@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -53,6 +53,14 @@ test("the shim relays a session to the daemon, which serves it and survives a da
   const refusal = await new Promise<string>((res, rej) => { const c = createConnection(join(home, "mcp.sock")); let out = "";
     c.on("data", d => { out += d; }); c.on("end", () => res(out)); c.on("error", rej); c.write(hdr); });
   assert.match(refusal, /^error session \d+ is already live/);
+  // Nor can a process register as some other process: the connecting peer must be that shim or its nc.
+  const other = spawn("/bin/sleep", ["30"]);
+  t.after(() => other.kill());
+  const forged = `MBXRELAY1 ${other.pid} ${process.pid} 0 ${Buffer.from("/").toString("base64")} ${Buffer.from("MBX_AGENT=thief\0").toString("base64")}\n`;
+  const refused = await new Promise<string>((res, rej) => { const c = createConnection(join(home, "mcp.sock")); let out = "";
+    c.on("data", d => { out += d; }); c.on("end", () => res(out)); c.on("error", rej); c.write(forged); });
+  assert.match(refused, /^error the connecting process is not shim \d+/);
+  assert.equal(relay.sessions.size, 1);
   assert.match(text(await client.callTool({ name: "mbx_whoami", arguments: {} })), /relayed/);
   const sent = await client.callTool({ name: "mbx_send", arguments: { to: ["peer"], subject: "via relay", body: "hello" } });
   assert.notEqual(sent.isError, true, text(sent));

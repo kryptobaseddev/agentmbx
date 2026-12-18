@@ -1872,10 +1872,18 @@ async function configureMcp(server, node, startupClosed, p) {
         const t = takeBindTicket(node.store, ticket, env.cli, env.ppid);
         if (!t)
             throw new Error("bind ticket is unknown, expired, or belongs to another app process; a new one comes with your next prompt");
+        // T836: the session's folder follows the link (resolved, as process.cwd() reports it); only an in-process server moves its own
         try {
-            process.chdir(t.cwd);
+            p.cwd = realpathSync(t.cwd);
         }
-        catch { /* the folder may be gone; the binding still records it */ }
+        catch {
+            p.cwd = t.cwd; /* the folder may be gone; the binding still records it */
+        }
+        if (!p.relay)
+            try {
+                process.chdir(t.cwd);
+            }
+            catch { /* as above */ }
         project = projectOf(t.cwd);
         node.store.set(linkedKey(env.cli, t.session_id), JSON.stringify({ at: new Date().toISOString(), mcp_pid: p.pid }));
         if (bound(base) && !base.coUse) {

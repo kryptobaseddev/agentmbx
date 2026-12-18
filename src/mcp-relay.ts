@@ -6,7 +6,8 @@
 // runMcp for it, against the daemon's own store connection, with that session's process context (McpProc).
 // The session socket file is the session's life: the daemon removes it when the session ends, so a shim whose
 // connection dropped while the file is still there knows the daemon restarted, and registers again.
-import { chmodSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { MbxNode } from "./node.ts";
@@ -37,14 +38,41 @@ export function parseRelayHeader(line: string): RelayHeader {
   return { pid: int(pid), ppid: int(ppid), resumed: int(n) > 0, cwd: Buffer.from(cwd, "base64").toString("utf8"), env: vars };
 }
 
+type Table = Map<number, { ppid: number }>;
+
+/** Is the process at the other end of `sock` the shim `pid` or one of its descendants (the shim's nc)? macOS: the client's
+ *  lsof name is `-><address>` where the address is the daemon's accepted socket. Anything unreadable is a no. */
+export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean> {
+  const fd = (sock as unknown as { _handle?: { fd?: number } })._handle?.fd;
+  if (typeof fd !== "number" || fd < 0 || !t.size) return Promise.resolve(false);
+  const under = (c: number) => { for (let x = c, i = 0; x > 1 && i < 4; x = t.get(x)?.ppid ?? 0, i++) if (x === pid) return true; return false; };
+  const candidates = [...t.keys()].filter(under);
+  if (!candidates.length) return Promise.resolve(false);
+  return new Promise((resolve) => execFile("lsof", ["-n", "-U", "-F", "pfdn", "-a", "-p", [process.pid, ...candidates].join(",")],
+    { timeout: 3_000, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
+      // lsof exits 1 when some pid has no unix socket; its output still lists the rest.
+      let p = 0, f = "", own = "";
+      const peers: { p: number; n: string }[] = [];
+      for (const line of String(out ?? "").split("\n")) {
+        const k = line[0], v = line.slice(1);
+        if (k === "p") p = Number(v);
+        else if (k === "f") f = v;
+        else if (k === "d" && p === process.pid && f === String(fd)) own = v;
+        else if (k === "n" && p !== process.pid) peers.push({ p, n: v });
+      }
+      resolve(!!own && peers.some(x => x.n === `->${own}` && candidates.includes(x.p)));
+    }));
+}
+
 interface Session { pid: number; ppid: number; server: Server; closers: (() => void)[]; ended: boolean; sock?: Socket }
 
 /** Listen for shims; returns the live sessions and a stop that ends them without telling the shims the sessions are over. */
-export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?: () => Map<number, { ppid: number }> } = {}) {
+export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?: () => Table; peer?: typeof peerUnder } = {}) {
   const run = opts.run ?? runMcp;
   // The shim must be a live child of the harness it names.
   // A fresh table: a shim that just started is not in a cached one. An unreadable table never ends a session.
   const table = opts.table ?? (() => procTable(0));
+  const peer = opts.peer ?? peerUnder;
   const alive = (pid: number, ppid: number, t = table()) => !t.size || t.get(pid)?.ppid === ppid;
   const home = node.home, dir = relaySessionDir(home), sessions = new Map<number, Session>();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -66,15 +94,23 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   };
 
   const open = (h: RelayHeader, done: (err?: Error) => void) => {
-    // A previous daemon died holding this shim's lease: the same pid and birth claim it again below, so free it first.
-    if (h.resumed) releaseStaleLeases(node, h.pid);
     const path = relaySessionPath(home, h.pid);
+    // A previous daemon died holding this shim's lease: the same pid and birth claim it again below, so free it first.
+    // Only a shim whose session file the previous daemon left behind is resuming.
+    if (h.resumed && existsSync(path)) releaseStaleLeases(node, h.pid);
     try { unlinkSync(path); } catch { /* absent */ }
     const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer(), closers: [], ended: false };
     sessions.set(h.pid, s);
     let taken = false;
     s.server.on("connection", (sock: Socket) => {
       if (taken) { sock.destroy(); return; }
+      // No pause(): a socket with no data listener yet buffers, and the transport's listener starts the flow (an explicit pause would stick).
+      void peer(sock, h.pid, table()).then((ok) => {
+        if (!ok || taken || s.ended) { sock.destroy(); return; }
+        serve(sock);
+      });
+    });
+    const serve = (sock: Socket) => {
       taken = true;
       s.sock = sock;
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
@@ -82,7 +118,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       sock.on("error", () => end(s, true));
       sock.on("close", () => end(s, true));
       void run(node, p).catch((e: unknown) => { process.stderr.write(`[agentmbx] relay session ${h.pid}: ${(e as Error).message}\n`); end(s, true); sock.destroy(); });
-    });
+    };
     s.server.on("error", (e) => { end(s, true); done(e); });
     s.server.listen(path, () => {
       try { chmodSync(path, 0o600); } catch { /* best effort: the directory is private */ }
@@ -90,7 +126,8 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     });
   };
 
-  const control = createServer((c) => {
+  // allowHalfOpen: the shim's nc half-closes after its header line and waits for the answer, which comes after async checks.
+  const control = createServer({ allowHalfOpen: true }, (c) => {
     let buf = "";
     c.setTimeout(10_000, () => c.destroy());
     c.on("error", () => c.destroy());
@@ -100,16 +137,22 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       const nl = buf.indexOf("\n");
       if (nl < 0) return;
       c.pause();
-      let h: RelayHeader;
+      let h: RelayHeader, t: Table;
       try {
         h = parseRelayHeader(buf.slice(0, nl));
-        if (!alive(h.pid, h.ppid)) throw new Error(`shim ${h.pid} is not a live child of ${h.ppid}`);
+        t = table();
+        if (!alive(h.pid, h.ppid, t)) throw new Error(`shim ${h.pid} is not a live child of ${h.ppid}`);
         // A shim registers again only after its connection dropped, which ends its session here. A live session is
         // never handed to a second registration, so no other process can take a session over through this socket.
         if (sessions.has(h.pid)) throw new Error(`session ${h.pid} is already live`);
       }
       catch (e) { c.end(`error ${(e as Error).message}\n`); return; }
-      open(h, (err) => c.end(err ? `error ${err.message}\n` : "ok\n"));
+      // Only the shim itself (its nc) may register as the shim: another process naming its pid is refused.
+      void peer(c, h.pid, t).then((ok) => {
+        if (!ok) { c.end(`error the connecting process is not shim ${h.pid}\n`); return; }
+        if (sessions.has(h.pid)) { c.end(`error session ${h.pid} is already live\n`); return; }
+        open(h, (err) => c.end(err ? `error ${err.message}\n` : "ok\n"));
+      });
     });
   });
   // One sweep for every session: a shim whose harness died (or that died itself) ends its session.
