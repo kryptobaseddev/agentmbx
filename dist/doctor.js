@@ -41,7 +41,7 @@ import { deadHolderLeases, inspectLeaseProcess } from "./identity-leases.js";
 import { providerLabel, sameLiveProvider } from "./identity-takeover.js";
 import { conversationLoopLabel, detectConversationLoops } from "./loop-detector.js";
 import { opencodeDuplicateLoopChecks } from "./opencode-duplicate-loop.js";
-import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.js";
+import { mbxProcessInventory, mcpOrphanCheck, mcpRelayCheck } from "./mcp-lifecycle.js";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.js";
 import { recentMcpStartupErrors } from "./logs.js";
 import { connectorSkewChecks } from "./connector-skew.js";
@@ -1042,6 +1042,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
     const add = (key, level, label, fix, fixArgv) => out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}), ...(fix && fixArgv ? { fixArgv } : {}) });
     add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
     out.push(mcpOrphanCheck(mbxHome));
+    out.push(mcpRelayCheck(mbxHome));
     try {
         const errors = recentMcpStartupErrors(mbxHome);
         add("mcp-startup-errors", errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);

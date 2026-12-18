@@ -1,0 +1,185 @@
+// T836: the daemon hosts each session's MCP server; the session keeps only a tiny shell shim.
+// A per-session `agentmbx mcp` used to load the store, the MCP SDK, zod and every tool: about 50 MB of real memory
+// (macOS footprint) per agent session, 25 sessions at once on the owner's Mac. Under the relay the session runs the
+// launcher's shim (sh + nc, a few MB), which registers on <home>/mcp.sock with its pid, its parent (the harness), its
+// folder and its environment, then pipes the client's stdio over <home>/r/<pid>.sock. The daemon runs the same
+// runMcp for it, against the daemon's own store connection, with that session's process context (McpProc).
+// The session socket file is the session's life: the daemon removes it when the session ends, so a shim whose
+// connection dropped while the file is still there knows the daemon restarted, and registers again.
+import { chmodSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { inspectLeaseProcess, IdentityLeases } from "./identity-leases.js";
+import { runMcp } from "./mcp.js";
+import { relaySessionDir } from "./mcp-lifecycle.js";
+export { relaySessionDir };
+import { procTable } from "./proc.js";
+export const relayControlPath = (home) => join(home, "mcp.sock");
+export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
+const HEADER_MAX = 1 << 20;
+const LIVENESS_MS = 5_000;
+/** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
+export function parseRelayHeader(line) {
+    const [magic, pid, ppid, n, cwd, env, ...rest] = line.trim().split(" ");
+    const int = (s) => /^\d{1,10}$/.test(s ?? "") ? Number(s) : NaN;
+    if (magic !== "MBXRELAY1" || rest.length || !(int(pid) > 1) || !(int(ppid) >= 1) || !(int(n) >= 0) || !cwd || env === undefined)
+        throw new Error("bad relay header");
+    const vars = {};
+    for (const kv of Buffer.from(env, "base64").toString("utf8").split("\0")) {
+        const i = kv.indexOf("=");
+        if (i > 0)
+            vars[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    return { pid: int(pid), ppid: int(ppid), resumed: int(n) > 0, cwd: Buffer.from(cwd, "base64").toString("utf8"), env: vars };
+}
+/** Listen for shims; returns the live sessions and a stop that ends them without telling the shims the sessions are over. */
+export function startMcpRelay(node, opts = {}) {
+    const run = opts.run ?? runMcp;
+    // The shim must be a live child of the harness it names.
+    // A fresh table: a shim that just started is not in a cached one. An unreadable table never ends a session.
+    const table = opts.table ?? (() => procTable(0));
+    const alive = (pid, ppid, t = table()) => !t.size || t.get(pid)?.ppid === ppid;
+    const home = node.home, dir = relaySessionDir(home), sessions = new Map();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    // A previous daemon's session files: keep the live shims' (they register again), drop the dead ones.
+    const files = readdirSync(dir), procs = files.length ? table() : new Map();
+    for (const f of files) {
+        const pid = Number(f.replace(/\.sock$/, ""));
+        if (procs.size && !(Number.isSafeInteger(pid) && procs.has(pid)))
+            try {
+                unlinkSync(join(dir, f));
+            }
+            catch { /* gone */ }
+    }
+    const end = (s, over) => {
+        if (s.ended)
+            return;
+        s.ended = true;
+        if (sessions.get(s.pid) === s)
+            sessions.delete(s.pid);
+        for (const c of s.closers.splice(0))
+            try {
+                c();
+            }
+            catch (e) {
+                process.stderr.write(`[agentmbx] relay session ${s.pid}: ${e.message}\n`);
+            }
+        // Closing the listener removes the file: that tells the shim the session is over. A daemon stop keeps it.
+        if (over)
+            s.server.close();
+        else {
+            s.server.unref();
+            s.sock?.destroy();
+        }
+    };
+    const open = (h, done) => {
+        // A previous daemon died holding this shim's lease: the same pid and birth claim it again below, so free it first.
+        if (h.resumed)
+            releaseStaleLeases(node, h.pid);
+        const path = relaySessionPath(home, h.pid);
+        try {
+            unlinkSync(path);
+        }
+        catch { /* absent */ }
+        const s = { pid: h.pid, ppid: h.ppid, server: createServer(), closers: [], ended: false };
+        sessions.set(h.pid, s);
+        let taken = false;
+        s.server.on("connection", (sock) => {
+            if (taken) {
+                sock.destroy();
+                return;
+            }
+            taken = true;
+            s.sock = sock;
+            const p = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
+                relay: { onClose: (cb) => { if (s.ended)
+                        cb();
+                    else
+                        s.closers.push(cb); }, close: () => end(s, true) } };
+            sock.on("error", () => end(s, true));
+            sock.on("close", () => end(s, true));
+            void run(node, p).catch((e) => { process.stderr.write(`[agentmbx] relay session ${h.pid}: ${e.message}\n`); end(s, true); sock.destroy(); });
+        });
+        s.server.on("error", (e) => { end(s, true); done(e); });
+        s.server.listen(path, () => {
+            try {
+                chmodSync(path, 0o600);
+            }
+            catch { /* best effort: the directory is private */ }
+            done();
+        });
+    };
+    const control = createServer((c) => {
+        let buf = "";
+        c.setTimeout(10_000, () => c.destroy());
+        c.on("error", () => c.destroy());
+        c.on("data", (d) => {
+            buf += d;
+            if (buf.length > HEADER_MAX) {
+                c.destroy();
+                return;
+            }
+            const nl = buf.indexOf("\n");
+            if (nl < 0)
+                return;
+            c.pause();
+            let h;
+            try {
+                h = parseRelayHeader(buf.slice(0, nl));
+                if (!alive(h.pid, h.ppid))
+                    throw new Error(`shim ${h.pid} is not a live child of ${h.ppid}`);
+                // A shim registers again only after its connection dropped, which ends its session here. A live session is
+                // never handed to a second registration, so no other process can take a session over through this socket.
+                if (sessions.has(h.pid))
+                    throw new Error(`session ${h.pid} is already live`);
+            }
+            catch (e) {
+                c.end(`error ${e.message}\n`);
+                return;
+            }
+            open(h, (err) => c.end(err ? `error ${err.message}\n` : "ok\n"));
+        });
+    });
+    // One sweep for every session: a shim whose harness died (or that died itself) ends its session.
+    const sweep = setInterval(() => {
+        if (!sessions.size)
+            return;
+        const t = table();
+        for (const s of [...sessions.values()])
+            if (!alive(s.pid, s.ppid, t))
+                end(s, true);
+    }, LIVENESS_MS);
+    sweep.unref();
+    const ctl = relayControlPath(home);
+    try {
+        unlinkSync(ctl);
+    }
+    catch { /* absent */ }
+    control.listen(ctl, () => { try {
+        chmodSync(ctl, 0o600);
+    }
+    catch { /* the home is private */ } });
+    control.on("error", (e) => process.stderr.write(`[agentmbx] MCP relay unavailable: ${e.message}\n`));
+    control.unref();
+    return {
+        sessions,
+        /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
+        stop() { clearInterval(sweep); control.close(); for (const s of [...sessions.values()])
+            end(s, false); },
+    };
+}
+/** Leases a dead daemon's session left held by this shim (same pid): released so the shim's next server resumes the name. */
+function releaseStaleLeases(node, pid) {
+    const start = inspectLeaseProcess(pid).start ?? "";
+    const rows = node.store.db.prepare("SELECT name, token FROM identity_leases WHERE holder_pid=? AND holder_start=? AND released_at IS NULL")
+        .all(pid, start);
+    if (!rows.length)
+        return;
+    const leases = new IdentityLeases(node.store);
+    for (const r of rows)
+        try {
+            leases.release(r.name, r.token);
+        }
+        catch { /* already moved on */ }
+}

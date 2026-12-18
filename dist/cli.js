@@ -51,6 +51,7 @@ import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js
 import { installKind, version } from "./version.js";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.js";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin } from "./setup.js";
+import { startMcpRelay } from "./mcp-relay.js";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.js";
 import { dispatchWakes, hasWakeAuthority, humanPromptKey, inboxCommand, isHumanPrompt, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, isWakePrompt, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.js";
 import { kimiMultiHost } from "./kimi-web.js";
@@ -1614,6 +1615,8 @@ If the codes differ, do not approve: someone is in the middle.`);
                 }
             };
             await startServer(node, node.config.port, node.config.bind, () => void tick());
+            if (process.platform !== "win32")
+                startMcpRelay(node); // T836: sessions' MCP servers live here; their shims relay stdio
             selfHealSkill(homedir()); // S1: an upgrade restarts the daemon, which refreshes our own skill copy
             try {
                 healLauncher(isSea());

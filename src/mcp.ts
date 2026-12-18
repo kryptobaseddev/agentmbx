@@ -61,6 +61,19 @@ import { rosterWarnings } from "./peer-directory.ts";
 
 let lifecycle: ReturnType<typeof startMcpLifecycle> | undefined;
 
+/** The session process an MCP server answers for (T836). In-process it is this process; under the daemon's relay it
+ *  is the session's shim, whose pid, parent, environment, folder and byte streams the relay carries. */
+export interface McpProc {
+  pid: number; ppid: number; env: NodeJS.ProcessEnv; cwd: string;
+  input: NodeJS.ReadableStream & { pause(): unknown; resume(): unknown }; output: NodeJS.WritableStream;
+  /** The client already initialized (a shim reconnecting after a daemon restart, or MBX_MCP_RESUMED=1 on its fallback). */
+  resumed?: boolean;
+  /** Under the daemon: no build handover (the daemon's restart is the reload) and no process lifecycle. */
+  relay?: { onClose(cb: () => void): void; close(): void };
+}
+export const selfProc = (): McpProc => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
+  resumed: process.env.MBX_MCP_RESUMED === "1" });
+
 /** Scripted mailbox access. `reply` is not a CLI command; an answer is `send --reply-to`. */
 export const CLI_MAILBOX_RECOVERY = "agentmbx inbox/read/ack/send --as <name> (answer with send --reply-to)";
 
@@ -356,7 +369,8 @@ export function hasMbxChannel(args: string): boolean {
   return false;
 }
 
-export function detectHost(ppid = process.ppid) {
+export function detectHost(ppid = process.ppid, envIn: NodeJS.ProcessEnv = process.env, selfPid = process.pid) {
+  const process = { env: envIn, pid: selfPid }; // T836: the session's own, which under the relay are not this process's
   if (process.env[REEXEC_ENV] && process.env.MBX_MCP_PROVIDER_PID) {
     const pid = Number(process.env.MBX_MCP_PROVIDER_PID), evidence = Number.isSafeInteger(pid) && pid > 0 ? inspectLeaseProcess(pid) : null;
     if (!evidence || evidence.alive !== true || !evidence.start || evidence.start !== process.env.MBX_MCP_PROVIDER_START)
@@ -404,8 +418,8 @@ export function socketPush(text: string, env: NodeJS.ProcessEnv = process.env): 
 
 /** A name only when the owner set MBX_AGENT (T492). A folder, the home directory and `/` do not invent one.
  *  An existing mailbox the owner names with MBX_AGENT, including one already named after a harness, is kept. */
-export function agentName(_cwd = process.cwd()): string | null {
-  const explicit = process.env.MBX_AGENT?.trim();
+export function agentName(_cwd = process.cwd(), env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = env.MBX_AGENT?.trim();
   if (!explicit) return null;
   const n = explicit.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
   return NAME_RE.test(n) ? n : null;
@@ -479,28 +493,28 @@ export const externalWarning = (origin: "agent" | "external" | undefined, taint:
   return [`${origin === "agent" ? "origin \"agent\" overridden: " : ""}sent with origin external because this session read outside content: recipients may only read it under owner policy (no edit or outward).${until}`];
 };
 
-export async function runMcp(existing?: MbxNode) {
+export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
   const home = existing?.home ?? defaultHome();
   let logged = false, startupComplete = false, clearStarting = () => {};
   const reportError = (error: unknown) => {
     if (logged) return;
     logged = true;
-    let cli = process.env.MBX_CLI || "unknown";
-    try { cli = detectHost().cli; } catch { /* Provider detection may itself be the startup failure. */ }
+    let cli = p.env.MBX_CLI || "unknown";
+    try { cli = detectHost(p.ppid, p.env, p.pid).cli; } catch { /* Provider detection may itself be the startup failure. */ }
     recordMcpStartupError(home, cli, error);
   };
   const outputError = (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") reportError(error); };
-  process.once("uncaughtExceptionMonitor", reportError);
-  process.stdin.prependOnceListener("error", reportError);
-  process.stdout.prependOnceListener("error", outputError);
+  if (!p.relay) process.once("uncaughtExceptionMonitor", reportError);
+  p.input.prependOnceListener("error", reportError);
+  p.output.prependOnceListener("error", outputError);
   try {
-    lifecycle ??= startMcpLifecycle(home);
+    if (!p.relay) lifecycle ??= startMcpLifecycle(home);
     const claimDeadline = performance.now() + 1500;
-    for (;;) {
+    if (lifecycle && !p.relay) for (;;) {
       const claim = lifecycle.claimConnection();
       if (claim.state === "held") break;
-      const handoverParent = claim.state === "duplicate" && process.env[REEXEC_ENV]
-        && (claim.pid === process.ppid || claim.pid === Number(process.env.MBX_MCP_ORIGINAL_PID));
+      const handoverParent = claim.state === "duplicate" && p.env[REEXEC_ENV]
+        && (claim.pid === p.ppid || claim.pid === Number(p.env.MBX_MCP_ORIGINAL_PID));
       if ((claim.state === "retry" || handoverParent) && performance.now() < claimDeadline) { await new Promise(resolve => setTimeout(resolve, 10)); continue; }
       if (claim.state === "duplicate") {
         reportError(new Error(`duplicate MCP client connection already served by pid ${claim.pid}; refusing this reader`));
@@ -510,7 +524,7 @@ export async function runMcp(existing?: MbxNode) {
       process.stderr.write("[mbx] client connection ownership unknown; duplicate exclusion unavailable.\n");
       break;
     }
-    clearStarting = markMcpStarting(home);
+    clearStarting = p.relay ? markMcpStarting(home, { pid: p.pid, parent: p.ppid, cli: p.env.MBX_CLI ?? null }, false) : markMcpStarting(home);
     // Connection exclusion precedes reading the pipe; mailbox/store/identity readiness never gates initialize.
     // Channel support is a server capability; whether this session uses it is detected after initialize.
     const server = new McpServer({ name: "mbx", version: version() }, {
@@ -523,7 +537,7 @@ export async function runMcp(existing?: MbxNode) {
     const changed = { tools: server.sendToolListChanged.bind(server), resources: server.sendResourceListChanged.bind(server),
       prompts: server.sendPromptListChanged.bind(server) };
     server.sendToolListChanged = server.sendResourceListChanged = server.sendPromptListChanged = () => {};
-    const transport = new StdioServerTransport();
+    const transport = new StdioServerTransport(p.input as never, p.output as never);
     let resolveReady!: () => void;
     const ready = new Promise<void>(resolve => { resolveReady = resolve; });
     let startupError: unknown;
@@ -543,17 +557,17 @@ export async function runMcp(existing?: MbxNode) {
     const initialized = new Promise<void>(resolve => { resolveInitialized = resolve; });
     const stopStartup = () => { closed = true; resolveInitialized(); };
     server.server.onclose = stopStartup;
-    process.stdin.once("end", stopStartup);
+    p.input.once("end", stopStartup);
     server.server.oninitialized = () => setImmediate(resolveInitialized);
     try { await server.connect(transport); }
     catch (error) {
-      lifecycle.dispose();
-      process.stdin.off("end", stopStartup);
+      if (!p.relay) lifecycle?.dispose();
+      p.input.off("end", stopStartup);
       await server.close().catch(() => {}); // Preserve the startup error if transport cleanup also fails.
       throw error;
     }
     // A re-exec takes over an already initialized client, which will not send initialized a second time.
-    if (process.env[REEXEC_ENV]) resolveInitialized();
+    if (p.env[REEXEC_ENV] || p.resumed) resolveInitialized();
     await initialized;
     if (closed) { resolveReady(); return; }
     let node: MbxNode;
@@ -570,39 +584,40 @@ export async function runMcp(existing?: MbxNode) {
         }
       }
     }
-    try { await configureMcp(server, node, () => closed); startupComplete = true; }
-    catch (error) { startupError = error; node.close(); throw error; }
+    try { await configureMcp(server, node, () => closed, p); startupComplete = true; }
+    catch (error) { startupError = error; if (!existing) node.close(); throw error; }
     finally {
-      process.stdin.off("end", stopStartup);
+      p.input.off("end", stopStartup);
       server.sendToolListChanged = changed.tools; server.sendResourceListChanged = changed.resources; server.sendPromptListChanged = changed.prompts;
       resolveReady();
     }
   } catch (error) { reportError(error); throw error; }
   finally {
     clearStarting();
-    process.off("uncaughtExceptionMonitor", reportError);
-    process.stdin.off("error", reportError);
-    process.stdout.off("error", outputError);
+    if (!p.relay) process.off("uncaughtExceptionMonitor", reportError);
+    p.input.off("error", reportError);
+    p.output.off("error", outputError);
   }
 }
 
-async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () => boolean) {
+async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () => boolean, p: McpProc) {
+  const lc = p.relay ? undefined : lifecycle;
   // the project this session works in (not the home folder), stamped on what it sends and recorded per identity
-  let project = projectOf(process.cwd()); // a hosted conversation moves it to its own folder when it links (bind ticket)
-  const env = detectHost();
-  if (env.ppid > 1) lifecycle?.watchClient({ pid: env.ppid, start: process.env.MBX_MCP_PROVIDER_START || inspectLeaseProcess(env.ppid).start });
-  const detached = detachedReloadState(process.env);
+  let project = projectOf(p.cwd); // a hosted conversation moves it to its own folder when it links (bind ticket)
+  const env = detectHost(p.ppid, p.env, p.pid);
+  if (env.ppid > 1) lc?.watchClient({ pid: env.ppid, start: p.env.MBX_MCP_PROVIDER_START || inspectLeaseProcess(env.ppid).start });
+  const detached = detachedReloadState(p.env);
   // Chosen identities only (T204): the launch config (MBX_AGENT) or the identity this provider session held before. A
   // re-exec child reclaims the name its parent released at handover. Nothing else ever names a session.
-  const launch = process.env.MBX_AGENT ? agentName(process.cwd()) : null;
-  const parentAgent = process.env[REEXEC_PARENT_AGENT] || null;
-  const leases = new IdentityLeases(node.store, { idleTtlMs: process.env.MBX_IDENTITY_IDLE_TTL_MS === undefined ? undefined : Number(process.env.MBX_IDENTITY_IDLE_TTL_MS) });
-  const codexActivity = env.cli === "codex" ? new CodexActivity() : null;
+  const launch = p.env.MBX_AGENT ? agentName(p.cwd, p.env) : null;
+  const parentAgent = p.env[REEXEC_PARENT_AGENT] || null;
+  const leases = new IdentityLeases(node.store, { idleTtlMs: p.env.MBX_IDENTITY_IDLE_TTL_MS === undefined ? undefined : Number(p.env.MBX_IDENTITY_IDLE_TTL_MS) });
+  const codexActivity = env.cli === "codex" ? new CodexActivity(p.env.CODEX_HOME || undefined) : null;
   // T434: the birth time is a fixed property of this process — only the READ can fail (a ps starved
   // at boot by dozens of concurrent starts, the x64 release runner). Caching a null here would poison
   // every later claim with IDENTITY_LEASE_CONFIG for the server's whole life, so re-read lazily.
   let holderStartCache: string | null = null;
-  const holderStart = () => holderStartCache ??= inspectLeaseProcess(process.pid).start ?? null;
+  const holderStart = () => holderStartCache ??= inspectLeaseProcess(p.pid).start ?? null;
   // One MCP process serving many conversations: the Codex/OpenCode transports and hosted Kimi (desktop app, kimi web).
   const hosted = env.cli === "kimi" && kimiMultiHost(env.ppid);
   type State = { agent: string; sessionId: string; key: ReturnType<typeof generateKeyPair>; leaseToken?: string; released?: boolean;
@@ -639,7 +654,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const parent = leases.processEvidence(env.ppid);
     const start = holderStart();
     return parent.alive === true && parent.start && start ? { v: 1, cli: env.cli, session_id: sessionId, lease_session_id: state.sessionId,
-      control_key: fingerprint(state.key.publicKey), mcp_pid: process.pid, mcp_start: start,
+      control_key: fingerprint(state.key.publicKey), mcp_pid: p.pid, mcp_start: start,
       parent_pid: env.ppid, parent_start: parent.start, agent: state.agent, generation: identityGeneration(state.leaseToken) } : null;
   };
   const controlSessionIds = (state: State): string[] => [state.sessionId, ...(state.controlAliases ?? []),
@@ -661,20 +676,20 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   /**
    * T436: do not replace a live foreign control endpoint. Own key always publishes. The handover successor's OS parent
-   * is `process.ppid` (detectHost rewrites `env.ppid` to the original provider, so that is not the predecessor).
+   * is `p.ppid` (detectHost rewrites `env.ppid` to the original provider, so that is not the predecessor).
    * A dead/reborn pid or a former generation of our held mailbox may be replaced. Unknown liveness fails closed.
    */
   const foreignControlLive = (sid: string, ownKey: string, state: State): boolean => {
     const existing = existingControl(sid);
     if (!existing || existing.control_key === ownKey) return false;
     if (existing.mcp_pid === undefined) return true;
-    if (existing.mcp_pid === process.pid || existing.mcp_pid === process.ppid) return false;
+    if (existing.mcp_pid === p.pid || existing.mcp_pid === p.ppid) return false;
     // A live old transport cannot reserve this session after another process has won its mailbox lease.
     if (bound(state) && !state.coUse && existing.agent === state.agent && existing.generation !== undefined
       && existing.generation !== identityGeneration(state.leaseToken)
       && node.store.db.prepare(`SELECT 1 FROM identity_leases WHERE name=? AND token=? AND released_at IS NULL
         AND key_fp=? AND holder_pid=? AND holder_start=? AND cli=? AND session_id=?`)
-        .get(state.agent, state.leaseToken!, ownKey, process.pid, holderStart() ?? "", env.cli, state.sessionId)) return false;
+        .get(state.agent, state.leaseToken!, ownKey, p.pid, holderStart() ?? "", env.cli, state.sessionId)) return false;
     const evidence = leases.processEvidence(existing.mcp_pid);
     if (evidence.alive === false) return false;
     if (evidence.alive === true && evidence.start !== null && evidence.start !== existing.mcp_start) return false;
@@ -708,7 +723,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         if (remembered) names.add(remembered);
       }
     }
-    const pids = new Set([process.pid, env.ppid]);
+    const pids = new Set([p.pid, env.ppid]);
     for (const row of rows.filter(r => names.has(r.agent))) {
       if (row.pid) pids.add(row.pid);
       if (row.session_key) {
@@ -779,7 +794,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     } catch { /* advisory */ }
   };
   const claimFor = (state: State, agent: string, explicit: boolean): string => {
-    const evidence = { pid: process.pid, start: holderStart() ?? "", keyFp: fingerprint(state.key.publicKey), cli: env.cli, sessionId: state.sessionId };
+    const evidence = { pid: p.pid, start: holderStart() ?? "", keyFp: fingerprint(state.key.publicKey), cli: env.cli, sessionId: state.sessionId };
     // Anchor for a first catch-up checkpoint: the lease row about to be replaced, so a crashed holder's
     // window is the origin, never the current end (spec R3).
     const previous = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent) as IdentityLease | undefined;
@@ -790,7 +805,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     try { return finish(leases.claim(agent, evidence).token); }
     catch (e) {
       const prior = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent) as IdentityLease | undefined;
-      const action = leaseCollisionAction(e, prior, { pid: process.pid, start: holderStart(), baseSessionId: env.sessionId, stateSessionId: state.sessionId });
+      const action = leaseCollisionAction(e, prior, { pid: p.pid, start: holderStart(), baseSessionId: env.sessionId, stateSessionId: state.sessionId });
       if (action === "adopt" && prior) return finish(prior.token);
       if (action === "transfer" && prior) {
         leases.release(agent, prior.token);
@@ -808,9 +823,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       // refused: identity-availability.ts gates its coUse answer on session_id equality, so the cross-session claim falls
       // through below to the ordinary "held by live <session>" refusal. Same-process is not a license to hand one
       // session's identity to another (T308 AC2).
-      if (prior.holder_pid === process.pid && prior.holder_start === holderStart() && prior.cli === env.cli
+      if (prior.holder_pid === p.pid && prior.holder_start === holderStart() && prior.cli === env.cli
         && (prior.session_id === state.sessionId || (state.rootSessionId !== undefined && prior.session_id === state.rootSessionId)))
-        throw Object.assign(new Error(`identity ${agent} is co-used: held by this process (pid ${process.pid}) for another context of this same session; a sibling MCP client of this session co-uses it`), { code: "IDENTITY_CO_USE", coUse: { agent, token: prior.token } });
+        throw Object.assign(new Error(`identity ${agent} is co-used: held by this process (pid ${p.pid}) for another context of this same session; a sibling MCP client of this session co-uses it`), { code: "IDENTITY_CO_USE", coUse: { agent, token: prior.token } });
       const recordedEvidence = recorded ? leases.processEvidence(recorded.pid) : null;
       const a = identityAvailability({ lease: prior, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(agent))),
         now: Date.now(), caller: { cli: env.cli, sessionId: state.sessionId, rootSessionId: state.rootSessionId, providerPid: env.ppid,
@@ -869,15 +884,15 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
    * Co-use never reaches here. Identity release does not delete it; retire() does.
    */
   const rememberProvider = () => {
-    const reexecPid = Number(process.env.MBX_MCP_PROVIDER_PID), reexecStart = process.env.MBX_MCP_PROVIDER_START ?? "";
+    const reexecPid = Number(p.env.MBX_MCP_PROVIDER_PID), reexecStart = p.env.MBX_MCP_PROVIDER_START ?? "";
     let providerPid: number | null = null, providerStart: string | null = null;
-    if (!env.harnessProvider && process.env[REEXEC_ENV] && Number.isSafeInteger(reexecPid) && reexecPid > 0 && reexecStart.length > 0 && reexecStart.length <= 300) {
+    if (!env.harnessProvider && p.env[REEXEC_ENV] && Number.isSafeInteger(reexecPid) && reexecPid > 0 && reexecStart.length > 0 && reexecStart.length <= 300) {
       providerPid = reexecPid; providerStart = reexecStart;
     } else {
       const evidence = leases.processEvidence(env.ppid);
       if (evidence.alive === true && evidence.start) { providerPid = env.ppid; providerStart = evidence.start; }
     }
-    if (providerPid !== null && providerStart) node.store.set(providerRecordKey(process.pid), JSON.stringify({ providerPid, providerStart, ...(env.harnessProvider ? { harness: true } : {}) }));
+    if (providerPid !== null && providerStart) node.store.set(providerRecordKey(p.pid), JSON.stringify({ providerPid, providerStart, ...(env.harnessProvider ? { harness: true } : {}) }));
   };
   const bind = (state: State, explicit = false) => state.coUse ? undefined : prepareState(state, undefined, () => {
     // Heartbeat calls bind directly, so this write is the outer lock. bindSession then reads the table inside it (T591).
@@ -886,13 +901,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       if (state.leaseToken) leases.renew(state.agent, state.leaseToken);
       // Snapshot before bindSession can replace or consolidate any rows.
       const legacy = state.leaseToken ? [] : node.store.db.prepare(`SELECT ${legacyColumns} FROM sessions`).all() as LegacyBinding[];
-      const agent = node.bindSession({ agent: state.agent, cli: env.cli, session_id: state.sessionId, cwd: process.cwd(), pid: env.ppid,
-        session_key: state.key.publicKey, channel: env.channel || env.socket, mcp_pid: process.pid });
+      const agent = node.bindSession({ agent: state.agent, cli: env.cli, session_id: state.sessionId, cwd: p.cwd, pid: env.ppid,
+        session_key: state.key.publicKey, channel: env.channel || env.socket, mcp_pid: p.pid });
       if (agent !== state.agent) throw new Error("bound identity changed outside a lease rename");
       if (!state.leaseToken) checkLegacy(agent, state, legacy);
       const leaseToken = state.leaseToken ?? claimFor(state, agent, explicit);
       rememberProvider();
-      node.registerAgent(agent, { cli: env.cli, role: process.env.MBX_ROLE, description: process.env.MBX_DESCRIPTION });
+      node.registerAgent(agent, { cli: env.cli, role: p.env.MBX_ROLE, description: p.env.MBX_DESCRIPTION });
       noteProject(node.store, agent, project, explicit);
       publishControl({ ...state, agent, leaseToken });
       return { agent, leaseToken };
@@ -929,8 +944,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       if (bound(state) && !state.coUse) { // a co-user never moves the holder's lease or binding (T439)
         leases.renew(state.agent, state.leaseToken!);
         leases.moveSession(state.agent, state.leaseToken!, id);
-        node.bindSession({ agent: state.agent, cli: env.cli, session_id: id, cwd: process.cwd(), pid: env.ppid,
-          session_key: state.key.publicKey, channel: env.channel || env.socket, mcp_pid: process.pid });
+        node.bindSession({ agent: state.agent, cli: env.cli, session_id: id, cwd: p.cwd, pid: env.ppid,
+          session_key: state.key.publicKey, channel: env.channel || env.socket, mcp_pid: p.pid });
         node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?").run(env.cli, env.ppid, state.key.publicKey, id);
         node.keepName(env.cli, id, state.agent);
       }
@@ -961,7 +976,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     try {
       bind(state, !!o.explicit);
       if (o.launch && !registeredIdentity(node.store, name))
-        registerIdentity(node.store, { name, role: process.env.MBX_ROLE || UNSPECIFIED_ROLE, description: process.env.MBX_DESCRIPTION, by: `${env.cli}:launch` });
+        registerIdentity(node.store, { name, role: p.env.MBX_ROLE || UNSPECIFIED_ROLE, description: p.env.MBX_DESCRIPTION, by: `${env.cli}:launch` });
       state.released = false; state.pending = undefined; state.pendingReason = undefined; state.lostTo = undefined;
       touch(state, true);
       restoreSessionTaint(state);
@@ -1074,7 +1089,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // T665: exec keeps the holder's pid and birth; its released lease identifies the exact thread even without a hook.
   if (env.cli === "codex" && parentAgent && !base.released && base.sessionId.startsWith("mcp-")) {
     const prior = node.store.db.prepare("SELECT session_id FROM identity_leases WHERE name=? AND cli=? AND holder_pid=? AND holder_start=? AND released_at IS NOT NULL")
-      .get(parentAgent, env.cli, process.pid, holderStart()) as { session_id: string } | undefined;
+      .get(parentAgent, env.cli, p.pid, holderStart()) as { session_id: string } | undefined;
     if (prior) base.sessionId = env.sessionId = prior.session_id;
   }
   // T622: a handover child is told the released name and detectHost's provisional
@@ -1095,7 +1110,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     } catch (error) {
       if (isStoreBusy(error)) {
         await new Promise(resolve => setTimeout(resolve, 100));
-        if (startupClosed()) { node.close(); return; }
+        if (startupClosed()) { if (!p.relay) node.close(); return; }
         continue;
       }
       // Keep the tools reachable: the session stays unbound with the name pending, never on a substitute name.
@@ -1104,7 +1119,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       break;
     }
   }
-  node.store.db.exec("PRAGMA busy_timeout=5000");
+  if (!p.relay) node.store.db.exec("PRAGMA busy_timeout=5000");
   // An unbound session stays reachable for the owner's CLI (identity claim/takeover --cli --session).
   if (!bound(base) && !base.released) try { prepareState(base, undefined, () => publishControl(base)); } catch { /* evidence unavailable: retried by later binds */ }
   // T722: the daemon's Codex queue helper must open each thread's own CODEX_HOME (Orca runs Codex with its own).
@@ -1315,7 +1330,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   /** What this running connector actually serves (T183): version, loaded build and tool catalog, keyed by its own
    *  process birth so diagnostics can tell it apart from the installed CLI and from a reused PID. */
   const publishConnector = () => {
-    try { node.store.set(connectorKey(process.pid), JSON.stringify({ v: 1, pid: process.pid, start: holderStart(), version: version(), build: boot,
+    try { node.store.set(connectorKey(p.pid), JSON.stringify({ v: 1, pid: p.pid, start: holderStart(), version: version(), build: boot,
       tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString() })); } catch { /* best effort: diagnostics then reports no observation */ }
   };
   const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
@@ -1330,7 +1345,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       try { node.store.assertCurrent(version()); }
       catch (e) {
         // The same installed build cannot fix a newer schema; keep returning its normal tool refusal.
-        if (storeMismatchCode(e) && codeFingerprint() !== boot && canReloadBuild(process.env, codeFingerprint(), boot)) {
+        if (!p.relay && storeMismatchCode(e) && codeFingerprint() !== boot && canReloadBuild(p.env, codeFingerprint(), boot)) {
           // Validate the payload first and let handOverToFreshProcess retire only once the replacement has
           // provably spawned: a failure here leaves this server fully serving (T441).
           const detached = detachedReloadSchema.parse(detachedForReload());
@@ -1341,12 +1356,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       }
       // a deployed build replaced the one this server loaded: finish this call on the old code, then hand
       // the transport to a fresh process so the session runs the new build without any restart
-      if (!handedOver && codeFingerprint() !== boot && canReloadBuild(process.env, codeFingerprint(), boot)) {
+      if (!p.relay && !handedOver && codeFingerprint() !== boot && canReloadBuild(p.env, codeFingerprint(), boot)) {
         handedOver = true;
         process.stderr.write("[mbx] agentmbx was updated on disk; this session switches to the new build after this call.\n");
         // Finish and send this tool result before retiring every hosted session generation.
         // Otherwise the parent can keep renewing leases that the replacement cannot claim.
-        process.stdin.pause();
+        p.input.pause();
         setImmediate(() => {
           // Validate the handover payload before anything else: a failure here keeps this server serving (T383/T441).
           let detached: DetachedReload;
@@ -1355,7 +1370,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           } catch (e) {
             process.stderr.write(`[mbx] build handover aborted before retiring anything; this session keeps running on the loaded build: ${(e as Error).message}\n`);
             handedOver = false;
-            try { process.stdin.resume(); } catch { /* already closed */ }
+            try { p.input.resume(); } catch { /* already closed */ }
             return;
           }
           // T441: retire only once the replacement has provably spawned; a spawn failure returns false (sync)
@@ -1363,7 +1378,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           // leases, timers and control endpoints intact, and a later build change retries the handover.
           const abortHandover = () => {
             handedOver = false;
-            try { process.stdin.resume(); } catch { /* already closed */ }
+            try { p.input.resume(); } catch { /* already closed */ }
           };
           if (!handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire, abortHandover)) abortHandover();
         });
@@ -1455,7 +1470,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     }
     if (action !== "claim" && action !== "register" && (name || role || description || task || lane)) throw new Error("name, role, description, task and lane are only valid for claim and register");
     if (action === "list") {
-      const result = listIdentityStatus(node.home, { project: all ? undefined : project, caller: { cli: env.cli, sessionId: state.sessionId, pid: process.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
+      const result = listIdentityStatus(node.home, { project: all ? undefined : project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const out = { ...result, you: bound(state) ? { agent: state.agent, address: `${state.agent}@${node.host}`, ...(state.coUse ? { co_use: CO_USE_NOTE } : {}) }
         : { agent: null, pending: state.pending ?? null, reason: state.lostTo ?? state.pendingReason ?? null },
         next: bound(state) ? "This session already holds an identity; release it before claiming another."
@@ -1506,7 +1521,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       // A new identity is chosen deliberately: a readable name and a role (R1.6). Older auto-generated mailboxes may
       // still be claimed without one, to read their mail.
       if (AUTO_NAME_RE.test(target)) throw Object.assign(new Error(`"${target}" looks auto-generated; register a readable name such as <project>-<role>`), { code: "IDENTITY_NAME_UNREADABLE" });
-      if (!node.knownLocalName(target) && reservedNewName(target, process.cwd()))
+      if (!node.knownLocalName(target) && reservedNewName(target, p.cwd))
         throw Object.assign(new Error(`${target} is reserved. Register a role persona such as <project>-<role>, not the project folder or a harness suffix.`), { code: "IDENTITY_NAME_UNREADABLE" });
       // A mailbox that already exists here (it had mail, a lease, an agents row or an alias) is resumed by name, keeping
       // the role it was known by, so the list's "claimable" and the claim agree (T315). A new name still needs a role.
@@ -1583,13 +1598,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!t) throw new Error("bind ticket is unknown, expired, or belongs to another app process; a new one comes with your next prompt");
     try { process.chdir(t.cwd); } catch { /* the folder may be gone; the binding still records it */ }
     project = projectOf(t.cwd);
-    node.store.set(linkedKey(env.cli, t.session_id), JSON.stringify({ at: new Date().toISOString(), mcp_pid: process.pid }));
+    node.store.set(linkedKey(env.cli, t.session_id), JSON.stringify({ at: new Date().toISOString(), mcp_pid: p.pid }));
     if (bound(base) && !base.coUse) {
       prepareState(base, undefined, () => {
         procTable(); // bindSession reads the table inside this write (T591)
         return node.store.tx(() => {
         leases.renew(base.agent, base.leaseToken!);
-        node.bindSession({ agent: base.agent, cli: env.cli, session_id: t.session_id, cwd: t.cwd, pid: env.ppid, session_key: base.key.publicKey, channel: false, mcp_pid: process.pid });
+        node.bindSession({ agent: base.agent, cli: env.cli, session_id: t.session_id, cwd: t.cwd, pid: env.ppid, session_key: base.key.publicKey, channel: false, mcp_pid: p.pid });
         publishControl(base);
       });
       });
@@ -1618,7 +1633,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const harnessSession = hookBound && hookBound.length === 1 ? hookBound[0] : state.sessionId;
     if (!bound(state)) {
       if (name) return identityOperation({ action: registeredIdentity(node.store, name) || AUTO_NAME_RE.test(name) ? "claim" : "register", name, role, description });
-      const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: process.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
+      const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), lead_signal: leadSignalBrief(node, project), pending: state.pending ?? null,
@@ -1635,7 +1650,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const taken = registeredIdentity(node.store, to);
       if (taken) throw Object.assign(new Error(`${to} is a registered identity (role ${taken.role}); to take it over, release yours and claim it with mbx_identity`), { code: "NAME_IN_USE" });
       if (AUTO_NAME_RE.test(to)) throw Object.assign(new Error(`"${to}" looks auto-generated; choose a readable name such as <project>-<role>`), { code: "IDENTITY_NAME_UNREADABLE" });
-      if (!node.knownLocalName(to) && reservedNewName(to, process.cwd()))
+      if (!node.knownLocalName(to) && reservedNewName(to, p.cwd))
         throw Object.assign(new Error(`${to} is reserved. Register a role persona such as <project>-<role>, not the project folder or a harness suffix.`), { code: "IDENTITY_NAME_UNREADABLE" });
       checkLegacy(to, state, node.store.db.prepare(`SELECT ${legacyColumns} FROM sessions WHERE agent=?`).all(to) as LegacyBinding[]);
       const lease = leases.rename(agent, state.leaseToken!, to);
@@ -2038,8 +2053,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     },
     annotations: { readOnlyHint: true },
   }, ({ agent, id, mode, all, limit }) => {
-    const out = id ? ownerGrantRead(node, { agent, id, cwd: process.cwd(), via: `mcp:${env.cli}`, mode })
-      : ownerGrantInbox(node, { agent, cwd: process.cwd(), via: `mcp:${env.cli}`, all, limit });
+    const out = id ? ownerGrantRead(node, { agent, id, cwd: p.cwd, via: `mcp:${env.cli}`, mode })
+      : ownerGrantInbox(node, { agent, cwd: p.cwd, via: `mcp:${env.cli}`, all, limit });
     return text(`${JSON.stringify(out, null, 2)}\nNext: this view is read-only; claim the identity with mbx_identity to reply or ack.`, out as unknown as Record<string, unknown>);
   });
 
@@ -2054,7 +2069,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   }, ({ project: asked, all }) => {
     const state = current();
     const roster = buildRoster(node, { project, ask: asked, all, self: bound(state) ? state.agent : null,
-      caller: { cli: env.cli, sessionId: state.sessionId, pid: process.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
+      caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
     return text(rosterText(roster), roster as unknown as Record<string, unknown>);
   });
 
@@ -2143,7 +2158,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     for (const timer of timers) clearInterval(timer);
     process.off("exit", retire);
     try {
-      node.store.db.exec("PRAGMA busy_timeout=0"); // Terminal cleanup must not wait behind another writer.
+      if (!p.relay) node.store.db.exec("PRAGMA busy_timeout=0"); // Terminal cleanup must not wait behind another writer.
       node.store.tx(() => {
         for (const { key, agent, leaseToken, coUse } of [base, ...states.values()]) {
           if (leaseToken && !coUse) leases.release(agent, leaseToken); // a co-user never releases the holder's lease (T439)
@@ -2154,18 +2169,19 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           node.store.db.prepare("UPDATE sessions SET session_key=NULL, channel=0 WHERE cli=? AND session_key=?").run(env.cli, key.publicKey);
         }
         // One record per process. Identity release keeps it; only this process's exit removes it (T440).
-        node.store.db.prepare("DELETE FROM kv WHERE k=?").run(providerRecordKey(process.pid));
+        node.store.db.prepare("DELETE FROM kv WHERE k=?").run(providerRecordKey(p.pid));
       });
     } catch (e) { process.stderr.write(`[mbx] session cleanup failed: ${(e as Error).message}\n`); }
   };
-  lifecycle?.onShutdown(() => { try { retire(); } finally { node.close(); } });
-  server.server.onclose = () => lifecycle ? lifecycle.shutdown() : retire();
-  process.once("exit", retire);
+  lc?.onShutdown(() => { try { retire(); } finally { node.close(); } });
+  server.server.onclose = () => lc ? lc.shutdown() : retire();
+  if (p.relay) p.relay.onClose(() => { void server.close().catch(() => {}); retire(); });
+  else process.once("exit", retire);
   // SIGTERM/SIGHUP and EOF remain owned by the lifecycle controller across mailbox retirement.
   if (closed) return;
   // The reused client does not initialize again. Registration happened before
   // connection, so announce the replacement catalog on this live transport.
-  if (process.env[REEXEC_ENV]) await server.server.sendToolListChanged();
+  if (p.env[REEXEC_ENV] || p.resumed) await server.server.sendToolListChanged();
 
   timers.push(setInterval(() => {
     try {
@@ -2227,7 +2243,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
                 content: wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked,
                 meta: { count: String(wanted.length), agent, mailbox: box ? subject : mailbox, ...(box ? { project: projectLabel(box) } : {}) },
               } });
-              else await socketPush(wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked);
+              else await socketPush(wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked, p.env);
               node.store.audit("wake.attempt", { agent: subject, session: `claude:${env.sessionId}`, outcome: "admitted", receipt: "transport", via: env.channel ? "claude channel" : "session socket" });
             } catch (e) { reservation?.release?.(); throw e; }
           }
@@ -2251,7 +2267,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       try {
         bind(state);
         codexActivity?.record(node.store, leases, { name: state.agent, token: state.leaseToken,
-          holder_pid: process.pid, holder_start: holderStart() ?? "", session_id: state.sessionId, shared: sharedState(state) });
+          holder_pid: p.pid, holder_start: holderStart() ?? "", session_id: state.sessionId, shared: sharedState(state) });
       } catch (e) {
         if ((e as { code?: string }).code === "IDENTITY_LEASE_LOST") try { withProcSnapshot(() => ensureLease(state)); continue; } catch { /* reported below */ }
         process.stderr.write(`[mbx] heartbeat for ${state.agent} failed: ${(e as Error).message}\n`);

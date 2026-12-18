@@ -1,6 +1,6 @@
 // Process lifetime is independent of mailbox retirement: a reload proxy still owns the client transport.
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -316,4 +316,20 @@ export function mcpOrphanCheck(home: string, inspect = inspectLeaseProcesses): {
     label: `orphan MCP processes: ${c.orphans} (${(c.orphanRssBytes / 1024 ** 2).toFixed(1)} MiB RSS${c.unknownMemory ? ` + ${c.unknownMemory} unknown memory reading(s)` : ""}); ${c.unknown} unknown of ${c.total}; nothing killed`,
     ...(c.orphans || c.unknown ? { fix: "reconnect affected harness MCP connections; legacy or unreadable lifecycle records remain unknown" } : {}),
   };
+}
+
+/** T836: where the daemon keeps one socket per relayed session (`<pid>.sock`); a file means that session is live. */
+export const relaySessionDir = (home: string): string => join(home, "r");
+
+/** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
+export function mcpRelayCheck(home: string, inspect = inspectLeaseProcesses): { id: "mcp-relay"; level: "ok" | "warn"; label: string; fix?: string } {
+  let files: string[] = [];
+  try { files = readdirSync(relaySessionDir(home)).filter(f => /^\d+\.sock$/.test(f)); } catch { /* no relay yet */ }
+  const pids = files.map(f => Number(f.slice(0, -5))), live = inspect(pids);
+  const relayed = pids.filter(p => live.get(p)?.alive === true).length;
+  const inv = mbxProcessInventory(home, inspect), inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
+  const rss = inProcess.reduce((a, p) => a + (p.rssBytes ?? 0), 0);
+  return { id: "mcp-relay", level: "ok",
+    label: `MCP sessions: ${relayed} relayed through the daemon, ${inv.unavailable ? "unknown" : inProcess.length} in-process (${(rss / 1024 ** 2).toFixed(0)} MiB RSS)`,
+    ...(inProcess.length && !inv.unavailable ? { fix: "in-process servers are sessions started before the relay or with MBX_MCP_RELAY=0; a new session uses the relay" } : {}) };
 }
