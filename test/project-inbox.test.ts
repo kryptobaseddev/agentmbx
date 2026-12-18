@@ -423,6 +423,15 @@ test("T841: the daemon closes idle member personas once the lead office was show
   assert.equal(w.audits("persona.closed").length, 2);
   assert.equal(JSON.parse(w.n.store.get(closedKey("quiet"))!).by, "mode", "a daemon close is recorded as the mode's, not the owner's");
   assert.deepEqual(closeIdlePersonas(w.n, later + 60_000, { inspect: w.inspect }), [], "at most one sweep an hour");
+  // T842: the persona comes back: its claim reopens the idle close; a close a lead made stays.
+  w.procs.set(990_001, { alive: true, start: "back" });
+  w.leases().claim("quiet", { pid: 990_001, start: "back", keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: "s-back" });
+  assert.equal(w.n.store.get(closedKey("quiet")), undefined, "a claim reopens an idle close");
+  assert.deepEqual(w.n.send({ from: "outsider", to: ["quiet"], subject: "welcome back", body: "x" }).local, ["quiet"]);
+  w.n.store.set(closedKey("unshown"), JSON.stringify({ at: "x", by: "mode", caller: "mode" })); // a lead persona named "mode"
+  w.procs.set(990_002, { alive: true, start: "b2" });
+  w.leases().claim("unshown", { pid: 990_002, start: "b2", keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: "s-2" });
+  assert.notEqual(w.n.store.get(closedKey("unshown")), undefined, "a lead's close is not undone by a claim");
 
   const s = world(t); s.mode("strict"); s.dead("quiet");
   assert.deepEqual(closeIdlePersonas(s.n, later, { force: true, inspect: s.inspect }), [], "strict needs the owner: nothing closes");

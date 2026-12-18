@@ -271,7 +271,7 @@ export function applyCutover(node, plan, auth, o = {}) {
                 if (p.op === "transfer" || p.op === "forward-retire")
                     cur.moved = moveUnread(node, p.source, p.dest, { authority: by, project: p.key, lead, route: p.op === "forward-retire", extra: { cutover: p.id } }).ids;
                 else if (p.op === "close")
-                    node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? by }));
+                    node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? by, caller: cur.authority.caller }));
                 else if (p.op === "reopen")
                     node.store.db.prepare("DELETE FROM kv WHERE k=?").run(closedKey(p.source));
                 else if (p.op === "member-add")

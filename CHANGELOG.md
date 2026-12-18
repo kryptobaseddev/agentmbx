@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.75 (2026-12-18)
+
+- **A persona closed for idleness reopens when it is claimed again (T842).** The first live 0.5.74 sweep closed 11 personas idle 59 to 69 days, including harness personas such as `agentmbx-kimi` that can come back. A lease claim now reopens an inbox the T841 sweep closed (recorded `by: "mode"`) and audits `persona.reopened`. A close made by a lead or the owner stays closed.
+
 ## 0.5.74 (2026-12-18)
 
 - **Finished worker personas close themselves (T841).** An Orca or cleo worker persona (`t14xxx-worker`, `-reviewer`) outlived its task with no holder, and its mail was surfaced to the lead office on every new arrival. Once a member persona has had no holder and no activity for 14 days (kv `persona-close-days`, 0 turns it off), and the lead office has already been shown everything still unread in it (T840 digest), the daemon closes it hourly. It does this through the journaled T595 cutover under the project's signed mode (balanced or yolo; strict and unsigned projects are left to the owner). New mail to a closed persona is refused with a warning that names the project office. Accepted mail and history stay, closed mailboxes leave the digests and owner notices, and `agentmbx lead inbox reopen <persona> --project <dir> --apply` undoes it. The lead, the owner, project offices, anyone a lead record names and a persona with a live or unknown holder are never closed. A merge sweep can close one persona on demand with `agentmbx lead inbox close <persona> --project <dir> --apply`.

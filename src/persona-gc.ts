@@ -3,7 +3,7 @@
 // good. Once a member persona has had no holder and no activity for the configured days, and the lead office has already been
 // shown everything still unread in it, the daemon closes it through the journaled T595 cutover under the project's signed mode
 // (authority "home", like succession): new mail to it is refused with a reason naming the project office, accepted mail and
-// history stay, and `agentmbx lead inbox reopen` undoes it. The same close is the on-demand API a merge sweep calls for one
+// history stay, and `agentmbx lead inbox reopen` undoes it; so does the persona's next claim (T842). The same close is the on-demand API a merge sweep calls for one
 // persona: agentmbx lead inbox close <persona> --project <dir> --apply.
 // Never closed: the owner, project offices, any name a lead record names, a persona with a live or unknown holder (the cutover's
 // own liveness boundary), a mailbox in more than one project, and a project whose mode needs the owner (strict or unsigned).
