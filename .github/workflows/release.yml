@@ -54,7 +54,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # 24.24.0 writes a darwin-x64 SEA that dyld refuses ("unsupported thread-local, larger than 4GB")
+          node-version: 24.23.0
           cache: npm
       - name: Tag matches package.json version
         run: |
