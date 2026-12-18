@@ -270,7 +270,7 @@ function sendOfficeDigest(node, office, plans, now) {
     catch (e) {
         if (e.code !== "IDEMPOTENT_DUPLICATE")
             throw e;
-        digest = "";
+        digest = e.id ?? ""; // the digest an interrupted earlier pass already sent
     }
     node.store.tx(() => {
         for (const p of plans) {
@@ -281,10 +281,14 @@ function sendOfficeDigest(node, office, plans, now) {
             node.store.audit("mailbox.surfaced", { mailbox: p.mailbox, project: p.box.key, office, unread: p.msgs.length, urgent: p.urgent.length, newest: p.newest, digest, mode: p.mode });
         }
     });
-    for (const old of new Set(plans.map((p) => p.last?.digest).filter((d) => !!d && d !== digest)))
-        try {
-            node.ack(old, office, "superseded by a newer stranded-mail digest");
-        }
-        catch { /* already acked or gone */ }
+    // An earlier digest is acked only once no mailbox still points at it: one that also listed a mailbox not in this pass stays.
+    for (const old of new Set(plans.map((p) => p.last?.digest).filter((d) => !!d && d !== digest))) {
+        const still = node.store.db.prepare("SELECT 1 FROM kv WHERE k LIKE 'stranded-surfaced:%' AND json_valid(v) AND json_extract(v, '$.digest')=? LIMIT 1").get(old);
+        if (!still)
+            try {
+                node.ack(old, office, "superseded by a newer stranded-mail digest");
+            }
+            catch { /* already acked or gone */ }
+    }
     return plans.map((p) => ({ mailbox: p.mailbox, office, project: p.box.key, unread: p.msgs.length, urgent: p.urgent.length, newest: p.newest, digest }));
 }

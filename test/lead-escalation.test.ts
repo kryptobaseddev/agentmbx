@@ -497,4 +497,9 @@ test("T840: three stranded member mailboxes in one project give ONE office diges
   assert.match(sent[0]!.subject, /^7 unread in 3 member mailbox\(es\)/);
   assert.match(sent[0]!.body, /^- cat: 3 unacked \(1 urgent\)/m, "the mailbox with urgent mail comes first");
   assert.equal(sent[0]!.kind, "request");
+  // New mail only in bob: the shared digest still lists cat and dan, so it stays unacked.
+  w.mail("bob");
+  w.beat("amy", at + 7_200 * S); w.n.store.set(activityKey("amy"), JSON.stringify({ at: at + 7_200 * S, shared: false }));
+  assert.deepEqual(surfaceStrandedToLead(w.n, at + 7_200 * S, { inspect: w.inspect }).map((r) => r.mailbox), ["bob"]);
+  assert.notEqual((w.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(sent[0]!.id, w.office) as { state: string }).state, "acked", "a digest still covering other mailboxes is kept");
 });
