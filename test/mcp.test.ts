@@ -101,8 +101,8 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
   assert.match(inst, /policy: ask/);
   assert.match(inst.split("\n")[0], /mbx_inbox.*mbx_reply.*mbx_ack/);
   // T464: the startup sentence gates mbx_inbox on holding an identity instead of sending an identity-less session into it
-  const startup = inst.slice(inst.indexOf("On startup or resume"), inst.indexOf("For historical context")).replace(/\s+/g, " ");
-  assert.match(startup, /call mbx_whoami first for your current mailbox identity and owner-signed policies\. If it shows no identity .*claim or register one with mbx_identity.*before any other mailbox tool; once it shows yours, call mbx_inbox/);
+  const startup = inst.slice(inst.indexOf("On startup or resume"), inst.indexOf("Release the identity")).replace(/\s+/g, " ");
+  assert.match(startup, /call mbx_whoami first for your current mailbox identity and owner-signed policies\. If it shows agent: null, claim or register one with mbx_identity before any other mailbox tool/);
   assert.doesNotMatch(inst, /call mbx_whoami, then mbx_inbox/);
   await a.close(); await b.close();
 });

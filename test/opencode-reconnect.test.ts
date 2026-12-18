@@ -152,7 +152,13 @@ test("doctor flags more than five claims in ten minutes, with bounded time and p
 });
 
 test("skill and running MCP instructions forbid process recovery and point to the leased CLI", () => {
-  for (const text of [INSTRUCTIONS, readFileSync(new URL("../skill/SKILL.md", import.meta.url), "utf8")]) {
+  // T845: the running instructions keep the rule and the CLI; the step-by-step recovery lives in the guide (the skill).
+  assert.match(INSTRUCTIONS, /Never kill MBX MCP processes or hand-spawn/);
+  assert.match(INSTRUCTIONS, /inbox\/read\/ack\/send --as/);
+  assert.match(INSTRUCTIONS, /send --reply-to/);
+  assert.match(INSTRUCTIONS, /retry once/);
+  assert.match(INSTRUCTIONS, /mbx_guide/);
+  for (const text of [readFileSync(new URL("../skill/SKILL.md", import.meta.url), "utf8")]) {
     assert.match(text, /Never kill MBX MCP processes or hand-spawn/);
     assert.match(text, /inbox\/read\/ack\/send --as/);
     assert.match(text, /send --reply-to/);
