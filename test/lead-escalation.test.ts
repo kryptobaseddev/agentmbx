@@ -410,6 +410,7 @@ test("T834: an expired v1 head with no project office is replaced under yolo; th
   assert.equal(mine.control, "lead.fill-vacancy");
   assert.ok(w.n.store.db.prepare("SELECT key FROM project_mailboxes WHERE key=?").get(w.key), "the first appointment allocates the office");
   assert.ok(!out.some((r) => r.outcome === "appointed" && r.key !== w.key), "the moved folder appoints nobody");
+});
 
 test("T835: a released member's unread mail reaches the live lead office as one digest under yolo; strict and no-live-lead keep the owner notice", async (t) => {
   const { surfaceStrandedToLead, escalateUnheldMail } = await import("../src/stranded.ts");
