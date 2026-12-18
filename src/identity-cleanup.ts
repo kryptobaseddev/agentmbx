@@ -111,7 +111,8 @@ function projectForwardFor(node: MbxNode, name: string, unread: number): PruneFo
 export function mailboxActivity(node: MbxNode, name: string) {
   const db = node.store.db;
   const stats = db.prepare("SELECT COUNT(*) total, COALESCE(SUM(state<>'acked'),0) unread, MAX(updated_at) at FROM deliveries WHERE agent=?").get(name) as { total: number; unread: number; at: string | null };
-  const sent = (db.prepare("SELECT MAX(ts) at FROM messages WHERE from_addr=?").get(`${name}@${node.host}`) as { at: string | null }).at;
+  // MAX(id) is answered from the messages_sender(from_addr, id) index alone; ts is read for that one row only.
+  const sent = (db.prepare("SELECT ts at FROM messages WHERE id=(SELECT MAX(id) FROM messages WHERE from_addr=?)").get(`${name}@${node.host}`) as { at: string | null } | undefined)?.at ?? null;
   const seen = (db.prepare("SELECT last_seen FROM agents WHERE name=? AND host=?").get(name, node.host) as { last_seen: string | null } | undefined)?.last_seen ?? null;
   const lease = db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name) as unknown as IdentityLease | undefined;
   const times = [stats.at, sent, seen, lease ? new Date(lease.released_at ?? lease.heartbeat_at).toISOString() : null].filter((t): t is string => !!t).map(t => Date.parse(t)).filter(Number.isFinite);

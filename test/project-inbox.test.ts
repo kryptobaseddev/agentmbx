@@ -421,6 +421,7 @@ test("T841: the daemon closes idle member personas once the lead office was show
   assert.deepEqual(sent.local, []);
   assert.ok(sent.warnings.some((x) => /quiet is closed to new mail.*write to the project office orbit/.test(x)), sent.warnings.join("; "));
   assert.equal(w.audits("persona.closed").length, 2);
+  assert.equal(JSON.parse(w.n.store.get(closedKey("quiet"))!).by, "mode", "a daemon close is recorded as the mode's, not the owner's");
   assert.deepEqual(closeIdlePersonas(w.n, later + 60_000, { inspect: w.inspect }), [], "at most one sweep an hour");
 
   const s = world(t); s.mode("strict"); s.dead("quiet");

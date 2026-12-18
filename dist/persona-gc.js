@@ -21,7 +21,8 @@ export function closeIdlePersonas(node, now = Date.now(), o = {}) {
         return [];
     node.store.set(LAST_RUN_KEY, String(now));
     const db = node.store.db, cutoff = now - days * 86_400_000;
-    const leads = new Set(db.prepare("SELECT DISTINCT json_extract(record,'$.agent') a FROM project_leads").all().map((r) => r.a));
+    // v1 lead records and v2 seat records (succession appointments) alike: anyone ever named lead stays open.
+    const leads = new Set(db.prepare("SELECT json_extract(record,'$.agent') a FROM project_leads UNION SELECT json_extract(record,'$.agent') FROM lead_seats WHERE record IS NOT NULL").all().map((r) => r.a));
     const names = db.prepare("SELECT DISTINCT name FROM identity_projects ORDER BY name").all().map((r) => r.name);
     const out = [];
     for (const name of names) {
