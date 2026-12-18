@@ -45,7 +45,7 @@ import { updateAvailable } from "./update.js";
 import { installKind, version } from "./version.js";
 import { connectorKey } from "./diagnostics.js";
 import { catchupHint, catchupUnchanged, commitCatchup, commitProjectCatchup, ensureCatchup, ensureProjectCatchup, missedCount, moveCatchup, readCatchup, readProjectCatchup, restartCatchup, restartProjectCatchup, CATCHUP_FILTER } from "./catchup.js";
-import { HANDOFF_NOTE_INPUT_MAX, handoffContext, handoffPointer, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.js";
+import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffContext, handoffPointer, openThreadCount, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.js";
 import { encodeReplayFrame, replayMaximum, replayQuery } from "./replay.js";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.js";
 import { isStoreBusy, withStoreBusyTimeout } from "./store.js";
@@ -1693,9 +1693,10 @@ async function configureMcp(server, node, startupClosed) {
     };
     const handoff = (agent) => ({ agent, address: `${agent}@${node.host}`, role: registeredIdentity(node.store, agent)?.role ?? null, unread: node.unreadCount(agent),
         missed: missedCount(node.store, agent).missed,
-        open_threads: Number(node.store.db.prepare("SELECT COUNT(DISTINCT m.thread) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked'").get(agent).n),
+        open_threads: openThreadCount(node.store, agent),
         recent_notes: node.store.db.prepare("SELECT msg_id,note,updated_at FROM deliveries WHERE agent=? AND note IS NOT NULL ORDER BY updated_at DESC LIMIT 3").all(agent),
-        handoff_note: handoffPointer(node.store, agent) }); // T159: a saved note exists (never its text): read it with mbx_handoff
+        handoff_note: handoffPointer(node.store, agent), // T159: a saved note exists (never its text): read it with mbx_handoff
+        ...((a) => a ? { handoff_note_missing: a } : {})(handoffAbsence(node.store, agent)) }); // T833: why it is null
     const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs }) => {
         const state = current();
         if (action === "takeover") {
@@ -1753,7 +1754,10 @@ async function configureMcp(server, node, startupClosed) {
             state.lostTo = undefined;
             restoreSessionTaint(state);
             const handoffSaved = saved ? { saved_at: new Date(saved.saved_at).toISOString(), dropped: draft.dropped } : withNote ? null : undefined;
-            return text(`Identity detached. Mail is preserved; explicitly claim an identity to resume mailbox tools.${saved ? " Handoff note saved: the next holder reads it with mbx_handoff." : withNote ? " No handoff note was saved: this session did not hold the identity." : ""}`, { agent: state.agent || null, released, detached: true, ...(handoffSaved !== undefined ? { handoff_note: handoffSaved } : {}) });
+            // T833: a release with open threads and no note, while no saved note exists, hands the next holder raw threads with no triage. Say so.
+            const open = released && !withNote && state.agent && !handoffPointer(node.store, state.agent) ? openThreadCount(node.store, state.agent) : 0;
+            const warning = open ? `No handoff note was saved and ${open} thread${open === 1 ? " is" : "s are"} open: the next holder gets them without triage. mbx_handoff read saves nothing; save one with ${HANDOFF_SAVE_HINT}.` : null;
+            return text(`Identity detached. Mail is preserved; explicitly claim an identity to resume mailbox tools.${saved ? " Handoff note saved: the next holder reads it with mbx_handoff." : withNote ? " No handoff note was saved: this session did not hold the identity." : ""}${warning ? ` WARNING: ${warning}` : ""}`, { agent: state.agent || null, released, detached: true, ...(handoffSaved !== undefined ? { handoff_note: handoffSaved } : {}), ...(warning ? { handoff_warning: { open_threads: open, save: HANDOFF_SAVE_HINT } } : {}) });
         }
         const target = name ?? state.pending ?? (state.agent || undefined);
         if (!target)
@@ -1966,6 +1970,7 @@ async function configureMcp(server, node, startupClosed) {
             owner_grant: s.grant ? { caps: s.grant.caps, expires: s.grant.exp } : null, delivery: node.deliveryMode(agent), unread: node.unreadCount(agent),
             missed: missedCount(node.store, agent).missed,
             handoff_note: handoffPointer(node.store, agent), // T159: pointer only; the note is read with mbx_handoff
+            ...((a) => a ? { handoff_note_missing: a } : {})(handoffAbsence(node.store, agent)), // T833
             provenance: node.provenanceStatus(undefined, sendScope()),
             // T344: whether this session's sends go out external, since when (root exposure), why, and when that ends
             external: ((t) => t ? { tainted: true, root_exposure: isoAt(t.root), clears_at: isoAt(t.root + EXTERNAL_TAINT_MS), cause: taintCause(t),
@@ -2080,7 +2085,9 @@ async function configureMcp(server, node, startupClosed) {
             const out = { saved: presentHandoff({ note: saved, reason: null }), dropped: draft.dropped };
             return text(JSON.stringify(out, null, 2), out);
         }
-        const out = { context: handoffContext(node, state.agent), note: presentHandoff(readHandoff(node.store, state.agent)) };
+        // T833: read is often mistaken for a save; it stores nothing, and says so.
+        const out = { context: handoffContext(node, state.agent), note: presentHandoff(readHandoff(node.store, state.agent)),
+            stored: `nothing: read computes this context now and saves nothing. To leave a note for the next holder: ${HANDOFF_SAVE_HINT}` };
         return text(JSON.stringify(out, null, 2), out);
     });
     /** The one reply path (T652): mbx_reply, and mbx_send called with a message id but no recipients, both send through it. */

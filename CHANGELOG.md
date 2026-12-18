@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Lead succession sees projects led by an older lead record (T834).** The every-minute succession pass looked only at projects with a project office. A project whose lead was set by an owner-signed record from before offices existed (such as the agentmbx project itself) was never considered, so an expired lead stayed expired even in YOLO mode with a live member. The pass now also considers projects with a lead record for this host and no office; the first appointment allocates the office. A record whose folder no longer resolves to its project is skipped.
+- **A missing handoff note is no longer silent (T833).** A lead's successor got `handoff_note: null` after its predecessor believed it had saved one: `mbx_handoff` read shows a full context (open threads, unacked ranges) but stores nothing. Read now says so in a `stored` field, with how to save. Releasing an identity with open threads and no saved note returns a `handoff_warning` and a WARNING line naming the open-thread count and the save path. `mbx_whoami` and the claim result add `handoff_note_missing` (`reason`: none, expired or malformed; `open_threads`; the save path) beside a null `handoff_note`, so a successor knows the triage is missing rather than that nothing is owed.
 
 ## 0.5.71 (2026-12-17)
 
