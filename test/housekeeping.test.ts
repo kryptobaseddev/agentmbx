@@ -3,7 +3,7 @@
 // audit and 178k wake rows that were never trimmed and had no index (2026-12-10).
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -340,6 +340,9 @@ test("T837: a new store is INCREMENTAL; an old store over a quarter free switche
   assert.equal(first.after.auto_vacuum, "incremental");
   assert.equal(first.after.free_pages, 0);
   assert.ok(first.after.bytes < before.bytes / 2, `the file shrinks (${before.bytes} -> ${first.after.bytes})`);
+  assert.equal(first.wal_truncated, true, "the WAL the VACUUM wrote is checkpointed and truncated");
+  assert.equal(statSync(join(f.home, "mbx.db-wal")).size, 0);
+  assert.ok(statSync(join(f.home, "mbx.db")).size <= first.after.bytes, "the main file itself is the compacted size");
   // Incremental from now on: a later prune's pages come back in bounded steps, no second VACUUM.
   f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)"); for (let i = 0; i < 1000; i++) a.run(iso(i), "test.pad", pad); });
   f.node.store.tx(() => f.db.prepare("DELETE FROM audit WHERE event='test.pad'").run());

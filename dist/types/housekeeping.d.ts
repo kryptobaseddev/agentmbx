@@ -123,7 +123,11 @@ export interface CompactResult {
     vacuumed: boolean;
     released_pages: number;
     busy: boolean;
+    wal_truncated: boolean;
 }
+/** The WAL size above which a pass tries a TRUNCATE checkpoint: a VACUUM writes the whole store through the WAL, and the
+ *  automatic (PASSIVE) checkpoint never shrinks the -wal file, so without this the space only moves from one file to the other. */
+export declare const WAL_TRUNCATE_BYTES: number;
 export declare function storeSpace(store: Store): StoreSpace;
 /** One bounded compaction pass (daemon maintain timer). Never inside a transaction: VACUUM and incremental_vacuum need none. */
 export declare function compactStore(store: Store, o?: {
