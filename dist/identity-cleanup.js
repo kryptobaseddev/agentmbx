@@ -114,6 +114,17 @@ function projectForwardFor(node, name, unread) {
         return `${outside} of ${ids.length} unread message(s) are outside the project's ledger: ${hint} with your owner signature`;
     return { slot: box.slot, label: projectLabel(box), unread };
 }
+/** A mailbox's delivery counts, lease and last activity (deliveries, mail it sent, agents.last_seen, lease heartbeat or release). */
+export function mailboxActivity(node, name) {
+    const db = node.store.db;
+    const stats = db.prepare("SELECT COUNT(*) total, COALESCE(SUM(state<>'acked'),0) unread, MAX(updated_at) at FROM deliveries WHERE agent=?").get(name);
+    // MAX(id) is answered from the messages_sender(from_addr, id) index alone; ts is read for that one row only.
+    const sent = db.prepare("SELECT ts at FROM messages WHERE id=(SELECT MAX(id) FROM messages WHERE from_addr=?)").get(`${name}@${node.host}`)?.at ?? null;
+    const seen = db.prepare("SELECT last_seen FROM agents WHERE name=? AND host=?").get(name, node.host)?.last_seen ?? null;
+    const lease = db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name);
+    const times = [stats.at, sent, seen, lease ? new Date(lease.released_at ?? lease.heartbeat_at).toISOString() : null].filter((t) => !!t).map(t => Date.parse(t)).filter(Number.isFinite);
+    return { stats, lease, last: times.length ? Math.max(...times) : null };
+}
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
  * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.
@@ -131,12 +142,7 @@ export function pruneCandidates(node, o = {}) {
     for (const name of [...names].sort()) {
         if (isRetired(node, name))
             continue;
-        const stats = db.prepare("SELECT COUNT(*) total, COALESCE(SUM(state<>'acked'),0) unread, MAX(updated_at) at FROM deliveries WHERE agent=?").get(name);
-        const sent = db.prepare("SELECT MAX(ts) at FROM messages WHERE from_addr=?").get(`${name}@${node.host}`).at;
-        const seen = db.prepare("SELECT last_seen FROM agents WHERE name=? AND host=?").get(name, node.host)?.last_seen ?? null;
-        const lease = db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name);
-        const times = [stats.at, sent, seen, lease ? new Date(lease.released_at ?? lease.heartbeat_at).toISOString() : null].filter((t) => !!t).map(t => Date.parse(t)).filter(Number.isFinite);
-        const last = times.length ? Math.max(...times) : null;
+        const { stats, lease, last } = mailboxActivity(node, name);
         const row = { name, messages: Number(stats.total), last_activity: last === null ? null : new Date(last).toISOString() };
         const keep = (reason) => kept.push({ ...row, reason });
         if (!AUTO_NAME_RE.test(name)) {

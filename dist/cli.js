@@ -34,6 +34,7 @@ import { readStdin, stdinIsTTY } from "./stdin.js";
 import { runStatuslineSuggest } from "./statusline-suggest.js";
 import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.js";
+import { closeIdlePersonas } from "./persona-gc.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { leadHistory } from "./lead-record.js";
@@ -1654,6 +1655,9 @@ If the codes differ, do not approve: someone is in the middle.`);
             }
             catch { /* db busy: next minute */ } try {
                 surfaceStrandedToLead(node);
+            }
+            catch { /* db busy: next minute */ } try {
+                closeIdlePersonas(node);
             }
             catch { /* db busy: next minute */ } try {
                 escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body }));

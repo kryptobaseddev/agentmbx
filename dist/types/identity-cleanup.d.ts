@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ProcessEvidence } from "./identity-leases.ts";
+import { type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 import type { MbxNode } from "./node.ts";
 import { type Store } from "./store.ts";
 type CleanupReadContext = {
@@ -44,6 +44,16 @@ export interface PruneRow {
     last_activity: string | null;
     forward?: PruneForward;
 }
+/** A mailbox's delivery counts, lease and last activity (deliveries, mail it sent, agents.last_seen, lease heartbeat or release). */
+export declare function mailboxActivity(node: MbxNode, name: string): {
+    stats: {
+        total: number;
+        unread: number;
+        at: string | null;
+    };
+    lease: IdentityLease | undefined;
+    last: number | null;
+};
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
  * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.

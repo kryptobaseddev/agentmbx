@@ -118,6 +118,8 @@ export function escalateUnheldMail(node, now = Date.now(), notify) {
     for (const r of rows) {
         if (!node.establishedLocalName(r.mailbox))
             continue; // phantoms and never-claimed names have their own paths
+        if (node.store.get(`inbox-closed:${r.mailbox}`) !== undefined)
+            continue; // T841: its project closed it after showing the lead
         if (!live.has(r.mailbox))
             live.set(r.mailbox, mailboxLiveness(node, r.mailbox, now).live);
         if (live.get(r.mailbox))
@@ -162,7 +164,7 @@ export function escalatedCount(node, mailbox) {
 // - Listed urgent copies hold their owner notice for the ladder's owner time (not for good): if they are still unacked then,
 //   escalateUnheldMail notifies the owner as before. A digest that lists urgent mail asks for a reply, so a read does not ack it.
 export const SURFACE_LIST_MAX = 50;
-const surfacedKey = (mailbox) => `stranded-surfaced:${mailbox}`;
+export const surfacedKey = (mailbox) => `stranded-surfaced:${mailbox}`;
 const heldKey = (id, mailbox) => `surfaced-hold:${id}:${mailbox}`;
 /** True while a T835 digest holds this copy's owner notice. */
 export function surfacedHold(node, id, mailbox, now) {
@@ -210,6 +212,8 @@ const urgentOf = (m) => m.kind === "alert" || m.needs_reply === 1;
 function planOne(node, mailbox, msgs, now, o) {
     if (isSlotName(mailbox) || !node.establishedLocalName(mailbox))
         return null;
+    if (node.store.get(`inbox-closed:${mailbox}`) !== undefined)
+        return null; // T841: closed by its project; the lead already saw it
     const keys = projectKeysOf(node.store, mailbox);
     if (keys.length !== 1)
         return null; // no project, or several: no single lead to hand it to

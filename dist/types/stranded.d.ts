@@ -41,6 +41,7 @@ export declare function escalateUnheldMail(node: MbxNode, now?: number, notify?:
 /** How many unacked copies of `mailbox` the T491 pass has escalated (doctor's stranded row names it). */
 export declare function escalatedCount(node: MbxNode, mailbox: string): number;
 export declare const SURFACE_LIST_MAX = 50;
+export declare const surfacedKey: (mailbox: string) => string;
 /** True while a T835 digest holds this copy's owner notice. */
 export declare function surfacedHold(node: MbxNode, id: string, mailbox: string, now: number): boolean;
 export interface SurfacedMailbox {
