@@ -1,6 +1,8 @@
-import { projectLabel, projectMailboxBySlot } from "./project-mailbox.js";
+import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot } from "./project-mailbox.js";
 import { mailboxLiveness } from "./receipts.js";
-import { coalesceUrgentNotice } from "./lead-escalation.js";
+import { coalesceUrgentNotice, sendOnce } from "./lead-escalation.js";
+import { effectiveMode, escalationLadder } from "./lead-seat.js";
+import { isSlotName } from "./project-slot.js";
 export const DEFAULT_RETURN_DAYS = 7;
 const SINCE_KEY = "stranded-return-since";
 const NOTICE_FROM = "mbx";
@@ -141,4 +143,67 @@ export function escalateUnheldMail(node, now = Date.now(), notify) {
 /** How many unacked copies of `mailbox` the T491 pass has escalated (doctor's stranded row names it). */
 export function escalatedCount(node, mailbox) {
     return node.store.db.prepare("SELECT COUNT(*) c FROM kv WHERE k LIKE ?").get(`escalated:%:${mailbox}`).c;
+}
+// ---- T835: stranded persona mail reaches the project's live lead ---------------------------------------------------------
+// A member persona whose session ended leaves its mail unread for weeks, and the owner gets desktop notices they cannot act on.
+// Under an owner-signed balanced or yolo lead mode, once the mailbox has had no live holder for the ladder's reassign time, the
+// project's live lead office gets one digest per mailbox (ids, senders, subjects: the lead already reads every project body) and
+// can mbx_forward or reassign. Nothing moves or is acked: originals stay with their own mailbox and policy comes from each
+// original sender. The urgent copies listed are marked escalated, so the owner is not also notified for them.
+export const SURFACE_LIST_MAX = 50;
+const surfacedKey = (mailbox) => `stranded-surfaced:${mailbox}`;
+export function surfaceStrandedToLead(node, now = Date.now(), o = {}) {
+    const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.ts ts, m.envelope envelope
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' ORDER BY d.agent, m.id`).all();
+    const by = new Map();
+    for (const r of rows)
+        by.set(r.mailbox, [...(by.get(r.mailbox) ?? []), r]);
+    const out = [];
+    for (const [mailbox, msgs] of by) {
+        if (isSlotName(mailbox) || !node.establishedLocalName(mailbox))
+            continue;
+        const keys = projectKeysOf(node.store, mailbox);
+        if (keys.length !== 1)
+            continue; // no project, or several: no single lead to hand it to
+        const box = projectMailboxByKey(node.store, keys[0]);
+        if (!box || box.home_host !== node.host)
+            continue;
+        const mode = effectiveMode(node, box.key);
+        if (!mode.authorized || (mode.mode !== "balanced" && mode.mode !== "yolo"))
+            continue; // strict or unsigned: today's path
+        const holder = mailboxLiveness(node, mailbox, now, o);
+        if (holder.live)
+            continue;
+        if (!mailboxLiveness(node, box.slot, now, o).live)
+            continue; // no live lead: the owner notice stays the remedy
+        const oldest = Date.parse(msgs[0].ts);
+        if (!(now - oldest >= escalationLadder(node, box.key).reassign_s * 1000))
+            continue;
+        const newest = msgs[msgs.length - 1].id;
+        if (node.store.get(surfacedKey(mailbox)) === newest)
+            continue;
+        const urgentOf = (m) => m.kind === "alert" || JSON.parse(m.envelope).needs_reply === true;
+        const urgent = msgs.filter(urgentOf);
+        const listed = [...msgs].reverse().slice(0, SURFACE_LIST_MAX);
+        const label = projectLabel(box);
+        const body = [
+            `${mailbox}@${node.host} is a member of project ${label} and has no live holder (${holder.detail}).`,
+            `${msgs.length} message(s) wait unacked there (${urgent.length} urgent), the oldest since ${msgs[0].ts}.`,
+            `As the project lead you can read each one (mbx_project, mbx_read) and re-deliver it to a live member (mbx_forward {id, to}), or move the whole mailbox (agentmbx lead inbox forward-retire ${mailbox} --to <agent> --project <dir>).`,
+            `Nothing was moved or acked; each message keeps its own sender's policy. This digest repeats only when new mail arrives there.`,
+            ``, `Newest first${msgs.length > SURFACE_LIST_MAX ? ` (${SURFACE_LIST_MAX} of ${msgs.length})` : ""}:`,
+            ...listed.map((m) => `- ${m.id} ${m.ts} from ${m.sender}${urgentOf(m) ? " [urgent]" : ""}: ${m.subject.replace(/\s+/g, " ").slice(0, 120)}`),
+        ].join("\n");
+        sendOnce(node, `stranded-surface:${mailbox}:${newest}`, { to: [box.slot], kind: "status",
+            subject: `${msgs.length} unread in ${mailbox} (no live holder): for the ${label} lead`, body });
+        node.store.tx(() => {
+            node.store.set(surfacedKey(mailbox), newest);
+            for (const m of urgent)
+                if (!node.store.get(escalatedKey(m.id, mailbox)))
+                    node.store.set(escalatedKey(m.id, mailbox), new Date(now).toISOString());
+            node.store.audit("mailbox.surfaced", { mailbox, project: box.key, office: box.slot, unread: msgs.length, urgent: urgent.length, newest, mode: mode.mode });
+        });
+        out.push({ mailbox, office: box.slot, project: box.key, unread: msgs.length, urgent: urgent.length, newest });
+    }
+    return out;
 }
