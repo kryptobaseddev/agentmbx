@@ -428,7 +428,7 @@ test("T841: the daemon closes idle member personas once the lead office was show
   w.leases().claim("quiet", { pid: 990_001, start: "back", keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: "s-back" });
   assert.equal(w.n.store.get(closedKey("quiet")), undefined, "a claim reopens an idle close");
   assert.deepEqual(w.n.send({ from: "outsider", to: ["quiet"], subject: "welcome back", body: "x" }).local, ["quiet"]);
-  w.n.store.set(closedKey("unshown"), JSON.stringify({ at: "x", by: "lead" }));
+  w.n.store.set(closedKey("unshown"), JSON.stringify({ at: "x", by: "mode", caller: "mode" })); // a lead persona named "mode"
   w.procs.set(990_002, { alive: true, start: "b2" });
   w.leases().claim("unshown", { pid: 990_002, start: "b2", keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: "s-2" });
   assert.notEqual(w.n.store.get(closedKey("unshown")), undefined, "a lead's close is not undone by a claim");

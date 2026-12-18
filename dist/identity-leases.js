@@ -385,9 +385,10 @@ export class IdentityLeases {
         claimed_at=excluded.claimed_at,heartbeat_at=excluded.heartbeat_at,idle_ttl=excluded.idle_ttl,released_at=NULL,release_reason=NULL`)
                 .run(name, token, holder.pid, holder.start, holder.keyFp, holder.cli, holder.sessionId, now, now, this.ttl);
             this.store.audit("identity.claim", { name, holder, previousHolder: prior ? this.holder(prior) : null, at: now });
-            // T842: a persona the daemon closed for idleness (T841, recorded by "mode": no lead or owner caller) is back in use: a new
+            // T842: a persona the daemon closed for idleness (T841, recorded by "mode" with no caller; a lead persona that
+            // happens to be named "mode" records itself as the caller) is back in use: a new
             // claim reopens it. A close a lead or the owner made stays closed.
-            if (this.store.db.prepare("DELETE FROM kv WHERE k=? AND json_valid(v) AND json_extract(v,'$.by')='mode'").run(`inbox-closed:${name}`).changes)
+            if (this.store.db.prepare("DELETE FROM kv WHERE k=? AND json_valid(v) AND json_extract(v,'$.by')='mode' AND json_type(v,'$.caller') IS NOT 'text'").run(`inbox-closed:${name}`).changes)
                 this.store.audit("persona.reopened", { name, by: "claim" });
             const claimed = this.row(name);
             this.#prepared.getStore()?.observations.set(name, { row: claimed, process: p, at });
