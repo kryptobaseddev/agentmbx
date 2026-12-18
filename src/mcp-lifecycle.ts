@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { z } from "zod";
 import { inspectLeaseProcess, inspectLeaseProcesses, processGone, type ProcessEvidence } from "./identity-leases.ts";
-import { procSeams, recordedStartMatches, stdioEndpoint } from "./proc.ts";
+import { LSOF, procSeams, recordedStartMatches, stdioEndpoint } from "./proc.ts";
 
 const pid = z.number().int().min(2).max(2 ** 31 - 1);
 const birth = z.string().min(1).max(300).nullable();
@@ -28,7 +28,7 @@ type ConnectionClaim = { state: "held"; release(): void } | { state: "duplicate"
 export function lsofStdioAddresses(pids: number[]): Map<number, string> | null {
   let listing: string;
   try {
-    listing = execFileSync("lsof", ["-n", "-P", "-a", "-p", pids.join(","), "-d", "0,1", "-F", "pfd"], {
+    listing = execFileSync(LSOF, ["-n", "-P", "-a", "-p", pids.join(","), "-d", "0,1", "-F", "pfd"], {
       encoding: "utf8", timeout: 1000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C", LANG: "C" },
     });
   } catch { return null; }

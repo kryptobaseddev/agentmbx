@@ -1,12 +1,15 @@
 // Process identity: a PID plus its start time, so a reused PID never inherits a dead session's identity.
 // Linux uses kernel birth ticks and boot identity; other platforms use ps. Tables are cached briefly.
 import { execFileSync, type StdioOptions } from "node:child_process";
-import { fstatSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, fstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export interface Proc { ppid: number; start: string }
+
+/** lsof by absolute path: it lives in /usr/sbin on macOS, which a launchd or systemd service's PATH usually lacks (T890). */
+export const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(p => existsSync(p)) ?? "lsof";
 
 /** fstat identity of both client pipe ends; inherited fds and exec keep it. On macOS separate live socket connections can share it, so claimMcpConnection confirms a collision with lsof (T564). */
 export function stdioEndpoint(): string | null {

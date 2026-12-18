@@ -1,6 +1,6 @@
 // `agentmbx doctor`: one checklist that says what works, what doesn't, and the one command that fixes it.
 import { rotationLog } from "./key-rotation.ts";
-import { procStartEpochMs } from "./proc.ts";
+import { LSOF, procStartEpochMs } from "./proc.ts";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { escalatedCount, phantomMailboxes, returnDays } from "./stranded.ts";
@@ -85,7 +85,7 @@ export function storeBusyChecks(home: string, error?: unknown): Check[] {
     if (hooks > 2) out.push({ id: "store-busy-hooks", level: "warn", label: `${hooks} hook processes are running right now (oldest ${oldest.get("hook")}): hooks pile up when the store is held` });
   } catch { out.push({ id: "store-busy-processes", level: "info", label: "process listing unavailable" }); }
   try {
-    const l = spawnSync("lsof", ["-t", join(home, "mbx.db")], { encoding: "utf8", timeout: 2000 });
+    const l = spawnSync(LSOF, ["-t", join(home, "mbx.db")], { encoding: "utf8", timeout: 2000 });
     const pids = (l.stdout ?? "").split("\n").filter(Boolean);
     if (!l.error && l.status !== null) out.push({ id: "store-busy-open-files", level: "info", label: `${pids.length} process(es) have mbx.db open${pids.length ? ` (pids ${pids.slice(0, 12).join(", ")}${pids.length > 12 ? ", …" : ""})` : ""}` });
   } catch { /* no lsof */ }
@@ -1224,7 +1224,7 @@ export function storeVersion(mbxHome: string): { path: string; schema_version: n
 /** The pid listening on the daemon port (lsof, bounded). Null when it cannot be told. */
 export function listenerPid(port: number): number | null {
   try {
-    const r = spawnSync("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8", timeout: 1500 });
+    const r = spawnSync(LSOF, ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8", timeout: 1500 });
     const pid = Number((r.stdout ?? "").split("\n")[0]);
     return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
   } catch { return null; }
