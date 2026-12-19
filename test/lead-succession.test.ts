@@ -91,12 +91,14 @@ const vacant: SeatView = { state: "expired", epoch: 1, evidence: null, heartbeat
 
 // ---- the pure planner -------------------------------------------------------------------------------------------------
 
-test("T594 AC1: a lone eligible candidate fills a confirmed vacancy at once; none, expired and revoked are vacancies", () => {
-  for (const state of ["none", "expired", "revoked"] as const) {
+test("T594 AC1: a lone eligible candidate fills a confirmed vacancy at once; none and revoked are vacancies (T892: expired is a lapse)", () => {
+  for (const state of ["none", "revoked"] as const) {
     const p = planSuccession({ seat: { ...vacant, state, headAgent: state === "none" ? null : "old-lead" }, mode: signed("balanced"), candidates: [cand("solo")] });
     assert.equal(p.action, "appoint", state);
     assert.deepEqual(p.action === "appoint" && [p.agent, p.control, p.expectedEpoch], ["solo", "lead.fill-vacancy", 1]);
   }
+  // T892: an expired designation is a lapse; another agent is only offered to the owner.
+  assert.equal(planSuccession({ seat: vacant, mode: signed("balanced"), candidates: [cand("solo")] }).action, "ask-owner");
   assert.equal(planSuccession({ seat: vacant, mode: signed("balanced"), candidates: [] }).action, "hold", "no candidate: nothing to do");
   assert.equal(planSuccession({ seat: { ...vacant, state: "live" }, mode: signed("yolo"), candidates: [cand("solo")] }).action, "hold", "a live lead is never replaced");
 });
@@ -130,7 +132,7 @@ test("T594 AC2: a lease-lost stale lead is replaced at 1800 s, not at 1799 s; un
 });
 
 test("T594 AC2: strict asks the owner, balanced digests, yolo audits; an unsigned mode asks the owner", () => {
-  const out = (mode: EffectiveMode) => { const p = planSuccession({ seat: vacant, mode, candidates: [cand("solo")] }); return p.action === "hold" ? [p.action] : [p.action, p.decision.notify]; };
+  const out = (mode: EffectiveMode) => { const p = planSuccession({ seat: { ...vacant, state: "none", headAgent: null }, mode, candidates: [cand("solo")] }); return p.action === "hold" ? [p.action] : [p.action, p.decision.notify]; };
   assert.deepEqual(out(signed("strict")), ["ask-owner", "owner-request"]);
   assert.deepEqual(out(signed("balanced")), ["appoint", "digest"]);
   assert.deepEqual(out(signed("yolo")), ["appoint", "audit"]);
@@ -144,12 +146,29 @@ test("T594: a revoked head's own agent is not re-appointed automatically; an exp
   assert.equal(e.action === "appoint" && e.agent, "old-lead");
 });
 
+test("T892 axiom-app regression: an expired designation stays with its live holder and is never handed silently to another agent", () => {
+  // Audit 759107/759108: seat head axiom-lead expired, yolo signed, ranked [axiom-cleanup, axiom-lead] -> appointed axiom-cleanup.
+  const lapsed: SeatView = { ...vacant, state: "expired", headAgent: "axiom-lead" };
+  const both = [cand("axiom-cleanup", { runStartMs: 1_000 }), cand("axiom-lead", { runStartMs: 2_000 })];
+  for (const mode of ["yolo", "balanced"] as const) {
+    const p = planSuccession({ seat: lapsed, mode: signed(mode), candidates: both });
+    assert.equal(p.action, "appoint", mode);
+    assert.equal(p.action === "appoint" && p.agent, "axiom-lead", `${mode}: the lapsed holder keeps the office ahead of a better-ranked member`);
+  }
+  // The holder is gone: under every mode the owner is asked; nobody is appointed silently.
+  for (const mode of ["yolo", "balanced", "strict"] as const) {
+    const p = planSuccession({ seat: lapsed, mode: signed(mode), candidates: [cand("axiom-cleanup")] });
+    assert.equal(p.action, "ask-owner", mode);
+    assert.equal(p.action === "ask-owner" && p.decision.notify, "owner-request", mode);
+  }
+});
+
 // ---- the home-host pass ----------------------------------------------------------------------------------------------
 
-test("T594 AC1/AC4: the pass fills an expired office with the lone live member, with no ballot and no change to its lease or inbox", t => {
+test("T594 AC1/AC4 (T892): the pass returns a lapsed office to its live holder, with no ballot and no change to its lease or inbox", t => {
   const w = world(t);
   w.mode("balanced");
-  w.lead("old-lead", 60 * S); // expires at T0 + 60 s
+  w.lead("solo", 60 * S); // expires at T0 + 60 s; T892: its live holder keeps the office
   const lease = w.member("solo", { at: w.T0 + 100 * S });
   w.n.send({ from: "other", to: ["solo"], subject: "personal", body: "for solo itself" });
   const leaseBefore = { ...(w.n.store.db.prepare("SELECT * FROM identity_leases WHERE name='solo'").get() as object) };
@@ -177,7 +196,7 @@ test("T594 AC1/AC4: the pass fills an expired office with the lone live member, 
 test("T594 AC1/AC4: tied live members rank deterministically by the signed order, verified run age, then name", t => {
   const w = world(t);
   w.mode("yolo", ["codex"]);
-  w.lead("old-lead", 60 * S);
+  w.lead("dee", 60 * S); // T892: the lapsed holder keeps it; the audit still records the full ranking after it
   const at = w.T0 + 100 * S;
   w.member("amy", { at, runStart: w.T0 - 7_200 * S });
   w.member("bob", { at, runStart: w.T0 - 9_000 * S, forgedStart: true }); // older on paper, but its run start does not verify
@@ -321,7 +340,7 @@ test("T594 AC3: the root name, <root>-lead, lead and role:lead are one office fr
   w.mode("balanced");
   const second = w.checkout("orbit-worktree"); // another checkout of the same CLEO project
   assert.equal(resolveProject(second).key, w.key);
-  w.lead("first", 60 * S);
+  w.lead("worker", 60 * S); // T892: the lapsed holder is the live member that keeps it
   w.n.registerAgent("first");
   w.member("worker", { at: w.T0 + 100 * S, project: second });
   const all = ["orbit", "orbit-lead", "lead", "role:lead", `orbit@${w.n.host}`];

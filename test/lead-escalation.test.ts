@@ -240,7 +240,7 @@ test("T596 AC3: balanced delivers the T594 succession digest to the owner, coale
   for (const m of ["balanced", "yolo"] as const) {
     const w = world(t);
     w.mode(m);
-    w.lead("old-lead", 60 * S);
+    w.lead("solo", 60 * S); // T892: the lapsed holder keeps the office
     w.esc(w.T0 + 30 * S); // cursor
     w.member("solo", w.T0 + 100 * S);
     assert.equal(runLeadSuccession(w.n, { now: new Date(w.T0 + 100 * S), inspect: w.inspect })[0]!.outcome, "appointed");
@@ -392,10 +392,10 @@ test("T596: the owner-visible signal: projectLeadSignal (whoami lead_signal), le
   assert.match(run("mode", "show").stdout, /escalation notice 600 s, reassign 1800 s, owner 3600 s \(default\)/);
 });
 
-test("T834: an expired v1 head with no project office is replaced under yolo; the office is allocated; a moved folder is skipped", (t) => {
+test("T834: an expired v1 head with no project office returns to its live holder under yolo (T892); the office is allocated; a moved folder is skipped", (t) => {
   const w = world(t);
   w.mode("yolo");
-  w.lead("gone-lead", 60 * S);
+  w.lead("amy", 60 * S); // T892: its live holder keeps a lapsed office
   // A record stored before T592 allocated offices (the live agentmbx project, 2026-11): no project_mailboxes row.
   w.n.store.db.prepare("DELETE FROM project_mailboxes").run();
   w.member("amy", w.T0 + 120 * S);
