@@ -239,7 +239,22 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
     return deliver(to, ep.reason === "backlog" ? "alert" : "status", `Project ${label}: ${ep.reason === "backlog" ? "office mail waiting" : "no live lead"}`, body);
   }
   if (rung === "reassign") {
-    if (ep.reason === "backlog") return "the lead is live; nothing to reassign";
+    if (ep.reason === "backlog") {
+      // T892 (axiom-app: an idle lead let office mail sit 5 days): a heartbeat is presence, not duty. A lead that is idle (no mbx
+      // activity) while office mail is unread past this rung is in duty breach: it hears an alert, and the owner gets a request in
+      // every mode. Nothing is appointed: a new lead needs a claim (cleocode T15150), and Cleo caretakes meanwhile (owner decision).
+      if (s.liveness?.state !== "idle") return "the lead is live and active; nothing to reassign";
+      const head = s.head ? `${s.head.agent}@${s.head.host}` : null;
+      const project = box.folder ?? box.key;
+      node.store.audit("lead.escalation", { key: ep.key, project, episode: ep.id, rung, outcome: "duty-breach", lead: head,
+        backlog: backlog ? { unread: backlog.unread, oldest_unread_at: backlog.oldest_unread_at } : null,
+        command: `agentmbx lead set <agent> --project ${project}`, notify: "owner-request" });
+      a.notify?.(`AgentMBX: project ${label} lead is idle`, `${what}. ${backlogLine(backlog)}.`);
+      if (!head || s.head!.host !== node.host) return "duty breach: the idle lead is on another host; the owner is asked";
+      const r = deliver([s.head!.agent], "alert", `Project ${label}: duty breach, office mail unread while you are idle`,
+        `${label}: ${what}. ${backlogLine(backlog)}. Read the project section of your inbox (mbx_inbox) now, or release the lead so the owner can designate another. The owner has been asked.`);
+      return r === "due" ? "due" : "duty breach: the idle lead was alerted and the owner asked";
+    }
     const parts = ["ranked stale-office replacement: lead succession (T594) at this rung"];
     const former = s.head && s.head.host === node.host ? s.head.agent : null;
     if (!former) return `${parts[0]}; no former lead inbox to forward`;

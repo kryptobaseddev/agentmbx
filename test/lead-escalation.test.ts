@@ -503,3 +503,23 @@ test("T840: three stranded member mailboxes in one project give ONE office diges
   assert.deepEqual(surfaceStrandedToLead(w.n, at + 7_200 * S, { inspect: w.inspect }).map((r) => r.mailbox), ["bob"]);
   assert.notEqual((w.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(sent[0]!.id, w.office) as { state: string }).state, "acked", "a digest still covering other mailboxes is kept");
 });
+
+test("T892: an idle lead with office mail unread past the reassign rung is a duty breach: it is alerted and the owner asked, under yolo too", (t) => {
+  const w = world(t);
+  w.mode("yolo");
+  w.member("sleepy", w.T0); // last mbx activity at T0: idle from T0 + 600 s
+  w.lead("sleepy", 30 * 86_400 * S);
+  const late = w.mail(w.office).envelope.id;
+  w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 + 100 * S).toISOString(), late);
+  const at = w.T0 + 1_950 * S;
+  w.beat("sleepy", at); // its heartbeat is fresh: presence is not duty
+  w.set(at);
+  const notes: string[] = [];
+  const out = w.esc(at, w.n, notes);
+  const reassign = out.flatMap((r) => r.fired).find((f) => f.rung === "reassign");
+  assert.match(reassign?.outcome ?? "", /^duty breach: the idle lead was alerted and the owner asked/);
+  const breach = w.audits("lead.escalation").find((a) => a.outcome === "duty-breach");
+  assert.deepEqual([breach?.notify, breach?.lead], ["owner-request", "sleepy@alpha"]);
+  assert.ok(w.fromMbx("sleepy").some((m) => m.kind === "alert" && /duty breach/.test(m.subject)), "the lead hears an alert");
+  assert.ok(notes.some((x) => /lead is idle/.test(x)), "the desktop is told");
+});
