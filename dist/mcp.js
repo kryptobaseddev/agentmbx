@@ -81,6 +81,22 @@ const detachedReloadSchema = z.object({
     sessions: z.array(z.object({ sessionId: z.string().min(1).max(300), agent: z.string().regex(NAME_RE) })).max(1024),
 });
 /** Reload metadata carries detached names only, never lease tokens, keys or grants. */
+/**
+ * T895: every session pays for the tool catalog in context tokens. Drop what a client never needs from tools/list: the
+ * per-tool JSON Schema dialect ($schema) and execution {taskSupport: "forbidden"}, the spec default when absent. Applied in
+ * the startup request-handler wrapper, so the first catalog and every reload's catalog are identical.
+ */
+export function compactToolList(res) {
+    for (const t of res.tools ?? []) {
+        const schema = t.inputSchema;
+        if (schema)
+            delete schema.$schema;
+        const ex = t.execution;
+        if (ex && ex.taskSupport === "forbidden" && Object.keys(ex).length === 1)
+            delete t.execution;
+    }
+    return res;
+}
 export function detachedReloadState(env) {
     return env[REEXEC_ENV] && env.MBX_MCP_DETACHED ? detachedReloadSchema.parse(JSON.parse(env.MBX_MCP_DETACHED)) : undefined;
 }
@@ -571,12 +587,16 @@ export async function runMcp(existing, p = selfProc()) {
         let startupError;
         // Initialize and ping are already registered by the SDK. Only later catalog/mailbox requests wait.
         const setRequestHandler = server.server.setRequestHandler.bind(server.server);
-        server.server.setRequestHandler = (schema, handler) => setRequestHandler(schema, async (request, extra) => {
-            await ready;
-            if (startupError)
-                throw startupError;
-            return handler(request, extra);
-        });
+        server.server.setRequestHandler = (schema, handler) => {
+            const listsTools = schema.shape?.method?.value === "tools/list";
+            return setRequestHandler(schema, async (request, extra) => {
+                await ready;
+                if (startupError)
+                    throw startupError;
+                const result = await handler(request, extra);
+                return listsTools ? compactToolList(result) : result;
+            });
+        };
         // Install the SDK's lazy catalog handlers before connect, using public registration/removal APIs.
         // Their maps remain live, so the first tools/list sees the complete catalog after setup, never placeholders.
         server.registerTool("mbx_whoami", { inputSchema: {} }, () => text("")).remove();
@@ -1549,32 +1569,8 @@ async function configureMcp(server, node, startupClosed, p) {
     // Keep message storage/idempotency fenced; this callback only formats the committed result.
     const receiptResult = Symbol("receiptResult");
     const afterLease = (finish) => Object.assign(text(""), { [receiptResult]: finish });
-    // T895: every session pays for the tool catalog in context tokens. Drop what a client never needs from tools/list: the
-    // per-tool JSON Schema dialect ($schema) and execution {taskSupport: "forbidden"}, which is the spec default when absent.
-    let compacted = false;
-    const compactToolList = () => {
-        if (compacted)
-            return;
-        const handlers = server.server._requestHandlers;
-        const list = handlers?.get("tools/list");
-        if (!handlers || !list)
-            return;
-        compacted = true;
-        handlers.set("tools/list", async (...a) => {
-            const res = await list(...a);
-            for (const t of res.tools ?? []) {
-                const schema = t.inputSchema;
-                if (schema)
-                    delete schema.$schema;
-                if (t.execution?.taskSupport === "forbidden" && Object.keys(t.execution).length === 1)
-                    delete t.execution;
-            }
-            return res;
-        });
-    };
     server.registerTool = (name, config, cb) => {
         tools.push(name);
-        queueMicrotask(compactToolList);
         if (cb.constructor.name === "AsyncFunction")
             throw new Error(`MCP handler ${name} must be synchronous to preserve its lease fence`);
         return register(name, config, (...a) => {

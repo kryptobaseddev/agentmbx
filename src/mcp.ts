@@ -98,6 +98,21 @@ const detachedReloadSchema = z.object({
 });
 type DetachedReload = z.infer<typeof detachedReloadSchema>;
 /** Reload metadata carries detached names only, never lease tokens, keys or grants. */
+/**
+ * T895: every session pays for the tool catalog in context tokens. Drop what a client never needs from tools/list: the
+ * per-tool JSON Schema dialect ($schema) and execution {taskSupport: "forbidden"}, the spec default when absent. Applied in
+ * the startup request-handler wrapper, so the first catalog and every reload's catalog are identical.
+ */
+export function compactToolList<T extends { tools?: Record<string, unknown>[] }>(res: T): T {
+  for (const t of res.tools ?? []) {
+    const schema = t.inputSchema as Record<string, unknown> | undefined;
+    if (schema) delete schema.$schema;
+    const ex = t.execution as Record<string, unknown> | undefined;
+    if (ex && ex.taskSupport === "forbidden" && Object.keys(ex).length === 1) delete t.execution;
+  }
+  return res;
+}
+
 export function detachedReloadState(env: NodeJS.ProcessEnv): DetachedReload | undefined {
   return env[REEXEC_ENV] && env.MBX_MCP_DETACHED ? detachedReloadSchema.parse(JSON.parse(env.MBX_MCP_DETACHED)) : undefined;
 }
@@ -521,11 +536,13 @@ export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
     let startupError: unknown;
     // Initialize and ping are already registered by the SDK. Only later catalog/mailbox requests wait.
     const setRequestHandler = server.server.setRequestHandler.bind(server.server);
-    server.server.setRequestHandler = (schema, handler) => setRequestHandler(schema, async (request, extra) => {
+    server.server.setRequestHandler = (schema, handler) => { const listsTools = (schema as { shape?: { method?: { value?: unknown } } }).shape?.method?.value === "tools/list";
+      return setRequestHandler(schema, async (request, extra) => {
       await ready;
       if (startupError) throw startupError;
-      return handler(request, extra);
-    });
+      const result = await handler(request, extra);
+      return listsTools ? compactToolList(result as { tools?: Record<string, unknown>[] }) as typeof result : result;
+    }); };
     // Install the SDK's lazy catalog handlers before connect, using public registration/removal APIs.
     // Their maps remain live, so the first tools/list sees the complete catalog after setup, never placeholders.
     server.registerTool("mbx_whoami", { inputSchema: {} }, () => text("")).remove();
@@ -1316,28 +1333,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // Keep message storage/idempotency fenced; this callback only formats the committed result.
   const receiptResult = Symbol("receiptResult");
   const afterLease = (finish: () => ReturnType<typeof text>) => Object.assign(text(""), { [receiptResult]: finish });
-  // T895: every session pays for the tool catalog in context tokens. Drop what a client never needs from tools/list: the
-  // per-tool JSON Schema dialect ($schema) and execution {taskSupport: "forbidden"}, which is the spec default when absent.
-  let compacted = false;
-  const compactToolList = () => {
-    if (compacted) return;
-    const handlers = (server.server as unknown as { _requestHandlers?: Map<string, (...a: unknown[]) => unknown> })._requestHandlers;
-    const list = handlers?.get("tools/list");
-    if (!handlers || !list) return;
-    compacted = true;
-    handlers.set("tools/list", async (...a: unknown[]) => {
-      const res = await list(...a) as { tools?: Record<string, unknown>[] };
-      for (const t of res.tools ?? []) {
-        const schema = t.inputSchema as Record<string, unknown> | undefined;
-        if (schema) delete schema.$schema;
-        if ((t.execution as { taskSupport?: string } | undefined)?.taskSupport === "forbidden" && Object.keys(t.execution as object).length === 1) delete t.execution;
-      }
-      return res;
-    });
-  };
   (server as { registerTool: unknown }).registerTool = (name: string, config: unknown, cb: (...a: unknown[]) => unknown) => {
     tools.push(name);
-    queueMicrotask(compactToolList);
     if (cb.constructor.name === "AsyncFunction") throw new Error(`MCP handler ${name} must be synchronous to preserve its lease fence`);
     return register(name, config, (...a: unknown[]) => {
       try { node.store.assertCurrent(version()); }
