@@ -3907,6 +3907,14 @@
     "relay-v2.test.ts",
     "relay-store.test.ts"
    ]
+  },
+  "daemon-job:remindLeads@3600s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T892: owner lead records are reminded 7 days and 48 h before they lapse (axiom-app lapsed silently); desktop on the owner-key host plus an alert to the lead.",
+   "tests": [
+    "lead-succession.test.ts"
+   ]
   }
  },
  "gaps": [

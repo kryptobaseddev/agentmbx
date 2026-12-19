@@ -51,7 +51,7 @@ export function surfaces() {
     add("cloud-endpoint", p, `src/${f}`, testsMatching(new RegExp(esc(p))), "served by agentmbx-cloud");
 
   // Daemon background jobs: the functions the daemon calls on a timer.
-  const dStart = cli.indexOf("setInterval(tick, 2000)"), daemon = cli.slice(dStart - 4000, dStart + 6000);
+  const dStart = cli.indexOf("setInterval(tick, 2000)"), daemon = cli.slice(dStart - 4000, dStart + 12000);
   const jobs = uniq([...daemon.matchAll(/setInterval\(((?:(?!setInterval\()[\s\S])*?), (\d[\d_]*)\)(?:\.unref\(\))?;/g)].flatMap(m => {
     const ms = m[2].replace(/_/g, ""), fns = [...m[1].matchAll(/(?:void |try \{ )?([a-zA-Z]+)\((?:node|\)|fetch)/g)].map(x => x[1]).filter(n => !/^(setTimeout|then|catch|browse|stuckHosts|notifyDesktop|now)$/.test(n));
     return (fns.length ? fns : [m[1].trim()]).map(n => `${n}@${Number(ms) / 1000}s`);

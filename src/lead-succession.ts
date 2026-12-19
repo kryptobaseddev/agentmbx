@@ -67,7 +67,9 @@ export function rankCandidates(cands: readonly SuccessionCandidate[], order: rea
 /**
  * Decide one project's succession step. Pure: everything it reads is passed in.
  * - live: hold. A name or a heartbeat is not a reason to replace anyone.
- * - expired, revoked, none: fill the vacancy now (lead.fill-vacancy). A revoked head's own agent is not re-appointed automatically:
+ * - expired: a lapse, not a vacancy (T892). The live holder of the lapsed designation keeps it; with the holder gone the owner is
+ *   asked under every mode, never a silent appointment of another agent.
+ * - revoked, none: fill the vacancy now (lead.fill-vacancy). A revoked head's own agent is not re-appointed automatically:
  *   undoing the owner's revocation is the owner's call.
  * - stale on lease-lost evidence: replace once the last usable heartbeat is replaceAfterMs old (lead.replace-stale), at epoch + 1,
  *   never by reviving an older record. Stale on unknown or unverified evidence: hold for the owner.
@@ -87,6 +89,19 @@ export function planSuccession(o: { seat: SeatView; mode: EffectiveMode; candida
   const pool = seat.state === "revoked" && seat.headAgent ? o.candidates.filter((c) => c.agent !== seat.headAgent) : o.candidates;
   const ranked = rankCandidates(pool, o.mode.order);
   if (!ranked.length) return hold(`no eligible live project agent on the home host for ${control}`, control);
+  if (seat.state === "expired" && seat.headAgent) {
+    // T892 (axiom-app, audit 759107/759108): an expired designation is a lapse, not a vacancy. Its live holder keeps the office
+    // (first, whatever the ranking); with the holder gone, nobody else is handed it under any mode: the owner decides.
+    const holder = ranked.find((c) => c.agent === seat.headAgent);
+    if (holder) {
+      const decision = modeDecision(o.mode, control);
+      return { action: decision.approval === "mode" ? "appoint" : "ask-owner", reason: `${holder.agent} held the lapsed designation and is live: it keeps the office`,
+        control, expectedEpoch: seat.epoch, agent: holder.agent, ranked: [holder, ...ranked.filter((c) => c !== holder)], decision };
+    }
+    const decision = modeDecision({ ...o.mode, mode: "strict" }, control);
+    return { action: "ask-owner", reason: `the designation of ${seat.headAgent} lapsed and it is not live; ${ranked[0]!.agent} is offered to the owner, never appointed silently`,
+      control, expectedEpoch: seat.epoch, agent: ranked[0]!.agent, ranked, decision };
+  }
   const agent = ranked[0]!.agent, decision = modeDecision(o.mode, control);
   const why = ranked.length === 1 ? `${agent} is the only eligible live project agent` : `${agent} ranks first of ${ranked.length} (${ranked.map((c) => c.agent).join(" > ")})`;
   return { action: decision.approval === "mode" ? "appoint" : "ask-owner", reason: why, control, expectedEpoch: seat.epoch, agent, ranked, decision };
