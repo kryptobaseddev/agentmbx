@@ -2004,8 +2004,17 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       project: z.string().min(1).max(200).optional().describe("the project mailbox (its bare name) whose copy to acknowledge, when you lead the project and the message also reached you personally; otherwise your own copy is acknowledged first") },
     annotations: { idempotentHint: true },
   }, ({ ids, note, did, project }) => {
-    const acked = ids.map((i) => node.ack(i, current().agent, note ?? null, did, project === undefined ? {} : { project })), warning = didWarning(did);
-    return text(`Acked: ${acked.join(", ")}${warning ? `\nwarning: ${warning}` : ""}`);
+    const me = current().agent;
+    const acked = ids.map((i) => node.ack(i, me, note ?? null, did, project === undefined ? {} : { project })), warning = didWarning(did);
+    // T897: name the copy each ack drained and any copy still unacked, so a lead never mistakes its personal ack for the office's.
+    const lines = acked.map((id) => {
+      const copies = node.ackCopies(id, me), left = copies.filter((c) => c.state !== "acked");
+      const office = (c?: { mailbox: string; project?: string }) => c?.project ? `project ${c.project}'s copy` : c ? `${c.mailbox}'s copy` : "the copy";
+      const where = project !== undefined ? `project ${project}'s copy` : copies.some((c) => c.mailbox === me) ? "your own copy"
+        : office(copies.find((c) => c.mailbox !== me && c.state === "acked"));
+      return `${id} (${where})${left.map((c) => `; still unacked: ${office(c)}${c.project ? ` (ack again with project="${c.project}")` : ""}`).join("")}`;
+    });
+    return text(`Acked: ${lines.join(", ")}${warning ? `\nwarning: ${warning}` : ""}`);
   });
 
   server.registerTool("mbx_thread", {
@@ -2106,7 +2115,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_project", {
     title: "Project ledger",
-    description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. Bodies are shown for your own mail only; the owner-designated project lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
+    description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread: those ids are in mbx_inbox project_inboxes. Bodies are shown for your own mail only; the owner-designated project lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
     inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).default(20),
       project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)") },
     annotations: { readOnlyHint: true },

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.82
+
+- **Task refs carry their project (T894).** Mail between projects used to carry bare task numbers, so a reader could bind another project's `T####` to its own. Each envelope now also signs `meta.task_scopes`; `meta.task_refs` is unchanged.
+  - `project:T####` is qualified.
+  - A known project name right before `T####` names that project.
+  - Any other bare ref is labelled as the sender's project.
+  - `mbx_read` shows a `tasks:` line, and the stateless bridge scopes refs with its own project key. CleoCode's office board (T15150) reads these refs.
+- **One node start per Claude prompt (T896).** The prompt hook's supervisor ran the read-only fast path in a second node process. It now runs it on a worker thread, which saves one process start on every prompt. Measured on a bound Claude session, the whole hook process takes 73 to 83 ms, down from 213 to 226 ms (about 2.8 times faster). The supervisor still cuts a stalled fast path off at the deadline and forwards an answer it already printed. Anything the fast path cannot decide still goes to the supervised child.
+- **Acks say which copy they drained (T897, axiom T4181).** `mbx_ack` used to answer `Acked: <id>`. A lead that acked a message received both personally and through its project office drained only its own copy and could not tell. The answer now names the copy, as `(your own copy)` or `(project axiom-app's copy)`. It also lists each copy still unacked, with the exact `project` argument that drains it. `mbx_project` now says it is history, and that the office's unread ids are in `mbx_inbox` under `project_inboxes`.
+- **Test fix: the message-prefix test is deterministic (T895).** It freezes `Date` at the start of a 17.5-minute ULID bucket, so a slow Intel runner can no longer split two sends across buckets.
+
 ## 0.5.81
 
 - **Smaller MCP tool catalog (T895).** Every agent session loads `tools/list` into its context. It drops from 28,510 to about 23,600 bytes with all 19 tools kept. Each tool no longer repeats the JSON Schema dialect or the default `execution` block, and the nine longest descriptions are shorter with the same rules. `test/tool-shape.test.ts` now fails if the catalog reaches 25 KB.
