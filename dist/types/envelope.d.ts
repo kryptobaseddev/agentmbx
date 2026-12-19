@@ -12,11 +12,19 @@ export declare const NAME_RE: RegExp;
  *  On external mail (T344), `external_since` is the ROOT exposure time (ISO) and `external_source` says whether the sender
  *  declared the content external itself ("declared", root = its send time) or only inherited the taint of outside
  *  content it read earlier ("inherited", root = when that first-hand content was read). */
+/** T894: the project a task ref belongs to. qualified = written project:T####; named = a known project name right before it;
+ *  sender = a bare T#### is scoped to the sender's project (project absent when the sender named none). */
+export interface TaskScope {
+    ref: string;
+    project?: string;
+    via: "qualified" | "named" | "sender";
+}
 export interface Meta {
     mentions: string[];
     directives: string[];
     tags: string[];
     task_refs: string[];
+    task_scopes?: TaskScope[];
     origin?: "agent" | "external";
     hop?: number;
     project?: string;
@@ -111,7 +119,17 @@ export interface Envelope {
      *  Covered by the host signature, but NOT sealed: relays can read it (only the body is encrypted). */
     metadata?: EnvelopeMetadata;
 }
-export declare function parseMeta(body: string): Meta;
+/** T894: the short project name of a project path or git origin key (`/x/agentmbx`, `github.com/o/agentmbx.git` → agentmbx). */
+export declare function projectSlug(project: string | undefined): string | undefined;
+/** T894: scope every task ref in a body. `project:T####` is qualified; `<known project> T####` is named; any other T#### is the sender's. */
+export declare function taskScopes(body: string, ctx?: {
+    project?: string;
+    known?: readonly string[];
+}): TaskScope[];
+export declare function parseMeta(body: string, ctx?: {
+    project?: string;
+    known?: readonly string[];
+}): Meta;
 export interface Draft {
     from: string;
     to: string[];
@@ -131,6 +149,8 @@ export interface Draft {
     /** the project's normalized git origin (registry.projectKey), so paired hosts match it to their own folder (T219) */
     project_key?: string;
     unverifiedSender?: boolean;
+    /** T894: project names this host knows, so `<name> T####` in the body scopes that ref to the named project */
+    known_projects?: readonly string[];
     /** T583: mention every resolved named recipient in the signed meta, so message and reply mail wakes them. */
     urgent?: boolean;
     /** T582: the sub-agent this mailbox is fronting. A name such as agent-6, not an address. */

@@ -396,6 +396,8 @@ export declare class MbxNode {
      */
     readableSlots(agent: string): string[];
     /** The labelled project sections of `agent`'s inbox, one per project it currently leads. Empty outside its own lease scope. */
+    /** T894: short names of the projects this host's identities work in, so `<project> T####` in mail scopes the ref. */
+    knownProjects(): string[];
     projectInboxes(agent: string, opts?: {
         all?: boolean;
         limit?: number;
@@ -628,6 +630,8 @@ export declare function trustLabel(m: MessageRow): string;
  * Why a message counts as external, for its reader (T344): declared by its sender, or inherited from a root exposure and
  * when that taint clears. Only validated or recomputed values are shown, never sender text. Null for agent content.
  */
+/** T894: the project of every task ref, so a reader never binds a bare T#### from another project's sender to its own. */
+export declare function taskScopeLine(e: Envelope): string | null;
 export declare function externalLine(e: unknown, now?: number): string | null;
 export declare function formatMessage(m: MessageRow, policy?: string): string;
 export declare function summaryLine(m: MessageRow): string;

@@ -319,7 +319,7 @@ export function buildStatelessEnvelope(host, i) {
     if (!Number.isFinite(at.getTime()))
         throw new Error("bad ts");
     const id = i.id ?? newEnvelopeId(at.getTime());
-    const meta = { ...parseMeta(i.body), sender_verification: sv,
+    const meta = { ...parseMeta(i.body, { project: i.project_key ?? i.project }), sender_verification: sv,
         ...(i.origin === "external" ? { origin: "external", external_since: at.toISOString(), external_source: "declared" } : {}),
         ...(i.hop ? { hop: i.hop } : {}), ...(i.project ? { project: i.project.slice(0, 300) } : {}), ...(i.project_key ? { project_key: i.project_key.slice(0, 300) } : {}),
         ...(i.on_behalf_of ? { on_behalf_of: i.on_behalf_of.trim().toLowerCase() } : {}) };
