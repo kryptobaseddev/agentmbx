@@ -93,4 +93,21 @@ export interface LeadResolution {
  *  consulted here (that graph belongs to receipts); the returned leadAddress lets the caller mark
  *  the resolved targets for the send-time receipt check. */
 export declare function resolveLeadRecipients(node: MbxNode, fromName: string, to: string[], project?: string): LeadResolution;
+/** T892: an owner lead record is reminded 7 days and again 48 hours before it lapses (a policy gets one reminder at 48 h). */
+export declare const LEAD_REMINDER_STAGES: readonly [{
+    readonly stage: "7d";
+    readonly ms: number;
+}, {
+    readonly stage: "48h";
+    readonly ms: number;
+}];
+/**
+ * T892 (axiom-app: a 30-day record lapsed with no warning): the owner-signed lead records still current for their project whose
+ * expiry falls inside a reminder stage not yet sent. Each (record, stage) is returned once (kv marker); only the latest stage
+ * due is sent, so a daemon that was down does not send both. A superseded or revoked record is never reminded.
+ */
+export declare function dueLeadReminders(node: MbxNode, now?: Date): {
+    record: LeadRecord;
+    stage: string;
+}[];
 export {};
