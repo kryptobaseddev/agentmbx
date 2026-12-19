@@ -28,6 +28,10 @@ test("hidden prefix collisions neither disclose IDs nor hide a visible message",
 });
 
 test("MCP and scoped CLI thread/reply paths resolve only visible prefixes", async (t) => {
+  // Message ids are ULIDs: their first 6 characters encode the send time in ~17.5-minute buckets. Freeze this process's Date at
+  // the start of a bucket so the hidden mail and the later visible message always share the prefix, even on a slow runner.
+  const BUCKET = 32 ** 4;
+  t.mock.timers.enable({ apis: ["Date"], now: Math.floor(Date.now() / BUCKET) * BUCKET + 1000 });
   const home = mkdtempSync(join(tmpdir(), "mbx-prefix-tools-")), n = new MbxNode(home, { host: "alpha" });
   const c = new Client({ name: "prefix-test", version: "1" }), bin = join(import.meta.dirname, "../bin/agentmbx.js");
   t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
