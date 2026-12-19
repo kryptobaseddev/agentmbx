@@ -15,10 +15,45 @@ import { runMcp } from "./mcp.js";
 import { relaySessionDir } from "./mcp-lifecycle.js";
 export { relaySessionDir };
 import { LSOF, procTable } from "./proc.js";
+import { runPromptFastPath } from "./prompt-hook.js";
+import { logHookSkip } from "./hook-entry.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
 const LIVENESS_MS = 5_000;
+/**
+ * T898: the Claude prompt hook answered by the daemon, so the launcher's sh + nc replaces a node start on every prompt.
+ * `MBXHOOK1 <provider pid> <base64 hook JSON>` → `ok` (answered, nothing to say), `ok <base64 output>` or `full` (run the node hook).
+ * It runs the same read-only fast path with bounded store waits. Trust: the provider pid is the caller's claim, as the hook's own
+ * parent was; any process of this user can already read the store and the hook state files, so this grants nothing new.
+ */
+export function promptHookAnswer(home, line) {
+    const [magic, ppid, b64, ...rest] = line.trim().split(" ");
+    const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
+    if (magic !== "MBXHOOK1" || rest.length || !(pid > 1) || !b64)
+        return "full\n";
+    let input;
+    try {
+        input = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    }
+    catch {
+        return "full\n";
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input))
+        return "full\n";
+    let out = "";
+    try {
+        if (!runPromptFastPath({ home, deadlineMs: 6000, input: input, ppid: pid, out: (t) => { out += t; } }))
+            return "full\n";
+    }
+    catch (e) {
+        if (!/database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(String(e?.message)))
+            return "full\n";
+        logHookSkip(home, `skipped hook prompt --cli claude (daemon): store busy (${e.message})`);
+        return "ok\n";
+    }
+    return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
+}
 /** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
 export function parseRelayHeader(line) {
     const [magic, pid, ppid, n, cwd, env, ...rest] = line.trim().split(" ");
@@ -168,6 +203,10 @@ export function startMcpRelay(node, opts = {}) {
             if (nl < 0)
                 return;
             c.pause();
+            if (buf.startsWith("MBXHOOK1 ")) {
+                c.end(promptHookAnswer(home, buf.slice(0, nl)));
+                return;
+            }
             let h, t;
             try {
                 h = parseRelayHeader(buf.slice(0, nl));
