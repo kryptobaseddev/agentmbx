@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.84
+
+- **The daemon answers the Claude post-tool hook too (T899).** The post-tool wrapper already skipped node when nothing had changed. When new mail or a bind moved its marker, it started node, which took about 0.4 s and often hit `store busy` against the daemon: 383 such skips are in this Mac's `hook-skips.log`.
+  - It now asks the daemon first (`MBXPOST1` on `mcp.sock`, with `sh` and `nc`). The daemon runs the same decision on its own store connection: the bound session only, once per new unread id. It records `.last` and the `toolseen` snapshot.
+  - When the daemon answers `full`, is not running, or does not answer within 2 s, the full node hook runs as before.
+  - The Claude binding check is now one shared function (`claudeBoundAgent`), used by the prompt fast path and the daemon.
+
 ## 0.5.83
 
 - **The daemon answers the Claude prompt hook (T898).** Every prompt used to start node for the `UserPromptSubmit` hook. The launcher now asks the running daemon over `mcp.sock` (`MBXHOOK1`), with `sh` and `nc` only, and prints the answer. The daemon runs the same read-only fast path with bounded store waits.

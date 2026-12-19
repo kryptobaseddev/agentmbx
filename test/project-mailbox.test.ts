@@ -469,6 +469,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/identity-status.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "identity listing" },
   "src/loop-detector.ts": { max: 1, category: "per message", why: "the recipient list of one message" },
   "src/mcp.ts": { max: 3, category: "by name (the caller's own mailbox)", why: "handoff counts and the channel loop for the caller's agent; the idle-tick pre-check reads only the caller's own names and the slots readableSlots() returned inside its own read lease" },
+  "src/mcp-relay.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T899: the daemon's Claude post-tool answer reads the bound agent's own unread ids (d.agent=?), as cli.ts hook() does; lists no mailbox names" },
   "src/node.ts": { max: 16, category: "by name (the caller's own mailbox)", why: "inbox/ack/canSee/search and the writers; TBD-WAKE's per-sender wake rate counts one sender's deliveries to the named recipient; the project sections, mark-read, ack and ackCopies (T897: one named copy's state per name) read only slots readableSlots() returns inside the holder's own lease" },
   "src/prompt-hook.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "the Claude prompt fast path: the bound agent's own unacked deliveries and read-for-30-min check (d.agent=?); counts and ids only" },
   "src/probe.ts": { max: 1, category: "per message", why: "one message and one target" },

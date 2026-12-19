@@ -79,6 +79,24 @@ function writeState(file, state) {
     renameSync(tmp, file);
 }
 /** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
+/** The agent (and session row) a Claude session is bound to, when the binding, its lease and its session row all agree and the session's provider
+ *  process is `ppid`; otherwise null (the full hook decides). Read-only. Shared by the prompt fast path and the daemon (T899). */
+export function claudeBoundAgent(db, sid, ppid) {
+    const raw = db.prepare("SELECT v FROM kv WHERE k=?").get(controlKey("claude", sid))?.v;
+    if (!raw)
+        return null;
+    const d = JSON.parse(raw);
+    if (d.cli !== "claude" || d.session_id !== sid || !d.agent || d.parent_pid !== ppid)
+        return null;
+    const lease = db.prepare("SELECT token,key_fp,cli,session_id,holder_pid,holder_start,released_at FROM identity_leases WHERE name=?").get(d.agent);
+    if (!lease || lease.released_at !== null || lease.key_fp !== d.control_key || lease.cli !== d.cli || lease.session_id !== d.lease_session_id
+        || lease.holder_pid !== d.mcp_pid || lease.holder_start !== d.mcp_start || (d.generation !== sha(String(lease.token))))
+        return null;
+    const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli='claude' AND session_id=?").get(sid);
+    if (!session || typeof session.session_key !== "string" || fingerprint(session.session_key) !== d.control_key || !session.pid)
+        return null;
+    return { agent: d.agent, session };
+}
 export function runPromptFastPath(opts) {
     const started = performance.now(), now = opts.now ?? Date.now(), ppid = opts.ppid ?? process.ppid;
     const budget = () => Math.max(1, Math.min(BUSY_WAIT_MS, Math.floor(opts.deadlineMs * 0.6 - (performance.now() - started))));
@@ -122,20 +140,11 @@ export function runPromptFastPath(opts) {
         if (db.prepare("PRAGMA user_version").get().user_version !== FAST_SCHEMA_VERSION)
             return false;
         const kv = (k) => db.prepare("SELECT v FROM kv WHERE k=?").get(k)?.v;
-        const rawControl = kv(controlKey("claude", sid));
-        if (!rawControl)
-            return false; // not bound (yet): the full hook binds it
-        const d = JSON.parse(rawControl);
-        if (d.cli !== "claude" || d.session_id !== sid || !d.agent || d.parent_pid !== ppid)
-            return false;
-        const lease = db.prepare("SELECT token,key_fp,cli,session_id,holder_pid,holder_start,released_at FROM identity_leases WHERE name=?").get(d.agent);
-        if (!lease || lease.released_at !== null || lease.key_fp !== d.control_key || lease.cli !== d.cli || lease.session_id !== d.lease_session_id
-            || lease.holder_pid !== d.mcp_pid || lease.holder_start !== d.mcp_start || (d.generation !== sha(String(lease.token))))
-            return false;
-        const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli='claude' AND session_id=?").get(sid);
-        if (!session || typeof session.session_key !== "string" || fingerprint(session.session_key) !== d.control_key || !session.pid)
-            return false;
-        agent = d.agent;
+        const bound = claudeBoundAgent(db, sid, ppid);
+        if (!bound)
+            return false; // not bound (yet), or not this provider's binding: the full hook decides
+        agent = bound.agent;
+        const session = bound.session;
         const file = statePath(opts.home, sid), saved = readState(file);
         // The full hook keeps its dedupe markers in the store. A fresh session (no file yet), or one the full hook has run for since, starts from those,
         // so moving between the two paths neither repeats a notice nor swallows one.

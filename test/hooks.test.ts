@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { writeHud } from "../src/hud.ts";
 import { posttoolFileCount } from "../src/posttool.ts";
+import { startMcpRelay } from "../src/mcp-relay.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { canonical, signData } from "../src/crypto.ts";
@@ -232,6 +233,40 @@ test("T342: the post-tool wrapper skips steady state without node; markers bump 
   writeHud(n);
   assert.ok(!existsSync(markerFile) && !existsSync(lastFile), "an unbound session's marker and last are swept");
   assert.equal(posttoolFileCount(n.home), 0);
+});
+
+// T899: when the marker moved, the wrapper asks the daemon (sh + nc) before starting node; the daemon decides exactly as the full hook.
+test("T899: a moved post-tool marker is answered by the daemon with no node start, once per new id, and records .last", async t => {
+  const { n, sid, run, send } = await holder(t, "claude");
+  const script = resolve("skill/scripts/claude-posttool.sh");
+  const lastFile = join(n.home, "posttool", `claude-${sid}.last`), markerFile = join(n.home, "posttool", `claude-${sid}.marker`);
+  const sentinelDir = mkdtempSync(join(tmpdir(), "mbx-t899-sentinel-"));
+  t.after(() => rmSync(sentinelDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const sentinel = join(sentinelDir, "spawned"), runme = join(sentinelDir, "runme");
+  writeFileSync(runme, `#!/bin/sh\ntouch "${sentinel}"\nexit 0\n`, { mode: 0o700 });
+  assert.equal(run("prompt").status, 0); // binds the session (and writes the marker)
+  assert.equal(run("post-tool").status, 0); // full path once: records .last
+  const relay = startMcpRelay(n); t.after(() => relay.stop());
+  for (let i = 0; i < 50 && !existsSync(join(n.home, "mcp.sock")); i++) await new Promise(r => setTimeout(r, 20));
+  // async: the relay answers on this process's event loop
+  const wrap = (session: unknown = sid) => new Promise<{ status: number | null; stdout: string }>((done) => {
+    const c = spawn("/bin/sh", [script, runme], { env: { ...process.env, MBX_HOME: n.home, PATH: "/bin:/usr/bin" } });
+    let stdout = ""; c.stdout!.on("data", (d) => { stdout += d; });
+    c.on("close", (status) => done({ status, stdout }));
+    c.stdin!.end(JSON.stringify({ session_id: session, cwd: process.cwd() }));
+  });
+  send();
+  assert.notEqual(readFileSync(markerFile, "utf8"), readFileSync(lastFile, "utf8"), "new mail moved the marker");
+  const told = await wrap();
+  assert.equal(told.status, 0); assert.match(told.stdout, /"hookEventName":"PostToolUse".*1 unread/);
+  assert.ok(!existsSync(sentinel), "the daemon answered: the node hook was never started");
+  assert.equal(readFileSync(lastFile, "utf8"), readFileSync(markerFile, "utf8"), "the daemon records the marker it processed");
+  assert.equal((await wrap()).stdout, "", "steady again");
+  assert.equal(run("post-tool").stdout, "", "and the full hook agrees the id was told");
+  // A session the daemon cannot vouch for falls through to the full hook (the sentinel here).
+  writeFileSync(join(n.home, "posttool", "claude-other-session.marker"), "1"); writeFileSync(join(n.home, "posttool", "claude-other-session.last"), "0");
+  await wrap("other-session");
+  assert.ok(existsSync(sentinel), "unbound: full falls through to the node hook");
 });
 
 // Review medium 2: every other way a mailbox gains unread mail must also bump the marker.
