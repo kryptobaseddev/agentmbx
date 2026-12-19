@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MbxNode } from "../src/node.ts";
@@ -47,4 +47,19 @@ test("status --schema mbx.status/v2 for an unknown session is unbound, not an er
   assert.equal(j.schema, "mbx.status/v2");
   assert.deepEqual(j.identity, { name: null, role: null, state: "unbound" });
   assert.equal(j.inbox.unread, 0, "unbound never surfaces another identity's counts");
+});
+
+test("T893: status v2 cloud.account is the enrolled host id, null before enrolment", (t) => {
+  const h = home(), n = new MbxNode(h, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(h, { recursive: true, force: true }); });
+  const read = () => {
+    const r = statusJson(h, ["--cli", "kimi", "--session", "none", "--schema", "mbx.status/v2"]);
+    assert.equal(r.status, 0, r.stderr);
+    return (JSON.parse(r.stdout) as { cloud: { account: string | null } }).cloud.account;
+  };
+  assert.equal(read(), null);
+  writeFileSync(join(h, "cloud-enrolment.json"), JSON.stringify({ host_id: "hst_01TEST", client_id: "mbx_client1",
+    token_endpoint: "https://accounts.example/api/auth/token", jwks_uri: "https://accounts.example/api/auth/jwks",
+    resources: { api: "https://accounts.example/", relay: "https://relay.example/" } }));
+  assert.equal(read(), "hst_01TEST");
 });

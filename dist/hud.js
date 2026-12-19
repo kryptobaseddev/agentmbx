@@ -17,6 +17,7 @@ import { sweepPostToolMarkers } from "./posttool.js";
 import { procStart } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { version } from "./version.js";
+import { readCloudEnrolment } from "./cloud-key.js";
 export const HUD_SCHEMA = "mbx.status/v1";
 export const HUD_ALIVE_MAX_MS = 10_000;
 export const hudDir = (home) => join(home, "hud");
@@ -257,6 +258,15 @@ const WAKE_PATH = {
  * --schema mbx.status/v2` (T406); `sessionId` may be null for pid-resolved CLI calls, which skip the
  * lease/session-row lookups that need a session id.
  */
+/** T893: the account link is this host's cloud enrolment (`agentmbx login`, or `cleo login` via --from-cleo): its host id, else null. */
+function cloudAccount(home) {
+    try {
+        return readCloudEnrolment(home)?.host_id ?? null;
+    }
+    catch {
+        return null;
+    }
+}
 export function hudStatusV2(node, o, cached) {
     const v1 = cached?.v1 ?? hudStatus(node, { agent: o.agent, state: o.state, resolvedBy: o.resolvedBy, candidates: o.candidates, lostTo: o.lostTo });
     const name = o.agent;
@@ -305,9 +315,9 @@ export function hudStatusV2(node, o, cached) {
             ? {
                 relay: { url: relayUrl, state: relay?.state ?? "unreachable", last_ack: relay?.at ?? null },
                 key_ad_expiry: relay?.enc_ad_exp ?? null,
-                account: null, // no daemon-side account link until the cloud sync client (T402)
+                account: cloudAccount(node.home),
             }
-            : { relay: { url: null, state: "unset", last_ack: null }, key_ad_expiry: null, account: null },
+            : { relay: { url: null, state: "unset", last_ack: null }, key_ad_expiry: null, account: cloudAccount(node.home) },
         devices: node.peers().filter((p) => p.state === "approved").map((p) => ({
             host: p.host,
             address: p.addr,
