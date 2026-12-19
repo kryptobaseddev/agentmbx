@@ -3915,6 +3915,14 @@
    "tests": [
     "lead-succession.test.ts"
    ]
+  },
+  "module:src/prompt-hook-worker.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T896: worker thread the hook supervisor runs the Claude prompt fast path on (one node start per prompt; the supervisor keeps the deadline).",
+   "tests": [
+    "prompt-hook.test.ts"
+   ]
   }
  },
  "gaps": [

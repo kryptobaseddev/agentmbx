@@ -139,12 +139,15 @@ test("T493 AC2: a message that reached the lead personally and through the proje
   const lead = await w.connect(w.projA, { MBX_AGENT: "agentmbx-lead" });
   const before = json(await call(lead, "mbx_inbox"));
   assert.deepEqual([(before.messages as Row[]).length, before.project_inboxes[0].unread], [1, 1]);
-  await call(lead, "mbx_ack", { ids: [both] });
+  const first = textOf(await call(lead, "mbx_ack", { ids: [both] }));
+  // T897: the ack names the copy it drained and the office copy it left, with the exact call that drains it
+  assert.match(first, /\(your own copy\); still unacked: project agentmbx's copy \(ack again with project="agentmbx"\)/);
   let after = json(await call(lead, "mbx_inbox"));
   assert.deepEqual([(after.messages as Row[]).length, after.project_inboxes[0].unread], [0, 1], "the personal copy first; the project copy is not drained by accident");
   await call(lead, "mbx_ack", { ids: [both] });
   assert.equal(json(await call(lead, "mbx_inbox")).project_inboxes[0].unread, 1, "a repeat still leaves the project copy");
-  await call(lead, "mbx_ack", { ids: [both], project: "agentmbx" });
+  const last = textOf(await call(lead, "mbx_ack", { ids: [both], project: "agentmbx" }));
+  assert.match(last, /\(project agentmbx's copy\)/); assert.doesNotMatch(last, /still unacked/);
   after = json(await call(lead, "mbx_inbox"));
   assert.equal(after.project_inboxes[0].unread, 0);
   assert.ok(await refused(lead, "mbx_ack", { ids: [both], project: "no-such-project" }), "an unknown or unled project is refused");

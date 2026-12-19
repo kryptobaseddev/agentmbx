@@ -1314,6 +1314,20 @@ export class MbxNode {
     });
   }
 
+  /** T897: each copy of a message this agent can acknowledge (its own, linked names, project offices it reads), with its state and the
+   *  office's project label, so an ack can say which mailbox it drained and which copy is still unacked. Never acks anything itself. */
+  ackCopies(id: string, agent: string): { mailbox: string; project?: string; state: string }[] {
+    const m = this.message(id, agent);
+    if (!m) return [];
+    const names = [...new Set([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)])];
+    return names.flatMap((name) => {
+      const row = this.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(m.id, name) as { state: string } | undefined;
+      if (!row) return [];
+      const office = projectMailboxBySlot(this.store, name);
+      return [{ mailbox: name, ...(office ? { project: projectLabel(office) } : {}), state: row.state }];
+    });
+  }
+
   /** Unread mail whose owner policy was cut to ask by relay depth (T104): it wakes no one, so say so instead of failing silently. */
   depthSuppressed(agent: string): { id: string; from: string; hop: number }[] {
     return this.inbox(agent).flatMap((m) => {
