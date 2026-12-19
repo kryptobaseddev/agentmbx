@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.83
+
+- **The daemon answers the Claude prompt hook (T898).** Every prompt used to start node for the `UserPromptSubmit` hook. The launcher now asks the running daemon over `mcp.sock` (`MBXHOOK1`), with `sh` and `nc` only, and prints the answer. The daemon runs the same read-only fast path with bounded store waits.
+  - When the daemon answers `full`, is not running, or does not answer within 2 s, the node hook runs with the same input.
+  - On a bound session with nothing new, the median answer took 22 ms through the daemon and 228 ms through the node hook, in `test/prompt-hook.test.ts`, with the node hook run from source.
+  - `MBX_HOOK_RELAY=0` turns it off. `agentmbx setup` rewrites the launcher.
+
 ## 0.5.82
 
 - **Task refs carry their project (T894).** Mail between projects used to carry bare task numbers, so a reader could bind another project's `T####` to its own. Each envelope now also signs `meta.task_scopes`; `meta.task_refs` is unchanged.

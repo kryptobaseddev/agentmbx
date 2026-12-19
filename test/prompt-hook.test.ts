@@ -8,6 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { sendLeased } from "./helpers/leased-send.ts";
+import { promptHookAnswer, startMcpRelay } from "../src/mcp-relay.ts";
+import { launcherScript } from "../src/launcher.ts";
 import { MbxNode } from "../src/node.ts";
 import { Store, SCHEMA_VERSION, defaultBusyTimeoutMs } from "../src/store.ts";
 import { identityControlKey } from "../src/identity-control.ts";
@@ -100,6 +102,48 @@ test("prompt hook: told once, not again, and told again for new mail (no loss, n
   const again = run(); assert.equal(again.status, 0); assert.equal(again.stdout, "", "the same unread id is named once per session");
   send(); assert.match(run().stdout, /2 unread/, "a new id is named");
   assert.equal(n.newCount(agent), 2);
+});
+
+test("T898: the daemon answers the Claude prompt hook as the node hook does, and says full when it cannot", async t => {
+  const { run, send, home, sid, n } = await session(t);
+  assert.equal(run().status, 0); // the one-time entry through the full hook binds the session
+  send();
+  const line = (input: object, ppid = process.pid) => `MBXHOOK1 ${ppid} ${Buffer.from(JSON.stringify(input)).toString("base64")}`;
+  const ans = promptHookAnswer(home, line({ session_id: sid, cwd: process.cwd(), prompt: "hello" }));
+  assert.match(ans, /^ok \S+\n$/);
+  const out = Buffer.from(ans.slice(3).trim(), "base64").toString("utf8");
+  assert.match(out, /"hookEventName":"UserPromptSubmit"/); assert.match(out, /1 unread/);
+  assert.equal(promptHookAnswer(home, line({ session_id: sid, prompt: "again" })), "ok\n", "told once");
+  assert.equal(run().stdout, "", "the node hook agrees it was told");
+  assert.equal(promptHookAnswer(home, line({ session_id: sid }, 999_999)), "full\n", "another parent is not this session");
+  assert.equal(promptHookAnswer(home, line({ session_id: "never-bound" })), "full\n");
+  // End to end: the real launcher (sh + nc) asks this home's relay socket; no node starts for an answered prompt.
+  const relay = startMcpRelay(n); t.after(() => relay.stop());
+  for (let i = 0; i < 50 && !existsSync(join(home, "mcp.sock")); i++) await new Promise(r => setTimeout(r, 20));
+  const sh = join(home, "launcher.sh");
+  writeFileSync(sh, launcherScript({ node: "/nonexistent/node", entry: "/nonexistent/agentmbx.js" }, "darwin"));
+  // async: the relay answers on this process's event loop, which a spawnSync would block
+  const viaShell = (input: object) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+    const c = spawn("sh", [sh, "hook", "prompt", "--cli", "claude"], { env: { ...process.env, MBX_HOME: home } });
+    let stdout = "", stderr = "";
+    c.stdout!.on("data", (d) => { stdout += d; }); c.stderr!.on("data", (d) => { stderr += d; });
+    c.on("close", (status) => done({ status, stdout, stderr }));
+    c.stdin!.end(JSON.stringify(input));
+  });
+  send();
+  const shown = await viaShell({ session_id: sid, prompt: "hi" });
+  assert.equal(shown.status, 0, shown.stderr); assert.match(shown.stdout, /2 unread/, "answered by the daemon, with no node to fall back to");
+  assert.equal((await viaShell({ session_id: sid, prompt: "hi" })).stdout, "", "told once through the shell path too");
+  // Evidence, not a gate (machine-dependent): an answered prompt through the daemon vs the node hook, same session, nothing new.
+  const timed = async (f: () => unknown) => { const t0 = performance.now(); await f(); return performance.now() - t0; };
+  const shellMs: number[] = [], nodeMs: number[] = [];
+  for (let i = 0; i < 5; i++) { shellMs.push(await timed(() => viaShell({ session_id: sid, prompt: "t" }))); nodeMs.push(await timed(() => run())); }
+  const med = (xs: number[]) => xs.sort((a, b) => a - b)[2].toFixed(0);
+  t.diagnostic(`T898 prompt hook, nothing new: daemon via sh+nc median ${med(shellMs)} ms; node hook median ${med(nodeMs)} ms`);
+  const fallback = await viaShell({ session_id: "never-bound" });
+  assert.equal(fallback.status, 127, "full falls through to the node hook (absent here), proving the same input is handed on");
+  for (const bad of ["MBXHOOK1 abc eyJ9", "MBXHOOK1 123", "MBXHOOK1 123 !!!", `MBXHOOK1 123 ${Buffer.from("[1]").toString("base64")}`, "MBXHOOK1 1 2 3"])
+    assert.equal(promptHookAnswer(home, bad), "full\n", bad);
 });
 
 test("prompt hook with the store write-locked: exit 0 with the notice, fast, and no repeat afterwards", async t => {

@@ -65,6 +65,24 @@ if [ "$1" = "mcp" ] && [ $# -eq 1 ] && [ "\${MBX_MCP_RELAY:-${relayDefault}}" = 
     fi
   done
 fi
+# T898: the Claude prompt hook asks the daemon first (sh and nc, no node start). "full", no daemon or no answer within 2 s runs the
+# node hook below with the same input. The heredoc expands $_hj once; its text is never re-scanned, so the input cannot run commands.
+if [ "$1" = hook ] && [ "$2" = prompt ] && [ "$3" = --cli ] && [ "$4" = claude ] && [ $# -eq 4 ] && [ "\${MBX_HOOK_RELAY:-${relayDefault}}" = 1 ] \\
+  && [ "\${MBX_HOOK_FASTPATH:-1}" != 0 ] && command -v nc >/dev/null 2>&1; then
+  _c="\${MBX_HOME:-$HOME/.local/share/agentmbx}/mcp.sock"
+  if [ -S "$_c" ]; then
+    _hj="$(cat)"
+    _r="$(printf 'MBXHOOK1 %s %s\\n' "$PPID" "$(printf '%s' "$_hj" | base64 | tr -d '\\n')" | nc -w 2 -U "$_c" 2>/dev/null)"
+    case "$_r" in
+      ok) exit 0 ;;
+      "ok "*) printf '%s' "\${_r#ok }" | base64 -d 2>/dev/null; exit 0 ;;
+    esac
+  fi
+fi
+if [ -n "\${_hj+x}" ] && [ -n "$AGENTMBX_SEA" ] && [ -x "$AGENTMBX_SEA" ]; then exec "$AGENTMBX_SEA" "$@" <<AGENTMBX_JSON_END
+$_hj
+AGENTMBX_JSON_END
+fi
 if [ -n "$AGENTMBX_SEA" ] && [ -x "$AGENTMBX_SEA" ]; then exec "$AGENTMBX_SEA" "$@"; fi
 node="$AGENTMBX_NODE"
 if [ ! -x "$node" ]; then
@@ -87,6 +105,10 @@ if [ -z "$node" ] || [ ! -f "$entry" ]; then
 fi
 # T838: an MCP server runs once per agent session, so its young generation is kept small (about 20% less memory each).
 if [ "$1" = "mcp" ]; then exec "$node" --max-semi-space-size=1 "$entry" "$@"; fi
+if [ -n "\${_hj+x}" ]; then exec "$node" "$entry" "$@" <<AGENTMBX_JSON_END
+$_hj
+AGENTMBX_JSON_END
+fi
 exec "$node" "$entry" "$@"
 `;
 }
