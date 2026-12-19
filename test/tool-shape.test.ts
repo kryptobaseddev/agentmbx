@@ -118,3 +118,15 @@ test("the descriptions state the 4000-character handoff limit and the reply shap
   assert.match(String(props("mbx_send").id.description), /alias of reply_to/);
   for (const name of ["mbx_send", "mbx_handoff", "mbx_identity"]) assert.match(desc(name), /Next: /);
 });
+
+test("T895: the tools/list catalog stays under 25 KB with every tool, and carries no per-tool $schema or default execution block", async (t) => {
+  const { client } = await mcp(t);
+  const tools = (await client.listTools()).tools;
+  assert.ok(tools.length >= 19, `every tool is still listed (${tools.length})`);
+  const bytes = Buffer.byteLength(JSON.stringify(tools));
+  assert.ok(bytes < 25_000, `tools/list is ${bytes} bytes; the budget is 25000`);
+  for (const x of tools) {
+    assert.equal((x.inputSchema as Record<string, unknown>).$schema, undefined, `${x.name} has no $schema`);
+    assert.equal((x as { execution?: unknown }).execution, undefined, `${x.name} has no default execution block`);
+  }
+});

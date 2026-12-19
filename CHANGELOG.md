@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.81
+
+- **Smaller MCP tool catalog (T895).** Every agent session loads `tools/list` into its context. It drops from 28,510 to about 23,600 bytes with all 19 tools kept. Each tool no longer repeats the JSON Schema dialect or the default `execution` block, and the nine longest descriptions are shorter with the same rules. `test/tool-shape.test.ts` now fails if the catalog reaches 25 KB.
+- **Lead office rules (T892, council run 850d1128).** These are the three rules merged in #487:
+  - An expired lead designation is a lapse, not a vacancy. A live holder keeps the office; otherwise the owner is asked in every mode, and no other agent is appointed silently.
+  - Owner lead records get a reminder 7 days and 48 hours before they lapse, on the desktop and as an alert to the lead.
+  - An idle lead whose office mail sits unread past the reassign rung is a duty breach: the lead is alerted and the owner asked.
+
 ## 0.5.80
 
 - T893: `agentmbx status --schema mbx.status/v2` reports `cloud.account` as the enrolled host id once `cloud-enrolment.json` exists. Before this it was always null, so `cleo cloud status` kept warning W_AGENTMBX_NOT_LINKED on hosts that `cleo login` had already linked.
