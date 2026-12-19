@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.80
+
+- T893: `agentmbx status --schema mbx.status/v2` reports `cloud.account` as the enrolled host id once `cloud-enrolment.json` exists. Before this it was always null, so `cleo cloud status` kept warning W_AGENTMBX_NOT_LINKED on hosts that `cleo login` had already linked.
+
 ## 0.5.79 (2026-12-18)
 
 - **MCP relay works under the installed daemon (T890).** In 0.5.77 and 0.5.78 no session on an installed Mac was relayed: every one fell back to its own node process. The launchd daemon's PATH has no /usr/sbin, where macOS keeps lsof, so the daemon's check of who is connecting could not run and refused every shim. lsof now runs by absolute path in the relay check, in the MCP lifecycle's socket check and in doctor. The relay test now runs the daemon side with a launchd-style PATH.
