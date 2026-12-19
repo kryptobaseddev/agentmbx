@@ -42,6 +42,14 @@ declare const detachedReloadSchema: z.ZodObject<{
 }, z.core.$strip>;
 type DetachedReload = z.infer<typeof detachedReloadSchema>;
 /** Reload metadata carries detached names only, never lease tokens, keys or grants. */
+/**
+ * T895: every session pays for the tool catalog in context tokens. Drop what a client never needs from tools/list: the
+ * per-tool JSON Schema dialect ($schema) and execution {taskSupport: "forbidden"}, the spec default when absent. Applied in
+ * the startup request-handler wrapper, so the first catalog and every reload's catalog are identical.
+ */
+export declare function compactToolList<T extends {
+    tools?: Record<string, unknown>[];
+}>(res: T): T;
 export declare function detachedReloadState(env: NodeJS.ProcessEnv): DetachedReload | undefined;
 /** A failed replacement must not loop on the same build; a later deployment may be tried again. */
 export declare function canReloadBuild(env: NodeJS.ProcessEnv, disk: string, loaded?: string): boolean;
