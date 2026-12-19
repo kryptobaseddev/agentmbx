@@ -328,7 +328,7 @@ export function buildStatelessEnvelope(host: string, i: BuildEnvelopeInput): Env
   const at = i.ts === undefined ? new Date() : new Date(i.ts);
   if (!Number.isFinite(at.getTime())) throw new Error("bad ts");
   const id = i.id ?? newEnvelopeId(at.getTime());
-  const meta: Meta = { ...parseMeta(i.body), sender_verification: sv,
+  const meta: Meta = { ...parseMeta(i.body, { project: i.project_key ?? i.project }), sender_verification: sv,
     ...(i.origin === "external" ? { origin: "external" as const, external_since: at.toISOString(), external_source: "declared" as const } : {}),
     ...(i.hop ? { hop: i.hop } : {}), ...(i.project ? { project: i.project.slice(0, 300) } : {}), ...(i.project_key ? { project_key: i.project_key.slice(0, 300) } : {}),
     ...(i.on_behalf_of ? { on_behalf_of: i.on_behalf_of.trim().toLowerCase() } : {}) };

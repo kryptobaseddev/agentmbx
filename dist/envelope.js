@@ -84,14 +84,43 @@ export const EXTERNAL_TAINT_MS = 3_600_000;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 /** The wire envelope version this build signs and accepts (`v` of every envelope). */
 export const ENVELOPE_VERSION = 3;
-export function parseMeta(body) {
+/** T894: the short project name of a project path or git origin key (`/x/agentmbx`, `github.com/o/agentmbx.git` → agentmbx). */
+export function projectSlug(project) {
+    const last = project?.replace(/\.git$/i, "").split(/[\\/:]/).filter(Boolean).pop()?.toLowerCase();
+    return last && TASK_PROJECT.test(last) ? last : undefined;
+}
+const TASK_PROJECT = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+const TASK_SCOPES_MAX = 100;
+/** T894: scope every task ref in a body. `project:T####` is qualified; `<known project> T####` is named; any other T#### is the sender's. */
+export function taskScopes(body, ctx = {}) {
+    const sender = projectSlug(ctx.project), known = new Set((ctx.known ?? []).map((k) => k.toLowerCase()));
+    const out = [], seen = new Set();
+    for (const m of body.matchAll(/\b(T\d{2,6})\b/g)) {
+        const before = body.slice(Math.max(0, m.index - 64), m.index);
+        const q = /(?:^|[^\w./-])([a-z0-9][a-z0-9._-]{0,62}):$/i.exec(before)?.[1]?.toLowerCase();
+        const n = q ? undefined : /(?:^|[^\w./-])([a-z0-9][a-z0-9._-]{0,62})\s+$/i.exec(before)?.[1]?.toLowerCase();
+        const scope = q ? { ref: m[1], project: q, via: "qualified" } : n && known.has(n) ? { ref: m[1], project: n, via: "named" }
+            : { ref: m[1], ...(sender ? { project: sender } : {}), via: "sender" };
+        const key = `${scope.project ?? ""}:${scope.ref}`;
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(scope);
+        if (out.length >= TASK_SCOPES_MAX)
+            break;
+    }
+    return out;
+}
+export function parseMeta(body, ctx = {}) {
     const uniq = (xs) => [...new Set(xs)];
     const all = (re) => uniq([...body.matchAll(re)].map((m) => m[1]));
+    const task_refs = all(/\b(T\d{2,6})\b/g);
     return {
         mentions: all(/(?:^|[\s(])@([a-z0-9][a-z0-9-]{1,39}(?:@[a-z0-9-]+)?)/gi).map((s) => s.toLowerCase()),
         directives: all(/(?:^|\s)\/(claim|done|blocked|approve|decision|checkin)\b/g),
         tags: all(/(?:^|\s)#([a-z][\w-]{1,40})/gi).map((s) => s.toLowerCase()),
-        task_refs: all(/\b(T\d{2,6})\b/g),
+        task_refs,
+        ...(task_refs.length ? { task_scopes: taskScopes(body, ctx) } : {}),
     };
 }
 /** T582: the signed label is a mailbox name. An address, a blank, or anything else is refused. */
@@ -117,7 +146,7 @@ export function buildEnvelope(d, now = new Date()) {
     return {
         v: ENVELOPE_VERSION, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
         kind: d.kind ?? "message", subject: fitSubject(d.subject).subject, body: d.body, needs_reply: d.needs_reply ?? false,
-        refs: d.refs ?? [], meta: { ...parseMeta(d.body), ...(d.unverifiedSender ? { sender_verification: "unverified" } : {}), ...(d.origin === "external" ? { origin: "external", external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" : "declared" } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
+        refs: d.refs ?? [], meta: { ...parseMeta(d.body, { project: d.project_key ?? d.project, known: d.known_projects }), ...(d.unverifiedSender ? { sender_verification: "unverified" } : {}), ...(d.origin === "external" ? { origin: "external", external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" : "declared" } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
         authority: null, enc: null, ...(d.metadata !== undefined ? { metadata: structuredClone(d.metadata) } : {}),
     };
 }
@@ -245,6 +274,12 @@ export function checkShape(x) {
         if (!Array.isArray(m[field]) || m[field].some(value => typeof value !== "string"))
             return `bad meta.${field}`;
     }
+    if (m.task_scopes !== undefined && (!Array.isArray(m.task_scopes) || m.task_scopes.length > TASK_SCOPES_MAX || m.task_scopes.some((t) => {
+        const x = t;
+        return !x || typeof x !== "object" || typeof x.ref !== "string" || !/^T\d{2,6}$/.test(x.ref) || !["qualified", "named", "sender"].includes(x.via)
+            || (x.project !== undefined && (typeof x.project !== "string" || !TASK_PROJECT.test(x.project)));
+    })))
+        return "bad meta.task_scopes";
     if (m?.sender_verification !== undefined && !SENDER_VERIFICATIONS.includes(m.sender_verification))
         return "bad sender verification";
     if (m?.hop !== undefined && !(Number.isInteger(m.hop) && m.hop >= 0 && m.hop <= MAX_RELAY_DEPTH))
