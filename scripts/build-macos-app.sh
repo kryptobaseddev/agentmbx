@@ -66,9 +66,10 @@ if [[ -n "$IDENTITY" ]]; then
   # keep the identifier fixed so every release signed with the same certificate is trusted without a dialog
   if [[ -n "$REUSE" ]]; then
     # the reused helper must carry this release's certificate and identifier, or it is built and signed fresh
-    want="$(codesign -d -r- "$APP/Contents/MacOS/agentmbx-daemon" 2>&1 | sed -n 's/^designated => .*\(certificate root = H"[0-9a-f]*"\).*/\1/p')"
-    have="$(codesign -d -r- "$REUSE" 2>&1 | sed -n 's/^designated => //p')"
-    if [[ -n "$want" && "$have" == "identifier \"com.agentmbx.auth\" and $want" ]] && codesign --verify --strict "$REUSE"; then
+    # an unsigned or unreadable previous helper makes codesign fail: that means "build fresh", never abort (set -e)
+    want="$(codesign -d -r- "$APP/Contents/MacOS/agentmbx-daemon" 2>&1 | sed -n 's/^designated => .*\(certificate root = H"[0-9a-f]*"\).*/\1/p' || true)"
+    have="$(codesign -d -r- "$REUSE" 2>&1 | sed -n 's/^designated => //p' || true)"
+    if [[ -n "$want" && "$have" == "identifier \"com.agentmbx.auth\" and $want" ]] && codesign --verify --strict "$REUSE" 2>/dev/null; then
       cp -p "$REUSE" "$APP/Contents/MacOS/agentmbx-auth"
       echo "reused the previous release's signed agentmbx-auth (same source and certificate)"
     else
