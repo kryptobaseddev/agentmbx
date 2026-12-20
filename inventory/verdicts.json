@@ -85,8 +85,10 @@
   "cli:discover": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1216-1228 browses mDNS for 3 s and labels each host paired/pending/KEY MISMATCH against pinned keys; only LAN discovery view. No test runs it.",
-   "tests": []
+   "reason": "src/cli.ts discover labels a paired host by its pinned fingerprint. The CLI test uses real DNS-SD packets over private loopback UDP. LAN multicast reachability remains environment-dependent.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:doctor": {
    "verdict": "keep",
@@ -278,8 +280,10 @@
   "cli:join": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1205-1215 resolveJoinAddr (mDNS or host:port) + pairJoin with the token from 'pair'. pair.test.ts tests the join protocol in-process; no test runs the CLI.",
-   "tests": []
+   "reason": "src/cli.ts join consumes the advertised address and single-use token printed by pair. The other host confirms the new peer using its own CLI.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:lead context": {
    "verdict": "keep",
@@ -531,32 +535,42 @@
   "cli:pair": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1188-1204: no address -> pairToken (cli.ts:1491-1510, one-time token); --compare -> pairWith code compare. lan.test.ts calls pairWith in-process; no CLI test.",
-   "tests": []
+   "reason": "src/cli.ts pairToken offers a one-time join command. The separate --compare flow requires both sides to approve a matching code. The CLI test exercises both.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:pair approve": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1189-1193 node.approvePeer after the manual code compare; needed by the --compare flow only. No CLI test.",
-   "tests": []
+   "reason": "src/cli.ts approvePeer checks the compared code on each host. The second host remains pending after approval on the first.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:peers": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1186 lists peers with state, address, key and owner fingerprints. No test runs it.",
-   "tests": []
+   "reason": "src/cli.ts peers displays state, address, key and owner for each host, with a comparison code while pending. The CLI test checks both sides across process restarts.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:peers addr": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1173-1179 healPeerAddr with key check; manual override of the daemon's automatic healing (healStuckPeers, cli.ts:1357). peer-addr-heal.test.ts tests the function only.",
-   "tests": []
+   "reason": "src/cli.ts healPeerAddr verifies a new endpoint against the paired host. The CLI test moves to a second listener with the same identity and checks the saved address.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:peers remove": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1180-1185 notifyUnpair + removePeer. key-rotation.test.ts calls both functions; no CLI test.",
-   "tests": []
+   "reason": "src/cli.ts notifyUnpair and removePeer remove the pairing on both reachable hosts. The CLI test verifies both peer lists are empty.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:policy inbox-read": {
    "verdict": "keep",
@@ -927,7 +941,8 @@
    "reason": "Code-compare (v2 commit/reveal) pairing step called by pairWith (src/http.ts:307, 496).",
    "tests": [
     "pair.test.ts",
-    "limits-fuzz.test.ts"
+    "limits-fuzz.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-http:/v1/pair/hello": {
@@ -936,7 +951,8 @@
    "reason": "Token pairing hello nonce (src/http.ts:483) called by pairJoin (http.ts:331); distinct from the code-compare /v1/pair flow.",
    "tests": [
     "pair.test.ts",
-    "limits-fuzz.test.ts"
+    "limits-fuzz.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-http:/v1/pair/join": {
@@ -945,7 +961,8 @@
    "reason": "Token pairing join with HMAC transcript (handleJoin, src/http.ts:480) called by pairJoin (http.ts:341).",
    "tests": [
     "pair.test.ts",
-    "limits-fuzz.test.ts"
+    "limits-fuzz.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-http:/v1/policies": {
@@ -1003,7 +1020,8 @@
     "doctor-daemon.test.ts",
     "claude-mod.test.ts",
     "opencode-sidebar.test.ts",
-    "limits-fuzz.test.ts"
+    "limits-fuzz.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-http:/v1/unpair": {
@@ -1011,7 +1029,8 @@
    "review": "source-reviewed",
    "reason": "Peer-removal notice (src/http.ts:534) sent by notifyUnpair (http.ts:697) from `agentmbx peers remove` (src/cli.ts:1182). Heuristic missed its test.",
    "tests": [
-    "key-rotation.test.ts"
+    "key-rotation.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-job:beacon@10s": {
@@ -1713,6 +1732,7 @@
     "load-resilience.test.ts",
     "login.test.ts",
     "owner.test.ts",
+    "pair-cli.test.ts",
     "project-mailbox.test.ts",
     "prompt-hook.test.ts",
     "setup.test.ts",
@@ -1928,6 +1948,7 @@
    "review": "source-reviewed",
    "reason": "mDNS/DNS-SD advertise and browse for LAN peers; imported by cli.ts. It depends on http.ts only for announcedIPv4.",
    "tests": [
+    "pair-cli.test.ts",
     "pair.test.ts"
    ]
   },
@@ -2104,8 +2125,8 @@
   },
   "module:src/http.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Host-to-host HTTP server and client: pairing, signed hops, outbox and receipt flush, presence, directory and policy push/pull; imported by cli.ts, doctor.ts and discovery.ts. healPeersViaDiscovery is only an alias of healStuckPeers.",
+   "review": "source-reviewed",
+   "reason": "Keep one host transport. src/http.ts:118–261 handles presence and changing peer addresses, with healPeersViaDiscovery retained as a compatibility alias. Lines 287–375 handle pairing and 379–584 separate local session status and OpenCode queues from peer mail. Lines 600–669 keep outbox retries and advisory receipts distinct, 719–863 refresh agent and project directories, and 889–951 let offline peers catch up on signed policies.",
    "tests": [
     "agents-directory.test.ts",
     "delivery-receipts.test.ts",
@@ -2124,6 +2145,7 @@
     "opencode-poll-liveness.test.ts",
     "opencode-post-turn.test.ts",
     "opencode-wake-receipt.test.ts",
+    "pair-cli.test.ts",
     "pair.test.ts",
     "peer-addr-heal.test.ts",
     "peer-directory-roster.test.ts",
@@ -3962,10 +3984,6 @@
  },
  "gaps": [
   {
-   "id": "cli-pairing-two-hosts",
-   "detail": "pair, join, pair approve, peers, peers addr, peers remove and discover have no CLI test. Pairing two machines through the commands is unproven; only the protocol functions run in-process (pair.test.ts pairJoin, lan.test.ts pairWith, peer-addr-heal.test.ts, key-rotation.test.ts notifyUnpair)."
-  },
-  {
    "id": "cross-device-send-two-daemons",
    "detail": "No test sends with 'agentmbx send --to name@otherhost' and proves arrival on a second host. Cross-host delivery (lan.test.ts, project-mailbox-paired.test.ts, remote-receipts.test.ts) uses in-process nodes with startServer+flushOutbox, never two 'agentmbx daemon' processes running their 2 s tick."
   },
@@ -4011,7 +4029,7 @@
   },
   {
    "id": "untested-read-views",
-   "detail": "agents, audit, fleet, discover, notify-test, wake mute and wake unmute have no test that runs the command."
+   "detail": "agents, audit, fleet, notify-test, wake mute and wake unmute have no test that runs the command."
   },
   {
    "id": "owner-clear-inert",

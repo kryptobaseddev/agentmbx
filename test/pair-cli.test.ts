@@ -1,0 +1,69 @@
+// T849: exercise the public commands in fresh processes against two independent, disposable hosts.
+import assert from "node:assert/strict";
+import { execFile, fork } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+const bin = join(import.meta.dirname, "../bin/agentmbx.js");
+type Endpoint = { addr: string; next: string; fp: string; dnsPort: number };
+
+async function host(t: TestContext, name: string) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-pair-cli-"));
+  const env = { HOME: home, MBX_HOME: join(home, "mail"), AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" };
+  const child = fork(join(import.meta.dirname, "fixtures/pair-host.ts"), [name], { cwd: home, env, execArgv: [] });
+  const exited = new Promise<void>(resolve => {
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  t.after(async () => {
+    if (child.connected) child.disconnect();
+    await exited;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const endpoint = await new Promise<Endpoint>((resolve, reject) => {
+    child.once("message", resolve);
+    child.once("error", reject);
+    child.once("exit", code => reject(new Error(`${name} exited during startup (${code})`)));
+  });
+  async function command(args: string[], dnsPort?: number) {
+    if (args[0] === "discover") assert.ok(dnsPort, "discovery requires a private UDP target");
+    const preload = dnsPort ? ["--import", new URL("./fixtures/pair-discovery.ts", import.meta.url).href] : [];
+    const { stdout, stderr } = await run(process.execPath, [...preload, bin, ...args], {
+      cwd: home, timeout: 20000, env: { ...env, MBX_ADVERTISE: endpoint.addr, TEST_DNS_PORT: String(dnsPort) },
+    }).catch(e => { throw new Error(`${args[0]} failed: ${e.stderr || e.code}`); });
+    assert.doesNotMatch(stderr, /no AgentMBX daemon answered/);
+    return stdout.trim();
+  }
+  return { ...endpoint, cli: (...args: string[]) => command(args), discover: (remote: Endpoint) => command(["discover"], remote.dnsPort) };
+}
+
+test("T849: CLI token join, discovery, address change, removal and manual approval on both hosts", async t => {
+  const a = await host(t, "alpha"), b = await host(t, "beta");
+  const joinLine = (await a.cli("pair")).split("\n").find(l => l.trim().startsWith(`agentmbx join ${a.addr} `));
+  const token = joinLine?.trim().split(" ").at(-1);
+  assert.ok(token, "pair must print a join command for the advertised address");
+  assert.match(await b.cli("join", a.addr, token), /paired with alpha/);
+  const approved = async () => {
+    assert.equal(await a.cli("peers"), `beta\tapproved\t${b.addr}\tkey ${b.fp}\towner -`);
+    assert.equal(await b.cli("peers"), `alpha\tapproved\t${a.addr}\tkey ${a.fp}\towner -`);
+  };
+  await approved();
+  assert.equal(await b.discover(a), `alpha\t${a.addr}\tkey ${a.fp}\tpaired`);
+  assert.match(await b.cli("peers", "addr", "alpha", a.next), /key verified/);
+  assert.equal(await b.cli("peers"), `alpha\tapproved\t${a.next}\tkey ${a.fp}\towner -`);
+  assert.match(await b.cli("peers", "remove", "alpha"), /it removed this host too/);
+  assert.equal(await a.cli("peers"), "");
+  assert.equal(await b.cli("peers"), "");
+
+  const code = /CODE: (\d{6})\b/.exec(await b.cli("pair", "--compare", a.addr))?.[1];
+  assert.ok(code);
+  assert.equal(await a.cli("peers"), `beta\tpending\t${b.addr}\tkey ${b.fp}\towner -\tcode ${code}`);
+  assert.match(await a.cli("pair", "approve", "beta", code), /paired with beta/);
+  assert.equal(await b.cli("peers"), `alpha\tpending\t${a.addr}\tkey ${a.fp}\towner -\tcode ${code}`);
+  assert.match(await b.cli("pair", "approve", "alpha", code), /paired with alpha/);
+  await approved();
+});
