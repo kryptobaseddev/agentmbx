@@ -324,8 +324,14 @@ export class MbxNode {
                     }
                 }
             }
-            if (sessionWakeable({ ...s, session_id: id, channel }))
-                db.prepare("UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified' AND note IN ('desktop','stalled','untaken')").run(agent);
+            if (sessionWakeable({ ...s, session_id: id, channel })) {
+                // A heartbeat proves the same target is alive. It did receive the untaken wake.
+                // Retry on a new binding, or when no wake ever reached a session.
+                const sameTarget = source?.agent === agent && source.session_key === key &&
+                    sessionWakeable({ cli: s.cli, pid: s.pid, session_id: source.session_id, channel: source.channel });
+                db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified'
+          AND (note IN ('desktop','stalled') OR (note='untaken' AND ?))`).run(agent, sameTarget ? 0 : 1);
+            }
             return agent;
         });
         // T342/T341: a claude or opencode bind can change the session→agent mapping the post-tool hook resolves,
