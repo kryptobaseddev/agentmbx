@@ -80,10 +80,11 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
     }
     return res;
   });
-  const send = (key: string) => a.send({ from: "alice", to: ["bob@beta", "cara@beta"], subject: "check", body: "same content" },
-    undefined, undefined, undefined, undefined, { key }).envelope.id;
+  const send = (key: string) => a.send({ from: "alice", to: ["bob@beta", "cara@beta"], kind: "request", subject: "check", body: "same content" },
+    undefined, undefined, undefined, undefined, { key }).envelope;
   const start = performance.now();
-  const first = send("one"), second = send("two");
+  const requests = [send("one"), send("two")];
+  const [first, second] = requests.map(e => e.id);
   assert.notEqual(first, second, "two intentional sends with identical content");
   // Only the LAN retry timer is accelerated. All v2 requests cross loopback HTTP.
   a.store.db.prepare("UPDATE outbox SET attempts=2, next_at=?").run(new Date(0).toISOString());
@@ -99,9 +100,23 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
   assert.equal((await relayPushOutbox(a, sa)).accepted, 2);
   assert.equal(core.store.lastSeq(b.key.publicKey), 2, "wire retries did not allocate new positions");
   assert.equal(relaySettle(a).settled, 0, "acceptance is not delivery");
+  const online = await open(b);
+  // Fail exactly between local delivery and the positive relay checkpoint.
+  // This connection-local trigger disappears when the temporary host closes.
+  b.store.db.exec(`CREATE TEMP TRIGGER interrupt BEFORE INSERT ON relay_position
+    WHEN NEW.received_through > 0 BEGIN SELECT RAISE(ABORT, 'interrupted checkpoint'); END`);
+  await assert.rejects(relayReceive(b, online), /interrupted checkpoint/);
+  const visible = b.inbox("bob");
+  assert.equal(visible.length, 1);
+  const delivered = requests.find(e => e.id === visible[0].id);
+  assert.ok(delivered);
+  assert.equal(core.pullItems(b.key.publicKey).items[0].item_id, delivered.id);
+  b.close(); b = host("beta");
+  assert.equal(b.receive(delivered, "alpha"), "duplicate", "late direct delivery of the same request");
+  assert.deepEqual(b.inbox("bob").map(m => m.id), [delivered.id]);
   const reconnect = performance.now();
   const sb = await open(b);
-  assert.equal(await relayReceive(b, sb), 2);
+  assert.equal(await relayReceive(b, sb), 1, "only the other request is new on replay");
   const visibleMs = elapsed(reconnect);
   assert.equal(await relayReceive(b, sb), 0);
   assert.equal(core.pullItems(b.key.publicKey).items.length, 0);
