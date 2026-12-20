@@ -10,7 +10,7 @@ import { MbxNode } from "../src/node.ts";
 import { Store, withStoreBusyTimeout } from "../src/store.ts";
 import { signedRecords } from "../src/http.ts";
 import { loadSyncSnapshot } from "../src/sync-daemon.ts";
-import { acceptSigned, activePolicies, delegationNote, dueReminders, effectivePolicy, hasClass, LEVEL_MAX_HOP,
+import { acceptSigned, activePolicies, delegationNote, dueReminders, effectivePolicy, hasClass, inboxReadGrant, LEVEL_MAX_HOP,
   makePolicy, makeRevocation, parsePolicyTtl, parseTtl, policyLine, storedPolicies, type PolicyRecord } from "../src/policy.ts";
 import { dispatchWakes, hasWakeAuthority } from "../src/wake.ts";
 import { nonExpiringYoloPolicies } from "../src/doctor.ts";
@@ -19,12 +19,12 @@ import { sendLeased } from "./helpers/leased-send.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, host = "alpha") {
   const home = mkdtempSync(join(tmpdir(), "mbx-caps-")), owner = generateKeyPair();
   writeFileSync(join(home, "owner.json"), JSON.stringify({ backend: "keychain", public_key: owner.publicKey }), { mode: 0o600 });
-  const n = new MbxNode(home, { host: "alpha" });
+  const n = new MbxNode(home, { host });
   t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
-  const make = (extra: Partial<Parameters<typeof makePolicy>[0]> = {}) => makePolicy({ level: "collaborate", agents: ["worker"], hosts: ["alpha"], ownerPub: owner.publicKey, ...extra });
+  const make = (extra: Partial<Parameters<typeof makePolicy>[0]> = {}) => makePolicy({ level: "collaborate", agents: ["worker"], hosts: [host], ownerPub: owner.publicKey, ...extra });
   const accept = (rec: PolicyRecord) => acceptSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, n.host);
   return { n, owner, make, accept };
 }
@@ -141,7 +141,7 @@ test("depth diagnostics only report a real effective downgrade; mixed grants and
   assert.equal(n.depthSuppressed("worker").length, 0, "ask already could not act before depth bookkeeping");
 });
 
-test("policy CLI: yolo accepts --ttl never (D055), refuses a finite 200h, and revoke <id> / --all end it; lower levels sign, display and renew as before", t => {
+function policyCli(t: TestContext) {
   const { n, owner } = fixture(t), helper = join(n.home, "test-auth.mjs");
   writeFileSync(helper, `#!${process.execPath}\nimport {readFileSync} from 'node:fs'; import {signData} from ${JSON.stringify(resolve("src/crypto.ts"))};
     const [cmd,file]=process.argv.slice(2); if(cmd==='pubkey') console.log(${JSON.stringify(owner.publicKey)});
@@ -158,6 +158,45 @@ test("policy CLI: yolo accepts --ttl never (D055), refuses a finite 200h, and re
     assert.notEqual(result.status, 0, `expected refusal: ${args.join(" ")}`);
     return `${result.stdout}${result.stderr}`;
   };
+  return { n, cli, refused };
+}
+
+test("T853 policy wake CLI admits a deep request from the named paired host as a wake only", t => {
+  const { n, cli } = policyCli(t);
+  const { n: peer, owner } = fixture(t, "beta");
+  cli("policy", "wake", "worker", "--from-agents", "builder", "--from-hosts", "beta", "--any-depth", "--rate", "3/10m");
+  n.addApprovedPeer({ host: peer.host, pubkey: peer.key.publicKey, owner_pubkey: owner.publicKey, addr: "unused" }, "fixture");
+
+  const draft = { from: "builder", subject: "review", body: "check the PR", kind: "request" as const, hop: 13 };
+  const remote = sendLeased(peer, { ...draft, to: ["worker@alpha"] }).envelope;
+  assert.equal(n.receive(remote, peer.host), "accepted");
+  const msg = n.message(remote.id)!;
+  const wake = n.wakeDecision(msg, "worker");
+  assert.equal(wake.via, "wake-policy", wake.reason);
+  assert.equal(wake.allowed, true);
+  assert.deepEqual(wake.rate, { used: 1, limit: 3, window_s: 600 });
+  assert.deepEqual(n.policyFor(msg, "worker").classes, []);
+
+  const local = sendLeased(n, { ...draft, to: ["worker"] }).envelope;
+  assert.equal(n.wakeDecision(n.message(local.id)!, "worker").allowed, false, "same sender name on another host");
+});
+
+test("T853 policy inbox-read CLI grants a project-scoped read without consuming the message", t => {
+  const { n, cli } = policyCli(t);
+  n.registerAgent("worker", { cli: "cli" });
+  const { id } = sendLeased(n, { from: "builder", to: ["worker"], subject: "review", body: "check the PR" }).envelope;
+  cli("policy", "inbox-read", "worker", "--mode", "full", "--project", ".");
+  assert.equal(inboxReadGrant(n.store.db, "worker", n.host, null), null, "project scope requires a matching directory");
+  const view = JSON.parse(cli("read", id, "--as", "worker", "--owner-grant"));
+  assert.equal(view.mode, "full");
+  assert.equal(view.body, "check the PR");
+  assert.equal(view.marked_read, false);
+  assert.equal(n.unreadCount("worker"), 1);
+  assert.deepEqual(activePolicies(n.store.db, "worker", n.host), []);
+});
+
+test("policy CLI: yolo accepts --ttl never (D055), refuses a finite 200h, and revoke <id> / --all end it; lower levels sign, display and renew as before", t => {
+  const { n, cli, refused } = policyCli(t);
   // D055: a non-expiring yolo signs exp null and shows as never expiring; a finite yolo above 168 h is refused
   assert.match(refused("policy", "set", "worker", "yolo", "--ttl", "200h"), /yolo policies last at most 168 h/);
   assert.match(cli("policy", "set", "worker", "yolo", "--ttl", "never"), /never expires/);
