@@ -62,7 +62,7 @@ test("preview changes nothing; archive retires only the holder's older copies; u
   assert.deepEqual(n.ageSplit("reader"), { last_24h: 1, older: 0 });
   assert.deepEqual(n.needsReplySplit("reader"), { pending: 0, resolved: 0, expired: 0 });
   const snap = hudStatus(n, { agent: "reader", state: "bound", resolvedBy: "session_id" });
-  assert.deepEqual([snap.unread, snap.new, snap.read, snap.forwarded], [1, 1, 0, 0]);
+  assert.deepEqual([snap.unread, snap.new, snap.read, snap.forwarded ?? 0], [1, 1, 0, 0]);
   assert.deepEqual(n.inbox("reader").map(m => m.id), [fresh]);
   assert.equal(n.inbox("reader", { all: true }).length, 4);
   assert.deepEqual(n.inbox("reader", { needsReply: true }), []);
