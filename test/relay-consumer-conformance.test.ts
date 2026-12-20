@@ -12,7 +12,7 @@ import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { MbxNode } from "../src/node.ts";
 import { SqliteRelayStore } from "../src/relay-store.ts";
 import { relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle } from "../src/relay-v2.ts";
-import { RelayCore, startRelayServer } from "../src/relay.ts";
+import { DEDUP_GRACE_DAYS, RelayCore, startRelayServer } from "../src/relay.ts";
 import { encodeReplayFrame, parseReplayFrame, replayMaximum, type ReplayPage } from "../src/replay.ts";
 
 function claim(node: MbxNode, name: string) {
@@ -146,11 +146,18 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
   commitCatchup(b.store, "bob", page.next_cursor, "fixture");
   b.close(); b = host("beta");
   assert.ok(commitCatchup(b.store, "bob", page.next_cursor, "fixture").noop);
-  const next = resume(b, "bob", claim(b, "bob"), 1);
+  const leases = new IdentityLeases(b.store);
+  assert.equal(leases.release("bob", token), true);
+  const successor = claim(b, "bob");
+  const next = resume(b, "bob", successor, 1);
   assert.deepEqual([...ids(JSON.parse(readFileSync(capture, "utf8"))), ...ids(next)], ordered);
   assert.deepEqual(progress(b, "bob", ordered), { uncaptured: 1, open: 2, floor: 0 });
   writeFileSync(join(dir, "next.json"), JSON.stringify(next), { flush: true });
-  commitCatchup(b.store, "bob", next.next_cursor, "fixture");
+  const commit = (held: string) => leases.withHeld("bob", held,
+    () => commitCatchup(b.store, "bob", next.next_cursor, "fixture"));
+  assert.throws(() => commit(token), { code: "IDENTITY_LEASE_LOST" });
+  assert.equal(missedCount(b.store, "bob").missed, 1);
+  assert.equal(commit(successor).noop, false);
   b.ack(ordered[1], "bob");
   const gap = progress(b, "bob", ordered);
   assert.deepEqual(gap, { uncaptured: 0, open: 1, floor: 0 });
@@ -158,6 +165,20 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
   const done = progress(b, "bob", ordered);
   assert.deepEqual(done, { uncaptured: 0, open: 0, floor: 2 });
   assert.deepEqual(progress(b, "cara", ordered), slow);
+
+  // The proposed sync client must require reconciliation at the horizon.
+  // The relay uses a strict cutoff, so its tombstone survives equality only.
+  const lookup = () => db.dedup(a.key.publicKey, first, b.key.publicKey);
+  const tombstone = lookup();
+  assert.ok(tombstone);
+  const days = core.quota.retentionDays + DEDUP_GRACE_DAYS;
+  assert.equal(days, 21);
+  const boundary = Date.parse(tombstone.accepted_at) + days * 86_400_000;
+  core.sweep(boundary);
+  assert.deepEqual(lookup(), tombstone);
+  core.sweep(boundary + 1);
+  assert.equal(lookup(), null);
+  assert.deepEqual(progress(b, "cara", ordered), slow, "relay expiry never settles work");
   console.log("T928 loopback", JSON.stringify({ visibleMs, settledMs, gap, done, slow }));
 });
 
