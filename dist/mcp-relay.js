@@ -15,7 +15,10 @@ import { runMcp } from "./mcp.js";
 import { relaySessionDir } from "./mcp-lifecycle.js";
 export { relaySessionDir };
 import { LSOF, procTable } from "./proc.js";
-import { runPromptFastPath } from "./prompt-hook.js";
+import { claudeBoundAgent, runPromptFastPath } from "./prompt-hook.js";
+import { readPostToolMarker, writePostToolLast } from "./posttool.js";
+import { activityKey } from "./identity-availability.js";
+import { policyBrief } from "./policy.js";
 import { logHookSkip } from "./hook-entry.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
@@ -53,6 +56,63 @@ export function promptHookAnswer(home, line) {
         return "ok\n";
     }
     return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
+}
+/**
+ * T899: the Claude PostToolUse hook's node path, answered by the daemon on its own store connection (no node start, no write-lock
+ * contention with the daemon). Same decision as cli.ts hook() for claude post-tool: a bound session records its activity, compares
+ * its unread ids with the last ones it was told, and names the count once per new id. `MBXPOST1 <provider pid> <base64 hook JSON>`
+ * → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, or any error: the node hook decides). Trust as for MBXHOOK1.
+ */
+export function postToolAnswer(node, line) {
+    const [magic, ppid, b64, ...rest] = line.trim().split(" ");
+    const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
+    if (magic !== "MBXPOST1" || rest.length || !(pid > 1) || !b64)
+        return "full\n";
+    let input;
+    try {
+        input = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    }
+    catch {
+        return "full\n";
+    }
+    const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
+    if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid))
+        return "full\n";
+    try {
+        const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
+        if (!agent)
+            return "full\n";
+        // Read the marker BEFORE the mailbox query (T342 review medium 1): a delivery committing after it bumps it again.
+        const marker = readPostToolMarker(node.home, "claude", sid);
+        const done = () => { if (marker !== null)
+            writePostToolLast(node.home, "claude", sid, marker); };
+        node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
+        const key = `toolseen:claude:${sid}:${agent}`;
+        const previous = new Set(JSON.parse(node.store.get(key) ?? "[]"));
+        const ids = node.store.db.prepare("SELECT msg_id FROM deliveries WHERE agent=? AND state NOT IN ('acked','read') ORDER BY msg_id").all(agent)
+            .map((r) => `${agent}:${r.msg_id}`);
+        const snapshot = JSON.stringify(ids);
+        if (snapshot !== node.store.get(key))
+            node.store.set(key, snapshot);
+        if (!ids.some((id) => !previous.has(id))) {
+            done();
+            return "ok\n";
+        }
+        const n = node.newCount(agent);
+        let out = "";
+        if (n) {
+            const brief = policyBrief(node.store.db, agent, node.host), briefKey = `policy-noticed:claude:${sid}:${agent}`;
+            const newBrief = brief && node.store.get(briefKey) !== brief;
+            out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: `[mbx] ${n} unread${newBrief ? brief : ""}` } }) + "\n";
+            if (newBrief)
+                node.store.set(briefKey, brief);
+        }
+        done();
+        return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
+    }
+    catch {
+        return "full\n";
+    }
 }
 /** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
 export function parseRelayHeader(line) {
@@ -205,6 +265,10 @@ export function startMcpRelay(node, opts = {}) {
             c.pause();
             if (buf.startsWith("MBXHOOK1 ")) {
                 c.end(promptHookAnswer(home, buf.slice(0, nl)));
+                return;
+            }
+            if (buf.startsWith("MBXPOST1 ")) {
+                c.end(postToolAnswer(node, buf.slice(0, nl)));
                 return;
             }
             let h, t;
