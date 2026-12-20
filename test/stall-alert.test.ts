@@ -74,3 +74,48 @@ test("T801 (B6): a woken work message left unread past the threshold is marked u
   n.markRead([{ id: work.id }], "alpha-worker");
   assert.equal(noteOf(work.id), null, "reading it clears untaken");
 });
+
+test("a live channel heartbeat never turns untaken work back into new mail", (t) => {
+  const { n, pending, alerts } = world(t);
+  const agent = "alpha-worker";
+  const mcp = { agent, cli: "claude", pid: process.pid, session_id: "mcp-123", session_key: "channel-a", channel: true };
+  const hook = { agent, cli: "claude", pid: process.pid, session_id: "real-thread" };
+  n.bindSession(mcp);
+  n.bindSession(hook);
+  const work = pending("request");
+  const state = (id: string) => n.store.db.prepare("SELECT state, note FROM deliveries WHERE msg_id=? AND agent=?").get(id, agent);
+  const notified = (id: string, note: string | null) => n.store.db.prepare("UPDATE deliveries SET state='notified', note=? WHERE msg_id=? AND agent=?").run(note, id, agent);
+  notified(work.id, null);
+  const later = Date.now() + UNTAKEN_AFTER_MS + 1;
+  assert.deepEqual(flagUntakenWakes(n, later), [{ agent, count: 1 }]);
+  const fresh = pending("task"), stalled = pending("request"), desktop = pending("request");
+  notified(stalled.id, "stalled");
+  notified(desktop.id, "desktop");
+  for (const bind of [mcp, hook, mcp]) {
+    n.bindSession(bind);
+    assert.deepEqual({ ...state(work.id) }, { state: "notified", note: "untaken" });
+    assert.deepEqual(flagUntakenWakes(n, later + UNTAKEN_AFTER_MS + 1), []);
+  }
+  assert.equal(alerts().length, 1);
+  for (const row of [fresh, stalled, desktop]) assert.deepEqual({ ...state(row.id) }, { state: "delivered", note: null });
+  n.markRead([{ id: work.id }], agent);
+  assert.deepEqual({ ...state(work.id) }, { state: "read", note: null });
+  assert.equal(state(fresh.id)?.state, "delivered");
+});
+
+test("untaken mail retries when the wake target changes", (t) => {
+  const { n, pending } = world(t);
+  const agent = "alpha-worker";
+  const binding = { agent, cli: "codex", pid: process.pid, session_id: "first", session_key: "key-a" };
+  n.bindSession(binding);
+  const work = pending("request");
+  const state = () => n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(work.id, agent)?.state;
+  for (const next of [{ ...binding, session_key: "key-b" }, { ...binding, session_id: "second", session_key: "key-b" }]) {
+    n.store.db.prepare("UPDATE deliveries SET state='notified', note='untaken' WHERE msg_id=? AND agent=?").run(work.id, agent);
+    n.bindSession(binding);
+    assert.equal(state(), "notified");
+    n.bindSession(next);
+    assert.equal(state(), "delivered");
+    Object.assign(binding, next);
+  }
+});
