@@ -2283,7 +2283,9 @@ async function configureMcp(server, node, startupClosed, p) {
         const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}` : "\n(nothing)"}`);
         if (!rows.length && !sections.some((s) => s.messages.length))
             return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
-        const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}:\n${rows.map(describe).join("\n")}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
+        const age = node.ageSplit(agent); // T927: the live backlog by age, when any of it is older than a day
+        const ageText = age.older ? ` (${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older)` : "";
+        const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
         return text(`${[personal, ...projectText].join("\n\n")}\n\nRead one with mbx_read {"ids": ["<id>"]}.`, { messages: rows.map(brief), ...projectOut });
     });
     server.registerTool("mbx_read", {

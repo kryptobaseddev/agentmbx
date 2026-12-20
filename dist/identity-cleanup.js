@@ -271,6 +271,7 @@ export function moveUnread(node, from, to, o) {
         }
         node.store.db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(row.msg_id, from);
         node.store.db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, from);
+        node.store.db.prepare("DELETE FROM delivery_archive WHERE msg_id=? AND agent=?").run(row.msg_id, from); // T927: the moved copy is live work for `to`
         if (o.basenameMigration)
             node.store.audit("identity.basename_migrated", { msg: row.msg_id, from, to, project: o.project,
                 authority: o.authority, lead_record: o.lead?.record, by: o.lead?.agent,

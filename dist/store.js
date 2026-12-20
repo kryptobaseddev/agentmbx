@@ -1,7 +1,7 @@
 // SQLite store (node:sqlite, WAL). One per host; every mbx process on the host opens it.
 import { DatabaseSync } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { privatePath } from "./private-files.js";
@@ -12,7 +12,15 @@ export const isImportedSource = (s) => s === "forwarded" || s === "owner-transfe
  * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
  * searchable and readable, but never wakes and is counted apart.
  */
-export const LIVE_DELIVERY_SQL = "NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+export const IMPORTED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** T927: the delivery aliased `d` was archived by its holder (delivery_archive). Archived mail is still listed with --all, searchable
+ *  and readable, but never live: no wake, no notice, no unread, needs-reply or untaken count. Its ack state is untouched. */
+export const ARCHIVED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)";
+export const LIVE_DELIVERY_SQL = `(NOT ${IMPORTED_DELIVERY_SQL} AND NOT ${ARCHIVED_DELIVERY_SQL})`;
+/** T927: a needs-reply message `m` is resolved once the reader (bound address `?`) replied later in its thread, and expired once
+ *  past its reply_by (bound now `?`): the optional UTC time a sender puts in the envelope's signed metadata. Neither is pending. */
+export const REPLY_RESOLVED_SQL = "EXISTS (SELECT 1 FROM messages r WHERE r.thread=m.thread AND r.from_addr=? AND r.ts >= m.ts AND r.id <> m.id)";
+export const REPLY_EXPIRED_SQL = "coalesce(julianday(json_extract(m.envelope,'$.metadata.reply_by')) < julianday(?), 0)";
 /** The same predicate for an UPDATE or DELETE on deliveries itself (no `d` alias). */
 export const LIVE_DELIVERY_ROW_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "deliveries.");
 /** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
@@ -56,6 +64,11 @@ CREATE TABLE IF NOT EXISTS pruned_ids (id TEXT PRIMARY KEY, pruned_at TEXT NOT N
 -- before T913 or by an older process) and counts as live work, exactly as before. Never inferred from aliases or recipients.
 CREATE TABLE IF NOT EXISTS delivery_sources (
   msg_id TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL, origin TEXT, at TEXT NOT NULL, PRIMARY KEY (msg_id, agent)) WITHOUT ROWID;
+-- T927: deliveries their holder archived (agentmbx archive --before), by batch so one undo restores exactly that batch. Additive, no
+-- version change: archiving changes no delivery state (never an ack) and deletes nothing (never retention).
+CREATE TABLE IF NOT EXISTS delivery_archive (
+  msg_id TEXT NOT NULL, agent TEXT NOT NULL, batch TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (msg_id, agent)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS delivery_archive_batch ON delivery_archive(agent, batch);
 CREATE TRIGGER IF NOT EXISTS deliveries_visibility AFTER INSERT ON deliveries BEGIN
   INSERT OR IGNORE INTO mailbox_visibility (mailbox,message_id) VALUES (new.agent,new.msg_id); END;
 CREATE TABLE IF NOT EXISTS outbox (       -- envelopes waiting to reach a paired host
@@ -591,6 +604,36 @@ export class Store {
         const row = this.db.prepare(`SELECT ds.source, ds.origin FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
       WHERE d.msg_id=? AND d.agent=?`).get(msgId, agent);
         return row ? { source: row.source ?? "unknown", origin: row.origin } : null;
+    }
+    /** T927: `agent`'s own unacked, unarchived copies of mail both sent and received before `before` (a UTC ISO time). */
+    archivable(agent, before) {
+        return { sql: `FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state <> 'acked' AND m.ts < ? AND m.received_at < ? AND NOT ${ARCHIVED_DELIVERY_SQL}`, args: [agent, before, before] };
+    }
+    /** T927: what archive would take, changing nothing: counts and up to `sample` ids, oldest first. */
+    archivePreview(agent, before, sample = 10) {
+        const q = this.archivable(agent, before);
+        const c = this.db.prepare(`SELECT count(*) total, coalesce(sum(d.state <> 'read'), 0) unread, coalesce(sum(d.state = 'read'), 0) read,
+      coalesce(sum(json_extract(m.envelope,'$.needs_reply') = 1), 0) needs_reply ${q.sql}`).get(...q.args);
+        const ids = this.db.prepare(`SELECT m.id ${q.sql} ORDER BY m.ts, m.id LIMIT ?`).all(...q.args, sample).map((r) => r.id);
+        return { ...c, sample: ids };
+    }
+    /** T927: archive those copies as one batch. Only `agent`'s own deliveries; mail arriving after this call is never in it. */
+    archive(agent, before) {
+        const q = this.archivable(agent, before), batch = `arc_${randomUUID().replace(/-/g, "").slice(0, 16)}`, at = new Date().toISOString();
+        return this.tx(() => {
+            const count = Number(this.db.prepare(`INSERT INTO delivery_archive (msg_id,agent,batch,at) SELECT d.msg_id, d.agent, ?, ? ${q.sql}`).run(batch, at, ...q.args).changes);
+            this.audit("mailbox.archived", { agent, batch, before, count });
+            return { batch, count };
+        });
+    }
+    /** T927: restore exactly one of `agent`'s archive batches; returns how many copies came back (0: no such batch for `agent`). */
+    unarchive(agent, batch) {
+        return this.tx(() => {
+            const count = Number(this.db.prepare("DELETE FROM delivery_archive WHERE agent=? AND batch=?").run(agent, batch).changes);
+            if (count)
+                this.audit("mailbox.unarchived", { agent, batch, count });
+            return count;
+        });
     }
     setDelivery(msgId, agent, state, note = null) {
         const order = ["queued", "delivered", "notified", "read", "acked"];

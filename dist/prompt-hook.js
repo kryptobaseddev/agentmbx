@@ -169,7 +169,10 @@ export function runPromptFastPath(opts) {
         // process of this build has opened yet has no delivery_sources table, so every copy there is unknown, which is live.
         const sources = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_sources'").get();
         const imported = sources ? "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))" : "0";
-        unacked = db.prepare(`SELECT d.msg_id, d.state, ${imported} imported FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' ORDER BY d.msg_id`).all(agent);
+        // T927 (mirrors ARCHIVED_DELIVERY_SQL): archived copies are neither live nor forwarded; a store without the table has none.
+        const archived = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_archive'").get()
+            ? "AND NOT EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)" : "";
+        unacked = db.prepare(`SELECT d.msg_id, d.state, ${imported} imported FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' ${archived} ORDER BY d.msg_id`).all(agent);
         forwarded = unacked.filter(r => r.imported && r.state !== "read").length;
         unacked = unacked.filter(r => !r.imported);
         brief = policyBrief(db, agent, host);

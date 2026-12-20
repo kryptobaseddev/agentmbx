@@ -65,7 +65,7 @@ export function prune(store, days, o = {}) {
         const ids = "(SELECT id FROM temp.prune_ids)";
         db.prepare(`INSERT OR REPLACE INTO pruned_ids (id, pruned_at) SELECT id, ? FROM ${ids}`).run(at);
         db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
-        db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids}; DELETE FROM delivery_sources WHERE msg_id IN ${ids};
+        db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids}; DELETE FROM delivery_sources WHERE msg_id IN ${ids}; DELETE FROM delivery_archive WHERE msg_id IN ${ids};
       INSERT INTO messages_fts(messages_fts,rowid,subject,body) SELECT 'delete',rowid,subject,body FROM messages WHERE id IN ${ids};
       DELETE FROM messages WHERE id IN ${ids}; DROP TABLE temp.prune_ids`);
         store.audit("retention.pruned", { older_than_days, cutoff, messages: c.messages, deliveries: c.deliveries, replay_positions: c.replay_positions });
@@ -158,7 +158,7 @@ function pruneBatchedPass(store, days, o) {
                         const ids = "(SELECT id FROM temp.prune_ids)";
                         db.prepare(`INSERT OR REPLACE INTO pruned_ids (id, pruned_at) SELECT id, ? FROM ${ids}`).run(at);
                         db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
-                        db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids}; DELETE FROM delivery_sources WHERE msg_id IN ${ids};
+                        db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids}; DELETE FROM delivery_sources WHERE msg_id IN ${ids}; DELETE FROM delivery_archive WHERE msg_id IN ${ids};
             INSERT INTO messages_fts(messages_fts,rowid,subject,body) SELECT 'delete',rowid,subject,body FROM messages WHERE id IN ${ids};
             DELETE FROM messages WHERE id IN ${ids}`);
                     }
