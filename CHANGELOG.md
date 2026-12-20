@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.91
+
+- **Forwarded backlog no longer counts as new work (T913).** Each delivery now records its source: `direct`, `routed`,
+  `forwarded` or `owner-transferred`, with the original mailbox where there is one. Inbox, read and both search methods
+  show it, for persona and project mailboxes alike. Forwarded and owner-transferred mail never wakes a session, and is
+  never flagged untaken, re-armed by a rebind or auto-acked by a read. It is also left out of needs-reply lists, and
+  hooks count it separately ("N live / M forwarded"). It stays unread and searchable. Deliveries recorded before this
+  release keep `unknown` provenance and count as before. The record is a new side table, so the store schema version
+  does not change.
+- **Mail a session was already told about stays quiet across MCP restarts (T922, from axiom-recovery-verifier, #511).**
+  A replacement MCP server or relay that rotates its key on the same real thread no longer re-announces notified mail.
+  On Axiom, 198 old messages had come back as "new". A reused PID still gets a retry. Mail an agent sent to itself
+  never wakes that agent, and never triggers an untaken alert.
+- **Cleo Nexus status reflects only the current link (T857, from axiom-recovery-verifier, #514).** A relink no longer
+  shows the previous endpoint's success, backoff or fallback, and late replies are dropped. `nexus link` and
+  `nexus unlink` accept `--json`.
+- Tests from axiom-recovery-verifier, each retiring a named inventory gap:
+  - Codex hook CLI exit codes (T864, #509).
+  - Paired-host policy wake and project-scoped inbox read (T853, #512).
+  - Pairing and peer commands between two disposable hosts over loopback DNS-SD (T849, #515).
+
 ## 0.5.90
 
 - **Codex 0.179.0 hook enrollment (T920).** `agentmbx codex-hooks inspect` and `enroll` now accept Codex 0.179.0, and
