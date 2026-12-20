@@ -13,7 +13,7 @@ import { MbxNode } from "../src/node.ts";
 import { SqliteRelayStore } from "../src/relay-store.ts";
 import { relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle } from "../src/relay-v2.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
-import { encodeReplayFrame, replayMaximum, type ReplayPage } from "../src/replay.ts";
+import { encodeReplayFrame, parseReplayFrame, replayMaximum, type ReplayPage } from "../src/replay.ts";
 
 function claim(node: MbxNode, name: string) {
   return new IdentityLeases(node.store).claim(name, {
@@ -90,7 +90,12 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
   a.store.db.prepare("UPDATE outbox SET attempts=2, next_at=?").run(new Date(0).toISOString());
   assert.equal((await relayPushOutbox(a, sender)).accepted, 0);
   assert.equal(lost, 1);
-  assert.equal(core.store.lastSeq(b.key.publicKey), 2);
+  // Relay positions are clock-floored. Compare the actual item identities,
+  // sequence numbers and accepted bytes across retries, never count by seq.
+  const queued = () => db.pull(b.key.publicKey, 0, 3).map(({ item_id, seq, wire_hash }) => ({ item_id, seq, wire_hash }));
+  const before = queued();
+  assert.deepEqual(before.map(item => item.item_id).sort(), [first, second].sort());
+  assert.ok(before[0].seq < before[1].seq);
   assert.equal(await relayReceive(b, offline), 0);
   assert.ok(blocked > 0);
   assert.equal(b.inbox("bob").length, 0);
@@ -98,7 +103,7 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
   assert.throws(() => send("one"), { code: "IDEMPOTENT_DUPLICATE", id: first });
   const sa = await open(a);
   assert.equal((await relayPushOutbox(a, sa)).accepted, 2);
-  assert.equal(core.store.lastSeq(b.key.publicKey), 2, "wire retries did not allocate new positions");
+  assert.deepEqual(queued(), before, "wire retries did not allocate new positions");
   assert.equal(relaySettle(a).settled, 0, "acceptance is not delivery");
   const online = await open(b);
   // Fail exactly between local delivery and the positive relay checkpoint.
@@ -182,7 +187,7 @@ test("T928: a durable checkpoint fetches just the new suffix at several backlog 
     assert.deepEqual(ids(all), history);
     assert.deepEqual(delta.messages, all.messages.slice(prior));
     assert.equal(delta.messages.length, 1);
-    assert.equal(delta.next_cursor, all.next_cursor);
+    assert.deepEqual(parseReplayFrame(delta.next_cursor), parseReplayFrame(all.next_cursor));
     assert.ok(bytes(delta) < bytes(all));
     console.log("T928 suffix", JSON.stringify({ prior, fullBytes: bytes(all), deltaBytes: bytes(delta), fullMs, deltaMs }));
   }
