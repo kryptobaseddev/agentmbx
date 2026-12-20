@@ -7,6 +7,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
+import { makeGrant } from "../src/envelope.ts";
+import { acceptSigned, makePolicy } from "../src/policy.ts";
+import { Store } from "../src/store.ts";
 import { MbxNode } from "../src/node.ts";
 import { hudLine, hudSessionLinePath, hudSessionPath, hudSessionV2Path, hudStatus, newCount, writeHud, type HudStatus } from "../src/hud.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
@@ -89,4 +93,60 @@ test("the OpenCode sidebar renders the same split: headline new, a read segment,
   assert.equal(mod.formatStatusV2(snap({ unread: 4 })), "mbx drum(builder) 4↑ 1↺", "a pre-T650 daemon's unread is the headline");
   const inbox = mod.statusSections(snap({ unread: 5, new: 3, read: 2 })).find((x) => x.title === "Inbox")!;
   assert.equal(inbox.lines[0], "3 new · 2 read · 1 needs reply");
+});
+
+// T918: delivery state and message changes must both invalidate the aggregate.
+// In particular, counts read from a transaction must never survive its rollback.
+test("HUD reuses unchanged counts but sees local and other-connection commits and rollback", t => {
+  const h = home(), n = new MbxNode(h, { host: "alpha" }), writer = new Store(h);
+  t.after(() => { writer.close(); n.close(); rmSync(h, { recursive: true, force: true }); });
+  const prepare = n.store.db.prepare.bind(n.store.db);
+  let scans = 0;
+  t.mock.method(n.store.db, "prepare", (sql: string) => {
+    if (sql.includes("FROM deliveries d JOIN messages m")) scans++;
+    return prepare(sql);
+  });
+  const snapshot = (agent = "drum") => hudStatus(n, { agent, state: "bound", resolvedBy: "session_id" });
+  const id = n.send({ from: "boss", to: ["drum"], subject: "request", body: "payload", kind: "request", needs_reply: true }).envelope.id;
+  const first = snapshot();
+  assert.equal(first.new, 1);
+  first.new = 42; // the returned snapshot is not the reusable value
+  assert.equal(snapshot().new, 1);
+  assert.equal(scans, 1);
+  assert.equal(snapshot("other").unread, 0);
+  assert.equal(snapshot().needs_reply, 1);
+  assert.throws(() => n.store.tx(() => {
+    n.store.setDelivery(id, "drum", "read");
+    assert.equal(snapshot().read, 1);
+    throw new Error("undo");
+  }), /undo/);
+  assert.equal(snapshot().new, 1);
+  writer.setDelivery(id, "drum", "read");
+  assert.equal(snapshot().read, 1);
+  assert.equal(snapshot().new, 0);
+  n.ack(id, "drum");
+  assert.equal(snapshot().unread, 0);
+  assert.equal(snapshot().needs_reply, 0);
+  n.send({ from: "boss", to: ["drum"], subject: "second", body: "new", kind: "request" });
+  assert.equal(snapshot().new, 1);
+});
+
+test("HUD rechecks policy and owner expiry even when no database record changes", t => {
+  const h = home(), owner = generateKeyPair(), session = generateKeyPair();
+  writeFileSync(join(h, "owner.json"), JSON.stringify({ backend: "keychain", public_key: owner.publicKey }), { mode: 0o600 });
+  const n = new MbxNode(h, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(h, { recursive: true, force: true }); });
+  const rec = makePolicy({ level: "collaborate", agents: ["ordinary"], hosts: ["alpha"], ownerPub: owner.publicKey });
+  assert.equal(acceptSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, "alpha"), null);
+  const grant = makeGrant(owner.publicKey, owner.privateKey, session.publicKey, "master", "alpha", ["task.assign"], 1);
+  n.send({ from: "master", to: ["drum"], subject: "authorized", body: "b", kind: "task" },
+    { pub: session.publicKey, priv: session.privateKey, grant });
+  n.send({ from: "boss", to: ["ordinary"], subject: "ordinary", body: "b", kind: "request" });
+  const snapshot = (agent: string) => hudStatus(n, { agent, state: "bound", resolvedBy: "session_id" });
+  assert.equal(snapshot("drum").from_owner, 1);
+  assert.deepEqual(snapshot("ordinary").policy, ["collaborate"]);
+  t.mock.timers.enable({ apis: ["Date"], now: Math.max(Date.parse(grant.exp), Date.parse(rec.exp)) + 1 });
+  assert.equal(snapshot("drum").from_owner, 0);
+  assert.deepEqual(snapshot("ordinary").policy, []);
+  assert.equal(snapshot("ordinary").new, 1);
 });

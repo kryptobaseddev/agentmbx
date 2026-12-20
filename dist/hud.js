@@ -33,13 +33,33 @@ export const hudPidLinePath = (home, cli, pid, start) => join(hudDir(home), `${c
 export const hudAlivePath = (home) => join(hudDir(home), ".alive");
 const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-/** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
-export function hudStatus(node, o) {
-    const name = o.agent;
-    const rows = name
-        ? node.store.db.prepare(`SELECT m.*, d.state AS delivery_state FROM deliveries d JOIN messages m ON m.id = d.msg_id
-        WHERE d.agent = ? AND d.state <> 'acked'`).all(name)
-        : [];
+const mailCounts = new WeakMap();
+// T918: a daemon tick used to materialize every unacked body and parse every envelope.
+// total_changes observes this connection, data_version observes commits by other connections.
+// Never read or populate the memo inside a transaction, which may roll back. Only counts
+// survive a tick. An authority-bearing mailbox always rechecks current grants and keys.
+function deliveryCounts(node, name) {
+    if (!name)
+        return { unread: 0, new: 0, read: 0, needs_reply: 0, from_owner: 0 };
+    const db = node.store.db;
+    let agents;
+    if (!db.isTransaction) {
+        const { local, external } = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get();
+        const prior = mailCounts.get(node);
+        if (prior && prior.local === local && prior.external === external) {
+            agents = prior.agents;
+            const hit = agents.get(name);
+            if (hit)
+                return hit;
+        }
+        else {
+            agents = new Map();
+            mailCounts.set(node, { local, external, agents });
+        }
+    }
+    const rows = db.prepare(`SELECT m.*, d.state AS delivery_state FROM deliveries d JOIN messages m ON m.id = d.msg_id
+        WHERE d.agent = ? AND d.state <> 'acked'`).all(name);
+    let hasAuthority = false;
     let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0;
     for (const row of rows) {
         unread += 1;
@@ -50,9 +70,21 @@ export function hudStatus(node, o) {
         const e = JSON.parse(row.envelope);
         if (e.needs_reply)
             needs_reply += 1;
-        if (e.authority != null && node.authorityFor(row)?.ok)
-            from_owner += 1; // re-checked now, not just on arrival
+        if (e.authority != null) {
+            hasAuthority = true;
+            if (node.authorityFor(row)?.ok)
+                from_owner += 1;
+        }
     }
+    const counts = { unread, new: fresh, read, needs_reply, from_owner };
+    if (!hasAuthority && unread)
+        agents?.set(name, counts);
+    return counts;
+}
+/** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
+export function hudStatus(node, o) {
+    const name = o.agent;
+    const counts = deliveryCounts(node, name);
     const outbox = name
         ? node.store.db.prepare(`SELECT COUNT(DISTINCT o.msg_id) n FROM outbox o JOIN messages m ON m.id = o.msg_id
         WHERE substr(m.from_addr, 1, instr(m.from_addr, '@') - 1) = ?`).get(name)
@@ -63,7 +95,7 @@ export function hudStatus(node, o) {
     return {
         schema: HUD_SCHEMA, mbx_version: version(), update_available: updateAvailable(node.store),
         identity: { name, role, state: o.state, ...(o.candidates ? { candidates: o.candidates } : {}), ...(o.lostTo ? { lost_to: o.lostTo } : {}) },
-        unread, new: fresh, read, needs_reply, from_owner,
+        ...counts,
         outbox_unsent: Number(outbox.n),
         policy: policies.map((p) => p.level),
         resolved_by: o.resolvedBy,
