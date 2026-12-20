@@ -135,6 +135,7 @@ test("mbx_whoami reports a session whose tool list predates the running build un
   assert.equal((await whoami()).tool_list, undefined, "a fresh session read the current catalog");
 
   appendFileSync(join(install, "dist/cli.js"), "\n// deployed build 1\n");
+  await client.listTools(); // served by the old process after the new build is on disk: still the old catalog
   await whoami(); // finishes on the old code, then hands the transport to the new build
   const deadline = Date.now() + 10_000;
   while (!announced) { assert.ok(Date.now() < deadline, "the replacement announced its catalog"); await new Promise(r => setTimeout(r, 10)); }

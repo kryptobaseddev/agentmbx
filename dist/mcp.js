@@ -2535,13 +2535,27 @@ async function configureMcp(server, node, startupClosed, p) {
     // The reused client does not initialize again. Registration happened before
     // connection, so announce the replacement catalog on this live transport.
     const listedKey = `mcp-tools-listed:${p.pid}`, catalog = toolList(server.server);
-    catalog.onList = () => { try {
-        node.store.set(listedKey, codeFingerprint());
-    }
-    catch { /* a busy store only loses the hint */ } };
+    // Record the build this process loaded (boot), not what is on disk now: a list served just before an upgrade is
+    // the old catalog. Records of session processes that have exited are dropped on each write.
+    catalog.onList = () => {
+        try {
+            node.store.set(listedKey, boot);
+            for (const { k } of node.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'mcp-tools-listed:%'").all()) {
+                const pid = Number(k.slice("mcp-tools-listed:".length));
+                try {
+                    process.kill(pid, 0);
+                }
+                catch (e) {
+                    if (e.code === "ESRCH")
+                        node.store.db.prepare("DELETE FROM kv WHERE k=?").run(k);
+                }
+            }
+        }
+        catch { /* a busy store only loses the hint */ }
+    };
     if (p.env[REEXEC_ENV] || p.resumed) {
         const prior = node.store.get(listedKey);
-        if (prior !== codeFingerprint()) {
+        if (prior !== boot) {
             catalog.changed = Date.now();
             catalog.proven = prior != null;
         }
