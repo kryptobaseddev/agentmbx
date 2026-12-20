@@ -17,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveProject } from "./project-key.ts";
-import { isImportedSource, SCHEMA_VERSION, type Store } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, isImportedSource, SCHEMA_VERSION, type Store } from "./store.ts";
 
 type CleanupReadContext = { store: Pick<Store, "db">; host: string };
 export interface BasenameMigrationPlan {
@@ -110,7 +110,9 @@ function projectForwardFor(node: MbxNode, name: string, unread: number): PruneFo
 /** A mailbox's delivery counts, lease and last activity (deliveries, mail it sent, agents.last_seen, lease heartbeat or release). */
 export function mailboxActivity(node: MbxNode, name: string) {
   const db = node.store.db;
-  const stats = db.prepare("SELECT COUNT(*) total, COALESCE(SUM(state<>'acked'),0) unread, MAX(updated_at) at FROM deliveries WHERE agent=?").get(name) as { total: number; unread: number; at: string | null };
+  // T927: unread is actionable (archived copies are retired); unacked keeps every unacked copy, archived or not, for cleanup safety.
+  const stats = db.prepare(`SELECT COUNT(*) total, COALESCE(SUM(d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}),0) unread, COALESCE(SUM(d.state<>'acked'),0) unacked,
+    MAX(d.updated_at) at FROM deliveries d WHERE d.agent=?`).get(name) as { total: number; unread: number; unacked: number; at: string | null };
   // MAX(id) is answered from the messages_sender(from_addr, id) index alone; ts is read for that one row only.
   const sent = (db.prepare("SELECT ts at FROM messages WHERE id=(SELECT MAX(id) FROM messages WHERE from_addr=?)").get(`${name}@${node.host}`) as { at: string | null } | undefined)?.at ?? null;
   const seen = (db.prepare("SELECT last_seen FROM agents WHERE name=? AND host=?").get(name, node.host) as { last_seen: string | null } | undefined)?.last_seen ?? null;
@@ -142,9 +144,9 @@ export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number;
     if (registeredIdentity(node.store, name)) { keep("registered"); continue; }
     // T495: unread mail no longer keeps a dead mailbox alive when its project has a mailbox to take it; the rest of the gates still apply.
     let forward: PruneForward | undefined;
-    if (Number(stats.unread)) {
-      const f = projectForwardFor(node, name, Number(stats.unread));
-      if (typeof f === "string") { keep(`${stats.unread} unread: ${f}`); continue; }
+    if (Number(stats.unacked)) {
+      const f = projectForwardFor(node, name, Number(stats.unacked));
+      if (typeof f === "string") { keep(`${stats.unacked} unread: ${f}`); continue; }
       forward = f;
     }
     if (last !== null && last > cutoff) { keep(`active within ${o.days ?? 7} days`); continue; }

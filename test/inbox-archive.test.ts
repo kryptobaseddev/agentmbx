@@ -16,6 +16,9 @@ import { hudStatus } from "../src/hud.ts";
 import { dispatchWakes } from "../src/wake.ts";
 import { loadSyncSnapshot } from "../src/sync-daemon.ts";
 import { escalateUnheldMail } from "../src/stranded.ts";
+import { buildRoster } from "../src/roster.ts";
+import { mailboxActivity } from "../src/identity-cleanup.ts";
+import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { opencodeHostSeams } from "../src/opencode-provider.ts";
 import { completeOpencodeWake, resetOpencodeWakeQueue, waitForOpencodeWake } from "../src/opencode-wake-queue.ts";
 
@@ -212,4 +215,20 @@ test("review: a rename onto a mailbox that has its own copy never archives that 
   n.addAlias("before", "after", process.pid);
   assert.deepEqual(n.inbox("after").map(m => m.id), [id], "the destination's own live copy survives the merge");
   assert.equal(n.store.db.prepare("SELECT count(*) n FROM delivery_archive WHERE msg_id=?").get(id)!.n, 0);
+});
+
+test("review: an archived untaken wake is not a stuck session, and mailbox stats count it apart", t => {
+  const { n, old } = fixture(t);
+  const id = old(3);
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note='untaken' WHERE msg_id=? AND agent='reader'").run(id);
+  bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "t927-roster", pid: process.pid });
+  const reason = () => buildRoster(n, { all: true, ask: "*" }).agents.find(a => a.name === "reader")?.reason ?? "";
+  assert.match(reason(), /untaken/, "control: the live untaken wake is reported");
+  const { batch } = n.store.archive("reader", iso(Date.now() - DAY));
+  assert.doesNotMatch(reason(), /untaken|stuck/);
+  const { stats } = mailboxActivity(n, "reader");
+  assert.deepEqual([stats.unread, stats.unacked, stats.total], [0, 1, 1], "unread is actionable; unacked and total keep cleanup safety");
+  n.store.unarchive("reader", batch);
+  assert.match(reason(), /untaken/, "undo restores the untaken signal");
+  assert.equal(mailboxActivity(n, "reader").stats.unread, 1);
 });
