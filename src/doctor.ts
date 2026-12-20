@@ -1001,6 +1001,9 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       const st = await keychainOwnerStatus(node.home);
       add("owner-key", st.ok ? "ok" : "fail", `owner key ${fingerprint(owner.public_key)} (macOS Keychain, Touch ID)${st.ok ? "" : `: ${st.detail}`}`,
         st.ok ? undefined : "reinstall AgentMBX.app (agentmbx daemon install); if the Keychain key is gone, move owner.json aside and run agentmbx owner init");
+      // T903: each owner signature reads the key; without trust macOS asks "agentmbx-auth wants to access key" every time.
+      if (st.ok && st.trusted === false) add("owner-key-trust", "warn", "macOS asks for your password each time AgentMBX signs as you: the owner key does not trust agentmbx-auth",
+        "agentmbx owner trust (macOS asks once, then never again for releases signed with the same certificate)", ["agentmbx", "owner", "trust"]);
     }
     const stale = appVersionWarning();
     if (stale) add("app-version", "warn", stale, "agentmbx setup", ["agentmbx", "setup"]);

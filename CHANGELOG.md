@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.86
+
+- **One Keychain approval, and every owner-key dialog says what asked (T903).** Owner autonomy removed the Touch ID step, but every owner signature still read the key from the login Keychain. An owner key created by an earlier, differently signed helper did not trust the current one, so macOS asked "agentmbx-auth wants to access key 'AgentMBX owner key'" on every signature. "Allow" covered only that one read, and the dialog said nothing about what triggered it.
+  - `agentmbx owner trust` makes the owner key, owner session and autonomy items trust `agentmbx-auth`. macOS asks once. Every later release signed with the same certificate meets the same requirement, so there are no more dialogs. Nothing is deleted or copied: the access list is changed in place.
+  - `agentmbx owner autonomy on` does the same while the owner is approving.
+  - When the key does not yet trust the helper, a desktop notice and a stderr line appear before the macOS dialog. They name what is being signed and which command asked, and say how to stop it.
+  - `agentmbx doctor` warns when the key does not trust the helper.
+  - The helper's new `trusted` check reads with user interaction disabled, so it never shows a dialog itself.
+- **The owner helper signs project inbox changes (T901).** `lead inbox forward-retire | transfer | close | reopen | members` asked for the owner's signature, and the helper refused with "unknown record type project-cutover". The helper now describes these plans in exactly the CLI's words for every operation. It refuses malformed plans: an unknown operation, a destination that doesn't match the operation, extra keys, an approval longer than 15 minutes, ambiguous display text or negative counts.
+
 ## 0.5.85
 
 - **Store compaction always makes progress (T900).** Each incremental compaction pass now releases at least one step of free pages. Before, its time budget was counted from the start of the pass, including the space reads, so on a slow machine the budget could run out before the first step and the pass released nothing. That failed the 0.5.84 release run's test job (`T837 ... 0 of 1003`), so 0.5.84 was tagged but never published to npm. This release ships the 0.5.84 changes too.

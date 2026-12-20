@@ -56,7 +56,9 @@ else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSyn
 else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
 else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
 else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
-else process.exit(2);
+else if (cmd === "trusted" && existsSync(dir + "/trusted")) console.log(readFileSync(dir + "/trusted", "utf8"));
+else if (cmd === "trust" && existsSync(dir + "/trusted")) { writeFileSync(dir + "/trusted", "yes"); console.log("trusted"); }
+else { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
 `);
   chmodSync(path, 0o755);
   const calls = () => existsSync(join(dir, "calls.jsonl"))
@@ -391,6 +393,25 @@ test("T826 real helper: lead-mode and lead-grants records from makeLeadMode/make
   }
 });
 
+test("T901 real helper: a project cutover plan is described exactly as the CLI does, and malformed plans are refused", { skip }, async () => {
+  const { cutoverSummary } = await import("../src/project-inbox.ts");
+  const plan = (op: string, dest: string | null) => ({ v: 1 as const, type: "project-cutover" as const, id: "01MA8TDR3SS7TQRVQ91YS104AT", project: "/p/axiom-app", key: "db32a754",
+    op, source: "axiom-qa", dest, control: op.startsWith("member") ? "project.membership" as const : "inbox.disposition" as const,
+    guards: { epoch: 2, head: "01M6", mode_id: "01MA", mode_gen: 1, source_lease: null },
+    preview: { source_projects: ["db32a754"], dest_projects: dest ? ["db32a754"] : null, members: ["axiom-qa"], pending: 1484, settled: 619, outside_ledger: 0,
+      liveness: "released", liveness_reason: "gone", blocked: [] },
+    iat, exp: new Date(Date.parse(iat) + 5 * 60_000).toISOString() });
+  for (const [op, dest] of [["forward-retire", "axiom-lead"], ["transfer", "axiom-lead"], ["keep", null], ["close", null], ["reopen", null], ["member-add", null], ["member-remove", null]] as const) {
+    const p = plan(op, dest);
+    assert.equal(ok(p), cutoverSummary(p as Parameters<typeof cutoverSummary>[0]), op);
+  }
+  const good = plan("forward-retire", "axiom-lead");
+  for (const bad of [{ ...good, op: "delete" }, { ...good, dest: null }, { ...plan("keep", null), dest: "x" }, { ...good, exp: hours(1) }, { ...good, source: "axiom\u202eqa" },
+    { ...good, extra: 1 }, { ...good, preview: { ...good.preview, pending: -1 } }, { ...good, control: "other" }]) {
+    assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
+  }
+});
+
 // ---- T760 owner session ------------------------------------------------------------------------------------------
 test("T760 real helper: only routine payloads may sign under an owner session", { skip }, () => {
   const routine = (payload: unknown) => {
@@ -406,6 +427,29 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 1, type: "policy", level: "collaborate", classes: ["permissions"], iat, exp: hours(1) }), "prompt");
   for (const type of ["device", "member", "revocation", "identity-takeover", "lead-mode", "lead-grants"]) assert.equal(routine({ v: 1, type }), "prompt", type);
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
+});
+
+test("T903: an untrusted owner key is named before the macOS dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
+  const fake = fakeHelper(), h = tmp();
+  await createKeychainOwner(h, fake.path);
+  const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path, MBX_NO_DESKTOP: "1" };
+  // A helper from before T903 (no trusted/trust): nothing changes, no notice.
+  const old = await cli(env, ["lead", "mode", "set", "balanced"]);
+  assert.equal(old.code, 0, old.err); assert.doesNotMatch(old.err, /Always Allow/);
+  writeFileSync(join(fake.dir, "trusted"), "no");
+  const signed = await cli(env, ["lead", "mode", "set", "yolo"]);
+  assert.equal(signed.code, 0, signed.err);
+  assert.match(signed.err, /macOS will ask to let agentmbx-auth read your owner key: .*Requested by agentmbx .*\(pid \d+, parent \d+\)\. Choose "Always Allow", or run: agentmbx owner trust/);
+  const on = await cli(env, ["owner", "autonomy", "on"]);
+  assert.equal(on.code, 0, on.err);
+  assert.equal(readFileSync(join(fake.dir, "trusted"), "utf8"), "yes", "autonomy on makes the key trust the helper");
+  assert.ok(fake.calls().some((c) => c.args[0] === "trust"));
+  const quiet = await cli(env, ["lead", "mode", "set", "balanced"]);
+  assert.doesNotMatch(quiet.err, /Always Allow/, "a trusted key signs with no notice");
+  writeFileSync(join(fake.dir, "trusted"), "no");
+  const t = await cli(env, ["owner", "trust"]);
+  assert.equal(t.code, 0, t.err); assert.match(t.out, /now trusts agentmbx-auth/);
+  assert.match((await cli(env, ["owner", "trust"])).out, /already trusts/);
 });
 
 test("T831: owner autonomy on/status/off go through the Keychain helper, signing reports it, and each action is audited", async () => {
