@@ -2300,7 +2300,7 @@ async function owner(node, pos, str, o) {
             die("owner trust is for the macOS Keychain owner key");
         if (await ownerKeyTrust("check") === true)
             return console.log("the owner key already trusts agentmbx-auth: no Keychain dialogs when AgentMBX signs");
-        process.stderr.write('macOS will ask once whether agentmbx-auth may use your owner key: enter your login password and choose "Always Allow" (not "Allow").\n');
+        process.stderr.write('macOS asks whether agentmbx-auth may use your owner key (once for each owner key item that still asks): enter your login password and choose "Always Allow" (not "Allow").\n');
         const t = await ownerKeyTrust("set");
         node.store.audit("owner.key_trusted", { trusted: t });
         if (t === null)

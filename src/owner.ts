@@ -188,7 +188,9 @@ export async function ownerKeyTrust(action: "check" | "set", helper = authHelper
     if (action === "set" && !/usage/i.test(r.stderr)) throw helperError("trusting the owner key failed", r);
     return null; // a helper that predates T903 answers with its usage text
   }
-  return out === "yes" || out === "trusted" ? true : out === "no" || out === "untrusted" ? false : null;
+  const result = out === "yes" || out === "trusted" ? true : out === "no" || out === "untrusted" ? false : null;
+  // T908: a 0.5.86/0.5.87 helper prints "trusted" after rewriting only the access list; believe only a no-dialog read.
+  return action === "set" && result === true ? ownerKeyTrust("check", helper) : result;
 }
 
 /** T903: what is about to read the owner key, for the notice shown before a macOS dialog. */
