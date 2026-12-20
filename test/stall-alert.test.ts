@@ -5,12 +5,14 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, signData } from "../src/crypto.ts";
+import { moveUnread } from "../src/identity-cleanup.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { noteProject } from "../src/registry.ts";
-import { alertLeadOfStall, flagUntakenWakes, STALL_ALERT_MS, UNTAKEN_AFTER_MS, type PendingRow } from "../src/wake.ts";
-import { receiptLine } from "../src/receipts.ts";
+import { alertLeadOfStall, dispatchWakes, flagUntakenWakes, STALL_ALERT_MS, UNTAKEN_AFTER_MS, type PendingRow } from "../src/wake.ts";
+import { receiptLine, recipientReceipts } from "../src/receipts.ts";
+import { bindWakeLease } from "./helpers/wake-lease.ts";
 
 function world(t: TestContext) {
   const n = new MbxNode(mkdtempSync(join(tmpdir(), "mbx-t756-")), { host: "testhost", bind: "127.0.0.1", port: 0 });
@@ -110,7 +112,7 @@ test("untaken mail retries when the wake target changes", (t) => {
   n.bindSession(binding);
   const work = pending("request");
   const state = () => n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(work.id, agent)?.state;
-  for (const next of [{ ...binding, session_key: "key-b" }, { ...binding, session_id: "second", session_key: "key-b" }]) {
+  for (const next of [{ ...binding, session_id: "second" }, { ...binding, session_id: "third", session_key: "key-b" }]) {
     n.store.db.prepare("UPDATE deliveries SET state='notified', note='untaken' WHERE msg_id=? AND agent=?").run(work.id, agent);
     n.bindSession(binding);
     assert.equal(state(), "notified");
@@ -118,4 +120,63 @@ test("untaken mail retries when the wake target changes", (t) => {
     assert.equal(state(), "delivered");
     Object.assign(binding, next);
   }
+});
+
+test("T922: a rotated MCP key does not replay 198 untaken requests on the same live Codex thread", t => {
+  const { n, pending } = world(t);
+  const agent = "alpha-worker";
+  const session = { agent, cli: "codex", pid: process.pid, session_id: "real-thread" };
+  n.bindSession({ ...session, session_key: "old", mcp_pid: process.pid });
+  for (let i = 0; i < 198; i++) {
+    n.send({ from: "boss", to: ["previous"], subject: "work", body: "fixture", kind: "request" });
+  }
+  assert.equal(moveUnread(n, "previous", agent, { authority: "owner", route: false }).moved, 198);
+  n.store.db.prepare("UPDATE deliveries SET state='notified',note=NULL WHERE agent=?").run(agent);
+  const later = Date.now() + UNTAKEN_AFTER_MS + 1;
+  assert.deepEqual(flagUntakenWakes(n, later), [{ agent, count: 198 }]);
+  const fresh = pending("task");
+  const check = () => {
+    const ids = n.store.db.prepare("SELECT msg_id FROM deliveries WHERE agent=? AND state='delivered'").all(agent);
+    assert.deepEqual(ids.map(row => row.msg_id), [fresh.id]);
+    assert.equal(n.store.db.prepare("SELECT count(*) n FROM deliveries WHERE agent=? AND state='notified' AND note='untaken'").get(agent)?.n, 198);
+  };
+  n.bindSession({ ...session, session_key: "new", mcp_pid: process.pid });
+  check();
+  // A replacement shim can start out with a provisional id after its predecessor exits.
+  n.store.set("mcp-process:new", JSON.stringify({ pid: process.pid, start: "previous-process" }));
+  n.bindSession({ ...session, session_id: "mcp-reexec", session_key: "restarted", mcp_pid: process.pid });
+  n.bindSession(session);
+  assert.deepEqual(flagUntakenWakes(n, later + UNTAKEN_AFTER_MS + 1), []);
+  check();
+});
+
+test("T922: self-sent forwarded mail stays unread without a push or an untaken alert", async t => {
+  const { n, alerts } = world(t);
+  const agent = "alpha-worker";
+  const id = n.send({ from: agent, to: ["previous"], subject: "work", body: "fixture", kind: "request" }).envelope.id;
+  moveUnread(n, "previous", agent, { authority: "owner", route: false });
+  const row = n.message(id, agent)!;
+  assert.equal(n.wantsWake(agent, row), false);
+  assert.equal(n.wantsWake("other-worker", row), true);
+  n.syncOwner();
+  bindWakeLease(n, { agent, cli: "codex", session_id: "real-thread", pid: process.pid });
+  const [receipt] = recipientReceipts(n, id, [{ to: agent, name: agent }]);
+  assert.equal(receipt.state, "live-next-prompt");
+  assert.match(receipt.detail, /self-sent/);
+  assert.deepEqual(await dispatchWakes(n), []);
+  assert.deepEqual(flagUntakenWakes(n, Date.now() + UNTAKEN_AFTER_MS + 1), []);
+  assert.equal(alerts().length, 0);
+  assert.equal(n.inbox(agent).some(m => m.id === id && m.state === "notified"), true);
+});
+
+test("T922: a reused provider PID with the same thread id still gets an untaken retry", t => {
+  const { n, pending } = world(t);
+  const agent = "alpha-worker";
+  const session = { agent, cli: "codex", pid: process.pid, session_id: "real-thread", session_key: "old" };
+  n.bindSession(session);
+  const work = pending("request");
+  n.store.db.prepare("UPDATE deliveries SET state='notified',note='untaken' WHERE msg_id=?").run(work.id);
+  n.store.db.prepare("UPDATE sessions SET pid_start='previous-process' WHERE agent=?").run(agent);
+  n.bindSession({ ...session, session_key: "new" });
+  assert.equal(n.inbox(agent).find(m => m.id === work.id)?.state, "delivered");
 });

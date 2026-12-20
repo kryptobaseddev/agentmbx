@@ -131,7 +131,8 @@ export function recipientReceipts(node: MbxNode, msgId: string, targets: RouteTa
       // T699: the lease was released (or expired) but the session still runs. That is idle, not offline: mail waits
       // for its next turn, and a proven wake path (a shared service, or a registered poller) can start that turn.
       const mode = node.deliveryMode(name);
-      const why = !m ? "message not found" : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
+      const why = !m ? "message not found" : m.from_addr === address ? "self-sent mail does not wake its sender"
+        : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
         : !live.wakeable ? "the session is running without a wake path proven from this process"
         : wakeGap(node, name, m);
       state = why ? "live-next-prompt" : "live-wake";
@@ -154,7 +155,8 @@ export function recipientReceipts(node: MbxNode, msgId: string, targets: RouteTa
       const terminalKimi = !mode.startsWith("push") && verified.every((s) => s.cli === "kimi");
       const rearming = !watcher && verified.length > 0 && !verified.some((s) => s.cli === "grok")
         && (node.store.get(watcherKey(name)) != null || terminalKimi);
-      const why = !m ? "message not found" : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
+      const why = !m ? "message not found" : m.from_addr === address ? "self-sent mail does not wake its sender"
+        : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
         : !watcher && sessions.length && !verified.length ? "the current lease or session binding could not be verified"
         : !mode.startsWith("push") && !rearming ? (mode === GROK_NO_PUSH ? GROK_NO_PUSH : "the session has no push path")
         : wakeGap(node, name, m);
