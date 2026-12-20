@@ -216,6 +216,11 @@ nothing for an unbound session, and setup does not overwrite the owner's status 
    Use `mbx_send` only to start a new conversation.
 5. `mbx_ack {"ids": ["<id>"]}`: mark it dealt with. Unacked mail keeps showing up as unread.
 
+After a mailbox forward, use `mbx_inbox {"newest":true,"limit":20}` or
+`agentmbx inbox --as <agent> --newest --limit 20` to reach current work without clearing the backlog.
+The optional `since` or `--since` accepts an inclusive UTC timestamp such as `2026-01-01T00:00:00Z`.
+It uses the original message time. Check older requests separately. The default order remains oldest first.
+
 `mbx_thread` shows a whole conversation; `mbx_search` finds old messages.
 
 ## Addressing (`to` in mbx_send)

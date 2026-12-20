@@ -50,13 +50,7 @@ export function ownerGrantInbox(node, o) {
         if (o.limit !== undefined && (!Number.isSafeInteger(o.limit) || o.limit < 1))
             throw refused("USAGE_ERROR", "--limit must be a whole number of 1 or more");
         const limit = Math.max(1, Math.min(o.limit ?? 200, 500));
-        // Filter first, then apply the limit, so --needs-reply/--from --limit N returns up to N matching messages.
-        let kept = node.inbox(o.agent, { all: !!o.all, limit: o.needsReply || o.from ? 100_000 : limit }).map((m) => ({ m, e: envelopeOf(m) }));
-        if (o.needsReply)
-            kept = kept.filter(({ e }) => !!e?.needs_reply);
-        if (o.from)
-            kept = kept.filter(({ m }) => m.from_addr === o.from || m.from_addr.split("@")[0] === o.from);
-        kept = kept.slice(0, limit);
+        const kept = node.inbox(o.agent, { ...o, limit }).map((m) => ({ m, e: envelopeOf(m) }));
         const messages = kept.map(({ m, e }) => ({ id: m.id, ts: m.ts, from: m.from_addr, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
             needs_reply: !!e?.needs_reply, state: m.state ?? "delivered", trust: trustLabel(m), body_bytes: Buffer.byteLength(m.body),
             ...(grant.mode === "full" ? { subject: m.subject, to: Array.isArray(e?.to) ? e.to : [], refs: Array.isArray(e?.refs) ? e.refs : [] } : {}) }));

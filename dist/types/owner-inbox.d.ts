@@ -1,4 +1,4 @@
-import { type MbxNode, type MessageReadView } from "./node.ts";
+import { type InboxOptions, type MbxNode, type MessageReadView } from "./node.ts";
 import { type InboxReadMode } from "./policy.ts";
 export interface OwnerGrant {
     id: string;
@@ -36,14 +36,10 @@ export type OwnerReadView = (MessageReadView & {
 /** The grant that covers `agent` here, or a typed refusal. `need` full refuses a metadata-only grant. */
 export declare function ownerGrantFor(node: MbxNode, agent: string, cwd: string | null, need?: InboxReadMode): OwnerGrant;
 /** List `agent`'s unacked (or, with all, every) delivered mail under an owner inbox-read grant. Metadata grants omit subjects. */
-export declare function ownerGrantInbox(node: MbxNode, o: {
+export declare function ownerGrantInbox(node: MbxNode, o: InboxOptions & {
     agent: string;
     cwd: string | null;
     via: string;
-    all?: boolean;
-    limit?: number;
-    needsReply?: boolean;
-    from?: string;
 }): {
     agent: string;
     host: string;

@@ -115,6 +115,16 @@ export interface AgentRecord {
     /** Parsed `project_keys` column. Null when the column is null or not a list of strings. */
     project_keys: string[] | null;
 }
+export interface InboxOptions {
+    all?: boolean;
+    limit?: number;
+    from?: string;
+    needsReply?: boolean;
+    /** Select the newest messages first. Default: oldest first. */
+    newest?: boolean;
+    /** Inclusive lower bound on the original message timestamp, in UTC. */
+    since?: string;
+}
 export declare class MbxNode {
     #private;
     readonly home: string;
@@ -385,10 +395,7 @@ export declare class MbxNode {
     currentAuthority(m: MessageRow): MessageRow;
     /** Explicit position replay; fetching never changes delivery state or checkpoints. */
     replay(agent: string, leaseToken: string, options?: ReplayOptions): ReplayPage;
-    inbox(agent: string, opts?: {
-        all?: boolean;
-        limit?: number;
-    }): MessageRow[];
+    inbox(agent: string, opts?: InboxOptions): MessageRow[];
     /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
      * for projects whose current owner-signed lead, designated on this host, is `agent`. Re-derived on every call from the signed lead
@@ -398,10 +405,7 @@ export declare class MbxNode {
     /** The labelled project sections of `agent`'s inbox, one per project it currently leads. Empty outside its own lease scope. */
     /** T894: short names of the projects this host's identities work in, so `<project> T####` in mail scopes the ref. */
     knownProjects(): string[];
-    projectInboxes(agent: string, opts?: {
-        all?: boolean;
-        limit?: number;
-    }): {
+    projectInboxes(agent: string, opts?: InboxOptions): {
         project: ProjectMailbox;
         unread: number;
         messages: MessageRow[];

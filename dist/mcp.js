@@ -2238,16 +2238,21 @@ async function configureMcp(server, node, startupClosed, p) {
             ...provenanceSchema,
         },
     }, ({ id, body, kind, needs_reply, urgent, on_behalf_of, origin, context, payload, sources }) => sendReply(id, body, kind, needs_reply, origin, { context, payload, sources }, undefined, urgent, on_behalf_of));
+    const inboxWindow = {
+        newest: z.boolean().optional().describe("Newest first, before limit (default oldest first)"),
+        since: z.string().optional().describe("Original message time at or after this UTC timestamp, e.g. 2026-01-01T00:00:00Z"),
+    };
     server.registerTool("mbx_inbox", {
         title: "Read my mbx inbox",
-        description: "Start here: list messages for this agent that are not acked yet (or all with all=true), newest last, with trust labels. A line's policy classes mean: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. Needs an identity: a session without one gets {agent: null, unbound: true, messages: [], next} (not an error); follow `next` (mbx_whoami, then mbx_identity claim or register) first. Next: mbx_read the ids for full content, then mbx_reply and mbx_ack.",
-        inputSchema: { all: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(30) },
+        description: "Start here: list messages for this agent that are not acked yet (or all with all=true), oldest first unless newest=true, with trust labels. A line's policy classes mean: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. Needs an identity: a session without one gets {agent: null, unbound: true, messages: [], next} (not an error); follow `next` (mbx_whoami, then mbx_identity claim or register) first. Next: mbx_read the ids for full content, then mbx_reply and mbx_ack.",
+        inputSchema: { ...inboxWindow, all: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(30) },
         annotations: { readOnlyHint: true },
-    }, ({ all, limit }) => {
+    }, (options) => {
         const { agent } = current();
-        const rows = node.inbox(agent, { all, limit });
+        const { all } = options;
+        const rows = node.inbox(agent, options);
         // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
-        const sections = node.projectInboxes(agent, { all, limit });
+        const sections = node.projectInboxes(agent, options);
         const describe = (m) => { const p = node.policyFor(m, agent); return `${summaryLine(m)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
         const brief = (m) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m) });
         const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief) })) } : {};
@@ -2358,13 +2363,14 @@ async function configureMcp(server, node, startupClosed, p) {
             agent: z.string().min(2).max(40).describe("the mailbox the owner's grant names"),
             id: z.string().min(6).optional().describe("one message id (or unique prefix) to read; omit to list the inbox"),
             mode: z.enum(INBOX_READ_MODES).optional().describe("for id: metadata (no body) or full (needs a full grant); default the grant's mode"),
+            ...inboxWindow,
             all: z.boolean().optional().describe("include acked mail in the list"),
             limit: z.number().int().min(1).max(500).optional().describe("at most this many messages (default 200)"),
         },
         annotations: { readOnlyHint: true },
-    }, ({ agent, id, mode, all, limit }) => {
+    }, ({ agent, id, mode, all, limit, newest, since }) => {
         const out = id ? ownerGrantRead(node, { agent, id, cwd: p.cwd, via: `mcp:${env.cli}`, mode })
-            : ownerGrantInbox(node, { agent, cwd: p.cwd, via: `mcp:${env.cli}`, all, limit });
+            : ownerGrantInbox(node, { agent, cwd: p.cwd, via: `mcp:${env.cli}`, all, limit, newest, since });
         return text(`${JSON.stringify(out, null, 2)}\nNext: this view is read-only; claim the identity with mbx_identity to reply or ack.`, out);
     });
     server.registerTool("mbx_agents", {

@@ -122,7 +122,7 @@ Messages
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
-  agentmbx inbox --as <agent> [--all] [--json] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
+  agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
@@ -481,7 +481,7 @@ async function run(argv) {
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
             "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
-            ref: { type: "string", multiple: true }, all: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
+            ref: { type: "string", multiple: true }, all: { type: "boolean" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
             context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
             mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
@@ -496,6 +496,10 @@ async function run(argv) {
         } });
     if (o.help)
         return console.log(commandHelp(cmd));
+    if (o.newest && cmd !== "inbox")
+        die("--newest is for inbox only");
+    if (cmd === "ack" && (o.since !== undefined || o.limit !== undefined))
+        die("ack does not filter by --since or --limit. List the inbox first and acknowledge specific IDs.");
     // T769: a repeated --to used to keep only the last value (exit 0, other recipients silently dropped). Every --to
     // counts: they join into the documented comma list that the rest of the CLI reads.
     if (Array.isArray(o.to))
@@ -1081,7 +1085,7 @@ async function run(argv) {
             die("with --owner-grant, --mode metadata|full is for read only");
         try {
             if (cmd === "inbox") {
-                const out = ownerGrantInbox(node, { agent, cwd: process.cwd(), via: "cli", all: !!o.all, needsReply: !!o["needs-reply"], from: str("from"), limit: str("limit") ? Number(str("limit")) : undefined });
+                const out = ownerGrantInbox(node, { agent, cwd: process.cwd(), via: "cli", all: !!o.all, newest: !!o.newest, since: str("since"), needsReply: !!o["needs-reply"], from: str("from"), limit: str("limit") ? Number(str("limit")) : undefined });
                 if (o.json)
                     return console.log(JSON.stringify(out, null, 2));
                 process.stderr.write(`owner grant ${out.owner_grant.id} (${out.owner_grant.mode}): read-only, nothing is marked read\n`);
@@ -1110,11 +1114,11 @@ async function run(argv) {
                     const known = node.agents().filter((a) => a.host === node.host).map((a) => a.name);
                     if (!known.includes(me) && !node.unreadCount(me))
                         process.stderr.write(`warning: "${me}" is not a known agent here (known: ${known.join(", ") || "none"}). Typo? Register with: agentmbx whoami --as ${me}\n`);
-                    let rows = node.inbox(me, { all: !!o.all, limit: 500 });
-                    if (o["needs-reply"])
-                        rows = rows.filter((m) => JSON.parse(m.envelope).needs_reply);
-                    if (str("from"))
-                        rows = rows.filter((m) => m.from_addr === str("from") || m.from_addr.split("@")[0] === str("from"));
+                    const limit = Number(str("limit") ?? 500);
+                    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+                        die("--limit must be between 1 and 500");
+                    const rows = node.inbox(me, { all: !!o.all, newest: !!o.newest, since: str("since"), limit,
+                        needsReply: !!o["needs-reply"], from: str("from") });
                     if (o.json)
                         return console.log(JSON.stringify(rows.map((m) => {
                             const e = JSON.parse(m.envelope);
