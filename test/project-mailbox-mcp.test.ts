@@ -95,6 +95,10 @@ test("T493 AC2: the live lead sees the project mailbox as a labelled inbox secti
   const section = body.project_inboxes[0];
   assert.equal(section.project, "agentmbx"); assert.equal(section.key, CLEO_ID); assert.equal(section.unread, 2);
   assert.deepEqual((section.messages as Row[]).map((m) => m.id).sort(), [m1, m2].sort());
+  const recent = json(await call(lead, "mbx_inbox", { newest: true, limit: 1 }));
+  assert.deepEqual(recent.project_inboxes[0].messages.map((m: Row) => m.id), [section.messages[1].id]);
+  assert.equal(recent.project_inboxes[0].unread, 2, "the selected window does not change the office count");
+  assert.deepEqual(recent.messages.map((m: Row) => m.id), [personal]);
   assert.match(textOf(inbox), /Project mailbox agentmbx \(2 unread; stored once for the project, you read it as its lead\)/);
   assert.match(textOf(inbox), /→ project:agentmbx/, "the reserved slot name is not shown");
   assert.equal(textOf(inbox).includes(slot), false);

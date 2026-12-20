@@ -3,7 +3,7 @@
 // then list it and read its messages from the CLI (--owner-grant) or MCP (mbx_owner_inbox). Nothing here marks mail
 // read, acks, replies, sends or claims: delivery state, wakes and the lease fence are exactly as before.
 import { NAME_RE, type Envelope } from "./envelope.ts";
-import { messageReadView, trustLabel, type MbxNode, type MessageReadView } from "./node.ts";
+import { messageReadView, trustLabel, type InboxOptions, type MbxNode, type MessageReadView } from "./node.ts";
 import { inboxReadGrant, type InboxReadMode } from "./policy.ts";
 import { isStoreBusy, type MessageRow } from "./store.ts";
 
@@ -45,17 +45,13 @@ function audit(node: MbxNode, grant: OwnerGrant, agent: string, via: string, wha
 }
 
 /** List `agent`'s unacked (or, with all, every) delivered mail under an owner inbox-read grant. Metadata grants omit subjects. */
-export function ownerGrantInbox(node: MbxNode, o: { agent: string; cwd: string | null; via: string; all?: boolean; limit?: number; needsReply?: boolean; from?: string }):
+export function ownerGrantInbox(node: MbxNode, o: InboxOptions & { agent: string; cwd: string | null; via: string }):
   { agent: string; host: string; owner_grant: OwnerGrant; marked_read: false; messages: OwnerInboxItem[] } {
   const out = node.store.readTx(() => {
     const grant = ownerGrantFor(node, o.agent, o.cwd);
     if (o.limit !== undefined && (!Number.isSafeInteger(o.limit) || o.limit < 1)) throw refused("USAGE_ERROR", "--limit must be a whole number of 1 or more");
     const limit = Math.max(1, Math.min(o.limit ?? 200, 500));
-    // Filter first, then apply the limit, so --needs-reply/--from --limit N returns up to N matching messages.
-    let kept = node.inbox(o.agent, { all: !!o.all, limit: o.needsReply || o.from ? 100_000 : limit }).map((m) => ({ m, e: envelopeOf(m) }));
-    if (o.needsReply) kept = kept.filter(({ e }) => !!e?.needs_reply);
-    if (o.from) kept = kept.filter(({ m }) => m.from_addr === o.from || m.from_addr.split("@")[0] === o.from);
-    kept = kept.slice(0, limit);
+    const kept = node.inbox(o.agent, { ...o, limit }).map((m) => ({ m, e: envelopeOf(m) }));
     const messages = kept.map(({ m, e }): OwnerInboxItem => ({ id: m.id, ts: m.ts, from: m.from_addr, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
       needs_reply: !!e?.needs_reply, state: (m as MessageRow & { state?: string }).state ?? "delivered", trust: trustLabel(m), body_bytes: Buffer.byteLength(m.body),
       ...(grant.mode === "full" ? { subject: m.subject, to: Array.isArray(e?.to) ? e.to : [], refs: Array.isArray(e?.refs) ? e.refs : [] } : {}) }));

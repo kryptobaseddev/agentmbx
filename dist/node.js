@@ -1093,8 +1093,27 @@ export class MbxNode {
         return new IdentityLeases(this.store).withHeldRead(agent, leaseToken, () => replayQuery(this.store, agent, options, m => this.canSee(m, agent), m => m.from_addr.split("@")[1] ?? "", m => this.currentAuthority(m)));
     }
     inbox(agent, opts = {}) {
+        const where = ["d.agent=?"], args = [agent];
+        if (!opts.all)
+            where.push("d.state <> 'acked'");
+        if (opts.since !== undefined) {
+            const ms = Date.parse(opts.since);
+            if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(opts.since) ||
+                !Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== opts.since.slice(0, 19))
+                throw Object.assign(new Error("since must be a UTC timestamp such as 2026-01-01T00:00:00Z"), { code: "USAGE_ERROR" });
+            where.push("m.ts >= ?");
+            args.push(new Date(ms).toISOString());
+        }
+        // Apply sender and reply filters before LIMIT so a forwarded backlog cannot hide a match.
+        if (opts.from) {
+            where.push("(m.from_addr=? OR substr(m.from_addr,1,instr(m.from_addr,'@')-1)=?)");
+            args.push(opts.from, opts.from);
+        }
+        if (opts.needsReply)
+            where.push("json_extract(m.envelope,'$.needs_reply')=1");
+        const order = opts.newest ? "m.ts DESC, m.id DESC" : "m.ts, m.id";
         return this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
-      WHERE d.agent=? ${opts.all ? "" : "AND d.state <> 'acked'"} ORDER BY m.ts LIMIT ?`).all(agent, opts.limit ?? 50).map(m => this.currentAuthority(m));
+      WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`).all(...args, opts.limit ?? 50).map(m => this.currentAuthority(m));
     }
     /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
@@ -1116,8 +1135,7 @@ export class MbxNode {
         return projectsLedBy(this, agent).map((project) => ({
             project,
             unread: this.store.db.prepare("SELECT count(*) n FROM deliveries WHERE agent=? AND state <> 'acked'").get(project.slot).n,
-            messages: this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
-        WHERE d.agent=? ${opts.all ? "" : "AND d.state <> 'acked'"} ORDER BY m.ts LIMIT ?`).all(project.slot, opts.limit ?? 50).map((m) => this.currentAuthority(m)),
+            messages: this.inbox(project.slot, opts),
         }));
     }
     /** Mark the reader's copy of each message read: its own when it has one, else a project copy it may read (T493).

@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fitSubject, MAX_SUBJECT_INPUT, type Envelope } from "./envelope.ts";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, trustLabel, type SendProvenanceScope } from "./node.ts";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { withCliIdentity } from "./cli-identity.ts";
@@ -246,13 +246,11 @@ export interface InboxItem { id: string; ts: string; from: string; to: string[];
 
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
 /** The caller's inbox (see inboxImpl). Throws only MbxError. */
-export function inbox(node: MbxNode, sel: Selection & { all?: boolean; needsReply?: boolean; from?: string; limit?: number } = {}): InboxItem[] { return guard(() => inboxImpl(node, sel)); }
+export function inbox(node: MbxNode, sel: Selection & InboxOptions = {}): InboxItem[] { return guard(() => inboxImpl(node, sel)); }
 
-function inboxImpl(node: MbxNode, sel: Selection & { all?: boolean; needsReply?: boolean; from?: string; limit?: number } = {}): InboxItem[] {
+function inboxImpl(node: MbxNode, sel: Selection & InboxOptions = {}): InboxItem[] {
   return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => {
-    let rows = node.inbox(me, { all: !!sel.all, limit: sel.limit ?? 500 });
-    if (sel.needsReply) rows = rows.filter((m) => (JSON.parse(m.envelope) as Envelope).needs_reply);
-    if (sel.from) rows = rows.filter((m) => m.from_addr === sel.from || m.from_addr.split("@")[0] === sel.from);
+    const rows = node.inbox(me, { ...sel, limit: sel.limit ?? 500 });
     return rows.map((m) => { const e = JSON.parse(m.envelope) as Envelope;
       return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
         needs_reply: !!e.needs_reply, refs: e.refs, state: (m as MessageRow & { state?: string }).state ?? "", trust: trustLabel(m) }; });
@@ -372,7 +370,7 @@ export class Mailbox {
   readonly node: MbxNode; readonly selection: Selection;
   constructor(node: MbxNode, selection: Selection = {}) { this.node = node; this.selection = selection; }
   send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult { return sendMessage(this.node, { ...this.selection, ...input }); }
-  inbox(opts: { all?: boolean; needsReply?: boolean; from?: string; limit?: number } = {}): InboxItem[] { return inbox(this.node, { ...this.selection, ...opts }); }
+  inbox(opts: InboxOptions = {}): InboxItem[] { return inbox(this.node, { ...this.selection, ...opts }); }
   read(id: string, opts: { mode?: ReadMode } = {}) { return readMessage(this.node, id, { ...this.selection, ...opts }); }
   ack(ids: string | string[], opts: { note?: string; did?: string } = {}) { return ackMessages(this.node, Array.isArray(ids) ? ids : [ids], { ...this.selection, ...opts }); }
   status(): CoreStatus { return status(this.node, this.selection); }

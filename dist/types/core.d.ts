@@ -1,5 +1,5 @@
 import { type Envelope } from "./envelope.ts";
-import { DEFAULT_PORT, defaultHome, MbxNode, type SendProvenanceScope } from "./node.ts";
+import { DEFAULT_PORT, defaultHome, MbxNode, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { type RecipientReceipt } from "./receipts.ts";
 import { type IdentityControlReceipt } from "./identity-control.ts";
@@ -115,12 +115,7 @@ export interface InboxItem {
 }
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
 /** The caller's inbox (see inboxImpl). Throws only MbxError. */
-export declare function inbox(node: MbxNode, sel?: Selection & {
-    all?: boolean;
-    needsReply?: boolean;
-    from?: string;
-    limit?: number;
-}): InboxItem[];
+export declare function inbox(node: MbxNode, sel?: Selection & InboxOptions): InboxItem[];
 export type ReadMode = "full" | "metadata" | "quarantine";
 /** Read one message as the CLI read does: records the read and marks it read (T765). text is the framed full view; view is set for metadata/quarantine. */
 /** Read one message (see readMessageImpl). Throws only MbxError. */
@@ -207,12 +202,7 @@ export declare class Mailbox {
     readonly selection: Selection;
     constructor(node: MbxNode, selection?: Selection);
     send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult;
-    inbox(opts?: {
-        all?: boolean;
-        needsReply?: boolean;
-        from?: string;
-        limit?: number;
-    }): InboxItem[];
+    inbox(opts?: InboxOptions): InboxItem[];
     read(id: string, opts?: {
         mode?: ReadMode;
     }): {

@@ -133,6 +133,14 @@ function parseProjectKeys(raw: string | null): string[] | null {
 }
 const shortHost = () => hostname().split(".")[0].toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40) || "host";
 
+export interface InboxOptions {
+  all?: boolean; limit?: number; from?: string; needsReply?: boolean;
+  /** Select the newest messages first. Default: oldest first. */
+  newest?: boolean;
+  /** Inclusive lower bound on the original message timestamp, in UTC. */
+  since?: string;
+}
+
 export class MbxNode {
   readonly home: string; readonly store: Store; readonly config: Config; key: KeyPair;
   /** This host's static X25519 encryption keypair (T028 Option A); the public half is shared with paired hosts. */
@@ -972,9 +980,26 @@ export class MbxNode {
       replayQuery(this.store, agent, options, m => this.canSee(m, agent),
         m => m.from_addr.split("@")[1] ?? "", m => this.currentAuthority(m)));
   }
-  inbox(agent: string, opts: { all?: boolean; limit?: number } = {}): MessageRow[] {
+  inbox(agent: string, opts: InboxOptions = {}): MessageRow[] {
+    const where = ["d.agent=?"], args = [agent];
+    if (!opts.all) where.push("d.state <> 'acked'");
+    if (opts.since !== undefined) {
+      const ms = Date.parse(opts.since);
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(opts.since) ||
+          !Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== opts.since.slice(0, 19))
+        throw Object.assign(new Error("since must be a UTC timestamp such as 2026-01-01T00:00:00Z"), { code: "USAGE_ERROR" });
+      where.push("m.ts >= ?");
+      args.push(new Date(ms).toISOString());
+    }
+    // Apply sender and reply filters before LIMIT so a forwarded backlog cannot hide a match.
+    if (opts.from) {
+      where.push("(m.from_addr=? OR substr(m.from_addr,1,instr(m.from_addr,'@')-1)=?)");
+      args.push(opts.from, opts.from);
+    }
+    if (opts.needsReply) where.push("json_extract(m.envelope,'$.needs_reply')=1");
+    const order = opts.newest ? "m.ts DESC, m.id DESC" : "m.ts, m.id";
     return (this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
-      WHERE d.agent=? ${opts.all ? "" : "AND d.state <> 'acked'"} ORDER BY m.ts LIMIT ?`).all(agent, opts.limit ?? 50) as unknown as MessageRow[]).map(m => this.currentAuthority(m));
+      WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`).all(...args, opts.limit ?? 50) as unknown as MessageRow[]).map(m => this.currentAuthority(m));
   }
 
   /**
@@ -993,13 +1018,12 @@ export class MbxNode {
     return [...new Set(rows.flatMap((r) => [projectSlug(r.project), projectSlug(r.project_key ?? undefined)]).filter((x): x is string => !!x))];
   }
 
-  projectInboxes(agent: string, opts: { all?: boolean; limit?: number } = {}): { project: ProjectMailbox; unread: number; messages: MessageRow[] }[] {
+  projectInboxes(agent: string, opts: InboxOptions = {}): { project: ProjectMailbox; unread: number; messages: MessageRow[] }[] {
     if (!hasHeldScope(this.store, agent)) return [];
     return projectsLedBy(this, agent).map((project) => ({
       project,
       unread: (this.store.db.prepare("SELECT count(*) n FROM deliveries WHERE agent=? AND state <> 'acked'").get(project.slot) as { n: number }).n,
-      messages: (this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
-        WHERE d.agent=? ${opts.all ? "" : "AND d.state <> 'acked'"} ORDER BY m.ts LIMIT ?`).all(project.slot, opts.limit ?? 50) as unknown as MessageRow[]).map((m) => this.currentAuthority(m)),
+      messages: this.inbox(project.slot, opts),
     }));
   }
 
