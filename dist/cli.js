@@ -39,8 +39,8 @@ import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { dueLeadReminders, leadHistory } from "./lead-record.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
-import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
+import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
@@ -1128,7 +1128,7 @@ async function run(argv) {
                         return console.log(JSON.stringify(rows.map((m) => {
                             const e = JSON.parse(m.envelope);
                             return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-                                needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m) };
+                                needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...sourceFields(m) };
                         }), null, 2));
                     return rows.forEach((m) => console.log(summaryLine(m)));
                 }
@@ -2801,7 +2801,7 @@ async function hook(node, event, cli) {
                     enteredNow(sid);
                     const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed;
                     if (unread || missed) {
-                        const identity = held(agent) + (unread ? `\n[mbx] ${unread} unread` : "");
+                        const identity = held(agent) + (unread ? `\n[mbx] ${unreadPhrase(unread, node.importedCount(agent))}` : "");
                         console.log(JSON.stringify({ mbx_resume: { session_id: sid, text: resumeNotice(node.store, agent, identity) } }));
                     }
                     node.store.set(noticed, "created"); // emitted or deliberately silent (D7), not a read/ACK or delivery receipt
@@ -2821,7 +2821,7 @@ async function hook(node, event, cli) {
                 if (gen?.pid && takeServeEntry(node.store, cli, sid, gen.pid, gen.pid_start)) {
                     const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed;
                     if (unread || missed) {
-                        const identity = held(agent) + (unread ? `\n[mbx] ${unread} unread` : "");
+                        const identity = held(agent) + (unread ? `\n[mbx] ${unreadPhrase(unread, node.importedCount(agent))}` : "");
                         console.log(JSON.stringify({ mbx_resume: { session_id: sid, text: resumeNotice(node.store, agent, identity) } }));
                     }
                 }
@@ -2839,10 +2839,11 @@ async function hook(node, event, cli) {
                 if (claude || codex || agy)
                     enteredNow(sid);
                 // T670: "unread" counts only mail not read yet; read-but-unacked mail is named apart, so a restart does not call it unread.
-                const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n;
+                // T913: imported backlog (forwarded or owner-transferred) is counted apart: "N live / M forwarded unread".
+                const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n, forwarded = node.importedCount(agent);
                 const lines = [(claude && input.source !== "fork") || codex || agy ? resumeNotice(node.store, agent, held(agent)) : held(agent)];
-                if (n || readOnly)
-                    lines.push(`[mbx] ${[n ? `${n} unread` : "", readOnly ? readAckLine(readOnly) : ""].filter(Boolean).join(" · ")}`);
+                if (n || readOnly || forwarded)
+                    lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", readOnly ? readAckLine(readOnly) : ""].filter(Boolean).join(" · ")}`);
                 const covered = sessionStartLeadAudit(node, agent, cli);
                 const note = delegationNote(node.store.db, agent, node.host, covered);
                 if (note)
@@ -2928,13 +2929,13 @@ async function hook(node, event, cli) {
                     if (snapshot !== (node.store.get(promptKey) ?? "[]"))
                         node.store.set(promptKey, snapshot);
                     if (n && !wakePrompt && ids.some((id) => !previous.has(id))) {
-                        lines.push(`[mbx] ${n} unread${newBrief ? brief : ""}`);
+                        lines.push(`[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}`);
                         if (newBrief)
                             node.store.set(briefKey, brief);
                     }
                 }
                 else if (n && !wakePrompt) {
-                    lines.push(`[mbx] ${n} unread${newBrief ? brief : ""}`);
+                    lines.push(`[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}`);
                     if (newBrief)
                         node.store.set(briefKey, brief);
                 }
@@ -3008,7 +3009,8 @@ async function hook(node, event, cli) {
                 // T584 AC3: MBX_STOP_DIGEST narrows this filter only. The watcher keeps wantsWake, so a
                 // message or reply can still wake an idle session while it no longer continues Stop.
                 const digest = stopDigest();
-                const fresh = node.inbox(agent, { limit: 50 })
+                // T913: live work only; imported backlog never continues a turn.
+                const fresh = node.inbox(agent, { limit: 50, live: true })
                     .filter(m => m.state !== "read" && m.received_at > seen && m.from_addr !== `${agent}@${node.host}` && node.wantsWake(agent, m) && hasWakeAuthority(node, agent, m) && (!digest || WAKE_KINDS.has(m.kind)));
                 // T667: this turn ended. The mail this Stop surfaces rides the continuation, and read/acked mail is
                 // handled: both leave the dropped-exit marker so the daemon's one re-drive never double-fires.
@@ -3336,7 +3338,7 @@ async function watch(node, selection) {
                 const box = isSlotName(mailbox) ? projectMailboxBySlot(node.store, mailbox) : undefined, subject = box ? agent : mailbox;
                 if (wakeMutedUntil(node, subject))
                     continue; // muted: the mail stays delivered and unread
-                const rows = node.store.db.prepare(`SELECT m.*, d.note AS delivery_note FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND (d.state='delivered' OR (d.state='notified' AND d.note IN ('desktop','stalled'))) ORDER BY m.ts`).all(mailbox);
+                const rows = node.store.db.prepare(`SELECT m.*, d.note AS delivery_note FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND (d.state='delivered' OR (d.state='notified' AND d.note IN ('desktop','stalled'))) AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all(mailbox);
                 if (!rows.length)
                     continue;
                 const wanted = rows.filter(r => node.wantsWake(subject, r) && hasWakeAuthority(node, subject, r));
@@ -3426,9 +3428,10 @@ function kimiWatcherNote(node, agent, session, delegated) {
     node.store.set(key, new Date().toISOString());
     return Number.isFinite(last) ? KIMI_WATCHER_REMINDER : full;
 }
-/** T670: the agent's unacked deliveries with their state, for the hook notices (one query for both of their uses). */
+/** T670: the agent's unacked live deliveries with their state, for the hook notices (one query for both of their uses).
+ *  T913: imported backlog never triggers a notice. */
 function unackedDeliveries(node, agent) {
-    return node.store.db.prepare("SELECT msg_id, state FROM deliveries WHERE agent=? AND state <> 'acked' ORDER BY msg_id").all(agent);
+    return node.store.db.prepare(`SELECT d.msg_id, d.state FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL} ORDER BY d.msg_id`).all(agent);
 }
 /** T670: read-but-unacked mail, named apart from unread mail in the hook notices. */
 function readAckLine(n) {
@@ -3494,7 +3497,7 @@ function importV2(node, dir, selection) {
                 continue;
             if (!existing)
                 node.store.insertMessage(e, "legacy", "legacy", null);
-            node.store.addDelivery(e.id, agent);
+            node.store.addDelivery(e.id, agent, "delivered", null); // T913: a v2 import's original source is not known
             bumpPostToolMarkersForAgent(node.store.db, node.home, agent);
             if (acked.has(agent)) {
                 node.store.setDelivery(e.id, agent, "read");

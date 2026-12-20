@@ -16,7 +16,7 @@ import { opencodeHostOf, type OpencodeHost } from "./opencode-provider.ts";
 import { listOpencodeWakeWaiters, opencodeIdleAt, pushOpencodeWake } from "./opencode-wake-queue.ts";
 import { pollerWakeTargets } from "./opencode-poller.ts";
 import type { WakeOutcome, WakeReceipt } from "./wake-contract.ts";
-import type { MessageRow, Store } from "./store.ts";
+import { LIVE_DELIVERY_SQL, type MessageRow, type Store } from "./store.ts";
 import { leadAgentOf, projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { isSlotName } from "./project-slot.ts";
 import { markSkewNoted, wakeSkewNote } from "./connector-skew.ts";
@@ -623,7 +623,8 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   // T557: a project mailbox slot has no session of its own. Its mail is woken for the project's CURRENT lead on this host (the subject: whose
   // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
   // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
-  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' ORDER BY m.ts`).all() as unknown as PendingRow[];
+  // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
+  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as unknown as PendingRow[];
   const byAgent = new Map<string, PendingRow[]>(), leaders = new Map<string, string | null>();
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));

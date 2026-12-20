@@ -27,7 +27,7 @@ test("a newest window reaches fresh work behind 201 forwarded messages without c
   n.store.db.prepare("UPDATE messages SET ts=?").run("2020-01-01T00:00:00.000Z");
   const fresh = send("reader", "other");
   const before = n.unreadCount("reader");
-  assert.equal(before, 202);
+  assert.deepEqual([before, n.importedCount("reader")], [1, 201], "T913: the forwarded backlog is counted apart from live work");
   assert.ok(!n.inbox("reader", { limit: 200 }).some(m => m.id === fresh.id));
   assert.deepEqual(n.inbox("reader", { newest: true, limit: 1 }).map(m => m.id), [fresh.id]);
   assert.deepEqual(n.inbox("reader", { from: "other", limit: 1 }).map(m => m.id), [fresh.id]);

@@ -11,6 +11,7 @@
 // 15 minutes and three per day per project and channel. Detection reads metadata only (counts, kinds, times, needs_reply), never a body.
 import { createHash } from "node:crypto";
 import type { MbxNode } from "./node.ts";
+import { LIVE_DELIVERY_SQL } from "./store.ts";
 import { escalationLadder, leadState, LEAD_STALE_MS, type EscalationLadder, type LeadState, type LivenessProbe } from "./lead-seat.ts";
 import { passProbe, successionCandidates } from "./lead-succession.ts";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.ts";
@@ -63,7 +64,7 @@ export function officeBacklog(node: MbxNode, slot: string): OfficeBacklog {
       COALESCE(SUM(m.kind='alert'),0) alerts,
       MIN(CASE WHEN d.state IN ('queued','delivered','notified') THEN m.received_at END) oldest_unread_at,
       MIN(m.received_at) oldest_pending_at
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked'`).get(slot) as unknown as OfficeBacklog;
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked' AND ${LIVE_DELIVERY_SQL}`).get(slot) as unknown as OfficeBacklog;
   return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts), oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at };
 }
 

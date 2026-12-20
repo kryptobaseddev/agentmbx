@@ -4,7 +4,7 @@
 // the session goes idle, and after 2 h its project lead (or, with none, each sender: T768) gets one alert. Ids and
 // senders only, never content.
 import type { MbxNode } from "./node.ts";
-import type { Store } from "./store.ts";
+import { LIVE_DELIVERY_SQL, type Store } from "./store.ts";
 import { activeLead } from "./lead-record.ts";
 import { notSlot } from "./project-slot.ts";
 
@@ -37,7 +37,7 @@ export interface Unanswered { id: string; kind: string; from: string; read_at: s
 export function unansweredMail(node: MbxNode, agent: string, age: number, now = Date.now(), o: { unreported?: boolean } = {}): Unanswered[] {
   return node.store.db.prepare(`SELECT m.id id, m.kind kind, m.from_addr "from", d.updated_at read_at, d.note note
     FROM deliveries d JOIN messages m ON m.id=d.msg_id
-    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'')<>'unanswered'" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK}
+    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'')<>'unanswered'" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK} AND ${LIVE_DELIVERY_SQL}
       AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to=m.id AND r.from_addr=?)
     ORDER BY d.updated_at DESC LIMIT 20`).all(agent, iso(now - age), iso(now - LOOKBACK_MS), `${agent}@${node.host}`) as unknown as Unanswered[];
 }

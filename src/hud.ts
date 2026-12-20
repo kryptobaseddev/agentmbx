@@ -19,6 +19,7 @@ import { procStart } from "./proc.ts";
 import { updateAvailable } from "./update.ts";
 import { version } from "./version.ts";
 import type { MbxNode } from "./node.ts";
+import { LIVE_DELIVERY_SQL } from "./store.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 
 export const HUD_SCHEMA = "mbx.status/v1" as const;
@@ -39,6 +40,8 @@ export interface HudStatus {
   read?: number;
   needs_reply: number;
   from_owner: number;
+  /** T913: imported backlog (forwarded or owner-transferred) not read yet. Counted apart from every field above; present only when non-zero. */
+  forwarded?: number;
   outbox_unsent: number;
   policy: string[];
   resolved_by: HudResolvedBy;
@@ -64,7 +67,7 @@ export const hudAlivePath = (home: string): string => join(hudDir(home), ".alive
 const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-type MailCounts = Required<Pick<HudStatus, "unread" | "new" | "read" | "needs_reply" | "from_owner">>;
+type MailCounts = Required<Pick<HudStatus, "unread" | "new" | "read" | "needs_reply" | "from_owner">> & Pick<HudStatus, "forwarded">;
 const mailCounts = new WeakMap<MbxNode, { local: number; external: number; agents: Map<string, MailCounts> }>();
 
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
@@ -87,11 +90,13 @@ function deliveryCounts(node: MbxNode, name: string | null): MailCounts {
       mailCounts.set(node, { local, external, agents });
     }
   }
-  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state FROM deliveries d JOIN messages m ON m.id = d.msg_id
-        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string } & Parameters<MbxNode["authorityFor"]>[0])[];
+  // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
+  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live FROM deliveries d JOIN messages m ON m.id = d.msg_id
+        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number } & Parameters<MbxNode["authorityFor"]>[0])[];
   let hasAuthority = false;
-  let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0;
+  let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
   for (const row of rows) {
+    if (!row.live) { if (row.delivery_state !== "read") forwarded += 1; continue; }
     unread += 1;
     if (row.delivery_state === "read") read += 1; else fresh += 1;
     const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown };
@@ -101,8 +106,8 @@ function deliveryCounts(node: MbxNode, name: string | null): MailCounts {
       if (node.authorityFor(row)?.ok) from_owner += 1;
     }
   }
-  const counts = { unread, new: fresh, read, needs_reply, from_owner };
-  if (!hasAuthority && unread) agents?.set(name, counts);
+  const counts: MailCounts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
+  if (!hasAuthority && (unread || forwarded)) agents?.set(name, counts);
   return counts;
 }
 
@@ -142,6 +147,7 @@ export function hudLine(snap: HudStatus): string {
   if (read) seg.push(`${read} read`);
   if (snap.needs_reply) seg.push(`${snap.needs_reply}↺`);
   if (snap.from_owner) seg.push(`owner:${snap.from_owner}`);
+  if (snap.forwarded) seg.push(`${snap.forwarded} fwd`);
   if (snap.outbox_unsent) seg.push(`${snap.outbox_unsent} unsent`);
   if (snap.update_available) seg.push(`*v${snap.update_available}`);
   return `mbx ${seg.join(" ")}`;
@@ -340,7 +346,7 @@ export function hudStatusV2(node: MbxNode, o: {
         ? (node.store.db.prepare(`SELECT m.id, m.from_addr AS sender, m.subject, m.kind, m.ts,
             json_extract(m.envelope, '$.needs_reply') AS needs_reply
             FROM deliveries d JOIN messages m ON m.id=d.msg_id
-            WHERE d.agent=? AND d.state<>'acked' ORDER BY m.ts DESC, m.id DESC LIMIT 3`)
+            WHERE d.agent=? AND d.state<>'acked' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 3`)
             .all(name) as unknown as { id: string; sender: string; subject: string; kind: string; ts: string; needs_reply: number | null }[])
             .map(m => ({ ...m, needs_reply: m.needs_reply === 1 }))
         : [] } : {}),

@@ -19,6 +19,7 @@ import { claudeBoundAgent, runPromptFastPath } from "./prompt-hook.js";
 import { readPostToolMarker, writePostToolLast } from "./posttool.js";
 import { activityKey } from "./identity-availability.js";
 import { policyBrief } from "./policy.js";
+import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.js";
 import { logHookSkip } from "./hook-entry.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
@@ -89,7 +90,7 @@ export function postToolAnswer(node, line) {
         node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
         const key = `toolseen:claude:${sid}:${agent}`;
         const previous = new Set(JSON.parse(node.store.get(key) ?? "[]"));
-        const ids = node.store.db.prepare("SELECT msg_id FROM deliveries WHERE agent=? AND state NOT IN ('acked','read') ORDER BY msg_id").all(agent)
+        const ids = node.store.db.prepare(`SELECT d.msg_id FROM deliveries d WHERE d.agent=? AND d.state NOT IN ('acked','read') AND ${LIVE_DELIVERY_SQL} ORDER BY d.msg_id`).all(agent)
             .map((r) => `${agent}:${r.msg_id}`);
         const snapshot = JSON.stringify(ids);
         if (snapshot !== node.store.get(key))
@@ -103,7 +104,7 @@ export function postToolAnswer(node, line) {
         if (n) {
             const brief = policyBrief(node.store.db, agent, node.host), briefKey = `policy-noticed:claude:${sid}:${agent}`;
             const newBrief = brief && node.store.get(briefKey) !== brief;
-            out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: `[mbx] ${n} unread${newBrief ? brief : ""}` } }) + "\n";
+            out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: `[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}` } }) + "\n";
             if (newBrief)
                 node.store.set(briefKey, brief);
         }

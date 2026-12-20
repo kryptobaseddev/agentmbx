@@ -486,7 +486,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/roster.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T801: untaken counts per mailbox for live roster rows, with notSlot(); matched only against identity names" },
   "src/resume-notice.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T189: the resume notice's open-thread count for the bound agent (d.agent=?); counts only, lists no names" },
   "src/retention.ts": { max: 7, category: "per message", why: "an unacked slot delivery keeps its message from being pruned; the 7th is pruneBatched's DELETE FROM deliveries for the ids in temp.prune_ids, the same per-message delete as prune() (PR #409)" },
-  "src/store.ts": { max: 3, category: "schema", why: "triggers and the legacy visibility backfill" },
+  "src/store.ts": { max: 4, category: "schema", why: "triggers and the legacy visibility backfill; T913 deliverySource reads one (message, named mailbox) copy's source" },
   "src/persona-gc.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T841: newest unacked id of one member persona already filtered as not a slot; enumerates nothing" },
   "src/stranded.ts": { max: 5, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "established-name gated; a slot is recognised, not claimed. T835: surfaceStrandedToLead excludes slots in SQL (NOT GLOB SLOT_GLOB) and its subquery only names the slots a copy went to, to withhold other offices' subjects" },
   "src/sync-daemon.ts": { max: 2, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "cloud read model" },

@@ -17,6 +17,7 @@ import { sweepPostToolMarkers } from "./posttool.js";
 import { procStart } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { version } from "./version.js";
+import { LIVE_DELIVERY_SQL } from "./store.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 export const HUD_SCHEMA = "mbx.status/v1";
 export const HUD_ALIVE_MAX_MS = 10_000;
@@ -57,11 +58,17 @@ function deliveryCounts(node, name) {
             mailCounts.set(node, { local, external, agents });
         }
     }
-    const rows = db.prepare(`SELECT m.*, d.state AS delivery_state FROM deliveries d JOIN messages m ON m.id = d.msg_id
+    // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
+    const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live FROM deliveries d JOIN messages m ON m.id = d.msg_id
         WHERE d.agent = ? AND d.state <> 'acked'`).all(name);
     let hasAuthority = false;
-    let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0;
+    let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
     for (const row of rows) {
+        if (!row.live) {
+            if (row.delivery_state !== "read")
+                forwarded += 1;
+            continue;
+        }
         unread += 1;
         if (row.delivery_state === "read")
             read += 1;
@@ -76,8 +83,8 @@ function deliveryCounts(node, name) {
                 from_owner += 1;
         }
     }
-    const counts = { unread, new: fresh, read, needs_reply, from_owner };
-    if (!hasAuthority && unread)
+    const counts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
+    if (!hasAuthority && (unread || forwarded))
         agents?.set(name, counts);
     return counts;
 }
@@ -119,6 +126,8 @@ export function hudLine(snap) {
         seg.push(`${snap.needs_reply}↺`);
     if (snap.from_owner)
         seg.push(`owner:${snap.from_owner}`);
+    if (snap.forwarded)
+        seg.push(`${snap.forwarded} fwd`);
     if (snap.outbox_unsent)
         seg.push(`${snap.outbox_unsent} unsent`);
     if (snap.update_available)
@@ -332,7 +341,7 @@ export function hudStatusV2(node, o, cached) {
                     ? node.store.db.prepare(`SELECT m.id, m.from_addr AS sender, m.subject, m.kind, m.ts,
             json_extract(m.envelope, '$.needs_reply') AS needs_reply
             FROM deliveries d JOIN messages m ON m.id=d.msg_id
-            WHERE d.agent=? AND d.state<>'acked' ORDER BY m.ts DESC, m.id DESC LIMIT 3`)
+            WHERE d.agent=? AND d.state<>'acked' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 3`)
                         .all(name)
                         .map(m => ({ ...m, needs_reply: m.needs_reply === 1 }))
                     : [] } : {}),

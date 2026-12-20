@@ -29,7 +29,7 @@ import { resolveLeadRecipients } from "./lead-record.ts";
 import { isSlotName } from "./project-slot.ts";
 import { autoAckRead } from "./unanswered.ts";
 import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases, type ProjectMailbox } from "./project-mailbox.ts";
-import { Store, type DeliveryState, type MessageRow } from "./store.ts";
+import { isImportedSource, LIVE_DELIVERY_SQL, Store, type DeliveryState, type MessageRow } from "./store.ts";
 
 export const DEFAULT_PORT = 7373;
 export const RETRY_HOURS = 72;
@@ -59,6 +59,13 @@ export interface Config { host: string; port: number; bind: string;
  *  `lead` marks a target the `lead`/`role:lead` tokens resolved to (T491), so send-time receipts can queue it
  *  instead of reporting it like any plainly addressed mailbox. */
 export interface RouteTarget { to: string; name?: string; host?: string; renamed_from?: string; unknown?: true; lead?: true }
+/** T913: a local recipient's delivery source. Direct when any target named it as is; routed (with the name that was
+ *  addressed) when every target reached it through an alias. */
+export function routedSource(targets: RouteTarget[], name: string): { source: "direct" | "routed"; origin: string | null } {
+  const mine = targets.filter((t) => !t.host && t.name === name);
+  const via = mine.find((t) => t.renamed_from)?.renamed_from;
+  return via && mine.every((t) => t.renamed_from) ? { source: "routed", origin: via } : { source: "direct", origin: null };
+}
 export interface Peer { host: string; pubkey: string; owner_pubkey: string | null; addr: string; state: string; code: string | null; approved_at: string | null; enc_pub?: string | null; prev_keys?: string | null }
 export interface Session { priv: string; pub: string; grant: Grant | null }
 /** Conversation fields come from the held harness binding; context/source IDs are observations, never isolation proof. */
@@ -139,11 +146,23 @@ export interface InboxOptions {
   newest?: boolean;
   /** Inclusive lower bound on the original message timestamp, in UTC. */
   since?: string;
+  /** T913: live work only (direct, routed or unknown), leaving out imported backlog. */
+  live?: boolean;
 }
 
 /** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
 export function searchHit(m: MessageRow) {
-  return { id: m.id, ts: m.ts, from: m.from_addr, subject: m.subject };
+  return { id: m.id, ts: m.ts, from: m.from_addr, subject: m.subject, ...sourceFields(m) };
+}
+
+/** T913: the source fields a listing shows, when the row was looked up for a reader. */
+export const sourceFields = (m: MessageRow): { source?: string; source_origin?: string | null } =>
+  m.source ? { source: m.source, source_origin: m.source_origin ?? null } : {};
+
+/** T913: a short label for a copy that did not arrive directly ("" for direct, unknown or not looked up). */
+export function sourceLabel(m: Pick<MessageRow, "source" | "source_origin">): string {
+  const from = m.source_origin ? ` ${m.source === "routed" ? "via" : "from"} ${m.source_origin}` : "";
+  return m.source === "routed" || isImportedSource(m.source) ? `${m.source}${from}` : "";
 }
 
 export class MbxNode {
@@ -447,6 +466,10 @@ export class MbxNode {
             .run(row.msg_id, newName, row.state, row.updated_at, row.note);
           // An envelope may already target both names. Merge forward, never resurrect an acked delivery.
           this.store.setDelivery(row.msg_id, newName, row.state, row.note);
+          // T913: a rename keeps each copy's source; a copy the new name already had keeps its own.
+          db.prepare("INSERT OR IGNORE INTO delivery_sources (msg_id,agent,source,origin,at) SELECT msg_id,?,source,origin,at FROM delivery_sources WHERE msg_id=? AND agent=?")
+            .run(newName, row.msg_id, oldName);
+          db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
         }
         db.prepare("DELETE FROM deliveries WHERE agent=? AND state <> 'acked'").run(oldName);
         for (const s of owned) {
@@ -910,7 +933,7 @@ export class MbxNode {
       if (scope && provenance && (provenance.record.kind === "firsthand-outside" || (provenance.record.kind === "unknown"
         && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
         this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
-      for (const a of r.local) this.store.addDelivery(e.id, a);
+      for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       for (const h of r.remote) this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
         .run(e.id, h, new Date().toISOString(), new Date().toISOString());
     });
@@ -956,7 +979,7 @@ export class MbxNode {
     if (!r.local.size && closed.length) return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
     const stored = this.store.tx(() => {
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
-      for (const a of r.local) this.store.addDelivery(e.id, a);
+      for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       return true;
     });
     // T342: the post-tool hook's fast path must notice this delivery without starting node.
@@ -1010,8 +1033,11 @@ export class MbxNode {
       args.push(opts.from, opts.from);
     }
     if (opts.needsReply) where.push("json_extract(m.envelope,'$.needs_reply')=1");
+    if (opts.live) where.push(LIVE_DELIVERY_SQL); // T913: before LIMIT, so imported backlog cannot crowd out live work
     const order = opts.newest ? "m.ts DESC, m.id DESC" : "m.ts, m.id";
-    return (this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
+    // T913: each row carries its copy's source; a copy with no record is unknown (never inferred).
+    return (this.store.db.prepare(`SELECT m.*, d.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
+      FROM deliveries d JOIN messages m ON m.id=d.msg_id LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
       WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`).all(...args, opts.limit ?? 50) as unknown as MessageRow[]).map(m => this.currentAuthority(m));
   }
 
@@ -1054,21 +1080,28 @@ export class MbxNode {
     if ((opts.mode ?? "full") === "full") for (const name of [agent, ...slots]) autoAckRead(this.store, rows.map((r) => r.id), name);
   }
 
-  /** Every unacked delivery, read or not (whoami, handoff and the agents list count this). */
+  /** Every unacked live delivery, read or not (whoami, handoff and the agents list count this). T913: imported backlog
+   *  (forwarded or owner-transferred) is counted apart, by importedCount. */
   unreadCount(agent: string): number {
     return this.deliveryCounts(agent).unacked;
   }
 
-  /** T670: unacked deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
+  /** T670: unacked live deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
   newCount(agent: string): number {
     const c = this.deliveryCounts(agent);
     return c.unacked - c.read;
   }
 
-  private deliveryCounts(agent: string): { unacked: number; read: number } {
-    const row = this.store.db.prepare("SELECT count(*) n, coalesce(sum(state = 'read'), 0) r FROM deliveries WHERE agent=? AND state <> 'acked'")
-      .get(agent) as { n: number; r: number };
-    return { unacked: row.n, read: row.r };
+  /** T913: imported backlog (forwarded or owner-transferred) not read yet: counted apart, never a wake. */
+  importedCount(agent: string): number {
+    return this.deliveryCounts(agent).imported;
+  }
+
+  private deliveryCounts(agent: string): { unacked: number; read: number; imported: number } {
+    const row = this.store.db.prepare(`SELECT coalesce(sum(live), 0) n, coalesce(sum(live AND state = 'read'), 0) r, coalesce(sum(NOT live AND state <> 'read'), 0) i
+      FROM (SELECT d.state, ${LIVE_DELIVERY_SQL} live FROM deliveries d WHERE d.agent=? AND d.state <> 'acked')`)
+      .get(agent) as { n: number; r: number; i: number };
+    return { unacked: row.n, read: row.r, imported: row.i };
   }
 
   message(id: string, agent?: string): MessageRow | undefined {
@@ -1101,7 +1134,13 @@ export class MbxNode {
   read(id: string, agent?: string): MessageRow {
     const m = this.message(id, agent);
     if (!m || (agent && !this.canSee(m, agent))) throw Object.assign(new Error(`no message ${id} (list yours with: agentmbx inbox --as <you> --all)`), { code: "NOT_FOUND" });
-    return m;
+    return agent ? this.withSource(m, agent) : m;
+  }
+
+  /** T913: `agent`'s copy's source on the row, when `agent` has a copy (a sender reading its own sent mail has none). */
+  withSource(m: MessageRow, agent: string): MessageRow {
+    const s = this.store.deliverySource(m.id, agent);
+    return s ? { ...m, source: s.source, source_origin: s.origin } : m;
   }
 
   /** Pinned current/retired keys and daemon-only exact parent lookups, including mixed-key ancestry. */
@@ -1542,7 +1581,7 @@ export class MbxNode {
 
   /** Full-text search; with `agent`, only messages that agent can see. */
   search(q: string, limit = 20, agent?: string): MessageRow[] {
-    return Array.from(this.searchRows(q, limit, agent), m => this.currentAuthority(m));
+    return Array.from(this.searchRows(q, limit, agent), m => this.currentAuthority(agent ? this.withSource(m, agent) : m));
   }
 
   private *searchRows(q: string, limit: number, agent?: string, newest = false): Generator<MessageRow> {
@@ -1620,6 +1659,8 @@ export interface MessageReadView {
   provenance: { kind: string; source_kind: string; roots: { message_id: string; content_sha256: string; since: string }[]; parents: string[] };
   policy: { level: string; classes: string[]; ids: string[]; owner_authority: boolean };
   lineage: ReturnType<MbxNode["provenanceStatus"]>;
+  /** T913: the reader's copy's source; absent when the reader has no copy. */
+  delivery?: { source: string; origin: string | null };
   warning?: string;
   summary?: { text: string; method: string; source_characters: number; returned_characters: number; truncated: boolean };
 }
@@ -1647,7 +1688,7 @@ export function messageReadView(node: MbxNode, row: MessageRow, agent: string, m
     counts: { body_bytes: Buffer.byteLength(row.body), refs: Array.isArray(e?.refs) ? e.refs.length : 0 },
     provenance: { kind: mode === "quarantine" ? "derived-outside" : p.kind, source_kind: p.kind,
       roots: p.roots.map(({ message_id, content_sha256, since }) => ({ message_id, content_sha256, since })), parents: mode === "quarantine" ? [id(row.id)].filter((x): x is string => x !== null) : p.parents },
-    lineage: node.provenanceStatus(e, scope, now), policy };
+    lineage: node.provenanceStatus(e, scope, now), policy, ...(row.source ? { delivery: { source: row.source, origin: row.source_origin ?? null } } : {}) };
   if (mode === "quarantine") {
     view.lineage.payload = { ...view.lineage.payload, kind: "derived-outside", parents: [...view.provenance.parents],
       reason: p.roots.length ? "untrusted extracted summary; inherited source roots" : "untrusted extracted summary; source roots unavailable" };
@@ -1687,7 +1728,9 @@ export function formatFor(node: MbxNode, m: MessageRow, agent: string, scope?: P
   const lineage = source ? `\npayload provenance: ${source.payload.kind}; roots: ${source.payload.roots.length
     ? source.payload.roots.map(r => `${r.message_id} from ${r.from}, since ${r.since}, caution until ${r.caution_until}, remaining ${r.remaining_ms} ms`).join("; ") : "none"}${source.payload.reason ? `; ${source.payload.reason}` : ""}`
     + `\n${scope ? "reader conversation writer fence" : "writer fence"}: ${source.writer_fence.state}; root ${source.writer_fence.root_time ?? "none"}; remaining ${source.writer_fence.remaining_ms ?? "unknown"} ms; legacy projection: ${source.legacy_projection.external ? "external" : "agent"}; ${source.legacy_projection.downgrade_reason ?? "no outside-content downgrade"}` : "";
-  return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + lineage);
+  // T913: where this copy came from. Imported backlog is said to be imported, so the reader does not take it for new work.
+  const delivery = m.source && m.source !== "direct" ? `\ndelivery source: ${sourceLabel(m) || m.source}${isImportedSource(m.source) ? " (imported backlog: it never wakes you and is counted apart)" : ""}` : "";
+  return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + delivery + lineage);
 }
 
 /** Structural guard for legacy cached authority; this does not revalidate key revocation or expiry. */
@@ -1754,7 +1797,7 @@ export function formatMessage(m: MessageRow, policy?: string): string {
 
 export function summaryLine(m: MessageRow): string {
   const e = JSON.parse(m.envelope) as Envelope;
-  const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? ""].filter(Boolean).join(", ");
+  const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
   const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
   return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]  ${m.subject}`;
 }

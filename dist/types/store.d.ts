@@ -1,6 +1,17 @@
 import { DatabaseSync } from "node:sqlite";
 import type { Envelope } from "./envelope.ts";
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
+/** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
+export type DeliverySource = "direct" | "routed" | "forwarded" | "owner-transferred" | "unknown";
+export declare const isImportedSource: (s: string | null | undefined) => boolean;
+/**
+ * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
+ * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
+ * searchable and readable, but never wakes and is counted apart.
+ */
+export declare const LIVE_DELIVERY_SQL = "NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
+export declare const unreadPhrase: (live: number, forwarded: number) => string;
 /**
  * Store layout version (PRAGMA user_version). Bump it with every schema change. A process that finds a newer version
  * (an old MCP server still running after an upgrade) refuses to write instead of failing with raw SQL errors.
@@ -80,7 +91,18 @@ export declare class Store {
     wasPruned(id: string): boolean;
     /** Insert once (id dedupe). Returns false when the id was already stored. */
     insertMessage(e: Envelope, origin: string, trust: string, authority: unknown | null): boolean;
-    addDelivery(msgId: string, agent: string, state?: DeliveryState): void;
+    /** Deliver once. T913: a new delivery records its source (default direct); null leaves it unknown (a legacy import). An
+     *  existing delivery keeps its state and its source. */
+    addDelivery(msgId: string, agent: string, state?: DeliveryState, source?: {
+        source: Exclude<DeliverySource, "unknown">;
+        origin?: string | null;
+    } | null): void;
+    setDeliverySource(msgId: string, agent: string, source: Exclude<DeliverySource, "unknown">, origin: string | null, at?: string): void;
+    /** T913: `agent`'s copy of `msgId` and where it came from; null when `agent` has no copy. */
+    deliverySource(msgId: string, agent: string): {
+        source: DeliverySource;
+        origin: string | null;
+    } | null;
     setDelivery(msgId: string, agent: string, state: DeliveryState, note?: string | null): boolean;
 }
 export interface MessageRow {
@@ -98,4 +120,7 @@ export interface MessageRow {
     authority: string | null;
     received_at: string;
     state?: string;
+    /** T913: the reader's copy's source (inbox, search and read fill it in); absent when not looked up. */
+    source?: DeliverySource;
+    source_origin?: string | null;
 }

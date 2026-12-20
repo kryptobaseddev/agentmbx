@@ -15,6 +15,7 @@ import { ulid } from "./crypto.js";
 import { opencodeHostOf } from "./opencode-provider.js";
 import { listOpencodeWakeWaiters, opencodeIdleAt, pushOpencodeWake } from "./opencode-wake-queue.js";
 import { pollerWakeTargets } from "./opencode-poller.js";
+import { LIVE_DELIVERY_SQL } from "./store.js";
 import { leadAgentOf, projectLabel, projectMailboxBySlot } from "./project-mailbox.js";
 import { isSlotName } from "./project-slot.js";
 import { markSkewNoted, wakeSkewNote } from "./connector-skew.js";
@@ -713,7 +714,8 @@ export async function dispatchWakes(node, now = Date.now()) {
     // T557: a project mailbox slot has no session of its own. Its mail is woken for the project's CURRENT lead on this host (the subject: whose
     // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
     // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
-    const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' ORDER BY m.ts`).all();
+    // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
+    const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all();
     const byAgent = new Map(), leaders = new Map();
     for (const r of pending) {
         if (isSlotName(r.agent) && !leaders.has(r.agent))
