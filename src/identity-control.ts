@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { canonical, sha256 } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
-import { inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
+import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
 import { opencodeServeRoot } from "./opencode-provider.ts";
 import { procTable, recordedStartMatches } from "./proc.ts";
 import type { Store } from "./store.ts";
@@ -115,15 +115,16 @@ export function inspectIdentityControlCaller(target: IdentityControlDescriptor, 
 
 export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval): IdentityControlRequest {
   if (action === "release" && name) throw fail("release does not accept a target name");
+  const caller = currentCaller();
   // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
   const { requester, proof } = retryUnknown(store, () => {
-    const requester = inspectLeaseProcess(process.pid);
-    return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, process.pid, requester.start) : null };
+    const requester = inspectLeaseProcess(caller.pid);
+    return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, caller.pid, requester.start) : null };
   }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
   if (!proof || !requester.start) throw fail("cannot verify requester process identity");
   const now = Date.now();
   const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
-    requester_pid: process.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
+    requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
   return store.tx(() => {
     if (!proof.valid || performance.now() - proof.at > 5000) throw fail("run this command inside the selected provider session; its process ancestry could not be verified");
     if (canonical(findIdentityControl(store, target.cli, target.session_id)) !== canonical(target)) throw fail("control endpoint changed; inspect the session again");

@@ -1,7 +1,7 @@
 // CLI ownership comes from the provider's exact current MCP lease, never from --as alone.
 import { canonical } from "./crypto.ts";
 import { findIdentityControl, identityControlKey, identityGeneration, inspectIdentityControlCaller, listIdentityControls, publishIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
-import { IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS, type IdentityLease } from "./identity-leases.ts";
+import { currentCaller, IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS, type IdentityLease } from "./identity-leases.ts";
 import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.ts";
 import { kimiInstances } from "./kimi-web.ts";
 import type { MbxNode } from "./node.ts";
@@ -149,9 +149,10 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
   operation: (agent: string, descriptor: IdentityControlDescriptor) => T): T {
   if (operation.constructor.name === "AsyncFunction") throw refused("mailbox operations must be synchronous");
   const leases = new IdentityLeases(node.store);
+  const caller = currentCaller();
   const authorize = (): { descriptor: IdentityControlDescriptor; token: string; start: string } => {
     // Inspected on every attempt: a ps timeout leaves this process's birth time unknown, and a retry can read it (T340).
-    const requester = inspectLeaseProcess(process.pid);
+    const requester = inspectLeaseProcess(caller.pid);
     if (requester.alive === false) throw refused("cannot verify the calling process");
     if (requester.alive !== true || !requester.start) throw unknownEvidence("cannot verify the calling process: its process evidence is unavailable; retry after inspection recovers");
     const candidates = new Map<string, { descriptor: IdentityControlDescriptor; token: string }>();
@@ -159,13 +160,13 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
     for (const descriptor of descriptors) {
       const row = rowFor(node, descriptor.agent);
       if (!matches(descriptor, row)) continue;
-      const proof = inspectIdentityControlCaller(descriptor, process.pid, requester.start);
+      const proof = inspectIdentityControlCaller(descriptor, caller.pid, requester.start);
       if (proof.state === "valid") candidates.set(descriptor.control_key, { descriptor, token: row.token });
       else if (proof.state === "unknown") unknown++;
     }
     // --as must not pick a different hosted session merely because it shares a provider parent.
     // Disambiguate agy callers when ANTIGRAVITY_CONVERSATION_ID is set in the verified caller environment.
-    const envAgySid = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+    const envAgySid = caller.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
     if (!selection.session && candidates.size > 1 && envAgySid) {
       const agyMatch = [...candidates.entries()].filter(([, c]) =>
         c.descriptor.cli === "agy" && c.descriptor.session_id === envAgySid && c.descriptor.lease_session_id === envAgySid);
@@ -205,7 +206,7 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
         const guarded = () => {
           // Re-collect the caller proof immediately before the operation: the freshness window then
           // measures from evidence-taken to operation-run, excluding collection time.
-          const proof = inspectIdentityControlCaller(descriptor, process.pid, start);
+          const proof = inspectIdentityControlCaller(descriptor, caller.pid, start);
           if (proof.state === "invalid") throw refused("the calling process no longer matches this session's identity holder");
           if (!proof.valid || performance.now() - proof.at > 5000) throw refused("caller process evidence became stale; retry after inspection");
           if (canonical(findIdentityControl(node.store, descriptor.cli, descriptor.session_id)) !== canonical(descriptor)
