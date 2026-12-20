@@ -2,7 +2,7 @@
 import { canonical } from "./crypto.ts";
 import { findIdentityControl, identityControlKey, identityGeneration, inspectIdentityControlCaller, listIdentityControls, publishIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS, type IdentityLease } from "./identity-leases.ts";
-import { claudeSessionId, sleepSync } from "./proc.ts";
+import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.ts";
 import { kimiInstances } from "./kimi-web.ts";
 import type { MbxNode } from "./node.ts";
 
@@ -198,7 +198,9 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
   for (let attempt = 0; ; attempt++) {
     if (attempt) sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt - 1]);
     try {
-      const { descriptor, token, start } = authorize();
+      // T915: candidate ancestry is one synchronous selection. End the snapshot
+      // before the winning lease is checked again. Each retry obtains a new table.
+      const { descriptor, token, start } = withProcSnapshot(authorize);
       return leases.prepare([descriptor.agent], [descriptor.mcp_pid], () => {
         const guarded = () => {
           // Re-collect the caller proof immediately before the operation: the freshness window then
