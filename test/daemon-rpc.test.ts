@@ -106,8 +106,10 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.deepEqual(data(await rpc("status", { cli: "claude" })), await cliJson("status", "--cli", "claude", "--json", "--schema", "mbx.status/v1"));
   assert.deepEqual(data(await rpc("status", { cli: "claude", session: lease.session_id })),
     await cliJson("status", "--cli", "claude", "--session", lease.session_id, "--json", "--schema", "mbx.status/v1"));
-  assert.deepEqual(data(await rpc("identity.list", { all: true })), await cliJson("identity", "list", "--all", "--json"));
-  assert.deepEqual(data(await rpc("identity.list", { project })), await cliJson("identity", "list", "--project", project, "--json"));
+  // identity list stamps the time it looked (observed_at); everything else is the same snapshot.
+  const observed = (o: unknown) => ({ ...(o as Record<string, unknown>), observed_at: typeof (o as { observed_at?: unknown }).observed_at });
+  assert.deepEqual(observed(data(await rpc("identity.list", { all: true }))), observed(await cliJson("identity", "list", "--all", "--json")));
+  assert.deepEqual(observed(data(await rpc("identity.list", { project }))), observed(await cliJson("identity", "list", "--project", project, "--json")));
   assert.equal(data(await rpc("agents")), (await cli("agents")).stdout);
   assert.deepEqual(data(await rpc("search.tasks", { as: "relayed", tasks: "T7,T8", project })),
     await cliJson("search", "--as", "relayed", "--tasks", "T7,T8", "--project", project, "--json"));
