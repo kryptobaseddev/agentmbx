@@ -7,7 +7,7 @@
 //   node scripts/capability-inventory.mjs --json    print it as JSON
 //   node scripts/capability-inventory.mjs --summary   bounded JSON counts and links to the full report
 //   node scripts/capability-inventory.mjs --check   exit 1 if a surface has no verdict or a verdict names no surface
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -128,7 +128,11 @@ function render(fmt) {
   return lines.join("\n");
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  if (process.argv.includes("--check")) { const p = check(); if (p.length) { console.error(p.join("\n")); process.exit(1); } console.log(`ok: ${surfaces().length} surfaces, all with verdicts`); }
-  else console.log(render(process.argv.includes("--summary") ? "summary" : process.argv.includes("--json") ? "json" : "md"));
+// A symlinked checkout or macOS /var can leave argv[1] different from the resolved module URL.
+if (process.argv[1] && existsSync(process.argv[1]) && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  if (process.argv.includes("--check")) {
+    const all = surfaces({ discoverTests: false }), problems = check(all);
+    if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+    console.log(`ok: ${all.length} surfaces, all with verdicts`);
+  } else console.log(render(process.argv.includes("--summary") ? "summary" : process.argv.includes("--json") ? "json" : "md"));
 }

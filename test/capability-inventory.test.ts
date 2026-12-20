@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error plain ESM script without types
@@ -49,11 +49,20 @@ test("T916: missing verdicts fail summary without reading test bodies or promoti
   for (const name of ["cli", "mcp", "http", "relay"]) writeFileSync(join(root, "src", name + ".ts"), "");
   // The test directory is listable but reading this entry as a file would fail.
   mkdirSync(join(root, "test/placeholder.test.ts"));
-  const summary = run(fixture, "--summary", 1);
+  symlinkSync(join(root, "scripts"), join(root, "linked"), "junction");
+  const alias = join(root, "linked/capability-inventory.mjs");
+  const summary = run(alias, "--summary", 1);
   assert.equal(summary.total, 4);
   assert.equal(summary.integrityErrors, 4);
   assert.equal(summary.withoutTestLinks, 4);
   writeFileSync(join(root, "test/match.test.ts"), 'import "../src/cli.ts";');
   const full = run(fixture, "--json");
   assert.ok(full.surfaces.every((row: { coverage: string }) => row.coverage !== "runtime-tested"));
+  const surfaces = Object.fromEntries(full.surfaces.map(({ id }: { id: string }) =>
+    [id, { verdict: "keep", reason: "fixture", review: "inventoried", tests: [] }]));
+  mkdirSync(join(root, "inventory"));
+  writeFileSync(join(root, "inventory/verdicts.json"), JSON.stringify({ surfaces }));
+  const checked = spawnSync(process.execPath, [alias, "--check"], { encoding: "utf8" });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.match(checked.stdout, /^ok: 4 surfaces, all with verdicts/);
 });
