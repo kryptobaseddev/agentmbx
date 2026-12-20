@@ -2569,9 +2569,10 @@
   "module:src/mcp-relay.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader).",
+   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader). T929: also answers MBXRPC1 (daemon-rpc.ts) with peerPid.",
    "tests": [
-    "mcp-relay-daemon.test.ts"
+    "mcp-relay-daemon.test.ts",
+    "daemon-rpc.test.ts"
    ]
   },
   "module:src/mcp-startup.ts": {
@@ -3996,6 +3997,30 @@
    "reason": "T927: cli.ts archive retires the caller's own unacked mail before a UTC cutoff (preview, archive, --undo <batch>) under the caller's lease (withCliIdentity), like ack; not an ack and not retention.",
    "tests": [
     "inbox-archive.test.ts"
+   ]
+  },
+  "module:src/cli-ops.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T929: the CLI verb bodies the daemon RPC also serves (sendJson, inboxJson, statusHudJson, agentsLines, identityRequest); imported by cli.ts and daemon-rpc.ts so the RPC data is the CLI's --json data by construction.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "module:src/daemon-rpc.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T929: MBXRPC1 on mcp.sock (parseRpcLine, runRpcVerb, startRpcHost): CLEO's mailbox verbs without a CLI spawn, caller pid from peer credentials, deadline and outcome on every error; imported by mcp-relay.ts.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "module:src/daemon-rpc-worker.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T929: the worker thread daemon-rpc.ts starts, with its own store connection, so an RPC's busy waits and ps calls never block the daemon's event loop.",
+   "tests": [
+    "daemon-rpc.test.ts"
    ]
   }
  },
