@@ -1,0 +1,174 @@
+// T928. Exercise production v2 and replay against temporary hosts only. Transport
+// settlement, capture and application acknowledgement are three independent facts.
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { commitCatchup, initCatchup, missedCount, readCatchup } from "../src/catchup.ts";
+import { generateKeyPair } from "../src/crypto.ts";
+import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
+import { MbxNode } from "../src/node.ts";
+import { SqliteRelayStore } from "../src/relay-store.ts";
+import { relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle } from "../src/relay-v2.ts";
+import { RelayCore, startRelayServer } from "../src/relay.ts";
+import { encodeReplayFrame, replayMaximum, type ReplayPage } from "../src/replay.ts";
+
+function claim(node: MbxNode, name: string) {
+  return new IdentityLeases(node.store).claim(name, {
+    pid: process.pid, start: inspectLeaseProcess(process.pid).start!, keyFp: "aaaa-bbbb-cccc-dddd", cli: "test", sessionId: name,
+  }).token;
+}
+
+// Same unfiltered snapshot boundary as mbx_catchup. A second call without
+// commit reads the same page. Never assume a dense global visibility sequence.
+function resume(node: MbxNode, name: string, token: string, limit: number) {
+  const record = readCatchup(node.store, name);
+  assert.ok(record);
+  const cursor = encodeReplayFrame({ v: 1, mailbox: name, epoch: record.epoch, filter: record.filter,
+    position: record.position, end: replayMaximum(node.store, name) });
+  return node.replay(name, token, { cursor, limit, maxBytes: 262144 });
+}
+
+const ids = (page: ReplayPage) => page.messages.map(m => m.id);
+const elapsed = (start: number) => +(performance.now() - start).toFixed(2);
+
+// Test oracle for a closed fixture with known arrivals and no pruning, aliases or
+// archive. In production a missing inbox row alone cannot certify completion.
+function progress(node: MbxNode, name: string, ordered: string[]) {
+  const open = new Set(node.inbox(name).map(m => m.id));
+  const hole = ordered.findIndex(id => open.has(id));
+  return { uncaptured: missedCount(node.store, name).missed, open: open.size, floor: hole < 0 ? ordered.length : hole };
+}
+
+test("T928: a lost accept, offline reader and host restarts preserve one copy per recipient and independent progress", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "mbx-consumers-"));
+  const host = (name: string) => new MbxNode(join(dir, name), { host: name });
+  let a = host("alpha"), b = host("beta");
+  const db = new SqliteRelayStore(join(dir, "relay.db"));
+  const core = new RelayCore({ maxPull: 1 }, { store: db, key: generateKeyPair() });
+  const server = await startRelayServer(core, 0, "127.0.0.1");
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close(); a.close(); b.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  for (const [local, peer] of [[a, b], [b, a]]) {
+    local.addApprovedPeer({ host: peer.host, pubkey: peer.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  }
+  a.registerAgent("alice");
+  for (const name of ["bob", "cara"]) {
+    b.registerAgent(name);
+    initCatchup(b.store, name, null, "fixture");
+  }
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const open = async (node: MbxNode, f: typeof fetch = fetch) => {
+    const session = await relayOpen(node, url, f);
+    assert.ok(session);
+    return session;
+  };
+  let blocked = 0, lost = 0;
+  const offline = await open(b, async (input, init) => {
+    if (String(input).includes("/v2/relay/items?")) { blocked++; throw new Error("offline"); }
+    return fetch(input, init);
+  });
+  const sender = await open(a, async (input, init) => {
+    const res = await fetch(input, init);
+    if (init?.method === "POST" && String(input).endsWith("/v2/relay/items") && res.ok) {
+      await res.arrayBuffer(); lost++; throw new Error("response lost after commit");
+    }
+    return res;
+  });
+  const send = (key: string) => a.send({ from: "alice", to: ["bob@beta", "cara@beta"], subject: "check", body: "same content" },
+    undefined, undefined, undefined, undefined, { key }).envelope.id;
+  const start = performance.now();
+  const first = send("one"), second = send("two");
+  assert.notEqual(first, second, "two intentional sends with identical content");
+  // Only the LAN retry timer is accelerated. All v2 requests cross loopback HTTP.
+  a.store.db.prepare("UPDATE outbox SET attempts=2, next_at=?").run(new Date(0).toISOString());
+  assert.equal((await relayPushOutbox(a, sender)).accepted, 0);
+  assert.equal(lost, 1);
+  assert.equal(core.store.lastSeq(b.key.publicKey), 2);
+  assert.equal(await relayReceive(b, offline), 0);
+  assert.ok(blocked > 0);
+  assert.equal(b.inbox("bob").length, 0);
+  a.close(); a = host("alpha");
+  assert.throws(() => send("one"), { code: "IDEMPOTENT_DUPLICATE", id: first });
+  const sa = await open(a);
+  assert.equal((await relayPushOutbox(a, sa)).accepted, 2);
+  assert.equal(core.store.lastSeq(b.key.publicKey), 2, "wire retries did not allocate new positions");
+  assert.equal(relaySettle(a).settled, 0, "acceptance is not delivery");
+  const reconnect = performance.now();
+  const sb = await open(b);
+  assert.equal(await relayReceive(b, sb), 2);
+  const visibleMs = elapsed(reconnect);
+  assert.equal(await relayReceive(b, sb), 0);
+  assert.equal(core.pullItems(b.key.publicKey).items.length, 0);
+  b.store.db.prepare("UPDATE receipt_outbox SET attempts=2, next_at=?").run(new Date(0).toISOString());
+  assert.ok(await relayPushReceipts(b, sb) >= 2);
+  await relayReceive(a, sa);
+  assert.deepEqual(relaySettle(a), { settled: 2, unconfirmed: 0 });
+  const settledMs = elapsed(start);
+
+  const token = claim(b, "bob");
+  const ordered = ids(b.replay("bob", token));
+  assert.deepEqual([...ordered].sort(), [first, second].sort());
+  assert.deepEqual(ids(b.replay("cara", claim(b, "cara"))), ordered);
+  const slow = progress(b, "cara", ordered);
+  assert.deepEqual(slow, { uncaptured: 2, open: 2, floor: 0 });
+  const page = resume(b, "bob", token, 1);
+  assert.ok(page.has_more);
+  assert.deepEqual(ids(resume(b, "bob", token, 1)), ids(page));
+  assert.throws(() => commitCatchup(b.store, "cara", page.next_cursor, "fixture"), { code: "CURSOR_SCOPE_MISMATCH" });
+  const capture = join(dir, "page.json");
+  writeFileSync(capture, JSON.stringify(page), { flush: true });
+  commitCatchup(b.store, "bob", page.next_cursor, "fixture");
+  b.close(); b = host("beta");
+  assert.ok(commitCatchup(b.store, "bob", page.next_cursor, "fixture").noop);
+  const next = resume(b, "bob", claim(b, "bob"), 1);
+  assert.deepEqual([...ids(JSON.parse(readFileSync(capture, "utf8"))), ...ids(next)], ordered);
+  assert.deepEqual(progress(b, "bob", ordered), { uncaptured: 1, open: 2, floor: 0 });
+  writeFileSync(join(dir, "next.json"), JSON.stringify(next), { flush: true });
+  commitCatchup(b.store, "bob", next.next_cursor, "fixture");
+  b.ack(ordered[1], "bob");
+  const gap = progress(b, "bob", ordered);
+  assert.deepEqual(gap, { uncaptured: 0, open: 1, floor: 0 });
+  b.ack(ordered[0], "bob");
+  const done = progress(b, "bob", ordered);
+  assert.deepEqual(done, { uncaptured: 0, open: 0, floor: 2 });
+  assert.deepEqual(progress(b, "cara", ordered), slow);
+  console.log("T928 loopback", JSON.stringify({ visibleMs, settledMs, gap, done, slow }));
+});
+
+test("T928: a durable checkpoint fetches just the new suffix at several backlog sizes", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-suffix-"));
+  const n = new MbxNode(home, { host: "edge" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }); });
+  const token = claim(n, "reader");
+  initCatchup(n.store, "reader", null, "fixture");
+  const send = () => n.send({ from: "writer", to: ["reader"], subject: "update", body: "delta" }).envelope.id;
+  const history: string[] = [];
+  const bytes = (page: ReplayPage) => Buffer.byteLength(JSON.stringify(page));
+  for (const prior of [1, 16, 128]) {
+    while (history.length < prior) history.push(send());
+    const checkpoint = resume(n, "reader", token, 200);
+    assert.equal(checkpoint.has_more, false);
+    assert.deepEqual(ids(checkpoint), history.slice(history.length - missedCount(n.store, "reader").missed));
+    commitCatchup(n.store, "reader", checkpoint.next_cursor, "fixture");
+    history.push(send());
+    const start = performance.now();
+    const all = n.replay("reader", token, { limit: 200, maxBytes: 262144 });
+    const fullMs = elapsed(start);
+    const since = performance.now();
+    const delta = resume(n, "reader", token, 200);
+    const deltaMs = elapsed(since);
+    assert.equal(all.has_more || delta.has_more, false);
+    assert.deepEqual(ids(all), history);
+    assert.deepEqual(delta.messages, all.messages.slice(prior));
+    assert.equal(delta.messages.length, 1);
+    assert.equal(delta.next_cursor, all.next_cursor);
+    assert.ok(bytes(delta) < bytes(all));
+    console.log("T928 suffix", JSON.stringify({ prior, fullBytes: bytes(all), deltaBytes: bytes(delta), fullMs, deltaMs }));
+  }
+});
