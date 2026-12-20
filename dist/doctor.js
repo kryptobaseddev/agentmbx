@@ -28,7 +28,7 @@ import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.js";
 import { appVersionWarning } from "./service.js";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.js";
-import { currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
+import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
 import { mailboxLiveness } from "./receipts.js";
 import { CODEX_VERSIONS } from "./codex-hook-trust.js";
 import { liveWatcher } from "./wake.js";
@@ -776,7 +776,7 @@ export function codexHooksChecks(ctx) {
     const fix = "Run agentmbx codex-hooks inspect or review Codex’s normal trust prompts. If hooks are unavailable, use MCP mbx_whoami then mbx_catchup";
     let features;
     try {
-        features = parseToml(readFileSync(join(ctx.home, ".codex", "config.toml"), "utf8")).features;
+        features = parseToml(readFileSync(join(codexDir(ctx.home), "config.toml"), "utf8")).features;
     }
     catch {
         return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but ~/.codex/config.toml is unreadable or invalid; native hook support and consent are unverified", fix }];

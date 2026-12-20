@@ -73,6 +73,8 @@ export declare function mcpNodeScriptCurrent(entry: {
  *  current when that node meets the engines floor, so setup leaves the bytes alone. A missing or
  *  too-old node, or a script that resolves elsewhere, is rewritten. */
 export declare function hookNamesInstalledEntry(command: string, sub: string, cli: string, cmd?: string[]): boolean;
+/** T921: Codex reads $CODEX_HOME (default ~/.codex). Like KIMI_CODE_HOME and GROK_HOME, honored only when `home` is the real homedir. */
+export declare const codexDir: (home: string) => string;
 export declare const agyMcpConfigPath: (home: string) => string;
 export declare const agyHooksConfigPath: (home: string) => string;
 export declare const agySettingsPath: (home: string) => string;
