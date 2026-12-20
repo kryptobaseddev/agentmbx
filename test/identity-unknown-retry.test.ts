@@ -77,6 +77,41 @@ test("inspectIdentityControlCaller answers valid, invalid or unknown; a definite
   assert.equal(ask().state, "invalid", "a complete ancestry without the provider is a refusal");
 });
 
+// T915: many provider sessions share a host. Only the original reader belongs
+// to this caller; the others have a live holder outside the caller's ancestry.
+function busyHost(t: TestContext) {
+  const w = world(t);
+  const leases = new IdentityLeases(w.node.store);
+  for (let i = 0; i < 15; i++) {
+    const agent = `other-${i}`, sessionId = `other-session-${i}`, keyFp = `aaaa-bbbb-cccc-${String(i).padStart(4, "0")}`;
+    const lease = leases.claim(agent, { pid: w.mcp, start: w.start(w.mcp), keyFp, cli: "kimi", sessionId });
+    publishIdentityControl(w.node.store, { ...w.descriptor, agent, session_id: sessionId, lease_session_id: sessionId,
+      parent_pid: w.mcp, parent_start: w.start(w.mcp), control_key: keyFp, generation: identityGeneration(lease.token) });
+  }
+  w.reset();
+  return w;
+}
+
+test("CLI reads one ancestry table for 16 candidates and re-checks the winner independently", t => {
+  const w = busyHost(t);
+  assert.equal(withCliIdentity(w.node, { readOnly: true }, agent => agent), "reader");
+  assert.equal(w.reads.table, 2);
+  w.reset();
+  w.fail.table = 1;
+  assert.equal(withCliIdentity(w.node, {}, agent => agent), "reader");
+  assert.equal(w.reads.table, 3, "one failed scan, a fresh retry and an independent final proof");
+});
+
+test("CLI refuses a live holder PID reused with a different birth time in a multi-session scan", t => {
+  const w = busyHost(t);
+  w.row(w.mcp).utc = "Sat Oct  3 08:02:00 2026";
+  let ran = false;
+  const r = timed(() => withCliIdentity(w.node, {}, () => { ran = true; }));
+  assert.equal(r.error?.code, "IDENTITY_NO_CALLER_LEASE");
+  assert.equal(ran, false);
+  assert.equal(w.reads.table, 1);
+});
+
 test("CLI caller check: unknown ancestry is retried and succeeds, where it used to report IDENTITY_NO_CALLER_LEASE", t => {
   const w = world(t);
   w.fail.table = 1;

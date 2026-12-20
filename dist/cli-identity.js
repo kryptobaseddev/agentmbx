@@ -2,7 +2,7 @@
 import { canonical } from "./crypto.js";
 import { findIdentityControl, identityControlKey, identityGeneration, inspectIdentityControlCaller, listIdentityControls, publishIdentityControl } from "./identity-control.js";
 import { IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS } from "./identity-leases.js";
-import { claudeSessionId, sleepSync } from "./proc.js";
+import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.js";
 import { kimiInstances } from "./kimi-web.js";
 const refused = (message) => Object.assign(new Error(message), { code: "IDENTITY_LEASE_REQUIRED" });
 /** Evidence that could not be read: neither a holder nor a refusal, so the caller retries it (T340). */
@@ -210,7 +210,9 @@ function withIdentity(node, selection, descriptors, operation) {
         if (attempt)
             sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt - 1]);
         try {
-            const { descriptor, token, start } = authorize();
+            // T915: candidate ancestry is one synchronous selection. End the snapshot
+            // before the winning lease is checked again. Each retry obtains a new table.
+            const { descriptor, token, start } = withProcSnapshot(authorize);
             return leases.prepare([descriptor.agent], [descriptor.mcp_pid], () => {
                 const guarded = () => {
                     // Re-collect the caller proof immediately before the operation: the freshness window then
