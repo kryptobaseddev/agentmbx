@@ -3,6 +3,7 @@
 // HostPresenceBody (apps/api/src/mbx/host-presence.ts, cleo-nexus origin/main 2026-12-17).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createPublicKey, verify } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
@@ -118,6 +119,74 @@ test("link file: private, validated, removable; core export", async (t) => {
   assert.equal(Buffer.from(st.x25519_pub, "base64url").toString("base64"), node.encKey.publicKey);
   assert.equal(removeNexusLink(node), true);
   assert.equal(core.nexusStatus(node).linked, false);
+});
+
+test("T857 Nexus CLI reports only the current link across processes, relink and unlink", async (t) => {
+  const node = home(t), timer = newPresenceTimer();
+  const first = await fakeNexus(t, { hostPub: hostPubOf(node), acceptsProjectIds: true });
+  const second = await fakeNexus(t, { hostPub: hostPubOf(node), acceptsProjectIds: true });
+  addMailbox(node, "reviewer", { cli: "codex", project: "019a1b2c3d4e" });
+  const nexusCli = (...args: string[]) => {
+    const r = spawnSync(process.execPath, ["bin/agentmbx.js", "nexus", ...args], {
+      encoding: "utf8", timeout: 20_000,
+      env: { ...process.env, MBX_HOME: node.home, MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const link = (url: string) => JSON.parse(nexusCli("link", "--enrolment", ENROLMENT, "--api-url", url, "--json"));
+  const status = () => JSON.parse(nexusCli("status", "--json"));
+  assert.equal(status().linked, false);
+  const linked = link(first.url + "/");
+  assert.equal(linked.api_url, first.url);
+  assert.equal(linked.enrolment_id, ENROLMENT);
+  assert.equal(linked.last_result, null);
+  assert.deepEqual(status(), linked);
+  const nowMs = Date.now();
+  assert.equal(await presenceTick(node, timer, { nowMs }), "posted");
+  assert.equal(first.seen.length, 1);
+  assert.equal(status().accepted, 1);
+
+  const fresh = link(second.url);
+  assert.equal(fresh.last_result, null, "a new endpoint has never accepted this host");
+  assert.equal(fresh.last_ok_at, null);
+  assert.equal(fresh.accepted, null);
+  assert.deepEqual(status(), fresh);
+  assert.equal(await presenceTick(node, timer, { nowMs: nowMs + 1 }), "posted", "publish on the next tick after relink");
+  assert.equal(second.seen.length, 1);
+  assert.equal(status().last_result, "ok");
+
+  const receipt = JSON.parse(nexusCli("unlink", "--json"));
+  const removed = status();
+  assert.deepEqual(receipt, { ...removed, unlinked: true });
+  assert.equal(JSON.parse(nexusCli("unlink", "--json")).unlinked, false);
+  assert.equal(removed.linked, false);
+  assert.equal(removed.last_result, null);
+  assert.equal(await presenceTick(node, timer, { nowMs: nowMs + HEARTBEAT_MS + 2 }), "unlinked");
+  assert.deepEqual([first.seen.length, second.seen.length], [1, 1]);
+});
+
+test("T857 replacing an enrolment drops its retry delay and ignores late responses", async (t) => {
+  const node = home(t), timer = newPresenceTimer(), nowMs = Date.now();
+  const url = "http://127.0.0.1:9", other = "0190f5c2-7b1e-7a00-8000-000000000002";
+  writeNexusLink(node.home, ENROLMENT, url, new Date(nowMs));
+  const fail = async () => new Response("", { status: 503 });
+  assert.equal(await presenceTick(node, timer, { nowMs, fetch: fail }), "failed");
+  assert.equal(await presenceTick(node, timer, { nowMs: nowMs + 1, fetch: fail }), "skipped");
+
+  writeNexusLink(node.home, other, url, new Date(nowMs));
+  assert.equal(readPresenceState(node).failures, 0);
+  const late = async () => {
+    removeNexusLink(node);
+    writeNexusLink(node.home, other, url, new Date(nowMs + 2));
+    return Response.json({ accepted: 1 });
+  };
+  assert.equal(await presenceTick(node, timer, { nowMs: nowMs + 1, fetch: late }), "skipped");
+  assert.equal(readPresenceState(node).last_result, null);
+  assert.equal(nexusPresenceCheck(node).level, "info");
+  const unlink = async () => { removeNexusLink(node); return Response.json({ accepted: 1 }); };
+  assert.equal(await presenceTick(node, timer, { nowMs: nowMs + 2, fetch: unlink }), "unlinked");
+  assert.equal(readPresenceState(node).last_attempt_at, null);
 });
 
 test("unlinked host: no network call, doctor says why and names the cleo command", async (t) => {
