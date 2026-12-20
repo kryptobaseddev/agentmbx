@@ -2555,6 +2555,14 @@
     "prune-lock-time.test.ts"
    ]
   },
+  "module:src/mcp-handover.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T930: imported by mcp.ts and mcp-lifecycle.ts; whether an in-process MCP server may hand over to the daemon relay (handoverPlan, probeRelay) and the per-pid reason doctor shows when it stays in-process.",
+   "tests": [
+    "mcp-relay-handover.test.ts"
+   ]
+  },
   "module:src/mcp-lifecycle.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

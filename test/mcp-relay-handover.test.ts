@@ -132,7 +132,7 @@ test("handoverPlan and probeRelay name every reason to stay in-process", async (
   assert.match((handoverPlan({ MBX_MCP_RELAY: "1" }, { execve: false, launcher }) as { blocked: string }).blocked, /no process.execve/);
   assert.match((handoverPlan({ MBX_MCP_RELAY: "1", PATH: "/bin" }, { execve: true, launcher: null }) as { blocked: string }).blocked, /no agentmbx launcher/);
   const fellBack = handoverPlan({ MBX_MCP_RELAY: "1", MBX_MCP_HANDOVER_AT: "1000", MBX_MCP_RELAY_REFUSED: "error shim 5 is not a live child of 4" }, { execve: true, launcher, now: 2000 });
-  assert.match((fellBack as { blocked: string }).blocked, /fell back to in-process .*not a live child; retrying after/);
+  assert.match((fellBack as { blocked: string }).blocked, /fell back to in-process .*not a live child of 4; retrying after/);
   assert.match((handoverPlan({ MBX_MCP_RELAY: "1", PATH: "/nonexistent" }, { execve: true, launcher }) as { blocked: string }).blocked, /nc is not on PATH/);
   const bin = mkdtempSync(join(tmpdir(), "mbx-nc-"));
   writeFileSync(join(bin, "nc"), "#!/bin/sh\n", { mode: 0o755 });

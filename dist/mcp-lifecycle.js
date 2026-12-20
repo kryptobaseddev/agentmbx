@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { z } from "./vendor/zod.js";
 import { inspectLeaseProcess, inspectLeaseProcesses, processGone } from "./identity-leases.js";
 import { LSOF, procSeams, recordedStartMatches, stdioEndpoint } from "./proc.js";
+import { readHandoverNote } from "./mcp-handover.js";
 const pid = z.number().int().min(2).max(2 ** 31 - 1);
 const birth = z.string().min(1).max(300).nullable();
 const recordSchema = z.object({
@@ -411,7 +412,15 @@ export function mcpRelayCheck(home, inspect = inspectLeaseProcesses) {
     const relayed = pids.filter(p => live.get(p)?.alive === true).length;
     const inv = mbxProcessInventory(home, inspect), inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
     const rss = inProcess.reduce((a, p) => a + (p.rssBytes ?? 0), 0);
+    // T930: why each in-process server has not moved onto the relay, as it last recorded (same pid and birth only).
+    const why = new Map();
+    for (const p of inProcess) {
+        const n = readHandoverNote(home, p.pid);
+        if (n && (!n.start || !p.start || recordedStartMatches(n.start, p.start)))
+            why.set(n.reason, (why.get(n.reason) ?? 0) + 1);
+    }
+    const reasons = [...why].map(([r, n]) => `${n} × ${r}`).join("; ");
     return { id: "mcp-relay", level: "ok",
         label: `MCP sessions: ${relayed} relayed through the daemon, ${inv.unavailable ? "unknown" : inProcess.length} in-process (${(rss / 1024 ** 2).toFixed(0)} MiB RSS)`,
-        ...(inProcess.length && !inv.unavailable ? { fix: "in-process servers are sessions started before the relay or with MBX_MCP_RELAY=0; a new session uses the relay" } : {}) };
+        ...(inProcess.length && !inv.unavailable ? { fix: `in-process servers move onto the relay at an idle point once the daemon relay answers (MBX_MCP_HANDOVER=0 opts out)${reasons ? `; still in-process: ${reasons}` : ""}` } : {}) };
 }
