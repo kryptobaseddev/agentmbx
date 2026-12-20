@@ -106,3 +106,8 @@ backups/
 # Session journals — T1263 PSYCHE E6 (sensitive session data — task IDs, notes, agent IDs)
 # Retain locally for meta-agent training; never commit to project git.
 session-journals/
+
+# Added by cleo: CLEO-required entries missing from this file
+!owner-settings.json
+nexus-link.json
+quarantine/

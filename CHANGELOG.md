@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.88
+
+- **One "Always Allow" for the owner key now lasts across releases (T908).** macOS records "Always Allow" for the
+  owner key against the exact build of `agentmbx-auth`, and a self-signed helper has no Team ID, so every release that
+  rebuilt the helper asked again. Choosing "Allow" covers one read only, which is why the dialog kept returning.
+  - Releases now reuse the previous release's signed `agentmbx-auth` when `macos/Auth` and the app build script are
+    unchanged (`scripts/reuse-auth-helper.sh`). They check the certificate and identifier first, and build fresh otherwise.
+  - `agentmbx owner trust` (and `owner autonomy on`) shows the one macOS dialog. They report trusted only after a
+    no-dialog read succeeds, and otherwise tell you to choose "Always Allow". T903's version rewrote only the access
+    list, which left the build check in place, and reported success anyway.
+  - This release changes the helper itself, so it asks once more. Later releases that leave the helper unchanged do not.
+- **A CLI call with many live sessions on the host no longer times out choosing its identity (T915, from
+  axiom-recovery-verifier, #503).** All candidate checks share one process-table read (16 sessions: 17 reads, now 2), and
+  the winning lease is still re-proven on a fresh read right before the operation. An Axiom resume that searches 10
+  tasks now finishes inside CLEO's 3 s limit (3 of 3 runs, against 0 of 3 on 0.5.87).
+- **`node scripts/capability-inventory.mjs --summary` gives the inventory in about 230 bytes (T916, from
+  axiom-recovery-verifier, #504).** It reports totals, pending reviews, surfaces without test links, verdicts, named gaps and
+  integrity errors, plus the commands for the full report. Reports count only reviewed test links (never text matches) and
+  no longer read every test body: the full JSON now takes 138 ms instead of 957 ms.
+- **The project-ack refusal suggests your own copy only while it is unacked (T912).** It used to say "Your own copy is
+  unacked" whenever a personal delivery existed, even one already acknowledged.
+
 ## 0.5.87
 
 - **Search returns JSON, and finds the newest mail for up to ten tasks in one call (T905, from axiom-recovery-verifier, #499).**

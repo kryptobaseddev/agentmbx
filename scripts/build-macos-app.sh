@@ -39,7 +39,11 @@ compile() { # <output> <swift files…>
 echo "==> compiling"
 compile "$APP/Contents/MacOS/agentmbx-notify" "$ROOT/macos/Notifier/main.swift"
 compile "$APP/Contents/MacOS/agentmbx-daemon" "$ROOT/macos/Launcher/main.swift"
-compile "$APP/Contents/MacOS/agentmbx-auth" "$ROOT/macos/Auth/main.swift"
+# T908: MBX_REUSE_AUTH=<previous release's signed agentmbx-auth> keeps its exact build (cdhash), so the owner key's
+# "Always Allow" survives the release. Used only with a certificate identity, after checking the same certificate.
+REUSE="${MBX_REUSE_AUTH:-}"
+[[ -n "$REUSE" && -n "$IDENTITY" && -f "$REUSE" ]] || REUSE=""
+[[ -n "$REUSE" ]] || compile "$APP/Contents/MacOS/agentmbx-auth" "$ROOT/macos/Auth/main.swift"
 
 echo "==> icon"
 swiftc -O "$ROOT/macos/Icon/make-icon.swift" -o "$TMP/make-icon"
@@ -60,7 +64,21 @@ if [[ -n "$IDENTITY" ]]; then
   "${sign[@]}" "$APP/Contents/MacOS/agentmbx-daemon"
   # the owner key's Keychain item trusts this helper by its designated requirement (identifier + certificate):
   # keep the identifier fixed so every release signed with the same certificate is trusted without a dialog
-  "${sign[@]}" --identifier com.agentmbx.auth "$APP/Contents/MacOS/agentmbx-auth"
+  if [[ -n "$REUSE" ]]; then
+    # the reused helper must carry this release's certificate and identifier, or it is built and signed fresh
+    # an unsigned or unreadable previous helper makes codesign fail: that means "build fresh", never abort (set -e)
+    want="$(codesign -d -r- "$APP/Contents/MacOS/agentmbx-daemon" 2>&1 | sed -n 's/^designated => .*\(certificate root = H"[0-9a-f]*"\).*/\1/p' || true)"
+    have="$(codesign -d -r- "$REUSE" 2>&1 | sed -n 's/^designated => //p' || true)"
+    if [[ -n "$want" && "$have" == "identifier \"com.agentmbx.auth\" and $want" ]] && codesign --verify --strict "$REUSE" 2>/dev/null; then
+      cp -p "$REUSE" "$APP/Contents/MacOS/agentmbx-auth"
+      echo "reused the previous release's signed agentmbx-auth (same source and certificate)"
+    else
+      echo "note: the previous agentmbx-auth has another signature; building it fresh" >&2
+      compile "$APP/Contents/MacOS/agentmbx-auth" "$ROOT/macos/Auth/main.swift"
+      REUSE=""
+    fi
+  fi
+  [[ -n "$REUSE" ]] || "${sign[@]}" --identifier com.agentmbx.auth "$APP/Contents/MacOS/agentmbx-auth"
   "${sign[@]}" "$APP"
   echo "signed with: $IDENTITY"
   codesign -d -r- "$APP/Contents/MacOS/agentmbx-auth" 2>&1 | sed -n 's/^designated => /    agentmbx-auth designated requirement: /p'

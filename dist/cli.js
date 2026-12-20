@@ -2300,12 +2300,14 @@ async function owner(node, pos, str, o) {
             die("owner trust is for the macOS Keychain owner key");
         if (await ownerKeyTrust("check") === true)
             return console.log("the owner key already trusts agentmbx-auth: no Keychain dialogs when AgentMBX signs");
-        process.stderr.write("macOS will ask once to change the owner key's access: approve it.\n");
+        process.stderr.write('macOS asks whether agentmbx-auth may use your owner key (once for each owner key item that still asks): enter your login password and choose "Always Allow" (not "Allow").\n');
         const t = await ownerKeyTrust("set");
         node.store.audit("owner.key_trusted", { trusted: t });
         if (t === null)
             die("this AgentMBX.app predates owner trust: run agentmbx setup, then agentmbx owner trust");
-        return console.log("the owner key now trusts agentmbx-auth: AgentMBX signs without Keychain dialogs (owner autonomy still decides about Touch ID)");
+        if (!t)
+            die('the owner key still asks before each use: run agentmbx owner trust again and choose "Always Allow"');
+        return console.log("the owner key now trusts this agentmbx-auth: AgentMBX signs without Keychain dialogs (owner autonomy still decides about Touch ID)");
     }
     if (sub === "autonomy") {
         // T831 (owner decision 2026-12-17): one approval, then agents sign every owner request with no prompt until off.

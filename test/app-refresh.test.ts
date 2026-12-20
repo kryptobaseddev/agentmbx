@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { generateKeyPair, signData } from "../src/crypto.ts";
 import { appVersion, appVersionWarning, installedAppPath, refreshAppBundle, type Run } from "../src/service.ts";
 
@@ -108,4 +109,21 @@ test("offline: warning, installed app untouched", async () => {
   assert.equal(r.ok, false); assert.match(r.line, /cannot fetch/);
   assert.equal(appVersion(installedAppPath(f.home)), "0.5.1"); assert.equal(existsSync(installedAppPath(f.home)), true);
   f.cleanup();
+});
+
+test("T908: a release reuses the previous signed agentmbx-auth only while the helper source and build script are unchanged", () => {
+  const repo = mkdtempSync(join(tmpdir(), "mbx-reuse-"));
+  const git = (...a: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...a], { encoding: "utf8" });
+  const reuse = (tag: string) => execFileSync("bash", [join(process.cwd(), "scripts/reuse-auth-helper.sh"), tag], { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q");
+  for (const f of ["macos/Auth/main.swift", "scripts/build-macos-app.sh", "src/cli.ts"]) { mkdirSync(dirname(join(repo, f)), { recursive: true }); writeFileSync(join(repo, f), "v1\n"); }
+  git("add", "-A"); git("commit", "-qm", "v1"); git("tag", "v1.0.0");
+  assert.equal(reuse(""), "", "no previous release: build fresh");
+  assert.equal(reuse("v0.0.1"), "", "an unknown tag: build fresh");
+  writeFileSync(join(repo, "src/cli.ts"), "v2\n"); git("commit", "-qam", "cli only");
+  assert.equal(reuse("v1.0.0"), "v1.0.0", "only other code changed: reuse the signed helper");
+  writeFileSync(join(repo, "scripts/build-macos-app.sh"), "v2\n"); git("commit", "-qam", "build script");
+  assert.equal(reuse("v1.0.0"), "", "the build script changed: build fresh");
+  git("tag", "v1.0.1"); writeFileSync(join(repo, "macos/Auth/main.swift"), "v2\n"); git("commit", "-qam", "helper");
+  assert.equal(reuse("v1.0.1"), "", "the helper source changed: build fresh");
 });
