@@ -211,7 +211,9 @@ export function compactStore(store: Store, o: { minFreeFraction?: number; stepPa
         return;
       }
       const step = Math.max(1, o.stepPages ?? COMPACT_DEFAULTS.stepPages), budget = o.budgetMs ?? COMPACT_DEFAULTS.budgetMs;
-      while (storeSpace(store).free_pages > 0 && clock() - started < budget) {
+      // T900: the first step always runs. The budget is measured from the start of the pass (space reads included), so on a slow
+      // machine it could expire before any step and a pass would never make progress.
+      for (let first = true; storeSpace(store).free_pages > 0 && (first || clock() - started < budget); first = false) {
         const left = storeSpace(store).free_pages;
         store.db.exec(`PRAGMA incremental_vacuum(${Math.min(step, left)})`);
         r.released_pages += left - storeSpace(store).free_pages;

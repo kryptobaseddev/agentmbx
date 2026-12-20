@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.5.84
+## 0.5.85
+
+- **Store compaction always makes progress (T900).** Each incremental compaction pass now releases at least one step of free pages. Before, its time budget was counted from the start of the pass, including the space reads, so on a slow machine the budget could run out before the first step and the pass released nothing. That failed the 0.5.84 release run's test job (`T837 ... 0 of 1003`), so 0.5.84 was tagged but never published to npm. This release ships the 0.5.84 changes too.
+
+## 0.5.84 (not published)
 
 - **The daemon answers the Claude post-tool hook too (T899).** The post-tool wrapper already skipped node when nothing had changed. When new mail or a bind moved its marker, it started node, which took about 0.4 s and often hit `store busy` against the daemon: 383 such skips are in this Mac's `hook-skips.log`.
   - It now asks the daemon first (`MBXPOST1` on `mcp.sock`, with `sh` and `nc`). The daemon runs the same decision on its own store connection: the bound session only, once per new unread id. It records `.last` and the `toolseen` snapshot.
