@@ -321,7 +321,8 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
     const host = node.host;
     const fp = fingerprint(node.key.publicKey);
     node.close();
-    const ok = await cli({ MBX_HOME: home }, ["login", "--base-url", auth.base, "--no-browser"]);
+    // Exercise the device exchange even on a host where plain login defers to Cleo.
+    const ok = await cli({ MBX_HOME: home }, ["login", "--standalone", "--base-url", auth.base, "--no-browser"]);
     assert.equal(ok.code, 0, ok.err);
     assert.ok(ok.out.includes(`User code: ${USER}`));
     assert.ok(ok.out.includes(`Host: ${host}  key: ${fp}`));
@@ -344,7 +345,7 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
     assert.deepEqual(JSON.parse(readFileSync(join(home, CLOUD_ENROLMENT_FILE), "utf8")), { ...storedEnrolment, sync_url: "https://sync.example/v1" });
 
     const sshHome = mkdtempSync(join(tmpdir(), "mbx-login-ssh-"));
-    const ssh = await cli({ MBX_HOME: sshHome, SSH_CONNECTION: "127.0.0.1 1 127.0.0.1 2" }, ["login", "--base-url", auth.base]);
+    const ssh = await cli({ MBX_HOME: sshHome, MBX_CLEO_BIN: join(sshHome, "no-cleo"), SSH_CONNECTION: "127.0.0.1 1 127.0.0.1 2" }, ["login", "--base-url", auth.base]);
     assert.equal(ssh.code, 0, ssh.err);
     assert.ok(ssh.out.includes("No browser on this machine. Open the URL above and enter the user code."));
     assert.equal(ssh.out.includes("Opened the verification page."), false);
@@ -382,7 +383,7 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
   const deny = await fakeAuth({ device: deviceBody({ interval: 1 }), polls: [{ error: "access_denied" }] });
   try {
     const home = mkdtempSync(join(tmpdir(), "mbx-login-deny-"));
-    const result = await cli({ MBX_HOME: home }, ["login", "--base-url", deny.base, "--no-browser"]);
+    const result = await cli({ MBX_HOME: home }, ["login", "--standalone", "--base-url", deny.base, "--no-browser"]);
     assert.equal(result.code, 1);
     assert.ok(result.out.includes("Sign-in was denied."));
     assert.ok(result.out.includes("Run `agentmbx login` again if you still want to sign this host in."));
@@ -391,7 +392,7 @@ test("agentmbx login exchanges the device session and fails closed", async () =>
 
   const dead = await closedBase();
   const downHome = mkdtempSync(join(tmpdir(), "mbx-login-down-"));
-  const down = await cli({ MBX_HOME: downHome }, ["login", "--base-url", dead, "--no-browser"]);
+  const down = await cli({ MBX_HOME: downHome }, ["login", "--standalone", "--base-url", dead, "--no-browser"]);
   assert.equal(down.code, 1);
   assert.ok(down.out.includes(`Could not reach the sign-in server at ${dead}.`));
   assert.ok(down.out.includes("Check the address and your network, then run `agentmbx login` again."));
@@ -578,6 +579,10 @@ test("T799: plain login defers to cleo login only when the installed cleo does t
   assert.equal(deferred.code, 0, deferred.err);
   assert.ok(deferred.out.includes("run `cleo login`"));
   assert.equal(existsSync(join(home, CLOUD_ENROLMENT_FILE)), false, "nothing changed");
+  const dead = await closedBase();
+  const standalone = await cli({ MBX_HOME: home, MBX_CLEO_BIN: stub }, ["login", "--standalone", "--base-url", dead, "--no-browser"]);
+  assert.equal(standalone.code, 1);
+  assert.ok(standalone.out.includes(`Could not reach the sign-in server at ${dead}.`));
   const jwk = await cli({ MBX_HOME: home, MBX_CLEO_BIN: stub }, ["login", "--print-host-jwk"]);
   assert.equal(jwk.code, 0, jwk.err);
   assert.deepEqual(Object.keys(JSON.parse(jwk.out)).sort(), ["crv", "kty", "x"]);
