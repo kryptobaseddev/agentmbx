@@ -4,7 +4,7 @@
 // the session goes idle, and after 2 h its project lead (or, with none, each sender: T768) gets one alert. Ids and
 // senders only, never content.
 import type { MbxNode } from "./node.ts";
-import { LIVE_DELIVERY_SQL, type Store } from "./store.ts";
+import { LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, type Store } from "./store.ts";
 import { activeLead } from "./lead-record.ts";
 import { notSlot } from "./project-slot.ts";
 
@@ -23,7 +23,8 @@ export function autoAckRead(store: Store, ids?: string[], agent?: string, now = 
   if (ids && !ids.length) return 0;
   const only = ids ? `AND m.id IN (${ids.map(() => "?").join(",")})` : "";
   const r = store.db.prepare(`UPDATE deliveries SET state='acked', note='auto: read', updated_at=?
-    WHERE state='read' ${agent ? "AND agent=?" : ""} ${ids ? "" : "AND coalesce(note,'')<>'metadata'"} AND msg_id IN (SELECT m.id FROM messages m WHERE ${INFORMATIONAL} ${only})`)
+    WHERE state='read' ${agent ? "AND agent=?" : ""} ${ids ? "" : "AND coalesce(note,'')<>'metadata'"} AND msg_id IN (SELECT m.id FROM messages m WHERE ${INFORMATIONAL} ${only})
+      AND ${LIVE_DELIVERY_ROW_SQL}`)
     .run(iso(now), ...(agent ? [agent] : []), ...(ids ?? []));
   const n = Number(r.changes);
   if (n) store.audit("auto_ack", { ...(agent ? { agent } : {}), count: n, why: "auto: read (informational mail)" });

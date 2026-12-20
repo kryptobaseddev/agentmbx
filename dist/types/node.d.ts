@@ -459,7 +459,7 @@ export declare class MbxNode {
     canSee(m: MessageRow, agent: string, also?: readonly string[]): boolean;
     /** Read-only: fetching a message changes nothing (so every CLI can auto-allow it). "Unread" means "not acked". */
     read(id: string, agent?: string): MessageRow;
-    /** T913: `agent`'s copy's source on the row, when `agent` has a copy (a sender reading its own sent mail has none). */
+    /** T913: the source of the copy `agent` reads: its own, else a project mailbox copy it may read as lead (T493); none for a sender. */
     withSource(m: MessageRow, agent: string): MessageRow;
     /** Pinned current/retired keys and daemon-only exact parent lookups, including mixed-key ancestry. */
     provenanceSources(input: unknown): ProvenanceSources;

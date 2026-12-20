@@ -1378,7 +1378,7 @@ async function run(argv) {
                     const counts = mailboxes.map(name => {
                         const counts = node.store.db.prepare(`SELECT count(*) unread,
               coalesce(sum(json_extract(m.envelope, '$.needs_reply') = 1), 0) needs_reply
-              FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state <> 'acked'`).get(name);
+              FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL}`).get(name);
                         const claims = node.store.db.prepare(`SELECT m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id
               WHERE d.agent=? AND d.state <> 'acked' AND json_type(m.envelope, '$.authority')='object'`).all(name);
                         return { ...counts, owner_authority: claims.filter(m => node.authorityFor(m)?.ok).length };

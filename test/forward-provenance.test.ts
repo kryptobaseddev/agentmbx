@@ -17,7 +17,8 @@ import { moveUnread } from "../src/identity-cleanup.ts";
 import { hudLine, hudStatus } from "../src/hud.ts";
 import { unansweredMail } from "../src/unanswered.ts";
 import { officeBacklog } from "../src/lead-escalation.ts";
-import { dispatchWakes } from "../src/wake.ts";
+import { dispatchWakes, flagUntakenWakes, UNKNOWN_HOLD_MS, UNTAKEN_AFTER_MS } from "../src/wake.ts";
+import { sweepUnanswered } from "../src/unanswered.ts";
 import { opencodeHostSeams } from "../src/opencode-provider.ts";
 import { completeOpencodeWake, resetOpencodeWakeQueue, waitForOpencodeWake } from "../src/opencode-wake-queue.ts";
 
@@ -182,4 +183,44 @@ test("hooks and MCP: imported backlog never raises a notice; live work shows N l
   const read = await client.callTool({ name: "mbx_read", arguments: { ids: [old[0]] } });
   assert.match((read.content as { text: string }[])[0].text, /delivery source: owner-transferred from prior/);
   assert.equal(n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='reader'").get(old[1])!.state, "delivered", "imported backlog is never acked by any of this");
+});
+
+test("import lifecycle: no untaken flag, no rebind or sweep reset, no obligation and no auto-ack for imported mail", async t => {
+  const { n, state } = fixture(t);
+  const prevDesk = process.env.MBX_NO_DESKTOP; process.env.MBX_NO_DESKTOP = "1";
+  t.after(() => { if (prevDesk === undefined) delete process.env.MBX_NO_DESKTOP; else process.env.MBX_NO_DESKTOP = prevDesk; });
+  const note = (id: string) => (n.store.db.prepare("SELECT note FROM deliveries WHERE msg_id=? AND agent='reader'").get(id) as { note: string | null }).note;
+  const mk = (to: string, kind: "request" | "status", needs_reply: boolean) => sendLeased(n, { from: "sender", to: [to], subject: `${kind} item`, body: "b", kind, needs_reply }).envelope.id;
+  // Imported: a needs_reply request already notified in the old mailbox, and an informational status.
+  const req = mk("prior", "request", true), status = mk("prior", "status", false), held = mk("prior", "request", false);
+  n.setDelivery(req, "prior", "notified");
+  n.setDelivery(held, "prior", "notified", "unknown");
+  n.store.tx(() => moveUnread(n, "prior", "reader", { authority: "owner" }));
+  // Live controls of each kind, so every assertion below is non-vacuous.
+  const liveReq = mk("reader", "request", true), liveHeld = mk("reader", "request", false), liveStatus = mk("reader", "status", false);
+  n.setDelivery(liveReq, "reader", "notified");
+  n.setDelivery(liveHeld, "reader", "notified", "unknown");
+  const old = new Date(Date.now() - UNTAKEN_AFTER_MS - UNKNOWN_HOLD_MS - 60_000).toISOString();
+  n.store.db.prepare("UPDATE deliveries SET updated_at=? WHERE agent='reader'").run(old);
+
+  // 1. The untaken sweep flags only the live stuck wake.
+  assert.deepEqual(flagUntakenWakes(n), [{ agent: "reader", count: 1 }]);
+  assert.deepEqual([note(liveReq), note(req)], ["untaken", null]);
+  // 6. The periodic pass (no session bound yet, so nothing is woken) restores held (unknown) live mail only.
+  await dispatchWakes(n);
+  // The live one leaves its unknown hold (then this pass handles it like any delivered mail); the imported one keeps it.
+  assert.deepEqual([note(liveHeld) === "unknown", state(held), note(held)], [false, "notified", "unknown"]);
+  // 2. A rebind re-arms the live untaken wake but never resets imported mail, even one already marked untaken by an older build.
+  n.store.db.prepare("UPDATE deliveries SET note='untaken' WHERE msg_id=? AND agent='reader'").run(req);
+  n.bindSession({ agent: "reader", cli: "opencode", session_id: "ses_t913_rebind", pid: process.pid });
+  assert.deepEqual([state(liveReq), state(req), note(req)], ["delivered", "notified", "untaken"]);
+  // 3. The needs-reply list holds the live request only.
+  assert.deepEqual(n.inbox("reader", { needsReply: true }).map(m => m.id), [liveReq]);
+  // 4. A full read never acks imported mail, nor does the periodic sweep.
+  n.markRead([{ id: status }, { id: liveStatus }], "reader");
+  assert.deepEqual([state(liveStatus), state(status)], ["acked", "read"]);
+  n.markRead([{ id: status }], "reader", { mode: "metadata" });
+  n.store.db.prepare("UPDATE deliveries SET note=NULL WHERE msg_id=? AND agent='reader'").run(status);
+  sweepUnanswered(n);
+  assert.equal(state(status), "read", "the daemon's auto-ack sweep leaves imported mail unacked");
 });

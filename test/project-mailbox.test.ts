@@ -11,7 +11,7 @@ import { strandedMail } from "../src/doctor.ts";
 import { checkAuthority, verifyEnvelope, type Envelope } from "../src/envelope.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { randomUUID } from "node:crypto";
-import { applyForward, buildForward, pruneCandidates } from "../src/identity-cleanup.ts";
+import { applyForward, buildForward, moveUnread, pruneCandidates } from "../src/identity-cleanup.ts";
 import { listIdentityStatus } from "../src/identity-status.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
@@ -456,6 +456,25 @@ test("T493 enumeration contract: no place that lists mailbox names out of delive
   const woken = await dispatchWakes(w.n, Date.now());
   assert.equal(woken.some((x) => x.agent === slot), false);
   assert.equal((w.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(calm.envelope.id, slot) as { state: string }).state, "delivered");
+});
+
+test("T913: a lead sees the same project-mailbox copy source in its project inbox, mbx_read and search", (t) => {
+  const w = world(t);
+  const { mailbox } = allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const direct = w.n.send(w.draft(["agentmbx"], { subject: "office direct" })).envelope.id;
+  const moved = w.n.send(w.draft(["agentmbx-builder"], { subject: "office moved" })).envelope.id;
+  w.n.store.tx(() => moveUnread(w.n, "agentmbx-builder", mailbox.slot, { authority: "lead", project: CLEO_ID, route: false }));
+  const leadLease = w.hold("agentmbx-lead", "lead-s", process.ppid), ls = new IdentityLeases(w.n.store);
+  ls.withHeldRead("agentmbx-lead", leadLease.token, () => {
+    const listed = new Map(w.n.projectInboxes("agentmbx-lead")[0].messages.map((m) => [m.id, m.source]));
+    assert.deepEqual([listed.get(direct), listed.get(moved)], ["direct", "forwarded"]);
+    for (const id of [direct, moved]) {
+      assert.equal(w.n.read(id, "agentmbx-lead").source, listed.get(id), "mbx_read agrees with the project inbox");
+      assert.equal(w.n.search("office", 20, "agentmbx-lead").find((m) => m.id === id)?.source, listed.get(id), "and so does search");
+    }
+    assert.equal(w.n.read(moved, "agentmbx-lead").source_origin, "agentmbx-builder");
+  });
 });
 
 // ── ratchet: every deliveries query is classified, so a new one cannot silently list project slots ──────────

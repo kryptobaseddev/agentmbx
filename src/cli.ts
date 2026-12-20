@@ -1145,7 +1145,7 @@ async function run(argv: string[]) {
           const counts = mailboxes.map(name => {
             const counts = node.store.db.prepare(`SELECT count(*) unread,
               coalesce(sum(json_extract(m.envelope, '$.needs_reply') = 1), 0) needs_reply
-              FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state <> 'acked'`).get(name) as
+              FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL}`).get(name) as
               { unread: number; needs_reply: number };
             const claims = node.store.db.prepare(`SELECT m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id
               WHERE d.agent=? AND d.state <> 'acked' AND json_type(m.envelope, '$.authority')='object'`).all(name) as unknown as ReturnType<MbxNode["inbox"]>;

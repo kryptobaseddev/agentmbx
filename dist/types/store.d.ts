@@ -10,6 +10,8 @@ export declare const isImportedSource: (s: string | null | undefined) => boolean
  * searchable and readable, but never wakes and is counted apart.
  */
 export declare const LIVE_DELIVERY_SQL = "NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** The same predicate for an UPDATE or DELETE on deliveries itself (no `d` alias). */
+export declare const LIVE_DELIVERY_ROW_SQL: string;
 /** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
 export declare const unreadPhrase: (live: number, forwarded: number) => string;
 /**

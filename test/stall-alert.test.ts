@@ -127,10 +127,10 @@ test("T922: a rotated MCP key does not replay 198 untaken requests on the same l
   const agent = "alpha-worker";
   const session = { agent, cli: "codex", pid: process.pid, session_id: "real-thread" };
   n.bindSession({ ...session, session_key: "old", mcp_pid: process.pid });
+  // T913: direct work, not a forward: imported backlog is never flagged untaken at all (test/forward-provenance.test.ts).
   for (let i = 0; i < 198; i++) {
-    n.send({ from: "boss", to: ["previous"], subject: "work", body: "fixture", kind: "request" });
+    n.send({ from: "boss", to: [agent], subject: "work", body: "fixture", kind: "request" });
   }
-  assert.equal(moveUnread(n, "previous", agent, { authority: "owner", route: false }).moved, 198);
   n.store.db.prepare("UPDATE deliveries SET state='notified',note=NULL WHERE agent=?").run(agent);
   const later = Date.now() + UNTAKEN_AFTER_MS + 1;
   assert.deepEqual(flagUntakenWakes(n, later), [{ agent, count: 198 }]);
@@ -166,7 +166,8 @@ test("T922: self-sent forwarded mail stays unread without a push or an untaken a
   assert.deepEqual(await dispatchWakes(n), []);
   assert.deepEqual(flagUntakenWakes(n, Date.now() + UNTAKEN_AFTER_MS + 1), []);
   assert.equal(alerts().length, 0);
-  assert.equal(n.inbox(agent).some(m => m.id === id && m.state === "notified"), true);
+  // T913: forwarded mail is imported backlog, which the dispatcher never touches, so it stays delivered (unread).
+  assert.equal(n.inbox(agent).some(m => m.id === id && m.state === "delivered"), true);
 });
 
 test("T922: a reused provider PID with the same thread id still gets an untaken retry", t => {

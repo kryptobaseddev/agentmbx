@@ -29,7 +29,7 @@ import { resolveLeadRecipients } from "./lead-record.ts";
 import { isSlotName } from "./project-slot.ts";
 import { autoAckRead } from "./unanswered.ts";
 import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases, type ProjectMailbox } from "./project-mailbox.ts";
-import { isImportedSource, LIVE_DELIVERY_SQL, Store, type DeliveryState, type MessageRow } from "./store.ts";
+import { isImportedSource, LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, Store, type DeliveryState, type MessageRow } from "./store.ts";
 
 export const DEFAULT_PORT = 7373;
 export const RETRY_HOURS = 72;
@@ -357,8 +357,9 @@ export class MbxNode {
         const sameThread = !provisional(id) && source?.session_id === id;
         const sameTarget = source?.agent === agent && (sameThread || (source.session_key === key &&
           sessionWakeable({ cli: s.cli, pid: s.pid, session_id: source.session_id, channel: source.channel })));
+        // T913: imported backlog is never reset to delivered by a rebind.
         db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified'
-          AND (note IN ('desktop','stalled') OR (note='untaken' AND ?))`).run(agent, sameTarget ? 0 : 1);
+          AND (note IN ('desktop','stalled') OR (note='untaken' AND ?)) AND ${LIVE_DELIVERY_ROW_SQL}`).run(agent, sameTarget ? 0 : 1);
       }
       return agent;
     });
@@ -1033,7 +1034,8 @@ export class MbxNode {
       args.push(opts.from, opts.from);
     }
     if (opts.needsReply) where.push("json_extract(m.envelope,'$.needs_reply')=1");
-    if (opts.live) where.push(LIVE_DELIVERY_SQL); // T913: before LIMIT, so imported backlog cannot crowd out live work
+    // T913: before LIMIT, so imported backlog cannot crowd out live work; a needs-reply list is an obligation list, so live only.
+    if (opts.live || opts.needsReply) where.push(LIVE_DELIVERY_SQL);
     const order = opts.newest ? "m.ts DESC, m.id DESC" : "m.ts, m.id";
     // T913: each row carries its copy's source; a copy with no record is unknown (never inferred).
     return (this.store.db.prepare(`SELECT m.*, d.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
@@ -1137,9 +1139,9 @@ export class MbxNode {
     return agent ? this.withSource(m, agent) : m;
   }
 
-  /** T913: `agent`'s copy's source on the row, when `agent` has a copy (a sender reading its own sent mail has none). */
+  /** T913: the source of the copy `agent` reads: its own, else a project mailbox copy it may read as lead (T493); none for a sender. */
   withSource(m: MessageRow, agent: string): MessageRow {
-    const s = this.store.deliverySource(m.id, agent);
+    const s = this.store.deliverySource(m.id, agent) ?? this.readableSlots(agent).map((slot) => this.store.deliverySource(m.id, slot)).find((x) => x) ?? null;
     return s ? { ...m, source: s.source, source_origin: s.origin } : m;
   }
 
