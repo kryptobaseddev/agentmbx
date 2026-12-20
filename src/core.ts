@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fitSubject, MAX_SUBJECT_INPUT, type Envelope } from "./envelope.ts";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { withCliIdentity } from "./cli-identity.ts";
@@ -371,6 +371,16 @@ export class Mailbox {
   constructor(node: MbxNode, selection: Selection = {}) { this.node = node; this.selection = selection; }
   send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult { return sendMessage(this.node, { ...this.selection, ...input }); }
   inbox(opts: InboxOptions = {}): InboxItem[] { return inbox(this.node, { ...this.selection, ...opts }); }
+  /** Search visible subjects and bodies without reading or acknowledging messages. */
+  search(query: string) {
+    return guard(() => withCliIdentity(this.node, { ...this.selection, readOnly: true },
+      me => this.node.search(query, 20, me).map(searchHit)));
+  }
+  /** Newest visible metadata per task, scoped to a project key or folder. */
+  searchTasks(tasks: readonly string[], project: string) {
+    return guard(() => withCliIdentity(this.node, { ...this.selection, readOnly: true },
+      me => this.node.searchTasks(tasks, me, project)));
+  }
   read(id: string, opts: { mode?: ReadMode } = {}) { return readMessage(this.node, id, { ...this.selection, ...opts }); }
   ack(ids: string | string[], opts: { note?: string; did?: string } = {}) { return ackMessages(this.node, Array.isArray(ids) ? ids : [ids], { ...this.selection, ...opts }); }
   status(): CoreStatus { return status(this.node, this.selection); }

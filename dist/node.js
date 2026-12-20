@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256 } from "./crypto.js";
 import { generateEncKeyPair, openBody } from "./body-encryption.js";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-rotation.js";
-import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
+import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
@@ -20,7 +20,7 @@ import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess 
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.js";
 import { privatePath } from "./private-files.js";
 import { TASK_RE } from "./presence.js";
-import { backfillProjectKeys, backfillRegistry, projectOf } from "./registry.js";
+import { backfillProjectKeys, backfillRegistry, projectOf, resolveProject } from "./registry.js";
 import { ensureRepoTable, recordRepoAssociation } from "./repo-association.js";
 import { resolveLeadRecipients } from "./lead-record.js";
 import { isSlotName } from "./project-slot.js";
@@ -104,6 +104,10 @@ function parseProjectKeys(raw) {
     }
 }
 const shortHost = () => hostname().split(".")[0].toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40) || "host";
+/** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
+export function searchHit(m) {
+    return { id: m.id, ts: m.ts, from: m.from_addr, subject: m.subject };
+}
 export class MbxNode {
     home;
     store;
@@ -1691,11 +1695,42 @@ export class MbxNode {
         const rows = this.store.db.prepare("SELECT * FROM messages WHERE thread=? ORDER BY ts").all(thread);
         return (agent ? rows.filter((m) => this.canSee(m, agent)) : rows).map(m => this.currentAuthority(m));
     }
+    /** Find the newest visible subject or body mention for each task in one lease. */
+    searchTasks(tasks, agent, project) {
+        if (!Array.isArray(tasks) || !tasks.length || tasks.length > 10 || new Set(tasks).size !== tasks.length ||
+            tasks.some(t => typeof t !== "string" || !/^T[0-9]{1,10}$/.test(t)))
+            throw Object.assign(new Error("tasks must be 1 to 10 distinct IDs such as T123"), { code: "USAGE_ERROR" });
+        if (!agent || !project?.trim() || project.length > 1024)
+            throw Object.assign(new Error("task search requires a mailbox and project"), { code: "USAGE_ERROR" });
+        const key = resolveProject(project).key;
+        const aliases = new Set([projectSlug(project), projectSlug(key)].filter(Boolean));
+        const known = this.knownProjects();
+        const results = tasks.map(task => {
+            // Iterate in time order, never just the first page of relevance-ranked hits.
+            for (const row of this.searchRows(task, -1, agent, true)) {
+                const meta = JSON.parse(row.envelope).meta;
+                const sender = meta.project_key ?? meta.project;
+                const ctx = { project: sender, known, searchTask: task };
+                // Body scopes take precedence over a bare ID in the subject. Reconstruct pre-T894 scopes.
+                const recorded = meta.task_scopes?.filter(s => s.ref === task);
+                const body = recorded?.length ? recorded : taskScopes(row.body, ctx);
+                const refs = body.length ? body : taskScopes(row.subject, ctx);
+                if (refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
+                    : s.project !== undefined && aliases.has(s.project)))
+                    return { task, message: searchHit(row) };
+            }
+            return { task, message: null };
+        });
+        return { schema: "mbx.task-search/v1", results };
+    }
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q, limit = 20, agent) {
+        return Array.from(this.searchRows(q, limit, agent), m => this.currentAuthority(m));
+    }
+    *searchRows(q, limit, agent, newest = false) {
         const fts = q.replace(/["']/g, " ").split(/\s+/).filter(Boolean).map((w) => `"${w}"`).join(" ");
         if (!fts)
-            return [];
+            return;
         // Filter before LIMIT: unrelated higher-ranked mail must not crowd out this mailbox.
         // Keep sender/recipient semantics identical to canSee, including shell-only linked names.
         const visibility = agent ? `AND EXISTS (SELECT 1 FROM json_each(?) names WHERE
@@ -1703,8 +1738,11 @@ export class MbxNode {
         AND substr(m.from_addr,1,instr(m.from_addr,'@')-1)=names.value)
       OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id AND d.agent=names.value))` : "";
         const scope = agent ? [JSON.stringify([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)]), this.host] : [];
-        return this.store.db.prepare(`SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid WHERE messages_fts MATCH ?
-      ${visibility} ORDER BY rank LIMIT ?`).all(fts, ...scope, limit).map(m => this.currentAuthority(m));
+        const order = newest ? "m.ts DESC, m.id DESC" : "rank";
+        const rows = this.store.db.prepare(`SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid WHERE messages_fts MATCH ?
+      ${visibility} ORDER BY ${order} LIMIT ?`).iterate(fts, ...scope, limit);
+        for (const row of rows)
+            yield row;
     }
     setDelivery(id, agent, s, note = null) { return this.store.setDelivery(id, agent, s, note); }
     // ---- wake brake --------------------------------------------------------------------------

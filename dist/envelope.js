@@ -95,7 +95,12 @@ const TASK_SCOPES_MAX = 100;
 export function taskScopes(body, ctx = {}) {
     const sender = projectSlug(ctx.project), known = new Set((ctx.known ?? []).map((k) => k.toLowerCase()));
     const out = [], seen = new Set();
-    for (const m of body.matchAll(/\b(T\d{2,6})\b/g)) {
+    // A lookup can request a specific ID outside the signed envelope's 2-6 digit vocabulary.
+    // Leave the wire format and the 100-scope bound unchanged when constructing envelopes.
+    const pattern = ctx.searchTask ? /\b(T\d{1,10})\b/g : /\b(T\d{2,6})\b/g;
+    for (const m of body.matchAll(pattern)) {
+        if (ctx.searchTask && m[1] !== ctx.searchTask)
+            continue;
         const before = body.slice(Math.max(0, m.index - 64), m.index);
         const q = /(?:^|[^\w./-])([a-z0-9][a-z0-9._-]{0,62}):$/i.exec(before)?.[1]?.toLowerCase();
         const n = q ? undefined : /(?:^|[^\w./-])([a-z0-9][a-z0-9._-]{0,62})\s+$/i.exec(before)?.[1]?.toLowerCase();

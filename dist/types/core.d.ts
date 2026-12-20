@@ -203,6 +203,29 @@ export declare class Mailbox {
     constructor(node: MbxNode, selection?: Selection);
     send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult;
     inbox(opts?: InboxOptions): InboxItem[];
+    /** Search visible subjects and bodies without reading or acknowledging messages. */
+    search(query: string): {
+        id: string;
+        ts: string;
+        from: string;
+        subject: string;
+    }[];
+    /** Newest visible metadata per task, scoped to a project key or folder. */
+    searchTasks(tasks: readonly string[], project: string): {
+        schema: "mbx.task-search/v1";
+        results: ({
+            task: any;
+            message: {
+                id: string;
+                ts: string;
+                from: string;
+                subject: string;
+            };
+        } | {
+            task: any;
+            message: null;
+        })[];
+    };
     read(id: string, opts?: {
         mode?: ReadMode;
     }): {

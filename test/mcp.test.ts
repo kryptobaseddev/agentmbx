@@ -65,11 +65,13 @@ async function client(home: string, agent: string, extra: Record<string, string>
   return { c, notes, transport };
 }
 
-test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents", async () => {
+test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-mcp-"));
   new MbxNode(home, { host: "alpha" }).close();
   const { c: a } = await client(home, "planner");
+  t.after(() => a.close());
   const { c: b } = await client(home, "builder");
+  t.after(() => b.close());
   const tools = (await a.listTools()).tools.map((t) => t.name).sort();
   assert.deepEqual(tools, ["mbx_ack", "mbx_agents", "mbx_catchup", "mbx_delivery", "mbx_forward", "mbx_handoff", "mbx_identity", "mbx_inbox", "mbx_owner_inbox", "mbx_project", "mbx_read", "mbx_receipts", "mbx_replay", "mbx_reply", "mbx_search", "mbx_send", "mbx_sent", "mbx_thread", "mbx_whoami"]);
   const listed = (await a.listTools()).tools;
@@ -104,7 +106,6 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
   const startup = inst.slice(inst.indexOf("On startup or resume"), inst.indexOf("Release the identity")).replace(/\s+/g, " ");
   assert.match(startup, /call mbx_whoami first for your current mailbox identity and owner-signed policies\. If it shows agent: null, claim or register one with mbx_identity before any other mailbox tool/);
   assert.doesNotMatch(inst, /call mbx_whoami, then mbx_inbox/);
-  await a.close(); await b.close();
 });
 
 test("channel mode: a new request pushes a notifications/claude/channel wake without the message body", async () => {

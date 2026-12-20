@@ -27,7 +27,7 @@ import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
 import { consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
-import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
+import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
 import { setSessionPresence } from "./presence.ts";
 import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
@@ -2043,13 +2043,20 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_search", {
     title: "Search mbx messages",
-    description: "Full-text search over subjects and bodies of the messages you sent or received. Next: mbx_read or mbx_thread an id from the results.",
-    inputSchema: { query: z.string().min(2).max(200), limit: z.number().int().min(1).max(50).default(10) },
+    description: "Search visible mail by query (metadata adds sender, time and subject), or pass tasks and project for the newest visible match per task. Next: mbx_read an id.",
+    inputSchema: { query: z.string().min(2).max(200).optional(), limit: z.number().int().min(1).max(50).optional(),
+      metadata: z.boolean().optional(), tasks: z.array(z.string()).min(1).max(10).optional(), project: z.string().min(1).max(1024).optional() },
     annotations: { readOnlyHint: true },
-  }, ({ query, limit }) => {
+  }, ({ query, limit, metadata, tasks, project }) => {
     const { agent } = current();
-    const rows = node.search(query, limit, agent);
-    return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, { ids: rows.map((r) => r.id) });
+    if (tasks && project && query === undefined && limit === undefined && metadata === undefined) {
+      const out = node.searchTasks(tasks, agent, project);
+      return text(JSON.stringify(out), out);
+    }
+    if (!query || tasks || project) throw new Error("provide query with optional limit and metadata, or tasks and project");
+    const rows = node.search(query, limit ?? 10, agent);
+    const ids = rows.map((r) => r.id);
+    return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
   });
 
   server.registerTool("mbx_owner_inbox", {
