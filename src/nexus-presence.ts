@@ -146,10 +146,25 @@ export function presenceAgents(node: MbxNode, nowMs = Date.now()): PresenceAgent
   return out;
 }
 
-export function readPresenceState(node: MbxNode): PresenceState {
-  try { return { ...EMPTY_STATE, ...(JSON.parse(node.store.get(STATE_KEY) ?? "null") as Partial<PresenceState> | null ?? {}) }; } catch { return { ...EMPTY_STATE }; }
+// A previous enrolment's success, backoff or schema fallback says nothing about a new link.
+// linked_at distinguishes an unlink/relink to the same enrolment while a post is in flight.
+function linkIdentity(link: NexusLink): string {
+  return JSON.stringify([link.api_url, link.enrolment_id, link.linked_at]);
 }
-function writeState(node: MbxNode, s: PresenceState): void { node.store.set(STATE_KEY, JSON.stringify(s)); }
+function readStateForLink(node: MbxNode, link: NexusLink | null): PresenceState {
+  if (!link) return { ...EMPTY_STATE };
+  try {
+    const { link_id, ...state } = JSON.parse(node.store.get(STATE_KEY) ?? "{}");
+    if (link_id === linkIdentity(link)) return { ...EMPTY_STATE, ...state };
+  } catch { /* No usable record for this link. */ }
+  return { ...EMPTY_STATE };
+}
+export function readPresenceState(node: MbxNode): PresenceState {
+  return readStateForLink(node, readNexusLink(node.home));
+}
+function writeState(node: MbxNode, link: NexusLink, s: PresenceState): void {
+  node.store.set(STATE_KEY, JSON.stringify({ ...s, link_id: linkIdentity(link) }));
+}
 
 /** nowMs is the scheduler clock (backoff, debounce, state); requests are always signed with the real clock. */
 export interface PostDeps { fetch?: typeof fetch; nowMs?: number; timeoutMs?: number }
@@ -161,7 +176,7 @@ export const rejectsProjectIds = (status: number, text: string): boolean => stat
 
 /** Post the agents to Nexus in batches of 50 (an empty list is one heartbeat). Never throws. */
 export async function postPresence(node: MbxNode, link: NexusLink, agents: PresenceAgent[], deps: PostDeps = {}): Promise<PostOutcome> {
-  const f = deps.fetch ?? fetch, nowMs = deps.nowMs ?? Date.now(), state = readPresenceState(node);
+  const f = deps.fetch ?? fetch, nowMs = deps.nowMs ?? Date.now(), state = readStateForLink(node, link);
   let withIds = !(state.project_ids_rejected_at && nowMs - Date.parse(state.project_ids_rejected_at) < PROJECT_IDS_RETRY_MS);
   let dropped = false, accepted = 0, posts = 0;
   const batches: PresenceAgent[][] = [];
@@ -208,7 +223,8 @@ export async function presenceTick(node: MbxNode, timer: PresenceTimer, deps: Po
   const agents = presenceAgents(node, nowMs);
   const digest = createHash("sha256").update(JSON.stringify(agents)).digest("hex");
   if (digest !== timer.digest) { timer.digest = digest; timer.changedAt = nowMs; }
-  const state = readPresenceState(node);
+  const state = readStateForLink(node, link);
+  if (!state.last_attempt_at) timer.lastPostMs = 0; // publish a new link immediately, even with unchanged mailboxes
   if (nowMs < state.next_attempt_ms) return "skipped";
   const changed = timer.changedAt > timer.lastPostMs && nowMs - timer.changedAt >= DEBOUNCE_MS;
   const heartbeat = nowMs - timer.lastPostMs >= HEARTBEAT_MS;
@@ -216,7 +232,10 @@ export async function presenceTick(node: MbxNode, timer: PresenceTimer, deps: Po
   timer.busy = true;
   try {
     const r = await postPresence(node, link, agents, { ...deps, nowMs });
-    const at = new Date(nowMs).toISOString(), next = readPresenceState(node);
+    const current = readNexusLink(node.home);
+    if (!current) return "unlinked";
+    if (linkIdentity(current) !== linkIdentity(link)) return "skipped";
+    const at = new Date(nowMs).toISOString(), next = readStateForLink(node, link);
     next.last_attempt_at = at;
     if (r.projectIdsDropped) next.project_ids_rejected_at = at;
     if (r.ok) {
@@ -226,7 +245,7 @@ export async function presenceTick(node: MbxNode, timer: PresenceTimer, deps: Po
       const failures = next.failures + 1;
       Object.assign(next, { last_result: "error", last_error: r.error ?? "failed", failures, next_attempt_ms: nowMs + Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (failures - 1)) });
     }
-    writeState(node, next);
+    writeState(node, link, next);
     return r.ok ? "posted" : "failed";
   } finally { timer.busy = false; }
 }
@@ -243,7 +262,7 @@ export function armNexusPresence(node: MbxNode, deps: PostDeps = {}): void {
 
 /** What `nexus status` and doctor show. Public keys only: what CLEO enrols. */
 export function nexusStatus(node: MbxNode) {
-  const link = readNexusLink(node.home), s = readPresenceState(node);
+  const link = readNexusLink(node.home), s = readStateForLink(node, link);
   return {
     linked: !!link, enrolment_id: link?.enrolment_id ?? null, api_url: link?.api_url ?? null, linked_at: link?.linked_at ?? null,
     host_name: node.host,

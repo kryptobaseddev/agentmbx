@@ -387,20 +387,26 @@
   "cli:nexus link": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1231-1236 writeNexusLink + audit nexus.linked (T827); cleo login runs it. nexus-presence.test.ts tests the link file and posting as functions; no CLI test.",
-   "tests": []
+   "reason": "src/cli.ts:1244–1251 links a host for Cleo login. test/nexus-presence.test.ts runs the CLI against two loopback servers and checks that a new destination starts with no successful post.",
+   "tests": [
+    "nexus-presence.test.ts"
+   ]
   },
   "cli:nexus status": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1242-1247 nexusStatus. No CLI test.",
-   "tests": []
+   "reason": "src/cli.ts:1258–1263 reports host and publication details. test/nexus-presence.test.ts starts fresh processes to verify JSON before and after posting and switching endpoints.",
+   "tests": [
+    "nexus-presence.test.ts"
+   ]
   },
   "cli:nexus unlink": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1237-1241 removeNexusLink + audit. No CLI test.",
-   "tests": []
+   "reason": "src/cli.ts:1252–1257 removes the link and local post state. test/nexus-presence.test.ts checks repeated JSON unlink receipts, readback and no further heartbeat.",
+   "tests": [
+    "nexus-presence.test.ts"
+   ]
   },
   "cli:notify-test": {
    "verdict": "keep",
@@ -3982,10 +3988,6 @@
   {
    "id": "identity-import-replacement-machine",
    "detail": "identity import claims paired peers accept the restored host. retention.test.ts only round-trips export/import in one home; no peer is shown accepting the restored key."
-  },
-  {
-   "id": "nexus-cli",
-   "detail": "nexus link, status and unlink are never run as commands. Presence posting is tested only as functions (nexus-presence.test.ts)."
   },
   {
    "id": "relay-lease-cli",

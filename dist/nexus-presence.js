@@ -147,21 +147,34 @@ export function presenceAgents(node, nowMs = Date.now()) {
     }
     return out;
 }
-export function readPresenceState(node) {
-    try {
-        return { ...EMPTY_STATE, ...(JSON.parse(node.store.get(STATE_KEY) ?? "null") ?? {}) };
-    }
-    catch {
-        return { ...EMPTY_STATE };
-    }
+// A previous enrolment's success, backoff or schema fallback says nothing about a new link.
+// linked_at distinguishes an unlink/relink to the same enrolment while a post is in flight.
+function linkIdentity(link) {
+    return JSON.stringify([link.api_url, link.enrolment_id, link.linked_at]);
 }
-function writeState(node, s) { node.store.set(STATE_KEY, JSON.stringify(s)); }
+function readStateForLink(node, link) {
+    if (!link)
+        return { ...EMPTY_STATE };
+    try {
+        const { link_id, ...state } = JSON.parse(node.store.get(STATE_KEY) ?? "{}");
+        if (link_id === linkIdentity(link))
+            return { ...EMPTY_STATE, ...state };
+    }
+    catch { /* No usable record for this link. */ }
+    return { ...EMPTY_STATE };
+}
+export function readPresenceState(node) {
+    return readStateForLink(node, readNexusLink(node.home));
+}
+function writeState(node, link, s) {
+    node.store.set(STATE_KEY, JSON.stringify({ ...s, link_id: linkIdentity(link) }));
+}
 const reasonOf = (text) => /"reason"\s*:\s*"([A-Za-z0-9_-]{1,64})"/.exec(text)?.[1] ?? /"code"\s*:\s*"([A-Za-z0-9_-]{1,64})"/.exec(text)?.[1] ?? "";
 /** A 400 that names the project ids field: the deployed schema refuses unknown keys. */
 export const rejectsProjectIds = (status, text) => status === 400 && text.includes(PROJECT_IDS_FIELD);
 /** Post the agents to Nexus in batches of 50 (an empty list is one heartbeat). Never throws. */
 export async function postPresence(node, link, agents, deps = {}) {
-    const f = deps.fetch ?? fetch, nowMs = deps.nowMs ?? Date.now(), state = readPresenceState(node);
+    const f = deps.fetch ?? fetch, nowMs = deps.nowMs ?? Date.now(), state = readStateForLink(node, link);
     let withIds = !(state.project_ids_rejected_at && nowMs - Date.parse(state.project_ids_rejected_at) < PROJECT_IDS_RETRY_MS);
     let dropped = false, accepted = 0, posts = 0;
     const batches = [];
@@ -224,7 +237,9 @@ export async function presenceTick(node, timer, deps = {}) {
         timer.digest = digest;
         timer.changedAt = nowMs;
     }
-    const state = readPresenceState(node);
+    const state = readStateForLink(node, link);
+    if (!state.last_attempt_at)
+        timer.lastPostMs = 0; // publish a new link immediately, even with unchanged mailboxes
     if (nowMs < state.next_attempt_ms)
         return "skipped";
     const changed = timer.changedAt > timer.lastPostMs && nowMs - timer.changedAt >= DEBOUNCE_MS;
@@ -234,7 +249,12 @@ export async function presenceTick(node, timer, deps = {}) {
     timer.busy = true;
     try {
         const r = await postPresence(node, link, agents, { ...deps, nowMs });
-        const at = new Date(nowMs).toISOString(), next = readPresenceState(node);
+        const current = readNexusLink(node.home);
+        if (!current)
+            return "unlinked";
+        if (linkIdentity(current) !== linkIdentity(link))
+            return "skipped";
+        const at = new Date(nowMs).toISOString(), next = readStateForLink(node, link);
         next.last_attempt_at = at;
         if (r.projectIdsDropped)
             next.project_ids_rejected_at = at;
@@ -246,7 +266,7 @@ export async function presenceTick(node, timer, deps = {}) {
             const failures = next.failures + 1;
             Object.assign(next, { last_result: "error", last_error: r.error ?? "failed", failures, next_attempt_ms: nowMs + Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (failures - 1)) });
         }
-        writeState(node, next);
+        writeState(node, link, next);
         return r.ok ? "posted" : "failed";
     }
     finally {
@@ -264,7 +284,7 @@ export function armNexusPresence(node, deps = {}) {
 }
 /** What `nexus status` and doctor show. Public keys only: what CLEO enrols. */
 export function nexusStatus(node) {
-    const link = readNexusLink(node.home), s = readPresenceState(node);
+    const link = readNexusLink(node.home), s = readStateForLink(node, link);
     return {
         linked: !!link, enrolment_id: link?.enrolment_id ?? null, api_url: link?.api_url ?? null, linked_at: link?.linked_at ?? null,
         host_name: node.host,

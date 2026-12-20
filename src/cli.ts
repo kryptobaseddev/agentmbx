@@ -162,11 +162,11 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx login --print-host-jwk                   this host's public key as a JWK, for cleo login (T799)
   agentmbx login --from-cleo                        link this host with a Cleo Nexus assertion read from stdin as
                   {"assertion":"<jws>"}; prints one JSON line; exit 0 linked, 2 refused, 3 cloud unreachable
-  agentmbx nexus link --enrolment <id> --api-url <url>
+  agentmbx nexus link --enrolment <id> --api-url <url> [--json]
                   publish this host's mailboxes to Cleo Nexus (cleocode.dev) under that host enrolment;
                   cleo login runs it after enrolling this host's key (T827); nothing secret is passed
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
-  agentmbx nexus unlink                             stop publishing presence to Cleo Nexus
+  agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus
   agentmbx pair [--ttl 10m]                         one-time pairing token (single use, default 10 min)
   agentmbx join <host|host:port> <TOKEN>            pair with the host that printed the token
   agentmbx pair --compare <host:port>               manual alternative: compare a 6-digit code, then on BOTH hosts
@@ -1252,9 +1252,10 @@ If the codes differ, do not approve: someone is in the middle.`);
       if (sub === "unlink") {
         const had = removeNexusLink(node);
         if (had) node.store.audit("nexus.unlinked", {});
+        if (o.json) return console.log(JSON.stringify({ ...nexusStatus(node), unlinked: had }));
         return console.log(had ? "unlinked from Cleo Nexus: no more presence posts" : "this host was not linked to Cleo Nexus");
       }
-      if (sub !== "status") return die("nexus link --enrolment <id> --api-url <url> | nexus status [--json] | nexus unlink");
+      if (sub !== "status") return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json]");
       const st = nexusStatus(node);
       if (o.json) return console.log(JSON.stringify(st, null, 2));
       if (!readNexusLink(node.home)) console.log("not linked: cleo login links it (agentmbx nexus link --enrolment <id> --api-url <url>)");
