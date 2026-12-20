@@ -125,6 +125,7 @@ export declare function projectSlug(project: string | undefined): string | undef
 export declare function taskScopes(body: string, ctx?: {
     project?: string;
     known?: readonly string[];
+    searchTask?: string;
 }): TaskScope[];
 export declare function parseMeta(body: string, ctx?: {
     project?: string;

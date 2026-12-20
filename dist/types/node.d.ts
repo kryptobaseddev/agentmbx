@@ -125,6 +125,13 @@ export interface InboxOptions {
     /** Inclusive lower bound on the original message timestamp, in UTC. */
     since?: string;
 }
+/** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
+export declare function searchHit(m: MessageRow): {
+    id: string;
+    ts: string;
+    from: string;
+    subject: string;
+};
 export declare class MbxNode {
     #private;
     readonly home: string;
@@ -549,8 +556,25 @@ export declare class MbxNode {
     };
     /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */
     thread(thread: string, agent?: string): MessageRow[];
+    /** Find the newest visible subject or body mention for each task in one lease. */
+    searchTasks(tasks: readonly string[], agent: string, project: string): {
+        schema: "mbx.task-search/v1";
+        results: ({
+            task: any;
+            message: {
+                id: string;
+                ts: string;
+                from: string;
+                subject: string;
+            };
+        } | {
+            task: any;
+            message: null;
+        })[];
+    };
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q: string, limit?: number, agent?: string): MessageRow[];
+    private searchRows;
     setDelivery(id: string, agent: string, s: DeliveryState, note?: string | null): boolean;
     wantsWake(agent: string, m: MessageRow): boolean;
     /** Returns why a wake is not allowed right now, or null when it may proceed (and records it). */

@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fitSubject, MAX_SUBJECT_INPUT } from "./envelope.js";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, trustLabel } from "./node.js";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { withCliIdentity } from "./cli-identity.js";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL } from "./session-taint.js";
@@ -370,6 +370,14 @@ export class Mailbox {
     constructor(node, selection = {}) { this.node = node; this.selection = selection; }
     send(input) { return sendMessage(this.node, { ...this.selection, ...input }); }
     inbox(opts = {}) { return inbox(this.node, { ...this.selection, ...opts }); }
+    /** Search visible subjects and bodies without reading or acknowledging messages. */
+    search(query) {
+        return guard(() => withCliIdentity(this.node, { ...this.selection, readOnly: true }, me => this.node.search(query, 20, me).map(searchHit)));
+    }
+    /** Newest visible metadata per task, scoped to a project key or folder. */
+    searchTasks(tasks, project) {
+        return guard(() => withCliIdentity(this.node, { ...this.selection, readOnly: true }, me => this.node.searchTasks(tasks, me, project)));
+    }
     read(id, opts = {}) { return readMessage(this.node, id, { ...this.selection, ...opts }); }
     ack(ids, opts = {}) { return ackMessages(this.node, Array.isArray(ids) ? ids : [ids], { ...this.selection, ...opts }); }
     status() { return status(this.node, this.selection); }

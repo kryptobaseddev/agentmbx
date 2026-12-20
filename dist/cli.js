@@ -39,7 +39,7 @@ import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { dueLeadReminders, leadHistory } from "./lead-record.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
@@ -126,7 +126,9 @@ Messages
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
-  agentmbx thread <id>        agentmbx search "<words>"   agentmbx agents   agentmbx status   agentmbx fleet [--json]
+  agentmbx thread <id>        agentmbx search "<words>" [--json]
+  agentmbx search --tasks T123,T456 --project <folder-or-key> --json
+  agentmbx agents   agentmbx status   agentmbx fleet [--json]
   agentmbx read|thread <id> --mode metadata|quarantine [--cli <provider> --session <id>]
                   metadata excludes sender text; quarantine returns a labelled untrusted derived summary
     Mailbox reads, acknowledgements and replies require this caller’s current MCP lease.
@@ -481,7 +483,7 @@ async function run(argv) {
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
             "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
-            ref: { type: "string", multiple: true }, all: { type: "boolean" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
+            ref: { type: "string", multiple: true }, all: { type: "boolean" }, tasks: { type: "string" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
             context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
             mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
@@ -496,6 +498,8 @@ async function run(argv) {
         } });
     if (o.help)
         return console.log(commandHelp(cmd));
+    if (o.tasks !== undefined && (cmd !== "search" || pos.length || !o.json || o.project?.length !== 1 || o.limit !== undefined))
+        die("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
     if (o.newest && cmd !== "inbox")
         die("--newest is for inbox only");
     if (cmd === "ack" && (o.since !== undefined || o.limit !== undefined))
@@ -1171,7 +1175,15 @@ async function run(argv) {
                         console.log(view ? JSON.stringify(view) : formatFor(node, r, me, scope) + "\n");
                     });
                 }
-                case "search": return node.search(pos.join(" "), 20, me).forEach((m) => console.log(summaryLine(m)));
+                case "search": {
+                    const tasks = str("tasks");
+                    if (tasks !== undefined)
+                        return console.log(JSON.stringify(node.searchTasks(tasks.split(","), me, o.project?.[0])));
+                    const rows = node.search(pos.join(" "), 20, me);
+                    if (o.json)
+                        return console.log(JSON.stringify(rows.map(searchHit)));
+                    return rows.forEach(m => console.log(summaryLine(m)));
+                }
             }
         });
     }
