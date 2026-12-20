@@ -6,7 +6,8 @@
    "reason": "cli.ts:940-954 acks ids, --all or --thread under the caller's lease (withCliIdentity) with a busy-retry store open (cli.ts:786); the CLI fallback for mbx_ack.",
    "tests": [
     "cli-ergonomics.test.ts",
-    "cli-lease.test.ts"
+    "cli-lease.test.ts",
+    "orca-same-name-binding.test.ts"
    ]
   },
   "cli:agent-key init": {
@@ -260,6 +261,7 @@
    "tests": [
     "cli-ergonomics.test.ts",
     "cli-lease.test.ts",
+    "orca-same-name-binding.test.ts",
     "owner-inbox-read.test.ts"
    ]
   },
@@ -614,6 +616,7 @@
    "tests": [
     "cli-ergonomics.test.ts",
     "cli-lease.test.ts",
+    "orca-same-name-binding.test.ts",
     "owner-inbox-read.test.ts"
    ]
   },
@@ -734,8 +737,9 @@
   "cli:status": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1096-1162: host summary, --session counts (lease), mbx.status/v1 HUD (T311), mbx.status/v2 (T406).",
+   "reason": "src/cli.ts:1111-1162 serves passive v1/v2 harness status and caller-authorized session counts. A verified HUD lease describes the holder. Only the matched process can run the leased session command, even with the same name, checkout and explicit session ID.",
    "tests": [
+    "orca-same-name-binding.test.ts",
     "status-json.test.ts",
     "status-v2.test.ts",
     "session-status.test.ts",
@@ -804,6 +808,7 @@
    "reason": "cli.ts:1061-1075 identity, lead line, delivery mode, provenance and delegation note; --role/--description register the agent (distinct from status --session, which is counts only).",
    "tests": [
     "hook-unread-read.test.ts",
+    "orca-same-name-binding.test.ts",
     "session-status.test.ts"
    ]
   },
@@ -1670,13 +1675,14 @@
   "module:src/cli-identity.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The caller-lease gate for CLI and hook mailbox operations (withCliIdentity, withHookIdentity), imported by cli.ts, core.ts, mcp.ts, hook-connection.ts and status-identity.ts. It contains three dead private 'Deprecated' wrappers with no callers (opencodeHolderLive, liveOpencode, restoreOpencode) that can be deleted.",
+   "reason": "The caller-lease gate for CLI and hook mailbox operations (withCliIdentity, withHookIdentity), imported by cli.ts, core.ts, mcp.ts, hook-connection.ts and status-identity.ts. It contains three dead private 'Deprecated' wrappers with no callers (opencodeHolderLive, liveOpencode, restoreOpencode) that can be deleted. src/cli-identity.ts:149-181 requires live descriptor and caller evidence even when an Orca sibling supplies the holder's exact selections.",
    "tests": [
     "cli-lease.test.ts",
     "hermes-hooks.test.ts",
     "identity-unknown-retry.test.ts",
     "opencode-hook-identity.test.ts",
-    "opencode-serve-ancestor.test.ts"
+    "opencode-serve-ancestor.test.ts",
+    "orca-same-name-binding.test.ts"
    ]
   },
   "module:src/cli.ts": {
@@ -2072,8 +2078,8 @@
   },
   "module:src/housekeeping.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Bounded audit and wake trimming, hot indexes, store footprint and incremental compaction; imported by cli.ts, doctor.ts and retention.ts.",
+   "review": "source-reviewed",
+   "reason": "src/housekeeping.ts:55-101 protects durable audit events and limits index work. Lines 108-174 bound wake and telemetry deletes by batch, restore busy timeouts and report resumable progress without pruning mail. Lines 176-235 reclaim space with a thresholded one-time VACUUM or incremental steps and retryable WAL checkpoints. Keep the shared CLI, retention and doctor implementation. The time budget bounds checks between batches, not an individual VACUUM.",
    "tests": [
     "housekeeping.test.ts",
     "prune-lock-time.test.ts"
@@ -2121,8 +2127,8 @@
   },
   "module:src/hud.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Writes HUD/status snapshot files for statusline adapters (writeHud, hudStatus, hudStatusV2, hudLine); imported by cli.ts, doctor.ts and http.ts.",
+   "review": "source-reviewed",
+   "reason": "src/hud.ts:68-125 distinguishes new mail from read, unacknowledged work and rechecks owner authority. Lines 141-240 batch process evidence and reuse one mailbox snapshot per agent for private v1/v2 and statusline files, pruning vanished bindings. Lines 270-340 report lease liveness, optional recent headers and cloud metadata. Keep the passive view separate from caller authorization. Device reachability is explicitly unknown.",
    "tests": [
     "claude-statusline.test.ts",
     "grok-statusline.test.ts",
@@ -2132,6 +2138,7 @@
     "hud-v2.test.ts",
     "hud.test.ts",
     "opencode-plugin-doctor.test.ts",
+    "orca-same-name-binding.test.ts",
     "project-mailbox.test.ts",
     "status-inbox.test.ts",
     "status-json.test.ts",
@@ -2214,6 +2221,7 @@
     "opencode-resume-notice.test.ts",
     "opencode-serve-ancestor.test.ts",
     "opencode-wake-capture.test.ts",
+    "orca-same-name-binding.test.ts",
     "prompt-hook.test.ts",
     "resume-binding.test.ts",
     "same-session-takeover.test.ts",
@@ -2278,6 +2286,7 @@
     "opencode-reconnect.test.ts",
     "opencode-serve-ancestor.test.ts",
     "opencode-wake-capture.test.ts",
+    "orca-same-name-binding.test.ts",
     "permission-leases.test.ts",
     "permission.test.ts",
     "proc-evidence.test.ts",
@@ -3531,6 +3540,7 @@
    "tests": [
     "hermes-hook-large-payload.test.ts",
     "opencode-hook-identity.test.ts",
+    "orca-same-name-binding.test.ts",
     "status-identity.test.ts",
     "status-inbox.test.ts"
    ]
@@ -4077,10 +4087,6 @@
   {
    "id": "direct-lead-admission-pending",
    "detail": "Reported by axiom-recovery-verifier (mbx 01MA58KJV9M53VR2F42MTRD0HG): direct requests to cleocode-lead@macbook returned wake/dispatcher admission pending and stayed read 0, while the cleocode project office answered live-next-prompt with no wake even with needs_reply. No test sends the same request both ways and checks wake, read and completion."
-  },
-  {
-   "id": "orca-same-name-binding",
-   "detail": "A same-name Orca status is not proof that the mailbox is bound to the currently leased Claude harness; no test distinguishes an Orca worker presence from the leased provider session holding the identity."
   }
  ]
 }
