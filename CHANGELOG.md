@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.88
+
+- **One "Always Allow" for the owner key now lasts across releases (T908).** macOS records "Always Allow" for the
+  owner key against the exact build of `agentmbx-auth`, and a self-signed helper has no Team ID, so every release that
+  rebuilt the helper asked again. Choosing "Allow" covers one read only, which is why the dialog kept returning.
+  - Releases now reuse the previous release's signed `agentmbx-auth` when `macos/Auth` and the app build script are
+    unchanged (`scripts/reuse-auth-helper.sh`). They check the certificate and identifier first, and build fresh otherwise.
+  - `agentmbx owner trust` (and `owner autonomy on`) shows the one macOS dialog. They report trusted only after a
+    no-dialog read succeeds, and otherwise tell you to choose "Always Allow". T903's version rewrote only the access
+    list, which left the build check in place, and reported success anyway.
+  - This release changes the helper itself, so it asks once more. Later releases that leave the helper unchanged do not.
+- **The project-ack refusal suggests your own copy only while it is unacked (T912).** It used to say "Your own copy is
+  unacked" whenever a personal delivery existed, even one already acknowledged.
+
 ## 0.5.87
 
 - **Search returns JSON, and finds the newest mail for up to ten tasks in one call (T905, from axiom-recovery-verifier, #499).**

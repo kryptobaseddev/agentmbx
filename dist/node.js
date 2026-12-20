@@ -1511,7 +1511,7 @@ export class MbxNode {
                 recipients = delivered(wanted) ? [wanted] : [];
                 // T906: name the copy that was asked for. Refuse; never fall back to the caller's personal copy.
                 if (!recipients.length)
-                    throw Object.assign(new Error(`message ${m.id} has no copy in project ${opts.project}'s mailbox; nothing was acknowledged${delivered(agent) ? `. Your own copy is unacked: ack it without project` : ""}`), { code: "NOT_RECIPIENT" });
+                    throw Object.assign(new Error(`message ${m.id} has no copy in project ${opts.project}'s mailbox; nothing was acknowledged${this.store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND agent=? AND state <> 'acked'").get(m.id, agent) ? `. Your own copy is unacked: ack it without project` : ""}`), { code: "NOT_RECIPIENT" });
             }
             else
                 recipients = delivered(agent) ? [agent] : [...this.linkedNames(agent), ...slots].filter(delivered);

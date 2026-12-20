@@ -57,7 +57,11 @@ else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); con
 else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
 else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
 else if (cmd === "trusted" && existsSync(dir + "/trusted")) console.log(readFileSync(dir + "/trusted", "utf8"));
-else if (cmd === "trust" && existsSync(dir + "/trusted")) { writeFileSync(dir + "/trusted", "yes"); console.log("trusted"); }
+else if (cmd === "trust" && existsSync(dir + "/trusted")) { // T908: only "Always Allow" on the macOS dialog trusts the build
+  const always = !existsSync(dir + "/choice") || readFileSync(dir + "/choice", "utf8") === "always";
+  if (always) writeFileSync(dir + "/trusted", "yes");
+  console.log(always ? "trusted" : "untrusted");
+}
 else { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
 `);
   chmodSync(path, 0o755);
@@ -447,8 +451,14 @@ test("T903: an untrusted owner key is named before the macOS dialog; autonomy on
   const quiet = await cli(env, ["lead", "mode", "set", "balanced"]);
   assert.doesNotMatch(quiet.err, /Always Allow/, "a trusted key signs with no notice");
   writeFileSync(join(fake.dir, "trusted"), "no");
+  // T908: plain "Allow" on the dialog trusts nothing; owner trust says so instead of claiming success.
+  writeFileSync(join(fake.dir, "choice"), "allow");
+  const once = await cli(env, ["owner", "trust"]);
+  assert.notEqual(once.code, 0); assert.match(once.err, /still asks before each use: .*choose "Always Allow"/);
+  assert.match(once.err, /choose "Always Allow" \(not "Allow"\)/);
+  writeFileSync(join(fake.dir, "choice"), "always");
   const t = await cli(env, ["owner", "trust"]);
-  assert.equal(t.code, 0, t.err); assert.match(t.out, /now trusts agentmbx-auth/);
+  assert.equal(t.code, 0, t.err); assert.match(t.out, /now trusts this agentmbx-auth/);
   assert.match((await cli(env, ["owner", "trust"])).out, /already trusts/);
 });
 

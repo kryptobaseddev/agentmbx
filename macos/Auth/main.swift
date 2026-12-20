@@ -479,16 +479,17 @@ func trustsSelf(_ q: [String: Any]) -> Bool? {
   return st == errSecSuccess
 }
 
-/** Rewrite the item's access list to trust this helper. macOS shows its own confirmation once. */
-func trust(_ q: [String: Any], label: String) -> OSStatus {
-  guard let item = itemRef(q) else { return errSecItemNotFound }
-  var app: SecTrustedApplication?
-  var st = SecTrustedApplicationCreateFromPath(nil, &app)
-  guard st == errSecSuccess, let app else { return st }
-  var access: SecAccess?
-  st = SecAccessCreate(label as CFString, [app] as CFArray, &access)
-  guard st == errSecSuccess, let access else { return st }
-  return SecKeychainItemSetAccess(item, access)
+/** T908: read the item once with the macOS dialog allowed. Its "Always Allow" adds this exact build to the item's access
+ *  list and partition list; nothing else does that without the keychain password. (Rewriting only the access list, as
+ *  T903 did, leaves the partition list, so the dialogs continued.) The bytes read are discarded. */
+func askAlwaysAllow(_ q: [String: Any]) -> OSStatus {
+  var query = q
+  query[kSecReturnData as String] = true
+  query[kSecMatchLimit as String] = kSecMatchLimitOne
+  var out: CFTypeRef?
+  let st = SecItemCopyMatching(query as CFDictionary, &out)
+  out = nil
+  return st
 }
 
 // ---- owner session (T760) ---------------------------------------------------------------------------------------
@@ -686,12 +687,13 @@ case "trusted":
 case "trust":
   guard argv.count == 1 else { die("usage: agentmbx-auth trust", .usage) }
   guard storedPublicKey() != nil else { die("no owner key in the Keychain", .noKey) }
-  for (q, label) in [(baseQuery(), "AgentMBX owner key"), (sessionQuery(), "AgentMBX owner session"), (autonomyQuery(), "AgentMBX owner autonomy")] {
-    if trustsSelf(q) != false { continue } // missing, or already trusted
-    let st = trust(q, label: label)
-    guard st == errSecSuccess else { keychainDie(st) }
+  // T908: one dialog per item that still asks; the result is verified with a no-dialog read, never assumed.
+  for q in [baseQuery(), sessionQuery(), autonomyQuery()] where trustsSelf(q) == false {
+    let st = askAlwaysAllow(q)
+    guard st == errSecSuccess || st == errSecUserCanceled || st == errSecAuthFailed else { keychainDie(st) }
   }
-  print("trusted")
+  let all = [baseQuery(), sessionQuery(), autonomyQuery()].compactMap { trustsSelf($0) }
+  print(!all.isEmpty && all.allSatisfy { $0 } ? "trusted" : "untrusted")
 
 case "delete":
   guard argv.count == 1 else { die("usage: agentmbx-auth delete", .usage) }

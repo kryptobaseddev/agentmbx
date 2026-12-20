@@ -360,6 +360,10 @@ test("T493: reading and acknowledging a project copy takes the lead's lease scop
   const personalOnly = w.n.send(w.draft(["agentmbx-lead"]));
   assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), /has no copy in project agentmbx's mailbox; nothing was acknowledged\. Your own copy is unacked: ack it without project/);
   assert.equal(state(personalOnly.envelope.id, "agentmbx-lead"), "delivered");
+  // T912: once the personal copy is acked, the refusal no longer suggests acking it.
+  asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead"));
+  assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), (e: Error) =>
+    /nothing was acknowledged$/.test(e.message));
 
   // A message that reached both: reading marks the personal copy first and leaves the project copy alone; ack likewise.
   const both = w.n.send({ ...w.draft(["agentmbx", "agentmbx-lead"]), kind: "request" }); // T765: a work kind stays read until acked

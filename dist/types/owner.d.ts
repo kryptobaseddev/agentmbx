@@ -59,8 +59,9 @@ export declare function ownerAutonomy(action: "on" | "off" | "status"): Promise<
     trusted?: boolean | null;
 }>;
 /**
- * T903: does the owner key's Keychain item let agentmbx-auth read it with no macOS dialog ("check", no prompt), or make it
- * trust the helper ("set": macOS asks once). true/false, or null when the helper predates these commands or has no key.
+ * T903: does the owner key's Keychain item let agentmbx-auth read it with no macOS dialog ("check", no prompt)?
+ * "set" (T908) shows the macOS dialog once per item that still asks; true only when a no-dialog read then succeeds,
+ * which needs "Always Allow". null when the helper predates these commands or has no key.
  */
 export declare function ownerKeyTrust(action: "check" | "set", helper?: string | null): Promise<boolean | null>;
 /** T903: what is about to read the owner key, for the notice shown before a macOS dialog. */

@@ -110,6 +110,22 @@ jobs:
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
           echo "MBX_CODESIGN_IDENTITY=${MBX_CODESIGN_IDENTITY_NAME:-AgentMBX Code Signing}" >> "$GITHUB_ENV"
           echo "MBX_CODESIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+      - name: Reuse the previous release's signed agentmbx-auth when unchanged (T908, keeps the owner key's Always Allow)
+        if: matrix.platform == 'darwin-arm64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          git fetch --quiet --tags --unshallow 2>/dev/null || git fetch --quiet --tags
+          prev="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          tag="$(bash scripts/reuse-auth-helper.sh "$prev")"
+          if [ -n "$tag" ] && gh release download "$tag" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then
+            ditto -x -k "$RUNNER_TEMP/prev/AgentMBX-macos.zip" "$RUNNER_TEMP/prev"
+            echo "MBX_REUSE_AUTH=$RUNNER_TEMP/prev/AgentMBX.app/Contents/MacOS/agentmbx-auth" >> "$GITHUB_ENV"
+            echo "reusing the agentmbx-auth of $tag"
+          else
+            echo "building agentmbx-auth fresh (previous release ${prev:-none}: helper changed or no app)"
+          fi
       - name: Build AgentMBX.app (branded macOS notifications + Touch ID owner-key helper; universal, built once)
         if: matrix.platform == 'darwin-arm64'
         run: bash scripts/build-macos-app.sh
