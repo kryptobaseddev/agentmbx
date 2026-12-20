@@ -1128,9 +1128,18 @@ async function configureMcp(server, node, startupClosed, p) {
     const followProvider = (state) => {
         // A stat of the session file; the process table is read only when the id it names differs from this session's.
         // A co-user publishes no binding or control endpoint of its own: the holder follows the session (T439).
-        const id = state === base && !state.coUse ? providerSession() : null;
+        const id = state === base ? providerSession() : null;
         if (!id || id === state.sessionId)
             return;
+        // T914: a co-user is this same provider process. Once the holder has followed the provider's own session file to
+        // `id`, the co-user's conversation is `id` too (a resume of the same principal), so its sends are scoped like the
+        // holder's. It never adopts an id the co-used lease does not name, and it writes nothing.
+        if (state.coUse) {
+            if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=? AND released_at IS NULL AND cli=? AND session_id=?")
+                .get(state.agent, state.leaseToken, env.cli, id))
+                state.sessionId = env.sessionId = id;
+            return;
+        }
         try {
             withProcSnapshot(() => followSession(state, id));
         }
