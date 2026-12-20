@@ -3629,6 +3629,15 @@
     "stdin.test.ts"
    ]
   },
+  "module:src/stop-hook.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T923: the one Claude Stop decision (claudeStopDecision) and the Stop fresh-mail filter; imported by cli.ts (node hook) and mcp-relay.ts (daemon MBXSTOP1 answer).",
+   "tests": [
+    "stop-hook.test.ts",
+    "hook-stop-read.test.ts"
+   ]
+  },
   "module:src/store.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
