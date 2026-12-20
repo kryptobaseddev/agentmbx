@@ -14,6 +14,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { hudStatus } from "../src/hud.ts";
 import { dispatchWakes } from "../src/wake.ts";
+import { loadSyncSnapshot } from "../src/sync-daemon.ts";
+import { escalateUnheldMail } from "../src/stranded.ts";
 import { opencodeHostSeams } from "../src/opencode-provider.ts";
 import { completeOpencodeWake, resetOpencodeWakeQueue, waitForOpencodeWake } from "../src/opencode-wake-queue.ts";
 
@@ -176,4 +178,38 @@ test("CLI: archive under the holder's lease (preview, archive, undo); hooks and 
   assert.equal(undo.status, 0, undo.stderr);
   assert.match(undo.stdout, /restored 2 message\(s\)/);
   assert.equal(n.inbox("reader").length, 3);
+});
+
+test("review: the sync snapshot's unread count leaves with an archive and returns with its undo", t => {
+  const { n, old } = fixture(t);
+  old(3);
+  const unread = () => loadSyncSnapshot(n, { contractAllowsProjectPaths: false }).agents.find(a => a.name === "reader")!.unread;
+  const live = () => n.inbox("reader").length;
+  assert.deepEqual([live(), unread()], [1, 1]);
+  const { batch } = n.store.archive("reader", iso(Date.now() - DAY));
+  assert.deepEqual([live(), unread()], [0, 0]);
+  n.store.unarchive("reader", batch);
+  assert.deepEqual([live(), unread()], [1, 1]);
+});
+
+test("review: archived urgent mail in an unheld mailbox is never escalated", t => {
+  const { n, old } = fixture(t);
+  const id = old(3, "urgent backlog", true);
+  const { batch } = n.store.archive("reader", iso(Date.now() - DAY));
+  assert.deepEqual(escalateUnheldMail(n), [], "archived: no escalation");
+  n.store.unarchive("reader", batch);
+  assert.deepEqual(escalateUnheldMail(n).map(e => [e.id, e.mailbox]), [[id, "reader"]], "restored: it escalates as before");
+});
+
+test("review: a rename onto a mailbox that has its own copy never archives that copy", t => {
+  const { n } = fixture(t);
+  for (const agent of ["before", "after"]) n.registerAgent(agent, {});
+  const id = sendLeased(n, { from: "sender", to: ["before", "after"], subject: "both", body: "b", kind: "request" }).envelope.id;
+  n.store.db.prepare("UPDATE messages SET ts=?, received_at=? WHERE id=?").run(iso(Date.now() - 3 * DAY), iso(Date.now() - 3 * DAY), id);
+  n.bindSession({ agent: "before", cli: "claude", session_id: "t927-rename", pid: process.pid });
+  assert.equal(n.store.archive("before", iso(Date.now() - DAY)).count, 1);
+  assert.equal(n.inbox("after").length, 1);
+  n.addAlias("before", "after", process.pid);
+  assert.deepEqual(n.inbox("after").map(m => m.id), [id], "the destination's own live copy survives the merge");
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM delivery_archive WHERE msg_id=?").get(id)!.n, 0);
 });

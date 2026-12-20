@@ -463,16 +463,17 @@ export class MbxNode {
         const pending = db.prepare("SELECT msg_id,state,updated_at,note FROM deliveries WHERE agent=? AND state <> 'acked'").all(oldName) as
           { msg_id: string; state: DeliveryState; updated_at: string; note: string | null }[];
         for (const row of pending) {
-          db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)")
-            .run(row.msg_id, newName, row.state, row.updated_at, row.note);
+          const moved = db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)")
+            .run(row.msg_id, newName, row.state, row.updated_at, row.note).changes > 0;
           // An envelope may already target both names. Merge forward, never resurrect an acked delivery.
           this.store.setDelivery(row.msg_id, newName, row.state, row.note);
           // T913: a rename keeps each copy's source; a copy the new name already had keeps its own.
           db.prepare("INSERT OR IGNORE INTO delivery_sources (msg_id,agent,source,origin,at) SELECT msg_id,?,source,origin,at FROM delivery_sources WHERE msg_id=? AND agent=?")
             .run(newName, row.msg_id, oldName);
           db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
-          // T927: an archived copy stays archived (same batch) under the new name.
-          db.prepare("UPDATE OR IGNORE delivery_archive SET agent=? WHERE msg_id=? AND agent=?").run(newName, row.msg_id, oldName);
+          // T927: a moved archived copy stays archived (same batch) under the new name; a copy the new name already had keeps
+          // its own archive state, so archiving one mailbox never archives another's copy.
+          if (moved) db.prepare("UPDATE OR IGNORE delivery_archive SET agent=? WHERE msg_id=? AND agent=?").run(newName, row.msg_id, oldName);
           db.prepare("DELETE FROM delivery_archive WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
         }
         db.prepare("DELETE FROM deliveries WHERE agent=? AND state <> 'acked'").run(oldName);
