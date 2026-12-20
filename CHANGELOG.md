@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.87
+
+- **Search returns JSON, and finds the newest mail for up to ten tasks in one call (T905, from axiom-recovery-verifier, #499).**
+  - `agentmbx search "<words>" --json` printed plain text, which Cleo silently dropped. It now returns metadata only: id, time, sender and subject.
+  - `mbx_search {"tasks":[...],"project":"<folder-or-key>"}`, `agentmbx search --tasks T1,T2 --project <p> --json` and the library `searchTasks` return the newest visible message for each task, or null. The search runs newest first, before any rank limit, scoped to the project, inside one read-only lease.
+  - Plain `mbx_search` still returns `{ids}`. `metadata: true` adds the details.
+- **A live session's heartbeat no longer re-announces untaken work (T907, from axiom-recovery-verifier, #500).** Every bind from a live session reset mail marked "untaken" back to new, so a lead saw the same forwarded batch announced every 15 minutes. A rebind of the same session (same mailbox, same key, same proven process) now leaves it alone. A new session or key still retries, and `desktop` and `stalled` mail still re-queues as before.
+
 ## 0.5.86
 
 - **One Keychain approval, and every owner-key dialog says what asked (T903).** Owner autonomy removed the Touch ID step, but every owner signature still read the key from the login Keychain. An owner key created by an earlier, differently signed helper did not trust the current one, so macOS asked "agentmbx-auth wants to access key 'AgentMBX owner key'" on every signature. "Allow" covered only that one read, and the dialog said nothing about what triggered it.
