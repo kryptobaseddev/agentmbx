@@ -1,0 +1,33 @@
+/** Set on the exec into the shim; seen again by an in-process server, it means the shim fell back to in-process. */
+export declare const HANDOVER_AT_ENV = "MBX_MCP_HANDOVER_AT";
+/** The shim's answer from the daemon when its first registration failed (written by the launcher). */
+export declare const RELAY_REFUSED_ENV = "MBX_MCP_RELAY_REFUSED";
+export declare const DEFAULT_HANDOVER_CHECK_MS = 120000;
+/** The launcher's own rule: on by default on macOS, MBX_MCP_RELAY=1 elsewhere, 0 turns it off. */
+export declare const relayEnabled: (env: NodeJS.ProcessEnv, platform?: NodeJS.Platform) => boolean;
+/** The control socket the launcher's shim registers on, from the session's own environment. */
+export declare const shimControlPath: (env: NodeJS.ProcessEnv) => string;
+export type HandoverPlan = {
+    launcher: string;
+} | {
+    blocked: string;
+};
+/** Everything that can be decided without the daemon. A blocked plan keeps the server in-process. */
+export declare function handoverPlan(env: NodeJS.ProcessEnv, opts?: {
+    platform?: NodeJS.Platform;
+    execve?: boolean;
+    now?: number;
+    launcher?: string | null;
+}): HandoverPlan;
+/** Is the daemon's relay answering on `path`? Resolves null when it is, else the reason. Any reply line counts: an unknown
+ *  first word is answered with an error by every relay build and starts nothing. */
+export declare function probeRelay(path: string, timeoutMs?: number): Promise<string | null>;
+export interface HandoverNote {
+    pid: number;
+    start: string | null;
+    reason: string;
+    at: string;
+}
+export declare function writeHandoverNote(home: string, note: HandoverNote): void;
+export declare function clearHandoverNote(home: string, pid: number): void;
+export declare function readHandoverNote(home: string, pid: number): HandoverNote | null;

@@ -1,0 +1,82 @@
+// T930: an in-process MCP server (started before the relay existed, or while the daemon was down) moves onto the daemon's
+// relay at an idle point: it execs the launcher's relay shim with the same pid and stdio, and the daemon-hosted server takes
+// the session over with the re-exec env (identity, provider, detached names). Anything that would stop it is recorded per
+// pid in <home>/mcp-handover/<pid>.json, so doctor can say why a session still runs in-process.
+import { accessSync, constants, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import { activeLauncher } from "./launcher.js";
+
+/** Set on the exec into the shim; seen again by an in-process server, it means the shim fell back to in-process. */
+export const HANDOVER_AT_ENV = "MBX_MCP_HANDOVER_AT";
+/** The shim's answer from the daemon when its first registration failed (written by the launcher). */
+export const RELAY_REFUSED_ENV = "MBX_MCP_RELAY_REFUSED";
+const RETRY_AFTER_FALLBACK_MS = 30 * 60_000;
+export const DEFAULT_HANDOVER_CHECK_MS = 120_000;
+
+/** The launcher's own rule: on by default on macOS, MBX_MCP_RELAY=1 elsewhere, 0 turns it off. */
+export const relayEnabled = (env                   , platform                  = process.platform)          =>
+  (env.MBX_MCP_RELAY ?? (platform === "darwin" ? "1" : "0")) === "1";
+
+/** The control socket the launcher's shim registers on, from the session's own environment. */
+export const shimControlPath = (env                   )         =>
+  join(env.MBX_HOME || join(env.HOME || homedir(), ".local/share/agentmbx"), "mcp.sock");
+
+const onPath = (bin        , env                   )          => (env.PATH ?? "").split(delimiter).some((d) => {
+  if (!d) return false;
+  try { accessSync(join(d, bin), constants.X_OK); return true; } catch { return false; }
+});
+
+                                                                      
+
+/** Everything that can be decided without the daemon. A blocked plan keeps the server in-process. */
+export function handoverPlan(env                   , opts                                                                                           = {})               {
+  const platform = opts.platform ?? process.platform, now = opts.now ?? Date.now();
+  if (env.MBX_MCP_HANDOVER === "0") return { blocked: "relay handover off (MBX_MCP_HANDOVER=0)" };
+  if (!relayEnabled(env, platform)) return { blocked: `relay off (MBX_MCP_RELAY=${env.MBX_MCP_RELAY ?? `unset, off on ${platform}`})` };
+  if (!(opts.execve ?? typeof process.execve === "function")) return { blocked: "this Node has no process.execve" };
+  const at = Number(env[HANDOVER_AT_ENV]);
+  if (Number.isFinite(at) && at > 0 && now - at < RETRY_AFTER_FALLBACK_MS)
+    return { blocked: `the relay shim fell back to in-process after a handover at ${new Date(at).toISOString()}: ${env[RELAY_REFUSED_ENV]?.trim() || "the daemon relay stopped answering"}; retrying after ${new Date(at + RETRY_AFTER_FALLBACK_MS).toISOString()}` };
+  const launcher = opts.launcher !== undefined ? opts.launcher : activeLauncher(env.HOME || homedir(), platform);
+  if (!launcher) return { blocked: "no agentmbx launcher; run agentmbx setup" };
+  try { accessSync(launcher, constants.X_OK); } catch { return { blocked: `launcher ${launcher} is not executable` }; }
+  if (!onPath("nc", env)) return { blocked: "nc is not on PATH, which the relay shim needs" };
+  return { launcher };
+}
+
+/** Is the daemon's relay answering on `path`? Resolves null when it is, else the reason. Any reply line counts: an unknown
+ *  first word is answered with an error by every relay build and starts nothing. */
+export function probeRelay(path        , timeoutMs = 2000)                         {
+  return new Promise((resolve) => {
+    let done = false, out = "";
+    const finish = (r               ) => { if (done) return; done = true; clearTimeout(timer); c.destroy(); resolve(r); };
+    const c = createConnection(path);
+    const timer = setTimeout(() => finish(`daemon relay at ${path} did not answer within ${timeoutMs} ms`), timeoutMs);
+    c.on("data", (d) => { out += d; if (out.includes("\n")) finish(null); });
+    c.on("end", () => finish(out ? null : `daemon relay at ${path} closed without answering`));
+    c.on("error", (e                       ) => finish(`daemon relay unreachable at ${path} (${e.code ?? e.message})`));
+    c.on("connect", () => c.end("MBXPROBE1\n"));
+  });
+}
+
+const noteDir = (home        ) => join(home, "mcp-handover");
+const notePath = (home        , pid        ) => join(noteDir(home), `${pid}.json`);
+                                                                                               
+
+export function writeHandoverNote(home        , note              )       {
+  try {
+    mkdirSync(noteDir(home), { recursive: true, mode: 0o700 });
+    const tmp = `${notePath(home, note.pid)}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(note), { mode: 0o600 });
+    renameSync(tmp, notePath(home, note.pid));
+  } catch { /* diagnostics only */ }
+}
+export function clearHandoverNote(home        , pid        )       { try { unlinkSync(notePath(home, pid)); } catch { /* absent */ } }
+export function readHandoverNote(home        , pid        )                      {
+  try {
+    const n = JSON.parse(readFileSync(notePath(home, pid), "utf8"))                         ;
+    return n.pid === pid && typeof n.reason === "string" && typeof n.at === "string" ? { pid, start: typeof n.start === "string" ? n.start : null, reason: n.reason.slice(0, 500), at: n.at } : null;
+  } catch { return null; }
+}
