@@ -8,8 +8,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fingerprint, generateKeyPair } from "./crypto.ts";
 import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, type Envelope, type ExternalExposure, type Grant } from "./envelope.ts";
@@ -519,6 +518,11 @@ export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
   p.input.prependOnceListener("error", reportError);
   p.output.prependOnceListener("error", outputError);
   try {
+    // T919: core and ordinary CLI calls share helpers here, but never start a transport.
+    const [{ McpServer }, { StdioServerTransport }] = await Promise.all([
+      import("@modelcontextprotocol/sdk/server/mcp.js"),
+      import("@modelcontextprotocol/sdk/server/stdio.js"),
+    ]);
     if (!p.relay) lifecycle ??= startMcpLifecycle(home);
     const claimDeadline = performance.now() + 1500;
     if (lifecycle && !p.relay) for (;;) {
