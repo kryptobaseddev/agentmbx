@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.90
+
+- **Codex 0.179.0 hook enrollment (T920).** `agentmbx codex-hooks inspect` and `enroll` now accept Codex 0.179.0, and
+  `agentmbx doctor` no longer warns about it. Compared with 0.178.0, the Codex source leaves hook keys, the trust hash,
+  plugin trust and the config write path unchanged. In an isolated home, a real 0.179.0 app-server listed all four
+  AgentMBX hooks, enrollment was verified with no concurrent drift, and Codex then reported all four as trusted.
+  Other versions are still refused.
+- **Ordinary CLI calls no longer load the MCP server SDK (T919, from axiom-recovery-verifier, #508).** The server
+  entries load only when a mailbox starts an MCP transport. This skips about 600 KB of JavaScript; a library import
+  took 41 ms instead of 51 ms, and `identity list` 137 ms instead of 149 ms.
+
 ## 0.5.89
 
 - **`mbx_whoami` tells a session when its tool list is out of date (T909).** After an upgrade, AgentMBX already sends

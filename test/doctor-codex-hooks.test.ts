@@ -87,7 +87,7 @@ test("T821: doctor reports a Codex version native enrollment has not reviewed, w
   writeFileSync(join(ctx.home, ".codex", "config.toml"), "");
   const bin = join(ctx.home, "codex-bin");
   const before = snapshot(ctx.home);
-  for (const [reported, warns] of [["0.172.0", false], ["0.178.0", false], ["0.180.0", true]] as const) {
+  for (const [reported, warns] of [["0.172.0", false], ["0.178.0", false], ["0.179.0", false], ["0.180.0", true]] as const) {
     writeFileSync(bin, `#!/bin/sh\necho "codex-cli ${reported}"\n`, { mode: 0o700 });
     const checks = codexHooksChecks({ ...ctx, which: (b) => b === "codex" ? bin : null });
     const row = checks.find((c) => c.id === "codex-hooks-version");
