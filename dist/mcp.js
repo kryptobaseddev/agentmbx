@@ -2348,20 +2348,21 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_search", {
         title: "Search mbx messages",
-        description: "Search visible subjects and bodies by query, or pass tasks and project (folder or key) for the newest visible message per task. Returns metadata only.",
+        description: "Search visible mail by query (metadata adds sender, time and subject), or pass tasks and project for the newest visible match per task. Next: mbx_read an id.",
         inputSchema: { query: z.string().min(2).max(200).optional(), limit: z.number().int().min(1).max(50).optional(),
-            tasks: z.array(z.string()).min(1).max(10).optional(), project: z.string().min(1).max(1024).optional() },
+            metadata: z.boolean().optional(), tasks: z.array(z.string()).min(1).max(10).optional(), project: z.string().min(1).max(1024).optional() },
         annotations: { readOnlyHint: true },
-    }, ({ query, limit, tasks, project }) => {
+    }, ({ query, limit, metadata, tasks, project }) => {
         const { agent } = current();
-        if (tasks && project && query === undefined && limit === undefined) {
+        if (tasks && project && query === undefined && limit === undefined && metadata === undefined) {
             const out = node.searchTasks(tasks, agent, project);
             return text(JSON.stringify(out), out);
         }
         if (!query || tasks || project)
-            throw new Error("provide query and optional limit, or tasks and project");
+            throw new Error("provide query with optional limit and metadata, or tasks and project");
         const rows = node.search(query, limit ?? 10, agent);
-        return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, { ids: rows.map((r) => r.id), messages: rows.map(searchHit) });
+        const ids = rows.map((r) => r.id);
+        return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
     });
     server.registerTool("mbx_owner_inbox", {
         title: "Read a mailbox under the owner's inbox-read grant",

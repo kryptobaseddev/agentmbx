@@ -112,7 +112,11 @@ test("leased search returns metadata only across CLI, MCP and library, without c
     const mcp = await client.callTool({ name: "mbx_search", arguments: { tasks, project: "alpha" } });
     assert.deepEqual(mcp.structuredContent, expected);
     const ordinary = await client.callTool({ name: "mbx_search", arguments: { query:"T789" } });
-    assert.deepEqual(ordinary.structuredContent, { ids: [fresh.id], messages: [hit] });
+    assert.deepEqual(ordinary.structuredContent, { ids: [fresh.id] });
+    const detailed = await client.callTool({ name: "mbx_search", arguments: { query:"T789", metadata:true } });
+    assert.deepEqual(detailed.structuredContent, { ids: [fresh.id], messages: [hit] });
+    const mixed = await client.callTool({ name: "mbx_search", arguments: { tasks, project:"alpha", metadata:true } });
+    assert.equal(mixed.isError, true);
     const lib = spawnSync(process.execPath, ["--input-type=module", "-e", `
       import { openMailbox } from ${JSON.stringify(new URL("../src/core.ts", import.meta.url).href)};
       const mail = openMailbox({ as:"reader", cli:"claude", session:process.argv[1] });
