@@ -51,6 +51,7 @@ import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.ts";
+import { clearHandoverNote, DEFAULT_HANDOVER_CHECK_MS, HANDOVER_AT_ENV, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.ts";
 import { CONTEXT_ORDER } from "./lead-context.ts";
 import { isSlotName } from "./project-slot.ts";
@@ -258,6 +259,28 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
   });
   if (pauseStdin) try { process.stdin.pause(); } catch { /* already closed */ }
   return true;
+}
+
+/**
+ * T930: exec the launcher's relay shim in place of this in-process server: same pid, same stdio, and the re-exec env, so
+ * the daemon-hosted server resumes the identity, provider and detached names. `idle` is checked again once the input is
+ * paused and the last reply flushed: anything that arrived meanwhile aborts and this server keeps serving unchanged.
+ */
+function handOverToRelay(launcher: string, idle: () => boolean, input: McpProc["input"], parentAgent: string | undefined, providerPid: number | undefined,
+  detached: DetachedReload, retired: () => void, onAbort: () => void): void {
+  let env: Record<string, string>;
+  try {
+    env = Object.fromEntries(Object.entries({ ...reexecEnv(parentAgent, providerPid, detached, Number(process.env.MBX_MCP_ORIGINAL_PID) || process.pid),
+      [HANDOVER_AT_ENV]: String(Date.now()), [RELAY_REFUSED_ENV]: undefined }).filter((e): e is [string, string] => typeof e[1] === "string"));
+  } catch (e) { onAbort(); process.stderr.write(`[mbx] relay handover preflight failed; serving in-process: ${(e as Error).message}\n`); return; }
+  input.pause();
+  setImmediate(() => process.stdout.write("", () => {
+    if (!idle()) { try { input.resume(); } catch { /* closed */ } onAbort(); return; }
+    process.stderr.write("[mbx] moving this session onto the daemon relay (same process, same connection).\n");
+    try { retired(); process.execve!(launcher, [launcher, "mcp"], env); }
+    catch (e) { process.stderr.write(`[mbx] exec of the relay shim failed after retirement; closing the transport: ${(e as Error).message}\n`); }
+    lifecycle?.shutdown(1); // as handOverToFreshProcess: never leave a half-retired server
+  }));
 }
 
 /**
@@ -2344,6 +2367,51 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       }
     }
   }, MCP_HEARTBEAT_MS));
+  if (!p.relay) watchRelayHandover();
+
+  /** T930: move this in-process session onto the daemon relay at an idle point (see handOverToRelay); MBX_MCP_HANDOVER=0 opts out. */
+  function watchRelayHandover() {
+    const transport = server.server.transport as unknown as { onmessage?: (m: unknown, x?: unknown) => void; send: (m: unknown, o?: unknown) => Promise<void>;
+      _readBuffer?: { _buffer?: Buffer } } | undefined;
+    if (!transport?.onmessage || !transport._readBuffer) return; // not the SDK's stdio transport: nothing to prove idleness with
+    const flight = new Set<unknown>(), isRequest = (m: unknown): m is { id: unknown; method: string } =>
+      !!m && typeof m === "object" && "id" in m && "method" in m;
+    const onmessage = transport.onmessage.bind(transport), send = transport.send.bind(transport);
+    transport.onmessage = (m, x) => { if (isRequest(m)) flight.add(m.id); onmessage(m, x); };
+    transport.send = (m, o) => {
+      if (m && typeof m === "object" && "id" in m && !("method" in m)) { flight.delete((m as { id: unknown }).id); setImmediate(consider); }
+      return send(m, o);
+    };
+    const input = p.input as McpProc["input"] & { readableLength?: number }, output = p.output as NodeJS.WritableStream & { writableLength?: number };
+    const idle = () => !closed && !flight.size && !transport._readBuffer?._buffer?.length && !input.readableLength && !output.writableLength;
+    const every = Number(p.env.MBX_MCP_HANDOVER_CHECK_MS) > 0 ? Number(p.env.MBX_MCP_HANDOVER_CHECK_MS) : DEFAULT_HANDOVER_CHECK_MS;
+    let last = Date.now(), busy = false, noted = "";
+    const note = (reason: string) => {
+      if (reason === noted) return;
+      noted = reason;
+      writeHandoverNote(node.home, { pid: p.pid, start: holderStart(), reason, at: new Date().toISOString() });
+    };
+    process.once("exit", () => clearHandoverNote(node.home, p.pid));
+    function consider() {
+      if (busy || closed || handedOver || Date.now() - last < every || !idle()) return;
+      last = Date.now();
+      const plan = handoverPlan(p.env);
+      if ("blocked" in plan) { note(plan.blocked); return; }
+      busy = true;
+      void probeRelay(shimControlPath(p.env)).then((unreachable) => {
+        if (unreachable) { busy = false; note(unreachable); return; }
+        if (closed || handedOver || !idle()) { busy = false; return; }
+        let detached: DetachedReload;
+        try { detached = detachedReloadSchema.parse(detachedForReload()); }
+        catch (e) { busy = false; note(`handover state invalid: ${(e as Error).message}`); return; }
+        handedOver = true;
+        clearHandoverNote(node.home, p.pid);
+        handOverToRelay(plan.launcher, idle, p.input, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire,
+          () => { handedOver = false; busy = false; });
+      });
+    }
+    timers.push(setInterval(consider, every).unref());
+  }
 }
 
 export { MCP_HEARTBEAT_MS };
