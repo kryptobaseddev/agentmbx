@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { codexHooks } from "../src/codex-hook-trust.ts";
+import { hookCommand } from "../src/setup.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const nativeHash = (s: string) => `sha256:${sha(s)}`;
@@ -125,7 +127,7 @@ lines.on("line", line => {
   const enroll = (args: { manifest: string; sha256: string }) => codexHooks(args, options);
   const setMode = (mode: string) => save({ ...read(), mode });
   const attempts = () => existsSync(writes) ? readFileSync(writes, "utf8").trim().split("\n").length : 0;
-  return { baseline, dir, pending, inspect, review, enroll, read, save, setMode, attempts };
+  return { home, manifest, baseline, dir, pending, inspect, review, enroll, read, save, setMode, attempts };
 }
 
 test("inventory redacts unrelated material and enrollment verifies four hashes in a fresh process", async t => {
@@ -279,4 +281,39 @@ test("fresh verification reports concurrent config drift separately from selecte
   assert.equal(result.configChanged, true);
   assert.equal(result.otherHooksChanged, false);
   assert.equal(result.agentmbxHooksTrusted, true);
+});
+
+// T864: the CLI must be safe for an orchestrator that keys only on the exit status.
+// The only codex on PATH is the fixture RPC server. Neither command sees the user's home.
+test("built codex-hooks CLI exits cleanly only after verification without concurrent drift", async t => {
+  const entry = realpathSync(resolve("bin/agentmbx.js"));
+  for (const [mode, status, exit] of [
+    ["normal", "verified", 0], ["conflict", "refused", 1],
+    ["abort-after-write", "outcome-unknown", 1], ["drift", "verified", 1],
+  ] as const) {
+    await t.test(mode, t => {
+      const f = fixture(t);
+      const data = f.read();
+      for (const [i, [, , subcommand]] of events.entries())
+        data.hooks[i].command = hookCommand([process.execPath, entry], subcommand, "codex");
+      f.save(data);
+      const run = (...args: string[]) => spawnSync(process.execPath, [entry, "codex-hooks", ...args], {
+        cwd: f.home, encoding: "utf8", timeout: 20_000,
+        env: { HOME: f.home, PATH: f.home, CODEX_HOME: f.home, MBX_HOME: join(f.home, "mail"), MBX_NO_UPDATE_CHECK: "1" },
+      });
+      const review = run("inspect");
+      assert.equal(review.status, 0, review.stderr);
+      assert.equal(JSON.parse(review.stdout).hooks.length, 4);
+      assert.doesNotMatch(review.stdout, /FOREIGN_SECRET|CONFIG_SECRET/);
+      assert.equal(f.attempts(), 0);
+      writeFileSync(f.manifest, review.stdout);
+      f.setMode(mode);
+      const result = run("enroll", "--manifest", f.manifest, "--sha256", sha(review.stdout));
+      assert.equal(result.status, exit, result.stderr);
+      const receipt = JSON.parse(result.stdout);
+      assert.equal(receipt.status, status);
+      if (status === "verified") assert.equal(receipt.concurrentDrift, mode === "drift");
+      assert.equal(f.attempts(), 1);
+    });
+  }
 });

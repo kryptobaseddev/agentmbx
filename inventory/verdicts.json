@@ -47,14 +47,18 @@
   "cli:codex-hooks enroll": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:422-437 parses its own args and calls codexHooks({manifest, sha256}) in codex-hook-trust.ts, exit 1 unless verified with no concurrent drift. codex-hook-trust.test.ts calls codexHooks directly; no test runs the CLI wrapper or its exit-code mapping.",
-   "tests": []
+   "reason": "cli.ts:433-439 returns a nonzero exit for refused or uncertain enrollment and for concurrent drift even after verification. The built CLI runs against an isolated app-server fixture with one write attempt per case, including a clean success.",
+   "tests": [
+    "codex-hook-trust.test.ts"
+   ]
   },
   "cli:codex-hooks inspect": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:428-429 prints codexHooks({inspect:true}), the redacted manifest enroll needs. Covered only at module level (codex-hook-trust.test.ts calls codexHooks directly).",
-   "tests": []
+   "reason": "cli.ts:425-432 prints a redacted native review manifest. The built CLI test verifies four entries, no unrelated material or writes, and reuses the exact stdout bytes for enrollment.",
+   "tests": [
+    "codex-hook-trust.test.ts"
+   ]
   },
   "cli:daemon": {
    "verdict": "keep",
@@ -1707,8 +1711,8 @@
   },
   "module:src/cloud-key.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Per-host cloud key, certificate and device-session enrolment exchange, imported by login.ts, cli.ts and sync-daemon.ts. Its header says the cloud server is not deployed, yet sync-daemon uses the enrolment, so that comment may be stale.",
+   "review": "source-reviewed",
+   "reason": "cloud-key.ts:86-129 owns the separate per-host cloud identity. Lines 177-249 exchange a device session and require revocation before saving the allowlisted record (358-408). The login paths at login.ts:315,381 and sync-daemon.ts:259-260,278 depend on it. Local fixtures exercise this contract. The header is not evidence of live service availability.",
    "tests": [
     "cloud-key.test.ts",
     "login.test.ts",
@@ -1733,8 +1737,8 @@
   },
   "module:src/codex-hook-trust.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Reviews and records Codex native hook trust against pinned CODEX_VERSIONS through the app-server API; imported by cli.ts and doctor.ts.",
+   "review": "source-reviewed",
+   "reason": "codex-hook-trust.ts:45-126 bounds native app-server calls and pins versions. Lines 146-230 scope four user hooks, 279-332 preserve a private review receipt, and 352-457 compare, apply, reread or reconcile an uncertain write without replay. The CLI needs these distinctions for its exit status.",
    "tests": [
     "codex-hook-trust.test.ts"
    ]
@@ -1758,11 +1762,14 @@
   },
   "module:src/core.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "The public library entry (package.json main/exports) with sendMessage, inbox, read, ack, identity and status; the CLI send path uses it too. It redeclares KINDS, which duplicates envelope.ts KINDS.",
+   "review": "source-reviewed",
+   "reason": "core.ts:128-241 shares the CLI send path, including the lease, busy retry, idempotency and explicit unverified fallback. Lines 249-335 protect reads, ack and identity operations. Lines 343-397 expose fleet, Nexus and leased task search to embedders such as Cleo. Keep this library boundary. KINDS at 33 repeats envelope.ts:5.",
    "tests": [
+    "core-export.test.ts",
     "fleet.test.ts",
+    "inbox-backlog.test.ts",
     "nexus-presence.test.ts",
+    "search.test.ts",
     "task-coord.test.ts"
    ]
   },
@@ -4003,10 +4010,6 @@
   {
    "id": "untested-read-views",
    "detail": "agents, audit, fleet, discover, notify-test, wake mute and wake unmute have no test that runs the command."
-  },
-  {
-   "id": "codex-hooks-cli-exit",
-   "detail": "codex-hooks enroll is meant to exit 1 on unverified or concurrent drift (cli.ts:434-435). That mapping is untested; codex-hook-trust.test.ts calls codexHooks directly."
   },
   {
    "id": "owner-clear-inert",
