@@ -358,7 +358,7 @@ test("T493: reading and acknowledging a project copy takes the lead's lease scop
 
   // A message that never reached the project mailbox has no project copy to acknowledge, however the lead names it.
   const personalOnly = w.n.send(w.draft(["agentmbx-lead"]));
-  assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), /was not delivered to agentmbx-lead/);
+  assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), /has no copy in project agentmbx's mailbox; nothing was acknowledged\. Your own copy is unacked: ack it without project/);
   assert.equal(state(personalOnly.envelope.id, "agentmbx-lead"), "delivered");
 
   // A message that reached both: reading marks the personal copy first and leaves the project copy alone; ack likewise.
