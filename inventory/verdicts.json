@@ -555,8 +555,10 @@
   "cli:policy inbox-read": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:2004-2013 makeInboxReadGrant, owner-signed; enables inbox/read --owner-grant and mbx_owner_inbox. owner-inbox-read.test.ts builds the record directly; no test runs this command.",
-   "tests": []
+   "reason": "src/cli.ts:2040–2049 publishes a read-only mailbox grant. test/policy-caps.test.ts runs the grant and read --owner-grant commands, verifies project scope and checks that the message stays unread.",
+   "tests": [
+    "policy-caps.test.ts"
+   ]
   },
   "cli:policy list": {
    "verdict": "keep",
@@ -594,8 +596,10 @@
   "cli:policy wake": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:2014-2028 makeWakePolicy (allow/deny, rate, --any-depth). wake-policy.test.ts uses makeWakePolicy directly; no test runs this command.",
-   "tests": []
+   "reason": "src/cli.ts:2050–2063 publishes a wake-only policy. test/policy-caps.test.ts exercises --from-hosts, --any-depth and --rate with a leased sender on a paired fixture host and the same sender name locally.",
+   "tests": [
+    "policy-caps.test.ts"
+   ]
   },
   "cli:probe": {
    "verdict": "keep",
@@ -1987,8 +1991,8 @@
   },
   "module:src/envelope.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "The signed envelope, metadata, provenance and owner grants (buildEnvelope, signEnvelope, verifyEnvelope, checkShape, checkAuthority); imported by 35 src modules.",
+   "review": "source-reviewed",
+   "reason": "src/envelope.ts:5–82 defines the shared message vocabulary and size limits. Lines 111–151 extract bounded project-qualified task references so Axiom and Cleo can both have the same task number (test/envelope.test.ts:36). Keep one v3 builder and validator across transports (181–217, 244–310), separating exposure history (324–460) from owner and grant checks (464–563).",
    "tests": [
     "action-context.test.ts",
     "authority-lifetime.test.ts",
@@ -3010,8 +3014,8 @@
   },
   "module:src/policy.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Imported by 15 src modules (node, mcp, cli, http, hud, lead-*, owner-inbox, ...); owner-signed policy, device, wake and inbox-read records and the computed policy line. Read header and exports only (729 lines).",
+   "review": "source-reviewed",
+   "reason": "Keep one receiver-side policy calculation for every provider. src/policy.ts:91–159 separates wake and read-only inbox access from delegated actions. Lines 165–231, 301–325 handle device renewal and selection, 335–499 store and revalidate owner decisions, 504–543 resolve capabilities and 586–706 preserve each grant’s project, classes and expiry in agent notices. Lines 709–729 handle reminders and brief prompts.",
    "tests": [
     "codex-hooks.test.ts",
     "delegation-note.test.ts",
@@ -3966,10 +3970,6 @@
   {
    "id": "owner-device-cert-push",
    "detail": "owner add-device and revoke-device claim that the certificate is pushed to peers and that the peer then takes your policies. Neither CLI path is tested; wake-policy.test.ts only issues makeDevice records locally."
-  },
-  {
-   "id": "policy-wake-inbox-read-cli",
-   "detail": "policy wake (including --from-hosts and --any-depth) and policy inbox-read are never run as commands. Cross-host wake authority from a paired host's sender is shown only on records built directly."
   },
   {
    "id": "lead-set-grant-revoke-cli",
