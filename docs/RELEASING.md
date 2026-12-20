@@ -60,6 +60,8 @@ tags. Query the appropriate tag before announcing its publication.
 
 | Job | Runs on | Does |
 |-----|---------|------|
+| `test` | `macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`, 4 shards each | the full suite; `build` waits for these |
+| `test-intel` | `macos-15-intel`, 4 shards | advisory (T819), and run after `release` (T904), so the Intel runner queue never holds the build or npm publish; a failure shows on the run and does not unpublish |
 | `build` | `macos-14` (darwin-arm64), `macos-15-intel` (darwin-x64), `ubuntu-24.04` (linux-x64), `ubuntu-24.04-arm` (linux-arm64) | `npm ci`, `npm test`, typecheck, `node scripts/build-sea.mjs`, `node scripts/smoke-sea.mjs` (init, send, inbox, MCP initialize over stdio), upload `agentmbx-<platform>` |
 | `release` | ubuntu | `scripts/make-manifest.mjs` writes `SHA256SUMS` and `manifest.json`; `scripts/sign-manifest.mjs` writes `manifest.json.sig` with the `RELEASE_SIGNING_KEY` secret; `gh release create` uploads the four binaries, `SHA256SUMS`, `manifest.json`, `manifest.json.sig` and `install.sh` |
 | `npm` | ubuntu | `npm publish --provenance --access public --tag latest` (or `next` for prereleases) through GitHub OIDC; polls exact-version metadata and CDN tarball availability, installs that exact published version in an isolated home/prefix, and checks `agentmbx --version` |
