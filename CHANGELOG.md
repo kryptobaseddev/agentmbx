@@ -15,6 +15,10 @@
   axiom-recovery-verifier, #503).** All candidate checks share one process-table read (16 sessions: 17 reads, now 2), and
   the winning lease is still re-proven on a fresh read right before the operation. An Axiom resume that searches 10
   tasks now finishes inside CLEO's 3 s limit (3 of 3 runs, against 0 of 3 on 0.5.87).
+- **`node scripts/capability-inventory.mjs --summary` gives the inventory in about 230 bytes (T916, from
+  axiom-recovery-verifier, #504).** It reports totals, pending reviews, surfaces without test links, verdicts, named gaps and
+  integrity errors, plus the commands for the full report. Reports count only reviewed test links (never text matches) and
+  no longer read every test body: the full JSON now takes 138 ms instead of 957 ms.
 - **The project-ack refusal suggests your own copy only while it is unacked (T912).** It used to say "Your own copy is
   unacked" whenever a personal delivery existed, even one already acknowledged.
 
