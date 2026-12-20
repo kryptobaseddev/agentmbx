@@ -416,6 +416,14 @@
     "owner.test.ts"
    ]
   },
+  "cli:owner trust": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts owner trust via ownerKeyTrust (owner.ts) and agentmbx-auth trusted/trust (T903, owner direction 2026-12-20): one Keychain approval so owner signatures stop showing the 'wants to access key' dialog.",
+   "tests": [
+    "owner.test.ts"
+   ]
+  },
   "cli:owner clear": {
    "verdict": "remove",
    "review": "source-reviewed",

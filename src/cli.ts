@@ -47,7 +47,7 @@ import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned,
   makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
 import { explainWake, formatWakeExplanation } from "./wake-explain.ts";
-import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
+import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
@@ -203,6 +203,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
   agentmbx owner revoke <grant-id>
   agentmbx owner clear|attest --cli <provider> --session <id> --project <dir> --reason "…" [--ttl 15m]
   agentmbx owner session start|end|status        one Touch ID unlocks routine owner requests for 8h (T760)
+  agentmbx owner trust                          let the owner key trust agentmbx-auth: macOS asks once, then no Keychain dialogs when AgentMBX signs (T903)
   agentmbx owner autonomy on|off|status          one Touch ID, then every owner request signs with no prompt until off (T831)
                   sign the current session-wide exposure snapshot, at most 1 hour; no future roots or new action class
   agentmbx owner revoke-clearance <id>             revoke one signed session clearance
@@ -1822,14 +1823,25 @@ async function owner(node: MbxNode, pos: string[], str: (k: string) => string | 
       : until ? `owner session active until ${until}: forwards, project lead records, read/edit policies and clearances sign without a prompt; everything else still asks`
       : "no owner session: the next routine request prompts once and starts one");
   }
+  if (sub === "trust") {
+    // T903: make the owner key's Keychain item trust agentmbx-auth, so signing reads it with no macOS dialog.
+    if (ownerInfo(node.home)?.backend !== "keychain") die("owner trust is for the macOS Keychain owner key");
+    if (await ownerKeyTrust("check") === true) return console.log("the owner key already trusts agentmbx-auth: no Keychain dialogs when AgentMBX signs");
+    process.stderr.write("macOS will ask once to change the owner key's access: approve it.\n");
+    const t = await ownerKeyTrust("set");
+    node.store.audit("owner.key_trusted", { trusted: t });
+    if (t === null) die("this AgentMBX.app predates owner trust: run agentmbx setup, then agentmbx owner trust");
+    return console.log("the owner key now trusts agentmbx-auth: AgentMBX signs without Keychain dialogs (owner autonomy still decides about Touch ID)");
+  }
   if (sub === "autonomy") {
     // T831 (owner decision 2026-12-17): one approval, then agents sign every owner request with no prompt until off.
     const arg = pos[1] ?? "status";
     if (arg !== "on" && arg !== "off" && arg !== "status") return die("usage: agentmbx owner autonomy on|off|status");
     const action: "on" | "off" | "status" = arg;
     if (ownerInfo(node.home)?.backend !== "keychain") die("owner autonomy is for the macOS Keychain owner key; the passphrase backend always asks");
-    const { on } = await ownerAutonomy(action);
-    node.store.audit(`owner.autonomy_${action}`, { on });
+    const { on, trusted } = await ownerAutonomy(action);
+    node.store.audit(`owner.autonomy_${action}`, { on, ...(trusted !== undefined ? { key_trusted: trusted } : {}) });
+    if (trusted === false || (action === "on" && trusted === null)) process.stderr.write("[mbx] The owner key does not trust agentmbx-auth yet, so macOS may ask for your password when AgentMBX signs: run agentmbx owner trust\n");
     if (o.json) return console.log(JSON.stringify({ action, on }));
     return console.log(on ? "owner autonomy ON: every owner request (policies, YOLO, lead mode, devices, members, revocations) signs with no prompt; end it with: agentmbx owner autonomy off"
       : "owner autonomy off: owner requests prompt (routine ones may still use an owner session)");
