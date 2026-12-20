@@ -11,6 +11,10 @@
     no-dialog read succeeds, and otherwise tell you to choose "Always Allow". T903's version rewrote only the access
     list, which left the build check in place, and reported success anyway.
   - This release changes the helper itself, so it asks once more. Later releases that leave the helper unchanged do not.
+- **A CLI call with many live sessions on the host no longer times out choosing its identity (T915, from
+  axiom-recovery-verifier, #503).** All candidate checks share one process-table read (16 sessions: 17 reads, now 2), and
+  the winning lease is still re-proven on a fresh read right before the operation. An Axiom resume that searches 10
+  tasks now finishes inside CLEO's 3 s limit (3 of 3 runs, against 0 of 3 on 0.5.87).
 - **The project-ack refusal suggests your own copy only while it is unacked (T912).** It used to say "Your own copy is
   unacked" whenever a personal delivery existed, even one already acknowledged.
 
