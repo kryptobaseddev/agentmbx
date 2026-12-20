@@ -2,7 +2,7 @@
 // wake, notify or count, but stay in search, thread, read and inbox --all; undo restores exactly one batch. Counts split
 // into the last 24 hours and older, and needs-reply splits pending from resolved (answered later) and expired (past reply_by).
 import { sendLeased } from "./helpers/leased-send.ts";
-import { delegateWake } from "./helpers/wake-lease.ts";
+import { bindWakeLease, delegateWake } from "./helpers/wake-lease.ts";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -18,7 +18,6 @@ import { loadSyncSnapshot } from "../src/sync-daemon.ts";
 import { escalateUnheldMail } from "../src/stranded.ts";
 import { buildRoster } from "../src/roster.ts";
 import { mailboxActivity } from "../src/identity-cleanup.ts";
-import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { opencodeHostSeams } from "../src/opencode-provider.ts";
 import { completeOpencodeWake, resetOpencodeWakeQueue, waitForOpencodeWake } from "../src/opencode-wake-queue.ts";
 
@@ -231,4 +230,24 @@ test("review: an archived untaken wake is not a stuck session, and mailbox stats
   n.store.unarchive("reader", batch);
   assert.match(reason(), /untaken/, "undo restores the untaken signal");
   assert.equal(mailboxActivity(n, "reader").stats.unread, 1);
+});
+
+test("T927: an archived untaken delivery cannot make its live reader look stuck", t => {
+  const { n, old } = fixture(t);
+  const id = old(3, "old request", true);
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note='untaken' WHERE msg_id=? AND agent='reader'").run(id);
+  const lease = bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "t927-live", pid: process.pid });
+  try {
+    const check = () => {
+      const row = buildRoster(n, { all: true, ask: "*" }).agents.find(a => a.name === "reader")!;
+      assert.equal(row.state, "live");
+      const { total, unread } = mailboxActivity(n, "reader").stats;
+      return [row.reason.includes("untaken"), unread, total];
+    };
+    const before = check();
+    const { batch } = n.store.archive("reader", iso(Date.now() - DAY));
+    const archived = check();
+    assert.equal(n.store.unarchive("reader", batch), 1);
+    assert.deepEqual([before, archived, check()], [[true, 1, 1], [false, 0, 1], [true, 1, 1]]);
+  } finally { lease.release(); }
 });
