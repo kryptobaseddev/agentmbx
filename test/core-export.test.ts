@@ -35,6 +35,31 @@ test("package.json exports agentmbx and agentmbx/core with types", () => {
   assert.equal(pkg.bin.agentmbx, "bin/agentmbx.js", "the CLI entry is unchanged");
 });
 
+test("built core and CLI work without loading the MCP server SDK (T919)", () => {
+  // Observe the actual vendored modules, not the import syntax in the source.
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const loaded = new Set();
+    registerHooks({ load(url, context, next) {
+      if (url.includes("/vendor/modelcontextprotocol-sdk-server-")) loaded.add(url);
+      return next(url, context);
+    } });
+    const core = await import("./dist/core.js");
+    assert.equal(core.exitCodeFor({ code: "NOT_FOUND" }), 3);
+    assert.deepEqual([...loaded], []);
+    const cli = await import("./dist/cli.js");
+    await cli.main(["--version"]);
+    assert.deepEqual([...loaded], []);
+    // A missing vendor build or a broken probe must not give us a free pass.
+    await import("./dist/vendor/modelcontextprotocol-sdk-server-mcp.js");
+    await import("./dist/vendor/modelcontextprotocol-sdk-server-stdio.js");
+    assert.equal(loaded.size, 2);
+  `], { encoding: "utf8", timeout: 20_000, env: { ...process.env, MBX_NO_UPDATE_CHECK: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /agentmbx \d+\./);
+});
+
 test("dist/core.js: send (lease-free and idempotent), inbox, read and ack under a real MCP lease", async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-core-export-")), node = new MbxNode(home, { host: "alpha" });
   const client = new Client({ name: "claude", version: "test" });
