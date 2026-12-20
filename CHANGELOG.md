@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.93
+
+- **Reversible inbox archive (T927).** `agentmbx archive --as <agent> --before <UTC> --preview` shows what a cutoff
+  would retire without changing anything. Without `--preview` it archives the mail and prints a batch id, and
+  `archive --undo <batch>` restores exactly that batch.
+  - Archived mail never wakes, notifies or escalates. It is not counted as unread, needs-reply or untaken, and it
+    never makes a live reader look stuck.
+  - Search, thread and read still return archived mail.
+  - Archiving is not an ack and not retention: ack state is kept and nothing is deleted.
+  - It acts only on the holder's own mail, under ack's lease check. A rename merge keeps the destination's own live
+    copy.
+  - Counts now split into the last 24h and older. needs-reply now separates pending requests from resolved and
+    expired ones.
+- **`mbx_reply` and `mbx_send` work after a Claude resume (T914).** After a resume, the holder moves its lease to the
+  new session, but a co-using MCP server in the same process kept the old session id. whoami showed it as co-using,
+  yet sends failed the provenance check with "does not match the held identity". The co-user now follows the holder
+  only for the same active lease generation, name, CLI and session. A PID alone still grants nothing.
+- **Relay consumer conformance tests (T928).** Two isolated hosts now exercise a lost accept, an offline reader, a
+  restart, an interrupted checkpoint, duplicate delivery and reconciliation. Each consumer's progress is checked
+  independently. The design is in the `agentmbx-edge-stream-conformance` doc.
+
 ## 0.5.92
 
 - **The Claude Stop hook no longer starts Node (T923).** The end-of-turn hook now asks the running daemon over
