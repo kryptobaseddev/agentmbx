@@ -5,7 +5,9 @@ import { tmpdir, platform, arch, cpus } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.ts';
 import { procTable, _resetProcCache } from '../src/proc.ts';
-const sizes = process.argv.slice(2).map(Number);
+const hud = process.argv[2] === '--hud';
+const sizes = process.argv.slice(hud ? 3 : 2).map(Number);
+if (hud && !sizes.length) sizes.push(1, 1000);
 if (!sizes.length) sizes.push(1000, 10000, 100000);
 assert(sizes.every(n => Number.isSafeInteger(n) && n > 0 && n <= 1000000));
 const measure = (fn, count = 30) => {
@@ -17,6 +19,7 @@ const measure = (fn, count = 30) => {
 };
 const result = { environment: { node: process.version, platform: platform(), arch: arch(), cpu: cpus()[0]?.model }, workloads: [] };
 for (const size of sizes) {
+  if (hud) { result.workloads.push(await measureHud(size)); continue; }
   const home = mkdtempSync(join(tmpdir(), 'agentmbx-benchmark-'));
   const store = new Store(home, { allowIdentityMigration: true }), db = store.db;
   try {
@@ -61,3 +64,36 @@ for (const size of sizes) {
 }
 result.process_snapshot = {fresh:measure(()=>{_resetProcCache();assert(procTable(0).has(process.pid));},10),cached:measure(()=>assert(procTable().has(process.pid)),100)};
 console.log(JSON.stringify(result,null,2));
+
+// node scripts/benchmark-mailbox.mjs --hud 1 1000
+// Axiom-style backlog. Report steady-state costs separately from a write on
+// every iteration, which deliberately invalidates counts even for unrelated KV.
+async function measureHud(size) {
+  const { MbxNode } = await import('../src/node.ts');
+  const { hudStatus, writeHud } = await import('../src/hud.ts');
+  const { IdentityLeases, inspectLeaseProcess } = await import('../src/identity-leases.ts');
+  const home = mkdtempSync(join(tmpdir(), 'mbx-benchmark-hud-'));
+  const node = new MbxNode(home, { host: 'alpha' });
+  try {
+    const agent = 'fixture', cli = 'claude', sessionId = 'local-1';
+    node.bindSession({ agent, cli, session_id: sessionId, pid: process.pid, session_key: 'k' });
+    const start = inspectLeaseProcess(process.pid).start;
+    assert(start);
+    new IdentityLeases(node.store).claim(agent, { pid: process.pid, start, cli, sessionId, keyFp: 'aaaa-bbbb-cccc-dddd' });
+    for (let i = 0; i < size; i++) {
+      const { id } = node.send({ from: 'seed', to: [agent], kind: 'request', subject: 'generated-' + i,
+        body: 'a'.repeat(2048), needs_reply: i % 5 === 0 }).envelope;
+      if (i % 4 === 0) node.markRead([{ id }], agent);
+    }
+    const snapshot = () => hudStatus(node, { agent, state: 'bound', resolvedBy: 'session_id' });
+    const counts = snapshot();
+    assert.deepEqual([counts.unread, counts.read, counts.new, counts.needs_reply, counts.from_owner],
+      [size, Math.ceil(size / 4), size - Math.ceil(size / 4), Math.ceil(size / 5), 0]);
+    let tick = 0;
+    const results = { size, body_bytes: 2048, counts, snapshot: measure(snapshot, 31),
+      heartbeat: measure(() => writeHud(node), 31),
+      with_write: measure(() => { node.store.set('bench', String(++tick)); snapshot(); }, 11) };
+    assert.deepEqual(snapshot(), counts);
+    return results;
+  } finally { node.close(); rmSync(home, { recursive: true, force: true }); }
+}
