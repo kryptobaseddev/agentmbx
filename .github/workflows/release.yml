@@ -12,12 +12,10 @@ jobs:
   # T767: the full suite on every release platform, split into 4 parallel shards per platform.
   test:
     name: test ${{ matrix.os }} ${{ matrix.shard }}/4
-    # T819: Intel test shards are advisory (owner decision 2026-12-16); restoring them to blocking is T820.
-    continue-on-error: ${{ matrix.os == 'macos-15-intel' }}
     strategy:
       fail-fast: true
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
         shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -31,6 +29,30 @@ jobs:
         run: |
           want="v$(node -p 'require("./package.json").version')"
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match package.json ($want)"; exit 1; }
+      - run: npm ci
+      - run: sh scripts/test-shard.sh
+        env:
+          SHARD: ${{ matrix.shard }}/4
+
+  # T819: Intel test shards are advisory (owner decision 2026-12-16); restoring them to blocking is T820.
+  # T904: they run after the release, so hours of Intel runner queue no longer hold the build and npm publish.
+  # A failure still shows on the release run; it does not unpublish.
+  test-intel:
+    needs: release
+    name: test macos-15-intel ${{ matrix.shard }}/4 (advisory, after release)
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
       - run: npm ci
       - run: sh scripts/test-shard.sh
         env:
