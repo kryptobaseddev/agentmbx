@@ -654,8 +654,11 @@ export function flagUntakenWakes(node, now = Date.now()) {
     WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")})`)
         .all(cutoff, ...WORK_KINDS);
     const byAgent = new Map();
-    for (const r of rows)
-        byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+    for (const r of rows) {
+        // Self-mail was never eligible for a wake, so it cannot indicate a stuck session.
+        if (r.from_addr !== `${r.agent}@${node.host}`)
+            byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+    }
     const out = [];
     for (const [agent, list] of byAgent) {
         // setDelivery only advances state; this is a note on a delivery that stays notified (guarded, so a read in between wins).

@@ -572,7 +572,10 @@ export function flagUntakenWakes(node: MbxNode, now = Date.now()): { agent: stri
     WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")})`)
     .all(cutoff, ...WORK_KINDS) as unknown as PendingRow[];
   const byAgent = new Map<string, PendingRow[]>();
-  for (const r of rows) byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+  for (const r of rows) {
+    // Self-mail was never eligible for a wake, so it cannot indicate a stuck session.
+    if (r.from_addr !== `${r.agent}@${node.host}`) byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+  }
   const out: { agent: string; count: number }[] = [];
   for (const [agent, list] of byAgent) {
     // setDelivery only advances state; this is a note on a delivery that stays notified (guarded, so a read in between wins).

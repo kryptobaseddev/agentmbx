@@ -325,10 +325,12 @@ export class MbxNode {
                 }
             }
             if (sessionWakeable({ ...s, session_id: id, channel })) {
-                // A heartbeat proves the same target is alive. It did receive the untaken wake.
-                // Retry on a new binding, or when no wake ever reached a session.
-                const sameTarget = source?.agent === agent && source.session_key === key &&
-                    sessionWakeable({ cli: s.cli, pid: s.pid, session_id: source.session_id, channel: source.channel });
+                // T922: a replacement MCP or relay can rotate its key without changing the conversation.
+                // source comes from the same CLI, PID and verified process birth. A real thread survives
+                // key rotation. A provisional binding still needs the same wakeable transport (T907).
+                const sameThread = !provisional(id) && source?.session_id === id;
+                const sameTarget = source?.agent === agent && (sameThread || (source.session_key === key &&
+                    sessionWakeable({ cli: s.cli, pid: s.pid, session_id: source.session_id, channel: source.channel })));
                 db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified'
           AND (note IN ('desktop','stalled') OR (note='untaken' AND ?))`).run(agent, sameTarget ? 0 : 1);
             }
@@ -1753,6 +1755,9 @@ export class MbxNode {
     setDelivery(id, agent, s, note = null) { return this.store.setDelivery(id, agent, s, note); }
     // ---- wake brake --------------------------------------------------------------------------
     wantsWake(agent, m) {
+        // A forwarded request can end up back with its own sender. Keep it readable without waking them.
+        if (m.from_addr === `${agent}@${this.host}`)
+            return false;
         const e = JSON.parse(m.envelope);
         if (checkShape(e))
             return false;
