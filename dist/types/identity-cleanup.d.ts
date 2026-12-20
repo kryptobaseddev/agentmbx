@@ -49,6 +49,7 @@ export declare function mailboxActivity(node: MbxNode, name: string): {
     stats: {
         total: number;
         unread: number;
+        unacked: number;
         at: string | null;
     };
     lease: IdentityLease | undefined;

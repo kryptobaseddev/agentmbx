@@ -20,7 +20,7 @@ import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.js";
 import { entryPath, installKind, version } from "./version.js";
 import { activeLauncher, launcherPath, readLauncherTarget } from "./launcher.js";
 import { GROK_NO_PUSH, MbxNode, RETRY_HOURS, staleMcpKvCensus } from "./node.js";
-import { isStoreBusy, withStoreBusyTimeout } from "./store.js";
+import { ARCHIVED_DELIVERY_SQL, isStoreBusy, withStoreBusyTimeout } from "./store.js";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { ENVELOPE_VERSION } from "./envelope.js";
@@ -374,7 +374,8 @@ const STRANDED_MAX = 10;
  *  Phantom mailboxes (S2) get their own line and the `doctor --fix` hint. */
 export function strandedMail(node) {
     const phantoms = new Map(phantomMailboxes(node).map((p) => [p.name, p]));
-    const rows = node.store.db.prepare("SELECT agent name, COUNT(*) unread FROM deliveries WHERE state <> 'acked' GROUP BY agent HAVING unread > 0")
+    // T927: archived copies are retired by their holder, so they strand nothing.
+    const rows = node.store.db.prepare(`SELECT d.agent name, COUNT(*) unread FROM deliveries d WHERE d.state <> 'acked' AND NOT ${ARCHIVED_DELIVERY_SQL} GROUP BY d.agent HAVING unread > 0`)
         .all();
     const stranded = rows.filter((r) => r.name !== "owner").map((r) => ({ ...r, liveness: mailboxLiveness(node, r.name) }))
         .filter((r) => !r.liveness.live)
