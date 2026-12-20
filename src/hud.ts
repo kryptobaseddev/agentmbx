@@ -19,7 +19,7 @@ import { procStart } from "./proc.ts";
 import { updateAvailable } from "./update.ts";
 import { version } from "./version.ts";
 import type { MbxNode } from "./node.ts";
-import { LIVE_DELIVERY_SQL } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 
 export const HUD_SCHEMA = "mbx.status/v1" as const;
@@ -91,12 +91,12 @@ function deliveryCounts(node: MbxNode, name: string | null): MailCounts {
     }
   }
   // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
-  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live FROM deliveries d JOIN messages m ON m.id = d.msg_id
-        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number } & Parameters<MbxNode["authorityFor"]>[0])[];
+  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d JOIN messages m ON m.id = d.msg_id
+        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number; archived: number } & Parameters<MbxNode["authorityFor"]>[0])[];
   let hasAuthority = false;
   let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
   for (const row of rows) {
-    if (!row.live) { if (row.delivery_state !== "read") forwarded += 1; continue; }
+    if (!row.live) { if (!row.archived && row.delivery_state !== "read") forwarded += 1; continue; } // T927: archived counts nowhere
     unread += 1;
     if (row.delivery_state === "read") read += 1; else fresh += 1;
     const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown };

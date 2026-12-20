@@ -38,7 +38,7 @@ export function closeIdlePersonas(node, now = Date.now(), o = {}) {
             const { stats, last } = mailboxActivity(node, name);
             if (last === null || last > cutoff)
                 continue;
-            if (Number(stats.unread)) {
+            if (Number(stats.unacked)) { // T927: archived but unacked mail still counts here: closing must hide nothing
                 // The lead office must already have been shown everything still unread here (T840 digest), so closing hides nothing new.
                 const newest = db.prepare("SELECT MAX(msg_id) id FROM deliveries WHERE agent=? AND state<>'acked'").get(name).id;
                 const shown = (() => { try {
@@ -56,8 +56,8 @@ export function closeIdlePersonas(node, now = Date.now(), o = {}) {
             const r = applyCutover(node, plan, { kind: "home" }, { now: new Date(now), inspect: o.inspect });
             if (r.step !== "finalized")
                 continue;
-            node.store.audit("persona.closed", { name, project: box.key, unread: Number(stats.unread), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id, by: "daemon" });
-            out.push({ name, project: box.key, unread: Number(stats.unread), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id });
+            node.store.audit("persona.closed", { name, project: box.key, unread: Number(stats.unacked), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id, by: "daemon" });
+            out.push({ name, project: box.key, unread: Number(stats.unacked), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id });
         }
         catch { /* one persona never stops the sweep; the next run retries it */ }
     }

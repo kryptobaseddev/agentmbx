@@ -16,7 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveProject } from "./project-key.js";
-import { isImportedSource, SCHEMA_VERSION } from "./store.js";
+import { ARCHIVED_DELIVERY_SQL, isImportedSource, SCHEMA_VERSION } from "./store.js";
 /** Pure candidate assessment shared by the read-only preview and guarded apply. No authority is granted by a preview. */
 export function basenameMigrationPlan(node, project, now = Date.now()) {
     const key = resolveProject(project).key, box = projectMailboxByKey(node.store, key);
@@ -117,7 +117,9 @@ function projectForwardFor(node, name, unread) {
 /** A mailbox's delivery counts, lease and last activity (deliveries, mail it sent, agents.last_seen, lease heartbeat or release). */
 export function mailboxActivity(node, name) {
     const db = node.store.db;
-    const stats = db.prepare("SELECT COUNT(*) total, COALESCE(SUM(state<>'acked'),0) unread, MAX(updated_at) at FROM deliveries WHERE agent=?").get(name);
+    // T927: unread is actionable (archived copies are retired); unacked keeps every unacked copy, archived or not, for cleanup safety.
+    const stats = db.prepare(`SELECT COUNT(*) total, COALESCE(SUM(d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}),0) unread, COALESCE(SUM(d.state<>'acked'),0) unacked,
+    MAX(d.updated_at) at FROM deliveries d WHERE d.agent=?`).get(name);
     // MAX(id) is answered from the messages_sender(from_addr, id) index alone; ts is read for that one row only.
     const sent = db.prepare("SELECT ts at FROM messages WHERE id=(SELECT MAX(id) FROM messages WHERE from_addr=?)").get(`${name}@${node.host}`)?.at ?? null;
     const seen = db.prepare("SELECT last_seen FROM agents WHERE name=? AND host=?").get(name, node.host)?.last_seen ?? null;
@@ -155,10 +157,10 @@ export function pruneCandidates(node, o = {}) {
         }
         // T495: unread mail no longer keeps a dead mailbox alive when its project has a mailbox to take it; the rest of the gates still apply.
         let forward;
-        if (Number(stats.unread)) {
-            const f = projectForwardFor(node, name, Number(stats.unread));
+        if (Number(stats.unacked)) {
+            const f = projectForwardFor(node, name, Number(stats.unacked));
             if (typeof f === "string") {
-                keep(`${stats.unread} unread: ${f}`);
+                keep(`${stats.unacked} unread: ${f}`);
                 continue;
             }
             forward = f;
@@ -271,6 +273,7 @@ export function moveUnread(node, from, to, o) {
         }
         node.store.db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(row.msg_id, from);
         node.store.db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, from);
+        node.store.db.prepare("DELETE FROM delivery_archive WHERE msg_id=? AND agent=?").run(row.msg_id, from); // T927: the moved copy is live work for `to`
         if (o.basenameMigration)
             node.store.audit("identity.basename_migrated", { msg: row.msg_id, from, to, project: o.project,
                 authority: o.authority, lead_record: o.lead?.record, by: o.lead?.agent,

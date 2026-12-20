@@ -141,7 +141,8 @@ const keepCodexNotice = (node, p) => {
         || identityGeneration(String(lease.token)) !== p.generation || lease.holder_pid !== p.holder.pid || lease.holder_start !== p.holder.start)
         return false;
     return p.deliveries.every(pair => {
-        const row = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(pair.id, pair.agent), message = node.message(pair.id);
+        // T927: an archived (or imported) copy no longer keeps a Codex notice due.
+        const row = node.store.db.prepare(`SELECT d.state FROM deliveries d WHERE d.msg_id=? AND d.agent=? AND ${LIVE_DELIVERY_SQL}`).get(pair.id, pair.agent), message = node.message(pair.id);
         return (row?.state === "delivered" || row?.state === "notified") && !!message && hasWakeAuthority(node, p.agent, message)
             && (!isSlotName(pair.agent) || leadAgentOf(node, pair.agent) === p.agent);
     });
@@ -802,7 +803,7 @@ export async function dispatchWakes(node, now = Date.now()) {
             const recheck = () => {
                 try {
                     return guard.run(() => automatic.every(r => {
-                        const delivery = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(r.id, r.agent);
+                        const delivery = node.store.db.prepare(`SELECT d.state FROM deliveries d WHERE d.msg_id=? AND d.agent=? AND ${LIVE_DELIVERY_SQL}`).get(r.id, r.agent); // T927: archived since selection: fenced
                         // T557: a project row also needs the lead's read scope now, inside the lead's own lease: the predicate that gates reading it.
                         return delivery?.state === "delivered" && (hasWakeAuthority(node, agent, r)) && (!isSlotName(r.agent) || node.readableSlots(agent).includes(r.agent));
                     }));

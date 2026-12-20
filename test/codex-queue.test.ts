@@ -185,3 +185,19 @@ test("T722: a withdrawal in another CODEX_HOME backs off as thread-missing, then
   assert.equal(f.pending().length, 0); assert.equal(f.items().length, 0, "the owned notice was withdrawn in the right home");
   assert.deepEqual(await withdrawal(), [], "doctor stops reporting once the notice is withdrawn");
 });
+
+test("T927: archiving the woken copy withdraws its Codex notice, including an archive that lands during the add", async t => {
+  const f = fixture(t);
+  const id = f.send(); await dispatchWakes(f.n);
+  assert.equal(f.items().length, 1);
+  f.n.store.archive("reader", new Date(Date.now() + 1000).toISOString());
+  f.unbrake(); await dispatchWakes(f.n);
+  assert.equal(f.items().length, 0, "the archived copy no longer keeps the notice due");
+  assert.equal(f.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='reader'").get(id)!.state, "notified", "nor is it acked");
+
+  const g = fixture(t, {}, "late-thread");
+  writeCodexQueueStub(g.bin, { onAdd: `const db = new DatabaseSync(${JSON.stringify(join(g.n.home, 'mbx.db'))});
+    db.prepare("INSERT INTO delivery_archive (msg_id,agent,batch,at) SELECT msg_id,agent,'arc_late',? FROM deliveries WHERE agent='reader'").run(new Date().toISOString()); db.close();` });
+  g.send(); await dispatchWakes(g.n);
+  assert.equal(g.items().length, 0); assert.equal(g.pending().length, 0);
+});

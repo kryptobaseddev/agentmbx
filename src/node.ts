@@ -29,7 +29,7 @@ import { resolveLeadRecipients } from "./lead-record.ts";
 import { isSlotName } from "./project-slot.ts";
 import { autoAckRead } from "./unanswered.ts";
 import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases, type ProjectMailbox } from "./project-mailbox.ts";
-import { isImportedSource, LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, Store, type DeliveryState, type MessageRow } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, isImportedSource, LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, REPLY_EXPIRED_SQL, REPLY_RESOLVED_SQL, Store, type DeliveryState, type MessageRow } from "./store.ts";
 
 export const DEFAULT_PORT = 7373;
 export const RETRY_HOURS = 72;
@@ -463,14 +463,18 @@ export class MbxNode {
         const pending = db.prepare("SELECT msg_id,state,updated_at,note FROM deliveries WHERE agent=? AND state <> 'acked'").all(oldName) as
           { msg_id: string; state: DeliveryState; updated_at: string; note: string | null }[];
         for (const row of pending) {
-          db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)")
-            .run(row.msg_id, newName, row.state, row.updated_at, row.note);
+          const moved = db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)")
+            .run(row.msg_id, newName, row.state, row.updated_at, row.note).changes > 0;
           // An envelope may already target both names. Merge forward, never resurrect an acked delivery.
           this.store.setDelivery(row.msg_id, newName, row.state, row.note);
           // T913: a rename keeps each copy's source; a copy the new name already had keeps its own.
           db.prepare("INSERT OR IGNORE INTO delivery_sources (msg_id,agent,source,origin,at) SELECT msg_id,?,source,origin,at FROM delivery_sources WHERE msg_id=? AND agent=?")
             .run(newName, row.msg_id, oldName);
           db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
+          // T927: a moved archived copy stays archived (same batch) under the new name; a copy the new name already had keeps
+          // its own archive state, so archiving one mailbox never archives another's copy.
+          if (moved) db.prepare("UPDATE OR IGNORE delivery_archive SET agent=? WHERE msg_id=? AND agent=?").run(newName, row.msg_id, oldName);
+          db.prepare("DELETE FROM delivery_archive WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
         }
         db.prepare("DELETE FROM deliveries WHERE agent=? AND state <> 'acked'").run(oldName);
         for (const s of owned) {
@@ -1033,9 +1037,12 @@ export class MbxNode {
       where.push("(m.from_addr=? OR substr(m.from_addr,1,instr(m.from_addr,'@')-1)=?)");
       args.push(opts.from, opts.from);
     }
-    if (opts.needsReply) where.push("json_extract(m.envelope,'$.needs_reply')=1");
+    // T927: a needs-reply list is the requests still pending: not answered later in the thread and not past their reply_by.
+    if (opts.needsReply) { where.push(`json_extract(m.envelope,'$.needs_reply')=1 AND NOT ${REPLY_RESOLVED_SQL} AND NOT ${REPLY_EXPIRED_SQL}`); args.push(`${agent}@${this.host}`, new Date().toISOString()); }
     // T913: before LIMIT, so imported backlog cannot crowd out live work; a needs-reply list is an obligation list, so live only.
     if (opts.live || opts.needsReply) where.push(LIVE_DELIVERY_SQL);
+    // T927: archived copies are retired from the inbox; --all still lists them (with acked mail).
+    else if (!opts.all) where.push(`NOT ${ARCHIVED_DELIVERY_SQL}`);
     const order = opts.newest ? "m.ts DESC, m.id DESC" : "m.ts, m.id";
     // T913: each row carries its copy's source; a copy with no record is unknown (never inferred).
     return (this.store.db.prepare(`SELECT m.*, d.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
@@ -1099,9 +1106,25 @@ export class MbxNode {
     return this.deliveryCounts(agent).imported;
   }
 
+  /** T927: live unacked mail split by message time into the last 24 hours and older. */
+  ageSplit(agent: string, now = Date.now()): { last_24h: number; older: number } {
+    const row = this.store.db.prepare(`SELECT coalesce(sum(m.ts >= ?), 0) recent, count(*) total FROM deliveries d JOIN messages m ON m.id=d.msg_id
+      WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL}`).get(new Date(now - 86_400_000).toISOString(), agent) as { recent: number; total: number };
+    return { last_24h: row.recent, older: row.total - row.recent };
+  }
+
+  /** T927: live unacked needs-reply mail: pending, resolved (the reader replied later in the thread) or expired (past reply_by). */
+  needsReplySplit(agent: string, now = Date.now()): { pending: number; resolved: number; expired: number } {
+    const row = this.store.db.prepare(`SELECT coalesce(sum(resolved), 0) resolved, coalesce(sum(NOT resolved AND expired), 0) expired, count(*) total
+      FROM (SELECT ${REPLY_RESOLVED_SQL} resolved, ${REPLY_EXPIRED_SQL} expired FROM deliveries d JOIN messages m ON m.id=d.msg_id
+        WHERE d.agent=? AND d.state <> 'acked' AND json_extract(m.envelope,'$.needs_reply')=1 AND ${LIVE_DELIVERY_SQL})`)
+      .get(`${agent}@${this.host}`, new Date(now).toISOString(), agent) as { resolved: number; expired: number; total: number };
+    return { pending: row.total - row.resolved - row.expired, resolved: row.resolved, expired: row.expired };
+  }
+
   private deliveryCounts(agent: string): { unacked: number; read: number; imported: number } {
-    const row = this.store.db.prepare(`SELECT coalesce(sum(live), 0) n, coalesce(sum(live AND state = 'read'), 0) r, coalesce(sum(NOT live AND state <> 'read'), 0) i
-      FROM (SELECT d.state, ${LIVE_DELIVERY_SQL} live FROM deliveries d WHERE d.agent=? AND d.state <> 'acked')`)
+    const row = this.store.db.prepare(`SELECT coalesce(sum(live), 0) n, coalesce(sum(live AND state = 'read'), 0) r, coalesce(sum(NOT live AND NOT archived AND state <> 'read'), 0) i
+      FROM (SELECT d.state, ${LIVE_DELIVERY_SQL} live, ${ARCHIVED_DELIVERY_SQL} archived FROM deliveries d WHERE d.agent=? AND d.state <> 'acked')`)
       .get(agent) as { n: number; r: number; i: number };
     return { unacked: row.n, read: row.r, imported: row.i };
   }

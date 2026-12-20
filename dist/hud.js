@@ -17,7 +17,7 @@ import { sweepPostToolMarkers } from "./posttool.js";
 import { procStart } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { version } from "./version.js";
-import { LIVE_DELIVERY_SQL } from "./store.js";
+import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 export const HUD_SCHEMA = "mbx.status/v1";
 export const HUD_ALIVE_MAX_MS = 10_000;
@@ -59,16 +59,16 @@ function deliveryCounts(node, name) {
         }
     }
     // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
-    const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live FROM deliveries d JOIN messages m ON m.id = d.msg_id
+    const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d JOIN messages m ON m.id = d.msg_id
         WHERE d.agent = ? AND d.state <> 'acked'`).all(name);
     let hasAuthority = false;
     let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
     for (const row of rows) {
         if (!row.live) {
-            if (row.delivery_state !== "read")
+            if (!row.archived && row.delivery_state !== "read")
                 forwarded += 1;
             continue;
-        }
+        } // T927: archived counts nowhere
         unread += 1;
         if (row.delivery_state === "read")
             read += 1;

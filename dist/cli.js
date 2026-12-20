@@ -126,6 +126,9 @@ Messages
   agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
+  agentmbx archive --as <agent> --before <UTC timestamp> [--preview] [--json] | archive --undo <batch> --as <agent>
+           retire your own unacked mail sent and received before the cutoff: never woken, notified or counted, still in search,
+           thread, read and inbox --all; not an ack and not retention (nothing is deleted). --undo restores exactly that batch
   agentmbx whoami --as <agent> [--role r] [--description "…"] [--json]    identity, payload roots and writer fence for this caller
   agentmbx thread <id>        agentmbx search "<words>" [--json]
   agentmbx search --tasks T123,T456 --project <folder-or-key> --json
@@ -496,6 +499,7 @@ async function run(argv) {
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
             "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
+            before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" },
             target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" }
         } });
     if (o.help)
@@ -1105,6 +1109,37 @@ async function run(argv) {
             node.close();
         }
     }
+    if (cmd === "archive") {
+        // T927: the holder archives its own mailbox under its own lease, exactly like ack; never another agent's copies.
+        const undo = str("undo"), before = str("before");
+        if (pos.length || (undo === undefined) === (before === undefined) || (undo !== undefined && o.preview))
+            die("archive --before <UTC timestamp> [--preview] | archive --undo <batch>");
+        let cutoff = "";
+        if (before !== undefined) {
+            const ms = Date.parse(before);
+            if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(before) || !Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== before.slice(0, 19))
+                die("--before must be a UTC timestamp such as 2026-12-01T00:00:00Z");
+            if (ms > Date.now())
+                die("--before must not be in the future");
+            cutoff = new Date(ms).toISOString();
+        }
+        return withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: !!o.preview }, (me) => {
+            if (undo !== undefined) {
+                const n = node.store.unarchive(me, undo);
+                if (!n) {
+                    process.exitCode = 4;
+                    return console.error(`no archive batch ${undo} for ${me}; nothing was restored`);
+                }
+                return console.log(o.json ? JSON.stringify({ agent: me, batch: undo, restored: n }) : `restored ${n} message(s) from ${undo} to ${me}'s live mailbox`);
+            }
+            if (o.preview) {
+                const p = node.store.archivePreview(me, cutoff);
+                return console.log(o.json ? JSON.stringify({ agent: me, before: cutoff, preview: true, ...p }) : `would archive ${p.total} message(s) for ${me} before ${cutoff}: ${p.unread} unread, ${p.read} read, ${p.needs_reply} needs reply${p.sample.length ? `\nsample: ${p.sample.join(", ")}` : ""}\n(preview only: nothing changed; run again without --preview)`);
+            }
+            const r = node.store.archive(me, cutoff);
+            return console.log(o.json ? JSON.stringify({ agent: me, before: cutoff, ...r }) : `archived ${r.count} message(s) for ${me} before ${cutoff} as batch ${r.batch} (undo: agentmbx archive --undo ${r.batch} --as ${me})`);
+        });
+    }
     if (["inbox", "read", "ack", "thread", "search"].includes(cmd)) {
         const mode = str("mode") ?? "full";
         if (!["full", "metadata", "quarantine"].includes(mode) || (str("mode") && !["read", "thread"].includes(cmd)))
@@ -1131,7 +1166,12 @@ async function run(argv) {
                             return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
                                 needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...sourceFields(m) };
                         }), null, 2));
-                    return rows.forEach((m) => console.log(summaryLine(m)));
+                    rows.forEach((m) => console.log(summaryLine(m)));
+                    // T927: how much of the live backlog is from the last 24 hours (stderr, so the listing itself is unchanged).
+                    const age = node.ageSplit(me);
+                    if (age.older)
+                        process.stderr.write(`${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older (retire old mail with: agentmbx archive --before <UTC> --preview)\n`);
+                    return;
                 }
                 case "read": {
                     const row = node.read(pos[0] ?? die("read <id>"), me), readMode = mode;
@@ -1384,13 +1424,16 @@ async function run(argv) {
               WHERE d.agent=? AND d.state <> 'acked' AND json_type(m.envelope, '$.authority')='object'`).all(name);
                         return { ...counts, owner_authority: claims.filter(m => node.authorityFor(m)?.ok).length };
                     });
+                    // T927: unread split by age; needs_reply counts pending requests only, resolved and expired ones apart.
+                    const age = node.ageSplit(agent), replies = node.needsReplySplit(agent);
                     const out = { agent, host: node.host, address: `${agent}@${node.host}`, cli, session_id: sid, mailboxes,
-                        unread: counts.reduce((sum, c) => sum + c.unread, 0), needs_reply: counts.reduce((sum, c) => sum + c.needs_reply, 0),
+                        unread: counts.reduce((sum, c) => sum + c.unread, 0), unread_last_24h: age.last_24h, unread_older: age.older,
+                        needs_reply: replies.pending, needs_reply_resolved: replies.resolved, needs_reply_expired: replies.expired,
                         owner_authority: counts.reduce((sum, c) => sum + c.owner_authority, 0),
                         outbox: node.store.db.prepare("SELECT count(DISTINCT o.msg_id) n FROM outbox o JOIN messages m ON m.id=o.msg_id WHERE m.from_addr=?")
                             .get(`${agent}@${node.host}`).n };
                     const leadLine = projectLeadLine(projectLeadView(node, identityProjects(node.store, agent)[0]));
-                    return console.log(o.json ? JSON.stringify(out) : `${out.address}: ${out.unread} unread · ${out.needs_reply} needs reply · ${out.owner_authority} owner · ${out.outbox} outbox\n${leadLine}`);
+                    return console.log(o.json ? JSON.stringify(out) : `${out.address}: ${out.unread} unread (${age.last_24h} last 24h, ${age.older} older) · ${out.needs_reply} needs reply${replies.resolved || replies.expired ? ` (${replies.resolved} resolved, ${replies.expired} expired apart)` : ""} · ${out.owner_authority} owner · ${out.outbox} outbox\n${leadLine}`);
                 });
             }
             const q = (sql) => node.store.db.prepare(sql).get().n;
@@ -2843,8 +2886,9 @@ async function hook(node, event, cli) {
                 // T913: imported backlog (forwarded or owner-transferred) is counted apart: "N live / M forwarded unread".
                 const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n, forwarded = node.importedCount(agent);
                 const lines = [(claude && input.source !== "fork") || codex || agy ? resumeNotice(node.store, agent, held(agent)) : held(agent)];
+                const age = node.ageSplit(agent); // T927: say how much of it is older than a day
                 if (n || readOnly || forwarded)
-                    lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", readOnly ? readAckLine(readOnly) : ""].filter(Boolean).join(" · ")}`);
+                    lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", readOnly ? readAckLine(readOnly) : "", age.older ? `${age.last_24h} from the last 24h, ${age.older} older` : ""].filter(Boolean).join(" · ")}`);
                 const covered = sessionStartLeadAudit(node, agent, cli);
                 const note = delegationNote(node.store.db, agent, node.host, covered);
                 if (note)

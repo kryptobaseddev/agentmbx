@@ -19,7 +19,7 @@ import { notSlot } from "./project-slot.ts";
 import { mailboxLiveness } from "./receipts.ts";
 import { RELAY_LAST_PULL_KEY } from "./relay-v2.ts";
 import { phantomMailboxes } from "./stranded.ts";
-import type { Store } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, type Store } from "./store.ts";
 import { version } from "./version.ts";
 
 export const SYNC_INTERVAL_MS = 15_000;
@@ -53,7 +53,8 @@ export function loadSyncSnapshot(node: MbxNode, ctx: { contractAllowsProjectPath
   const leases = db.prepare("SELECT name, cli, claimed_at, heartbeat_at, released_at FROM identity_leases").all() as LeaseRow[];
   const projects = db.prepare("SELECT name, project, last_seen FROM identity_projects ORDER BY last_seen ASC").all() as { name: string; project: string; last_seen: string }[];
   // T493: a project mailbox slot is not an agent; its counts and delivery rows stay out of the read model.
-  const unreadRows = db.prepare(`SELECT agent, COUNT(*) AS n FROM deliveries WHERE state <> 'acked' AND ${notSlot("agent")} GROUP BY agent`).all() as { agent: string; n: number }[];
+  // T927: archived copies are retired by their holder, so they leave the unread count (undo brings them back).
+  const unreadRows = db.prepare(`SELECT d.agent, COUNT(*) AS n FROM deliveries d WHERE d.state <> 'acked' AND ${notSlot("d.agent")} AND NOT ${ARCHIVED_DELIVERY_SQL} GROUP BY d.agent`).all() as { agent: string; n: number }[];
   const messages = db.prepare("SELECT id, thread, kind, from_addr, trust, ts, origin, json_extract(envelope, '$.meta.hop') AS hop FROM messages").all() as MsgRow[];
   const deliveries = db.prepare(`SELECT msg_id, agent, state, updated_at FROM deliveries WHERE ${notSlot("agent")}`).all() as DelRow[];
 

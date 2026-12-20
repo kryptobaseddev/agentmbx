@@ -11,6 +11,7 @@ import { mailboxLiveness } from "./receipts.ts";
 import { coalesceUrgentNotice, sendOnce } from "./lead-escalation.ts";
 import { effectiveMode, escalationLadder } from "./lead-seat.ts";
 import { isSlotName, SLOT_GLOB } from "./project-slot.ts";
+import { LIVE_DELIVERY_SQL } from "./store.ts";
 
 export const DEFAULT_RETURN_DAYS = 7;
 const SINCE_KEY = "stranded-return-since";
@@ -113,8 +114,8 @@ const escalatedKey = (id: string, mailbox: string) => `escalated:${id}:${mailbox
  *  still record the escalation. Returns the copies escalated by this pass. */
 export function escalateUnheldMail(node: MbxNode, now = Date.now(), notify?: (subtitle: string, body: string) => void): EscalatedCopy[] {
   const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.envelope envelope
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' ORDER BY m.id`).all() as
-    { mailbox: string; id: string; sender: string; subject: string; kind: string; envelope: string }[];
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND ${LIVE_DELIVERY_SQL} ORDER BY m.id`).all() as
+    { mailbox: string; id: string; sender: string; subject: string; kind: string; envelope: string }[]; // T927: archived and imported mail never escalates
   const out: EscalatedCopy[] = [];
   const live = new Map<string, boolean>();
   for (const r of rows) {
@@ -178,7 +179,7 @@ export function surfaceStrandedToLead(node: MbxNode, now = Date.now(), o: { insp
   const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.ts ts,
       json_extract(m.envelope, '$.needs_reply') needs_reply, json_extract(m.envelope, '$.meta.origin')='external' outside,
       (SELECT group_concat(x.agent) FROM deliveries x WHERE x.msg_id=m.id AND x.agent GLOB '${SLOT_GLOB}') slots
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND d.agent NOT GLOB '${SLOT_GLOB}' ORDER BY d.agent, m.id`).all() as Row[];
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND d.agent NOT GLOB '${SLOT_GLOB}' AND ${LIVE_DELIVERY_SQL} ORDER BY d.agent, m.id`).all() as Row[];
   const by = new Map<string, Row[]>();
   for (const r of rows) { const list = by.get(r.mailbox); if (list) list.push(r); else by.set(r.mailbox, [r]); }
   // T840: plan every mailbox, then send ONE digest per office for this pass (a pass once sent 82 to one office).

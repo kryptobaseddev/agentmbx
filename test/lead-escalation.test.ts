@@ -474,6 +474,24 @@ test("T835: with no live lead the digest is not sent", async (t) => {
   assert.deepEqual(surfaceStrandedToLead(w.n, Date.now() + 86_400 * S, { inspect: w.inspect }), [], "a stale head reads nothing; the owner path stays");
 });
 
+test("T927: a released member's archived mail is never surfaced to the lead office; undo surfaces it again", async (t) => {
+  const { surfaceStrandedToLead } = await import("../src/stranded.ts");
+  const w = world(t);
+  w.mode("yolo");
+  const at = Date.now();
+  w.member("amy", at);
+  w.lead("amy");
+  w.member("bob");
+  w.mail("bob", { kind: "alert" });
+  const { batch } = w.n.store.archive("bob", new Date(Date.now() + 1000).toISOString());
+  w.leases().release("bob", (w.n.store.db.prepare("SELECT token FROM identity_leases WHERE name='bob'").get() as { token: string }).token);
+  w.n.store.db.prepare("DELETE FROM sessions WHERE agent='bob'").run();
+  const surface = (ms: number) => { w.beat("amy", ms); w.n.store.set(activityKey("amy"), JSON.stringify({ at: ms, shared: false })); return surfaceStrandedToLead(w.n, ms, { inspect: w.inspect }); };
+  assert.deepEqual(surface(at + 3_600 * S), [], "archived mail strands nothing");
+  w.n.store.unarchive("bob", batch);
+  assert.equal(surface(at + 3_700 * S).length, 1, "restored mail is surfaced as before");
+});
+
 test("T840: three stranded member mailboxes in one project give ONE office digest", async (t) => {
   const { surfaceStrandedToLead } = await import("../src/stranded.ts");
   const w = world(t);

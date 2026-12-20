@@ -9,7 +9,15 @@ export declare const isImportedSource: (s: string | null | undefined) => boolean
  * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
  * searchable and readable, but never wakes and is counted apart.
  */
-export declare const LIVE_DELIVERY_SQL = "NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+export declare const IMPORTED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** T927: the delivery aliased `d` was archived by its holder (delivery_archive). Archived mail is still listed with --all, searchable
+ *  and readable, but never live: no wake, no notice, no unread, needs-reply or untaken count. Its ack state is untouched. */
+export declare const ARCHIVED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)";
+export declare const LIVE_DELIVERY_SQL = "(NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred')) AND NOT EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent))";
+/** T927: a needs-reply message `m` is resolved once the reader (bound address `?`) replied later in its thread, and expired once
+ *  past its reply_by (bound now `?`): the optional UTC time a sender puts in the envelope's signed metadata. Neither is pending. */
+export declare const REPLY_RESOLVED_SQL = "EXISTS (SELECT 1 FROM messages r WHERE r.thread=m.thread AND r.from_addr=? AND r.ts >= m.ts AND r.id <> m.id)";
+export declare const REPLY_EXPIRED_SQL = "coalesce(julianday(json_extract(m.envelope,'$.metadata.reply_by')) < julianday(?), 0)";
 /** The same predicate for an UPDATE or DELETE on deliveries itself (no `d` alias). */
 export declare const LIVE_DELIVERY_ROW_SQL: string;
 /** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
@@ -105,6 +113,23 @@ export declare class Store {
         source: DeliverySource;
         origin: string | null;
     } | null;
+    /** T927: `agent`'s own unacked, unarchived copies of mail both sent and received before `before` (a UTC ISO time). */
+    private archivable;
+    /** T927: what archive would take, changing nothing: counts and up to `sample` ids, oldest first. */
+    archivePreview(agent: string, before: string, sample?: number): {
+        total: number;
+        unread: number;
+        read: number;
+        needs_reply: number;
+        sample: string[];
+    };
+    /** T927: archive those copies as one batch. Only `agent`'s own deliveries; mail arriving after this call is never in it. */
+    archive(agent: string, before: string): {
+        batch: string;
+        count: number;
+    };
+    /** T927: restore exactly one of `agent`'s archive batches; returns how many copies came back (0: no such batch for `agent`). */
+    unarchive(agent: string, batch: string): number;
     setDelivery(msgId: string, agent: string, state: DeliveryState, note?: string | null): boolean;
 }
 export interface MessageRow {

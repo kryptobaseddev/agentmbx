@@ -3989,6 +3989,14 @@
    "tests": [
     "prompt-hook.test.ts"
    ]
+  },
+  "cli:archive": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T927: cli.ts archive retires the caller's own unacked mail before a UTC cutoff (preview, archive, --undo <batch>) under the caller's lease (withCliIdentity), like ack; not an ack and not retention.",
+   "tests": [
+    "inbox-archive.test.ts"
+   ]
   }
  },
  "gaps": [

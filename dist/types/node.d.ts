@@ -448,6 +448,17 @@ export declare class MbxNode {
     newCount(agent: string): number;
     /** T913: imported backlog (forwarded or owner-transferred) not read yet: counted apart, never a wake. */
     importedCount(agent: string): number;
+    /** T927: live unacked mail split by message time into the last 24 hours and older. */
+    ageSplit(agent: string, now?: number): {
+        last_24h: number;
+        older: number;
+    };
+    /** T927: live unacked needs-reply mail: pending, resolved (the reader replied later in the thread) or expired (past reply_by). */
+    needsReplySplit(agent: string, now?: number): {
+        pending: number;
+        resolved: number;
+        expired: number;
+    };
     private deliveryCounts;
     message(id: string, agent?: string): MessageRow | undefined;
     /**

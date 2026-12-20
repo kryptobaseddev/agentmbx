@@ -8,6 +8,7 @@ import { mailboxLiveness } from "./receipts.js";
 import { coalesceUrgentNotice, sendOnce } from "./lead-escalation.js";
 import { effectiveMode, escalationLadder } from "./lead-seat.js";
 import { isSlotName, SLOT_GLOB } from "./project-slot.js";
+import { LIVE_DELIVERY_SQL } from "./store.js";
 export const DEFAULT_RETURN_DAYS = 7;
 const SINCE_KEY = "stranded-return-since";
 const NOTICE_FROM = "mbx";
@@ -112,7 +113,7 @@ const escalatedKey = (id, mailbox) => `escalated:${id}:${mailbox}`;
  *  still record the escalation. Returns the copies escalated by this pass. */
 export function escalateUnheldMail(node, now = Date.now(), notify) {
     const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.envelope envelope
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' ORDER BY m.id`).all();
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND ${LIVE_DELIVERY_SQL} ORDER BY m.id`).all(); // T927: archived and imported mail never escalates
     const out = [];
     const live = new Map();
     for (const r of rows) {
@@ -175,7 +176,7 @@ export function surfaceStrandedToLead(node, now = Date.now(), o = {}) {
     const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.ts ts,
       json_extract(m.envelope, '$.needs_reply') needs_reply, json_extract(m.envelope, '$.meta.origin')='external' outside,
       (SELECT group_concat(x.agent) FROM deliveries x WHERE x.msg_id=m.id AND x.agent GLOB '${SLOT_GLOB}') slots
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND d.agent NOT GLOB '${SLOT_GLOB}' ORDER BY d.agent, m.id`).all();
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND d.agent NOT GLOB '${SLOT_GLOB}' AND ${LIVE_DELIVERY_SQL} ORDER BY d.agent, m.id`).all();
     const by = new Map();
     for (const r of rows) {
         const list = by.get(r.mailbox);
