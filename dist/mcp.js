@@ -74,9 +74,9 @@ Never kill MBX MCP processes or hand-spawn agentmbx mcp. A failing tool: retry o
 More (replay cursors, recovery, addressing): the mbx_guide prompt or mbx://guide.`;
 /** Records reload provenance; attempts are bounded per build, not for the lifetime of the transport. */
 const REEXEC_ENV = "MBX_MCP_REEXEC";
-// T909: when this server announced a new tool catalog, and when the client last read one. A client that ignores
-// tools/list_changed (Codex) keeps the parameters it read at start; mbx_whoami then says how to reconnect.
 const toolLists = new WeakMap();
+const toolList = (server) => { let t = toolLists.get(server); if (!t)
+    toolLists.set(server, t = { listed: 0, changed: 0, proven: false }); return t; };
 const TOOL_LIST_GRACE_MS = 2000;
 function toolListStatus(server, cli, now = Date.now()) {
     const t = toolLists.get(server);
@@ -85,7 +85,9 @@ function toolListStatus(server, cli, now = Date.now()) {
     const fix = cli === "claude" ? "run /mcp and reconnect mbx, or restart this Claude session"
         : cli === "codex" ? "restart this Codex session: Codex keeps the tool list it read at start"
             : "restart this session or reconnect its mbx MCP server";
-    return { stale: true, announced_at: new Date(t.changed).toISOString(), fix: `this session still shows the tools from before ${version()}; ${fix}` };
+    return t.proven
+        ? { state: "stale", stale: true, announced_at: new Date(t.changed).toISOString(), fix: `this session still shows the tools from before ${version()}; ${fix}` }
+        : { state: "unconfirmed", stale: false, announced_at: new Date(t.changed).toISOString(), fix: `this session may show tools from before ${version()}; only if mbx tools lack parameters you expect, ${fix}` };
 }
 const REEXEC_BUILD_ENV = "MBX_MCP_REEXEC_BUILD";
 // `base` and its `agent` are omitted when the base state holds no identity (T383): a lost lease leaves base.agent "".
@@ -608,9 +610,9 @@ export async function runMcp(existing, p = selfProc()) {
                     throw startupError;
                 const result = await handler(request, extra);
                 if (listsTools) {
-                    const t = toolLists.get(server.server) ?? { listed: 0, changed: 0 };
+                    const t = toolList(server.server);
                     t.listed = Date.now();
-                    toolLists.set(server.server, t);
+                    t.onList?.();
                 }
                 return listsTools ? compactToolList(result) : result;
             });
@@ -2532,10 +2534,17 @@ async function configureMcp(server, node, startupClosed, p) {
         return;
     // The reused client does not initialize again. Registration happened before
     // connection, so announce the replacement catalog on this live transport.
+    const listedKey = `mcp-tools-listed:${p.pid}`, catalog = toolList(server.server);
+    catalog.onList = () => { try {
+        node.store.set(listedKey, codeFingerprint());
+    }
+    catch { /* a busy store only loses the hint */ } };
     if (p.env[REEXEC_ENV] || p.resumed) {
-        const t = toolLists.get(server.server) ?? { listed: 0, changed: 0 };
-        t.changed = Date.now();
-        toolLists.set(server.server, t);
+        const prior = node.store.get(listedKey);
+        if (prior !== codeFingerprint()) {
+            catalog.changed = Date.now();
+            catalog.proven = prior != null;
+        }
         await server.server.sendToolListChanged();
     }
     timers.push(setInterval(() => {

@@ -131,7 +131,7 @@ test("mbx_whoami reports a session whose tool list predates the running build un
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(install, "bin/agentmbx.js"), "mcp"], env: env as Record<string, string> }));
   assert.equal(client.getServerCapabilities()?.tools?.listChanged, true, "the server declares tools.listChanged");
   await client.listTools();
-  const whoami = async () => (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { tool_list?: { stale: boolean; fix: string } };
+  const whoami = async () => (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { tool_list?: { state: string; stale: boolean; fix: string } };
   assert.equal((await whoami()).tool_list, undefined, "a fresh session read the current catalog");
 
   appendFileSync(join(install, "dist/cli.js"), "\n// deployed build 1\n");
@@ -141,7 +141,8 @@ test("mbx_whoami reports a session whose tool list predates the running build un
   assert.equal((await whoami()).tool_list, undefined, "within the grace period the client may still be re-reading");
   await new Promise(r => setTimeout(r, 2100));
   const stale = (await whoami()).tool_list;
-  assert.equal(stale?.stale, true, "the client never re-read the catalog after the announcement");
+  assert.equal(stale?.state, "stale", "the session listed the old build's tools and never re-read the catalog");
+  assert.equal(stale?.stale, true);
   assert.match(stale!.fix, /still shows the tools from before .*run \/mcp and reconnect mbx/);
   await client.listTools();
   assert.equal((await whoami()).tool_list, undefined, "listing tools again clears it");

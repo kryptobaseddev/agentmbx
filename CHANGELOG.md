@@ -6,8 +6,10 @@
   `notifications/tools/list_changed` to live sessions, and it declares `tools.listChanged`. Codex ignores that notice
   and keeps the parameters it read at start, so new options such as `mbx_inbox` `newest`/`since` never appeared. If a
   session has not re-read the catalog 2 s after the notice, `mbx_whoami` returns
-  `tool_list: {stale, announced_at, fix}` with that CLI's reconnect step. The warning clears once the session lists its
-  tools again.
+  `tool_list: {state, stale, announced_at, fix}` with that CLI's reconnect step. `stale` is reported only when the build
+  changed since the session last listed its tools; a daemon restart on the same build reports nothing, and a session
+  whose last listing is unknown gets a softer `unconfirmed` note. The warning clears once the session lists its tools
+  again.
 - **Status refreshes reuse unchanged mailbox counts (T918, from axiom-recovery-verifier, #506).** With 1,000 waiting
   messages, an unchanged status snapshot takes 0.037 ms instead of 4.5 ms, and a full status write 0.30 ms instead of
   about 4.2 ms. The counts are recomputed after any write on this connection or a commit by another one, and never

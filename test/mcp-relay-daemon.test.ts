@@ -79,6 +79,10 @@ test("the shim relays a session to the daemon, which serves it and survives a da
   assert.equal(node.store.db.prepare("SELECT holder_pid FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get()?.holder_pid, shim,
     `the resumed session holds its name again: ${again}`);
   assert.notEqual((await client.callTool({ name: "mbx_inbox", arguments: {} })).isError, true);
+  // T909: a daemon restart on the same build announces the catalog, but the session already has it: no warning.
+  await new Promise(r => setTimeout(r, 2100));
+  const whoami = (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { tool_list?: unknown };
+  assert.equal(whoami.tool_list, undefined, `same-build restart is not a stale tool list: ${JSON.stringify(whoami.tool_list)}`);
 
   // The client closes: the daemon ends the session, removes its file, and the shim exits.
   await client.close();
