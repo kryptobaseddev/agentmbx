@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 // @ts-expect-error plain ESM script without types
 import { surfaces, check } from "../scripts/capability-inventory.mjs";
 
@@ -13,4 +17,43 @@ test("T846: the capability inventory reads every surface kind from source", () =
 
 test("T846: every surface has a keep/consolidate/remove verdict with a reason, and no verdict outlives its surface", () => {
   assert.deepEqual(check(), []);
+});
+
+const script = join(import.meta.dirname, "../scripts/capability-inventory.mjs");
+function run(file: string, flag: string, status = 0) {
+  const result = spawnSync(process.execPath, [file, flag], { encoding: "utf8", maxBuffer: 2 ** 22 });
+  assert.equal(result.status, status, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test("T916: summary counts agree with the full report and keep the evidence reachable", () => {
+  const summary = run(script, "--summary"), full = run(script, "--json");
+  const rows: { verdict: string; review: string; tests: string[] }[] = full.surfaces;
+  assert.equal(summary.total, rows.length);
+  assert.equal(summary.namedGaps, full.gaps.length);
+  assert.equal(summary.pendingReview, rows.filter(r => r.review === "inventoried").length);
+  assert.equal(summary.withoutTestLinks, rows.filter(r => !r.tests.length).length);
+  for (const v of ["keep", "consolidate", "remove"])
+    assert.equal(summary.verdicts[v], rows.filter(r => r.verdict === v).length);
+  assert.equal(summary.integrityErrors, 0);
+  assert.match(summary.full, /capability-inventory\.mjs --json$/);
+  assert.ok(Buffer.byteLength(JSON.stringify(summary)) < 1024);
+});
+
+test("T916: missing verdicts fail summary without reading test bodies or promoting text matches", t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-inventory-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of ["scripts", "src", "test"]) mkdirSync(join(root, dir));
+  const fixture = join(root, "scripts/capability-inventory.mjs");
+  copyFileSync(script, fixture);
+  for (const name of ["cli", "mcp", "http", "relay"]) writeFileSync(join(root, "src", name + ".ts"), "");
+  // The test directory is listable but reading this entry as a file would fail.
+  mkdirSync(join(root, "test/placeholder.test.ts"));
+  const summary = run(fixture, "--summary", 1);
+  assert.equal(summary.total, 4);
+  assert.equal(summary.integrityErrors, 4);
+  assert.equal(summary.withoutTestLinks, 4);
+  writeFileSync(join(root, "test/match.test.ts"), 'import "../src/cli.ts";');
+  const full = run(fixture, "--json");
+  assert.ok(full.surfaces.every((row: { coverage: string }) => row.coverage !== "runtime-tested"));
 });

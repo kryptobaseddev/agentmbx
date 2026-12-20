@@ -2141,8 +2141,8 @@
   },
   "module:src/identity-availability.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "The single claimability verdict shared by listing and claim (identityAvailability), plus activity and provider records; imported by 10 modules including mcp.ts, cli.ts, liveness.ts and identity-status.ts.",
+   "review": "source-reviewed",
+   "reason": "src/identity-availability.ts:126-173 checks provider birth and ancestry for the same list and claim decision. Lines 176-236 distinguish conflict, unknown, co-use and takeover. Keep the shared decision in src/mcp.ts:825-827 and src/cli.ts:2534 so a live provider does not lose its lease merely because another conversation knows the name. Same-name Orca binding still needs its own control.",
    "tests": [
     "agy-harness.test.ts",
     "chosen-identity.test.ts",
@@ -2173,8 +2173,8 @@
   },
   "module:src/identity-cleanup.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Mailbox prune/retire/revive, owner-signed forward, lead forward and basename migration; imported by mcp.ts, cli.ts, doctor.ts, lead-controls.ts, project-inbox.ts and persona-gc.ts.",
+   "review": "source-reviewed",
+   "reason": "src/identity-cleanup.ts:29-81 checks project membership and the ledger before migrating a legacy name. Lines 126-193 restrict pruning to inactive generated names. Lines 245-278 and 295-327 share the delivery mover but verify owner and project-lead authority separately. Keep the distinction for recovery. Basename migration preserves read and acked copies while general forwarding moves all unacknowledged copies with their original IDs.",
    "tests": [
     "handoff.test.ts",
     "hooks.test.ts",
@@ -2190,8 +2190,8 @@
   },
   "module:src/identity-control.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "CLI-to-MCP identity control descriptors, requests and receipts (publish, find, submit, consume); imported by 14 modules.",
+   "review": "source-reviewed",
+   "reason": "src/identity-control.ts:38-58 normalizes descriptors only for the matching holder. Lines 83-132 check process births and caller ancestry before queuing a request. Lines 141-210 bind a synchronous mutation to its generation and receipt and settle abandoned requests without replay. Keep this bridge from src/cli.ts:679 to src/mcp.ts:2212-2216 so a resumed CLI can confirm the outcome of a timed-out request.",
    "tests": [
     "cli-send-taint.test.ts",
     "codex-hooks.test.ts",
@@ -2225,8 +2225,8 @@
   },
   "module:src/identity-leases.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Identity lease state, process evidence, dead-holder sweep and the IdentityLeases class; imported by 32 modules.",
+   "review": "source-reviewed",
+   "reason": "src/identity-leases.ts:51-151 batches process checks and retries unknown evidence outside transactions. Lines 175-209 release only matching dead or reused holders. Lines 294-355 and 357-467 fence claims, renewals and operations by generation and separate read snapshots from writes. Keep the shared CLI and MCP checks at src/cli-identity.ts:215 and src/mcp.ts:1410-1411 when optimizing repeated scans.",
    "tests": [
     "action-context.test.ts",
     "agents-directory.test.ts",
