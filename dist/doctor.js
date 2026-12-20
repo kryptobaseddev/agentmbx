@@ -775,14 +775,15 @@ export function codexHooksChecks(ctx) {
         return [];
     const fix = "Run agentmbx codex-hooks inspect or review Codex’s normal trust prompts. If hooks are unavailable, use MCP mbx_whoami then mbx_catchup";
     let features;
+    const dir = codexDir(ctx.home), config = dir === join(ctx.home, ".codex") ? "~/.codex/config.toml" : join(dir, "config.toml");
     try {
-        features = parseToml(readFileSync(join(codexDir(ctx.home), "config.toml"), "utf8")).features;
+        features = parseToml(readFileSync(join(dir, "config.toml"), "utf8")).features;
     }
     catch {
-        return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but ~/.codex/config.toml is unreadable or invalid; native hook support and consent are unverified", fix }];
+        return [{ id: "codex-hooks", level: "warn", label: `codex: hooks are wired but ${config} is unreadable or invalid; native hook support and consent are unverified`, fix }];
     }
     if (features && typeof features === "object" && "hooks" in features && features.hooks === false)
-        return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but disabled in ~/.codex/config.toml (features.hooks=false); runtime overrides and consent are unverified", fix }];
+        return [{ id: "codex-hooks", level: "warn", label: `codex: hooks are wired but disabled in ${config} (features.hooks=false); runtime overrides and consent are unverified`, fix }];
     const checks = [{ id: "codex-hooks", level: "info", label: "codex: hooks are wired; native hook support and consent are unverified from configuration alone", fix }];
     // T821: native enrollment trusts only reviewed Codex releases; a self-updated Codex is reported, never trusted blindly.
     const bin = ctx.which("codex");

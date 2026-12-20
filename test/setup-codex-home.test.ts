@@ -28,7 +28,8 @@ test("T921: setup --only codex honours an absolute CODEX_HOME and finds its own 
 });
 
 test("T921: without CODEX_HOME, or with a relative one, setup keeps using ~/.codex", t => {
-  for (const env of [{}, { CODEX_HOME: "relative/codex" }]) {
+  const cases: Record<string, string>[] = [{}, { CODEX_HOME: "relative/codex" }];
+  for (const env of cases) {
     const home = mkdtempSync(join(tmpdir(), "mbx-codex-home-"));
     t.after(() => rmSync(home, { recursive: true, force: true }));
     mkdirSync(join(home, ".codex"));

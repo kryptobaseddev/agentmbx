@@ -2775,7 +2775,7 @@ export function formatRows(rows: Row[], home = homedir()): string {
 
 export const MANUAL_HINTS: Record<CliId, string> = {
   claude: "claude mcp add --scope user mbx -- agentmbx mcp",
-  codex: "add [mcp_servers.mbx] command = \"agentmbx\", args = [\"mcp\"] to ~/.codex/config.toml",
+  codex: "add [mcp_servers.mbx] command = \"agentmbx\", args = [\"mcp\"] to $CODEX_HOME/config.toml (default ~/.codex/config.toml)",
   opencode: "add \"mbx\": {\"type\":\"local\",\"command\":[\"agentmbx\",\"mcp\"]} under mcp.servers in ~/.config/opencode/opencode.jsonc",
   kimi: "add {\"mcpServers\":{\"mbx\":{\"command\":\"agentmbx\",\"args\":[\"mcp\"]}}} to ~/.kimi-code/mcp.json",
   grok: "grok mcp add mbx --scope user -- agentmbx mcp",
