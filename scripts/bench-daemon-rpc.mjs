@@ -28,7 +28,7 @@ await new Promise((res) => daemon.stdout.once("data", res));
 const sock = join(home, "mcp.sock");
 const rpc = (verb, args = {}) => new Promise((res, rej) => {
   const c = createConnection(sock); let out = "";
-  c.on("data", (d) => { out += d; }); c.on("end", () => res(JSON.parse(Buffer.from(out, "base64").toString("utf8")))); c.on("error", rej);
+  c.on("data", (d) => { out += d; }); c.on("end", () => { const r = JSON.parse(Buffer.from(out, "base64").toString("utf8")); r.ok ? res(r) : rej(new Error(`${verb}: ${JSON.stringify(r.error)}`)); }); c.on("error", rej);
   c.end(`MBXRPC1 ${Buffer.from(JSON.stringify({ v: 1, id: 1, verb, args, deadline_ms: 8000 })).toString("base64")}\n`);
 });
 const run = promisify(execFile), bin = resolve("bin/agentmbx.js");
