@@ -3,7 +3,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -15,6 +15,7 @@ import { MbxNode } from "../src/node.ts";
 import { startMcpRelay, stopAnswer } from "../src/mcp-relay.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
+import { noteWatchReported, watchReportedKey } from "../src/wake.ts";
 
 async function session(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), "mbx-stop-hook-"));
@@ -82,7 +83,11 @@ test("T923: the daemon answers full for an unbound session, another provider pid
 
 test("T923: the launcher sends MBXSTOP1 only for hook stop --cli claude, and falls back to node on full", async t => {
   const { home, n, sid, send, run, env } = await session(t);
-  const script = launcherScript({ node: "/nonexistent/node", entry: "/nonexistent/agentmbx.js" }, "darwin");
+  // Hermetic fallback: a stub "node" that exits 42 and a real entry file in the temp home, with PATH restricted to the system
+  // tools, so a fallback can never reach an installed AgentMBX and is seen as exit 42.
+  const stub = join(home, "stub-node"), entry = join(home, "stub-entry.js");
+  writeFileSync(stub, "#!/bin/sh\ncat >/dev/null\nexit 42\n"); chmodSync(stub, 0o755); writeFileSync(entry, "");
+  const script = launcherScript({ node: stub, entry }, "darwin");
   assert.match(script, /\[ "\$2" = stop \] && \[ -z "\$\{MBX_STOP_DIGEST:-\}" \]/);
   assert.match(script, /\[ "\$2" = stop \] && _m=MBXSTOP1/);
   const relay = startMcpRelay(n); t.after(() => relay.stop());
@@ -91,13 +96,13 @@ test("T923: the launcher sends MBXSTOP1 only for hook stop --cli claude, and fal
   writeFileSync(sh, script);
   // async: the relay answers on this process's event loop, which a spawnSync would block
   const viaShell = (cli = "claude", input: object = { session_id: sid }, extra: NodeJS.ProcessEnv = {}) => new Promise<{ status: number | null; stdout: string }>((done) => {
-    const c = spawn("sh", [sh, "hook", "stop", "--cli", cli], { env: { ...env(), ...extra } });
+    const c = spawn("sh", [sh, "hook", "stop", "--cli", cli], { env: { ...env(), PATH: "/usr/bin:/bin", ...extra } });
     let stdout = "";
     c.stdout!.on("data", (d) => { stdout += d; });
     c.on("close", (status) => done({ status, stdout }));
     c.stdin!.end(JSON.stringify(input));
   });
-  assert.deepEqual(await viaShell(), { status: 0, stdout: "" }, "answered by the daemon with no node to fall back to");
+  assert.deepEqual(await viaShell(), { status: 0, stdout: "" }, "answered by the daemon, not the stub");
   send();
   const shown = await viaShell();
   assert.equal(shown.status, 0); assert.match(shown.stdout, /"decision":"block".*Before stopping/);
@@ -105,7 +110,7 @@ test("T923: the launcher sends MBXSTOP1 only for hook stop --cli claude, and fal
   send();
   for (const [cli, input, extra] of [["codex", { session_id: sid }, {}], ["claude", { session_id: "never-bound" }, {}], ["claude", { session_id: sid }, { MBX_STOP_DIGEST: "1" }],
     ["claude", { session_id: sid }, { MBX_HOOK_FASTPATH: "0" }]] as const)
-    assert.equal((await viaShell(cli, input, extra)).status, 127, `${cli} ${JSON.stringify(input)} ${JSON.stringify(extra)}: falls through to the node hook (absent here)`);
+    assert.equal((await viaShell(cli, input, extra)).status, 42, `${cli} ${JSON.stringify(input)} ${JSON.stringify(extra)}: falls through to the node hook (the stub)`);
   // Evidence, not a gate (machine-dependent): a bound Stop with nothing new, through the daemon vs the node hook.
   assert.match((await viaShell()).stdout, /Before stopping/); // consume the pending mail so both measure the quiet case
   const timed = async (f: () => unknown) => { const t0 = performance.now(); await f(); return performance.now() - t0; };
@@ -113,4 +118,41 @@ test("T923: the launcher sends MBXSTOP1 only for hook stop --cli claude, and fal
   for (let i = 0; i < 9; i++) { shellMs.push(await timed(() => viaShell())); nodeMs.push(await timed(() => run())); }
   const med = (xs: number[]) => xs.sort((a, b) => a - b)[4].toFixed(0);
   t.diagnostic(`T923 Stop hook, bound session, nothing new: daemon via sh+nc median ${med(shellMs)} ms (min ${Math.min(...shellMs).toFixed(0)}); node hook median ${med(nodeMs)} ms (min ${Math.min(...nodeMs).toFixed(0)})`);
+});
+
+test("T923: any daemon failure rolls the whole Stop decision back and answers full, so the node hook gives the clean output", { timeout: 120_000 }, async t => {
+  const { home, n, agent, sid, run, daemon, send, forget } = await session(t);
+  const snapshot = () => JSON.stringify([n.store.db.prepare("SELECT k,v FROM kv ORDER BY k").all(), n.store.db.prepare("SELECT count(*) c FROM wakes").get(),
+    n.store.db.prepare("SELECT msg_id,state,updated_at FROM deliveries ORDER BY msg_id").all()]);
+  /** Run the daemon with `inject` in place, expect full and an unchanged store, then the node hook must print `clean`. */
+  const failsClean = (label: string, inject: () => () => void, clean: RegExp) => {
+    const before = snapshot(), restore = inject();
+    try { assert.equal(daemon(), "full", `${label}: answers full`); } finally { restore(); }
+    assert.equal(snapshot(), before, `${label}: no marker, throttle, wake record or watch-reported entry moved`);
+    const retry = run(); assert.equal(retry.status, 0, retry.stderr); assert.match(retry.stdout, clean, `${label}: the node fallback decides as on a clean store`);
+  };
+  const stub = <K extends "allowContinue">(obj: MbxNode, key: K, fn: MbxNode[K]) => { const orig = obj[key]; obj[key] = fn; return () => { obj[key] = orig; }; };
+  const busy = () => { const e = new Error("database is locked"); (e as { code?: string }).code = "SQLITE_BUSY"; return e; };
+
+  // 1. a busy store on the first write (an injected SQLITE_BUSY from store.set)
+  const id1 = send(); noteWatchReported(n.store, agent, [id1]);
+  failsClean("busy store.set", () => { const orig = n.store.set.bind(n.store); n.store.set = () => { throw busy(); }; return () => { n.store.set = orig; }; }, /Before stopping/);
+  // 2. a late failure after fresh mail: reconcile and stopseen ran, then allowContinue throws
+  const id2 = send(); noteWatchReported(n.store, agent, [id2]);
+  assert.ok(n.store.get(watchReportedKey(agent))?.includes(id2));
+  failsClean("allowContinue after fresh mail", () => stub(n, "allowContinue", () => { throw new Error("late failure"); }), new RegExp(id2));
+  // 3. a late failure on the reminder path: the nag throttle was set, then allowContinue throws
+  n.store.db.prepare("UPDATE deliveries SET state='read', updated_at=? WHERE agent=?").run(new Date(Date.now() - 31 * 60_000).toISOString(), agent);
+  forget(`unanswered-nag:claude:${sid}:${agent}`);
+  failsClean("allowContinue on the reminder", () => stub(n, "allowContinue", () => { throw new Error("late failure"); }), /unanswered/);
+  // 4. a real write lock held by another connection: full, nothing moved; the node hook decides once the lock is gone
+  forget(`unanswered-nag:claude:${sid}:${agent}`);
+  const before = snapshot();
+  const code = "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN IMMEDIATE');console.log('held');process.stdin.on('data',()=>{d.exec('COMMIT');process.exit(0)});setTimeout(()=>process.exit(0),60000);";
+  const holder = spawn(process.execPath, ["-e", code, join(home, "mbx.db")], { stdio: ["pipe", "pipe", "inherit"] });
+  await new Promise<void>(r => holder.stdout!.once("data", () => r()));
+  try { assert.equal(daemon(), "full", "held write lock: answers full"); }
+  finally { await new Promise<void>(r => { holder.once("close", () => r()); holder.stdin!.write("go\n"); }); }
+  assert.equal(snapshot(), before, "held write lock: nothing moved");
+  assert.match(run().stdout, /unanswered/, "held write lock: the node fallback decides as on a clean store");
 });

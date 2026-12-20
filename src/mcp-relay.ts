@@ -99,8 +99,9 @@ export function postToolAnswer(node: MbxNode, line: string): string {
 /**
  * T923: the Claude Stop hook answered by the daemon, with the node hook's own decision (claudeStopDecision). `MBXSTOP1 <provider pid>
  * <base64 hook JSON>` → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, bad input or any error: the node hook decides).
- * The launcher sends it only while MBX_STOP_DIGEST is unset, so the digest is off here. A busy store fails open, as MBXHOOK1 does.
- * Trust as for MBXHOOK1.
+ * The launcher sends it only while MBX_STOP_DIGEST is unset, so the digest is off here. Unlike MBXHOOK1 a busy store answers full:
+ * a Stop can carry a continuation that must not be lost. The decision and all its writes are one transaction, rolled back before
+ * any `full`, so the node hook then decides from the same store state. Trust as for MBXHOOK1.
  */
 export function stopAnswer(node: MbxNode, line: string): string {
   const [magic, ppid, b64, ...rest] = line.trim().split(" ");
@@ -111,16 +112,15 @@ export function stopAnswer(node: MbxNode, line: string): string {
   const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
   if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid)) return "full\n";
   try {
-    const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
-    if (!agent) return "full\n";
-    node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
-    const out = claudeStopDecision(node, agent, sid, false);
+    const out = node.store.tx(() => {
+      const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
+      if (!agent) return null;
+      node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
+      return claudeStopDecision(node, agent, sid, false);
+    });
+    if (out === null) return "full\n";
     return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
-  } catch (e) {
-    if (!/database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(String((e as Error)?.message))) return "full\n";
-    logHookSkip(node.home, `skipped hook stop --cli claude (daemon): store busy (${(e as Error).message})`);
-    return "ok\n";
-  }
+  } catch { return "full\n"; } // rolled back: no marker moved
 }
 
 /** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
