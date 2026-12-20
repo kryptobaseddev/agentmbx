@@ -90,6 +90,24 @@ More (replay cursors, recovery, addressing): the mbx_guide prompt or mbx://guide
 
 /** Records reload provenance; attempts are bounded per build, not for the lifetime of the transport. */
 const REEXEC_ENV = "MBX_MCP_REEXEC";
+// T909: when this server announced a new tool catalog, and when the client last read one. A client that ignores
+// tools/list_changed (Codex) keeps the parameters it read at start; mbx_whoami then says how to reconnect. The build
+// that served the session's last tools/list is kept per session process, so a restart on the same build (a daemon
+// restart under a relayed session) is not reported, and a build the session never listed is "unconfirmed", not stale.
+type ToolList = { listed: number; changed: number; proven: boolean; onList?: () => void };
+const toolLists = new WeakMap<object, ToolList>();
+const toolList = (server: object): ToolList => { let t = toolLists.get(server); if (!t) toolLists.set(server, t = { listed: 0, changed: 0, proven: false }); return t; };
+const TOOL_LIST_GRACE_MS = 2000;
+function toolListStatus(server: object, cli: string, now = Date.now()): { state: "stale" | "unconfirmed"; stale: boolean; announced_at: string; fix: string } | null {
+  const t = toolLists.get(server);
+  if (!t?.changed || t.listed >= t.changed || now - t.changed < TOOL_LIST_GRACE_MS) return null;
+  const fix = cli === "claude" ? "run /mcp and reconnect mbx, or restart this Claude session"
+    : cli === "codex" ? "restart this Codex session: Codex keeps the tool list it read at start"
+    : "restart this session or reconnect its mbx MCP server";
+  return t.proven
+    ? { state: "stale", stale: true, announced_at: new Date(t.changed).toISOString(), fix: `this session still shows the tools from before ${version()}; ${fix}` }
+    : { state: "unconfirmed", stale: false, announced_at: new Date(t.changed).toISOString(), fix: `this session may show tools from before ${version()}; only if mbx tools lack parameters you expect, ${fix}` };
+}
 const REEXEC_BUILD_ENV = "MBX_MCP_REEXEC_BUILD";
 // `base` and its `agent` are omitted when the base state holds no identity (T383): a lost lease leaves base.agent "".
 const detachedReloadSchema = z.object({
@@ -541,6 +559,7 @@ export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
       await ready;
       if (startupError) throw startupError;
       const result = await handler(request, extra);
+      if (listsTools) { const t = toolList(server.server); t.listed = Date.now(); t.onList?.(); }
       return listsTools ? compactToolList(result as { tools?: Record<string, unknown>[] }) as typeof result : result;
     }); };
     // Install the SDK's lazy catalog handlers before connect, using public registration/removal APIs.
@@ -1613,6 +1632,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     node.store.audit("identity.bind-ticket", { agent: base.agent || null, cli: env.cli, session: t.session_id });
   };
 
+  const staleTools = () => { const tool_list = toolListStatus(server.server, env.cli); return tool_list ? { tool_list } : {}; };
   server.registerTool("mbx_whoami", {
     title: "Who am I on mbx",
     description: "This session's mbx identity: name, role, host, key fingerprint, owner grants, delivery, and provenance (payload roots and writer fence; no authority). Without an identity it gives the next step and this project's identities. name renames this identity (with role, registers one when there is none); role/description describe it; bind links a hosted conversation (ticket from an [mbx] note). Next: mbx_inbox once it shows your identity (else mbx_identity claim or register first).",
@@ -1636,7 +1656,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), lead_signal: leadSignalBrief(node, project), pending: state.pending ?? null,
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
         project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
-        version: version() };
+        version: version(), ...staleTools() };
       return text(JSON.stringify(out, null, 2), out);
     }
     let { agent } = state;
@@ -1694,7 +1714,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         : { tainted: false })(taintOf(state)),
       policies: activePolicies(node.store.db, agent, node.host).map((p) => ({ id: p.id, level: p.level, classes: p.classes, from: p.from, projects: p.projects ?? null, expires: p.exp })),
       lead_grant: covered ? { classes: covered.classes, lead: covered.lead, record: covered.record, grant: covered.grant, expires: covered.exp } : null,
-      version: version(), update_available: updateAvailable(node.store),
+      version: version(), update_available: updateAvailable(node.store), ...staleTools(),
       ...(!reg || AUTO_NAME_RE.test(agent) ? { next: AUTO_NAME_RE.test(agent)
         ? `${agent} was generated by an older AgentMBX. Give this identity a readable name and a role: mbx_whoami {"name":"<project>-<role>","role":"<role>"} (mail follows the rename).`
         : `Register this identity's role: mbx_whoami {"role":"<role>"} (for example lead, reviewer, builder).` } : {}),
@@ -2200,7 +2220,23 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   if (closed) return;
   // The reused client does not initialize again. Registration happened before
   // connection, so announce the replacement catalog on this live transport.
-  if (p.env[REEXEC_ENV] || p.resumed) await server.server.sendToolListChanged();
+  const listedKey = `mcp-tools-listed:${p.pid}`, catalog = toolList(server.server);
+  // Record the build this process loaded (boot), not what is on disk now: a list served just before an upgrade is
+  // the old catalog. Records of session processes that have exited are dropped on each write.
+  catalog.onList = () => {
+    try {
+      node.store.set(listedKey, boot);
+      for (const { k } of node.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'mcp-tools-listed:%'").all() as { k: string }[]) {
+        const pid = Number(k.slice("mcp-tools-listed:".length));
+        try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") node.store.db.prepare("DELETE FROM kv WHERE k=?").run(k); }
+      }
+    } catch { /* a busy store only loses the hint */ }
+  };
+  if (p.env[REEXEC_ENV] || p.resumed) {
+    const prior = node.store.get(listedKey);
+    if (prior !== boot) { catalog.changed = Date.now(); catalog.proven = prior != null; }
+    await server.server.sendToolListChanged();
+  }
 
   timers.push(setInterval(() => {
     try {
