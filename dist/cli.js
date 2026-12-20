@@ -36,10 +36,11 @@ import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.js";
 import { closeIdlePersonas } from "./persona-gc.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
+import { claudeStopDecision, freshStopMail } from "./stop-hook.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { dueLeadReminders, leadHistory } from "./lead-record.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_KINDS } from "./node.js";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
@@ -3003,15 +3004,19 @@ async function hook(node, event, cli) {
                     return;
                 if (cli === "agy" && !agyStopEligible(input))
                     return;
+                // T923: Claude's Stop is one shared decision, also answered by the daemon (MBXSTOP1) with no node start.
+                if (cli === "claude") {
+                    const out = claudeStopDecision(node, agent, String(sid ?? process.ppid), stopDigest());
+                    if (out)
+                        process.stdout.write(out);
+                    return;
+                }
                 const mark = `stopseen:${cli}:${sid ?? process.ppid}`, seen = node.store.get(mark) ?? new Date(Date.now() - 10 * 60_000).toISOString();
                 // T673: only mail not read yet. Read mail was seen (and often answered) already: continuing for it cost a turn in the same
                 // session and again in a new one (restart, reopen) within the fallback window; read-but-unacked mail rides T670's prompt line.
                 // T584 AC3: MBX_STOP_DIGEST narrows this filter only. The watcher keeps wantsWake, so a
                 // message or reply can still wake an idle session while it no longer continues Stop.
-                const digest = stopDigest();
-                // T913: live work only; imported backlog never continues a turn.
-                const fresh = node.inbox(agent, { limit: 50, live: true })
-                    .filter(m => m.state !== "read" && m.received_at > seen && m.from_addr !== `${agent}@${node.host}` && node.wantsWake(agent, m) && hasWakeAuthority(node, agent, m) && (!digest || WAKE_KINDS.has(m.kind)));
+                const fresh = freshStopMail(node, agent, seen, stopDigest());
                 // T667: this turn ended. The mail this Stop surfaces rides the continuation, and read/acked mail is
                 // handled: both leave the dropped-exit marker so the daemon's one re-drive never double-fires.
                 reconcileWatchReported(node, agent, fresh.map(m => m.id));
