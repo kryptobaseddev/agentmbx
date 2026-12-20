@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.92
+
+- **The Claude Stop hook no longer starts Node (T923).** The end-of-turn hook now asks the running daemon over
+  `mcp.sock` with `sh` and `nc`, as the prompt hook (T898) and post-tool hook (T899) already do. For a bound session
+  with nothing to report, the median Stop hook went from 318 ms to 9 ms in an isolated benchmark, and from 434 ms to
+  11 ms on axiom-recovery-verifier's host.
+  - The daemon and the Node hook share one decision, `claudeStopDecision`.
+  - The daemon runs it in a single transaction. If the store is busy or anything fails, it rolls back and hands the
+    turn to the Node hook, so a continuation is never lost.
+  - Hooks with `MBX_STOP_DIGEST` set, and other CLIs, still use Node.
+- **`agentmbx setup` and `doctor` honour `CODEX_HOME` (T921).** Codex's `config.toml`, `hooks.json` and skills now go
+  where Codex reads them. Previously setup always wrote `~/.codex`. As with `KIMI_CODE_HOME` and `GROK_HOME`, an
+  absolute `CODEX_HOME` is used when setup runs for the real home directory. Doctor names the config it actually read.
+
 ## 0.5.91
 
 - **Forwarded backlog no longer counts as new work (T913).** Each delivery now records its source: `direct`, `routed`,
