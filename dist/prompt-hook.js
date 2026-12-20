@@ -133,7 +133,7 @@ export function runPromptFastPath(opts) {
         return false;
     }
     let agent = "", brief = "", n = 0;
-    let unacked = [];
+    let unacked = [], forwarded = 0;
     try {
         db.exec(`PRAGMA busy_timeout=${budget()}`);
         db.exec("PRAGMA query_only=ON");
@@ -165,7 +165,13 @@ export function runPromptFastPath(opts) {
             return false;
         }
         db.exec(`PRAGMA busy_timeout=${budget()}`);
-        unacked = db.prepare("SELECT msg_id, state FROM deliveries WHERE agent=? AND state <> 'acked' ORDER BY msg_id").all(agent);
+        // T913 (mirrors LIVE_DELIVERY_SQL in src/store.ts): imported backlog never raises a notice and is counted apart. A store no
+        // process of this build has opened yet has no delivery_sources table, so every copy there is unknown, which is live.
+        const sources = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_sources'").get();
+        const imported = sources ? "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))" : "0";
+        unacked = db.prepare(`SELECT d.msg_id, d.state, ${imported} imported FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' ORDER BY d.msg_id`).all(agent);
+        forwarded = unacked.filter(r => r.imported && r.state !== "read").length;
+        unacked = unacked.filter(r => !r.imported);
         brief = policyBrief(db, agent, host);
         n = unacked.filter(r => r.state !== "read").length;
         // ---- decide (mirrors cli.ts hook(): event "prompt", not a wake prompt) --------------------------------------------------
@@ -176,7 +182,7 @@ export function runPromptFastPath(opts) {
         next.promptseen = ids;
         if (n && !wakePrompt && ids.some(id => !(state.promptseen ?? []).includes(id))) {
             const newBrief = brief && state.brief !== brief;
-            lines.push(`[mbx] ${n} unread${newBrief ? brief : ""}`);
+            lines.push(`[mbx] ${forwarded ? `${n} live / ${forwarded} forwarded unread` : `${n} unread`}${newBrief ? brief : ""}`);
             if (newBrief)
                 next.brief = brief;
         }

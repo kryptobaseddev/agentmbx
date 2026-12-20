@@ -209,6 +209,8 @@ export declare class Mailbox {
         ts: string;
         from: string;
         subject: string;
+        source?: string;
+        source_origin?: string | null;
     }[];
     /** Newest visible metadata per task, scoped to a project key or folder. */
     searchTasks(tasks: readonly string[], project: string): {
@@ -220,6 +222,8 @@ export declare class Mailbox {
                 ts: string;
                 from: string;
                 subject: string;
+                source?: string;
+                source_origin?: string | null;
             };
         } | {
             task: any;

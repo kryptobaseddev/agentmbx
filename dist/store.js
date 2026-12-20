@@ -6,6 +6,17 @@ import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync,
 import { join } from "node:path";
 import { privatePath } from "./private-files.js";
 import { version } from "./version.js";
+export const isImportedSource = (s) => s === "forwarded" || s === "owner-transferred";
+/**
+ * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
+ * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
+ * searchable and readable, but never wakes and is counted apart.
+ */
+export const LIVE_DELIVERY_SQL = "NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** The same predicate for an UPDATE or DELETE on deliveries itself (no `d` alias). */
+export const LIVE_DELIVERY_ROW_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "deliveries.");
+/** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
+export const unreadPhrase = (live, forwarded) => forwarded ? `${live} live / ${forwarded} forwarded unread` : `${live} unread`;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, ts TEXT NOT NULL, from_addr TEXT NOT NULL, thread TEXT NOT NULL, reply_to TEXT,
@@ -40,6 +51,11 @@ CREATE TABLE IF NOT EXISTS mailbox_pruned (
 -- Ids of pruned messages (T167): receive() treats them as duplicates, so a relay restore or a late LAN retry never
 -- delivers acked, pruned mail again as new. Kept PRUNED_ID_KEEP_DAYS (src/retention.ts). Additive: no version change.
 CREATE TABLE IF NOT EXISTS pruned_ids (id TEXT PRIMARY KEY, pruned_at TEXT NOT NULL) WITHOUT ROWID;
+-- T913: where each delivery came from: direct, routed (through an alias), forwarded or owner-transferred (moved by moveUnread,
+-- with the mailbox it came from in origin). Additive, no version change: a delivery with no row here is 'unknown' (written
+-- before T913 or by an older process) and counts as live work, exactly as before. Never inferred from aliases or recipients.
+CREATE TABLE IF NOT EXISTS delivery_sources (
+  msg_id TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL, origin TEXT, at TEXT NOT NULL, PRIMARY KEY (msg_id, agent)) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS deliveries_visibility AFTER INSERT ON deliveries BEGIN
   INSERT OR IGNORE INTO mailbox_visibility (mailbox,message_id) VALUES (new.agent,new.msg_id); END;
 CREATE TABLE IF NOT EXISTS outbox (       -- envelopes waiting to reach a paired host
@@ -559,8 +575,22 @@ export class Store {
             return r.changes > 0;
         });
     }
-    addDelivery(msgId, agent, state = "delivered") {
-        this.db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,NULL)").run(msgId, agent, state, new Date().toISOString());
+    /** Deliver once. T913: a new delivery records its source (default direct); null leaves it unknown (a legacy import). An
+     *  existing delivery keeps its state and its source. */
+    addDelivery(msgId, agent, state = "delivered", source = { source: "direct" }) {
+        const at = new Date().toISOString();
+        const r = this.db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,NULL)").run(msgId, agent, state, at);
+        if (r.changes > 0 && source)
+            this.setDeliverySource(msgId, agent, source.source, source.origin ?? null, at);
+    }
+    setDeliverySource(msgId, agent, source, origin, at = new Date().toISOString()) {
+        this.db.prepare("INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(msgId, agent, source, origin, at);
+    }
+    /** T913: `agent`'s copy of `msgId` and where it came from; null when `agent` has no copy. */
+    deliverySource(msgId, agent) {
+        const row = this.db.prepare(`SELECT ds.source, ds.origin FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
+      WHERE d.msg_id=? AND d.agent=?`).get(msgId, agent);
+        return row ? { source: row.source ?? "unknown", origin: row.origin } : null;
     }
     setDelivery(msgId, agent, state, note = null) {
         const order = ["queued", "delivered", "notified", "read", "acked"];

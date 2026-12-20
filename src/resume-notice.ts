@@ -3,14 +3,14 @@
 // change, no message content. Harness adapters (T185-T188, T599) import this; keep the API small and harness-neutral.
 import { catchupHint } from "./catchup.ts";
 import { readHandoff } from "./handoff.ts";
-import type { Store } from "./store.ts";
+import { LIVE_DELIVERY_SQL, type Store } from "./store.ts";
 
 /** Under every harness's context cap (Codex spills above ~2,500 tokens), so the notice is never moved to a file. */
 export const RESUME_NOTICE_MAX_CHARS = 1200;
 export const RESUME_NOTICE_MAX_LINES = 8;
 
 const openThreads = (store: Store, agent: string): number => Number(store.db.prepare(
-  "SELECT COUNT(DISTINCT m.thread) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked'").get(agent)!.n);
+  `SELECT COUNT(DISTINCT m.thread) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked' AND ${LIVE_DELIVERY_SQL}`).get(agent)!.n);
 
 /** (e) T159: the saved handoff note's task ids only, never its text or any status (spec D2/D3). */
 const savedRefs = (store: Store, agent: string): string | null => {

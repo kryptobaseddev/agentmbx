@@ -1,7 +1,7 @@
 // Mailbox cleanup (T209, v0.5.2 R6). Older versions minted names on their own (`-mcp-<hash>`, `-<10 hex>`, `-<pid>`), so a
 // busy host collected hundreds of mailboxes nobody will hold again. `prune` retires the ones that are provably dead weight;
 // `forward` moves one mailbox's unread mail to another with the owner's signature. Neither ever deletes a message.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "./vendor/zod.js";
 import { canonical, fingerprint, verifyData } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
@@ -16,7 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveProject } from "./project-key.js";
-import { SCHEMA_VERSION } from "./store.js";
+import { isImportedSource, SCHEMA_VERSION } from "./store.js";
 /** Pure candidate assessment shared by the read-only preview and guarded apply. No authority is granted by a preview. */
 export function basenameMigrationPlan(node, project, now = Date.now()) {
     const key = resolveProject(project).key, box = projectMailboxByKey(node.store, key);
@@ -248,14 +248,29 @@ export function buildForward(node, from, to, now = Date.now()) {
  * route `from` to `to` from then on. A project mailbox is never aliased to a persona: later project mail must keep going to the
  * project mailbox. The one place that moves unread mail, whoever authorised it; the caller proves the authority and runs this inside
  * its own transaction. Returns the moved ids so the caller can say what moved.
+ *
+ * T913: every moved copy is recorded as imported backlog (`owner-transferred` under the owner's authority, else `forwarded`) with
+ * the mailbox it originally came from, so it never wakes the target or counts as new work, and stays listed, searchable and
+ * readable in its own state. A copy the target already had keeps the target's state and source, and is counted as deduplicated.
+ * Nothing is acked and no state is reset. The audit row counts and hashes every id, so a backlog of any size is attributable.
  */
 export function moveUnread(node, from, to, o) {
     const pending = node.store.db.prepare("SELECT msg_id,state,updated_at,note FROM deliveries WHERE agent=? AND "
-        + (o.basenameMigration ? "state IN ('queued','delivered','notified') ORDER BY msg_id" : "state<>'acked'")).all(from);
+        + (o.basenameMigration ? "state IN ('queued','delivered','notified') ORDER BY msg_id" : "state<>'acked' ORDER BY msg_id")).all(from);
+    const source = o.authority === "owner" ? "owner-transferred" : "forwarded", at = new Date().toISOString();
+    let deduplicated = 0;
     for (const row of pending) {
-        const existing = o.basenameMigration ? node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(row.msg_id, to) : undefined;
-        node.store.db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)").run(row.msg_id, to, row.state, row.updated_at, row.note);
+        const existing = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(row.msg_id, to);
+        if (existing)
+            deduplicated += 1;
+        else {
+            // A copy already imported into `from` keeps the mailbox it first came from.
+            const prior = node.store.deliverySource(row.msg_id, from);
+            node.store.db.prepare("INSERT INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)").run(row.msg_id, to, row.state, row.updated_at, row.note);
+            node.store.setDeliverySource(row.msg_id, to, source, prior && isImportedSource(prior.source) && prior.origin ? prior.origin : from, at);
+        }
         node.store.db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(row.msg_id, from);
+        node.store.db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, from);
         if (o.basenameMigration)
             node.store.audit("identity.basename_migrated", { msg: row.msg_id, from, to, project: o.project,
                 authority: o.authority, lead_record: o.lead?.record, by: o.lead?.agent,
@@ -264,9 +279,10 @@ export function moveUnread(node, from, to, o) {
     if (!isSlotName(from) && o.route !== false)
         node.store.set(`alias:${from}`, to);
     const ids = pending.map((r) => r.msg_id);
-    node.store.audit("identity.forward", { from, to, moved: pending.length, authority: o.authority, ...(o.project ? { project: o.project } : {}),
-        ...(o.lead ? { lead: `${o.lead.agent}@${node.host}`, lead_record: o.lead.record } : {}), ...o.extra, ids: ids.slice(0, 50) });
-    return { moved: pending.length, ids };
+    node.store.audit("identity.forward", { from, to, moved: pending.length, deduplicated, source, authority: o.authority, ...(o.project ? { project: o.project } : {}),
+        ...(o.lead ? { lead: `${o.lead.agent}@${node.host}`, lead_record: o.lead.record } : {}), ...o.extra,
+        ids: ids.slice(0, 50), ids_count: ids.length, ids_sha256: createHash("sha256").update(ids.join("\n")).digest("hex") });
+    return { moved: pending.length, ids, deduplicated };
 }
 /** Apply an owner-signed forward: unread mail moves (acked history stays), and `from` routes to `to` from now on. */
 export function applyForward(node, approval, now = Date.now()) {

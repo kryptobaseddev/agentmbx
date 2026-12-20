@@ -1,3 +1,4 @@
+import { LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { activeLead } from "./lead-record.js";
 import { notSlot } from "./project-slot.js";
 export const REMIND_AFTER_MS = 30 * 60_000;
@@ -14,7 +15,8 @@ export function autoAckRead(store, ids, agent, now = Date.now()) {
         return 0;
     const only = ids ? `AND m.id IN (${ids.map(() => "?").join(",")})` : "";
     const r = store.db.prepare(`UPDATE deliveries SET state='acked', note='auto: read', updated_at=?
-    WHERE state='read' ${agent ? "AND agent=?" : ""} ${ids ? "" : "AND coalesce(note,'')<>'metadata'"} AND msg_id IN (SELECT m.id FROM messages m WHERE ${INFORMATIONAL} ${only})`)
+    WHERE state='read' ${agent ? "AND agent=?" : ""} ${ids ? "" : "AND coalesce(note,'')<>'metadata'"} AND msg_id IN (SELECT m.id FROM messages m WHERE ${INFORMATIONAL} ${only})
+      AND ${LIVE_DELIVERY_ROW_SQL}`)
         .run(iso(now), ...(agent ? [agent] : []), ...(ids ?? []));
     const n = Number(r.changes);
     if (n)
@@ -26,7 +28,7 @@ export function autoAckRead(store, ids, agent, now = Date.now()) {
 export function unansweredMail(node, agent, age, now = Date.now(), o = {}) {
     return node.store.db.prepare(`SELECT m.id id, m.kind kind, m.from_addr "from", d.updated_at read_at, d.note note
     FROM deliveries d JOIN messages m ON m.id=d.msg_id
-    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'')<>'unanswered'" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK}
+    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'')<>'unanswered'" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK} AND ${LIVE_DELIVERY_SQL}
       AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to=m.id AND r.from_addr=?)
     ORDER BY d.updated_at DESC LIMIT 20`).all(agent, iso(now - age), iso(now - LOOKBACK_MS), `${agent}@${node.host}`);
 }

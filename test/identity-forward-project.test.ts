@@ -3,6 +3,7 @@
 // needs it (AC3). The audit row names who allowed each move (AC4).
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -93,7 +94,8 @@ test("T495 AC1: a pruned generated mailbox's unread mail moves to its project ma
   // AC4: the audit row names the authority and the project.
   const fwd = w.audits("identity.forward");
   assert.equal(fwd.length, 1);
-  assert.deepEqual({ ...fwd[0], ids: undefined }, { from: dead, to: mailbox.slot, moved: 2, authority: "prune", project: CLEO_A, ids: undefined });
+  assert.deepEqual({ ...fwd[0], ids: undefined }, { from: dead, to: mailbox.slot, moved: 2, deduplicated: 0, source: "forwarded", authority: "prune", project: CLEO_A, ids: undefined,
+    ids_count: 2, ids_sha256: createHash("sha256").update([unread1, unread2].sort().join("\n")).digest("hex") });
   assert.deepEqual([...(fwd[0]!.ids as string[])].sort(), [unread1, unread2].sort());
   assert.equal(w.audits("identity.retired").length, 2);
 
@@ -230,7 +232,7 @@ test("T495 AC2: the project's current lead moves mail persona to persona, person
 
   // persona -> persona
   const r1 = w.as("alpha-lead", () => leadForward(w.n, "alpha-lead", "alpha-w1", "alpha-w2"));
-  assert.deepEqual({ ...r1, ids: undefined }, { ok: true, moved: 2, ids: undefined, project: CLEO_A, label: "alpha" });
+  assert.deepEqual({ ...r1, ids: undefined }, { ok: true, moved: 2, ids: undefined, deduplicated: 0, project: CLEO_A, label: "alpha" });
   assert.deepEqual(w.deliveriesOf(m1), [{ agent: "alpha-w2", state: "delivered" }], "the SAME message id, re-delivered");
   assert.deepEqual(w.deliveriesOf(done), [{ agent: "alpha-w1", state: "acked" }], "acked history stays");
   assert.equal(w.n.store.get("alias:alpha-w1"), "alpha-w2");

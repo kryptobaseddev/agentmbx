@@ -47,6 +47,12 @@ export interface RouteTarget {
     unknown?: true;
     lead?: true;
 }
+/** T913: a local recipient's delivery source. Direct when any target named it as is; routed (with the name that was
+ *  addressed) when every target reached it through an alias. */
+export declare function routedSource(targets: RouteTarget[], name: string): {
+    source: "direct" | "routed";
+    origin: string | null;
+};
 export interface Peer {
     host: string;
     pubkey: string;
@@ -124,6 +130,8 @@ export interface InboxOptions {
     newest?: boolean;
     /** Inclusive lower bound on the original message timestamp, in UTC. */
     since?: string;
+    /** T913: live work only (direct, routed or unknown), leaving out imported backlog. */
+    live?: boolean;
 }
 /** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
 export declare function searchHit(m: MessageRow): {
@@ -131,7 +139,16 @@ export declare function searchHit(m: MessageRow): {
     ts: string;
     from: string;
     subject: string;
+    source?: string;
+    source_origin?: string | null;
 };
+/** T913: the source fields a listing shows, when the row was looked up for a reader. */
+export declare const sourceFields: (m: MessageRow) => {
+    source?: string;
+    source_origin?: string | null;
+};
+/** T913: a short label for a copy that did not arrive directly ("" for direct, unknown or not looked up). */
+export declare function sourceLabel(m: Pick<MessageRow, "source" | "source_origin">): string;
 export declare class MbxNode {
     #private;
     readonly home: string;
@@ -424,10 +441,13 @@ export declare class MbxNode {
     }[], agent: string, opts?: {
         mode?: "full" | "metadata" | "quarantine";
     }): void;
-    /** Every unacked delivery, read or not (whoami, handoff and the agents list count this). */
+    /** Every unacked live delivery, read or not (whoami, handoff and the agents list count this). T913: imported backlog
+     *  (forwarded or owner-transferred) is counted apart, by importedCount. */
     unreadCount(agent: string): number;
-    /** T670: unacked deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
+    /** T670: unacked live deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
     newCount(agent: string): number;
+    /** T913: imported backlog (forwarded or owner-transferred) not read yet: counted apart, never a wake. */
+    importedCount(agent: string): number;
     private deliveryCounts;
     message(id: string, agent?: string): MessageRow | undefined;
     /**
@@ -439,6 +459,8 @@ export declare class MbxNode {
     canSee(m: MessageRow, agent: string, also?: readonly string[]): boolean;
     /** Read-only: fetching a message changes nothing (so every CLI can auto-allow it). "Unread" means "not acked". */
     read(id: string, agent?: string): MessageRow;
+    /** T913: the source of the copy `agent` reads: its own, else a project mailbox copy it may read as lead (T493); none for a sender. */
+    withSource(m: MessageRow, agent: string): MessageRow;
     /** Pinned current/retired keys and daemon-only exact parent lookups, including mixed-key ancestry. */
     provenanceSources(input: unknown): ProvenanceSources;
     private inputContextPrefix;
@@ -566,6 +588,8 @@ export declare class MbxNode {
                 ts: string;
                 from: string;
                 subject: string;
+                source?: string;
+                source_origin?: string | null;
             };
         } | {
             task: any;
@@ -638,6 +662,11 @@ export interface MessageReadView {
         owner_authority: boolean;
     };
     lineage: ReturnType<MbxNode["provenanceStatus"]>;
+    /** T913: the reader's copy's source; absent when the reader has no copy. */
+    delivery?: {
+        source: string;
+        origin: string | null;
+    };
     warning?: string;
     summary?: {
         text: string;

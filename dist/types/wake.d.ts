@@ -4,7 +4,7 @@ import { MbxNode } from "./node.ts";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { type OpencodeHost } from "./opencode-provider.ts";
 import type { WakeOutcome } from "./wake-contract.ts";
-import type { MessageRow, Store } from "./store.ts";
+import { type MessageRow, type Store } from "./store.ts";
 import { type CodexQueueContext } from "./codex-queue.ts";
 /** `ok` is true only for an admitted wake or a shown notice. Provider adapters also report the typed `outcome` (T178,
  *  docs/spec/provider-wake-contract.md); the dispatcher decides from the outcome, never from error text. */

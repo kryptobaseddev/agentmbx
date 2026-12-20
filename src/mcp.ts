@@ -26,7 +26,7 @@ import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
 import { consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
-import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
+import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
 import { setSessionPresence } from "./presence.ts";
 import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
@@ -48,7 +48,7 @@ import { catchupHint, catchupUnchanged, commitCatchup, commitProjectCatchup, ens
 import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffContext, handoffPointer, openThreadCount, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.ts";
 import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type ReplayPage } from "./replay.ts";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
-import { isStoreBusy, withStoreBusyTimeout, type MessageRow } from "./store.ts";
+import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.ts";
@@ -1974,7 +1974,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
     const sections = node.projectInboxes(agent, options);
     const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
-    const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m) });
+    const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m), ...sourceFields(m) });
     const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief) })) } : {};
     const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}` : "\n(nothing)"}`);
     if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
@@ -2278,7 +2278,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         const { slots, pending } = leases.withHeldRead(agent, base.leaseToken!, () => {
           const slots = node.readableSlots(agent);
           const names = [agent, ...node.linkedNames(agent), ...slots];
-          const pending = node.store.db.prepare(`SELECT 1 FROM deliveries WHERE state='delivered' AND agent IN (${names.map(() => "?").join(",")}) LIMIT 1`).get(...names) !== undefined;
+          // T913: imported backlog stays delivered and is never pushed.
+          const pending = node.store.db.prepare(`SELECT 1 FROM deliveries d WHERE d.state='delivered' AND d.agent IN (${names.map(() => "?").join(",")}) AND ${LIVE_DELIVERY_SQL} LIMIT 1`).get(...names) !== undefined;
           return { slots, pending };
         });
         if (!pending) return;
@@ -2286,7 +2287,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           const box = isSlotName(mailbox) ? projectMailboxBySlot(node.store, mailbox) : undefined, subject = box ? agent : mailbox;
           if (wakeMutedUntil(node, subject)) continue; // muted (T179): mail stays delivered and unread, no channel hint
           const { rows, wanted, reservation } = leases.withHeld(agent, base.leaseToken!, () => {
-            const rows = node.store.db.prepare(`SELECT m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state='delivered' ORDER BY m.ts`).all(mailbox) as unknown as Parameters<MbxNode["wantsWake"]>[1][];
+            const rows = node.store.db.prepare(`SELECT m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all(mailbox) as unknown as Parameters<MbxNode["wantsWake"]>[1][];
             const wanted = rows.filter(r => node.wantsWake(subject, r) && hasWakeAuthority(node, subject, r));
             const reservation = wanted.length ? node.reserveWake(subject, wanted[0].thread) : null;
             return { rows, wanted, reservation };

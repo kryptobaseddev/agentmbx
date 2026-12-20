@@ -16,7 +16,7 @@ import { opencodeHostOf, type OpencodeHost } from "./opencode-provider.ts";
 import { listOpencodeWakeWaiters, opencodeIdleAt, pushOpencodeWake } from "./opencode-wake-queue.ts";
 import { pollerWakeTargets } from "./opencode-poller.ts";
 import type { WakeOutcome, WakeReceipt } from "./wake-contract.ts";
-import type { MessageRow, Store } from "./store.ts";
+import { LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, type MessageRow, type Store } from "./store.ts";
 import { leadAgentOf, projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { isSlotName } from "./project-slot.ts";
 import { markSkewNoted, wakeSkewNote } from "./connector-skew.ts";
@@ -546,7 +546,8 @@ function reconcileWakes(node: MbxNode, now: number) {
     node.store.audit("wake.unknown", { agent: a.agent, attempt: a.attemptId, reason: "killed", count: pairs.length });
   }
   // One statement for both restores (an optional mailbox filter), so mail held as unknown goes back to delivered:
-  const restore = node.store.db.prepare("UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?)");
+  // T913: imported backlog is never restored to delivered (it would re-arm a wake for history).
+  const restore = node.store.db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?) AND ${LIVE_DELIVERY_ROW_SQL}`);
   restore.run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
   // T681: an OpenCode session that reported its turn ended (T675 "idle") is past any wake a lost receipt may have hidden. Mail
   // held as unknown from before that report is wakeable again now, not after UNKNOWN_HOLD_MS: T675 skips the stop note for that
@@ -569,7 +570,7 @@ const WORK_KINDS = ["request", "task", "decision", "alert"];
 export function flagUntakenWakes(node: MbxNode, now = Date.now()): { agent: string; count: number }[] {
   const cutoff = new Date(now - UNTAKEN_AFTER_MS).toISOString();
   const rows = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id
-    WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")})`)
+    WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")}) AND ${LIVE_DELIVERY_SQL}`)
     .all(cutoff, ...WORK_KINDS) as unknown as PendingRow[];
   const byAgent = new Map<string, PendingRow[]>();
   for (const r of rows) {
@@ -623,7 +624,8 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   // T557: a project mailbox slot has no session of its own. Its mail is woken for the project's CURRENT lead on this host (the subject: whose
   // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
   // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
-  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' ORDER BY m.ts`).all() as unknown as PendingRow[];
+  // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
+  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as unknown as PendingRow[];
   const byAgent = new Map<string, PendingRow[]>(), leaders = new Map<string, string | null>();
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));

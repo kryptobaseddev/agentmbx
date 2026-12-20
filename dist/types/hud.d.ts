@@ -24,6 +24,8 @@ export interface HudStatus {
     read?: number;
     needs_reply: number;
     from_owner: number;
+    /** T913: imported backlog (forwarded or owner-transferred) not read yet. Counted apart from every field above; present only when non-zero. */
+    forwarded?: number;
     outbox_unsent: number;
     policy: string[];
     resolved_by: HudResolvedBy;

@@ -11,7 +11,7 @@ import { strandedMail } from "../src/doctor.ts";
 import { checkAuthority, verifyEnvelope, type Envelope } from "../src/envelope.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { randomUUID } from "node:crypto";
-import { applyForward, buildForward, pruneCandidates } from "../src/identity-cleanup.ts";
+import { applyForward, buildForward, moveUnread, pruneCandidates } from "../src/identity-cleanup.ts";
 import { listIdentityStatus } from "../src/identity-status.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
@@ -458,6 +458,25 @@ test("T493 enumeration contract: no place that lists mailbox names out of delive
   assert.equal((w.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(calm.envelope.id, slot) as { state: string }).state, "delivered");
 });
 
+test("T913: a lead sees the same project-mailbox copy source in its project inbox, mbx_read and search", (t) => {
+  const w = world(t);
+  const { mailbox } = allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const direct = w.n.send(w.draft(["agentmbx"], { subject: "office direct" })).envelope.id;
+  const moved = w.n.send(w.draft(["agentmbx-builder"], { subject: "office moved" })).envelope.id;
+  w.n.store.tx(() => moveUnread(w.n, "agentmbx-builder", mailbox.slot, { authority: "lead", project: CLEO_ID, route: false }));
+  const leadLease = w.hold("agentmbx-lead", "lead-s", process.ppid), ls = new IdentityLeases(w.n.store);
+  ls.withHeldRead("agentmbx-lead", leadLease.token, () => {
+    const listed = new Map(w.n.projectInboxes("agentmbx-lead")[0].messages.map((m) => [m.id, m.source]));
+    assert.deepEqual([listed.get(direct), listed.get(moved)], ["direct", "forwarded"]);
+    for (const id of [direct, moved]) {
+      assert.equal(w.n.read(id, "agentmbx-lead").source, listed.get(id), "mbx_read agrees with the project inbox");
+      assert.equal(w.n.search("office", 20, "agentmbx-lead").find((m) => m.id === id)?.source, listed.get(id), "and so does search");
+    }
+    assert.equal(w.n.read(moved, "agentmbx-lead").source_origin, "agentmbx-builder");
+  });
+});
+
 // ── ratchet: every deliveries query is classified, so a new one cannot silently list project slots ──────────
 
 type Category = "enumerator (excludes project slots, asserted in the enumeration contract)" | "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)" | "by name (the caller's own mailbox)" | "per message" | "owner-level aggregate" | "writer" | "schema";
@@ -486,7 +505,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/roster.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T801: untaken counts per mailbox for live roster rows, with notSlot(); matched only against identity names" },
   "src/resume-notice.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T189: the resume notice's open-thread count for the bound agent (d.agent=?); counts only, lists no names" },
   "src/retention.ts": { max: 7, category: "per message", why: "an unacked slot delivery keeps its message from being pruned; the 7th is pruneBatched's DELETE FROM deliveries for the ids in temp.prune_ids, the same per-message delete as prune() (PR #409)" },
-  "src/store.ts": { max: 3, category: "schema", why: "triggers and the legacy visibility backfill" },
+  "src/store.ts": { max: 4, category: "schema", why: "triggers and the legacy visibility backfill; T913 deliverySource reads one (message, named mailbox) copy's source" },
   "src/persona-gc.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T841: newest unacked id of one member persona already filtered as not a slot; enumerates nothing" },
   "src/stranded.ts": { max: 5, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "established-name gated; a slot is recognised, not claimed. T835: surfaceStrandedToLead excludes slots in SQL (NOT GLOB SLOT_GLOB) and its subquery only names the slots a copy went to, to withhold other offices' subjects" },
   "src/sync-daemon.ts": { max: 2, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "cloud read model" },
