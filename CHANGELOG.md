@@ -8,6 +8,7 @@
   - When the key does not yet trust the helper, a desktop notice and a stderr line appear before the macOS dialog. They name what is being signed and which command asked, and say how to stop it.
   - `agentmbx doctor` warns when the key does not trust the helper.
   - The helper's new `trusted` check reads with user interaction disabled, so it never shows a dialog itself.
+- **Recent mail reachable behind a forwarded backlog (T902, from axiom-recovery-verifier, #497).** `mbx_inbox`, `agentmbx inbox` and the library inbox take `newest` and `since` (an inclusive UTC timestamp). These and the `from` and `needs-reply` filters run before the limit, so a large forwarded backlog cannot hide fresh work. The default order stays oldest first. `ack` refuses `--since` and `--limit`, so it never bulk-acks by window.
 - **The owner helper signs project inbox changes (T901).** `lead inbox forward-retire | transfer | close | reopen | members` asked for the owner's signature, and the helper refused with "unknown record type project-cutover". The helper now describes these plans in exactly the CLI's words for every operation. It refuses malformed plans: an unknown operation, a destination that doesn't match the operation, extra keys, an approval longer than 15 minutes, ambiguous display text or negative counts.
 
 ## 0.5.85
