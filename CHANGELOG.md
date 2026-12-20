@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.89
+
+- **`mbx_whoami` tells a session when its tool list is out of date (T909).** After an upgrade, AgentMBX already sends
+  `notifications/tools/list_changed` to live sessions, and it declares `tools.listChanged`. Codex ignores that notice
+  and keeps the parameters it read at start, so new options such as `mbx_inbox` `newest`/`since` never appeared. If a
+  session has not re-read the catalog 2 s after the notice, `mbx_whoami` returns
+  `tool_list: {stale, announced_at, fix}` with that CLI's reconnect step. The warning clears once the session lists its
+  tools again.
+- **Status refreshes reuse unchanged mailbox counts (T918, from axiom-recovery-verifier, #506).** With 1,000 waiting
+  messages, an unchanged status snapshot takes 0.037 ms instead of 4.5 ms, and a full status write 0.30 ms instead of
+  about 4.2 ms. The counts are recomputed after any write on this connection or a commit by another one, and never
+  reused inside a transaction. Mailboxes holding owner-signed mail recheck their grants on every refresh.
+- **Tested: same-name Orca workers cannot share a leased mailbox (T885, from axiom-recovery-verifier, #505).** Two
+  real worker processes with the same name, checkout and provider: only the lease holder can read or ack. The other
+  is refused on status, whoami, inbox, read and ack, even with the right `--session` and `--as`, and sees no mail
+  text. This removes a named inventory gap, leaving 36.
+- Correction to 0.5.88: `capability-inventory.mjs --summary` is 315 bytes (87 tokens), not about 230.
+
 ## 0.5.88
 
 - **One "Always Allow" for the owner key now lasts across releases (T908).** macOS records "Always Allow" for the

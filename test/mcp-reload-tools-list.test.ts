@@ -106,3 +106,43 @@ test("tools/list refreshed straight from tools/list_changed returns the full cat
     assert.deepEqual(transportEvents, [], `generation ${generation}: the transport was never closed or errored`);
   }
 });
+
+// T909: a client that ignores tools/list_changed (Codex keeps the catalog it read at start) is told so by mbx_whoami,
+// with the reconnect step for its CLI; a client that re-reads the catalog sees no warning.
+test("mbx_whoami reports a session whose tool list predates the running build until it lists tools again", async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-stale-list-")), install = join(root, "install"), home = join(root, "mail");
+  mkdirSync(install);
+  for (const path of ["bin", "dist", "package.json"]) cpSync(resolve(path), join(install, path), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(install, "node_modules"), "dir");
+  const client = new Client({ name: "stale-list-test", version: "1" });
+  let announced = 0;
+  client.setNotificationHandler(ToolListChangedNotificationSchema, () => { announced++; }); // ignores it, like Codex
+  t.after(async () => { await client.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const preload = join(root, "unref-stdio.mjs");
+  writeFileSync(preload, `if (process.env.MBX_MCP_REEXEC) {
+    const input = process.stdin, on = input.on;
+    input.on = function(event, ...args) { const value = on.call(this, event, ...args);
+      if (event === 'data') queueMicrotask(() => input.unref?.()); return value; };
+  }`);
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: `--import=${preload}`, HOME: root, XDG_CONFIG_HOME: join(root, "xdg-config"),
+    XDG_DATA_HOME: join(root, "xdg-data"), XDG_STATE_HOME: join(root, "xdg-state"), XDG_CACHE_HOME: join(root, "xdg-cache"),
+    MBX_HOME: home, MBX_AGENT: "stale-reader", MBX_CLI: "claude", MBX_NO_DESKTOP: "1" };
+  for (const key of ["AGENTMBX_DEV", "MBX_MCP_REEXEC", "MBX_MCP_REEXEC_BUILD", "MBX_MCP_DETACHED", "MBX_MCP_PROVIDER_PID", "MBX_MCP_ORIGINAL_PID"]) delete env[key];
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(install, "bin/agentmbx.js"), "mcp"], env: env as Record<string, string> }));
+  assert.equal(client.getServerCapabilities()?.tools?.listChanged, true, "the server declares tools.listChanged");
+  await client.listTools();
+  const whoami = async () => (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { tool_list?: { stale: boolean; fix: string } };
+  assert.equal((await whoami()).tool_list, undefined, "a fresh session read the current catalog");
+
+  appendFileSync(join(install, "dist/cli.js"), "\n// deployed build 1\n");
+  await whoami(); // finishes on the old code, then hands the transport to the new build
+  const deadline = Date.now() + 10_000;
+  while (!announced) { assert.ok(Date.now() < deadline, "the replacement announced its catalog"); await new Promise(r => setTimeout(r, 10)); }
+  assert.equal((await whoami()).tool_list, undefined, "within the grace period the client may still be re-reading");
+  await new Promise(r => setTimeout(r, 2100));
+  const stale = (await whoami()).tool_list;
+  assert.equal(stale?.stale, true, "the client never re-read the catalog after the announcement");
+  assert.match(stale!.fix, /still shows the tools from before .*run \/mcp and reconnect mbx/);
+  await client.listTools();
+  assert.equal((await whoami()).tool_list, undefined, "listing tools again clears it");
+});
