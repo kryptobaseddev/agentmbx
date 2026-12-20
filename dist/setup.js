@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
-import { basename, delimiter, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { insertMember, member, parseJsonc, removeMember, replaceValue, valueOf } from "./jsonc.js";
 import { parse as parseToml } from "./vendor/smol-toml.js";
@@ -206,6 +206,11 @@ export function hookNamesInstalledEntry(command, sub, cli, cmd) {
     const t = shellTokens(command.slice(0, -tail.length));
     return !!t && t.length === 2 && nodeMeetsEnginesFloor(t[0]) && scriptNamesThisInstall(t[1]);
 }
+/** T921: Codex reads $CODEX_HOME (default ~/.codex). Like KIMI_CODE_HOME and GROK_HOME, honored only when `home` is the real homedir. */
+export const codexDir = (home) => {
+    const env = home === homedir() ? process.env.CODEX_HOME?.trim() : undefined;
+    return env && isAbsolute(env) ? env : join(home, ".codex");
+};
 export const agyMcpConfigPath = (home) => join(home, ".gemini/config/mcp_config.json");
 export const agyHooksConfigPath = (home) => join(home, ".gemini/config/hooks.json");
 export const agySettingsPath = (home) => join(home, ".gemini/antigravity-cli/settings.json");
@@ -779,7 +784,7 @@ export function mcpConfiguredCmd(home, cli) {
             if (cli === "claude")
                 return entryArgv(parseObj(read(join(home, ".claude.json"))).mcpServers?.mbx);
             if (cli === "codex") {
-                const cur = read(join(home, ".codex/config.toml"));
+                const cur = read(join(codexDir(home), "config.toml"));
                 if (cur === null)
                     return null;
                 const t = tryParseToml(cur);
@@ -869,7 +874,7 @@ export function mcpConfiguredCmd(home, cli) {
 export function mcpConfiguredTimeout(home, cli) {
     try {
         if (cli === "codex") {
-            const cur = read(join(home, ".codex/config.toml"));
+            const cur = read(join(codexDir(home), "config.toml"));
             if (cur === null)
                 return null;
             const t = tryParseToml(cur);
@@ -2770,8 +2775,9 @@ export function hermesConsent(ctx) {
 export function detect(ctx) {
     const h = ctx.home;
     const d = (cli, bin, dir) => {
-        const onPath = ctx.which(bin);
-        return { cli, found: !!onPath || existsSync(join(h, dir)), why: onPath ? `${bin} on PATH` : existsSync(join(h, dir)) ? `~/${dir} exists` : "not found" };
+        const onPath = ctx.which(bin), path = cli === "codex" ? codexDir(h) : join(h, dir);
+        const shown = path === join(h, dir) ? `~/${dir}` : path;
+        return { cli, found: !!onPath || existsSync(path), why: onPath ? `${bin} on PATH` : existsSync(path) ? `${shown} exists` : "not found" };
     };
     const hermesCfg = existsSync(join(h, ".hermes/config.yaml"));
     const agyOnPath = ctx.which("agy");
@@ -2841,8 +2847,8 @@ export function edits(ctx, cli) {
         }
         case "codex":
             return [
-                { cli, kind: "mcp", item: "[mcp_servers.mbx]", path: join(home, ".codex/config.toml"), ...codexServer(cmd) },
-                { cli, kind: "hooks", item: "hooks SessionStart + UserPromptSubmit + PermissionRequest + Stop", path: join(home, ".codex/hooks.json"),
+                { cli, kind: "mcp", item: "[mcp_servers.mbx]", path: join(codexDir(home), "config.toml"), ...codexServer(cmd) },
+                { cli, kind: "hooks", item: "hooks SessionStart + UserPromptSubmit + PermissionRequest + Stop", path: join(codexDir(home), "hooks.json"),
                     ...jsonHooks(STOP_EVENTS, "codex", cmd) },
             ];
         case "opencode":
@@ -2943,7 +2949,7 @@ const skillLinks = (home) => {
     const fromEnv = (envName, fallback) => join((home === homedir() && process.env[envName]) || join(home, fallback), "skills");
     const candidates = [
         { cli: "claude", dir: join(home, ".claude/skills") },
-        { cli: "codex", dir: join(home, ".codex/skills") },
+        { cli: "codex", dir: join(codexDir(home), "skills") },
         { cli: "hermes", dir: join(home, ".hermes/skills") },
         { cli: "opencode", dir: join(home, ".config/opencode/skills") },
         { cli: "kimi", dir: fromEnv("KIMI_CODE_HOME", ".kimi-code") },
@@ -3201,7 +3207,7 @@ export function formatRows(rows, home = homedir()) {
 }
 export const MANUAL_HINTS = {
     claude: "claude mcp add --scope user mbx -- agentmbx mcp",
-    codex: "add [mcp_servers.mbx] command = \"agentmbx\", args = [\"mcp\"] to ~/.codex/config.toml",
+    codex: "add [mcp_servers.mbx] command = \"agentmbx\", args = [\"mcp\"] to $CODEX_HOME/config.toml (default ~/.codex/config.toml)",
     opencode: "add \"mbx\": {\"type\":\"local\",\"command\":[\"agentmbx\",\"mcp\"]} under mcp.servers in ~/.config/opencode/opencode.jsonc",
     kimi: "add {\"mcpServers\":{\"mbx\":{\"command\":\"agentmbx\",\"args\":[\"mcp\"]}}} to ~/.kimi-code/mcp.json",
     grok: "grok mcp add mbx --scope user -- agentmbx mcp",
