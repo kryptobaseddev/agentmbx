@@ -21,6 +21,7 @@ import { activityKey } from "./identity-availability.js";
 import { policyBrief } from "./policy.js";
 import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.js";
 import { logHookSkip } from "./hook-entry.js";
+import { claudeStopDecision } from "./stop-hook.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
@@ -114,6 +115,44 @@ export function postToolAnswer(node, line) {
     catch {
         return "full\n";
     }
+}
+/**
+ * T923: the Claude Stop hook answered by the daemon, with the node hook's own decision (claudeStopDecision). `MBXSTOP1 <provider pid>
+ * <base64 hook JSON>` → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, bad input or any error: the node hook decides).
+ * The launcher sends it only while MBX_STOP_DIGEST is unset, so the digest is off here. Unlike MBXHOOK1 a busy store answers full:
+ * a Stop can carry a continuation that must not be lost. The decision and all its writes are one transaction, rolled back before
+ * any `full`, so the node hook then decides from the same store state. Trust as for MBXHOOK1.
+ */
+export function stopAnswer(node, line) {
+    const [magic, ppid, b64, ...rest] = line.trim().split(" ");
+    const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
+    if (magic !== "MBXSTOP1" || rest.length || !(pid > 1) || !b64)
+        return "full\n";
+    let input;
+    try {
+        input = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    }
+    catch {
+        return "full\n";
+    }
+    const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
+    if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid))
+        return "full\n";
+    try {
+        const out = node.store.tx(() => {
+            const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
+            if (!agent)
+                return null;
+            node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
+            return claudeStopDecision(node, agent, sid, false);
+        });
+        if (out === null)
+            return "full\n";
+        return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
+    }
+    catch {
+        return "full\n";
+    } // rolled back: no marker moved
 }
 /** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
 export function parseRelayHeader(line) {
@@ -270,6 +309,10 @@ export function startMcpRelay(node, opts = {}) {
             }
             if (buf.startsWith("MBXPOST1 ")) {
                 c.end(postToolAnswer(node, buf.slice(0, nl)));
+                return;
+            }
+            if (buf.startsWith("MBXSTOP1 ")) {
+                c.end(stopAnswer(node, buf.slice(0, nl)));
                 return;
             }
             let h, t;
