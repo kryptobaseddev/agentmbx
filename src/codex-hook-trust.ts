@@ -14,8 +14,10 @@ import { version } from "./version.ts";
 /** Codex releases whose native hook trust was reviewed against the openai/codex source. 0.172.0 and 0.178.0 share one
  *  format: hooks/list keys are `<absolute hooks.json>:<snake_event>:<group>:<handler>`, currentHash is `sha256:` over the
  *  normalized declaration (0.178.0's new onFailure/includeWorkspaceRoots fields are omitted at their defaults), and
- *  config/batchWrite splits composite plugin `declaration/content` hashes. Any other version is refused, never trusted. */
-export const CODEX_VERSIONS: readonly string[] = ["0.172.0", "0.178.0"];
+ *  config/batchWrite splits composite plugin `declaration/content` hashes. 0.179.0 (T920) leaves hook_key, declarations,
+ *  plugin trust/fingerprint and the config write service unchanged; discovery only adds a managed-only mode and file-error
+ *  warnings. Any other version is refused, never trusted. */
+export const CODEX_VERSIONS: readonly string[] = ["0.172.0", "0.178.0", "0.179.0"];
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_MANIFEST = 64 * 1024;
 const MAX_AGE = 30 * 60 * 1000;
