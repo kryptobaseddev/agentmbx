@@ -351,6 +351,10 @@ test("T837: a new store is INCREMENTAL; an old store over a quarter free switche
   const step = compactStore(f.node.store, { stepPages: 100, budgetMs: 1 });
   assert.equal(step.vacuumed, false);
   assert.ok(step.released_pages >= 100 && step.released_pages < freed, `a 1 ms budget releases at least one step, not all (${step.released_pages} of ${freed})`);
+  // T900: a pass whose budget is already spent (a slow runner) still releases one step.
+  let tick = 0;
+  const late = compactStore(f.node.store, { stepPages: 100, budgetMs: 1, clock: () => (tick += 5) });
+  assert.ok(late.released_pages >= 1 && late.released_pages <= 100, `an expired budget still releases one step (${late.released_pages})`);
   const rest = compactStore(f.node.store, { budgetMs: 10_000 });
   assert.equal(rest.after.free_pages, 0, "further passes return the rest");
   // A store under the threshold and not yet incremental is left alone.
