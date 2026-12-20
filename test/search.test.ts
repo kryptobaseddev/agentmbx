@@ -54,7 +54,9 @@ test("remote senders with the same name do not gain local sender visibility", (t
   n.store.insertMessage(received, "beta", "verified", null);
   n.store.addDelivery(received.id, "primary");
   assert.deepEqual(n.search("needle", 10, "primary").map(m => m.id), [received.id]);
-  assert.deepEqual(n.search("needle", 10, "primary"), n.search("needle", 10).filter(m => n.canSee(m, "primary")));
+  // T913: a scoped search also carries the reader's copy source.
+  assert.deepEqual(n.search("needle", 10, "primary"), n.search("needle", 10).filter(m => n.canSee(m, "primary")).map(m => n.withSource(m, "primary")));
+  assert.equal(n.search("needle", 10, "primary")[0].source, "direct");
 });
 
 // T905: one match per task, newest by message time, independent of text rank.
@@ -100,7 +102,7 @@ test("leased search returns metadata only across CLI, MCP and library, without c
     const cli = (...args: string[]) => spawnSync(process.execPath, [bin, "search", "--as", "reader", "--cli", "claude", "--session", session, ...args], { env, encoding: "utf8" });
     const single = cli("T789", "--json");
     assert.equal(single.status, 0, single.stderr);
-    const hit = { id: fresh.id, from: fresh.from, ts: fresh.ts, subject: fresh.subject };
+    const hit = { id: fresh.id, from: fresh.from, ts: fresh.ts, subject: fresh.subject, source: "direct", source_origin: null }; // T913: the reader's copy source
     assert.deepEqual(JSON.parse(single.stdout), [hit]);
     assert.match(cli("T789").stdout, /T789 ready/);
     const tasks = ["T789", "T999"];

@@ -1760,7 +1760,7 @@ export class MbxNode {
                 const refs = body.length ? body : taskScopes(row.subject, ctx);
                 if (refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
                     : s.project !== undefined && aliases.has(s.project)))
-                    return { task, message: searchHit(row) };
+                    return { task, message: searchHit(this.withSource(row, agent)) };
             }
             return { task, message: null };
         });
