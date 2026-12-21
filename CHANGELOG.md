@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.94
+
+- **Idle in-process MCP servers move to the daemon relay (T930).** An in-process `agentmbx mcp` server now hands its
+  stdio over to the relay shim once it is idle and the daemon relay is reachable.
+  - The session keeps the same pid, the identity lease row unchanged (claim time and session) and its tool list.
+  - Measured memory per session: about 147 MiB in-process vs 4.8 MiB as a shim, and 101 vs 4.5 MiB in an independent
+    run.
+  - Requests are tracked from the moment they arrive until their reply is written, so a request in flight, including
+    one pipelined during startup, is answered exactly once.
+  - A co-using sibling stays identified when the holder, the sibling or both move.
+  - If the relay is unreachable or registration fails, or `MBX_MCP_RELAY=0` is set, the server keeps serving
+    in-process, and doctor says why.
+  - `MBX_MCP_HANDOVER_CHECK_MS` is clamped to the range 1 s to 2^31-1 ms.
+  - Servers already running an older build change over only after their next supported reload. Other sessions are
+    never forced to restart.
+
 ## 0.5.93
 
 - **Reversible inbox archive (T927).** `agentmbx archive --as <agent> --before <UTC> --preview` shows what a cutoff
