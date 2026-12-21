@@ -57,12 +57,14 @@ if [ "$1" = "mcp" ] && [ $# -eq 1 ] && [ "\${MBX_MCP_RELAY:-${relayDefault}}" = 
   _h="\${MBX_HOME:-$HOME/.local/share/agentmbx}"; _c="$_h/mcp.sock"; _s="$_h/r/$$.sock"; _n=0; _t=0
   _d="$(pwd -P | base64 | tr -d '\\n')"; _e="$(env -0 | base64 | tr -d '\\n')"
   while :; do
-    if [ -S "$_c" ] && [ "$(printf 'MBXRELAY1 %s %s %s %s %s\\n' "$$" "$PPID" "$_n" "$_d" "$_e" | nc -U "$_c" 2>/dev/null)" = ok ]; then
+    _r=""; [ -S "$_c" ] && _r="$(printf 'MBXRELAY1 %s %s %s %s %s\\n' "$$" "$PPID" "$_n" "$_d" "$_e" | nc -U "$_c" 2>/dev/null)"
+    if [ "$_r" = ok ]; then
       _t=0; nc -U "$_s" 2>/dev/null
       [ -S "$_s" ] || exit 0
       _n=$((_n + 1))
     else
-      [ "$_n" -eq 0 ] && break
+      # T930: the in-process server names why the relay was not used (doctor shows it).
+      if [ "$_n" -eq 0 ]; then MBX_MCP_RELAY_REFUSED="\${_r:-no daemon relay at $_c}"; export MBX_MCP_RELAY_REFUSED; break; fi
       _t=$((_t + 1)); if [ "$_t" -gt 60 ]; then MBX_MCP_RESUMED=1; export MBX_MCP_RESUMED; break; fi
       sleep 1
     fi

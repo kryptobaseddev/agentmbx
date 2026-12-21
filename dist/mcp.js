@@ -49,6 +49,7 @@ import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout } from "./store.js";
 import { markMcpStarting } from "./mcp-startup.js";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.js";
+import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.js";
 import { CONTEXT_ORDER } from "./lead-context.js";
 import { isSlotName } from "./project-slot.js";
@@ -270,6 +271,47 @@ function handOverToFreshProcess(pauseStdin, parentAgent, providerPid, detached, 
         }
         catch { /* already closed */ }
     return true;
+}
+/**
+ * T930: exec the launcher's relay shim in place of this in-process server: same pid, same stdio, and the re-exec env, so
+ * the daemon-hosted server resumes the identity, provider and detached names. `idle` is checked again once the input is
+ * paused and the last reply flushed: anything that arrived meanwhile aborts and this server keeps serving unchanged.
+ */
+function handOverToRelay(launcher, idle, input, parentAgent, providerPid, detached, retired, failed, onAbort) {
+    let env;
+    try {
+        env = Object.fromEntries(Object.entries({ ...reexecEnv(parentAgent, providerPid, detached, Number(process.env.MBX_MCP_ORIGINAL_PID) || process.pid),
+            [HANDOVER_AT_ENV]: String(Date.now()), [RELAY_REFUSED_ENV]: undefined }).filter((e) => typeof e[1] === "string"));
+    }
+    catch (e) {
+        onAbort();
+        process.stderr.write(`[mbx] relay handover preflight failed; serving in-process: ${e.message}\n`);
+        return;
+    }
+    input.pause();
+    setImmediate(() => process.stdout.write("", () => {
+        if (!idle()) {
+            try {
+                input.resume();
+            }
+            catch { /* closed */ }
+            onAbort();
+            return;
+        }
+        process.stderr.write("[mbx] moving this session onto the daemon relay (same process, same connection).\n");
+        try {
+            retired();
+            process.execve(launcher, [launcher, "mcp"], env);
+        }
+        catch (e) {
+            process.stderr.write(`[mbx] exec of the relay shim failed after retirement; closing the transport: ${e.message}\n`);
+            try {
+                failed();
+            }
+            catch { /* shutting down regardless */ }
+        }
+        lifecycle?.shutdown(1); // as handOverToFreshProcess: never leave a half-retired server
+    }));
 }
 /**
  * The spawn behind a handover. Under AGENTMBX_DEV=1 (only ever set by `npm test`), `MBX_TEST_SPAWN_FAIL`
@@ -537,6 +579,47 @@ export const externalWarning = (origin, taint) => {
         return [];
     return [`${origin === "agent" ? "origin \"agent\" overridden: " : ""}sent with origin external because this session read outside content: recipients may only read it under owner policy (no edit or outward).${until}`];
 };
+/** @internal Test seam (T930), like procSeams: production code never sets it. A preload holds tools/list after `ready` with it. */
+export const mcpTestSeams = {};
+const flights = new WeakMap();
+/**
+ * Count a request from the moment the transport parses it (before the SDK dispatches it, so one waiting behind startup
+ * counts too) until its response's stdout write has completed, backpressure included. Installed before connect: the
+ * SDK's own onmessage is wrapped as it is assigned. A cancelled request is no longer answered, so it leaves the set.
+ */
+function trackRequests(server, transport) {
+    const t = transport;
+    const f = { open: new Set(), settled: () => { }, transport: t };
+    flights.set(server, f);
+    let inner;
+    const rec = (m) => (m && typeof m === "object" ? m : {});
+    const onmessage = (m, x) => {
+        const r = rec(m);
+        if (r.id !== undefined && typeof r.method === "string")
+            f.open.add(r.id);
+        if (r.method === "notifications/cancelled" && r.params?.requestId !== undefined)
+            f.open.delete(r.params.requestId);
+        inner?.(m, x);
+    };
+    Object.defineProperty(t, "onmessage", { configurable: true, enumerable: true, get: () => inner && onmessage, set: (fn) => { inner = fn; } });
+    const send = t.send.bind(t);
+    const stdout = t._stdout;
+    t.send = async (m, o) => {
+        const r = rec(m);
+        if (r.id === undefined || r.method !== undefined)
+            return send(m, o);
+        try {
+            await send(m, o);
+            // send resolves once write() returned true or drained; the write callback proves the bytes left this process.
+            if (stdout)
+                await new Promise((done) => { stdout.write("", () => done()); });
+        }
+        finally {
+            f.open.delete(r.id);
+            setImmediate(f.settled);
+        }
+    };
+}
 export async function runMcp(existing, p = selfProc()) {
     const home = existing?.home ?? defaultHome();
     let logged = false, startupComplete = false, clearStarting = () => { };
@@ -600,6 +683,8 @@ export async function runMcp(existing, p = selfProc()) {
             prompts: server.sendPromptListChanged.bind(server) };
         server.sendToolListChanged = server.sendResourceListChanged = server.sendPromptListChanged = () => { };
         const transport = new StdioServerTransport(p.input, p.output);
+        if (!p.relay)
+            trackRequests(server.server, transport);
         let resolveReady;
         const ready = new Promise(resolve => { resolveReady = resolve; });
         let startupError;
@@ -611,6 +696,8 @@ export async function runMcp(existing, p = selfProc()) {
                 await ready;
                 if (startupError)
                     throw startupError;
+                if (listsTools && mcpTestSeams.beforeList)
+                    await mcpTestSeams.beforeList();
                 const result = await handler(request, extra);
                 if (listsTools) {
                     const t = toolList(server.server);
@@ -724,7 +811,9 @@ async function configureMcp(server, node, startupClosed, p) {
     const holderStart = () => holderStartCache ??= inspectLeaseProcess(p.pid).start ?? null;
     // One MCP process serving many conversations: the Codex/OpenCode transports and hosted Kimi (desktop app, kimi web).
     const hosted = env.cli === "kimi" && kimiMultiHost(env.ppid);
-    const base = { agent: "", sessionId: env.sessionId, key: generateKeyPair(), parent: null };
+    // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
+    const carried = !p.env[REEXEC_ENV] || !p.env[HANDOVER_AT_ENV] ? null : takeCarriedKeys(node.home, p.pid, holderStart());
+    const base = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
     if (detached?.base?.released) {
         base.agent = detached.base.agent ?? "";
         base.released = true;
@@ -1408,7 +1497,7 @@ async function configureMcp(server, node, startupClosed, p) {
         if (!state) {
             const priorRelease = detached?.sessions.find(s => s.sessionId === sid);
             if (priorRelease) {
-                state = { agent: priorRelease.agent, sessionId: sid, key: generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
+                state = { agent: priorRelease.agent, sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
                 prepareState(state, undefined, () => publishControl(state));
                 restoreSessionTaint(state);
                 states.set(sid, state);
@@ -1416,7 +1505,7 @@ async function configureMcp(server, node, startupClosed, p) {
             }
             // A service process and transport serve many sessions: each resumes only its own remembered identity, never the
             // transport's or another thread's. Metadata grants no authority; the lease does.
-            state = { agent: "", sessionId: sid, key: generateKeyPair(), parent: null, ...(rootSid ? { rootSessionId: rootSid } : {}) };
+            state = { agent: "", sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, ...(rootSid ? { rootSessionId: rootSid } : {}) };
             const remembered = node.store.get(`name:${env.cli}:${sid}`) ?? (rootSid ? rememberedName(state) : null);
             const s = state;
             if (remembered && !legacyConflicts.has(remembered) && !node.store.get(`identity-conflict:${remembered}`))
@@ -2700,5 +2789,72 @@ async function configureMcp(server, node, startupClosed, p) {
             }
         }
     }, MCP_HEARTBEAT_MS));
+    if (!p.relay)
+        watchRelayHandover();
+    /** T930: move this in-process session onto the daemon relay at an idle point (see handOverToRelay); MBX_MCP_HANDOVER=0 opts out. */
+    function watchRelayHandover() {
+        const flight = flights.get(server.server);
+        if (!flight?.transport._readBuffer)
+            return; // not the SDK's stdio transport: nothing to prove idleness with
+        flight.settled = consider;
+        const input = p.input, output = p.output;
+        const idle = () => !closed && !flight.open.size && !flight.transport._readBuffer?._buffer?.length && !input.readableLength && !output.writableLength;
+        const every = handoverCheckMs(p.env.MBX_MCP_HANDOVER_CHECK_MS);
+        let last = Date.now(), busy = false, noted = "";
+        const note = (reason) => {
+            if (reason === noted)
+                return;
+            noted = reason;
+            writeHandoverNote(node.home, { pid: p.pid, start: holderStart(), reason, at: new Date().toISOString() });
+        };
+        process.once("exit", () => clearHandoverNote(node.home, p.pid));
+        function consider() {
+            if (busy || closed || handedOver || Date.now() - last < every || !idle())
+                return;
+            last = Date.now();
+            const plan = handoverPlan(p.env);
+            if ("blocked" in plan) {
+                note(plan.blocked);
+                return;
+            }
+            busy = true;
+            void probeRelay(shimControlPath(p.env)).then((unreachable) => {
+                if (unreachable) {
+                    busy = false;
+                    note(unreachable);
+                    return;
+                }
+                if (closed || handedOver || !idle()) {
+                    busy = false;
+                    return;
+                }
+                let detached;
+                try {
+                    detached = detachedReloadSchema.parse(detachedForReload());
+                }
+                catch (e) {
+                    busy = false;
+                    note(`handover state invalid: ${e.message}`);
+                    return;
+                }
+                handedOver = true;
+                clearHandoverNote(node.home, p.pid);
+                // Unlike a build reload, nothing is released or unbound: the same process keeps its leases, bindings and controls,
+                // and the daemon-hosted server re-binds them with the carried keys (an idempotent claim, a co-user adopting again).
+                const detach = () => {
+                    const start = holderStart();
+                    if (start)
+                        carryKeys(node.home, { pid: p.pid, start, base: base.key, sessions: Object.fromEntries([...states].map(([sid, s]) => [sid, s.key])) });
+                    closed = true;
+                    for (const timer of timers)
+                        clearInterval(timer);
+                    process.off("exit", retire);
+                };
+                const failed = () => { dropCarriedKeys(node.home, p.pid); closed = false; retire(); };
+                handOverToRelay(plan.launcher, idle, p.input, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, detach, failed, () => { handedOver = false; busy = false; });
+            });
+        }
+        timers.push(setInterval(consider, every).unref());
+    }
 }
 export { MCP_HEARTBEAT_MS };
