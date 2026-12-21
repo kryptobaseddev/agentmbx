@@ -321,6 +321,8 @@ export function mcpOrphanCheck(home: string, inspect = inspectLeaseProcesses): {
 
 /** T836: where the daemon keeps one socket per relayed session (`<pid>.sock`); a file means that session is live. */
 export const relaySessionDir = (home: string): string => join(home, "r");
+/** T937: the relay shim's wake socket (`<pid>.w.sock`): the daemon sends it a count and the shim posts the notice to Claude. */
+export const relayWakePath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.w.sock`);
 
 /** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
 export function mcpRelayCheck(home: string, inspect = inspectLeaseProcesses): { id: "mcp-relay"; level: "ok" | "warn"; label: string; fix?: string } {
