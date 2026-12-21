@@ -1,8 +1,8 @@
 // T597 (T588 S7): the new-lead context rebuild (ADR-100 2.7). A persona that becomes lead (a T594 appointment or the owner's
-// `lead set`), in any harness, rebuilds in one fixed order: (1) identity and lead record, (2) `cleo resume` (CLEO focus, claims,
+// `lead set`), in any harness, rebuilds in one fixed order: (1) identity and lead record, (2) `cleo session board` (CLEO focus, claims,
 // PRs, handoff), (3) decisions and docs, (4) the latest digest, (5) the summaries of its open threads, (6) outstanding receipts,
 // (7) the handoff note. CLEO is the ledger (invariant 4): the CLEO parts are commands and, when the cleo CLI answers within a
-// short deadline, a bounded projection of `cleo resume`; the MBX parts are computed now from the store, metadata only.
+// short deadline, a bounded projection of `cleo session board`; the MBX parts are computed now from the store, metadata only.
 // Nothing is stored (no second context store), nothing is acknowledged or marked read, no lease, token or key is copied, and no
 // harness-local memory is read. Reading it does not stop the lead's current work: it loads the context progressively.
 import { spawnSync } from "node:child_process";
@@ -16,9 +16,12 @@ import { resolveProject } from "./project-key.js";
 import { outstandingReceipts } from "./receipt-push.js";
 import { encodeReplayFrame, replayMaximum } from "./replay.js";
 export const CONTEXT_ORDER = ["identity", "cleo", "decisions", "digest", "threads", "receipts", "handoff"];
-/** cleo resume is run at most this long, and its projection kept to this many tasks. */
+/** The passive CLEO read gets at most this long, and its projection kept to this many tasks. */
 export const CLEO_TIMEOUT_MS = 8_000;
 export const CLEO_TASKS = 10;
+const BOARD_ARGS = ["session", "board", "--no-prs", "--no-mbx", "--no-git-page", "--limit", String(CLEO_TASKS)];
+const BRIEF_ARGS = ["briefing", "inject", "--section", "resume", "--full"];
+const BRIEF_COMMAND = `cleo ${BRIEF_ARGS.join(" ")}`;
 const THREADS = 20;
 /** The real cleo CLI, bounded: a missing binary, a timeout or a failure is reported, never thrown. */
 export const runCleo = (args, o) => {
@@ -27,30 +30,59 @@ export const runCleo = (args, o) => {
         return { status: "missing" };
     if (r.error?.code === "ETIMEDOUT" || r.signal)
         return { status: "timeout" };
-    if (r.error || r.status !== 0)
+    if (r.error || r.status !== 0) {
+        if (!r.error) {
+            try {
+                const response = JSON.parse(r.stdout);
+                if (response?.success === false && response.error?.codeName === "E_UNKNOWN_COMMAND")
+                    return { status: "error", error: "E_UNKNOWN_COMMAND" };
+            }
+            catch { /* A non-JSON error is not evidence of an older CLI. */ }
+        }
         return { status: "error", error: r.error?.message ?? `exit ${r.status}` };
+    }
     return { status: "ok", stdout: r.stdout };
 };
-/** Bounded projection of `cleo resume --no-prs` (read-only, offline). On any failure: the command to run, never an error. */
+/** Never run cleo resume here: even offline it can end sessions and release claims. */
 export function cleoResume(cwd, run = runCleo, timeoutMs = CLEO_TIMEOUT_MS) {
-    const args = ["resume", "--no-prs", "--limit", String(CLEO_TASKS)], command = `cleo ${args.join(" ")}`;
+    const command = BRIEF_COMMAND;
     if (!run)
-        return { status: "not-run", command, note: "run it yourself: CLEO is the ledger for tasks, claims and handoff" };
+        return { status: "not-run", command, note: "CLEO is the ledger for tasks, claims and handoff" };
     if (!existsSync(cwd))
         return { status: "error", command, note: `the project folder ${cwd} is not on this host; run it in a checkout` };
-    const r = run(args, { cwd, timeoutMs });
+    const deadline = performance.now() + timeoutMs;
+    let r = run([...BOARD_ARGS], { cwd, timeoutMs });
+    const legacy = r.status === "error" && r.error === "E_UNKNOWN_COMMAND";
+    if (legacy) {
+        // Older CLEO exposes the passive summary as a JSON section, without a task page.
+        const left = Math.floor(deadline - performance.now());
+        r = left > 0 ? run([...BRIEF_ARGS], { cwd, timeoutMs: left }) : { status: "timeout" };
+    }
     if (r.status !== "ok")
         return { status: r.status, command, note: r.status === "missing" ? "the cleo CLI is not installed here; run it where it is" : r.status === "timeout" ? `cleo did not answer within ${timeoutMs} ms; run it yourself` : `cleo failed (${r.error ?? "unknown"}); run it yourself` };
     try {
         const env = JSON.parse(r.stdout ?? "");
         if (!env.success || !env.data)
             return { status: "error", command, note: "cleo answered without a result; run it yourself" };
-        const tasks = (env.data.tasks?.items ?? []).slice(0, CLEO_TASKS).map((t) => ({ id: String(t.id), title: String(t.title ?? "").slice(0, 160), state: String(t.stateClass ?? t.status ?? ""),
+        let { summary } = env.data;
+        let rows = env.data.tasks?.items;
+        if (legacy) {
+            if (env.data.section !== "resume" || env.data.truncated || !env.data.content)
+                throw new Error();
+            const section = JSON.parse(env.data.content);
+            if (!section.totals || !section.open)
+                throw new Error();
+            summary = { totals: section.totals, open: section.open };
+            rows = (section.projectAnchors?.roots ?? []).flatMap(root => root.task ? [root.task] : []);
+        }
+        if (!Array.isArray(rows))
+            throw new Error();
+        const tasks = rows.slice(0, CLEO_TASKS).map((t) => ({ id: String(t.id), title: String(t.title ?? "").slice(0, 160), state: String(t.stateClass ?? t.status ?? ""),
             claimed_by: t.claim?.agentId ?? null, prs: t.linkedPrs ?? [] }));
-        return { status: "ok", command, summary: env.data.summary, tasks, note: "a bounded projection; cleo resume pages the full board (--cursor)" };
+        return { status: "ok", command: legacy ? command : `cleo ${BOARD_ARGS.join(" ")}`, summary, tasks, note: legacy ? "older CLEO: counts and available project roots only" : "a bounded projection; cleo session board pages the full board (--cursor)" };
     }
     catch {
-        return { status: "error", command, note: "cleo output was not JSON; run it yourself" };
+        return { status: "error", command, note: "cleo did not return a valid board or summary; run it yourself" };
     }
 }
 /** A bounded replay cursor for `mailbox`: from its catch-up checkpoint (or the start) to the current end, never past it. */
@@ -86,7 +118,7 @@ export function leadContext(node, o) {
     if (!box)
         missing.push("the project has no office mailbox on this host");
     if (!note.note)
-        missing.push(`no handoff note for ${o.agent} (${note.reason}); the former lead's handoff lives in CLEO (cleo resume)`);
+        missing.push(`no handoff note for ${o.agent} (${note.reason}); the former lead's handoff lives in CLEO (cleo briefing)`);
     const label = box ? projectLabel(box) : o.project;
     return {
         v: 1, project: o.project, key, generated_at: now.toISOString(), order: [...CONTEXT_ORDER],
@@ -94,8 +126,8 @@ export function leadContext(node, o) {
         identity: { agent: o.agent, host: node.host, is_head: isHead, seat: { state: s.state, epoch: s.epoch, evidence: s.evidence, head: s.head ? { agent: s.head.agent, host: s.head.host, id: s.head.id, authority: s.head.authority, exp: s.head.exp } : null },
             mode: { mode: s.mode.mode, source: s.mode.source, signed: s.mode.authorized, generation: s.mode.gen }, office: box ? { slot: box.slot, label, home: box.home_host } : null },
         // (2) CLEO: the ledger for tasks, claims, PRs and handoff
-        cleo: { resume: { status: "not-run", command: `cleo resume --no-prs --limit ${CLEO_TASKS}`, note: "filled by the caller" },
-            commands: ["cleo resume", "cleo briefing", "cleo focus <taskId>", ...(note.note?.task_refs ?? []).slice(0, 5).map((t) => `cleo focus ${t}`)] },
+        cleo: { resume: { status: "not-run", command: BRIEF_COMMAND, note: "filled by the caller" },
+            commands: [BRIEF_COMMAND, "cleo briefing", "cleo focus <taskId>", ...(note.note?.task_refs ?? []).slice(0, 5).map((t) => `cleo focus ${t}`)] },
         // (3) accepted decisions and docs: sourced CLEO records, fetched on demand
         decisions: { commands: [`cleo memory decision-find --query "${label.replace(/"/g, "")}"`, "cleo docs list", "cleo docs fetch <slug>"], note: "accepted decisions and specs are CLEO records; cite them by id, never from memory" },
         // (4) the latest digest: the project's lead signal and the newest lead-lifecycle digest sent to the owner (metadata)

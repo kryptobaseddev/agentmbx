@@ -1,7 +1,7 @@
 import { type LivenessProbe } from "./lead-seat.ts";
 import type { MbxNode } from "./node.ts";
 export declare const CONTEXT_ORDER: readonly ["identity", "cleo", "decisions", "digest", "threads", "receipts", "handoff"];
-/** cleo resume is run at most this long, and its projection kept to this many tasks. */
+/** The passive CLEO read gets at most this long, and its projection kept to this many tasks. */
 export declare const CLEO_TIMEOUT_MS = 8000;
 export declare const CLEO_TASKS = 10;
 export type CleoRun = (args: string[], o: {
@@ -28,7 +28,7 @@ export interface CleoResume {
     }[];
     note: string;
 }
-/** Bounded projection of `cleo resume --no-prs` (read-only, offline). On any failure: the command to run, never an error. */
+/** Never run cleo resume here: even offline it can end sessions and release claims. */
 export declare function cleoResume(cwd: string, run?: CleoRun | null, timeoutMs?: number): CleoResume;
 /**
  * The rebuild context of `agent` for `project`, MBX parts only (cleo.resume is not-run: fill it with cleoResume outside any

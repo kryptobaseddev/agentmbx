@@ -4,7 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,8 +19,9 @@ import {
   ownerPublicKey, ownerSignCanonical, runAuthHelper,
 } from "../src/owner.ts";
 import { ownerStep } from "../src/setup.ts";
-import { makeLeadGrants } from "../src/lead-grants.ts";
-import { makeLead } from "../src/lead-record.ts";
+import { leadGrantFor, makeLeadGrants } from "../src/lead-grants.ts";
+import { activeLead, makeLead } from "../src/lead-record.ts";
+import { noteProject } from "../src/registry.ts";
 import { GLOBAL_SCOPE, leadModeSummary, makeLeadMode } from "../src/lead-seat.ts";
 
 const tmp = (p = "mbx-owner-") => mkdtempSync(join(tmpdir(), p));
@@ -81,6 +84,91 @@ async function cli(env: Record<string, string>, argv: string[]): Promise<{ code:
   try { process.exitCode = 0; await main(argv); return { code: Number(process.exitCode ?? 0), out, err }; }
   finally { console.log = log; process.stderr.write = write; for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); process.exitCode = 0; }
 }
+
+test("T854: real lead set, grant, context and revoke use a signed project record and a live MCP identity", async (t) => {
+  const base = realpathSync(tmp()), home = join(base, "mbx"), project = mkdtempSync(join(base, "project-"));
+  const fake = fakeHelper(base), bin = fileURLToPath(new URL("../bin/agentmbx.js", import.meta.url));
+  const n = new MbxNode(home, { host: "alpha" }), client = new Client({ name: "claude", version: "test" });
+  t.after(async () => { await client.close(); n.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  await createKeychainOwner(home, fake.path);
+  n.registerAgent("member");
+  noteProject(n.store, "member", project, true);
+  const env = { HOME: base, PATH: base + ":" + process.env.PATH, MBX_HOME: home, MBX_AUTH_HELPER: fake.path,
+    MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1", AGENTMBX_DEV: "1" };
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], cwd: project,
+    env: { ...env, MBX_AGENT: "boss", MBX_CLI: "claude" } }));
+  const me = (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string };
+  assert.equal(me.agent, "boss");
+  const sid = n.store.db.prepare("SELECT session_id FROM sessions WHERE agent=? AND session_key IS NOT NULL").get(me.agent)!.session_id as string;
+  const lead = (args: string[], cancel = false) => {
+    const r = spawnSync(process.execPath, [bin, "lead", ...args, "--project", project], { cwd: project, encoding: "utf8", timeout: 15_000,
+      env: { ...env, ...(cancel ? { FAKE_AUTH_MODE: "cancel" } : {}) } });
+    assert.ifError(r.error);
+    if (cancel) { assert.notEqual(r.status, 0); assert.match(r.stderr, /cancel/i); }
+    else assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const granted = () => leadGrantFor(n, "member", { cwd: project, class: "outward-reversible" }).ok;
+  lead(["set", "boss"]);
+  const first = activeLead(n, project);
+  assert.equal(first?.agent, "boss");
+  assert.equal(granted(), false);
+  lead(["grant", "member"]);
+  assert.equal(granted(), true);
+  assert.equal(leadGrantFor(n, "member", { cwd: project, class: "permissions" }).ok, false);
+  assert.equal(leadGrantFor(n, "member", { cwd: base, class: "outward-reversible" }).ok, false);
+  const context = ["context", "--as", me.agent, "--cli", "claude", "--session", sid, "--json"];
+  const cleo = join(base, "cleo");
+  // Model a live claim: any use of the recovering command would drop it, including on retry.
+  const claim = join(base, "claim");
+  writeFileSync(claim, "incumbent");
+  const content = JSON.stringify({ totals: { all: 1 }, open: { ready: 1 } });
+  writeFileSync(cleo, `#!/bin/sh
+echo "$@" >> "$HOME/commands"
+if [ "$1" = resume ]; then rm -f "$HOME/claim"; exit 1; fi
+if [ "$1" = briefing ]; then
+  echo '${JSON.stringify({ success: true, data: { section: "resume", truncated: false, content } })}'
+elif [ -f "$HOME/legacy" ]; then
+  echo '{"success":false,"error":{"codeName":"E_UNKNOWN_COMMAND"}}'
+  exit 1
+else
+  echo '{"success":true,"data":{"tasks":{"items":[{"id":"T42","title":"fixture","stateClass":"ready"}]}}}'
+fi
+`, { mode: 0o755 });
+  const offline = JSON.parse(lead([...context, "--no-cleo"]));
+  assert.equal(offline.identity.is_head, true);
+  assert.equal(offline.identity.seat.head.id, first!.id);
+  const briefing = "cleo briefing inject --section resume --full";
+  assert.equal(offline.cleo.resume.status, "not-run");
+  assert.equal(offline.cleo.resume.command, briefing);
+  assert.equal(offline.cleo.commands[0], briefing);
+  assert.ok(!offline.cleo.commands.some((cmd: string) => cmd.includes("session board")));
+  assert.equal(existsSync(join(base, "commands")), false);
+  const inspection = JSON.parse(lead(context));
+  assert.equal(inspection.cleo.resume.tasks[0].id, "T42");
+  assert.equal(inspection.cleo.commands[0], inspection.cleo.resume.command);
+  assert.match(inspection.cleo.resume.command, /^cleo session board /);
+  assert.equal(readFileSync(join(base, "commands"), "utf8").trim(), "session board --no-prs --no-mbx --no-git-page --limit 10");
+  writeFileSync(join(base, "legacy"), "1");
+  const fallback = JSON.parse(lead(context));
+  assert.equal(fallback.cleo.resume.status, "ok");
+  assert.equal(fallback.cleo.resume.summary.totals.all, 1);
+  assert.equal(fallback.cleo.resume.command, briefing);
+  assert.equal(fallback.cleo.commands[0], briefing);
+  assert.ok(!fallback.cleo.commands.some((cmd: string) => cmd.includes("session board")));
+  assert.equal(readFileSync(claim, "utf8"), "incumbent");
+  assert.equal(granted(), true);
+  lead(["revoke"], true);
+  assert.equal(granted(), true, "a cancelled signature leaves the record intact");
+  lead(["revoke"]);
+  assert.equal(activeLead(n, project), null);
+  assert.equal(granted(), false);
+  lead(["set", "boss", "--classes", "outward-reversible", "--to", "member"]);
+  assert.notEqual(activeLead(n, project)?.id, first!.id);
+  assert.equal(granted(), true);
+  lead(["revoke"]);
+  assert.equal(granted(), false);
+});
 
 // ---- file backend (unchanged) --------------------------------------------------------------------------------------
 test("file backend: owner.key records backend=file, ownerInfo/ownerPublicKey read it", () => {
