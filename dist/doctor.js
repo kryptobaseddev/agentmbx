@@ -1,6 +1,6 @@
 // `agentmbx doctor`: one checklist that says what works, what doesn't, and the one command that fixes it.
 import { rotationLog } from "./key-rotation.js";
-import { LSOF, procStartEpochMs } from "./proc.js";
+import { LSOF, procStartEpochMs, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.js";
 import { escalatedCount, phantomMailboxes, returnDays } from "./stranded.js";
@@ -41,6 +41,7 @@ import { deadHolderLeases, inspectLeaseProcess } from "./identity-leases.js";
 import { providerLabel, sameLiveProvider } from "./identity-takeover.js";
 import { conversationLoopLabel, detectConversationLoops } from "./loop-detector.js";
 import { opencodeDuplicateLoopChecks } from "./opencode-duplicate-loop.js";
+import { connectorKey } from "./diagnostics.js";
 import { mbxProcessInventory, mcpOrphanCheck, mcpRelayCheck } from "./mcp-lifecycle.js";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.js";
 import { recentMcpStartupErrors } from "./logs.js";
@@ -130,6 +131,28 @@ export function processChecks(home) {
     return [{ id: "process-inventory", level: "info", label: `${inventory.processes.length} agentmbx MCP/watch process(es); read-only` },
         ...inventory.processes.map(p => ({ id: "process", subject: String(p.pid), level: "info",
             label: `${p.kind} pid=${p.pid} ppid=${p.ppid} start=${p.start ?? "unknown"} client=${p.client}${p.clientPid ? ` (pid=${p.clientPid})` : ""} RSS=${p.rssBytes === null ? "unknown" : `${(p.rssBytes / 1024 ** 2).toFixed(1)} MiB`}` }))];
+}
+/** T933: an in-process MCP server is 60-150 MiB; one past this has grown (a leak, or an old build's whole-rollout reads). */
+export const MCP_RSS_WARN_BYTES = 500 * 1024 ** 2;
+const ageText = (ms) => {
+    const m = Math.floor(ms / 60_000), d = Math.floor(m / 1440), h = Math.floor(m / 60) % 24;
+    return d ? `${d}d${h}h` : h ? `${h}h${m % 60}m` : `${m}m`;
+};
+/** T933: warn per MCP process above MCP_RSS_WARN_BYTES with its pid, age and the build it reported (connector:<pid>, same birth only). */
+export function oversizedMcpChecks(node, processes, now = Date.now()) {
+    return processes.filter(p => p.kind === "mcp" && p.alive !== false && (p.rssBytes ?? 0) > MCP_RSS_WARN_BYTES).map((p) => {
+        const born = p.start ? recordedStartEpochMs(p.start) : null;
+        let build = "unknown";
+        try {
+            const r = JSON.parse(node?.store.get(connectorKey(p.pid)) ?? "null");
+            if (r?.pid === p.pid && typeof r.version === "string" && typeof r.start === "string" && p.start && recordedStartMatches(r.start, p.start))
+                build = r.version;
+        }
+        catch { /* an unreadable report leaves the build unknown */ }
+        return { id: "mcp-oversized", subject: String(p.pid), level: "warn",
+            label: `MCP server pid ${p.pid} uses ${(p.rssBytes / 1024 ** 2).toFixed(0)} MiB RSS (over ${MCP_RSS_WARN_BYTES / 1024 ** 2} MiB): age ${born === null ? "unknown" : ageText(now - born)}, build ${build}`,
+            fix: "restart the session that runs it (or let it move onto the daemon relay at an idle point); doctor never signals it" };
+    });
 }
 /** Observational only: doctor must never notify, mark deliveries or consume wake reservations. */
 export function conversationLoopChecks(node, now = Date.now()) {
@@ -1086,6 +1109,11 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
             out.push(await daemonReadiness(node));
         }
+    }
+    {
+        const inv = mbxProcessInventory(mbxHome);
+        if (!inv.unavailable)
+            out.push(...oversizedMcpChecks(node, inv.processes));
     }
     for (const d of detect(ctx)) {
         if (!d.found) {

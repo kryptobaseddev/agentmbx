@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, globSync, lstatSync, openSync, readFileSync, type Stats } from "node:fs";
+import { closeSync, fstatSync, globSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { activityKey, parseActivity } from "./identity-availability.ts";
@@ -6,14 +6,31 @@ import type { IdentityLease, IdentityLeases } from "./identity-leases.ts";
 import type { Store } from "./store.ts";
 
 type Holder = Pick<IdentityLease, "name" | "token" | "holder_pid" | "holder_start" | "session_id"> & { shared: boolean };
+const CHUNK_BYTES = 1 << 20;
 const THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 /** Exact-thread rollout activity for the existing MCP heartbeat; never starts a process. */
 export class CodexActivity {
   private home: string;
   private paths = new Map<string, string>();
-  private turns = new Map<string, { dev: number; ino: number; size: number; mtimeMs: number; open: boolean }>();
+  /** Per thread: the rollout as last observed, the byte offset just past its last complete line, and the turns open there. */
+  private turns = new Map<string, { dev: number; ino: number; size: number; mtimeMs: number; open: boolean; offset: number; started: Set<string> }>();
   constructor(home = process.env.CODEX_HOME || join(homedir(), ".codex")) { this.home = home; }
+
+  /** Apply one rollout line to the open-turn set; a malformed line makes the whole rollout non-evidence. */
+  private static apply(line: string, turns: Set<string>): void {
+    if (!line.trim()) return;
+    const row = JSON.parse(line);
+    if (row?.type !== "event_msg") return;
+    const payload = row.payload;
+    if (payload?.turn_id !== undefined && (typeof payload.turn_id !== "string" || !payload.turn_id)) throw new Error("invalid turn id");
+    const id = payload?.turn_id ?? "";
+    if (payload?.type === "task_started") turns.add(id);
+    else if (["task_complete", "turn_complete", "turn_completed", "turn_end", "turn_aborted"].includes(payload?.type)) {
+      if (id) turns.delete(id);
+      else if (turns.size === 1) turns.clear();
+    }
+  }
 
   private openTurn(thread: string, path: string, stat: Stats): boolean {
     let fd: number | undefined;
@@ -28,25 +45,28 @@ export class CodexActivity {
         return false; // A replaced or rewritten rollout is not continuity evidence for the cached turn.
       }
       if (prior && prior.size === stat.size && prior.mtimeMs === stat.mtimeMs) return prior.open;
-      const turns = new Set<string>();
-      // shortcut: changed rollouts are rescanned; use incremental reads if heartbeat parsing becomes costly.
-      for (const line of readFileSync(fd, "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        const row = JSON.parse(line);
-        if (row?.type !== "event_msg") continue;
-        const payload = row.payload;
-        if (payload?.turn_id !== undefined && (typeof payload.turn_id !== "string" || !payload.turn_id)) throw new Error("invalid turn id");
-        const id = payload?.turn_id ?? "";
-        if (payload?.type === "task_started") turns.add(id);
-        else if (["task_complete", "turn_complete", "turn_completed", "turn_end", "turn_aborted"].includes(payload?.type)) {
-          if (id) turns.delete(id);
-          else if (turns.size === 1) turns.clear();
+      // T933: an append-only rollout is read from where the last heartbeat stopped, in bounded chunks. Reading the whole
+      // file each heartbeat held a string the size of a days-long rollout (hundreds of MB) and grew the server to GBs.
+      const started = new Set(prior?.started ?? []), chunk = Buffer.allocUnsafe(CHUNK_BYTES);
+      let offset = prior?.offset ?? 0, carry: Buffer[] = [];
+      for (let at = offset; at < stat.size;) {
+        const n = readSync(fd, chunk, 0, Math.min(CHUNK_BYTES, stat.size - at), at);
+        if (n <= 0) throw new Error("rollout changed");
+        let from = 0;
+        for (let nl = chunk.indexOf(10, 0); nl !== -1 && nl < n; nl = chunk.indexOf(10, from)) {
+          CodexActivity.apply(Buffer.concat([...carry, chunk.subarray(from, nl)]).toString("utf8"), started);
+          carry = []; from = nl + 1; offset = at + from;
         }
+        if (from < n) carry.push(Buffer.from(chunk.subarray(from, n)));
+        at += n;
       }
+      // A final line without its newline counts now, as a whole-file read would, but is re-read once it is complete.
+      const tail = new Set(started);
+      if (carry.length) CodexActivity.apply(Buffer.concat(carry).toString("utf8"), tail);
+      const open = tail.size > 0;
       const after = fstatSync(fd);
       if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) throw new Error("rollout changed");
-      const open = turns.size > 0;
-      this.turns.set(thread, { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, open });
+      this.turns.set(thread, { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, open, offset, started });
       return open;
     } catch {
       this.turns.delete(thread);
