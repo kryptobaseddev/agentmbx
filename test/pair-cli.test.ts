@@ -1,11 +1,13 @@
 // T849: exercise the public commands in fresh processes against two independent, disposable hosts.
 import assert from "node:assert/strict";
-import { execFile, fork } from "node:child_process";
+import { execFile, fork, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { MbxNode } from "../src/node.ts";
 
 const run = promisify(execFile);
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -19,7 +21,13 @@ async function host(t: TestContext, name: string) {
     child.once("exit", () => resolve());
     child.once("error", () => resolve());
   });
+  let daemon: ChildProcess | undefined;
   t.after(async () => {
+    if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
+      const stopped = once(daemon, "exit");
+      daemon.kill();
+      await stopped;
+    }
     if (child.connected) child.disconnect();
     await exited;
     rmSync(home, { recursive: true, force: true });
@@ -38,8 +46,65 @@ async function host(t: TestContext, name: string) {
     assert.doesNotMatch(stderr, /no AgentMBX daemon answered/);
     return stdout.trim();
   }
-  return { ...endpoint, cli: (...args: string[]) => command(args), discover: (remote: Endpoint) => command(["discover"], remote.dnsPort) };
+  // Reuse the private host's home and loopback address, replacing the pairing
+  // fixture with the actual daemon and its normal retry and receipt ticks.
+  async function startDaemon(crashAfterReceive = false) {
+    if (child.connected) child.disconnect();
+    await exited;
+    assert.match(endpoint.addr, /^127\.0\.0\.1:\d+$/);
+    const d = fork(bin, ["daemon"], {
+      cwd: home, silent: true,
+      env: { ...env, MBX_ADVERTISE: endpoint.addr, MBX_NO_MDNS: "1" },
+      execArgv: crashAfterReceive ? ["--import", new URL("./fixtures/pair-crash.ts", import.meta.url).href] : [],
+    });
+    daemon = d;
+    let log = "";
+    d.stdout!.on("data", chunk => { log += chunk; });
+    d.stderr!.resume();
+    await t.waitFor(() => assert.ok(log.includes(`listening on ${endpoint.addr}`)), { timeout: 15000 });
+    return d;
+  }
+  return { ...endpoint, startDaemon, mail: env.MBX_HOME, cli: (...args: string[]) => command(args), discover: (remote: Endpoint) => command(["discover"], remote.dnsPort) };
 }
+
+test("T850: a direct CLI send survives a receiver crash before the response and settles once", async t => {
+  const a = await host(t, "alpha"), b = await host(t, "beta");
+  await a.startDaemon();
+  const receiver = await b.startDaemon(true);
+  const token = (await a.cli("pair")).split("\n").find(l => l.trim().startsWith(`agentmbx join ${a.addr} `))?.trim().split(" ").at(-1);
+  assert.ok(token);
+  assert.match(await b.cli("join", a.addr, token), /paired with alpha/);
+  const registration = new MbxNode(b.mail);
+  try { registration.registerAgent("worker"); } finally { registration.close(); }
+  const body = "resume the outstanding review";
+  const { id, receipt_token } = JSON.parse(await a.cli("send", "--as", "lead", "--to", "worker@beta",
+    "--kind", "status", "--subject", "checkpoint", "-m", body, "--json"));
+  assert.ok(id && receipt_token);
+  await t.waitFor(() => assert.notEqual(receiver.exitCode, null), { timeout: 20000 });
+  assert.equal(receiver.exitCode, 86, "receiver exited after committing and before responding");
+
+  // No process had the receiving store open across the crash. Verify the first
+  // delivery before retrying, then check the duplicate did not cause rejection.
+  const sender = new MbxNode(a.mail), reader = new MbxNode(b.mail);
+  try {
+    const copies = () => reader.inbox("worker", { all: true }).filter(row => row.id === id);
+    assert.deepEqual(copies().map(row => [row.from_addr, row.body, row.trust]), [["lead@alpha", body, "verified"]]);
+    const pending = () => sender.store.db.prepare("SELECT attempts FROM outbox WHERE msg_id=? AND host='beta'").get(id);
+    await t.waitFor(() => assert.ok(Number(pending()?.attempts) > 0), { timeout: 10000 });
+    await b.startDaemon();
+    await t.waitFor(() => assert.equal(pending(), undefined), { timeout: 30000 });
+    reader.ack(id, "worker", null, "review resumed");
+    const receipt = JSON.parse(await a.cli("receipts", id, "--token", receipt_token, "--wait", "acked", "--wait-ms", "15000", "--json"));
+    assert.equal(receipt.id, id);
+    assert.equal(receipt.recipients.length, 1);
+    const [r] = receipt.recipients;
+    assert.deepEqual([r.address, r.state, r.did, r.attestation?.verified], ["worker@beta", "acked", "review resumed", true]);
+    assert.equal(r.attestation.signer, "host:beta");
+    assert.deepEqual(sender.inbox("lead", { all: true }).filter(row => row.kind === "alert"), []);
+    await t.waitFor(() => assert.equal(reader.store.db.prepare("SELECT 1 FROM receipt_outbox WHERE msg_id=?").get(id), undefined), { timeout: 10000 });
+    assert.deepEqual(copies().map(row => row.state), ["acked"]);
+  } finally { sender.close(); reader.close(); }
+});
 
 test("T849: CLI token join, discovery, address change, removal and manual approval on both hosts", async t => {
   const a = await host(t, "alpha"), b = await host(t, "beta");

@@ -46,10 +46,14 @@ export function surfaces({ discoverTests = true } = {}) {
   for (const m of body.matchAll(/server\.registerResource\("[^"]+", "([^"]+)"/g)) add("mcp-resource", m[1], "src/mcp.ts", testsMatching(new RegExp(esc(m[1]))));
   for (const m of body.matchAll(/server\.registerPrompt\("([a-z_]+)"/g)) add("mcp-prompt", m[1], "src/mcp.ts", testsMatching(new RegExp(`["']${m[1]}["']`)));
 
-  // HTTP: daemon routes (http.ts) and relay routes (relay.ts), each tested if a test names the path.
-  for (const [file, kind] of [["src/http.ts", "daemon-http"], ["src/relay.ts", "relay-http"]])
-    for (const p of uniq([...source[file].matchAll(/pathname (?:===|\.startsWith\()\s*"(\/[^"]+)"/g)].map(m => m[1])).sort())
-      add(kind, p, file, testsMatching(new RegExp(esc(p))));
+  // Count exact dispatch paths, including version aliases sharing one handler.
+  // Outbound calls and prefix checks (e.g. the relay's /v2/ check) are not routes.
+  for (const [file, kind] of [["src/http.ts", "daemon-http"], ["src/relay.ts", "relay-http"]]) {
+    const routes = [...source[file].matchAll(/\burl\.pathname\s*===\s*"(\/[^"]+)"/g)].map(m => m[1]);
+    for (const group of source[file].matchAll(/\[([^\[\]]+)\]\.includes\(\s*url\.pathname\s*\)/g))
+      for (const path of group[1].matchAll(/"(\/[^"]+)"/g)) routes.push(path[1]);
+    for (const p of uniq(routes).sort()) add(kind, p, file, testsMatching(new RegExp(esc(p))));
+  }
 
   // Cloud endpoints this client calls (served by the agentmbx-cloud repo, not this one).
   for (const f of srcFiles) for (const p of uniq([...source[`src/${f}`].matchAll(/"(\/v1\/(?:host|auth)[a-zA-Z0-9/_-]*)"/g)].map(m => m[1])))
