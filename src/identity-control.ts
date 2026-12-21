@@ -82,6 +82,12 @@ const sameBirth = (p: ProcessEvidence, start: string): CallerVerdict =>
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
 /** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
 export function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable = false): CallerProof {
+  // T935: in an MBXRPC1 request, a re-check (no reuseTable) answers only from reads it takes itself.
+  const restore = reuseTable ? null : currentProcView()?.since() ?? null;
+  try { return inspectCaller(target, requesterPid, requesterStart, reuseTable); } finally { restore?.(); }
+}
+
+function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable: boolean): CallerProof {
   const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid]);
   const requester = evidence.get(requesterPid) ?? UNKNOWN_PROCESS, parent = evidence.get(target.parent_pid) ?? UNKNOWN_PROCESS, mcp = evidence.get(target.mcp_pid) ?? UNKNOWN_PROCESS;
   // The ancestry walk must see a requester that may have spawned after any cached process table was taken. T929: a table at

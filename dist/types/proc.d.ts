@@ -72,6 +72,10 @@ export type FreshRead = FreshProc | "gone" | null;
 export declare const procReadSeams: {
     psAsync: (args: string[], timeoutMs: number) => Promise<string>;
 };
+/** T935: on the RPC worker, reads several pids in parallel on the daemon thread while the worker waits; unset elsewhere. */
+export declare const procParallel: {
+    readSync: ((pids: number[], timeoutMs: number) => Map<number, FreshRead>) | null;
+};
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
 export declare function readProcsFresh(pids: Iterable<number>, timeoutMs?: number): Map<number, FreshRead>;
 /** Read `pids` now, in parallel. Nothing is cached: every call reads. */
@@ -86,10 +90,16 @@ export declare class ProcView {
     static readonly VIEW_MAX_AGE_MS = 250;
     readonly asked: Set<number>;
     private readonly seen;
-    private readonly timeoutMs;
-    constructor(timeoutMs?: number);
+    private readonly deadlineAt;
+    /** Reads older than this (performance.now()) never answer: a re-check sets it to its own start (since). */
+    private notBefore;
+    /** deadlineAt (Date.now() ms): each read gets only the time left, at most 1 s; past it a lookup is unknown and reads nothing. */
+    constructor(deadlineAt?: number);
+    private left;
     private keep;
     prefetch(pids: Iterable<number>): Promise<void>;
+    /** Until the returned restore runs, only reads taken from now on answer (a lease re-check reads fresh, never reuses). */
+    since(): () => void;
     lookupMany(pids: Iterable<number>): Map<number, FreshRead>;
     lookup(pid: number): FreshRead;
     /** A process table over this view for an ancestry walk: get/has read on demand. `unknown` turns true once a lookup could not

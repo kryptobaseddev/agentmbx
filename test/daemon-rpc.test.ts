@@ -13,7 +13,7 @@ import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
-import { procReadSeams, procSeams, ProcView } from "../src/proc.ts";
+import { procReadSeams, procSeams, ProcView, withProcView } from "../src/proc.ts";
 
 const enc = (o: unknown) => `MBXRPC1 ${Buffer.from(JSON.stringify(o)).toString("base64")}\n`;
 
@@ -319,4 +319,154 @@ test("a request's process view never keeps an unknown read and reads every pid a
   const table = view.table();
   assert.equal(table.get(process.pid)?.ppid, process.ppid);
   assert.equal(table.unknown, false);
+});
+
+// ---- T935 review: each test below failed before its fix -------------------------------------------------------------------
+type Ans = { id: unknown; ok: boolean; data?: Record<string, unknown>; error?: { code: string; outcome: string } };
+const birthOf = async (pid: number) => (await (await import("../src/proc.ts")).readProcsFreshAsync([pid])).get(pid) as { start: string };
+const psRow = (start: string) => `${process.pid} ${process.ppid} S ${start.slice("ps-utc:".length)}\n`;
+/** An inline RPC host behind its own socket, with an injected peer lookup, and a client that matches answers by id. */
+async function rpcFixture(t: import("node:test").TestContext, lineMax = 1 << 20) {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-rev-")), node = new MbxNode(join(root, "mail"), { host: "alpha" }), sock = join(root, "s.sock");
+  node.registerAgent("peer");
+  const saved = procReadSeams.psAsync, f = { lookups: 0, lookup: async (): Promise<number | null> => process.pid };
+  const host = startRpcHost(node, () => { f.lookups++; return f.lookup(); }, { inline: true });
+  const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); host.serve(c, b, lineMax); } }); });
+  await new Promise<void>((r) => srv.listen(sock, r));
+  t.after(() => { procReadSeams.psAsync = saved; rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const open = () => {
+    const c = connectTo(sock), got = new Map<unknown, Ans>(), waiters: (() => void)[] = []; let buf = "", ended = false;
+    c.on("data", (d) => { buf += d; for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) { const r = JSON.parse(Buffer.from(buf.slice(0, nl), "base64").toString("utf8")) as Ans; got.set(r.id, r); buf = buf.slice(nl + 1); waiters.splice(0).forEach((w) => w()); } });
+    c.on("end", () => { ended = true; waiters.splice(0).forEach((w) => w()); });
+    const wait = async (ok: () => boolean) => { while (!ok() && !ended) await new Promise<void>((r) => waiters.push(r)); };
+    return {
+      c, got,
+      send: (id: unknown, verb = "status", args: Record<string, unknown> = {}, deadline_ms = 3000) => c.write(enc({ v: 1, id, verb, args, deadline_ms })),
+      answer: async (id: unknown) => { await wait(() => got.has(id)); return got.get(id)!; },
+      count: async (n: number) => { await wait(() => got.size >= n); return got.size; },
+      ended: async () => { await wait(() => false); },
+    };
+  };
+  return { node, f, open, saved };
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("review 1: the peer pid binds with its birth when lsof answers, even when the request that asked has timed out", async (t) => {
+  const { f, open, saved } = await rpcFixture(t);
+  const real = (await birthOf(process.pid)).start;
+  let birth = real;
+  procReadSeams.psAsync = async (args, ms) => args.includes(String(process.pid)) && args.includes("-p") ? psRow(birth) : saved(args, ms);
+  f.lookup = () => new Promise((r) => setTimeout(() => r(process.pid), 60));
+  const a = open();
+  a.send(1, "status", {}, 20);
+  assert.equal((await a.answer(1)).error?.code, "E_DEADLINE");
+  await sleep(150); // the lookup finished after the deadline and bound pid + birth
+  birth = "ps-utc:Sun Dec 20 07:00:00 2026"; // the pid now names another process (the fd was passed on, the pid reused)
+  a.send(2);
+  const r = await a.answer(2);
+  assert.deepEqual([r.ok, r.error?.code, r.error?.outcome], [false, "E_RPC_PEER", "none"], "the reused pid never runs as the bound peer");
+  // A birth after the lookup began is a reused pid: nothing binds, and the next request proves again.
+  birth = "ps-utc:Mon Jan 1 00:00:00 2099";
+  f.lookup = async () => process.pid;
+  const b = open(), before = f.lookups;
+  b.send(1);
+  assert.deepEqual([(await b.answer(1)).error?.code], ["E_RPC_PEER"]);
+  birth = real;
+  b.send(2);
+  assert.equal((await b.answer(2)).ok, true);
+  assert.equal(f.lookups, before + 2, "a refused birth left nothing bound");
+});
+
+test("review 2: every mutating verb checks again that the bound pid alone holds the socket", async (t) => {
+  const { node, f, open } = await rpcFixture(t);
+  const a = open(), send = { as: "solo", to: "peer", subject: "s", body: "x" };
+  a.send(1); a.send(2);
+  await a.answer(1); await a.answer(2);
+  assert.equal(f.lookups, 1, "read-only verbs keep the connection's check");
+  a.send(3, "send", { ...send, idempotency_key: "r2-a" });
+  assert.equal((await a.answer(3)).ok, true);
+  assert.equal(f.lookups, 2, "send looked again");
+  f.lookup = async () => null; // the fd is now shared with another process
+  a.send(4, "send", { ...send, idempotency_key: "r2-b" });
+  const r = await a.answer(4);
+  assert.deepEqual([r.ok, r.error?.code, r.error?.outcome], [false, "E_RPC_PEER", "none"]);
+  assert.equal(node.store.get("idem:solo:r2-b"), undefined, "nothing was sent");
+});
+
+test("review 3: a request whose deadline passed during its process read is never dispatched", async (t) => {
+  const { node, open, saved } = await rpcFixture(t);
+  const a = open();
+  a.send(1);
+  assert.equal((await a.answer(1)).ok, true); // binds the peer
+  procReadSeams.psAsync = async (args, ms) => { await sleep(300); return saved(args, ms); };
+  a.send(2, "send", { as: "solo", to: "peer", subject: "s", body: "x", idempotency_key: "r3" }, 200);
+  assert.equal((await a.answer(2)).error?.code, "E_DEADLINE");
+  await sleep(400);
+  assert.equal(node.store.get("idem:solo:r3"), undefined, "nothing was committed after the deadline");
+});
+
+test("review 4: one connection runs at most 16 requests at once and answers them all", async (t) => {
+  const { open } = await rpcFixture(t);
+  let now = 0, max = 0;
+  rpcSeams.afterVerb = async () => { max = Math.max(max, ++now); await sleep(30); now--; };
+  const a = open();
+  for (let i = 0; i < 40; i++) a.send(i, "agents");
+  assert.equal(await a.count(40), 40);
+  assert.ok(max <= 16, `${max} requests ran at once`);
+});
+
+test("review 5: a too-large line still lets the answers already running arrive", async (t) => {
+  const { open } = await rpcFixture(t, 4096);
+  rpcSeams.afterVerb = async (req) => { if (req.id === "slow") await sleep(200); };
+  const a = open();
+  a.send("slow", "agents");
+  a.c.write("MBXRPC1 " + "A".repeat(8192));
+  await a.ended();
+  assert.equal(a.got.get("slow")?.ok, true, "the running answer was written");
+  assert.equal(a.got.get(null)?.error?.code, "E_RPC_TOO_LARGE");
+});
+
+test("review 6 and unknown-retry: a re-check reads its own fresh evidence; unknown stays unknown and a failed read is never reused", async (t) => {
+  const { inspectIdentityControlCaller } = await import("../src/identity-control.ts");
+  const { retryUnknown } = await import("../src/identity-leases.ts");
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-view-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  const saved = procSeams.ps;
+  t.after(() => { procSeams.ps = saved; node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const start = (await birthOf(process.pid)).start;
+  const d = { v: 1 as const, cli: "claude", session_id: "s", lease_session_id: "s", control_key: "k", mcp_pid: process.pid, mcp_start: start,
+    parent_pid: process.pid, parent_start: start, agent: "a", generation: null };
+  let reads = 0, failing = 0;
+  procSeams.ps = (args, o) => { reads++; if (failing > 0) { failing--; throw new Error("ps timed out"); } return saved(args, o); };
+  const view = new ProcView();
+  withProcView(view, () => {
+    assert.equal(inspectIdentityControlCaller(d, process.pid, start, true).state, "valid");
+    const selected = reads;
+    assert.equal(inspectIdentityControlCaller(d, process.pid, start, true).state, "valid");
+    assert.equal(reads, selected, "a selecting proof may reuse the request's read");
+    assert.equal(inspectIdentityControlCaller(d, process.pid, start).state, "valid");
+    assert.ok(reads > selected, "the re-check read again");
+    // A failed read is unknown (never invalid), is not kept, and every retry reads again until one answers.
+    failing = 2;
+    const before = reads, seen: string[] = [];
+    const proof = retryUnknown(node.store, () => { const p = inspectIdentityControlCaller(d, process.pid, start); seen.push(p.state); return p; }, (p) => p.state === "unknown");
+    assert.deepEqual(seen, ["unknown", "unknown", "valid"]);
+    assert.equal(proof.state, "valid");
+    assert.equal(reads - before, 3, "each attempt read: no failed read was reused");
+  });
+});
+
+test("review 7: a persistent MBXRPC1 connection outlives the control socket's 10 s idle limit", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-idle-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  const relay = startMcpRelay(node);
+  t.after(() => { relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  await sleep(100);
+  const c = connectTo(join(root, "mail", "mcp.sock")); let out = "", closed = false;
+  c.on("data", (d) => { out += d; }); c.on("close", () => { closed = true; });
+  c.write(enc({ v: 1, id: 1, verb: "version" }));
+  await sleep(10_500);
+  assert.equal(closed, false, "the idle connection is still open");
+  c.write(enc({ v: 1, id: 2, verb: "version" }));
+  await sleep(200);
+  assert.equal(out.trim().split("\n").length, 2);
+  c.destroy();
 });

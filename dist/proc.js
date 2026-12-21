@@ -257,6 +257,8 @@ function linuxFresh(pid) {
     return p ? (p.dead ? "gone" : { ppid: p.ppid, start: p.start }) : probeGone(pid) ? "gone" : null;
 }
 const validPids = (pids) => [...new Set(pids)].filter(p => Number.isSafeInteger(p) && p > 0);
+/** T935: on the RPC worker, reads several pids in parallel on the daemon thread while the worker waits; unset elsewhere. */
+export const procParallel = { readSync: null };
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
 export function readProcsFresh(pids, timeoutMs = 1000) {
     const out = new Map(), want = validPids(pids);
@@ -265,6 +267,8 @@ export function readProcsFresh(pids, timeoutMs = 1000) {
             out.set(pid, linuxFresh(pid));
         return out;
     }
+    if (procParallel.readSync && want.length > 1 && want.length <= TARGETED_MAX)
+        return procParallel.readSync(want, timeoutMs);
     const run = (group) => {
         processEvidenceSpawns.count += 1;
         let text;
@@ -310,8 +314,12 @@ export class ProcView {
     static VIEW_MAX_AGE_MS = 250;
     asked = new Set();
     seen = new Map();
-    timeoutMs;
-    constructor(timeoutMs = 1000) { this.timeoutMs = timeoutMs; }
+    deadlineAt;
+    /** Reads older than this (performance.now()) never answer: a re-check sets it to its own start (since). */
+    notBefore = -Infinity;
+    /** deadlineAt (Date.now() ms): each read gets only the time left, at most 1 s; past it a lookup is unknown and reads nothing. */
+    constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
+    left() { return Math.min(1000, this.deadlineAt - Date.now()); }
     keep(at, reads) {
         for (const [pid, p] of reads) {
             if (p)
@@ -320,19 +328,29 @@ export class ProcView {
                 this.seen.delete(pid);
         }
     }
-    async prefetch(pids) { const at = performance.now(); this.keep(at, await readProcsFreshAsync(pids, this.timeoutMs)); }
+    async prefetch(pids) {
+        const at = performance.now(), ms = this.left();
+        if (ms >= 1)
+            this.keep(at, await readProcsFreshAsync(pids, ms));
+    }
+    /** Until the returned restore runs, only reads taken from now on answer (a lease re-check reads fresh, never reuses). */
+    since() { const prior = this.notBefore; this.notBefore = performance.now(); return () => { this.notBefore = prior; }; }
     lookupMany(pids) {
         const now = performance.now(), out = new Map(), missing = [];
         for (const pid of validPids(pids)) {
             this.asked.add(pid);
             const s = this.seen.get(pid);
-            if (s && now - s.at <= ProcView.VIEW_MAX_AGE_MS)
+            if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS)
                 out.set(pid, s.p);
             else
                 missing.push(pid);
         }
-        if (missing.length) {
-            const at = performance.now(), reads = readProcsFresh(missing, this.timeoutMs);
+        const ms = this.left();
+        if (missing.length && ms < 1)
+            for (const pid of missing)
+                out.set(pid, null); // past the deadline: unknown, nothing read
+        else if (missing.length) {
+            const at = performance.now(), reads = readProcsFresh(missing, ms);
             this.keep(at, reads);
             for (const [pid, p] of reads)
                 out.set(pid, p);

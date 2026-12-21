@@ -3,10 +3,19 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { runRpcVerb, type PeerBinding, type RpcRequest, type RpcResponse } from "./daemon-rpc.ts";
 import { MbxNode } from "./node.ts";
+import { procParallel, type FreshRead } from "./proc.ts";
 
 const { home, host } = workerData as { home: string; host: string };
 let node: MbxNode | null = null;
-parentPort!.on("message", (m: { seq: number; req: RpcRequest; pid: number; deadlineAt: number; flag: SharedArrayBuffer; peer: PeerBinding }) => {
+// T935: a re-check of several pids reads them in parallel on the daemon thread (one ps -p each) while this thread waits. A read
+// that has not answered within its timeout is unknown for every pid, never retried from here.
+procParallel.readSync = (pids, ms) => {
+  const sab = new SharedArrayBuffer(8 + 16384), head = new Int32Array(sab, 0, 2);
+  parentPort!.postMessage({ ps: { pids, ms, sab } });
+  if (Atomics.wait(head, 0, 0, ms + 50) === "timed-out" || Atomics.load(head, 0) !== 1) return new Map(pids.map((p): [number, FreshRead] => [p, null]));
+  return new Map(JSON.parse(Buffer.from(new Uint8Array(sab, 8, head[1])).toString("utf8")) as [number, FreshRead][]);
+};
+parentPort!.on("message", (m: { seq: number; req: RpcRequest; pid: number; deadlineAt: number; flag: SharedArrayBuffer; peer?: PeerBinding }) => {
   void (async () => {
     const flag = new Int32Array(m.flag);
     if (Date.now() >= m.deadlineAt - 20 || Atomics.compareExchange(flag, 0, 0, 1) !== 0) return; // the daemon answers E_BUSY for it
