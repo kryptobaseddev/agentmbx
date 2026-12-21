@@ -73,7 +73,7 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
     // taken, so it bypasses the shared short cache; the three-pid evidence above stays batched and cached.
     const freshTable = procTable(0);
     // A table without the requester (ps failed, or it predates the requester) cannot answer; one with it can, either way.
-    let current = requesterPid, ancestry = freshTable.has(requesterPid) ? "invalid" : "unknown";
+    let current = requesterPid, ancestry = requesterPid === target.parent_pid ? "valid" : freshTable.has(requesterPid) ? "invalid" : "unknown";
     for (let depth = 0; depth < 64; depth++) {
         const next = freshTable.get(current)?.ppid;
         if (!next || next === current)

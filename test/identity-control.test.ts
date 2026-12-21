@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
-import { consumeIdentityControl, identityControlReceipt, identityGeneration, identityRequestKey, publishIdentityControl, submitIdentityControl, type IdentityControlDescriptor } from "../src/identity-control.ts";
+import { consumeIdentityControl, identityControlReceipt, identityGeneration, identityRequestKey, inspectIdentityControlCaller, publishIdentityControl, submitIdentityControl, type IdentityControlDescriptor } from "../src/identity-control.ts";
 import { inspectLeaseProcess } from "../src/identity-leases.ts";
 
 const command = (home: string, ...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "identity", ...args, "--json"], {
@@ -98,8 +98,19 @@ test("control requests reject changed generations and roll back failed operation
   assert.match(consumeIdentityControl(node.store, expired, changed, { at: performance.now(), valid: true }, () => invoked++, () => {})!.error!, /expired/);
   const staleProof = submitIdentityControl(node.store, changed, "release");
   assert.match(consumeIdentityControl(node.store, staleProof, changed, { at: performance.now() - 6000, valid: true }, () => invoked++, () => {})!.error!, /stale/);
-  const unrelated = { ...changed, parent_pid: process.pid, parent_start: inspectLeaseProcess(process.pid).start! };
+  const unrelatedChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]); t.after(() => unrelatedChild.kill());
+  const unrelated = { ...changed, parent_pid: unrelatedChild.pid!, parent_start: inspectLeaseProcess(unrelatedChild.pid!).start! };
   publishIdentityControl(node.store, unrelated);
   assert.throws(() => submitIdentityControl(node.store, unrelated, "release"), /ancestry/);
   assert.equal(invoked, 0);
+});
+
+
+test("the requester itself can be the descriptor's provider parent", () => {
+  const start = inspectLeaseProcess(process.pid).start!;
+  const descriptor: IdentityControlDescriptor = {
+    v: 1, cli: "claude", session_id: "test", lease_session_id: "test", control_key: "test-key", agent: "reader", generation: null,
+    mcp_pid: process.pid, mcp_start: start, parent_pid: process.pid, parent_start: start,
+  };
+  assert.equal(inspectIdentityControlCaller(descriptor, process.pid, start).state, "valid");
 });
