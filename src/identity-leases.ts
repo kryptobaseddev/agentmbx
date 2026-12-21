@@ -91,7 +91,13 @@ const settled = (value: ProcessEvidence) => value.alive === false || (value.aliv
 
 /** T954: a cold lookup of at most this many pids reads each with its own `ps -p` instead of the full table. */
 const TARGETED_EVIDENCE_MAX = 2;
-const PS_TARGETED_TIMEOUT_MS = 1_000;
+/** One inspection's ps reads (targeted, the table fallback, a table re-read) share this budget, as the one table read did. */
+const PS_INSPECT_BUDGET_MS = 1_000;
+/**
+ * T954: targeted rows of pids whose liveness probe is unknown (EPERM: a process we may not signal). Their answer is never
+ * settled, so the evidence cache does not keep it; the row answers their start for the cache window, as a fresh table did.
+ */
+const unsignalledRows = new Map<number, { at: number; start: string }>();
 
 let selfEvidenceCache: ProcessEvidence | null = null;
 /** Own pid is alive by definition; its birth time is computed once per process, never per call. */
@@ -111,7 +117,9 @@ let parentEvidenceCache: { pid: number; value: ProcessEvidence } | null = null;
  * (T332; never `ps -p <list>`, which takes 0.3-0.7 s on macOS). Liveness is probed now; start times come from the table.
  * `at` is when that inventory was read: a table shared from earlier in the pass is as old as its read, not as this call.
  * T954: with no fresh table, one or two pids are read with one `ps -p <pid>` each (about 2.5 ms, against about 30 ms for the
- * table); a pid that read answers unknown falls back to the table. A fresh table still answers without a spawn.
+ * table); a pid that read answers unknown falls back to the table. A fresh table still answers without a spawn. Every read of
+ * one inspection shares PS_INSPECT_BUDGET_MS: once it is spent, the pids left are probed only (start unknown), never read.
+ * `at` is the oldest read any answer came from.
  */
 function psInspectBatch(requestedPids: number[]): { at: number; found: Map<number, ProcessEvidence> } {
   const found = new Map<number, ProcessEvidence>(), requested = performance.now();
@@ -128,29 +136,40 @@ function psInspectBatch(requestedPids: number[]): { at: number; found: Map<numbe
     }
     return { at: requested, found };
   }
-  let pids = requestedPids;
+  // Whole ms: execFile rejects a fractional timeout.
+  const deadline = requested + PS_INSPECT_BUDGET_MS, left = () => Math.floor(deadline - performance.now());
+  let pids = requestedPids, at = requested;
   if (pids.length <= TARGETED_EVIDENCE_MAX && !warmPsEvidenceTable()) {
-    const reads = readProcsFresh(pids, PS_TARGETED_TIMEOUT_MS);
     pids = [];
     for (const pid of requestedPids) {
-      const r = reads.get(pid) ?? null;
-      if (r === null) pids.push(pid); // unknown read: the table answers below
-      else found.set(pid, r === "gone" ? { alive: false, start: null } : { alive: probe(pid), start: r.start });
+      const kept = unsignalledRows.get(pid);
+      if (kept && performance.now() - kept.at <= EVIDENCE_CACHE_MS) {
+        found.set(pid, { alive: probe(pid), start: kept.start });
+        at = Math.min(at, kept.at);
+        continue;
+      }
+      const readAt = performance.now(), ms = left();
+      const r = ms >= 1 ? readProcsFresh([pid], ms).get(pid) ?? null : null;
+      if (r === null) { pids.push(pid); continue; } // unknown read: the table answers below, within the budget
+      if (r === "gone") { found.set(pid, { alive: false, start: null }); continue; }
+      const alive = probe(pid);
+      found.set(pid, { alive, start: r.start });
+      if (alive === null) unsignalledRows.set(pid, { at: readAt, start: r.start });
     }
-    if (!pids.length) return { at: requested, found };
+    if (!pids.length) return { at, found };
   }
-  let read = psEvidenceTable();
+  let read = left() >= 1 ? psEvidenceTable(undefined, left()) : null;
   // A table shared from earlier in this pass predates a process that is alive but absent from it: read once more.
-  if (read && read.at < requested && pids.some(pid => !read!.table.has(pid) && probe(pid) !== false)) read = psEvidenceTable(0) ?? read;
+  if (read && read.at < requested && left() >= 1 && pids.some(pid => !read!.table.has(pid) && probe(pid) !== false)) read = psEvidenceTable(0, left()) ?? read;
   for (const pid of pids) {
     const row = read?.table.get(pid);
-    // No table (ps failed or timed out): probed liveness only, start stays unknown.
+    // No table (ps failed, timed out or the budget is spent): probed liveness only, start stays unknown.
     found.set(pid, row?.zombie ? { alive: false, start: null } : { alive: probe(pid), start: row?.start ?? null });
   }
-  return { at: Math.min(read?.at ?? requested, requested), found };
+  return { at: Math.min(read?.at ?? at, at), found };
 }
 
-/** Batched, cached process evidence for other pids: one inventory read per cache-miss set, never one per pid. */
+/** Batched, cached process evidence for other pids: one inventory read per cache-miss set (T954: or one `ps -p` per pid for one or two). */
 export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEvidence> {
   // T935: inside an MBXRPC1 request, the request's own fresh read answers, never this process's shared cache.
   const view = currentProcView();
@@ -177,10 +196,11 @@ export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEviden
     }
   }
   for (const [pid, cached] of evidenceCache) if (now - cached.at > EVIDENCE_CACHE_STALE_MS) evidenceCache.delete(pid);
+  for (const [pid, kept] of unsignalledRows) if (now - kept.at > EVIDENCE_CACHE_STALE_MS) unsignalledRows.delete(pid);
   return out;
 }
 
-export const _resetEvidenceCacheForTests = () => { evidenceCache.clear(); selfEvidenceCache = null; parentEvidenceCache = null; _resetPsEvidenceCache(); };
+export const _resetEvidenceCacheForTests = () => { evidenceCache.clear(); unsignalledRows.clear(); selfEvidenceCache = null; parentEvidenceCache = null; _resetPsEvidenceCache(); };
 
 // ---- T507: sweep rows of processes that died before running their cleanup ---------------------
 

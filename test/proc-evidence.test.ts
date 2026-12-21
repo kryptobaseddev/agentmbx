@@ -33,10 +33,10 @@ const serve = (rows: Row[]) => (args: string[]) => {
 const timedOut = () => Object.assign(new Error("spawnSync ps ETIMEDOUT"), { code: "ETIMEDOUT" });
 
 /** Swap in a fake BSD ps; every call is recorded. The handler may throw to model a timeout. */
-function fakePs(t: TestContext, handler: (args: string[]) => string) {
+function fakePs(t: TestContext, handler: (args: string[], timeout: number) => string) {
   const saved = { platform: procSeams.platform, ps: procSeams.ps }, calls: string[][] = [];
   procSeams.platform = "darwin";
-  procSeams.ps = (args) => { calls.push(args); return handler(args); };
+  procSeams.ps = (args, options) => { calls.push(args); return handler(args, options.timeout ?? Infinity); };
   _resetEvidenceCacheForTests(); _resetProcCache();
   t.after(() => { Object.assign(procSeams, saved); _resetEvidenceCacheForTests(); _resetProcCache(); });
   return { calls, evidenceReads: () => calls.filter(a => a.join(" ") === `-A -o ${EVIDENCE}`).length, targetedReads: () => calls.filter(a => a.includes("-p")).length };
@@ -161,16 +161,18 @@ test("a slow ps timeout does not poison the 250/500 ms retries of a held operati
   const n = node(t), holder = child(t);
   const rows: Row[] = [{ pid: process.pid, utc: "Sat Oct  3 08:00:00 2026" }, { pid: holder, utc: "Sat Oct  3 08:01:00 2026" }];
   let failures = 0;
-  const ps = fakePs(t, args => {
+  const ps = fakePs(t, (args, timeout) => {
     if (targetedPid(args) === null && args[2] !== EVIDENCE) return tableOut(rows);
-    // T954: the holder's targeted read runs 600 ms, then times out; its table fallback then fails at once.
-    if (failures-- > 0) { if (targetedPid(args) !== null) sleepSync(600); throw timedOut(); }
+    // A slow-ps episode: every evidence read (targeted or table) runs 600 ms or until its timeout, then times out.
+    if (failures-- > 0) { sleepSync(Math.min(600, timeout)); throw timedOut(); }
     return serve(rows)(args);
   });
   const leases = new IdentityLeases(n.store);
   const claimed = leases.claim("holder", { pid: holder, start: "ps-utc:Sat Oct 3 08:01:00 2026", keyFp: "aaaa-bbbb-cccc-dddd", cli: "kimi", sessionId: "s1" });
   _resetEvidenceCacheForTests();
-  failures = 2; // the next ps runs 600 ms, then times out (under load, the old ps -p hit its 1 s timeout), and so does the table
+  // The next ps runs 600 ms, then times out (under load, the old ps -p hit its 1 s timeout), and so does its table fallback. T954:
+  // the two share one 1 s budget, so the fallback gets the 400 ms left and the inspection costs what one slow read did.
+  failures = 2;
   const reads = ps.calls.length, began = performance.now();
   assert.equal(withProcSnapshot(() => leases.withHeld("holder", claimed.token, () => 42)), 42);
   const elapsed = performance.now() - began;
@@ -236,4 +238,54 @@ test("T954: a cold lookup of one or two pids reads ps -p per pid; an unknown rea
   inspectLeaseProcesses([a, b, c]); // three pids: one table
   assert.equal(inspectLeaseProcesses([d]).get(d)?.start, start(d), "a fresh table answers a cold pid");
   assert.deepEqual(seen(), [`-A -o ${EVIDENCE}`], "no ps -p while the table is fresh");
+});
+
+test("T954: a two-pid mix answers the read that succeeded and sends only the failed pid to the table", t => {
+  const a = child(t), b = child(t);
+  const rows: Row[] = [{ pid: a, utc: "Sat Oct  3 08:01:00 2026" }, { pid: b, utc: "Sat Oct  3 08:02:00 2026" }];
+  const ps = fakePs(t, args => { if (targetedPid(args) === b) throw timedOut(); return serve(rows)(args); });
+  const got = inspectLeaseProcesses([a, b]);
+  assert.deepEqual(got.get(a), { alive: true, start: "ps-utc:Sat Oct 3 08:01:00 2026" });
+  assert.deepEqual(got.get(b), { alive: true, start: "ps-utc:Sat Oct 3 08:02:00 2026" }, "the table answers b");
+  assert.deepEqual(ps.calls.map(args => targetedPid(args) ?? args.join(" ")), [a, b, `-A -o ${EVIDENCE}`]);
+});
+
+test("T954: an inspection's answers are stamped with the oldest read any of them came from (Math.min)", { skip: process.getuid?.() === 0 ? "root may signal every pid" : false }, t => {
+  const x = child(t);
+  const rows: Row[] = [{ pid: 1, utc: "Sat Oct  3 07:00:00 2026" }, { pid: x, utc: "Sat Oct  3 08:01:00 2026" }];
+  const ps = fakePs(t, serve(rows));
+  inspectLeaseProcesses([1]); // T0: pid 1 (EPERM) keeps its targeted row
+  sleepSync(600);
+  // T0 + 600: pid 1 answers from the T0 row and x reads now; the pair is stamped T0, the older read.
+  assert.equal(inspectLeaseProcesses([1, x]).get(x)?.start, "ps-utc:Sat Oct 3 08:01:00 2026");
+  assert.deepEqual(ps.calls.map(targetedPid), [1, x]);
+  sleepSync(500);
+  // T0 + 1100: stamped with its own read, x would still be cached for 500 ms; stamped T0, it has expired.
+  inspectLeaseProcesses([x]);
+  assert.deepEqual(ps.calls.map(targetedPid), [1, x, x], "x expired with the oldest read of its inspection");
+});
+
+test("T954: a dead pid whose targeted read timed out is dead only by ESRCH", t => {
+  const gone = spawn("true");
+  return new Promise<void>(resolve => gone.on("exit", () => setTimeout(resolve, 50))).then(() => {
+    const ps = fakePs(t, (args, timeout) => { sleepSync(Math.min(600, timeout)); throw timedOut(); });
+    const began = performance.now();
+    assert.deepEqual(inspectLeaseProcesses([gone.pid!]).get(gone.pid!), { alive: false, start: null }, "ESRCH proves it gone");
+    assert.ok(performance.now() - began < 1_100, "the targeted read and the table share one budget");
+    assert.deepEqual(ps.calls.map(args => targetedPid(args) ?? args.join(" ")), [gone.pid!, `-A -o ${EVIDENCE}`]);
+    // A live pid whose reads all time out is unknown, never dead.
+    const live = child(t);
+    assert.deepEqual(inspectLeaseProcesses([live]).get(live), { alive: true, start: null });
+  });
+});
+
+test("T954: a pid we may not signal answers its start from a fresh targeted row, without another ps", { skip: process.getuid?.() === 0 ? "root may signal every pid" : false }, t => {
+  const rows: Row[] = [{ pid: 1, utc: "Sat Oct  3 07:00:00 2026" }];
+  const ps = fakePs(t, serve(rows));
+  assert.deepEqual(inspectLeaseProcesses([1]).get(1), { alive: null, start: "ps-utc:Sat Oct 3 07:00:00 2026" }, "EPERM: unknown liveness");
+  assert.deepEqual(inspectLeaseProcesses([1]).get(1), { alive: null, start: "ps-utc:Sat Oct 3 07:00:00 2026" });
+  assert.equal(ps.calls.length, 1, "the row answers within the cache window");
+  sleepSync(1_050);
+  inspectLeaseProcesses([1]);
+  assert.equal(ps.calls.length, 2, "and expires with it");
 });

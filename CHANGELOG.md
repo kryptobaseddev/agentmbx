@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Relay wake under 10 ms p50 (T954).** A cold lease-evidence lookup of one or two pids reads one `ps -p <pid>` each (about 2.5 ms) instead of the full process table (about 30 ms), falling back to the table on an unknown read. All of one inspection's reads share one 1 s budget. Send-to-wake through the relay shim: 36.1/60.2 -> 9.7/25.0 ms p50/p95.
+
 ## 0.5.99
 
 Wake on commit, a 6x faster caller proof for MBXRPC1, an explicit resync after a long absence, and fixes for co-used leases, sender delivery windows and passive lead reads. Measured with `bench/integration.ts` (T942, see `bench/RESULTS.md`).

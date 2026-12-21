@@ -163,18 +163,18 @@ let psEvidence: { at: number; table: Map<number, PsEvidence> } | null = null;
 
 /**
  * Every process's lease evidence from one `ps -A` (T332). On macOS `ps -p <a,b,…>` costs 0.3-0.7 s (it hit the 1 s
- * timeout under load), while the full table costs about 30 ms; filtering in process keeps one read per pass, never one per
- * pid. Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
+ * timeout under load), while the full table costs about 30 ms; filtering in process answers any number of pids from one read
+ * (T954: a cold lookup of one or two pids reads one `ps -p <pid>` each instead, in identity-leases.ts). Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
  * Returns null when ps fails or times out; that failure is not cached, so the next call reads again.
  */
-export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS): { at: number; table: Map<number, PsEvidence> } | null {
+export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS): { at: number; table: Map<number, PsEvidence> } | null {
   if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs) return psEvidence;
   const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
   processEvidenceSpawns.count += 1;
   let out: string;
   try {
     out = procSeams.ps(["-A", "-o", "pid=,stat=,lstart="], {
-      timeout: PS_EVIDENCE_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"],
+      timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"],
       env: { ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" },
     });
   } catch { return null; }
