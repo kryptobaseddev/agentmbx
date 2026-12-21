@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.99
+
+Wake on commit, a 6x faster caller proof for MBXRPC1, an explicit resync after a long absence, and fixes for co-used leases, sender delivery windows and passive lead reads. Measured with `bench/integration.ts` (T942, see `bench/RESULTS.md`).
+
+- **MBXRPC1 proves a new connection's caller from the kernel on macOS (T950).** A new connection takes about 8 ms p50, down from 52 ms. The daemon reads the peer pid with `LOCAL_PEERPID` and uses it only if the kernel shows that pid holding the peer socket now and the pid was born before the check; otherwise it falls back to lsof. The socket is paused during the lookup and restored to non-blocking on every exit. Linux is unchanged.
+- **Catch-up after a long absence answers an explicit `RESYNC_REQUIRED` (T943).** An identity or project catch-up checkpoint last advanced 21 days ago or more (`RESYNC_HORIZON_DAYS`, exported for cleo sync) refuses fetch and commit with a typed error instead of paging what is left. A fully caught-up mailbox is exempt. `restart: "now"` reports the skipped positions and the open mail; unread mail stays in the inbox.
+- **A relayed sibling keeps working when its co-used holder re-execs (T941).** A Claude session with two AgentMBX servers (plugin and Orca) no longer fails with "no longer holds the lease" after the in-process holder upgrades in place. Diagnostics name the holder pid whose build is stale, and `mbx_whoami` reports `connector_pid`.
+- **`mbx_delivery` shows your newest sends (T940).** It showed the first 100 forever on long-lived mailboxes; it now shows the latest window (optional `limit` 1-100). `mbx_sent` keeps the full history.
+- **Read views are covered by CLI tests (T863)**, and the whole-integration benchmark lives in `bench/` (T942).
 
 - **Current tasks in long threads (T951).** Inbox, watch and wake notices show up to three validated task IDs
   from each message's metadata. The handoff and lead context use the newest unacknowledged message per thread.
