@@ -33,3 +33,24 @@ export interface HandoverNote {
 export declare function writeHandoverNote(home: string, note: HandoverNote): void;
 export declare function clearHandoverNote(home: string, pid: number): void;
 export declare function readHandoverNote(home: string, pid: number): HandoverNote | null;
+/**
+ * The session keys a relay handover carries to its successor (same pid, same process birth), so the daemon-hosted server
+ * re-binds with the same key: its claim of the lease it already holds is then the idempotent same-holder claim, and the
+ * lease row (token, claimed_at, key fingerprint, session) is left exactly as it was. Never put in the environment, which
+ * the shim forwards and `ps` shows; a 0600 file read once and removed by the next server of that pid.
+ */
+type KeyPair = {
+    publicKey: string;
+    privateKey: string;
+};
+export interface CarriedKeys {
+    pid: number;
+    start: string;
+    base: KeyPair;
+    sessions: Record<string, KeyPair>;
+}
+export declare function carryKeys(home: string, keys: CarriedKeys): void;
+export declare function dropCarriedKeys(home: string, pid: number): void;
+/** The keys a handover left for this pid and birth, removed as they are read; null when there are none or they are not ours. */
+export declare function takeCarriedKeys(home: string, pid: number, start: string | null): Omit<CarriedKeys, "pid" | "start"> | null;
+export {};

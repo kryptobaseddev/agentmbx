@@ -99,3 +99,32 @@ export function readHandoverNote(home, pid) {
         return null;
     }
 }
+const keysPath = (home, pid) => join(noteDir(home), `${pid}.keys.json`);
+const isKey = (k) => !!k && typeof k === "object" && typeof k.publicKey === "string"
+    && typeof k.privateKey === "string" && k.publicKey.length < 200 && k.privateKey.length < 200;
+export function carryKeys(home, keys) {
+    mkdirSync(noteDir(home), { recursive: true, mode: 0o700 });
+    const tmp = `${keysPath(home, keys.pid)}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(keys), { mode: 0o600 });
+    renameSync(tmp, keysPath(home, keys.pid));
+}
+export function dropCarriedKeys(home, pid) { try {
+    unlinkSync(keysPath(home, pid));
+}
+catch { /* absent */ } }
+/** The keys a handover left for this pid and birth, removed as they are read; null when there are none or they are not ours. */
+export function takeCarriedKeys(home, pid, start) {
+    let raw;
+    try {
+        raw = JSON.parse(readFileSync(keysPath(home, pid), "utf8"));
+    }
+    catch {
+        return null;
+    }
+    dropCarriedKeys(home, pid);
+    const k = raw;
+    if (!start || k.pid !== pid || k.start !== start || !isKey(k.base) || !k.sessions || typeof k.sessions !== "object")
+        return null;
+    const sessions = Object.fromEntries(Object.entries(k.sessions).filter((e) => isKey(e[1])));
+    return { base: k.base, sessions };
+}

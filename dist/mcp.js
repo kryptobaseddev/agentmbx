@@ -49,7 +49,7 @@ import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout } from "./store.js";
 import { markMcpStarting } from "./mcp-startup.js";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.js";
-import { clearHandoverNote, HANDOVER_AT_ENV, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
+import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.js";
 import { CONTEXT_ORDER } from "./lead-context.js";
 import { isSlotName } from "./project-slot.js";
@@ -277,7 +277,7 @@ function handOverToFreshProcess(pauseStdin, parentAgent, providerPid, detached, 
  * the daemon-hosted server resumes the identity, provider and detached names. `idle` is checked again once the input is
  * paused and the last reply flushed: anything that arrived meanwhile aborts and this server keeps serving unchanged.
  */
-function handOverToRelay(launcher, idle, input, parentAgent, providerPid, detached, retired, onAbort) {
+function handOverToRelay(launcher, idle, input, parentAgent, providerPid, detached, retired, failed, onAbort) {
     let env;
     try {
         env = Object.fromEntries(Object.entries({ ...reexecEnv(parentAgent, providerPid, detached, Number(process.env.MBX_MCP_ORIGINAL_PID) || process.pid),
@@ -305,6 +305,10 @@ function handOverToRelay(launcher, idle, input, parentAgent, providerPid, detach
         }
         catch (e) {
             process.stderr.write(`[mbx] exec of the relay shim failed after retirement; closing the transport: ${e.message}\n`);
+            try {
+                failed();
+            }
+            catch { /* shutting down regardless */ }
         }
         lifecycle?.shutdown(1); // as handOverToFreshProcess: never leave a half-retired server
     }));
@@ -807,7 +811,9 @@ async function configureMcp(server, node, startupClosed, p) {
     const holderStart = () => holderStartCache ??= inspectLeaseProcess(p.pid).start ?? null;
     // One MCP process serving many conversations: the Codex/OpenCode transports and hosted Kimi (desktop app, kimi web).
     const hosted = env.cli === "kimi" && kimiMultiHost(env.ppid);
-    const base = { agent: "", sessionId: env.sessionId, key: generateKeyPair(), parent: null };
+    // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
+    const carried = !p.env[REEXEC_ENV] || !p.env[HANDOVER_AT_ENV] ? null : takeCarriedKeys(node.home, p.pid, holderStart());
+    const base = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
     if (detached?.base?.released) {
         base.agent = detached.base.agent ?? "";
         base.released = true;
@@ -1491,7 +1497,7 @@ async function configureMcp(server, node, startupClosed, p) {
         if (!state) {
             const priorRelease = detached?.sessions.find(s => s.sessionId === sid);
             if (priorRelease) {
-                state = { agent: priorRelease.agent, sessionId: sid, key: generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
+                state = { agent: priorRelease.agent, sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
                 prepareState(state, undefined, () => publishControl(state));
                 restoreSessionTaint(state);
                 states.set(sid, state);
@@ -1499,7 +1505,7 @@ async function configureMcp(server, node, startupClosed, p) {
             }
             // A service process and transport serve many sessions: each resumes only its own remembered identity, never the
             // transport's or another thread's. Metadata grants no authority; the lease does.
-            state = { agent: "", sessionId: sid, key: generateKeyPair(), parent: null, ...(rootSid ? { rootSessionId: rootSid } : {}) };
+            state = { agent: "", sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, ...(rootSid ? { rootSessionId: rootSid } : {}) };
             const remembered = node.store.get(`name:${env.cli}:${sid}`) ?? (rootSid ? rememberedName(state) : null);
             const s = state;
             if (remembered && !legacyConflicts.has(remembered) && !node.store.get(`identity-conflict:${remembered}`))
@@ -2833,7 +2839,19 @@ async function configureMcp(server, node, startupClosed, p) {
                 }
                 handedOver = true;
                 clearHandoverNote(node.home, p.pid);
-                handOverToRelay(plan.launcher, idle, p.input, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire, () => { handedOver = false; busy = false; });
+                // Unlike a build reload, nothing is released or unbound: the same process keeps its leases, bindings and controls,
+                // and the daemon-hosted server re-binds them with the carried keys (an idempotent claim, a co-user adopting again).
+                const detach = () => {
+                    const start = holderStart();
+                    if (start)
+                        carryKeys(node.home, { pid: p.pid, start, base: base.key, sessions: Object.fromEntries([...states].map(([sid, s]) => [sid, s.key])) });
+                    closed = true;
+                    for (const timer of timers)
+                        clearInterval(timer);
+                    process.off("exit", retire);
+                };
+                const failed = () => { dropCarriedKeys(node.home, p.pid); closed = false; retire(); };
+                handOverToRelay(plan.launcher, idle, p.input, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, detach, failed, () => { handedOver = false; busy = false; });
             });
         }
         timers.push(setInterval(consider, every).unref());
