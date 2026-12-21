@@ -283,7 +283,7 @@ export function withBusyRetry(fn, o = {}) {
     for (let attempt = 1, ceiling = base;; attempt++, ceiling = Math.min(max, ceiling * 2)) {
         const left = deadline - (now() - started);
         if (o.store)
-            o.store.setBusyTimeout(Math.max(1, Math.min(normal, left)));
+            o.store.setBusyTimeout(Math.max(1, Math.min(normal, o.sliceMs ?? normal, left)));
         try {
             return fn(Math.max(1, left));
         }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.97
+
+- **A daemon RPC `send` against a busy store answers `E_BUSY` before its deadline on slow hosts (T938).** SQLite times
+  its lock wait by the sleeps it asks for, not the clock, so on a loaded machine the wait ran past the caller's deadline
+  and the answer was `E_DEADLINE` with outcome `unknown`. Under a caller's deadline each SQLite wait now lasts at most
+  50 ms and is retried on the clock, so the busy answer (`E_BUSY`, outcome `none`) arrives in time.
+
 ## 0.5.96
 
 - **New-mail notices reach Claude sessions without a "Held message" prompt (T937).** Claude Code 2.1.224 and later
