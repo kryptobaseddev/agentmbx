@@ -87,27 +87,22 @@ function uncaptured(store, mailbox, position) {
         pruned: Number(store.db.prepare("SELECT COUNT(*) n FROM mailbox_pruned WHERE mailbox=? AND seq>?").get(mailbox, position).n) };
 }
 /**
- * T943: a consumer away at or beyond RESYNC_HORIZON_MS refuses to page or commit with a typed RESYNC_REQUIRED, so a
- * long absence is never paged over silently. Away is measured from when the checkpoint stopped covering the mailbox:
- * the later of its last advance and the arrival of the first mail after it. A caught-up checkpoint (nothing after it)
- * is never away, however long the mailbox was quiet. Recovery is explicit: restart "now" reports what it passes over
- * and the open mail, then starts a fresh cursor at the end; restart "all" replays from the beginning.
+ * T943: a checkpoint last advanced at or beyond RESYNC_HORIZON_MS ago, with anything after it, refuses to page or
+ * commit with a typed RESYNC_REQUIRED, so a long absence is never paged over silently. Away counts from the last
+ * advance, never from a local arrival time: a host back from a partition inserts late mail with a fresh received_at,
+ * and mail the relay dropped meanwhile never arrives. A caught-up checkpoint (nothing after it) is never refused,
+ * however long the mailbox was quiet; quiet-then-new mail is refused too, conservatively. Recovery is explicit:
+ * restart "now" reports what it passes over and the open mail, then starts a fresh cursor at the end; restart "all"
+ * replays from the beginning.
  */
 export function assertCatchupFresh(store, mailbox, record, now = Date.now()) {
-    if (now - record.updated_at < RESYNC_HORIZON_MS)
+    const away = now - record.updated_at;
+    if (away < RESYNC_HORIZON_MS)
         return;
     const left = uncaptured(store, mailbox, record.position);
     if (!left.visible && !left.pruned)
         return;
-    // A pruned-only gap has no arrival time here: it counts from the last advance (fails closed).
-    const first = store.db.prepare(`SELECT m.received_at at FROM mailbox_visibility v JOIN messages m ON m.id=v.message_id
-    WHERE v.mailbox=? AND v.seq>? ORDER BY v.seq LIMIT 1`).get(mailbox, record.position);
-    const arrived = first && !left.pruned ? Date.parse(first.at) : NaN;
-    const since = Number.isFinite(arrived) ? Math.max(record.updated_at, arrived) : record.updated_at;
-    const away = now - since;
-    if (away < RESYNC_HORIZON_MS)
-        return;
-    throw Object.assign(new Error(`This checkpoint has not covered this mailbox for ${Math.floor(away / 86_400_000)} day(s), at or beyond the ${RESYNC_HORIZON_DAYS}-day retry horizon: mail may have expired upstream. Call mbx_catchup with restart "now" for the open mail and a fresh cursor (restart "all" replays from the beginning); mbx_replay still reads the history.`), {
+    throw Object.assign(new Error(`This checkpoint was last advanced ${Math.floor(away / 86_400_000)} day(s) ago, at or beyond the ${RESYNC_HORIZON_DAYS}-day retry horizon, and mail arrived after it: mail may have expired upstream. Call mbx_catchup with restart "now" for the open mail and a fresh cursor (restart "all" replays from the beginning); mbx_replay still reads the history.`), {
         code: "RESYNC_REQUIRED",
         resync_required: { reason: "away_past_horizon", away_ms: away, horizon_ms: RESYNC_HORIZON_MS, last_captured_at: new Date(record.updated_at).toISOString(),
             position: record.position, missed: left.visible + left.pruned },

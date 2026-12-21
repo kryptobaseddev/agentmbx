@@ -282,20 +282,20 @@ test("T943: a checkpoint away at or beyond the shared horizon answers RESYNC_REQ
   assert.deepEqual(n.inbox("reader").map(m => m.id), [open, next], "a restart acks nothing");
 });
 
-test("T943: a caught-up mailbox idle past the horizon is never refused; away counts from the first mail it has not covered", t => {
-  const { n, send, fetch } = horizonHost(t, ["idle"]);
-  send(["idle"], "captured");
-  const page = fetch("idle", t0);
-  commitCatchup(n.store, "idle", page.next_cursor, "fixture", t0);
+test("T943: a caught-up mailbox idle past the horizon is never refused, but late mail after a partition is", t => {
+  const { n, send, fetch } = horizonHost(t, ["idle", "partitioned"]);
+  send(["idle", "partitioned"], "captured");
+  for (const name of ["idle", "partitioned"]) commitCatchup(n.store, name, fetch(name, t0).next_cursor, "fixture", t0);
   // A no-op commit leaves updated_at at t0; with nothing after the checkpoint that is not an absence.
+  const page = fetch("idle", t0 + 10 * DAY);
   assert.equal(commitCatchup(n.store, "idle", page.next_cursor, "fixture", t0 + 10 * DAY).noop, true);
   assert.equal(readCatchup(n.store, "idle")!.updated_at, t0);
   for (const now of [t0 + RESYNC_HORIZON_MS, t0 + 40 * DAY]) assert.deepEqual(ids(fetch("idle", now)), []);
   assert.equal(commitCatchup(n.store, "idle", page.next_cursor, "fixture", t0 + 40 * DAY).noop, true);
-  // New mail after 40 quiet days: present until it has sat uncovered for the horizon.
-  const late = send(["idle"], "after a quiet month", t0 + 40 * DAY);
-  assert.deepEqual(ids(fetch("idle", t0 + 40 * DAY + RESYNC_HORIZON_MS - 1)), [late]);
-  assert.throws(() => fetch("idle", t0 + 40 * DAY + RESYNC_HORIZON_MS),
-    { code: "RESYNC_REQUIRED", resync_required: { reason: "away_past_horizon", away_ms: RESYNC_HORIZON_MS, horizon_ms: RESYNC_HORIZON_MS,
-      last_captured_at: new Date(t0).toISOString(), position: readCatchup(n.store, "idle")!.position, missed: 1 } });
+  // Partition return: offline 30 days, then the host pulls late mail with a fresh local arrival time. Mail the relay
+  // dropped meanwhile never arrives, so paging what did arrive would skip silently: it must answer RESYNC_REQUIRED.
+  const back = t0 + 30 * DAY;
+  send(["partitioned"], "late after the partition", back);
+  assert.throws(() => fetch("partitioned", back), { code: "RESYNC_REQUIRED", resync_required: { reason: "away_past_horizon", away_ms: 30 * DAY,
+    horizon_ms: RESYNC_HORIZON_MS, last_captured_at: new Date(t0).toISOString(), position: readCatchup(n.store, "partitioned")!.position, missed: 1 } });
 });
