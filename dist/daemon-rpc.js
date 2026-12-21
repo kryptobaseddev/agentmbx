@@ -22,6 +22,9 @@ import { version } from "./version.js";
 export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "agents", "search.tasks"];
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
+/** The worker's busy waits end 100 ms before the deadline; the daemon answers for a worker still running RPC_GRACE_MS after it.
+ *  A busy store therefore answers E_BUSY (nothing written), and every answer comes within deadline_ms + RPC_GRACE_MS. */
+const RPC_GRACE_MS = 250;
 const SELECT = { as: "string", cli: "string", session: "string" };
 /** Each verb's flags by snake_case name. Anything else is refused before anything runs. */
 const ARGS = {
@@ -207,7 +210,7 @@ export function startRpcHost(node, peerPid) {
                     resolve(failure(req.id, "E_BUSY", `the daemon's RPC worker stayed busy past the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry later"));
                 else
                     resolve(failure(req.id, "E_DEADLINE", `the ${req.verb} did not finish within ${req.deadline_ms} ms`, WRITE_VERBS.has(req.verb) ? "unknown" : "none", req.verb === "send" ? "retry with the same idempotency_key: a committed send answers with its original id" : undefined));
-            }, Math.max(1, deadlineAt - Date.now()) + 25);
+            }, Math.max(1, deadlineAt - Date.now()) + RPC_GRACE_MS);
             timer.unref();
             pending.set(id, { req, flag, resolve: (r) => { clearTimeout(timer); resolve(r); } });
             worker.postMessage({ seq: id, req, pid, deadlineAt, flag: flag.buffer });

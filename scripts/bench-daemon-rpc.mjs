@@ -22,9 +22,24 @@ startMcpRelay(node);
 setTimeout(() => process.stdout.write("ready\\n"), 300);
 setInterval(() => {}, 1 << 30);`);
 const daemon = spawn(process.execPath, [join(root, "daemon.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
-const cleanup = () => { daemon.kill(); rmSync(root, { recursive: true, force: true }); };
+let mcp;
+const cleanup = async () => { await mcp?.close().catch(() => {}); daemon.kill(); rmSync(root, { recursive: true, force: true }); };
 await new Promise((res) => daemon.stdout.once("data", res));
 
+// A leased session owned by this process (CLEO's place): its MCP server runs in the daemon behind the launcher's shim.
+const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+const { launcherScript } = await import(join(src, "launcher.ts"));
+writeFileSync(join(root, "agentmbx"), launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
+mcp = new Client({ name: "bench", version: "1" });
+await mcp.connect(new StdioClientTransport({ command: "/bin/sh", args: [join(root, "agentmbx"), "mcp"], stderr: "ignore",
+  env: { ...env, MBX_MCP_RELAY: "1", MBX_AGENT: "bencher", MBX_CLI: "claude" } }));
+await mcp.callTool({ name: "mbx_whoami", arguments: {} });
+const { DatabaseSync } = await import("node:sqlite");
+const db = new DatabaseSync(join(home, "mbx.db"), { readOnly: true });
+const sid = db.prepare("SELECT session_id FROM identity_leases WHERE name='bencher' AND released_at IS NULL").get()?.session_id;
+db.close();
+if (!sid) throw new Error("the bench session holds no lease");
 const sock = join(home, "mcp.sock");
 const rpc = (verb, args = {}) => new Promise((res, rej) => {
   const c = createConnection(sock); let out = "";
@@ -32,7 +47,7 @@ const rpc = (verb, args = {}) => new Promise((res, rej) => {
   c.end(`MBXRPC1 ${Buffer.from(JSON.stringify({ v: 1, id: 1, verb, args, deadline_ms: 8000 })).toString("base64")}\n`);
 });
 const run = promisify(execFile), bin = resolve("bin/agentmbx.js");
-const cli = (args) => run(process.execPath, [bin, ...args], { env }).catch((e) => e);
+const cli = (args) => run(process.execPath, [bin, ...args], { env });
 const pct = (xs, p) => xs.slice().sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(p * xs.length))];
 const time = async (fn) => { const xs = []; await fn(); for (let i = 0; i < runs; i++) { const t = performance.now(); await fn(); xs.push(performance.now() - t); } return xs; };
 
@@ -41,6 +56,9 @@ const cases = [
   ["identity.list", () => rpc("identity.list", { all: true }), () => cli(["identity", "list", "--all", "--json"])],
   ["agents", () => rpc("agents"), () => cli(["agents"])],
   ["status (caller pid via peer credentials)", () => rpc("status", { cli: "claude" }), () => cli(["status", "--cli", "claude", "--json", "--schema", "mbx.status/v1"])],
+  ["inbox (leased)", () => rpc("inbox", { as: "bencher", cli: "claude", session: sid }), () => cli(["inbox", "--as", "bencher", "--cli", "claude", "--session", sid, "--json"])],
+  ["send (leased)", () => rpc("send", { as: "bencher", cli: "claude", session: sid, to: "peer", subject: "bench", body: "x" }),
+    () => cli(["send", "--as", "bencher", "--cli", "claude", "--session", sid, "--to", "peer", "--subject", "bench", "-m", "x", "--json"])],
 ];
 try {
   console.log(`| verb | socket p50 | socket p95 | CLI p50 | CLI p95 |  (${runs} runs each, ms)`);
@@ -49,4 +67,4 @@ try {
     const s = await time(viaSocket), c = await time(viaCli);
     console.log(`| ${name} | ${pct(s, 0.5).toFixed(1)} | ${pct(s, 0.95).toFixed(1)} | ${pct(c, 0.5).toFixed(1)} | ${pct(c, 0.95).toFixed(1)} |`);
   }
-} finally { cleanup(); }
+} finally { await cleanup(); }

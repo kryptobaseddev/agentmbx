@@ -161,3 +161,32 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.equal((node.store.db.prepare("SELECT count(*) n FROM messages").get() as { n: number }).n, before);
   assert.equal(node.store.get("idem:relayed:k-busy"), undefined);
 });
+
+// The caller is the provider parent itself (CLEO standalone, owning its MCP child): send succeeds with an explicit cli/session.
+test("MBXRPC1 send works for a caller that owns its MCP child", { skip: process.platform !== "darwin" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-owner-")), home = join(root, "mail"), launcher = join(root, "agentmbx");
+  writeFileSync(launcher, launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
+  writeFileSync(join(root, "daemon.mjs"), `const { MbxNode } = await import(${JSON.stringify(resolve("src/node.ts"))});
+const { startMcpRelay } = await import(${JSON.stringify(resolve("src/mcp-relay.ts"))});
+const node = new MbxNode(process.env.MBX_HOME, { host: "alpha" }); node.registerAgent("peer"); startMcpRelay(node);
+setTimeout(() => process.stdout.write("ready\\n"), 300); setInterval(() => {}, 1 << 30);`);
+  const env = { ...process.env, MBX_HOME: home, HOME: join(root, "home"), XDG_CONFIG_HOME: join(root, "xdg"), XDG_DATA_HOME: join(root, "xdg"), MBX_NO_DESKTOP: "1" } as Record<string, string>;
+  const daemon = spawn(process.execPath, [join(root, "daemon.mjs")], { env });
+  const client = new Client({ name: "rpc-owner", version: "1" });
+  t.after(async () => { await client.close().catch(() => {}); daemon.kill(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  await new Promise((res) => daemon.stdout.once("data", res));
+  const mcpEnv: Record<string, string> = { ...env, MBX_MCP_RELAY: "1", MBX_AGENT: "owner", MBX_CLI: "claude" };
+  delete mcpEnv.AGENTMBX_DEV;
+  await client.connect(new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], env: mcpEnv, stderr: "ignore" }));
+  await client.callTool({ name: "mbx_whoami", arguments: {} });
+  const probe = new MbxNode(home);
+  const lease = probe.store.db.prepare("SELECT session_id FROM identity_leases WHERE name='owner' AND released_at IS NULL").get() as { session_id: string };
+  probe.close();
+  const { createConnection } = await import("node:net");
+  const out = await new Promise<string>((res, rej) => { const c = createConnection(join(home, "mcp.sock")); let o = "";
+    c.on("data", (d) => { o += d; }); c.on("end", () => res(o)); c.on("error", rej);
+    c.end(enc({ v: 1, id: 1, verb: "send", args: { as: "owner", cli: "claude", session: lease.session_id, to: "peer", subject: "hi", body: "x" }, deadline_ms: 6000 })); });
+  const r = JSON.parse(Buffer.from(out, "base64").toString("utf8")) as { ok: boolean; data?: { id: string }; error?: unknown };
+  assert.equal(r.ok, true, JSON.stringify(r.error));
+  assert.match(r.data!.id, /^[0-9A-Z]{26}$/);
+});

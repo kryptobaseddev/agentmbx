@@ -201,12 +201,13 @@ export function peerUnder(sock, pid, t) {
     }));
 }
 /** T929: the one process at the other end of `sock`, from lsof's unix-socket peers (the same evidence as peerUnder, over every process,
- *  since the caller names no pid). Unreadable, or a socket several processes share: null. */
+ *  since the caller names no pid). -b skips the kernel calls that can block (and most of lsof's time); socket addresses still come.
+ *  Unreadable, or a socket several processes share: null. */
 export function peerPid(sock) {
     const fd = sock._handle?.fd;
     if (typeof fd !== "number" || fd < 0)
         return Promise.resolve(null);
-    return new Promise((resolve) => execFile(LSOF, ["-n", "-U", "-F", "pfdn"], { timeout: 3_000, maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
+    return new Promise((resolve) => execFile(LSOF, ["-n", "-b", "-w", "-U", "-F", "pfdn"], { timeout: 3_000, maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
         let p = 0, f = "", own = "";
         const peers = [];
         for (const line of String(out ?? "").split("\n")) {
