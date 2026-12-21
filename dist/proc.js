@@ -190,11 +190,11 @@ const PS_EVIDENCE_MAX_AGE_MS = 1000;
 let psEvidence = null;
 /**
  * Every process's lease evidence from one `ps -A` (T332). On macOS `ps -p <a,b,…>` costs 0.3-0.7 s (it hit the 1 s
- * timeout under load), while the full table costs about 30 ms; filtering in process keeps one read per pass, never one per
- * pid. Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
+ * timeout under load), while the full table costs about 30 ms; filtering in process answers any number of pids from one read
+ * (T954: a cold lookup of one or two pids reads one `ps -p <pid>` each instead, in identity-leases.ts). Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
  * Returns null when ps fails or times out; that failure is not cached, so the next call reads again.
  */
-export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
+export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS) {
     if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs)
         return psEvidence;
     const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
@@ -202,7 +202,7 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
     let out;
     try {
         out = procSeams.ps(["-A", "-o", "pid=,stat=,lstart="], {
-            timeout: PS_EVIDENCE_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"],
+            timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"],
             env: { ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" },
         });
     }
@@ -219,6 +219,8 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
         return null; // a table with no rows (not even ps itself) is not evidence that anything died
     return psEvidence = { at, table };
 }
+/** The evidence table while it is still fresh, else null. Never reads ps. */
+export const warmPsEvidenceTable = () => psEvidence && performance.now() - psEvidence.at <= PS_EVIDENCE_MAX_AGE_MS ? psEvidence : null;
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
 const psAsync = (args, timeoutMs) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() }, 
 // Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).

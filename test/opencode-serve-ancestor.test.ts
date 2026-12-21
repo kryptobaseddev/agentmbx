@@ -23,6 +23,12 @@ const FIRST_RETRY = UNKNOWN_RETRY_DELAYS_MS[0];
 type Row = { pid: number; ppid: number; stat?: string; utc: string };
 const evidenceOut = (rows: Row[]) => rows.map(r => `${String(r.pid).padStart(5)} ${(r.stat ?? "Ss").padEnd(4)} ${r.utc}    `).join("\n") + "\n";
 const tableOut = (rows: Row[]) => rows.map(r => `${String(r.pid).padStart(5)} ${String(r.ppid).padStart(5)} ${r.utc}    `).join("\n") + "\n";
+/** T954: a cold lookup of one or two pids reads `ps -o pid=,ppid=,stat=,lstart= -p <pid>`; a pid with no row exits 1, as BSD ps does. */
+const targetedOut = (rows: Row[], pid: number) => {
+  const r = rows.find(x => x.pid === pid);
+  if (!r) throw Object.assign(new Error("ps exited 1"), { status: 1, stdout: "" });
+  return `${String(r.pid).padStart(5)} ${String(r.ppid).padStart(5)} ${(r.stat ?? "Ss").padEnd(4)} ${r.utc}    \n`;
+};
 // Fake-tree pids (never probed: the root walk reads rows and exe names only, liveness/birth probes
 // cover the real pids below).
 const TOOL = 90001, SERVE = 90002, SERVE2 = 90003, TOP = 90004;
@@ -55,10 +61,11 @@ function world(t: TestContext, cli = "opencode") {
   const reset = () => { _resetEvidenceCacheForTests(); _resetProcCache(); reads.evidence = 0; reads.table = 0; };
   procSeams.platform = "darwin";
   procSeams.ps = args => {
-    const kind = args[2] === EVIDENCE ? "evidence" : "table";
+    // T954: a targeted `ps -p <pid>` is a lease-evidence read too, so it counts and fails as "evidence".
+    const targeted = args.includes("-p"), kind = targeted || args[2] === EVIDENCE ? "evidence" : "table";
     reads[kind]++;
     if (fail[kind] > 0) { fail[kind]--; throw Object.assign(new Error("spawnSync ps ETIMEDOUT"), { code: "ETIMEDOUT" }); }
-    return kind === "evidence" ? evidenceOut(rows) : tableOut(rows);
+    return targeted ? targetedOut(rows, Number(args[args.length - 1])) : kind === "evidence" ? evidenceOut(rows) : tableOut(rows);
   };
   opencodeServeSeams.exe = pid => exes.get(pid) ?? "/usr/bin/node";
   t.after(() => {

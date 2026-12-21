@@ -52,11 +52,16 @@ export type PsEvidence = {
 };
 /**
  * Every process's lease evidence from one `ps -A` (T332). On macOS `ps -p <a,b,…>` costs 0.3-0.7 s (it hit the 1 s
- * timeout under load), while the full table costs about 30 ms; filtering in process keeps one read per pass, never one per
- * pid. Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
+ * timeout under load), while the full table costs about 30 ms; filtering in process answers any number of pids from one read
+ * (T954: a cold lookup of one or two pids reads one `ps -p <pid>` each instead, in identity-leases.ts). Start strings are byte-identical to the former `ps -p` read: `ps-utc:` plus lstart in UTC with whitespace collapsed.
  * Returns null when ps fails or times out; that failure is not cached, so the next call reads again.
  */
-export declare function psEvidenceTable(maxAgeMs?: number): {
+export declare function psEvidenceTable(maxAgeMs?: number, timeoutMs?: number): {
+    at: number;
+    table: Map<number, PsEvidence>;
+} | null;
+/** The evidence table while it is still fresh, else null. Never reads ps. */
+export declare const warmPsEvidenceTable: () => {
     at: number;
     table: Map<number, PsEvidence>;
 } | null;
