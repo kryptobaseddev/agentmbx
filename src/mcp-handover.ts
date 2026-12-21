@@ -87,3 +87,32 @@ export function readHandoverNote(home: string, pid: number): HandoverNote | null
     return n.pid === pid && typeof n.reason === "string" && typeof n.at === "string" ? { pid, start: typeof n.start === "string" ? n.start : null, reason: n.reason.slice(0, 500), at: n.at } : null;
   } catch { return null; }
 }
+
+/**
+ * The session keys a relay handover carries to its successor (same pid, same process birth), so the daemon-hosted server
+ * re-binds with the same key: its claim of the lease it already holds is then the idempotent same-holder claim, and the
+ * lease row (token, claimed_at, key fingerprint, session) is left exactly as it was. Never put in the environment, which
+ * the shim forwards and `ps` shows; a 0600 file read once and removed by the next server of that pid.
+ */
+type KeyPair = { publicKey: string; privateKey: string };
+export interface CarriedKeys { pid: number; start: string; base: KeyPair; sessions: Record<string, KeyPair> }
+const keysPath = (home: string, pid: number) => join(noteDir(home), `${pid}.keys.json`);
+const isKey = (k: unknown): k is KeyPair => !!k && typeof k === "object" && typeof (k as KeyPair).publicKey === "string"
+  && typeof (k as KeyPair).privateKey === "string" && (k as KeyPair).publicKey.length < 200 && (k as KeyPair).privateKey.length < 200;
+export function carryKeys(home: string, keys: CarriedKeys): void {
+  mkdirSync(noteDir(home), { recursive: true, mode: 0o700 });
+  const tmp = `${keysPath(home, keys.pid)}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(keys), { mode: 0o600 });
+  renameSync(tmp, keysPath(home, keys.pid));
+}
+export function dropCarriedKeys(home: string, pid: number): void { try { unlinkSync(keysPath(home, pid)); } catch { /* absent */ } }
+/** The keys a handover left for this pid and birth, removed as they are read; null when there are none or they are not ours. */
+export function takeCarriedKeys(home: string, pid: number, start: string | null): Omit<CarriedKeys, "pid" | "start"> | null {
+  let raw: unknown;
+  try { raw = JSON.parse(readFileSync(keysPath(home, pid), "utf8")); } catch { return null; }
+  dropCarriedKeys(home, pid);
+  const k = raw as Partial<CarriedKeys>;
+  if (!start || k.pid !== pid || k.start !== start || !isKey(k.base) || !k.sessions || typeof k.sessions !== "object") return null;
+  const sessions = Object.fromEntries(Object.entries(k.sessions).filter((e): e is [string, KeyPair] => isKey(e[1])));
+  return { base: k.base, sessions };
+}
