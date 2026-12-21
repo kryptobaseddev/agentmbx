@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Passive lead inspection (T854).** `agentmbx lead context` no longer runs session recovery. In JSON,
+  `cleo.resume.command` and `cleo.commands[0]` suggest the passive board command only after it succeeds.
+  Otherwise they suggest the briefing section. On older CLEO versions the fallback returns
+  `{totals, open}` in `cleo.resume.summary` and up to ten available project roots in `cleo.resume.tasks`.
+
 ## 0.5.98
 
 - **A duplicate daemon RPC `send` on a busy store answers within its deadline (T939).** After the send's busy retry the
@@ -314,7 +321,7 @@
   - **One catalog.** `agentmbx lead control [list] --project <dir>` shows the same controls in strict, balanced and yolo: inbox acceptance (T595 close/reopen), response availability, auto-response, forward target and pile-up alerts. The mode changes only who approves (owner signature or the current lead) and how the owner hears of it; protected powers stay refused in yolo. `lead control <name> <value> --project <dir> --apply` applies a guarded plan, audited as `lead.control` with the actual actor.
   - **Auto-response.** Off by default. When on and the project is not answering, one fixed metadata-only `status` per sender and episode: no LLM, no body or subject echo, never to a notice, bounce or another auto-response.
   - **Receipt push.** `agentmbx receipts subscribe` opts in to one coalesced `status` per change set over the existing receipts, within the T596 budget, deduplicated per recipient, with the sub-agent label and the actual office reader. Metadata reads are `inspected` and administrative returns `returned`, never a read or an agent ACK.
-  - **New-lead context.** `agentmbx lead context --project <dir>` (pointer in `mbx_whoami` as `lead_context`) rebuilds in the ADR-100 2.7 order from a bounded `cleo resume` (or the command when cleo is missing or slow) and metadata-only mailbox history with replay cursors. Read-only: no ACK, nothing stored. Details: docs/POLICY.md.
+  - **New-lead context.** `agentmbx lead context --project <dir>` (pointer in `mbx_whoami` as `lead_context`) rebuilds in the ADR-100 2.7 order from bounded CLEO context and mailbox metadata with replay cursors. See T854 above for the corrected passive read and docs/POLICY.md for details.
 
 - **No-lead, stale-lead and backlog escalation with a visible project-lead signal (T596, T588 S6; D039, D040).**
   - **Queued, not read.** Mail to a project office (or `lead`) whose lead is offline, unknown or missing is stored and the sender is told at once: "queued durably: the lead X is offline since <time>", never that it was read or done. Only closed or retired destinations refuse.

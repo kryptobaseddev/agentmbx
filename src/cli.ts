@@ -1688,10 +1688,11 @@ async function lead(node: MbxNode, pos: string[], str: (k: string) => string | u
     return apply({ kind: "owner", sig });
   };
   if (sub === "context") {
-    // T597: the new-lead rebuild (ADR-100 2.7), read-only: identity and seat, cleo resume, decisions, digest, threads, receipts, handoff.
+    // T597: the new-lead rebuild (ADR-100 2.7), read-only: identity and seat, passive CLEO board or summary, decisions, digest, threads, receipts, handoff.
     const proj = project ?? projectOf(process.cwd()) ?? die("lead context needs --project <dir> (or run it inside a project)");
     const ctx = withCliIdentity(node, { ...selection, readOnly: true }, (me) => leadContext(node, { project: proj!, agent: me.split("@")[0]! }));
     ctx.cleo.resume = cleoResume(proj!, o["no-cleo"] ? null : runCleo); // outside the store read: a slow cleo never holds it
+    ctx.cleo.commands[0] = ctx.cleo.resume.command;
     if (o.json) return console.log(JSON.stringify(ctx));
     const i = ctx.identity, t = ctx.threads, r = ctx.cleo.resume;
     const lines = [`${ctx.project}: context for ${i.agent}@${i.host} (${i.is_head ? "lead seat holder" : "not the lead"}), seat ${i.seat.state} at epoch ${i.seat.epoch}, mode ${i.mode.mode}${i.mode.signed ? "" : " (unsigned)"}`,

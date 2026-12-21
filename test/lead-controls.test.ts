@@ -417,11 +417,14 @@ test("T597 AC3: the passive board is bounded and optional: missing, slow or fail
 test("T854: only an unsupported board command falls back to a bounded, passive briefing", (t) => {
   const w = world(t), calls: string[][] = [];
   const roots = Array.from({ length: 15 }, (_, i) => ({ task: { id: "T" + i, title: "r".repeat(200), stateClass: "paused", claim: { agentId: "boss" } } }));
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   const content = JSON.stringify({ projectAnchors: { roots }, totals: { all: 9000 }, open: { paused: 5 }, next: "cleo resume" });
   const result = cleoResume(w.project, (args, o) => {
     calls.push(args);
     assert.ok(o.timeoutMs > 0 && o.timeoutMs <= 1000);
-    if (calls.length === 1) return { status: "error", error: "E_UNKNOWN_COMMAND" };
+    if (calls.length === 1) { now += 731; return { status: "error", error: "E_UNKNOWN_COMMAND" }; }
+    assert.equal(o.timeoutMs, 269);
     return { status: "ok", stdout: JSON.stringify({ success: true, data: { section: "resume", content, truncated: false } }) };
   }, 1000);
   assert.deepEqual(calls.map(a => a.join(" ")), ["session board --no-prs --no-mbx --no-git-page --limit 10", "briefing inject --section resume --full"]);
@@ -431,9 +434,18 @@ test("T854: only an unsupported board command falls back to a bounded, passive b
   assert.equal(result.tasks?.length, 10);
   assert.equal(result.tasks![0]!.claimed_by, "boss");
   assert.equal(result.tasks![0]!.title.length, 160);
+  let attempts = 0;
+  const expired = cleoResume(w.project, () => {
+    attempts++; now += 1000;
+    return { status: "error", error: "E_UNKNOWN_COMMAND" };
+  }, 1000);
+  assert.equal(expired.status, "timeout");
+  assert.equal(attempts, 1);
   for (const status of ["missing", "error", "timeout"] as const) {
     let n = 0;
-    assert.equal(cleoResume(w.project, () => { n++; return { status }; }).status, status);
+    const failed = cleoResume(w.project, () => { n++; return { status }; });
+    assert.equal(failed.status, status);
+    assert.equal(failed.command, "cleo briefing inject --section resume --full");
     assert.equal(n, 1);
   }
 });
