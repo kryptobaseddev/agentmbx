@@ -1,6 +1,6 @@
 {
   "name": "agentmbx",
-  "version": "0.5.94",
+  "version": "0.5.95",
   "description": "Renders this Claude Code session's AgentMBX status. It does not compute status itself.",
   "author": {
     "name": "AgentMBX"

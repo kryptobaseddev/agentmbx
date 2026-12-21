@@ -134,7 +134,8 @@ export function parseRelayHeader(line: string): RelayHeader {
     const i = kv.indexOf("=");
     if (i > 0) vars[kv.slice(0, i)] = kv.slice(i + 1);
   }
-  return { pid: int(pid), ppid: int(ppid), resumed: int(n) > 0, cwd: Buffer.from(cwd, "base64").toString("utf8"), env: vars };
+  return { pid: int(pid), ppid: int(ppid), resumed: int(n) > 0, // T936: launchers before 0.5.95 sent `pwd -P | base64`, so the decoded cwd ends in pwd's newline; drop that one.
+    cwd: Buffer.from(cwd, "base64").toString("utf8").replace(/\n$/, ""), env: vars };
 }
 
 type Table = Map<number, { ppid: number }>;

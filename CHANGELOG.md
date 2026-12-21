@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.95
+
+- **Relayed sessions see their real project again (T936).** Since 0.5.77, a session whose MCP server runs through the
+  daemon relay received its working directory with a trailing newline. That came from `pwd -P | base64` in the
+  launcher, so the session resolved no project and found no lead (`lead: null`).
+  - The daemon now drops that newline, which also fixes shims that are already running.
+  - The launcher no longer sends it.
+- **Tested: direct delivery between two daemons across a crash (T850).** Two real daemons talk through the real CLI.
+  The receiver crashes after committing a message and before responding, and the sender's retry settles exactly one
+  copy and a signed remote ack. The capability audit now counts both envelope routes (T934).
+
 ## 0.5.94
 
 - **Idle in-process MCP servers move to the daemon relay (T930).** An in-process `agentmbx mcp` server now hands its

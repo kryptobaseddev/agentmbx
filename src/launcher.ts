@@ -52,7 +52,7 @@ AGENTMBX_ENTRY=${q(entry)}
 # while it exists a dropped connection means the daemon restarted, so the relay registers again.
 if [ "$1" = "mcp" ] && [ $# -eq 1 ] && [ "\${MBX_MCP_RELAY:-${relayDefault}}" = 1 ] && command -v nc >/dev/null 2>&1; then
   _h="\${MBX_HOME:-$HOME/.local/share/agentmbx}"; _c="$_h/mcp.sock"; _s="$_h/r/$$.sock"; _n=0; _t=0
-  _d="$(pwd -P | base64 | tr -d '\\n')"; _e="$(env -0 | base64 | tr -d '\\n')"
+  _d="$(printf '%s' "$(pwd -P)" | base64 | tr -d '\\n')"; _e="$(env -0 | base64 | tr -d '\\n')"
   while :; do
     _r=""; [ -S "$_c" ] && _r="$(printf 'MBXRELAY1 %s %s %s %s %s\\n' "$$" "$PPID" "$_n" "$_d" "$_e" | nc -U "$_c" 2>/dev/null)"
     if [ "$_r" = ok ]; then

@@ -25,6 +25,12 @@ test("parseRelayHeader reads the shim's line and refuses anything else", () => {
     assert.throws(() => parseRelayHeader(bad), /bad relay header/);
 });
 
+test("T936: the relayed cwd is the exact directory, from old (pwd | base64) and new launchers", () => {
+  const env = Buffer.from("A=1\0").toString("base64");
+  for (const sent of ["/Users/me/project\n", "/Users/me/project"])
+    assert.equal(parseRelayHeader(`MBXRELAY1 42 7 0 ${Buffer.from(sent).toString("base64")} ${env}\n`).cwd, "/Users/me/project");
+});
+
 // macOS only: the daemon proves each socket peer with lsof, whose unix-socket output differs on Linux (the relay is not started there).
 test("the shim relays a session to the daemon, which serves it and survives a daemon restart", { skip: process.platform !== "darwin" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-relayd-")), home = join(root, "mail"), launcher = join(root, "agentmbx");
