@@ -12,7 +12,8 @@ import { MbxNode } from "../src/node.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost } from "../src/daemon-rpc.ts";
-import type { Socket } from "node:net";
+import { createConnection as connectTo, createServer, type Socket } from "node:net";
+import { procReadSeams, procSeams, ProcView } from "../src/proc.ts";
 
 const enc = (o: unknown) => `MBXRPC1 ${Buffer.from(JSON.stringify(o)).toString("base64")}\n`;
 
@@ -256,4 +257,66 @@ test("the deadline bounds the peer lookup, and unknown, duplicate and committed 
   rpcSeams.afterVerb = null;
   const refused = await call("send", { as: "solo", to: "nobody-here", subject: "x", body: "x", idempotency_key: "k-r" }, 3000);
   assert.deepEqual([refused.r.ok, refused.r.error?.outcome], [false, "none"]);
+});
+
+// T935: many requests on one connection, the peer lookup once per connection, and a fresh peer read on every request.
+test("one connection carries many requests: one peer lookup, answers by id, a reborn peer refused and proven again", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-conn-")), node = new MbxNode(join(root, "mail"), { host: "alpha" }), sock = join(root, "s.sock");
+  const saved = procReadSeams.psAsync;
+  let lookups = 0, reborn = false;
+  const host = startRpcHost(node, async () => { lookups++; return process.pid; }, { inline: true });
+  const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); host.serve(c, b, 1 << 20); } }); });
+  await new Promise<void>((r) => srv.listen(sock, r));
+  t.after(() => { procReadSeams.psAsync = saved; rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // A reborn peer: the same pid at another birth (the fresh read is the only place that can tell).
+  procReadSeams.psAsync = async (args, ms) => reborn && args.includes(String(process.pid)) ? `${process.pid} 1 S Mon Jan  1 00:00:00 2001\n` : saved(args, ms);
+  type Res = { id: unknown; ok: boolean; error?: { code: string; outcome: string } };
+  const open = () => {
+    const c = connectTo(sock), got: Res[] = [], waiters: (() => void)[] = []; let buf = "";
+    c.on("data", (d) => { buf += d; for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) { got.push(JSON.parse(Buffer.from(buf.slice(0, nl), "base64").toString("utf8"))); buf = buf.slice(nl + 1); waiters.splice(0).forEach((w) => w()); } });
+    const until = async (n: number) => { while (got.length < n) await new Promise<void>((r) => waiters.push(r)); return got.slice(0, n); };
+    return { send: (id: unknown, verb = "status") => c.write(enc({ v: 1, id, verb, args: {}, deadline_ms: 3000 })), until, end: () => new Promise((r) => { c.on("end", r); c.end(); }) };
+  };
+  // Answers come as each request finishes, matched by id: the slow one answers last.
+  rpcSeams.afterVerb = async (req) => { if (req.id === "slow") await new Promise((r) => setTimeout(r, 200)); };
+  const a = open();
+  a.send("slow"); a.send(2); a.send(3);
+  const order = (await a.until(3)).map((r) => [r.id, r.ok]);
+  assert.deepEqual(order, [[2, true], [3, true], ["slow", true]]);
+  assert.equal(lookups, 1, "the peer lookup runs once per connection");
+  // The peer is read fresh on every request: reborn, it is refused with nothing run, and the binding is dropped.
+  reborn = true;
+  a.send(4);
+  const [, , , r4] = await a.until(4);
+  assert.deepEqual([r4.id, r4.ok, r4.error?.code, r4.error?.outcome], [4, false, "E_RPC_PEER", "none"]);
+  reborn = false;
+  a.send(5);
+  const r5 = (await a.until(5))[4];
+  assert.equal(r5.ok, true);
+  assert.equal(lookups, 2, "after a refusal the socket's peer is proven again");
+  await a.end(); // the daemon ends the connection once the caller ended and every answer is written
+  // A new connection proves its own peer: nothing carries over from a closed one.
+  const b = open();
+  b.send(1);
+  assert.equal((await b.until(1))[0].ok, true);
+  assert.equal(lookups, 3);
+  await b.end();
+});
+
+test("a request's process view never keeps an unknown read and reads every pid at most once while fresh", { skip: process.platform === "linux" }, (t) => {
+  const saved = procSeams.ps;
+  t.after(() => { procSeams.ps = saved; });
+  let reads = 0, fail = true;
+  procSeams.ps = (args, o) => { reads++; if (fail) throw new Error("ps timed out"); return saved(args, o); };
+  const view = new ProcView();
+  assert.equal(view.lookup(process.pid), null, "a failed read is unknown");
+  fail = false;
+  const p = view.lookup(process.pid);
+  assert.equal(reads, 2, "the unknown answer was not kept: the next lookup read again");
+  assert.ok(p && p !== "gone" && p.ppid === process.ppid && p.start.startsWith("ps-utc:"));
+  view.lookup(process.pid);
+  assert.equal(reads, 2, "a settled answer serves the same request while fresh");
+  const table = view.table();
+  assert.equal(table.get(process.pid)?.ppid, process.ppid);
+  assert.equal(table.unknown, false);
 });

@@ -8,7 +8,7 @@ import { canonical, sha256 } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { opencodeServeRoot } from "./opencode-provider.js";
-import { cachedProcTable, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
+import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { identityTakeoverApprovalSchema } from "./identity-takeover.js";
 import { SCHEMA_VERSION } from "./store.js";
 const pid = z.number().int().positive(), label = z.string().min(1).max(300);
@@ -74,12 +74,14 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
     // most 1 s old answers only when it already holds this requester at its proven birth (the same process, so the same chain);
     // otherwise, and whenever either birth cannot be compared, a fresh table is read. Only a table that answered is cached, and only
     // reuseTable callers read it. The three-pid evidence above stays cached.
-    const cached = reuseTable ? cachedProcTable(1000) : null, seen = cached?.get(requesterPid)?.start;
-    const freshTable = cached && seen && recordedStartEpochMs(seen) !== null && recordedStartEpochMs(requesterStart) !== null
-        && recordedStartMatches(seen, requesterStart) ? cached : procTable(0);
+    // T935: inside an MBXRPC1 request the walk reads only the pids it visits, fresh for this request (proc.ts ProcView).
+    const view = currentProcView()?.table() ?? null;
+    const cached = !view && reuseTable ? cachedProcTable(1000) : null, seen = cached?.get(requesterPid)?.start;
+    const freshTable = view ?? (cached && seen && recordedStartEpochMs(seen) !== null && recordedStartEpochMs(requesterStart) !== null
+        && recordedStartMatches(seen, requesterStart) ? cached : procTable(0));
     // A table without the requester (ps failed, or it predates the requester) cannot answer; one with it can, either way.
     let current = requesterPid, ancestry = requesterPid === target.parent_pid ? "valid" : freshTable.has(requesterPid) ? "invalid" : "unknown";
-    for (let depth = 0; depth < 64; depth++) {
+    for (let depth = 0; ancestry !== "valid" && depth < 64; depth++) {
         const next = freshTable.get(current)?.ppid;
         if (!next || next === current)
             break;
@@ -101,6 +103,9 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
         if (requesterRoot !== null && requesterRoot === mcpRoot)
             ancestry = "valid";
     }
+    // A walk a failed targeted read broke proves nothing either way.
+    if (ancestry !== "valid" && view?.unknown)
+        ancestry = "unknown";
     const verdicts = [ancestry, sameBirth(requester, requesterStart), sameBirth(parent, target.parent_start), sameBirth(mcp, target.mcp_start)];
     const state = verdicts.includes("invalid") ? "invalid" : verdicts.every(v => v === "valid") ? "valid" : "unknown";
     // Freshness is measured from when the evidence was taken, not from when collection began:

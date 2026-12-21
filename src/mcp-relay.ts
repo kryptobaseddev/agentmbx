@@ -273,7 +273,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       if (buf.startsWith("MBXHOOK1 ")) { c.end(promptHookAnswer(home, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXPOST1 ")) { c.end(postToolAnswer(node, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXSTOP1 ")) { c.end(stopAnswer(node, buf.slice(0, nl))); return; }
-      if (buf.startsWith("MBXRPC1 ")) { void rpc.answer(buf.slice(0, nl), c).then((line) => c.end(line)); return; }
+      if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX); return; } // T935: many requests per connection
       let h: RelayHeader, t: Table;
       try {
         h = parseRelayHeader(buf.slice(0, nl));

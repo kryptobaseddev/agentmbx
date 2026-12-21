@@ -13,11 +13,11 @@ parentPort.on("message", (m) => {
         let res;
         try {
             node ??= new MbxNode(home, { host });
-            res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt);
+            res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt, m.peer);
         }
         catch (e) {
             res = { v: 1, id: m.req.id, ok: false, error: { code: "E_RPC_WORKER", message: e.message, outcome: "unknown" } };
         }
-        parentPort.postMessage({ seq: m.seq, res });
+        parentPort.postMessage({ seq: m.seq, res, peer: m.peer });
     })();
 });

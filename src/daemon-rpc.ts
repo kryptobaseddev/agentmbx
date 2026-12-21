@@ -1,8 +1,12 @@
 // T929: MBXRPC1, the CLI's mailbox verbs served by the daemon on its control socket (<home>/mcp.sock), so CLEO skips a node start
-// (130-400 ms) per call. One request per connection: `MBXRPC1 <base64 JSON>\n`, answered by one `<base64 JSON>\n`.
+// (130-400 ms) per call. Each request is one line, `MBXRPC1 <base64 JSON>\n`, answered by one `<base64 JSON>\n` line with its id.
+// T935: a connection carries any number of requests; answers come as each finishes (match them by id), and the daemon ends the
+// connection once the caller has ended its side and every answer is written. A one-request connection works as before.
 // Request {v:1, id, verb, args, deadline_ms}; answer {v:1, id, ok:true, data} or {v:1, id, ok:false, error:{code, message, outcome, fix?}}.
 // data is the CLI's --json data for the same flags (cli-ops.ts: both call the same bodies). The caller is the socket's peer process,
 // read from its peer credentials (lsof), never from the request; the lease checks are the CLI's own for that pid (withCaller).
+// T935: lsof runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
+// at the birth the connection's first request saw) and reads every pid its lease checks visit fresh (proc.ts ProcView).
 // The verbs run on one worker thread with its own store connection, like a CLI process: a busy store or a slow ps never blocks the
 // daemon's event loop, and the deadline is enforced here, on the daemon's thread.
 import { statSync } from "node:fs";
@@ -16,7 +20,7 @@ import type { Envelope } from "./envelope.ts";
 import { withCaller } from "./identity-leases.ts";
 import { listIdentityStatus } from "./identity-status.ts";
 import { idempotencyKvKey, type MbxNode } from "./node.ts";
-import { ancestors } from "./proc.ts";
+import { ancestors, ProcView, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
@@ -91,8 +95,29 @@ const usage = (msg: string): never => { throw Object.assign(new Error(msg), { co
 /** Test seam: runs after a verb's body succeeded (after any commit), before the answer; a throw there is a post-commit failure. */
 export const rpcSeams: { afterVerb: ((req: RpcRequest) => void | Promise<void>) | null } = { afterVerb: null };
 
+/** T935: what one connection has proven about its peer: the birth its first request read (null until then), and the pids its last
+ *  request looked up, read up front by the next one. `lost` is set when the pid is gone or reborn: the binding is then dropped. */
+export interface PeerBinding { start: string | null; wanted: number[]; lost?: boolean }
+const WANTED_MAX = 16;
+
 /** Run one parsed request for the caller `pid` against `node`. Called on the RPC worker (or inline when no worker file ships). */
-export async function runRpcVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number): Promise<RpcResponse> {
+export async function runRpcVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number, peer: PeerBinding = { start: null, wanted: [] }): Promise<RpcResponse> {
+  if (!pid) return runVerb(node, req, pid, deadlineAt);
+  // The request's own fresh read of the peer and of every pid the connection's last request visited, in parallel.
+  const view = new ProcView(Math.max(1, Math.min(1000, deadlineAt - Date.now() - RPC_ANSWER_MARGIN_MS)));
+  await view.prefetch([pid, ...peer.wanted]);
+  const p = view.lookup(pid);
+  if (p === null) return failure(req.id, "E_RPC_PEER", "the calling process's evidence could not be read; nothing ran", "none", "retry");
+  if (p === "gone" || (peer.start !== null && p.start !== peer.start)) {
+    peer.lost = true;
+    return failure(req.id, "E_RPC_PEER", "the calling process is not the one this connection was proven for; nothing ran", "none", "retry on a new connection");
+  }
+  peer.start ??= p.start;
+  try { return await withProcView(view, () => runVerb(node, req, pid, deadlineAt)); }
+  finally { peer.wanted = [...view.asked].filter((x) => x !== pid).slice(0, WANTED_MAX); }
+}
+
+async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number): Promise<RpcResponse> {
   const a = req.args as Record<string, string | boolean | number | string[] | undefined>, s = (k: string) => a[k] as string | undefined;
   // Store waits end RPC_BUSY_MARGIN_MS before the deadline, so a held store answers E_BUSY before the daemon's deadline answer.
   const left = () => Math.max(1, deadlineAt - Date.now() - RPC_BUSY_MARGIN_MS);
@@ -139,7 +164,8 @@ export async function runRpcVerb(node: MbxNode, req: RpcRequest, pid: number, de
   }
 }
 
-const versionData = () => ({ agentmbx: version(), rpc: [1], verbs: [...RPC_VERBS] });
+/** rpc_revision (T935, additive): 1 = a connection carries many requests. Version 1 requests and answers are unchanged. */
+const versionData = () => ({ agentmbx: version(), rpc: [1], rpc_revision: 1, verbs: [...RPC_VERBS] });
 
 /** code, message, outcome, fix for a failed verb. A refusal or a busy store wrote nothing; any other failure of a write is unknown,
  *  unless the send's idempotency key shows the message committed. */
@@ -166,7 +192,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
   let hasFile = true;
   try { statSync(file); } catch { hasFile = false; } // a single-file executable ships no worker module: run inline
   if (opts.inline) hasFile = false;
-  type Pending = { resolve: (r: RpcResponse) => void; req: RpcRequest; flag: Int32Array };
+  type Pending = { resolve: (r: RpcResponse) => void; req: RpcRequest; flag: Int32Array; peer: PeerBinding };
   let worker: Worker | null = null, seq = 0;
   const pending = new Map<number, Pending>();
   const lost = (why: string) => {
@@ -180,12 +206,12 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
   const spawn = () => {
     const w = new Worker(file, { workerData: { home: node.home, host: node.host } });
     w.unref();
-    w.on("message", (m: { seq: number; res: RpcResponse }) => { const p = pending.get(m.seq); if (p) { pending.delete(m.seq); p.resolve(m.res); } });
+    w.on("message", (m: { seq: number; res: RpcResponse; peer: PeerBinding }) => { const p = pending.get(m.seq); if (p) { pending.delete(m.seq); Object.assign(p.peer, m.peer); p.resolve(m.res); } });
     w.on("error", (e) => { if (worker === w) lost(e.message); });
     w.on("exit", (code) => { if (worker === w) lost(`exit ${code}`); });
     return w;
   };
-  const run = (req: RpcRequest, pid: number, deadlineAt: number): Promise<RpcResponse> => {
+  const run = (req: RpcRequest, pid: number, deadlineAt: number, peer: PeerBinding): Promise<RpcResponse> => {
     const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
     if (hasFile) worker ??= spawn();
     return new Promise((resolve) => {
@@ -197,16 +223,19 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
           req.verb === "send" ? "retry with the same idempotency_key: a committed send answers with its original id" : undefined));
       }, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
       timer.unref();
-      pending.set(id, { req, flag, resolve: (r) => { clearTimeout(timer); resolve(r); } });
-      if (worker) { worker.postMessage({ seq: id, req, pid, deadlineAt, flag: flag.buffer }); return; }
+      pending.set(id, { req, flag, peer, resolve: (r) => { clearTimeout(timer); resolve(r); } });
+      if (worker) { worker.postMessage({ seq: id, req, pid, deadlineAt, flag: flag.buffer, peer }); return; }
       // Inline (no worker module): the verb starts now, under the same deadline answer.
       Atomics.store(flag, 0, 1);
-      void runRpcVerb(node, req, pid, deadlineAt).then((r) => { const p = pending.get(id); if (p) { pending.delete(id); p.resolve(r); } });
+      void runRpcVerb(node, req, pid, deadlineAt, peer).then((r) => { const p = pending.get(id); if (p) { pending.delete(id); p.resolve(r); } });
     });
   };
-  return {
-    /** One answer line for one MBXRPC1 line from `sock`. Never throws. */
-    async answer(line: string, sock: import("node:net").Socket): Promise<string> {
+  /** One connection's caller proof (T935): the lsof lookup, shared by its requests, and the peer's binding. Dropped on close. */
+  type Conn = { pid: Promise<number | null> | null; peer: PeerBinding };
+  const newConn = (): Conn => ({ pid: null, peer: { start: null, wanted: [] } });
+  const host = {
+    /** One answer line for one MBXRPC1 line from `sock`. Never throws. Without `conn` the line is a connection of its own. */
+    async answer(line: string, sock: import("node:net").Socket, conn: Conn = newConn()): Promise<string> {
       const at = Date.now();
       let req: RpcRequest;
       try { req = parseRpcLine(line); } catch (e) { return answer((e as { rpc?: RpcResponse }).rpc ?? failure(null, "E_RPC_MALFORMED", String(e))); }
@@ -219,16 +248,54 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         const budget = Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now());
         let timer: NodeJS.Timeout | undefined;
         const late = new Promise<"late">((res) => { timer = setTimeout(() => res("late"), budget); });
-        const p = await Promise.race([peerPid(sock, budget).catch(() => null), late]);
+        if (!conn.pid) {
+          // One lookup per connection, shared by its requests. A failed lookup is never bound: the next request looks again.
+          const l: Promise<number | null> = conn.pid = peerPid(sock, budget).catch(() => null);
+          void l.then((x) => { if (!x && conn.pid === l) conn.pid = null; });
+        }
+        const p = await Promise.race([conn.pid, late]);
         clearTimeout(timer);
         if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS)
           return answer(failure(req.id, "E_DEADLINE", `the calling process could not be verified within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms"));
         if (!p) return answer(failure(req.id, "E_RPC_PEER", "the calling process could not be read from the socket's peer credentials; nothing ran", "none", "use the agentmbx CLI"));
         pid = p;
       }
-      try { return answer(await run(req, pid, deadlineAt)); }
+      const peer = conn.peer;
+      try {
+        const r = await run(req, pid, deadlineAt, peer);
+        if (peer.lost && conn.peer === peer) Object.assign(conn, newConn()); // gone or reborn: prove the socket's peer again
+        return answer(r);
+      }
       catch (e) { return answer(failure(req.id, "E_RPC_WORKER", (e as Error).message, "none")); }
+    },
+    /** Serve the MBXRPC1 connection `c`, whose first bytes (`buf`, holding at least one full line) were already read. Each line is
+     *  answered as it finishes; once the caller has ended its side and every answer is written, the connection ends. */
+    serve(c: import("node:net").Socket, buf: string, lineMax: number) {
+      const conn = newConn();
+      let open = 0, ended = false, done = false;
+      const finish = () => { if (ended && !open && !done) { done = true; c.end(); } };
+      const take = () => {
+        for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (!line.trim()) continue;
+          open++;
+          void host.answer(line, c, conn).then((out) => { open--; if (!done && c.writable) c.write(out); finish(); });
+        }
+        if (buf.length > lineMax) {
+          buf = "";
+          c.removeAllListeners("data");
+          if (!done) { done = true; c.end(answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`))); }
+        }
+      };
+      c.removeAllListeners("data");
+      c.on("data", (d) => { buf += d; take(); });
+      c.on("end", () => { ended = true; finish(); });
+      c.on("close", () => { done = true; conn.pid = null; conn.peer = { start: null, wanted: [] }; });
+      take();
+      c.resume();
     },
     stop() { const w = worker; worker = null; void w?.terminate(); },
   };
+  return host;
 }

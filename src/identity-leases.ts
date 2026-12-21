@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.ts";
-import { _resetPsEvidenceCache, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.ts";
+import { _resetPsEvidenceCache, currentProcView, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.ts";
 import type { Store } from "./store.ts";
 
 /** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
@@ -135,6 +135,9 @@ function psInspectBatch(pids: number[]): { at: number; found: Map<number, Proces
 
 /** Batched, cached process evidence for other pids: one inventory read per cache-miss set, never one per pid. */
 export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEvidence> {
+  // T935: inside an MBXRPC1 request, the request's own fresh read answers, never this process's shared cache.
+  const view = currentProcView();
+  if (view) return new Map([...view.lookupMany(pids)].map(([pid, p]) => [pid, p === null ? UNKNOWN_PROCESS : p === "gone" ? { alive: false, start: null } : { alive: true, start: p.start }]));
   const now = performance.now();
   const out = new Map<number, ProcessEvidence>();
   const missing: number[] = [];
