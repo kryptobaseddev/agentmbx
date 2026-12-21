@@ -3,6 +3,8 @@ export declare const HANDOVER_AT_ENV = "MBX_MCP_HANDOVER_AT";
 /** The shim's answer from the daemon when its first registration failed (written by the launcher). */
 export declare const RELAY_REFUSED_ENV = "MBX_MCP_RELAY_REFUSED";
 export declare const DEFAULT_HANDOVER_CHECK_MS = 120000;
+/** MBX_MCP_HANDOVER_CHECK_MS: unset, empty or not a number is the default; anything else is clamped to [1 s, 2^31-1 ms]. */
+export declare function handoverCheckMs(value: string | undefined): number;
 /** The launcher's own rule: on by default on macOS, MBX_MCP_RELAY=1 elsewhere, 0 turns it off. */
 export declare const relayEnabled: (env: NodeJS.ProcessEnv, platform?: NodeJS.Platform) => boolean;
 /** The control socket the launcher's shim registers on, from the session's own environment. */

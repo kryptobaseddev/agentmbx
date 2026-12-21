@@ -49,7 +49,7 @@ import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout } from "./store.js";
 import { markMcpStarting } from "./mcp-startup.js";
 import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.js";
-import { clearHandoverNote, DEFAULT_HANDOVER_CHECK_MS, HANDOVER_AT_ENV, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
+import { clearHandoverNote, HANDOVER_AT_ENV, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.js";
 import { CONTEXT_ORDER } from "./lead-context.js";
 import { isSlotName } from "./project-slot.js";
@@ -575,6 +575,47 @@ export const externalWarning = (origin, taint) => {
         return [];
     return [`${origin === "agent" ? "origin \"agent\" overridden: " : ""}sent with origin external because this session read outside content: recipients may only read it under owner policy (no edit or outward).${until}`];
 };
+/** @internal Test seam (T930), like procSeams: production code never sets it. A preload holds tools/list after `ready` with it. */
+export const mcpTestSeams = {};
+const flights = new WeakMap();
+/**
+ * Count a request from the moment the transport parses it (before the SDK dispatches it, so one waiting behind startup
+ * counts too) until its response's stdout write has completed, backpressure included. Installed before connect: the
+ * SDK's own onmessage is wrapped as it is assigned. A cancelled request is no longer answered, so it leaves the set.
+ */
+function trackRequests(server, transport) {
+    const t = transport;
+    const f = { open: new Set(), settled: () => { }, transport: t };
+    flights.set(server, f);
+    let inner;
+    const rec = (m) => (m && typeof m === "object" ? m : {});
+    const onmessage = (m, x) => {
+        const r = rec(m);
+        if (r.id !== undefined && typeof r.method === "string")
+            f.open.add(r.id);
+        if (r.method === "notifications/cancelled" && r.params?.requestId !== undefined)
+            f.open.delete(r.params.requestId);
+        inner?.(m, x);
+    };
+    Object.defineProperty(t, "onmessage", { configurable: true, enumerable: true, get: () => inner && onmessage, set: (fn) => { inner = fn; } });
+    const send = t.send.bind(t);
+    const stdout = t._stdout;
+    t.send = async (m, o) => {
+        const r = rec(m);
+        if (r.id === undefined || r.method !== undefined)
+            return send(m, o);
+        try {
+            await send(m, o);
+            // send resolves once write() returned true or drained; the write callback proves the bytes left this process.
+            if (stdout)
+                await new Promise((done) => { stdout.write("", () => done()); });
+        }
+        finally {
+            f.open.delete(r.id);
+            setImmediate(f.settled);
+        }
+    };
+}
 export async function runMcp(existing, p = selfProc()) {
     const home = existing?.home ?? defaultHome();
     let logged = false, startupComplete = false, clearStarting = () => { };
@@ -638,6 +679,8 @@ export async function runMcp(existing, p = selfProc()) {
             prompts: server.sendPromptListChanged.bind(server) };
         server.sendToolListChanged = server.sendResourceListChanged = server.sendPromptListChanged = () => { };
         const transport = new StdioServerTransport(p.input, p.output);
+        if (!p.relay)
+            trackRequests(server.server, transport);
         let resolveReady;
         const ready = new Promise(resolve => { resolveReady = resolve; });
         let startupError;
@@ -649,6 +692,8 @@ export async function runMcp(existing, p = selfProc()) {
                 await ready;
                 if (startupError)
                     throw startupError;
+                if (listsTools && mcpTestSeams.beforeList)
+                    await mcpTestSeams.beforeList();
                 const result = await handler(request, extra);
                 if (listsTools) {
                     const t = toolList(server.server);
@@ -2742,23 +2787,13 @@ async function configureMcp(server, node, startupClosed, p) {
         watchRelayHandover();
     /** T930: move this in-process session onto the daemon relay at an idle point (see handOverToRelay); MBX_MCP_HANDOVER=0 opts out. */
     function watchRelayHandover() {
-        const transport = server.server.transport;
-        if (!transport?.onmessage || !transport._readBuffer)
+        const flight = flights.get(server.server);
+        if (!flight?.transport._readBuffer)
             return; // not the SDK's stdio transport: nothing to prove idleness with
-        const flight = new Set(), isRequest = (m) => !!m && typeof m === "object" && "id" in m && "method" in m;
-        const onmessage = transport.onmessage.bind(transport), send = transport.send.bind(transport);
-        transport.onmessage = (m, x) => { if (isRequest(m))
-            flight.add(m.id); onmessage(m, x); };
-        transport.send = (m, o) => {
-            if (m && typeof m === "object" && "id" in m && !("method" in m)) {
-                flight.delete(m.id);
-                setImmediate(consider);
-            }
-            return send(m, o);
-        };
+        flight.settled = consider;
         const input = p.input, output = p.output;
-        const idle = () => !closed && !flight.size && !transport._readBuffer?._buffer?.length && !input.readableLength && !output.writableLength;
-        const every = Number(p.env.MBX_MCP_HANDOVER_CHECK_MS) > 0 ? Number(p.env.MBX_MCP_HANDOVER_CHECK_MS) : DEFAULT_HANDOVER_CHECK_MS;
+        const idle = () => !closed && !flight.open.size && !flight.transport._readBuffer?._buffer?.length && !input.readableLength && !output.writableLength;
+        const every = handoverCheckMs(p.env.MBX_MCP_HANDOVER_CHECK_MS);
         let last = Date.now(), busy = false, noted = "";
         const note = (reason) => {
             if (reason === noted)

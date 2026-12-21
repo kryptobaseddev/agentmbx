@@ -422,5 +422,5 @@ export function mcpRelayCheck(home, inspect = inspectLeaseProcesses) {
     const reasons = [...why].map(([r, n]) => `${n} × ${r}`).join("; ");
     return { id: "mcp-relay", level: "ok",
         label: `MCP sessions: ${relayed} relayed through the daemon, ${inv.unavailable ? "unknown" : inProcess.length} in-process (${(rss / 1024 ** 2).toFixed(0)} MiB RSS)`,
-        ...(inProcess.length && !inv.unavailable ? { fix: `in-process servers move onto the relay at an idle point once the daemon relay answers (MBX_MCP_HANDOVER=0 opts out)${reasons ? `; still in-process: ${reasons}` : ""}` } : {}) };
+        ...(inProcess.length && !inv.unavailable ? { fix: `in-process servers move onto the relay at an idle point once the daemon relay answers (MBX_MCP_HANDOVER=0 opts out); one on an older build without this handover first reloads the installed build at its next tool call, and no session is ever exec'd from outside${reasons ? `; still in-process: ${reasons}` : ""}` } : {}) };
 }
