@@ -23,6 +23,7 @@ import { policyBrief } from "./policy.ts";
 import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.ts";
 import { logHookSkip } from "./hook-entry.ts";
 import { claudeStopDecision } from "./stop-hook.ts";
+import { startRpcHost } from "./daemon-rpc.ts";
 
 export const relayControlPath = (home: string): string => join(home, "mcp.sock");
 export const relaySessionPath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.sock`);
@@ -164,6 +165,27 @@ export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean>
     }));
 }
 
+/** T929: the one process at the other end of `sock`, from lsof's unix-socket peers (the same evidence as peerUnder, over every process,
+ *  since the caller names no pid). -b skips the kernel calls that can block (and most of lsof's time); socket addresses still come.
+ *  Unreadable, or a socket several processes share: null. */
+export function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null> {
+  const fd = (sock as unknown as { _handle?: { fd?: number } })._handle?.fd;
+  if (typeof fd !== "number" || fd < 0) return Promise.resolve(null);
+  return new Promise((resolve) => execFile(LSOF, ["-n", "-b", "-w", "-U", "-F", "pfdn"], { timeout: Math.max(1, Math.min(timeoutMs, 3_000)), maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
+    let p = 0, f = "", own = "";
+    const peers: { p: number; n: string }[] = [];
+    for (const line of String(out ?? "").split("\n")) {
+      const k = line[0], v = line.slice(1);
+      if (k === "p") p = Number(v);
+      else if (k === "f") f = v;
+      else if (k === "d" && p === process.pid && f === String(fd)) own = v;
+      else if (k === "n" && p !== process.pid) peers.push({ p, n: v });
+    }
+    const pids = new Set(peers.filter(x => own && x.n === `->${own}`).map(x => x.p));
+    resolve(pids.size === 1 ? [...pids][0]! : null);
+  }));
+}
+
 interface Session { pid: number; ppid: number; server: Server; closers: (() => void)[]; ended: boolean; sock?: Socket }
 
 /** Listen for shims; returns the live sessions and a stop that ends them without telling the shims the sessions are over. */
@@ -173,6 +195,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   // A fresh table: a shim that just started is not in a cached one. An unreadable table never ends a session.
   const table = opts.table ?? (() => procTable(0));
   const peer = opts.peer ?? peerUnder;
+  const rpc = startRpcHost(node, peerPid);
   const alive = (pid: number, ppid: number, t = table()) => !t.size || t.get(pid)?.ppid === ppid;
   const home = node.home, dir = relaySessionDir(home), sessions = new Map<number, Session>();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -233,13 +256,19 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     c.on("error", () => c.destroy());
     c.on("data", (d) => {
       buf += d;
-      if (buf.length > HEADER_MAX) { c.destroy(); return; }
+      if (buf.length > HEADER_MAX) {
+        // T929: an RPC caller gets a structured refusal; nothing runs. Anything else is dropped as before.
+        if (buf.startsWith("MBXRPC1 ")) { c.removeAllListeners("data"); c.resume(); c.end(`${Buffer.from(JSON.stringify({ v: 1, id: null, ok: false, error: { code: "E_RPC_TOO_LARGE", message: `the request line is over ${HEADER_MAX} bytes`, outcome: "none" } })).toString("base64")}\n`); }
+        else c.destroy();
+        return;
+      }
       const nl = buf.indexOf("\n");
       if (nl < 0) return;
       c.pause();
       if (buf.startsWith("MBXHOOK1 ")) { c.end(promptHookAnswer(home, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXPOST1 ")) { c.end(postToolAnswer(node, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXSTOP1 ")) { c.end(stopAnswer(node, buf.slice(0, nl))); return; }
+      if (buf.startsWith("MBXRPC1 ")) { void rpc.answer(buf.slice(0, nl), c).then((line) => c.end(line)); return; }
       let h: RelayHeader, t: Table;
       try {
         h = parseRelayHeader(buf.slice(0, nl));
@@ -274,7 +303,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   return {
     sessions,
     /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
-    stop() { clearInterval(sweep); control.close(); for (const s of [...sessions.values()]) end(s, false); },
+    stop() { clearInterval(sweep); control.close(); rpc.stop(); for (const s of [...sessions.values()]) end(s, false); },
   };
 }
 

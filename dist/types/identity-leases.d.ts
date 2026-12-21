@@ -1,4 +1,15 @@
 import type { Store } from "./store.ts";
+/** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
+ *  pid comes from peer credentials. pid is the requester whose ancestry and birth prove a lease (the CLI's process.pid); invoker is
+ *  the process that asked (the CLI's process.ppid); env is the requester's environment (the daemon cannot read a peer's: empty). */
+export interface Caller {
+    pid: number;
+    invoker: number;
+    env: NodeJS.ProcessEnv;
+}
+export declare const currentCaller: () => Caller;
+/** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
+export declare const withCaller: <T>(caller: Caller, fn: () => T) => T;
 export declare function hasHeldIdentity(store: Store, name: string): boolean;
 /**
  * Is the current synchronous operation running inside `name`'s own held lease (read or write), with that lease still the current,

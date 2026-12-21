@@ -211,6 +211,8 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
     return psEvidence = { at, table };
 }
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
+/** T929: the cached process table when a read answered (not empty) at most maxAgeMs ago, else null. Never reads ps. */
+export const cachedProcTable = (maxAgeMs) => cache && cache.table.size && Date.now() - cache.at < maxAgeMs ? cache.table : null;
 export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };
 /**
  * The session id Claude Code currently records for its process `pid` (~/.claude/sessions/<pid>.json). /clear, /resume

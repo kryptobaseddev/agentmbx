@@ -1,7 +1,7 @@
 // CLI ownership comes from the provider's exact current MCP lease, never from --as alone.
 import { canonical } from "./crypto.js";
 import { findIdentityControl, identityControlKey, identityGeneration, inspectIdentityControlCaller, listIdentityControls, publishIdentityControl } from "./identity-control.js";
-import { IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS } from "./identity-leases.js";
+import { currentCaller, IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS } from "./identity-leases.js";
 import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.js";
 import { kimiInstances } from "./kimi-web.js";
 const refused = (message) => Object.assign(new Error(message), { code: "IDENTITY_LEASE_REQUIRED" });
@@ -152,9 +152,10 @@ function withIdentity(node, selection, descriptors, operation) {
     if (operation.constructor.name === "AsyncFunction")
         throw refused("mailbox operations must be synchronous");
     const leases = new IdentityLeases(node.store);
+    const caller = currentCaller();
     const authorize = () => {
         // Inspected on every attempt: a ps timeout leaves this process's birth time unknown, and a retry can read it (T340).
-        const requester = inspectLeaseProcess(process.pid);
+        const requester = inspectLeaseProcess(caller.pid);
         if (requester.alive === false)
             throw refused("cannot verify the calling process");
         if (requester.alive !== true || !requester.start)
@@ -165,7 +166,7 @@ function withIdentity(node, selection, descriptors, operation) {
             const row = rowFor(node, descriptor.agent);
             if (!matches(descriptor, row))
                 continue;
-            const proof = inspectIdentityControlCaller(descriptor, process.pid, requester.start);
+            const proof = inspectIdentityControlCaller(descriptor, caller.pid, requester.start, true);
             if (proof.state === "valid")
                 candidates.set(descriptor.control_key, { descriptor, token: row.token });
             else if (proof.state === "unknown")
@@ -173,7 +174,7 @@ function withIdentity(node, selection, descriptors, operation) {
         }
         // --as must not pick a different hosted session merely because it shares a provider parent.
         // Disambiguate agy callers when ANTIGRAVITY_CONVERSATION_ID is set in the verified caller environment.
-        const envAgySid = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+        const envAgySid = caller.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
         if (!selection.session && candidates.size > 1 && envAgySid) {
             const agyMatch = [...candidates.entries()].filter(([, c]) => c.descriptor.cli === "agy" && c.descriptor.session_id === envAgySid && c.descriptor.lease_session_id === envAgySid);
             if (agyMatch.length === 1) {
@@ -217,7 +218,7 @@ function withIdentity(node, selection, descriptors, operation) {
                 const guarded = () => {
                     // Re-collect the caller proof immediately before the operation: the freshness window then
                     // measures from evidence-taken to operation-run, excluding collection time.
-                    const proof = inspectIdentityControlCaller(descriptor, process.pid, start);
+                    const proof = inspectIdentityControlCaller(descriptor, caller.pid, start);
                     if (proof.state === "invalid")
                         throw refused("the calling process no longer matches this session's identity holder");
                     if (!proof.valid || performance.now() - proof.at > 5000)

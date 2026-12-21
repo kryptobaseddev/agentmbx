@@ -6,9 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "./vendor/zod.js";
 import { canonical, sha256 } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
-import { inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
+import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { opencodeServeRoot } from "./opencode-provider.js";
-import { procTable, recordedStartMatches } from "./proc.js";
+import { cachedProcTable, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { identityTakeoverApprovalSchema } from "./identity-takeover.js";
 import { SCHEMA_VERSION } from "./store.js";
 const pid = z.number().int().positive(), label = z.string().min(1).max(300);
@@ -66,14 +66,19 @@ export function removeIdentityControl(store, controlKey) {
 }
 const sameBirth = (p, start) => p.alive === false || (p.start !== null && p.start !== start) ? "invalid" : p.alive === true && p.start === start ? "valid" : "unknown";
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
-export function inspectIdentityControlCaller(target, requesterPid, requesterStart) {
+/** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
+export function inspectIdentityControlCaller(target, requesterPid, requesterStart, reuseTable = false) {
     const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid]);
     const requester = evidence.get(requesterPid) ?? UNKNOWN_PROCESS, parent = evidence.get(target.parent_pid) ?? UNKNOWN_PROCESS, mcp = evidence.get(target.mcp_pid) ?? UNKNOWN_PROCESS;
-    // The ancestry walk must see a requester that may have spawned after any cached process table was
-    // taken, so it bypasses the shared short cache; the three-pid evidence above stays batched and cached.
-    const freshTable = procTable(0);
+    // The ancestry walk must see a requester that may have spawned after any cached process table was taken. T929: a table at
+    // most 1 s old answers only when it already holds this requester at its proven birth (the same process, so the same chain);
+    // otherwise, and whenever either birth cannot be compared, a fresh table is read. Only a table that answered is cached, and only
+    // reuseTable callers read it. The three-pid evidence above stays cached.
+    const cached = reuseTable ? cachedProcTable(1000) : null, seen = cached?.get(requesterPid)?.start;
+    const freshTable = cached && seen && recordedStartEpochMs(seen) !== null && recordedStartEpochMs(requesterStart) !== null
+        && recordedStartMatches(seen, requesterStart) ? cached : procTable(0);
     // A table without the requester (ps failed, or it predates the requester) cannot answer; one with it can, either way.
-    let current = requesterPid, ancestry = freshTable.has(requesterPid) ? "invalid" : "unknown";
+    let current = requesterPid, ancestry = requesterPid === target.parent_pid ? "valid" : freshTable.has(requesterPid) ? "invalid" : "unknown";
     for (let depth = 0; depth < 64; depth++) {
         const next = freshTable.get(current)?.ppid;
         if (!next || next === current)
@@ -106,16 +111,17 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
 export function submitIdentityControl(store, target, action, name, approval) {
     if (action === "release" && name)
         throw fail("release does not accept a target name");
+    const caller = currentCaller();
     // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
     const { requester, proof } = retryUnknown(store, () => {
-        const requester = inspectLeaseProcess(process.pid);
-        return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, process.pid, requester.start) : null };
+        const requester = inspectLeaseProcess(caller.pid);
+        return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, caller.pid, requester.start) : null };
     }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
     if (!proof || !requester.start)
         throw fail("cannot verify requester process identity");
     const now = Date.now();
     const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
-        requester_pid: process.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
+        requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
     return store.tx(() => {
         if (!proof.valid || performance.now() - proof.at > 5000)
             throw fail("run this command inside the selected provider session; its process ancestry could not be verified");

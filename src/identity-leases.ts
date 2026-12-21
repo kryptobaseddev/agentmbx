@@ -6,6 +6,15 @@ import { NAME_RE } from "./envelope.ts";
 import { _resetPsEvidenceCache, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.ts";
 import type { Store } from "./store.ts";
 
+/** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
+ *  pid comes from peer credentials. pid is the requester whose ancestry and birth prove a lease (the CLI's process.pid); invoker is
+ *  the process that asked (the CLI's process.ppid); env is the requester's environment (the daemon cannot read a peer's: empty). */
+export interface Caller { pid: number; invoker: number; env: NodeJS.ProcessEnv }
+const callerContext = new AsyncLocalStorage<Caller>();
+export const currentCaller = (): Caller => callerContext.getStore() ?? { pid: process.pid, invoker: process.ppid, env: process.env };
+/** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
+export const withCaller = <T>(caller: Caller, fn: () => T): T => callerContext.run(caller, fn);
+
 // Only a synchronous, open write operation may attest which sender it currently holds.
 const heldOperation = new AsyncLocalStorage<{ store: Store; name: string; token: string; active: boolean; readOnly: boolean }>();
 export function hasHeldIdentity(store: Store, name: string): boolean {
