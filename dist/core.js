@@ -229,7 +229,7 @@ function sendMessageImpl(node, input) {
             }
         }
     };
-    const outcome = withBusyRetry(attempt, { store: node.store });
+    const outcome = withBusyRetry(attempt, { store: node.store, deadlineMs: input.busyDeadlineMs });
     if ("duplicate" in outcome) {
         const id = outcome.duplicate;
         const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id);

@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "./vendor/zod.js";
 import { canonical, sha256 } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
-import { inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
+import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { opencodeServeRoot } from "./opencode-provider.js";
 import { procTable, recordedStartMatches } from "./proc.js";
 import { identityTakeoverApprovalSchema } from "./identity-takeover.js";
@@ -106,16 +106,17 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
 export function submitIdentityControl(store, target, action, name, approval) {
     if (action === "release" && name)
         throw fail("release does not accept a target name");
+    const caller = currentCaller();
     // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
     const { requester, proof } = retryUnknown(store, () => {
-        const requester = inspectLeaseProcess(process.pid);
-        return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, process.pid, requester.start) : null };
+        const requester = inspectLeaseProcess(caller.pid);
+        return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, caller.pid, requester.start) : null };
     }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
     if (!proof || !requester.start)
         throw fail("cannot verify requester process identity");
     const now = Date.now();
     const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
-        requester_pid: process.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
+        requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
     return store.tx(() => {
         if (!proof.valid || performance.now() - proof.at > 5000)
             throw fail("run this command inside the selected provider session; its process ancestry could not be verified");

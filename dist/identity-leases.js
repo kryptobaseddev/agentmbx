@@ -4,6 +4,10 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.js";
 import { _resetPsEvidenceCache, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.js";
+const callerContext = new AsyncLocalStorage();
+export const currentCaller = () => callerContext.getStore() ?? { pid: process.pid, invoker: process.ppid, env: process.env };
+/** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
+export const withCaller = (caller, fn) => callerContext.run(caller, fn);
 // Only a synchronous, open write operation may attest which sender it currently holds.
 const heldOperation = new AsyncLocalStorage();
 export function hasHeldIdentity(store, name) {
