@@ -24,6 +24,14 @@
    "reason": "cli.ts:1010-1028 calls renewLease and audits relay_lease.renewed; manual counterpart of the daemon's renewDueLeases (cli.ts:1326). Only 'agent-lease show' is run by relay-leases.test.ts; renewLease is unit-tested there, the CLI path is not.",
    "tests": []
   },
+  "cli:agent-lease show": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts reads storedLease without renewing it. A returning agent can inspect the local lease without contacting the relay. relay-leases.test.ts exercises the empty case.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
+  },
   "cli:agents": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -443,6 +451,14 @@
    "reason": "cli.ts:1863-1878 makeDevice certificate (T790 v2 renew/rotation), issueSigned + pushPolicy to peers. wake-policy.test.ts only matches the hint text and uses makeDevice directly; no CLI test.",
    "tests": []
   },
+  "cli:owner attest": {
+   "verdict": "remove",
+   "review": "source-reviewed",
+   "reason": "Same open gap as owner clear (T865). The CLI records a signed attestation but no production caller consumes currentSessionClearance. Hide until a consumer exists. The fixture proves issuance and revocation only.",
+   "tests": [
+    "provenance-reads-clear.test.ts"
+   ]
+  },
   "cli:owner autonomy": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -679,8 +695,26 @@
   "cli:receipts subscribe": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1030-1040 subscribeReceipts/unsubscribeReceipts/receiptSubscription (T597). lead-controls.test.ts calls the functions; no CLI test.",
-   "tests": []
+   "reason": "The sender can opt in and change receipt filters under its lease. subscribeReceipts preserves the original boundary across CLI invocations.",
+   "tests": [
+    "cli-lease.test.ts"
+   ]
+  },
+  "cli:receipts subscription": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The read-only CLI looks up receiptSubscription for the current sender. Agents can check persistent state without changing subscriptions.",
+   "tests": [
+    "cli-lease.test.ts"
+   ]
+  },
+  "cli:receipts unsubscribe": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The sender can stop coalesced push under its own lease. unsubscribeReceipts reports whether a subscription was present.",
+   "tests": [
+    "cli-lease.test.ts"
+   ]
   },
   "cli:relay": {
    "verdict": "keep",
@@ -4113,10 +4147,6 @@
   {
    "id": "relay-lease-cli",
    "detail": "agent-lease renew, owner revoke-agent and the success path of owner enrol-agent are not run as commands. relay-leases.test.ts covers agent-key init, agent-lease show and one enrol-agent refusal."
-  },
-  {
-   "id": "receipts-subscribe-cli",
-   "detail": "receipts subscribe, unsubscribe and subscription have no CLI test (lead-controls.test.ts calls the functions)."
   },
   {
    "id": "daemon-install-service",
