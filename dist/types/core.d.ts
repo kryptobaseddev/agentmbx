@@ -9,6 +9,7 @@ import { nexusStatus as nexusStatusImpl } from "./nexus-presence.ts";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
+export { RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "./catchup.ts";
 export * from "./task-coord.ts";
 export type Kind = Envelope["kind"];
 export declare const KINDS: readonly Kind[];

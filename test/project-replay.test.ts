@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { catchupKey, projectCatchupKey } from "../src/catchup.ts";
+import { catchupKey, projectCatchupKey, RESYNC_HORIZON_MS } from "../src/catchup.ts";
 import { canonical, signData } from "../src/crypto.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
@@ -84,7 +84,12 @@ function world(t: TestContext) {
     try { return (d.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(id, agent) as { state: string }).state; }
     finally { d.close(); }
   };
-  return { projA, designate, revoke, send, connect, kv, stateOf };
+  // T943: move one stored time back while the MCP server holds the store open.
+  const write = (sql: string, ...args: (string | number)[]) => {
+    const d = new DatabaseSync(join(home, "mbx.db"));
+    try { d.exec("PRAGMA busy_timeout=5000"); d.prepare(sql).run(...args); } finally { d.close(); }
+  };
+  return { projA, designate, revoke, send, connect, kv, stateOf, write };
 }
 
 const parsed = (result: unknown) => JSON.parse((result as { content: { text: string }[] }).content[0].text) as ReplayPage & {
@@ -337,4 +342,35 @@ test("T553: replaying or fetching project mail does not acknowledge it", async (
   assert.deepEqual(ids(fetched), [mailed]);
   assert.equal(fetched.catchup!.position, 0);
   assert.equal(w.stateOf(mailed, slot), "delivered");
+});
+
+test("T943: project catch-up answers RESYNC_REQUIRED for fetch and commit past the horizon, and restart now recovers", async (t) => {
+  const w = world(t);
+  const slot = slotFor(CLEO_ID);
+  w.designate("agentmbx-lead");
+  const lead = await w.connect("agentmbx-lead");
+  parsed(await call(lead, "mbx_catchup", { project_mailbox: "agentmbx" }));
+  const late = w.send(["agentmbx"]);
+  const page = parsed(await call(lead, "mbx_catchup", { project_mailbox: "agentmbx" }));
+  assert.deepEqual(ids(page), [late]);
+  // A fixed offset of the horizon plus one day for both the last advance and the arrival.
+  const back = RESYNC_HORIZON_MS + 86_400_000;
+  const record = JSON.parse(w.kv(projectCatchupKey(slot))!) as { updated_at: number; position: number };
+  w.write("UPDATE kv SET v=? WHERE k=?", JSON.stringify({ ...record, updated_at: record.updated_at - back }), projectCatchupKey(slot));
+  w.write("UPDATE messages SET received_at=? WHERE id=?", new Date(Date.now() - back).toISOString(), late);
+  const stored = w.kv(projectCatchupKey(slot));
+  for (const args of [{ project_mailbox: "agentmbx" }, { project_mailbox: "agentmbx", commit: page.next_cursor }]) {
+    const refused = await call(lead, "mbx_catchup", args);
+    assert.equal(refused.isError, true, textOf(refused));
+    const body = JSON.parse(textOf(refused)) as { error: { code: string; resync_required: { horizon_ms: number; position: number; missed: number } } };
+    assert.equal(body.error.code, "RESYNC_REQUIRED");
+    assert.deepEqual([body.error.resync_required.horizon_ms, body.error.resync_required.position, body.error.resync_required.missed], [RESYNC_HORIZON_MS, record.position, 1]);
+    assert.equal(w.kv(projectCatchupKey(slot)), stored, "a refusal never moves the checkpoint");
+  }
+  const restarted = parsed(await call(lead, "mbx_catchup", { project_mailbox: "agentmbx", restart: "now" })) as unknown as { restarted: string; skipped: object; open: object };
+  assert.equal(restarted.restarted, "now");
+  assert.deepEqual(restarted.skipped, { visible: 1, pruned: 0 });
+  assert.deepEqual(restarted.open, { total: 1, ids: [late] });
+  assert.deepEqual(ids(parsed(await call(lead, "mbx_catchup", { project_mailbox: "agentmbx" }))), [], "the fresh cursor re-delivers nothing as new");
+  assert.equal(w.stateOf(late, slot), "delivered", "a restart acks nothing");
 });

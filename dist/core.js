@@ -23,6 +23,8 @@ import { version } from "./version.js";
 import { nexusStatus as nexusStatusImpl, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export { FLEET_SOURCE };
+// T943: the offline retry horizon shared with cleo sync (one value; a return at or beyond it must resync).
+export { RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "./catchup.js";
 // task/v1 task-coordination helpers (pure; also exported from agentmbx/relay).
 export * from "./task-coord.js";
 export const KINDS = ["message", "request", "reply", "status", "decision", "alert", "task"];
