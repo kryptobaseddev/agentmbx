@@ -31,8 +31,16 @@ export function surfaces({ discoverTests = true } = {}) {
   // CLI: the first one or two words of each "agentmbx …" line in HELP (a second word counts when it is a plain subcommand).
   const cli = source["src/cli.ts"];
   const help = cli.slice(cli.indexOf("const HELP = `"), cli.indexOf("`;", cli.indexOf("const HELP = `")));
-  const cmds = uniq([...help.matchAll(/agentmbx ((?:[a-z][a-z0-9-]*)(?:[ |](?!agentmbx)[a-z][a-z0-9-]*)?)/g)].map(m => m[1])
-    .flatMap(c => { if (c.includes("|")) return c.split("|"); const [a, b] = c.split(" "); return b && !/^(and|then|on|the|or|in|to|with|is|runs?)$/.test(b) ? [`${a} ${b}`] : [a]; }));
+  // Expand "receipts subscribe [flags] | receipts unsubscribe" only for the
+  // same verb. A pipe between options or argument values is not a command.
+  const usage = help.replace(/^ +agentmbx ([a-z][a-z0-9-]*) .*$/gm,
+    (line, verb) => line.replaceAll(" | " + verb + " ", " | agentmbx " + verb + " "));
+  const cmds = uniq([...usage.matchAll(/agentmbx ([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)(?: (?!agentmbx)([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*))?/g)]
+    .flatMap(([, verb, actions]) => {
+      if (verb.includes("|")) return verb.split("|"); // read|thread
+      if (!actions || /^(and|then|on|the|or|in|to|with|is|runs?)$/.test(actions)) return [verb];
+      return actions.split("|").map(action => verb + " " + action); // agent-lease renew|show
+    }));
   for (const c of cmds.sort()) {
     const words = c.split(" ");
     const re = new RegExp(`["'\`](?:${esc(words[0])})["'\`][^\\n]*${words[1] ? `["'\`]${esc(words[1])}["'\`]` : ""}|agentmbx ${esc(c)}\\b|bin/agentmbx\\.js"?\\)?,?\\s*\\[?[^\\n]*["']${esc(words[0])}["']${words[1] ? `,\\s*["']${esc(words[1])}["']` : ""}`);

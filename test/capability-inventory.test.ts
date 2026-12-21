@@ -22,6 +22,15 @@ test("T934: the daemon inventory includes both envelope versions exactly once", 
   assert.ok(!all.some(s => s.kind === "relay-http" && s.name === "/v2/"), "a version prefix is not an endpoint");
 });
 
+test("T859: grouped CLI actions have separate verdicts without treating flag values as commands", () => {
+  const rows = surfaces({ discoverTests: false }) as { id: string }[];
+  const family = (name: string) => rows.filter(r => r.id.startsWith("cli:" + name + " ")).map(r => r.id);
+  assert.deepEqual(family("receipts"), ["cli:receipts subscribe", "cli:receipts subscription", "cli:receipts unsubscribe"]);
+  assert.deepEqual(family("agent-lease"), ["cli:agent-lease renew", "cli:agent-lease show"]);
+  assert.ok(family("owner").includes("cli:owner attest"));
+  assert.deepEqual(family("archive"), []);
+});
+
 test("T846: every surface has a keep/consolidate/remove verdict with a reason, and no verdict outlives its surface", () => {
   assert.deepEqual(check(), []);
 });

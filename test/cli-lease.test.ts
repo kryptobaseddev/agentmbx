@@ -72,7 +72,30 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI guar
   assert.equal(cliCommand(home, "ack", message, ...selected).status, 0);
   const acked = guarded(home, selection, "ack", message); assert.equal(acked.status, 0, acked.stderr);
   assert.equal(node.inbox(me.agent).length, 0);
+  // T859: each command opens a fresh process. A filter change must keep the original replay boundary.
+  const receipts = (...args: string[]) => {
+    const r = cliCommand(home, "receipts", ...args, ...selected);
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.equal(receipts("subscription", "--json"), "null");
+  const sub = JSON.parse(receipts("subscribe", "--json"));
+  assert.deepEqual(sub.states, ["read", "acked"]);
+  assert.equal(sub.by, `${me.agent}@alpha (${cli} ${sid})`);
+  assert.match(sub.since, /^[0-9A-Z]{26}$/);
+  const changed = JSON.parse(receipts("subscribe", "--states", "delivered, read,delivered", "--json"));
+  assert.deepEqual(changed, { ...sub, states: ["delivered", "read"] });
+  const bad = cliCommand(home, "receipts", "subscribe", "--states", "seen", ...selected);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /states must be/);
+  assert.deepEqual(JSON.parse(receipts("subscription", "--json")), changed);
+  assert.equal(receipts("unsubscribe"), "unsubscribed");
+  assert.equal(receipts("subscription", "--json"), "null");
+  assert.equal(receipts("unsubscribe"), "not subscribed");
   assert.notEqual((await call("mbx_identity", { action: "release" })).isError, true);
+  for (const verb of ["subscribe", "subscription", "unsubscribe"]) {
+    assert.equal(cliCommand(home, "receipts", verb, ...selected).status, 1, `released lease: ${verb}`);
+  }
   assert.equal(guarded(home, selection).status, 1, "a released descriptor cannot authorize a mailbox operation");
   for (const args of [["inbox"], ["read", message], ["thread", message], ["search", "guarded"], ["ack", message], ["send", "--reply-to", message, "--to", "sender", "-m", "forbidden"]]) {
     assert.equal(cliCommand(home, ...args, ...selected).status, 1, `released CLI ${args[0]} must be fenced`);
