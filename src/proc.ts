@@ -195,12 +195,9 @@ export const _resetPsEvidenceCache = () => { psEvidence = null; };
 export type FreshProc = { ppid: number; start: string };
 /** A read's answer for one pid: the process, "gone" (proven: ESRCH or a zombie), or null (unknown: the read failed). */
 export type FreshRead = FreshProc | "gone" | null;
-/** Test seam: the async ps runner for targeted reads. Production code never reassigns it. */
-export const procReadSeams: { psAsync: (args: string[], timeoutMs: number) => Promise<string> } = {
-  psAsync: (args, timeoutMs) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() },
-    // Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).
-    (e, out) => (e && (e as { code?: unknown }).code !== 1 ? reject(e) : resolve(out ?? "")))),
-};
+const psAsync = (args: string[], timeoutMs: number) => new Promise<string>((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() },
+  // Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).
+  (e, out) => (e && (e as { code?: unknown }).code !== 1 ? reject(e) : resolve(out ?? ""))));
 const PS_UTC_ENV = () => ({ ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" });
 const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4})\s*$/;
 /** Up to this many pids are read one `ps -p` each (about 2.5 ms, in parallel when async); more read one full table (about 30 ms).
@@ -230,8 +227,13 @@ const validPids = (pids: Iterable<number>) => [...new Set(pids)].filter(p => Num
 export const procParallel: { readSync: ((pids: number[], timeoutMs: number) => Map<number, FreshRead>) | null } = { readSync: null };
 
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
-export function readProcsFresh(pids: Iterable<number>, timeoutMs = 1000): Map<number, FreshRead> {
-  const out = new Map<number, FreshRead>(), want = validPids(pids);
+export const readProcsFresh = (pids: Iterable<number>, timeoutMs = 1000): Map<number, FreshRead> => procReadSeams.readSync(validPids(pids), timeoutMs);
+/** Read `pids` now, in parallel. Nothing is cached: every call reads. */
+export const readProcsFreshAsync = (pids: Iterable<number>, timeoutMs = 1000): Promise<Map<number, FreshRead>> => procReadSeams.readAsync(validPids(pids), timeoutMs);
+
+/** /proc on Linux (sync either way), else one `ps -p` per pid (the daemon thread's parallel read on the RPC worker). */
+function readSyncImpl(want: number[], timeoutMs: number): Map<number, FreshRead> {
+  const out = new Map<number, FreshRead>();
   if (procSeams.platform === "linux") { for (const pid of want) out.set(pid, linuxFresh(pid)); return out; }
   if (procParallel.readSync && want.length > 1 && want.length <= TARGETED_MAX) return procParallel.readSync(want, timeoutMs);
   const run = (group: number[]) => {
@@ -245,18 +247,21 @@ export function readProcsFresh(pids: Iterable<number>, timeoutMs = 1000): Map<nu
   return out;
 }
 
-/** Read `pids` now, in parallel. Nothing is cached: every call reads. */
-export async function readProcsFreshAsync(pids: Iterable<number>, timeoutMs = 1000): Promise<Map<number, FreshRead>> {
-  const out = new Map<number, FreshRead>(), want = validPids(pids);
+async function readAsyncImpl(want: number[], timeoutMs: number): Promise<Map<number, FreshRead>> {
+  const out = new Map<number, FreshRead>();
   if (procSeams.platform === "linux") { for (const pid of want) out.set(pid, linuxFresh(pid)); return out; }
   const groups = want.length > TARGETED_MAX ? [want] : want.map(p => [p]);
   await Promise.all(groups.map(async (group) => {
     processEvidenceSpawns.count += 1;
-    const text = await procReadSeams.psAsync(psArgs(group), timeoutMs).catch(() => null);
+    const text = await psAsync(psArgs(group), timeoutMs).catch(() => null);
     freshFrom(group, text, out);
   }));
   return out;
 }
+/** Test seam: the platform's targeted readers, as one interface on every platform. Production code never reassigns them. */
+export const procReadSeams: { readSync: (pids: number[], timeoutMs: number) => Map<number, FreshRead>; readAsync: (pids: number[], timeoutMs: number) => Promise<Map<number, FreshRead>> } = {
+  readSync: readSyncImpl, readAsync: readAsyncImpl,
+};
 
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,

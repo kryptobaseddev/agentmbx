@@ -13,7 +13,28 @@ import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
-import { procReadSeams, procSeams, ProcView, withProcView } from "../src/proc.ts";
+import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
+
+/** What a fresh read of this process shows, injected at the platform-neutral reader (ps on macOS, /proc on Linux): self() gives
+ *  the answer, undefined meaning the real read. fail() makes a read fail (every pid unknown); delayMs holds an async read. */
+function injectReads(t: import("node:test").TestContext, o: { self?: () => FreshRead | undefined; fail?: () => boolean; delayMs?: () => number }) {
+  const saved = { ...procReadSeams }, stats = { reads: 0 };
+  const shape = (pids: number[], real: Map<number, FreshRead> | null) => {
+    if (!real) return new Map(pids.map((p): [number, FreshRead] => [p, null]));
+    const v = pids.includes(process.pid) ? o.self?.() : undefined;
+    if (v !== undefined) real.set(process.pid, v);
+    return real;
+  };
+  procReadSeams.readSync = (pids, ms) => { stats.reads++; return shape(pids, o.fail?.() ? null : saved.readSync(pids, ms)); };
+  procReadSeams.readAsync = async (pids, ms) => {
+    stats.reads++;
+    const d = o.delayMs?.() ?? 0;
+    if (d) await new Promise((r) => setTimeout(r, d));
+    return shape(pids, o.fail?.() ? null : await saved.readAsync(pids, ms));
+  };
+  t.after(() => { Object.assign(procReadSeams, saved); });
+  return stats;
+}
 
 const enc = (o: unknown) => `MBXRPC1 ${Buffer.from(JSON.stringify(o)).toString("base64")}\n`;
 
@@ -262,14 +283,13 @@ test("the deadline bounds the peer lookup, and unknown, duplicate and committed 
 // T935: many requests on one connection, the peer lookup once per connection, and a fresh peer read on every request.
 test("one connection carries many requests: one peer lookup, answers by id, a reborn peer refused and proven again", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-conn-")), node = new MbxNode(join(root, "mail"), { host: "alpha" }), sock = join(root, "s.sock");
-  const saved = procReadSeams.psAsync;
   let lookups = 0, reborn = false;
   const host = startRpcHost(node, async () => { lookups++; return process.pid; }, { inline: true });
   const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); host.serve(c, b, 1 << 20); } }); });
   await new Promise<void>((r) => srv.listen(sock, r));
-  t.after(() => { procReadSeams.psAsync = saved; rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  t.after(() => { rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   // A reborn peer: the same pid at another birth (the fresh read is the only place that can tell).
-  procReadSeams.psAsync = async (args, ms) => reborn && args.includes(String(process.pid)) ? `${process.pid} 1 S Mon Jan  1 00:00:00 2001\n` : saved(args, ms);
+  injectReads(t, { self: () => reborn ? { ppid: 1, start: "ps-utc:Mon Jan 1 00:00:00 2001" } : undefined });
   type Res = { id: unknown; ok: boolean; error?: { code: string; outcome: string } };
   const open = () => {
     const c = connectTo(sock), got: Res[] = [], waiters: (() => void)[] = []; let buf = "";
@@ -303,19 +323,17 @@ test("one connection carries many requests: one peer lookup, answers by id, a re
   await b.end();
 });
 
-test("a request's process view never keeps an unknown read and reads every pid at most once while fresh", { skip: process.platform === "linux" }, (t) => {
-  const saved = procSeams.ps;
-  t.after(() => { procSeams.ps = saved; });
-  let reads = 0, fail = true;
-  procSeams.ps = (args, o) => { reads++; if (fail) throw new Error("ps timed out"); return saved(args, o); };
+test("a request's process view never keeps an unknown read and reads every pid at most once while fresh", (t) => {
+  let fail = true;
+  const stats = injectReads(t, { fail: () => fail });
   const view = new ProcView();
   assert.equal(view.lookup(process.pid), null, "a failed read is unknown");
   fail = false;
   const p = view.lookup(process.pid);
-  assert.equal(reads, 2, "the unknown answer was not kept: the next lookup read again");
-  assert.ok(p && p !== "gone" && p.ppid === process.ppid && p.start.startsWith("ps-utc:"));
+  assert.equal(stats.reads, 2, "the unknown answer was not kept: the next lookup read again");
+  assert.ok(p && p !== "gone" && p.ppid === process.ppid && /^(ps-utc|linux):/.test(p.start));
   view.lookup(process.pid);
-  assert.equal(reads, 2, "a settled answer serves the same request while fresh");
+  assert.equal(stats.reads, 2, "a settled answer serves the same request while fresh");
   const table = view.table();
   assert.equal(table.get(process.pid)?.ppid, process.ppid);
   assert.equal(table.unknown, false);
@@ -324,16 +342,15 @@ test("a request's process view never keeps an unknown read and reads every pid a
 // ---- T935 review: each test below failed before its fix -------------------------------------------------------------------
 type Ans = { id: unknown; ok: boolean; data?: Record<string, unknown>; error?: { code: string; outcome: string } };
 const birthOf = async (pid: number) => (await (await import("../src/proc.ts")).readProcsFreshAsync([pid])).get(pid) as { start: string };
-const psRow = (start: string) => `${process.pid} ${process.ppid} S ${start.slice("ps-utc:".length)}\n`;
 /** An inline RPC host behind its own socket, with an injected peer lookup, and a client that matches answers by id. */
 async function rpcFixture(t: import("node:test").TestContext, lineMax = 1 << 20) {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-rev-")), node = new MbxNode(join(root, "mail"), { host: "alpha" }), sock = join(root, "s.sock");
   node.registerAgent("peer");
-  const saved = procReadSeams.psAsync, f = { lookups: 0, lookup: async (): Promise<number | null> => process.pid };
+  const f = { lookups: 0, lookup: async (): Promise<number | null> => process.pid };
   const host = startRpcHost(node, () => { f.lookups++; return f.lookup(); }, { inline: true });
   const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); host.serve(c, b, lineMax); } }); });
   await new Promise<void>((r) => srv.listen(sock, r));
-  t.after(() => { procReadSeams.psAsync = saved; rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  t.after(() => { rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const open = () => {
     const c = connectTo(sock), got = new Map<unknown, Ans>(), waiters: (() => void)[] = []; let buf = "", ended = false;
     c.on("data", (d) => { buf += d; for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) { const r = JSON.parse(Buffer.from(buf.slice(0, nl), "base64").toString("utf8")) as Ans; got.set(r.id, r); buf = buf.slice(nl + 1); waiters.splice(0).forEach((w) => w()); } });
@@ -347,15 +364,14 @@ async function rpcFixture(t: import("node:test").TestContext, lineMax = 1 << 20)
       ended: async () => { await wait(() => false); },
     };
   };
-  return { node, f, open, saved };
+  return { node, f, open };
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 test("review 1: the peer pid binds with its birth when lsof answers, even when the request that asked has timed out", async (t) => {
-  const { f, open, saved } = await rpcFixture(t);
-  const real = (await birthOf(process.pid)).start;
-  let birth = real;
-  procReadSeams.psAsync = async (args, ms) => args.includes(String(process.pid)) && args.includes("-p") ? psRow(birth) : saved(args, ms);
+  const { f, open } = await rpcFixture(t);
+  let birth: string | null = null; // null: the real read
+  injectReads(t, { self: () => birth === null ? undefined : { ppid: process.ppid, start: birth } });
   f.lookup = () => new Promise((r) => setTimeout(() => r(process.pid), 60));
   const a = open();
   a.send(1, "status", {}, 20);
@@ -371,42 +387,41 @@ test("review 1: the peer pid binds with its birth when lsof answers, even when t
   const b = open(), before = f.lookups;
   b.send(1);
   assert.deepEqual([(await b.answer(1)).error?.code], ["E_RPC_PEER"]);
-  birth = real;
+  birth = null;
   b.send(2);
   assert.equal((await b.answer(2)).ok, true);
   assert.equal(f.lookups, before + 2, "a refused birth left nothing bound");
 });
 
 test("review 2: a proven connection whose peer exited is refused on its next request, even after the pid is reused", async (t) => {
-  const { node, f, open, saved } = await rpcFixture(t);
-  const real = (await birthOf(process.pid)).start, savedPs = procSeams.ps;
-  t.after(() => { procSeams.ps = savedPs; });
-  let row = psRow(real);
-  // The injected process view: what a fresh read of the bound pid shows now.
-  procReadSeams.psAsync = async (args, ms) => args.includes(String(process.pid)) && args.includes("-p") ? row : saved(args, ms);
-  procSeams.ps = (args, o) => args.includes(String(process.pid)) && args.includes("-p") ? row : savedPs(args, o);
+  const { node, f, open } = await rpcFixture(t);
+  // The injected process view: what a fresh read of the bound pid shows now (undefined: the real process).
+  let now: FreshRead | undefined;
+  injectReads(t, { self: () => now });
   const a = open(), send = { as: "solo", to: "peer", subject: "s", body: "x" };
   a.send(1, "send", { ...send, idempotency_key: "r2-a" });
   assert.equal((await a.answer(1)).ok, true);
   // The proven process exits (fd passed on first); its pid is reused by another process, born later.
-  row = `${process.pid} 1 S Mon Dec 21 09:00:00 2026\n`;
+  now = { ppid: 1, start: "ps-utc:Mon Dec 21 09:00:00 2026" };
   f.lookup = async () => null; // lsof no longer finds the proven process
   a.send(2, "send", { ...send, idempotency_key: "r2-b" });
   const r = await a.answer(2);
   assert.deepEqual([r.ok, r.error?.code, r.error?.outcome], [false, "E_RPC_PEER", "none"]);
   // A zombie (exited, not yet reaped) is refused the same way, and nothing was ever sent as the new process.
-  row = `${process.pid} 1 Z ${real.slice("ps-utc:".length)}\n`;
+  now = "gone";
   a.send(3, "status");
   assert.deepEqual([(await a.answer(3)).error?.code], ["E_RPC_PEER"]);
   assert.equal(node.store.get("idem:solo:r2-b"), undefined);
 });
 
 test("review 3: a request whose deadline passed during its process read is never dispatched", async (t) => {
-  const { node, open, saved } = await rpcFixture(t);
+  const { node, open } = await rpcFixture(t);
+  let delay = 0;
+  injectReads(t, { delayMs: () => delay });
   const a = open();
   a.send(1);
   assert.equal((await a.answer(1)).ok, true); // binds the peer
-  procReadSeams.psAsync = async (args, ms) => { await sleep(300); return saved(args, ms); };
+  delay = 300;
   a.send(2, "send", { as: "solo", to: "peer", subject: "s", body: "x", idempotency_key: "r3" }, 200);
   assert.equal((await a.answer(2)).error?.code, "E_DEADLINE");
   await sleep(400);
@@ -438,28 +453,27 @@ test("review 6 and unknown-retry: a re-check reads its own fresh evidence; unkno
   const { inspectIdentityControlCaller } = await import("../src/identity-control.ts");
   const { retryUnknown } = await import("../src/identity-leases.ts");
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-view-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
-  const saved = procSeams.ps;
-  t.after(() => { procSeams.ps = saved; node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const start = (await birthOf(process.pid)).start;
   const d = { v: 1 as const, cli: "claude", session_id: "s", lease_session_id: "s", control_key: "k", mcp_pid: process.pid, mcp_start: start,
     parent_pid: process.pid, parent_start: start, agent: "a", generation: null };
-  let reads = 0, failing = 0;
-  procSeams.ps = (args, o) => { reads++; if (failing > 0) { failing--; throw new Error("ps timed out"); } return saved(args, o); };
+  let failing = 0;
+  const stats = injectReads(t, { fail: () => failing > 0 && failing-- > 0 });
   const view = new ProcView();
   withProcView(view, () => {
     assert.equal(inspectIdentityControlCaller(d, process.pid, start, true).state, "valid");
-    const selected = reads;
+    const selected = stats.reads;
     assert.equal(inspectIdentityControlCaller(d, process.pid, start, true).state, "valid");
-    assert.equal(reads, selected, "a selecting proof may reuse the request's read");
+    assert.equal(stats.reads, selected, "a selecting proof may reuse the request's read");
     assert.equal(inspectIdentityControlCaller(d, process.pid, start).state, "valid");
-    assert.ok(reads > selected, "the re-check read again");
+    assert.ok(stats.reads > selected, "the re-check read again");
     // A failed read is unknown (never invalid), is not kept, and every retry reads again until one answers.
     failing = 2;
-    const before = reads, seen: string[] = [];
+    const before = stats.reads, seen: string[] = [];
     const proof = retryUnknown(node.store, () => { const p = inspectIdentityControlCaller(d, process.pid, start); seen.push(p.state); return p; }, (p) => p.state === "unknown");
     assert.deepEqual(seen, ["unknown", "unknown", "valid"]);
     assert.equal(proof.state, "valid");
-    assert.equal(reads - before, 3, "each attempt read: no failed read was reused");
+    assert.equal(stats.reads - before, 3, "each attempt read: no failed read was reused");
   });
 });
 

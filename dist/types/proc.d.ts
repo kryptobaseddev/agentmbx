@@ -68,18 +68,19 @@ export type FreshProc = {
 };
 /** A read's answer for one pid: the process, "gone" (proven: ESRCH or a zombie), or null (unknown: the read failed). */
 export type FreshRead = FreshProc | "gone" | null;
-/** Test seam: the async ps runner for targeted reads. Production code never reassigns it. */
-export declare const procReadSeams: {
-    psAsync: (args: string[], timeoutMs: number) => Promise<string>;
-};
 /** T935: on the RPC worker, reads several pids in parallel on the daemon thread while the worker waits; unset elsewhere. */
 export declare const procParallel: {
     readSync: ((pids: number[], timeoutMs: number) => Map<number, FreshRead>) | null;
 };
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
-export declare function readProcsFresh(pids: Iterable<number>, timeoutMs?: number): Map<number, FreshRead>;
+export declare const readProcsFresh: (pids: Iterable<number>, timeoutMs?: number) => Map<number, FreshRead>;
 /** Read `pids` now, in parallel. Nothing is cached: every call reads. */
-export declare function readProcsFreshAsync(pids: Iterable<number>, timeoutMs?: number): Promise<Map<number, FreshRead>>;
+export declare const readProcsFreshAsync: (pids: Iterable<number>, timeoutMs?: number) => Promise<Map<number, FreshRead>>;
+/** Test seam: the platform's targeted readers, as one interface on every platform. Production code never reassigns them. */
+export declare const procReadSeams: {
+    readSync: (pids: number[], timeoutMs: number) => Map<number, FreshRead>;
+    readAsync: (pids: number[], timeoutMs: number) => Promise<Map<number, FreshRead>>;
+};
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
  * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an

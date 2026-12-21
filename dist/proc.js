@@ -220,12 +220,9 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
     return psEvidence = { at, table };
 }
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
-/** Test seam: the async ps runner for targeted reads. Production code never reassigns it. */
-export const procReadSeams = {
-    psAsync: (args, timeoutMs) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() }, 
-    // Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).
-    (e, out) => (e && e.code !== 1 ? reject(e) : resolve(out ?? "")))),
-};
+const psAsync = (args, timeoutMs) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() }, 
+// Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).
+(e, out) => (e && e.code !== 1 ? reject(e) : resolve(out ?? ""))));
 const PS_UTC_ENV = () => ({ ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" });
 const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4})\s*$/;
 /** Up to this many pids are read one `ps -p` each (about 2.5 ms, in parallel when async); more read one full table (about 30 ms).
@@ -260,8 +257,12 @@ const validPids = (pids) => [...new Set(pids)].filter(p => Number.isSafeInteger(
 /** T935: on the RPC worker, reads several pids in parallel on the daemon thread while the worker waits; unset elsewhere. */
 export const procParallel = { readSync: null };
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
-export function readProcsFresh(pids, timeoutMs = 1000) {
-    const out = new Map(), want = validPids(pids);
+export const readProcsFresh = (pids, timeoutMs = 1000) => procReadSeams.readSync(validPids(pids), timeoutMs);
+/** Read `pids` now, in parallel. Nothing is cached: every call reads. */
+export const readProcsFreshAsync = (pids, timeoutMs = 1000) => procReadSeams.readAsync(validPids(pids), timeoutMs);
+/** /proc on Linux (sync either way), else one `ps -p` per pid (the daemon thread's parallel read on the RPC worker). */
+function readSyncImpl(want, timeoutMs) {
+    const out = new Map();
     if (procSeams.platform === "linux") {
         for (const pid of want)
             out.set(pid, linuxFresh(pid));
@@ -288,9 +289,8 @@ export function readProcsFresh(pids, timeoutMs = 1000) {
             run([pid]);
     return out;
 }
-/** Read `pids` now, in parallel. Nothing is cached: every call reads. */
-export async function readProcsFreshAsync(pids, timeoutMs = 1000) {
-    const out = new Map(), want = validPids(pids);
+async function readAsyncImpl(want, timeoutMs) {
+    const out = new Map();
     if (procSeams.platform === "linux") {
         for (const pid of want)
             out.set(pid, linuxFresh(pid));
@@ -299,11 +299,15 @@ export async function readProcsFreshAsync(pids, timeoutMs = 1000) {
     const groups = want.length > TARGETED_MAX ? [want] : want.map(p => [p]);
     await Promise.all(groups.map(async (group) => {
         processEvidenceSpawns.count += 1;
-        const text = await procReadSeams.psAsync(psArgs(group), timeoutMs).catch(() => null);
+        const text = await psAsync(psArgs(group), timeoutMs).catch(() => null);
         freshFrom(group, text, out);
     }));
     return out;
 }
+/** Test seam: the platform's targeted readers, as one interface on every platform. Production code never reassigns them. */
+export const procReadSeams = {
+    readSync: readSyncImpl, readAsync: readAsyncImpl,
+};
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
  * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
