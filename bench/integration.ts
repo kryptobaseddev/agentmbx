@@ -1,0 +1,322 @@
+// T942: whole-integration benchmark. Times the flows agents use (CLI verbs, MBXRPC1, MCP tool calls, end-to-end wake delivery,
+// MCP cold start, idle RSS) against one or two builds, each in its own temp MBX_HOME, HOME and XDG dirs with its own daemon.
+// It never touches ~/.local/share/agentmbx or the live daemon: every child gets a built-from-scratch environment.
+//
+//   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,e2e,cold,rss] [--json <file>]
+//
+// The current build is this checkout's dist/ (bin/agentmbx.js without AGENTMBX_DEV), the same shape npm installs.
+// Prints a markdown table (flow, baseline p50/p95, current p50/p95, speedup); flows a build lacks are n/a.
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { cpus, loadavg, tmpdir, totalmem } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const arg = (k: string) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : undefined; };
+const N = Math.max(1, Number(arg("n") ?? 30));
+const ONLY = new Set((arg("only") ?? "cli,rpc,mcp,e2e,cold,rss").split(","));
+const WARMUP = 3;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const now = () => performance.now();
+
+export interface Stats { n: number; p50: number; p95: number; max: number }
+/** Nearest-rank percentiles over the samples, in ms. */
+export function stats(xs: number[]): Stats {
+  const s = [...xs].sort((a, b) => a - b), at = (p: number) => s[Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1))]!;
+  return { n: s.length, p50: at(0.5), p95: at(0.95), max: s[s.length - 1]! };
+}
+type Result = Stats | { na: string } | { mb: number };
+interface Build { label: string; pkg: string; version: string; lib: string }
+
+function build(label: string, pkg: string): Build {
+  const version = (JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")) as { version: string }).version;
+  return { label, pkg, version, lib: join(pkg, "dist") };
+}
+
+/** A temp world: its own HOME, XDG dirs and MBX_HOME, and an environment built from nothing but PATH. */
+function world(tag: string) {
+  const root = mkdtempSync(join(tmpdir(), `mbxb-${tag}-`)), home = join(root, "m"), proj = join(root, "p");
+  mkdirSync(proj); mkdirSync(join(root, "h"));
+  const env: Record<string, string> = {
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, LANG: "en_US.UTF-8", TMPDIR: tmpdir(),
+    HOME: join(root, "h"), XDG_CONFIG_HOME: join(root, "x", "c"), XDG_DATA_HOME: join(root, "x", "d"), XDG_STATE_HOME: join(root, "x", "s"),
+    XDG_CACHE_HOME: join(root, "x", "k"), MBX_HOME: home, MBX_NO_DESKTOP: "1", MBX_NO_MDNS: "1", MBX_NO_UPDATE_CHECK: "1",
+  };
+  return { root, home, proj, env };
+}
+type World = ReturnType<typeof world>;
+
+/** Loopback port the daemon's LAN server can bind; it stays on 127.0.0.1 and advertises nothing. */
+const freePort = () => new Promise<number>((res) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => res(p)); }); });
+
+/** Create the store with the build's own code (so its schema version matches), the agents, a test owner key and a signed
+ *  autonomous policy for the wake targets (as test/helpers/wake-lease.ts does). */
+async function seed(b: Build, w: World, port: number) {
+  const script = join(w.root, "seed.mjs"), u = (f: string) => JSON.stringify(pathToFileURL(join(b.lib, f)).href);
+  writeFileSync(script, `const { MbxNode } = await import(${u("node.js")});
+const { createOwnerKey, unlockOwnerKey } = await import(${u("owner.js")});
+const { acceptSigned, makePolicy } = await import(${u("policy.js")});
+const { canonical, signData } = await import(${u("crypto.js")});
+const n = new MbxNode(process.env.MBX_HOME, { host: "bench", port: ${port}, bind: "127.0.0.1" });
+for (const a of ["bench-a", "bench-b", "bench-c", "bench-sink"]) n.registerAgent(a);
+createOwnerKey(n.home, "bench-only-passphrase"); n.syncOwner();
+const owner = unlockOwnerKey(n.home, "bench-only-passphrase");
+for (const a of ["bench-b", "bench-c"]) { const rec = makePolicy({ level: "autonomous", agents: [a], hosts: [n.host], ownerPub: owner.publicKey });
+  const e = acceptSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, n.host); if (e) throw new Error(e); }
+n.close();`);
+  await run(process.execPath, [script], w.env, w.proj);
+}
+
+function run(cmd: string, args: string[], env: Record<string, string>, cwd: string): Promise<{ ms: number; stdout: string; stderr: string }> {
+  const t0 = now();
+  return new Promise((res, rej) => execFile(cmd, args, { env, cwd, maxBuffer: 32 << 20 }, (e, stdout, stderr) => {
+    if (e) rej(Object.assign(new Error(`${args.slice(0, 3).join(" ")}: ${stderr || e.message}`.slice(0, 600)), { stdout }));
+    else res({ ms: now() - t0, stdout, stderr });
+  }));
+}
+
+/** The build's real `agentmbx daemon`, isolated by its world; ready once its control socket accepts connections. */
+async function startDaemon(b: Build, w: World): Promise<ChildProcess> {
+  const d = spawn(process.execPath, [join(b.pkg, "bin", "agentmbx.js"), "daemon"], { env: w.env, cwd: w.proj, stdio: ["ignore", "pipe", "pipe"] });
+  let log = ""; d.stdout!.on("data", (x) => { log += x; }); d.stderr!.on("data", (x) => { log += x; });
+  const sock = join(w.home, "mcp.sock");
+  for (let i = 0; i < 200; i++) {
+    if (d.exitCode !== null) throw new Error(`daemon exited: ${log}`);
+    if (existsSync(sock) && /listening/.test(log)) return d;
+    await sleep(50);
+  }
+  throw new Error(`daemon not ready: ${log}`);
+}
+
+/** A fake Claude inbox socket, named <this pid>.sock as Claude names its own; each post is stamped with its arrival time and token. */
+function fakeInbox(dir: string) {
+  const path = join(dir, `${process.pid}.sock`), posts: { at: number; token: string }[] = [];
+  const server: Server = createServer((c: Socket) => {
+    let buf = "";
+    c.on("data", (x) => { buf += x; });
+    c.on("end", () => {
+      const at = now(), auth = buf.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l) as { type: string; token?: string }; } catch { return null; } }).find((m) => m?.type === "auth");
+      posts.push({ at, token: auth?.token ?? "" }); c.end();
+    });
+  });
+  return { path, posts, server, listening: new Promise<void>((r) => server.listen(path, r)) };
+}
+
+async function mcpSession(b: Build, w: World, agent: string, extra: Record<string, string> = {}, relayed = false, launcher = "") {
+  const env = { ...w.env, MBX_AGENT: agent, MBX_CLI: "claude", MBX_MCP_RELAY: relayed ? "1" : "0", ...extra };
+  const transport = new StdioClientTransport(relayed ? { command: "/bin/sh", args: [launcher, "mcp"], env, cwd: w.proj, stderr: "ignore" }
+    : { command: process.execPath, args: [join(b.pkg, "bin", "agentmbx.js"), "mcp"], env, cwd: w.proj, stderr: "ignore" });
+  const client = new Client({ name: "mbx-bench", version: "1" });
+  const t0 = now();
+  await client.connect(transport);
+  return { client, transport, coldMs: now() - t0, pid: transport.pid! };
+}
+const toolText = (r: unknown) => ((r as { content?: { text?: string }[] }).content?.[0]?.text ?? "");
+async function tool(client: Client, name: string, args: Record<string, unknown>) {
+  const r = await client.callTool({ name, arguments: args });
+  if (r.isError) throw new Error(`${name}: ${toolText(r)}`);
+  return r;
+}
+
+/** One persistent MBXRPC1 connection: requests go out as lines, answers match by id. */
+function rpcConnection(sock: string) {
+  const c = createConnection(sock), waiting = new Map<string, (r: { ok: boolean; data?: unknown; error?: { code: string; message: string } }) => void>();
+  let buf = "", seq = 0;
+  c.on("data", (x) => {
+    buf += x;
+    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+      const r = JSON.parse(Buffer.from(buf.slice(0, i), "base64").toString("utf8")) as { id: string; ok: boolean };
+      buf = buf.slice(i + 1); waiting.get(r.id)?.(r); waiting.delete(r.id);
+    }
+  });
+  const ready = new Promise<void>((res, rej) => { c.once("connect", () => res()); c.once("error", rej); });
+  const call = (verb: string, args: Record<string, unknown> = {}) => new Promise<{ ok: boolean; data?: unknown; error?: { code: string; message: string } }>((res) => {
+    const id = `r${++seq}`; waiting.set(id, res);
+    c.write(`MBXRPC1 ${Buffer.from(JSON.stringify({ v: 1, id, verb, args, deadline_ms: 8000 })).toString("base64")}\n`);
+  });
+  return { ready, call, close: () => c.end() };
+}
+
+async function timed(n: number, f: (i: number) => Promise<unknown>): Promise<Stats> {
+  for (let i = 0; i < WARMUP; i++) await f(-1 - i);
+  const xs: number[] = [];
+  for (let i = 0; i < n; i++) { const t0 = now(); await f(i); xs.push(now() - t0); }
+  return stats(xs);
+}
+/** Resident set size in MB: the median of 5 ps samples 500 ms apart (one sample moves with the garbage collector). */
+async function rssMb(pid: number) {
+  const xs: number[] = [];
+  for (let i = 0; i < 5; i++) { if (i) await sleep(500); xs.push(Number((await run("/bin/ps", ["-o", "rss=", "-p", String(pid)], { PATH: "/usr/bin:/bin" }, "/")).stdout.trim()) / 1024); }
+  return stats(xs).p50;
+}
+
+async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> {
+  const out = new Map<string, Result>(), w = world(b.version.replace(/\./g, "")), bin = join(b.pkg, "bin", "agentmbx.js");
+  const children: ChildProcess[] = [], clients: Client[] = [];
+  const inbox = fakeInbox(w.root); await inbox.listening;
+  let daemon: ChildProcess | undefined;
+  try {
+    await seed(b, w, await freePort());
+    daemon = await startDaemon(b, w); children.push(daemon);
+    if (ONLY.has("rss")) { await sleep(3000); out.set("RSS daemon idle at start (MB)", { mb: await rssMb(daemon.pid!) }); }
+    const { launcherScript } = await import(pathToFileURL(join(b.lib, "launcher.js")).href) as { launcherScript: (t: { node: string; entry: string }) => string };
+    const launcher = join(w.root, "agentmbx");
+    writeFileSync(launcher, launcherScript({ node: process.execPath, entry: bin }), { mode: 0o755 });
+
+    // a: the caller (in-process MCP server, the lease every CLI and RPC call acts under). b and c: wake targets with a fake Claude socket.
+    const a = await mcpSession(b, w, "bench-a"); clients.push(a.client);
+    const who = (await tool(a.client, "mbx_whoami", {})).structuredContent as Record<string, unknown>;
+    const sid = String((who.session as { id?: string } | undefined)?.id ?? who.session_id ?? `mcp-${a.pid}`);
+    const sel = ["--as", "bench-a", "--cli", "claude", "--session", sid];
+    const cli = (...args: string[]) => run(process.execPath, [bin, ...args], w.env, w.proj);
+
+    if (ONLY.has("cli")) {
+      out.set("node -e 0 (process floor)", await timed(N, () => run(process.execPath, ["-e", "0"], w.env, w.proj)));
+      // node start plus loading the CLI's modules, with no command run: what every CLI call pays before it does anything
+      const cliUrl = pathToFileURL(join(b.lib, "cli.js")).href;
+      out.set("CLI module load only (import dist/cli.js)", await timed(N, () => run(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(cliUrl)})`], w.env, w.proj)));
+      out.set("CLI --version", await timed(N, () => cli("--version")));
+      out.set("CLI whoami --json", await timed(N, () => cli("whoami", ...sel, "--json")));
+      out.set("CLI send", await timed(N, (i) => cli("send", ...sel, "--to", "bench-sink", "--subject", `cli ${i}`, "-m", "body", "--json")));
+      // mail for a to read and ack: sent by sink through the store, outside the timings
+      const ids: string[] = [];
+      const sinkSend = await mcpSession(b, w, "bench-sink"); clients.push(sinkSend.client);
+      for (let i = 0; i < N + WARMUP; i++) {
+        const r = await tool(sinkSend.client, "mbx_send", { to: ["bench-a"], subject: `for a ${i}`, body: "hello", kind: "message" });
+        const id = (r.structuredContent as { id?: string } | undefined)?.id ?? /\b[0-9A-Z]{26}\b/.exec(toolText(r))?.[0];
+        if (!id) throw new Error(`mbx_send gave no id: ${toolText(r)}`);
+        ids.push(id);
+      }
+      await sinkSend.client.close();
+      out.set("CLI inbox --json", await timed(N, () => cli("inbox", ...sel, "--json")));
+      let k = 0;
+      out.set("CLI read", await timed(N, () => cli("read", ids[k++]!, ...sel)));
+      k = 0;
+      out.set("CLI ack", await timed(N, () => cli("ack", ids[k++]!, ...sel)));
+    }
+
+    if (ONLY.has("rpc")) {
+      if (!hasRpc) for (const v of ["version", "status", "inbox", "send"]) out.set(`MBXRPC1 ${v}`, { na: "no MBXRPC1" });
+      else {
+        const r = rpcConnection(join(w.home, "mcp.sock")); await r.ready;
+        const ok = async (verb: string, args: Record<string, unknown>) => { const x = await r.call(verb, args); if (!x.ok) throw new Error(`rpc ${verb}: ${x.error?.code} ${x.error?.message}`); };
+        const rsel = { as: "bench-a", cli: "claude", session: sid };
+        out.set("MBXRPC1 version", await timed(N, () => ok("version", {})));
+        out.set("MBXRPC1 status", await timed(N, () => ok("status", { cli: "claude", session: sid })));
+        out.set("MBXRPC1 inbox", await timed(N, () => ok("inbox", rsel)));
+        out.set("MBXRPC1 send", await timed(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body: "body" })));
+        r.close();
+        // CLEO's one-shot shape: a new connection per request, so the daemon proves the peer (lsof) every time
+        out.set("MBXRPC1 status, new connection per call", await timed(N, async () => {
+          const one = rpcConnection(join(w.home, "mcp.sock")); await one.ready;
+          const x = await one.call("status", { cli: "claude", session: sid }); one.close();
+          if (!x.ok) throw new Error(`rpc status: ${x.error?.code} ${x.error?.message}`);
+        }));
+      }
+    }
+
+    if (ONLY.has("mcp")) {
+      out.set("MCP mbx_inbox (in-process)", await timed(N, () => tool(a.client, "mbx_inbox", {})));
+      out.set("MCP mbx_send (in-process)", await timed(N, (i) => tool(a.client, "mbx_send", { to: ["bench-sink"], subject: `mcp ${i}`, body: "body", kind: "message" })));
+      const rel = await mcpSession(b, w, "bench-relay", {}, true, launcher); clients.push(rel.client);
+      out.set("MCP mbx_inbox (relay shim)", await timed(N, () => tool(rel.client, "mbx_inbox", {})));
+      out.set("MCP mbx_send (relay shim)", await timed(N, (i) => tool(rel.client, "mbx_send", { to: ["bench-sink"], subject: `relay ${i}`, body: "body", kind: "message" })));
+    }
+
+    if (ONLY.has("e2e")) {
+      // A sends (mbx_send from a's MCP session) until B's Claude socket gets the wake. The per-agent batching window (30 s) is
+      // cleared before each trial, so each trial is one fresh wake.
+      const db = new DatabaseSync(join(w.home, "mbx.db")); db.exec("PRAGMA busy_timeout=5000");
+      const e2e = async (target: string, token: string) => {
+        const xs: number[] = [];
+        for (let i = 0; i < N + 1; i++) {
+          // The push is a poll; trials started right after the previous wake would all land at the same phase of its period.
+          // Stagger the start over 2 s so the trials sample the phase evenly, as mail arriving at random would.
+          await sleep(Math.round((i * 2000) / (N + 1)));
+          db.exec("DELETE FROM wakes");
+          const start = inbox.posts.length, t0 = now(); // the push can land before mbx_send returns
+          await tool(a.client, "mbx_send", { to: [target], subject: `wake ${i}`, body: "b", kind: "request" });
+          let got: number | undefined;
+          for (let j = 0; j < 1000 && got === undefined; j++) { got = inbox.posts.slice(start).find((p) => p.token === token && p.at >= t0)?.at; if (got === undefined) await sleep(5); }
+          if (got === undefined) {
+            const audit = db.prepare("SELECT event, detail FROM audit WHERE detail LIKE ? ORDER BY rowid DESC LIMIT 5").all(`%${target}%`);
+            throw new Error(`no wake for ${target} within 5 s (trial ${i}); recent audit: ${JSON.stringify(audit)}`);
+          }
+          if (i > 0) xs.push(got - t0); // the first trial warms the session
+          await sleep(50);
+        }
+        return stats(xs);
+      };
+      const bSess = await mcpSession(b, w, "bench-b", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-b" }); clients.push(bSess.client);
+      await tool(bSess.client, "mbx_whoami", {});
+      out.set("E2E send to wake (in-process MCP)", await e2e("bench-b", "tok-b"));
+      const cSess = await mcpSession(b, w, "bench-c", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-c" }, true, launcher); clients.push(cSess.client);
+      await tool(cSess.client, "mbx_whoami", {});
+      try { out.set("E2E send to wake (relay shim)", await e2e("bench-c", "tok-c")); } catch (e) { out.set("E2E send to wake (relay shim)", { na: (e as Error).message }); }
+      db.close();
+    }
+
+    if (ONLY.has("cold")) {
+      const cold = async (relayed: boolean) => {
+        const xs: number[] = [];
+        for (let i = 0; i < N + 1; i++) {
+          const s = await mcpSession(b, w, `bench-${relayed ? "r" : ""}cold${i}`, {}, relayed, launcher);
+          if (i > 0) xs.push(s.coldMs);
+          await s.client.close();
+        }
+        return stats(xs);
+      };
+      out.set("MCP cold start to initialize (in-process)", await cold(false));
+      out.set("MCP cold start to initialize (relay shim)", await cold(true));
+    }
+
+    if (ONLY.has("rss")) {
+      await sleep(3000);
+      out.set("RSS idle in-process MCP server (MB)", { mb: await rssMb(a.pid) });
+      out.set("RSS daemon after the run (MB)", { mb: await rssMb(daemon.pid!) });
+    }
+  } finally {
+    for (const c of clients) await c.close().catch(() => {});
+    for (const c of children) c.kill("SIGTERM");
+    if (daemon) await new Promise((r) => { if (daemon!.exitCode !== null) r(null); else { daemon!.once("exit", r); setTimeout(r, 3000); } });
+    inbox.server.close();
+    rmSync(w.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  return out;
+}
+
+const fmt = (r: Result | undefined) => !r ? "n/a" : "na" in r ? "n/a" : "mb" in r ? `${r.mb.toFixed(1)} MB` : `${r.p50.toFixed(1)} / ${r.p95.toFixed(1)}`;
+const maxOf = (r: Result | undefined) => !r || !("p95" in r) ? "" : r.max.toFixed(1);
+function speedup(base: Result | undefined, cur: Result | undefined) {
+  if (!base || !cur || "na" in base || "na" in cur) return "n/a";
+  if ("mb" in base && "mb" in cur) { const x = cur.mb / base.mb; return x >= 1.05 ? `${x.toFixed(2)}x larger` : x <= 0.95 ? `${(1 / x).toFixed(2)}x smaller` : "no change"; }
+  if (!("p50" in base) || !("p50" in cur)) return "n/a";
+  const x = base.p50 / cur.p50;
+  return x >= 1.05 ? `${x.toFixed(2)}x faster` : x <= 0.95 ? `${(1 / x).toFixed(2)}x slower` : "no change";
+}
+
+async function main() {
+  const current = build("current", REPO), basePkg = arg("baseline");
+  if (!existsSync(join(REPO, "dist", "cli.js"))) throw new Error("dist/ is missing: run npm run build");
+  const baseline = basePkg ? build("baseline", resolve(basePkg)) : null;
+  const curRes = await measure(current, true);
+  const baseRes = baseline ? await measure(baseline, existsSync(join(baseline.lib, "daemon-rpc.js"))) : new Map<string, Result>();
+  const rows = [...new Set([...curRes.keys(), ...baseRes.keys()])];
+  const lines = [
+    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
+    "",
+    `| Flow | Baseline ${baseline?.version ?? "(none)"} p50 / p95 | Current ${current.version} p50 / p95 | Current max | Speedup (p50) |`,
+    "|---|---|---|---|---|",
+    ...rows.map((k) => `| ${k} | ${fmt(baseRes.get(k))} | ${fmt(curRes.get(k))} | ${maxOf(curRes.get(k))} | ${speedup(baseRes.get(k), curRes.get(k))} |`),
+  ];
+  process.stdout.write(lines.join("\n") + "\n");
+  const json = arg("json");
+  if (json) writeFileSync(json, JSON.stringify({ baseline: Object.fromEntries(baseRes), current: Object.fromEntries(curRes) }, null, 2));
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) await main();
