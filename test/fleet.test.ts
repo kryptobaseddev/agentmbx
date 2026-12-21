@@ -1,6 +1,7 @@
 // T791 (T388 Phase 3): the cloud's fleet view, cached per host, max seq per host, echoed, and read by core and mbx_agents.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,8 +66,16 @@ test("T791: core.fleet and mbx_agents show relay-only hosts' agents labelled wit
   const node = new MbxNode(home, { host: "macbook" });
   t.after(() => { node.close(); rmSync(home, { recursive: true, force: true }); });
   assert.equal(coreFleet(node), null, "no fleet before a contract-4 sync");
+  const fleetCli = () => JSON.parse(execFileSync(process.execPath, ["bin/agentmbx.js", "fleet", "--json"], {
+    env: { ...process.env, MBX_HOME: home, AGENTMBX_DEV: "1" }, encoding: "utf8", timeout: 20_000,
+  }));
+  assert.equal(fleetCli(), null);
   node.store.set(FLEET_KEY, JSON.stringify({ ...view(DIGEST_A, [hostRow(GROK, "grok-box", 4, { health: "amber" }), hostRow(HEL, "macbook", 2)]), received_at: "2026-12-12T10:00:01.000Z" }));
   const read = coreFleet(node)!;
+  const cli = fleetCli();
+  assert.equal(cli.source, FLEET_SOURCE);
+  assert.equal(cli.as_of, read.as_of);
+  assert.deepEqual(cli.hosts, read.hosts);
   assert.deepEqual(read.hosts.map((h) => h.host), ["grok-box", "macbook"]);
   assert.deepEqual(read.hosts[0].agents[0].project_keys, ["github.com/kryptobaseddev/agentmbx"]);
   const roster = buildRoster(node, { ask: "*" });
