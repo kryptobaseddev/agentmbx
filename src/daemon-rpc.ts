@@ -194,7 +194,8 @@ function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, R
 }
 
 /** The daemon side: parse, read the caller from the socket, run on the worker within the deadline, answer one line. */
-export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket, timeoutMs: number) => Promise<number | null>, opts: { inline?: boolean } = {}) {
+export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket, timeoutMs: number) => Promise<number | null>,
+  opts: { inline?: boolean; kernelPeer?: (sock: import("node:net").Socket) => Promise<{ pid: number; bornUs: number } | null> } = {}) {
   const self = fileURLToPath(import.meta.url), file = join(dirname(self), `daemon-rpc-worker${extname(self)}`);
   let hasFile = true;
   try { statSync(file); } catch { hasFile = false; } // a single-file executable ships no worker module: run inline
@@ -255,22 +256,29 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
    *  bound pid fresh, and once the proven process has exited (gone, a zombie, or the pid reused at another birth) the request is
    *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth.
    *
-   *  T950: where the pid comes from. On macOS the kernel names it: getsockopt(SOL_LOCAL, LOCAL_PEERPID) on this end, run by
-   *  /usr/bin/perl on a duplicate of the fd (no native addon), answers the peer socket's last_pid, which the kernel sets to the
-   *  process that last sent or received on the caller's end. Nothing the client writes reaches it, so it cannot be claimed or
-   *  forged; it is the request's writer (or a process the writer handed the fd to, which is the delegation above). A last user
-   *  that has since exited names a gone pid: the birth read below refuses it, and a pid reused after the lookup began has a later
-   *  birth and is refused the same way (`born <= began`, at the birth's one-second resolution, as with lsof). Where that read
-   *  fails (no perl, not macOS, an unconnected socket) lsof answers as before, and an fd several processes hold is refused there.
-   *  Linux keeps lsof for the pid; its birth already comes from /proc. */
+   *  T950: where the pid comes from. On macOS the kernel names it first (mcp-relay.ts kernelPeer): getsockopt(SOL_LOCAL,
+   *  LOCAL_PEERPID), run by /usr/bin/perl on a duplicate of the fd (no native addon), answers the peer socket's last_pid: the
+   *  process that last sent or received on the caller's end. Nothing the client writes reaches it, so it cannot be claimed. It
+   *  can be stale: a last user that forked a child holding the fd and exited leaves its pid, which a victim may be reborn at.
+   *  So the kernel's pid is taken only when its birth (microseconds, from the same perl) is strictly before the connection was
+   *  accepted: the last user was alive at its connect, which came before the accept, and a process born before then and alive
+   *  now held that pid throughout, so it is the last user. A later birth (or a gone or zombie pid) falls back to lsof, which names
+   *  a live holder. The ps read below must show the same birth second, else the pid was reborn in between: refused. The kernel
+   *  answer is read once, before any I/O on the connection (the socket stays paused; the fd duplicate briefly makes it blocking,
+   *  restored before serving), and only the first proof uses it: a re-proof asks lsof. The kernel's effective-pid delegation
+   *  (SO_DELEGATED, LOCAL_PEEREPID) is not used, and setting it needs root or an entitlement anyway. Without perl, off macOS, or
+   *  on any failure lsof answers as before, and refuses an fd several processes hold. Linux keeps lsof for the pid; its birth
+   *  comes from /proc. */
   type Proof = { pid: number; start: string };
-  type Conn = { proof: Promise<Proof | null> | null; wanted: number[] };
+  type Conn = { proof: Promise<Proof | null> | null; wanted: number[]; kernel?: { pid: number; bornUs: number } | null };
   const newConn = (): Conn => ({ proof: null, wanted: [] });
   /** The peer pid (kernel or lsof), then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
-  const prove = async (sock: import("node:net").Socket, budget: number): Promise<Proof | null> => {
-    const began = Date.now(), pid = await peerPid(sock, budget).catch(() => null);
+  const prove = async (sock: import("node:net").Socket, budget: number, conn: Conn): Promise<Proof | null> => {
+    const k = conn.kernel; conn.kernel = null; // the kernel's answer serves the first proof only
+    const began = Date.now(), pid = k ? k.pid : await peerPid(sock, budget).catch(() => null);
     if (!pid) return null;
     const r = (await readProcsFreshAsync([pid], 1000)).get(pid), born = r && r !== "gone" ? recordedStartEpochMs(r.start) : null;
+    if (k && born !== Math.floor(k.bornUs / 1e6) * 1000) return null;
     return r && r !== "gone" && born !== null && born <= began ? { pid, start: r.start } : null;
   };
   /** Wait for `p` within the request's budget: "late" past it. */
@@ -294,7 +302,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         // with outcome none, and a lookup that finishes later never dispatches.
         if (!conn.proof) {
           // One proof per connection, shared by its requests. A failed proof is never bound: the next request proves again.
-          const l: Promise<Proof | null> = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
+          const l: Promise<Proof | null> = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()), conn);
           void l.then((x) => { if (!x && conn.proof === l) conn.proof = null; });
         }
         const bound = conn.proof;
@@ -315,40 +323,54 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
      *  answered as it finishes, at most RPC_INFLIGHT_MAX at once (reading pauses at the cap and while writes back up); once the
      *  caller has ended its side, or a line was too large, and every answer is written, the connection ends. An MBXRPC1 connection
      *  may idle RPC_IDLE_MS between requests (the control socket's other lines keep their 10 s). */
-    serve(c: import("node:net").Socket, buf: string, lineMax: number) {
+    serve(c: import("node:net").Socket, buf: string, lineMax: number, acceptedAt = Date.now()) {
       const conn = newConn();
-      let open = 0, ended = false, done = false, draining = false, refused: string | null = null;
-      c.setTimeout(RPC_IDLE_MS);
-      const finish = () => { if ((ended || refused) && !open && !done) { done = true; if (refused) c.end(refused); else c.end(); } };
-      const flow = () => { if (done || refused || ended) return; if (open >= RPC_INFLIGHT_MAX || draining) c.pause(); else c.resume(); };
-      const take = () => {
-        for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
-          if (!line.trim()) continue;
-          open++;
-          void host.answer(line, c, conn).then((out) => {
-            open--;
-            if (!done && c.writable && !c.write(out) && !draining) { draining = true; c.once("drain", () => { draining = false; flow(); }); }
-            take(); finish(); flow();
-          });
-        }
-        if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
-          // Nothing more is read; the answers already running are written first.
-          buf = "";
-          refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
-          c.removeAllListeners("data");
-          c.resume();
-        }
-        flow();
-      };
-      c.removeAllListeners("data");
-      c.on("data", (d) => { buf += d; take(); finish(); });
-      c.on("end", () => { ended = true; finish(); });
-      c.on("close", () => { done = true; conn.proof = null; });
-      take();
+      // T950: the kernel's peer first, before any read or write on `c` (see prove): paused until it settles.
+      if (opts.kernelPeer) {
+        c.pause();
+        void opts.kernelPeer(c).catch(() => null).then((k) => {
+          conn.kernel = k && k.bornUs < acceptedAt * 1000 ? k : null;
+          if (!c.destroyed) serveLines(c, buf, lineMax, conn);
+        });
+        return;
+      }
+      serveLines(c, buf, lineMax, conn);
     },
     stop() { const w = worker; worker = null; void w?.terminate(); },
   };
+  /** The lines of one MBXRPC1 connection (see serve). */
+  function serveLines(c: import("node:net").Socket, buf: string, lineMax: number, conn: Conn): void {
+    // The caller may have ended its side already (before or during the kernel lookup): that end was seen.
+    let open = 0, ended = c.readableEnded, done = false, draining = false, refused: string | null = null;
+    c.setTimeout(RPC_IDLE_MS);
+    const finish = () => { if ((ended || refused) && !open && !done) { done = true; if (refused) c.end(refused); else c.end(); } };
+    const flow = () => { if (done || refused || ended) return; if (open >= RPC_INFLIGHT_MAX || draining) c.pause(); else c.resume(); };
+    const take = () => {
+      for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        open++;
+        void host.answer(line, c, conn).then((out) => {
+          open--;
+          if (!done && c.writable && !c.write(out) && !draining) { draining = true; c.once("drain", () => { draining = false; flow(); }); }
+          take(); finish(); flow();
+        });
+      }
+      if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
+        // Nothing more is read; the answers already running are written first.
+        buf = "";
+        refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
+        c.removeAllListeners("data");
+        c.resume();
+      }
+      flow();
+    };
+    c.removeAllListeners("data");
+    c.on("data", (d) => { buf += d; take(); finish(); });
+    c.on("end", () => { ended = true; finish(); });
+    c.on("close", () => { done = true; conn.proof = null; });
+    take();
+  }
   return host;
 }

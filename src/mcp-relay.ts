@@ -165,34 +165,45 @@ export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean>
     }));
 }
 
-/** T950: macOS's own answer for the peer of the connected unix socket `fd`: getsockopt(SOL_LOCAL, LOCAL_PEERPID) in /usr/bin/perl,
- *  which gets a duplicate of `fd` as its stdin and runs nothing else (a clean environment, so no PERL5OPT or PERL5LIB). The kernel
- *  answers the peer socket's last_pid: the process that last sent or received on the caller's end. ~4 ms against lsof's ~50 ms
- *  system-wide scan. No perl, not macOS, an unconnected socket or any failure: null (peerPid falls back to lsof). */
-export const PERL = process.platform === "darwin" && existsSync("/usr/bin/perl") ? "/usr/bin/perl" : null;
-const LOCAL_PEERPID_PL = 'my $v = getsockopt(STDIN, 0, 2); defined $v && length($v) >= 4 or exit 2; my $p = unpack("i", $v); $p > 0 or exit 2; print $p;';
-export function kernelPeerPid(fd: number, timeoutMs = 1_000): Promise<number | null> {
-  if (!PERL || fd < 0) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let out = "";
-    const c = spawn(PERL, ["-e", LOCAL_PEERPID_PL], { stdio: [fd, "pipe", "ignore"], env: { LC_ALL: "C" }, timeout: Math.max(1, timeoutMs) });
-    c.stdout?.on("data", (d: Buffer) => { out += d; });
-    c.on("error", () => resolve(null));
-    c.on("close", (code) => { const pid = Number(out); resolve(code === 0 && Number.isInteger(pid) && pid > 0 ? pid : null); });
+/** T950: what macOS's kernel says about the peer of an accepted unix socket: the peer socket's last_pid (getsockopt SOL_LOCAL,
+ *  LOCAL_PEERPID), and that pid's birth in microseconds (proc_info PROC_PIDTBSDINFO; a zombie or a gone pid answers nothing). */
+export interface KernelPeer { pid: number; bornUs: number }
+/** Test seam: the perl that reads it (null: no kernel read, lsof answers). Production code never reassigns it. */
+export const peerSeams: { perl: string | null } = { perl: process.platform === "darwin" && existsSync("/usr/bin/perl") ? "/usr/bin/perl" : null };
+const KERNEL_PEER_PL = 'my $v = getsockopt(STDIN, 0, 2); defined $v && length($v) >= 4 or exit 2; my $p = unpack("i", $v); $p > 0 or exit 2;'
+  + ' my $b = "\\0" x 136; syscall(336, 2, $p, 3, 0, $b, 136) == 136 or exit 3;'
+  + ' unpack("L", substr($b, 12, 4)) == $p && unpack("L", substr($b, 4, 4)) != 5 or exit 3;'
+  + ' my ($s, $u) = unpack("Q Q", substr($b, 120, 16)); print "$p $s $u";';
+/** T950: the kernel's answer for `sock`, from /usr/bin/perl given a duplicate of its fd as stdin, in a clean environment (no
+ *  PERL5OPT or PERL5LIB). The duplicate shares the socket's open file description, and the child's stdio setup clears its
+ *  O_NONBLOCK, so the caller must keep `sock` paused and write nothing until this settles; it restores non-blocking mode on every
+ *  exit (close, error, timeout kill). ~4 ms against lsof's ~50 ms system-wide scan. No perl, an fd-less or unconnected socket,
+ *  or any failure: null. */
+export function kernelPeer(sock: Socket, timeoutMs = 500): Promise<KernelPeer | null> {
+  const handle = (sock as unknown as { _handle?: { fd?: number; setBlocking?: (b: boolean) => number } })._handle, fd = handle?.fd;
+  const perl = peerSeams.perl;
+  if (!perl || typeof fd !== "number" || fd < 0 || typeof handle?.setBlocking !== "function") return Promise.resolve(null);
+  return new Promise<KernelPeer | null>((resolve) => {
+    let out = "", settled = false;
+    const done = (v: KernelPeer | null) => { if (settled) return; settled = true; try { handle.setBlocking!(false); } finally { resolve(v); } };
+    try {
+      const c = spawn(perl, ["-e", KERNEL_PEER_PL], { stdio: [fd, "pipe", "ignore"], env: { LC_ALL: "C" }, timeout: Math.max(1, timeoutMs), killSignal: "SIGKILL" });
+      c.stdout?.on("data", (d: Buffer) => { out += d; });
+      c.on("error", () => done(null));
+      c.on("close", (code) => {
+        const [pid, sec, usec] = out.trim().split(" ").map(Number);
+        done(code === 0 && Number.isInteger(pid) && pid! > 0 && Number.isFinite(sec) && Number.isFinite(usec) ? { pid: pid!, bornUs: sec! * 1e6 + usec! } : null);
+      });
+    } catch { done(null); }
   });
 }
 
-/** T929: the one process at the other end of `sock`. macOS asks the kernel first (kernelPeerPid, T950); else, or when that fails,
- *  lsof's unix-socket peers (the same evidence as peerUnder, over every process, since the caller names no pid). -b skips the
- *  kernel calls that can block (and most of lsof's time); socket addresses still come. Unreadable, or a socket several processes
- *  share (lsof): null. */
-export async function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null> {
+/** T929: the one process at the other end of `sock`, from lsof's unix-socket peers (the same evidence as peerUnder, over every process,
+ *  since the caller names no pid). -b skips the kernel calls that can block (and most of lsof's time); socket addresses still come.
+ *  Unreadable, or a socket several processes share: null. On macOS an MBXRPC1 connection asks the kernel first (kernelPeer, T950). */
+export function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null> {
   const fd = (sock as unknown as { _handle?: { fd?: number } })._handle?.fd;
-  if (typeof fd !== "number" || fd < 0) return null;
-  const began = Date.now(), kernel = await kernelPeerPid(fd, Math.min(timeoutMs, 1_000));
-  if (kernel) return kernel;
-  timeoutMs -= Date.now() - began;
-  if (timeoutMs < 1) return null;
+  if (typeof fd !== "number" || fd < 0) return Promise.resolve(null);
   return new Promise((resolve) => execFile(LSOF, ["-n", "-b", "-w", "-U", "-F", "pfdn"], { timeout: Math.max(1, Math.min(timeoutMs, 3_000)), maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
     let p = 0, f = "", own = "";
     const peers: { p: number; n: string }[] = [];
@@ -217,7 +228,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   // A fresh table: a shim that just started is not in a cached one. An unreadable table never ends a session.
   const table = opts.table ?? (() => procTable(0));
   const peer = opts.peer ?? peerUnder;
-  const rpc = startRpcHost(node, peerPid);
+  const rpc = startRpcHost(node, peerPid, { kernelPeer });
   const alive = (pid: number, ppid: number, t = table()) => !t.size || t.get(pid)?.ppid === ppid;
   const home = node.home, dir = relaySessionDir(home), sessions = new Map<number, Session>();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -278,6 +289,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
 
   // allowHalfOpen: the shim's nc half-closes after its header line and waits for the answer, which comes after async checks.
   const control = createServer({ allowHalfOpen: true }, (c) => {
+    const acceptedAt = Date.now();
     let buf = "";
     c.setTimeout(10_000, () => c.destroy());
     c.on("error", () => c.destroy());
@@ -295,7 +307,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       if (buf.startsWith("MBXHOOK1 ")) { c.end(promptHookAnswer(home, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXPOST1 ")) { c.end(postToolAnswer(node, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXSTOP1 ")) { c.end(stopAnswer(node, buf.slice(0, nl))); return; }
-      if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX); return; } // T935: many requests per connection
+      if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX, acceptedAt); return; } // T935: many requests per connection
       let h: RelayHeader, t: Table;
       try {
         h = parseRelayHeader(buf.slice(0, nl));
