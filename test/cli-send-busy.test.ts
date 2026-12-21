@@ -9,6 +9,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { MbxNode } from "../src/node.ts";
 import { Store, StoreBusyError, withBusyRetry } from "../src/store.ts";
 import { sendMessage } from "../src/core.ts";
+import { createHash } from "node:crypto";
 
 const CLI = resolve("bin/agentmbx.js");
 
@@ -199,27 +200,31 @@ test("T939 AC2 a duplicate send under an RPC deadline answers the original id or
   const first = sendMessage(n, input); // lease-free: it carries a receipt token, so a duplicate rotates it in a write
   assert.equal(first.duplicate, false);
   n.store.setBusyTimeout(900); // the RPC's deadline-based value
-  // The store is held by another writer while the rotation runs: every write attempt fails busy at once (an injected
-  // SQLITE_BUSY), and records the busy_timeout SQLite would have waited.
+  // A fake clock: each busy attempt costs the busy_timeout SQLite was given, as if another writer held the store that long.
+  let clock = 1_000_000;
+  t.mock.method(Date, "now", () => clock);
   const tx = n.store.tx.bind(n.store), waits: number[] = [];
   let failures = 2;
-  n.store.tx = (<T>(fn: () => T): T => { waits.push(n.store.busyTimeout());
-    if (failures-- > 0) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); return tx(fn); }) as typeof n.store.tx;
+  n.store.tx = (<T>(fn: () => T): T => { const ms = n.store.busyTimeout(); waits.push(ms);
+    if (failures-- > 0) { clock += ms; throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); } return tx(fn); }) as typeof n.store.tx;
   const dup = sendMessage(n, { ...input, busyDeadlineMs: 800 });
   assert.deepEqual([dup.duplicate, dup.id, typeof dup.receipt_token], [true, first.id, "string"]);
   assert.ok(waits.length === 3 && waits.every((ms) => ms <= 50), `each rotation attempt waits one slice, never 5 s: ${waits}`);
   assert.equal(n.store.busyTimeout(), 900, "the RPC's value is back afterwards");
-  // Held past the deadline: STORE_BUSY (E_BUSY/none over RPC), the old token kept, and within the deadline.
+  // Held past the deadline: STORE_BUSY (E_BUSY/none over RPC) within the deadline on the clock, and the rotation rolled back.
+  const tokenKey = `receipt-token:${first.id}`, kept = n.store.get(tokenKey);
+  assert.equal(kept, createHash("sha256").update(dup.receipt_token!).digest("hex"));
   failures = Infinity; waits.length = 0;
-  const started = Date.now();
+  const started = clock;
   assert.throws(() => sendMessage(n, { ...input, busyDeadlineMs: 300 }), (e: unknown) => (e as { code?: string; outcome?: string }).code === "STORE_BUSY"
     && (e as { outcome?: string }).outcome === undefined);
-  assert.ok(Date.now() - started < 300 + 50, "answered within the deadline");
-  assert.ok(waits.every((ms) => ms <= 50), `${waits}`);
+  assert.ok(clock - started <= 300, `answered within the deadline (${clock - started} ms on the clock)`);
+  assert.ok(waits.length > 1 && waits.every((ms) => ms <= 50), `${waits}`);
+  assert.equal(n.store.get(tokenKey), kept, "the last issued token still works");
   // A fresh send whose receipts cannot be read after its commit says so: never outcome none.
   n.store.tx = tx; failures = 0;
   const message = n.message.bind(n);
-  n.message = (() => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); }) as typeof n.message;
+  n.message = (() => { clock += n.store.busyTimeout(); throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); }) as typeof n.message;
   try {
     assert.throws(() => sendMessage(n, { ...input, idempotencyKey: "dup-2", busyDeadlineMs: 200 }), (e: unknown) =>
       (e as { code?: string; outcome?: string; id?: string }).code === "STORE_BUSY" && (e as { outcome?: string }).outcome === "committed"

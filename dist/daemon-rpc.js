@@ -182,8 +182,11 @@ const versionData = () => ({ agentmbx: version(), rpc: [1], rpc_revision: 1, ver
  *  unless the send's idempotency key shows the message committed. */
 function errorOf(node, req, e) {
     const err = e;
+    // T939: a busy store after the send committed (the error carries its id) must not be retried: without a key it would send twice.
+    if ((isStoreBusy(err) || err?.code === "STORE_BUSY") && err.outcome === "committed")
+        return ["E_BUSY", err.message, "committed", `message ${err.id} was committed; do not resend it`];
     if (isStoreBusy(err) || err?.code === "STORE_BUSY")
-        return ["E_BUSY", err.message, err?.outcome ?? "none", "retry later; a send with the same idempotency_key is never sent twice"];
+        return ["E_BUSY", err.message, "none", "retry later; a send with the same idempotency_key is never sent twice"];
     const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
     if (err?.outcome)
         return [code, message, err.outcome, err.fix];

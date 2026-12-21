@@ -174,8 +174,10 @@ const versionData = () => ({ agentmbx: version(), rpc: [1], rpc_revision: 1, ver
 /** code, message, outcome, fix for a failed verb. A refusal or a busy store wrote nothing; any other failure of a write is unknown,
  *  unless the send's idempotency key shows the message committed. */
 function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, RpcOutcome, string?] {
-  const err = e as Error & { code?: string; outcome?: RpcOutcome; fix?: string };
-  if (isStoreBusy(err) || err?.code === "STORE_BUSY") return ["E_BUSY", err.message, err?.outcome ?? "none", "retry later; a send with the same idempotency_key is never sent twice"];
+  const err = e as Error & { code?: string; outcome?: RpcOutcome; fix?: string; id?: string };
+  // T939: a busy store after the send committed (the error carries its id) must not be retried: without a key it would send twice.
+  if ((isStoreBusy(err) || err?.code === "STORE_BUSY") && err.outcome === "committed") return ["E_BUSY", err.message, "committed", `message ${err.id} was committed; do not resend it`];
+  if (isStoreBusy(err) || err?.code === "STORE_BUSY") return ["E_BUSY", err.message, "none", "retry later; a send with the same idempotency_key is never sent twice"];
   const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
   if (err?.outcome) return [code, message, err.outcome, err.fix];
   const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_)/.test(code);
