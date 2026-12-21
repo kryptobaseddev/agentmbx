@@ -38,9 +38,11 @@ export declare function missedCount(store: Store, name: string): {
 /** Bounded guided-start hint for dedicated sessions (spec R11/R12); null when nothing is missed. */
 export declare function catchupHint(store: Store, name: string): string | null;
 /**
- * T943: a checkpoint last advanced at or beyond RESYNC_HORIZON_MS ago refuses to page or commit with a typed
- * RESYNC_REQUIRED, so a long absence is never paged over silently. Recovery is explicit: restart "now" reports what it
- * passes over and the open mail, then starts a fresh cursor at the end; restart "all" replays from the beginning.
+ * T943: a consumer away at or beyond RESYNC_HORIZON_MS refuses to page or commit with a typed RESYNC_REQUIRED, so a
+ * long absence is never paged over silently. Away is measured from when the checkpoint stopped covering the mailbox:
+ * the later of its last advance and the arrival of the first mail after it. A caught-up checkpoint (nothing after it)
+ * is never away, however long the mailbox was quiet. Recovery is explicit: restart "now" reports what it passes over
+ * and the open mail, then starts a fresh cursor at the end; restart "all" replays from the beginning.
  */
 export declare function assertCatchupFresh(store: Store, mailbox: string, record: CatchupRecord, now?: number): void;
 /**

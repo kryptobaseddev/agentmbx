@@ -246,9 +246,11 @@ test("T943: mbx_catchup answers a typed RESYNC_REQUIRED at the shared horizon, a
   const m1 = n.send({ from: "boss", to: ["worker"], subject: "one", body: "b" }).envelope;
   const fresh = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[] };
   assert.deepEqual(fresh.messages.map((m) => m.id), [m1.id]);
-  // The checkpoint was last advanced exactly RESYNC_HORIZON_MS ago (the server's clock is real; the gap is fixed).
-  const record = readCatchup(n.store, "worker")!;
-  n.store.set("catchup:worker", JSON.stringify({ ...record, updated_at: Date.now() - RESYNC_HORIZON_MS }));
+  // Move the checkpoint's last advance and m1's arrival back by a fixed offset of the horizon plus one day, so the
+  // server's real clock sees the consumer away by more than the horizon however slowly the test runs.
+  const record = readCatchup(n.store, "worker")!, back = RESYNC_HORIZON_MS + 86_400_000;
+  n.store.set("catchup:worker", JSON.stringify({ ...record, updated_at: record.updated_at - back }));
+  n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(Date.parse(m1.ts) - back).toISOString(), m1.id);
   const stale = await c.callTool({ name: "mbx_catchup", arguments: {} });
   assert.equal(stale.isError, true);
   const body = JSON.parse((stale.content as { text: string }[])[0]!.text) as { error: { code: string; resync_required: { horizon_ms: number; position: number; missed: number } } };
