@@ -103,6 +103,7 @@ export declare function leadContext(node: MbxNode, o: {
             unacked: number;
             missed: number;
             threads: {
+                task_refs?: string[];
                 thread: string;
                 subject: string;
                 from: string;
@@ -124,6 +125,7 @@ export declare function leadContext(node: MbxNode, o: {
             open: number;
             unacked: number;
             threads: {
+                task_refs?: string[];
                 thread: string;
                 subject: string;
                 from: string;

@@ -1,7 +1,7 @@
 // T929: the bodies of the CLI verbs the daemon also serves over MBXRPC1 (daemon-rpc.ts). The CLI and the RPC both call these, so the
 // RPC's data is the CLI's --json data by construction, and every lease check is the CLI's own for the process currentCaller() names.
 import type { SendResult } from "./core.ts";
-import type { Envelope } from "./envelope.ts";
+import { taskHintFields, type Envelope } from "./envelope.ts";
 import { hudStatus, type HudStatus } from "./hud.ts";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { currentCaller } from "./identity-leases.ts";
@@ -27,7 +27,7 @@ export function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<stri
   return node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
     const e = JSON.parse(m.envelope) as Envelope;
     return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-      needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...sourceFields(m) };
+      needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };
   });
 }
 

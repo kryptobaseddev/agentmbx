@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256 } from "./crypto.js";
 import { generateEncKeyPair, openBody } from "./body-encryption.js";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-rotation.js";
-import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
+import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, taskRefSuffix, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
@@ -1990,7 +1990,7 @@ export function summaryLine(m) {
     const e = JSON.parse(m.envelope);
     const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
     const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
-    return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]  ${m.subject}`;
+    return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
 }
 // ---- T507: stale-row sweep (dead MCP processes never run their cleanup) -----------------------
 const mcpProcessRows = (store) => store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'mcp-process:*'").all().flatMap(({ k, v }) => {

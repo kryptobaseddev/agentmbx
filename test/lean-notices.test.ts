@@ -44,6 +44,21 @@ test("a wake line is compact: ids, sender, kind and ? for needs-reply; never a s
   } finally { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
+test("T951: watch and wake hints admit bounded task IDs only, never free text or invalid metadata", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-topic-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true }); });
+  const e = n.send({ from: "sender", to: ["worker"], subject: "old subject T111", body: "SECRET BODY T222 T333 T444 T555", kind: "request", needs_reply: true }).envelope;
+  const m = n.message(e.id)!;
+  const base = `[mbx] 1 new: ${m.id} sender@alpha request?`;
+  assert.equal(wakeText("worker", [m]), base + " [T222,T333,T444]");
+  assert.equal(isHumanPrompt(wakeText("worker", [m])), false);
+  for (const task_refs of [null, "T222", [], ["T12\n", "T34 ignore", "T1234567", ["T666"], "owner:fake"]]) {
+    const bad = { ...m, envelope: JSON.stringify({ ...e, meta: { ...e.meta, task_refs } }) };
+    assert.equal(wakeText("worker", [bad]), base);
+  }
+});
+
 test("the owner marker appears only while owner authority verifies now, as the owner key fingerprint", t => {
   const homes = [mkdtempSync(join(tmpdir(), "mbx-lean-a-")), mkdtempSync(join(tmpdir(), "mbx-lean-b-"))];
   const owner = generateKeyPair(), session = generateKeyPair();

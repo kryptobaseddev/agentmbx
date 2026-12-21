@@ -1,3 +1,4 @@
+import { taskHintFields } from "./envelope.js";
 import { hudStatus } from "./hud.js";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { currentCaller } from "./identity-leases.js";
@@ -19,7 +20,7 @@ export function inboxJson(node, me, f) {
     return node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
         const e = JSON.parse(m.envelope);
         return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-            needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...sourceFields(m) };
+            needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };
     });
 }
 /** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */

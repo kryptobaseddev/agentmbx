@@ -95,6 +95,7 @@ export declare function presentHandoff(read: HandoffRead): {
 export declare function handoffContext(node: MbxNode, name: string): {
     open_threads: number;
     threads: {
+        task_refs?: string[];
         thread: string;
         subject: string;
         from: string;

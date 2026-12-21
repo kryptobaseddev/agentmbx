@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData, type KeyPair } from "./crypto.ts";
-import { buildGrant, CAPS, grantPayload, NAME_RE, type Envelope, type Grant } from "./envelope.ts";
+import { buildGrant, CAPS, grantPayload, NAME_RE, taskRefSuffix, type Envelope, type Grant } from "./envelope.ts";
 import { advertise, browse, lanIPv4 } from "./discovery.ts";
 import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.ts";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.ts";
@@ -1701,7 +1701,7 @@ async function lead(node: MbxNode, pos: string[], str: (k: string) => string | u
       `3 decisions: ${ctx.decisions.commands.join("; ")}`,
       `4 digest: ${ctx.digest.signal}${ctx.digest.latest_owner_digest ? `; latest owner digest ${ctx.digest.latest_owner_digest.id} ${ctx.digest.latest_owner_digest.ts}` : ""}`,
       `5 threads: own ${t.own.open} open, ${t.own.unacked} unacked${t.office ? `; office ${t.office.open} open, ${t.office.unacked} unacked` : ""}`,
-      ...[...t.own.threads, ...(t.office?.threads ?? [])].map((x) => `  ${x.thread}  ${x.last_activity}  ${x.unacked} unacked${x.needs_reply ? " (needs reply)" : ""}  ${x.subject}`),
+      ...[...t.own.threads, ...(t.office?.threads ?? [])].map((x) => `  ${x.thread}  ${x.last_activity}  ${x.unacked} unacked${x.needs_reply ? " (needs reply)" : ""}${taskRefSuffix(x.task_refs)}  ${x.subject}`),
       `  replay: own ${t.own.replay.cursor ?? "(no replay epoch)"}${t.office ? `; office ${t.office.replay.cursor ?? "(none)"}` : ""}`,
       `6 receipts: ${ctx.receipts.total} outstanding${ctx.receipts.items.length ? `: ${ctx.receipts.items.map((x) => `${x.id} -> ${x.recipient} ${x.truth}`).join(", ")}` : ""}`,
       `7 handoff: ${ctx.handoff.note ? `saved ${ctx.handoff.saved_at}: ${ctx.handoff.note}` : `none (${ctx.handoff.reason})`}`,

@@ -138,6 +138,23 @@ export function taskScopes(body: string, ctx: { project?: string; known?: readon
   return out;
 }
 
+/** T951: a message's task hints, never thread state or authority. Older peers can sign
+ * arbitrary strings in task_refs. Only the bounded CLEO ID vocabulary may reach a wake. */
+export function taskHintFields(refs: unknown): { task_refs?: string[] } {
+  if (!Array.isArray(refs)) return {};
+  const ids: string[] = [];
+  for (const ref of refs.slice(0, 20)) {
+    if (typeof ref === "string" && /^T[0-9]{2,6}$/.test(ref) && !ids.includes(ref)) ids.push(ref);
+    if (ids.length === 3) break;
+  }
+  return ids.length ? { task_refs: ids } : {};
+}
+
+export function taskRefSuffix(refs: unknown): string {
+  const { task_refs } = taskHintFields(refs);
+  return task_refs ? ` [${task_refs.join(",")}]` : "";
+}
+
 export function parseMeta(body: string, ctx: { project?: string; known?: readonly string[] } = {}): Meta {
   const uniq = (xs: string[]) => [...new Set(xs)];
   const all = (re: RegExp) => uniq([...body.matchAll(re)].map((m) => m[1]));
