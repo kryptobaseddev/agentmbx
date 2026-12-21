@@ -11,7 +11,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
-import { parseRpcLine, RPC_DEADLINE_MAX_MS } from "../src/daemon-rpc.ts";
+import { parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost } from "../src/daemon-rpc.ts";
+import type { Socket } from "node:net";
 
 const enc = (o: unknown) => `MBXRPC1 ${Buffer.from(JSON.stringify(o)).toString("base64")}\n`;
 
@@ -151,15 +152,19 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
 
   // A busy store: E_BUSY with outcome none, and nothing written.
   const locker = spawn(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]);
-    db.exec("BEGIN IMMEDIATE"); process.stdout.write("locked\\n"); setTimeout(() => { db.exec("COMMIT"); db.close(); }, 3000);`, join(home, "mbx.db")]);
+    db.exec("BEGIN IMMEDIATE"); process.stdout.write("locked\\n"); setTimeout(() => { db.exec("COMMIT"); db.close(); }, 6000);`, join(home, "mbx.db")]);
   await new Promise<void>((res) => locker.stdout.once("data", () => res()));
-  const busy = await rpc("send", { ...sendArgs, idempotency_key: "k-busy" }, { deadline_ms: 1000 });
+  // Repeated calls, and calls queued behind one another, each answer E_BUSY/none inside their own 1000 ms deadline.
+  const timed = async (key: string) => { const t0 = Date.now(), r = await rpc("send", { ...sendArgs, idempotency_key: key }, { deadline_ms: 1000 }); return { r, ms: Date.now() - t0 }; };
+  const busyCalls = [await timed("k-busy"), await timed("k-busy-2"), await timed("k-busy-3"), ...await Promise.all([timed("k-busy-4"), timed("k-busy-5")])];
   await new Promise((res) => locker.once("exit", res));
-  assert.equal(busy.ok, false, JSON.stringify(busy));
-  assert.equal(busy.error!.code, "E_BUSY");
-  assert.equal(busy.error!.outcome, "none");
+  for (const { r, ms } of busyCalls) {
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.deepEqual([r.error!.code, r.error!.outcome], ["E_BUSY", "none"], JSON.stringify(r.error));
+    assert.ok(ms < 1000, `answered after ${ms} ms`);
+  }
   assert.equal((node.store.db.prepare("SELECT count(*) n FROM messages").get() as { n: number }).n, before);
-  assert.equal(node.store.get("idem:relayed:k-busy"), undefined);
+  for (const k of ["k-busy", "k-busy-2", "k-busy-3", "k-busy-4", "k-busy-5"]) assert.equal(node.store.get(`idem:relayed:${k}`), undefined);
 });
 
 // The caller is the provider parent itself (CLEO standalone, owning its MCP child): send succeeds with an explicit cli/session.
@@ -189,4 +194,66 @@ setTimeout(() => process.stdout.write("ready\\n"), 300); setInterval(() => {}, 1
   const r = JSON.parse(Buffer.from(out, "base64").toString("utf8")) as { ok: boolean; data?: { id: string }; error?: unknown };
   assert.equal(r.ok, true, JSON.stringify(r.error));
   assert.match(r.data!.id, /^[0-9A-Z]{26}$/);
+});
+
+// Deterministic host behaviour, inline (no worker) with an injected peer lookup, as the AC3 review reproduced it.
+test("the deadline bounds the peer lookup, and unknown, duplicate and committed outcomes are told apart", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-host-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  node.registerAgent("peer");
+  t.after(() => { rpcSeams.afterVerb = null; node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  type Res = { ok: boolean; data?: Record<string, unknown>; error?: { code: string; message: string; outcome: string; fix?: string } };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let lookup: () => Promise<number | null> = async () => process.pid;
+  const host = startRpcHost(node, () => lookup(), { inline: true });
+  const call = async (verb: string, args: Record<string, unknown>, deadline_ms: number) => {
+    const t0 = Date.now(), out = await host.answer(enc({ v: 1, id: 1, verb, args, deadline_ms }), {} as Socket);
+    return { ms: Date.now() - t0, r: JSON.parse(Buffer.from(out, "base64").toString("utf8")) as Res };
+  };
+  const messages = () => (node.store.db.prepare("SELECT count(*) n FROM messages").get() as { n: number }).n;
+
+  // A lookup slower than the budget answers at the deadline with outcome none (it used to wait the lookup out: 522 ms for 20 ms).
+  lookup = () => new Promise((r) => setTimeout(() => r(null), 520));
+  const slow = await call("status", {}, 20);
+  assert.ok(slow.ms < 270, `answered after ${slow.ms} ms`);
+  assert.deepEqual([slow.r.ok, slow.r.error?.code, slow.r.error?.outcome], [false, "E_DEADLINE", "none"]);
+  // A lookup that finishes after the deadline never dispatches: the send is not written, even later.
+  lookup = () => new Promise((r) => setTimeout(() => r(process.pid), 100));
+  const before = messages(), late = await call("send", { as: "solo", to: "peer", subject: "late", body: "x", idempotency_key: "k-late" }, 20);
+  assert.deepEqual([late.r.error?.code, late.r.error?.outcome], ["E_DEADLINE", "none"]);
+  await sleep(300);
+  assert.equal(messages(), before);
+  assert.equal(node.store.get("idem:solo:k-late"), undefined);
+
+  lookup = async () => process.pid;
+  const send = { as: "solo", to: "peer", subject: "hi", body: "x" };
+  // Uncertain write: the send commits, but its answer misses the deadline, so the outcome is unknown, with a replay fix.
+  rpcSeams.afterVerb = async (req) => { if (req.verb === "send") await sleep(500); };
+  const uncertain = await call("send", { ...send, idempotency_key: "k-u" }, 100);
+  assert.deepEqual([uncertain.r.error?.code, uncertain.r.error?.outcome], ["E_DEADLINE", "unknown"]);
+  assert.match(uncertain.r.error!.fix!, /idempotency_key/);
+  await sleep(600);
+  rpcSeams.afterVerb = null;
+  const committedId = node.store.get("idem:solo:k-u");
+  assert.ok(committedId, "the uncertain send did commit");
+  // The retry after unknown returns the original id, as a duplicate; a routine repeat is the same duplicate; a new key is new mail.
+  const retry = await call("send", { ...send, idempotency_key: "k-u" }, 3000);
+  assert.deepEqual([retry.r.ok, retry.r.data?.id, retry.r.data?.duplicate], [true, committedId, true]);
+  const repeat = await call("send", { ...send, idempotency_key: "k-u" }, 3000);
+  assert.deepEqual([repeat.r.data?.id, repeat.r.data?.duplicate], [committedId, true]);
+  const fresh = await call("send", { ...send, idempotency_key: "k-new" }, 3000);
+  assert.equal(fresh.r.ok, true);
+  assert.notEqual(fresh.r.data?.id, committedId);
+  assert.equal(fresh.r.data?.duplicate, undefined);
+
+  // A failure after the commit: committed (the key shows it) with the id; without a key nothing tells, so unknown.
+  rpcSeams.afterVerb = (req) => { if (req.verb === "send") throw new Error("receipt step failed"); };
+  const post = await call("send", { ...send, idempotency_key: "k-c" }, 3000);
+  assert.deepEqual([post.r.ok, post.r.error?.outcome], [false, "committed"]);
+  assert.ok(post.r.error!.message.includes(node.store.get("idem:solo:k-c")!));
+  const blind = await call("send", send, 3000);
+  assert.deepEqual([blind.r.ok, blind.r.error?.outcome], [false, "unknown"]);
+  // A refusal is none whatever happened before it: nothing was written.
+  rpcSeams.afterVerb = null;
+  const refused = await call("send", { as: "solo", to: "nobody-here", subject: "x", body: "x", idempotency_key: "k-r" }, 3000);
+  assert.deepEqual([refused.r.ok, refused.r.error?.outcome], [false, "none"]);
 });

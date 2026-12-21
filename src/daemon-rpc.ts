@@ -25,9 +25,10 @@ export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list",
 export type RpcVerb = typeof RPC_VERBS[number];
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
-/** The worker's busy waits end 100 ms before the deadline; the daemon answers for a worker still running RPC_GRACE_MS after it.
- *  A busy store therefore answers E_BUSY (nothing written), and every answer comes within deadline_ms + RPC_GRACE_MS. */
-const RPC_GRACE_MS = 250;
+/** Every answer leaves the daemon RPC_ANSWER_MARGIN_MS before the caller's deadline, so a client timing out at deadline_ms has it.
+ *  The worker's store waits end RPC_BUSY_MARGIN_MS before the deadline, so a held store answers E_BUSY (nothing written) before
+ *  the daemon's own deadline answer could. */
+const RPC_ANSWER_MARGIN_MS = 20, RPC_BUSY_MARGIN_MS = 250;
 export type RpcOutcome = "none" | "unknown" | "committed";
 export type RpcId = string | number | null;
 export type RpcError = { code: string; message: string; outcome: RpcOutcome; fix?: string };
@@ -87,11 +88,14 @@ export function parseRpcLine(line: string): RpcRequest {
 const list = (v: unknown) => Array.isArray(v) ? v.join(",") : v as string | undefined;
 const usage = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 
+/** Test seam: runs after a verb's body succeeded (after any commit), before the answer; a throw there is a post-commit failure. */
+export const rpcSeams: { afterVerb: ((req: RpcRequest) => void | Promise<void>) | null } = { afterVerb: null };
+
 /** Run one parsed request for the caller `pid` against `node`. Called on the RPC worker (or inline when no worker file ships). */
 export async function runRpcVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number): Promise<RpcResponse> {
   const a = req.args as Record<string, string | boolean | number | string[] | undefined>, s = (k: string) => a[k] as string | undefined;
-  // Busy waits end 100 ms before the deadline, so a busy store answers E_BUSY (nothing written) before the daemon's deadline answer.
-  const left = () => Math.max(1, deadlineAt - Date.now() - 100);
+  // Store waits end RPC_BUSY_MARGIN_MS before the deadline, so a held store answers E_BUSY before the daemon's deadline answer.
+  const left = () => Math.max(1, deadlineAt - Date.now() - RPC_BUSY_MARGIN_MS);
   // The busy waits are bounded by the caller's deadline, never the store's 5 s default.
   node.store.setBusyTimeout(Math.min(left(), busyTimeoutMs()));
   try {
@@ -126,6 +130,7 @@ export async function runRpcVerb(node: MbxNode, req: RpcRequest, pid: number, de
         }
       }
     });
+    await rpcSeams.afterVerb?.(req);
     return { v: 1, id: req.id, ok: true, data };
   } catch (e) {
     return failure(req.id, ...errorOf(node, req, e));
@@ -156,10 +161,11 @@ function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, R
 }
 
 /** The daemon side: parse, read the caller from the socket, run on the worker within the deadline, answer one line. */
-export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket) => Promise<number | null>) {
+export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket, timeoutMs: number) => Promise<number | null>, opts: { inline?: boolean } = {}) {
   const self = fileURLToPath(import.meta.url), file = join(dirname(self), `daemon-rpc-worker${extname(self)}`);
   let hasFile = true;
   try { statSync(file); } catch { hasFile = false; } // a single-file executable ships no worker module: run inline
+  if (opts.inline) hasFile = false;
   type Pending = { resolve: (r: RpcResponse) => void; req: RpcRequest; flag: Int32Array };
   let worker: Worker | null = null, seq = 0;
   const pending = new Map<number, Pending>();
@@ -180,9 +186,8 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     return w;
   };
   const run = (req: RpcRequest, pid: number, deadlineAt: number): Promise<RpcResponse> => {
-    if (!hasFile) return runRpcVerb(node, req, pid, deadlineAt);
-    worker ??= spawn();
     const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
+    if (hasFile) worker ??= spawn();
     return new Promise((resolve) => {
       // flag: 0 queued, 1 started (the worker won), 2 cancelled here (the worker will skip it). Whoever moves it first decides.
       const timer = setTimeout(() => {
@@ -190,10 +195,13 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         if (Atomics.compareExchange(flag, 0, 0, 2) === 0) resolve(failure(req.id, "E_BUSY", `the daemon's RPC worker stayed busy past the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry later"));
         else resolve(failure(req.id, "E_DEADLINE", `the ${req.verb} did not finish within ${req.deadline_ms} ms`, WRITE_VERBS.has(req.verb) ? "unknown" : "none",
           req.verb === "send" ? "retry with the same idempotency_key: a committed send answers with its original id" : undefined));
-      }, Math.max(1, deadlineAt - Date.now()) + RPC_GRACE_MS);
+      }, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
       timer.unref();
       pending.set(id, { req, flag, resolve: (r) => { clearTimeout(timer); resolve(r); } });
-      worker!.postMessage({ seq: id, req, pid, deadlineAt, flag: flag.buffer });
+      if (worker) { worker.postMessage({ seq: id, req, pid, deadlineAt, flag: flag.buffer }); return; }
+      // Inline (no worker module): the verb starts now, under the same deadline answer.
+      Atomics.store(flag, 0, 1);
+      void runRpcVerb(node, req, pid, deadlineAt).then((r) => { const p = pending.get(id); if (p) { pending.delete(id); p.resolve(r); } });
     });
   };
   return {
@@ -206,7 +214,15 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       const deadlineAt = at + req.deadline_ms;
       let pid = 0;
       if (CALLER_VERBS.has(req.verb)) {
-        const p = await peerPid(sock).catch(() => null);
+        // Every wait before dispatch spends the request's own budget: a lookup still running at the deadline answers E_DEADLINE
+        // with outcome none, and a lookup that finishes later never dispatches.
+        const budget = Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now());
+        let timer: NodeJS.Timeout | undefined;
+        const late = new Promise<"late">((res) => { timer = setTimeout(() => res("late"), budget); });
+        const p = await Promise.race([peerPid(sock, budget).catch(() => null), late]);
+        clearTimeout(timer);
+        if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS)
+          return answer(failure(req.id, "E_DEADLINE", `the calling process could not be verified within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms"));
         if (!p) return answer(failure(req.id, "E_RPC_PEER", "the calling process could not be read from the socket's peer credentials; nothing ran", "none", "use the agentmbx CLI"));
         pid = p;
       }

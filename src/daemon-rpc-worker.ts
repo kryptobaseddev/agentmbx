@@ -9,7 +9,7 @@ let node: MbxNode | null = null;
 parentPort!.on("message", (m: { seq: number; req: RpcRequest; pid: number; deadlineAt: number; flag: SharedArrayBuffer }) => {
   void (async () => {
     const flag = new Int32Array(m.flag);
-    if (Date.now() >= m.deadlineAt || Atomics.compareExchange(flag, 0, 0, 1) !== 0) return; // the daemon answers E_BUSY for it
+    if (Date.now() >= m.deadlineAt - 20 || Atomics.compareExchange(flag, 0, 0, 1) !== 0) return; // the daemon answers E_BUSY for it
     let res: RpcResponse;
     try { node ??= new MbxNode(home, { host }); res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt); }
     catch (e) { res = { v: 1, id: m.req.id, ok: false, error: { code: "E_RPC_WORKER", message: (e as Error).message, outcome: "unknown" } }; }

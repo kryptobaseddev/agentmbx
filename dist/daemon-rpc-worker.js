@@ -8,7 +8,7 @@ let node = null;
 parentPort.on("message", (m) => {
     void (async () => {
         const flag = new Int32Array(m.flag);
-        if (Date.now() >= m.deadlineAt || Atomics.compareExchange(flag, 0, 0, 1) !== 0)
+        if (Date.now() >= m.deadlineAt - 20 || Atomics.compareExchange(flag, 0, 0, 1) !== 0)
             return; // the daemon answers E_BUSY for it
         let res;
         try {
