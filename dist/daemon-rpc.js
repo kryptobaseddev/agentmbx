@@ -183,7 +183,7 @@ const versionData = () => ({ agentmbx: version(), rpc: [1], rpc_revision: 1, ver
 function errorOf(node, req, e) {
     const err = e;
     if (isStoreBusy(err) || err?.code === "STORE_BUSY")
-        return ["E_BUSY", err.message, "none", "retry later; a send with the same idempotency_key is never sent twice"];
+        return ["E_BUSY", err.message, err?.outcome ?? "none", "retry later; a send with the same idempotency_key is never sent twice"];
     const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
     if (err?.outcome)
         return [code, message, err.outcome, err.fix];

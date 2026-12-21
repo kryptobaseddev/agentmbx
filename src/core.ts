@@ -75,7 +75,7 @@ export function toMbxError(error: unknown): MbxError {
   const code = busy ? "STORE_BUSY" : typeof e?.code === "string" ? e.code : "ERROR";
   const out = new MbxError(e instanceof Error ? e.message : String(error), code, exitCodeFor(busy ? { code: "STORE_BUSY" } : error), error);
   if (e instanceof Error) {
-    for (const k of ["id", "attempts", "waitedMs"] as const) { const v = (e as unknown as Record<string, unknown>)[k]; if (v !== undefined) (out as unknown as Record<string, unknown>)[k] = v; }
+    for (const k of ["id", "attempts", "waitedMs", "outcome"] as const) { const v = (e as unknown as Record<string, unknown>)[k]; if (v !== undefined) (out as unknown as Record<string, unknown>)[k] = v; }
   }
   return out;
 }
@@ -228,19 +228,30 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
       }
     }
   };
-  const outcome = withBusyRetry(attempt, { store: node.store, deadlineMs: input.busyDeadlineMs,
-    ...(input.busyDeadlineMs === undefined ? {} : { sliceMs: BUSY_SLICE_MS, maxDelayMs: BUSY_SLICE_MS }) });
+  // T939: the work after the send's retry shares its budget and its BUSY_SLICE_MS waits, so a caller's deadline bounds it too.
+  const started = Date.now(), budget = input.busyDeadlineMs;
+  const busyRetry = <T>(fn: () => T): T => withBusyRetry(fn, { store: node.store,
+    ...(budget === undefined ? {} : { deadlineMs: Math.max(1, budget - (Date.now() - started)), sliceMs: BUSY_SLICE_MS, maxDelayMs: BUSY_SLICE_MS }) });
+  const outcome = busyRetry(attempt);
   if ("duplicate" in outcome) {
     const id = outcome.duplicate;
-    const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id) as { thread: string } | undefined;
     // TBD-RCPT: only the token's hash is stored, so the first call's token cannot be shown again. When the original send had a
     // token, rotate it and return the new one, so a retry after a timeout still gets a usable token (the earlier token stops working).
-    const reissued = hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined;
+    // A busy store rolls the rotation back: this call then commits nothing and answers STORE_BUSY.
+    const { row, reissued } = busyRetry(() => ({
+      row: node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id) as { thread: string } | undefined,
+      reissued: hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined }));
     return { duplicate: true, id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, recipients: [], warnings: ["duplicate: same idempotency key"],
       ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) };
   }
   const r = outcome.sent;
-  const recipients = recipientReceipts(node, r.envelope.id, r.targets);
+  let recipients: RecipientReceipt[];
+  try { recipients = busyRetry(() => recipientReceipts(node, r.envelope.id, r.targets)); }
+  catch (error) {
+    if (!isStoreBusy(error) && (error as { code?: string }).code !== "STORE_BUSY") throw error;
+    throw Object.assign(new Error(`message ${r.envelope.id} was committed, but the store stayed locked while its delivery receipts were read; do not resend it`, { cause: error }),
+      { code: "STORE_BUSY", id: r.envelope.id, outcome: "committed" });
+  }
   r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
   return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
     warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };

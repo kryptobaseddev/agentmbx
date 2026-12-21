@@ -175,7 +175,7 @@ const versionData = () => ({ agentmbx: version(), rpc: [1], rpc_revision: 1, ver
  *  unless the send's idempotency key shows the message committed. */
 function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, RpcOutcome, string?] {
   const err = e as Error & { code?: string; outcome?: RpcOutcome; fix?: string };
-  if (isStoreBusy(err) || err?.code === "STORE_BUSY") return ["E_BUSY", err.message, "none", "retry later; a send with the same idempotency_key is never sent twice"];
+  if (isStoreBusy(err) || err?.code === "STORE_BUSY") return ["E_BUSY", err.message, err?.outcome ?? "none", "retry later; a send with the same idempotency_key is never sent twice"];
   const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
   if (err?.outcome) return [code, message, err.outcome, err.fix];
   const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_)/.test(code);
