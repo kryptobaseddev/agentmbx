@@ -166,7 +166,8 @@ export function parseRelayHeader(line) {
         if (i > 0)
             vars[kv.slice(0, i)] = kv.slice(i + 1);
     }
-    return { pid: int(pid), ppid: int(ppid), resumed: int(n) > 0, cwd: Buffer.from(cwd, "base64").toString("utf8"), env: vars };
+    return { pid: int(pid), ppid: int(ppid), resumed: int(n) > 0, // T936: launchers before 0.5.95 sent `pwd -P | base64`, so the decoded cwd ends in pwd's newline; drop that one.
+        cwd: Buffer.from(cwd, "base64").toString("utf8").replace(/\n$/, ""), env: vars };
 }
 /** Is the process at the other end of `sock` the shim `pid` or one of its descendants (the shim's nc)? macOS: the client's
  *  lsof name is `-><address>` where the address is the daemon's accepted socket. Anything unreadable is a no. */
