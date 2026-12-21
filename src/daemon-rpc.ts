@@ -4,8 +4,9 @@
 // connection once the caller has ended its side and every answer is written. A one-request connection works as before.
 // Request {v:1, id, verb, args, deadline_ms}; answer {v:1, id, ok:true, data} or {v:1, id, ok:false, error:{code, message, outcome, fix?}}.
 // data is the CLI's --json data for the same flags (cli-ops.ts: both call the same bodies). The caller is the socket's peer process,
-// read from its peer credentials (lsof), never from the request; the lease checks are the CLI's own for that pid (withCaller).
-// T935: lsof runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
+// read from its peer credentials (the kernel's LOCAL_PEERPID on macOS, else lsof: mcp-relay.ts peerPid), never from the request;
+// the lease checks are the CLI's own for that pid (withCaller).
+// T935: the peer lookup runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
 // at the birth the connection's first request saw) and reads every pid its lease checks visit fresh (proc.ts ProcView).
 // The verbs run on one worker thread with its own store connection, like a CLI process: a busy store or a slow ps never blocks the
 // daemon's event loop, and the deadline is enforced here, on the daemon's thread.
@@ -193,7 +194,8 @@ function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, R
 }
 
 /** The daemon side: parse, read the caller from the socket, run on the worker within the deadline, answer one line. */
-export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket, timeoutMs: number) => Promise<number | null>, opts: { inline?: boolean } = {}) {
+export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket, timeoutMs: number) => Promise<number | null>,
+  opts: { inline?: boolean; kernelPeer?: (sock: import("node:net").Socket) => Promise<{ pid: number; bornUs: number } | null> } = {}) {
   const self = fileURLToPath(import.meta.url), file = join(dirname(self), `daemon-rpc-worker${extname(self)}`);
   let hasFile = true;
   try { statSync(file); } catch { hasFile = false; } // a single-file executable ships no worker module: run inline
@@ -252,15 +254,32 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
    *  that is delegation, no stronger than the proven process proxying the other's requests itself, which it can always do, so it
    *  is not checked again per request. What must never happen is acting as a DIFFERENT identity: every request re-reads the
    *  bound pid fresh, and once the proven process has exited (gone, a zombie, or the pid reused at another birth) the request is
-   *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth. */
+   *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth.
+   *
+   *  T950: where the pid comes from. On macOS the kernel names it first (mcp-relay.ts kernelPeer, /usr/bin/perl on a duplicate of
+   *  the fd, no native addon). getsockopt(SOL_LOCAL, LOCAL_PEERPID) gives a candidate: the peer socket's last_pid, which the
+   *  client cannot write but which can be stale (a last user that handed the fd to a child and exited, its pid since reborn as
+   *  another process). The candidate is taken only when the kernel shows it holding the peer end now, with lsof's own evidence
+   *  scoped to that pid: one of its socket fds has the pcb our end is connected to (proc_info PIDFDSOCKETINFO). Its birth is read
+   *  after that check and must be before the moment the check began; a process born before then and alive after held that pid
+   *  throughout, so it is the process holding the socket. A reborn pid never holds it, so a stale last_pid is refused. A holder
+   *  of the fd acts with the authority of the process that passed it, as above. For a delegated socket (SO_DELEGATED) the kernel
+   *  can report the delegate's effective pid; marking a socket delegated needs root or an entitlement, and the holder check
+   *  decides either way. Not proven (another holder, too many fds, a gone or zombie pid), no
+   *  perl, or off macOS: lsof answers as before, and refuses an fd several processes hold. The ps read below must show the same
+   *  birth second, else the pid was reborn in between: refused. The kernel read runs once, before any I/O on the connection
+   *  (the socket stays paused; the fd duplicate briefly makes it blocking, restored before serving), and only the first proof
+   *  uses it: a re-proof asks lsof. Linux keeps lsof for the pid; its birth comes from /proc. */
   type Proof = { pid: number; start: string };
-  type Conn = { proof: Promise<Proof | null> | null; wanted: number[] };
+  type Conn = { proof: Promise<Proof | null> | null; wanted: number[]; kernel?: { pid: number; bornUs: number } | null };
   const newConn = (): Conn => ({ proof: null, wanted: [] });
-  /** lsof, then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
-  const prove = async (sock: import("node:net").Socket, budget: number): Promise<Proof | null> => {
-    const began = Date.now(), pid = await peerPid(sock, budget).catch(() => null);
+  /** The peer pid (kernel or lsof), then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
+  const prove = async (sock: import("node:net").Socket, budget: number, conn: Conn): Promise<Proof | null> => {
+    const k = conn.kernel; conn.kernel = null; // the kernel's answer serves the first proof only
+    const began = Date.now(), pid = k ? k.pid : await peerPid(sock, budget).catch(() => null);
     if (!pid) return null;
     const r = (await readProcsFreshAsync([pid], 1000)).get(pid), born = r && r !== "gone" ? recordedStartEpochMs(r.start) : null;
+    if (k && born !== Math.floor(k.bornUs / 1e6) * 1000) return null;
     return r && r !== "gone" && born !== null && born <= began ? { pid, start: r.start } : null;
   };
   /** Wait for `p` within the request's budget: "late" past it. */
@@ -284,7 +303,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         // with outcome none, and a lookup that finishes later never dispatches.
         if (!conn.proof) {
           // One proof per connection, shared by its requests. A failed proof is never bound: the next request proves again.
-          const l: Promise<Proof | null> = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
+          const l: Promise<Proof | null> = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()), conn);
           void l.then((x) => { if (!x && conn.proof === l) conn.proof = null; });
         }
         const bound = conn.proof;
@@ -307,38 +326,52 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
      *  may idle RPC_IDLE_MS between requests (the control socket's other lines keep their 10 s). */
     serve(c: import("node:net").Socket, buf: string, lineMax: number) {
       const conn = newConn();
-      let open = 0, ended = false, done = false, draining = false, refused: string | null = null;
-      c.setTimeout(RPC_IDLE_MS);
-      const finish = () => { if ((ended || refused) && !open && !done) { done = true; if (refused) c.end(refused); else c.end(); } };
-      const flow = () => { if (done || refused || ended) return; if (open >= RPC_INFLIGHT_MAX || draining) c.pause(); else c.resume(); };
-      const take = () => {
-        for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
-          if (!line.trim()) continue;
-          open++;
-          void host.answer(line, c, conn).then((out) => {
-            open--;
-            if (!done && c.writable && !c.write(out) && !draining) { draining = true; c.once("drain", () => { draining = false; flow(); }); }
-            take(); finish(); flow();
-          });
-        }
-        if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
-          // Nothing more is read; the answers already running are written first.
-          buf = "";
-          refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
-          c.removeAllListeners("data");
-          c.resume();
-        }
-        flow();
-      };
-      c.removeAllListeners("data");
-      c.on("data", (d) => { buf += d; take(); finish(); });
-      c.on("end", () => { ended = true; finish(); });
-      c.on("close", () => { done = true; conn.proof = null; });
-      take();
+      // T950: the kernel's peer first, before any read or write on `c` (see prove): paused until it settles.
+      if (opts.kernelPeer) {
+        c.pause();
+        void opts.kernelPeer(c).catch(() => null).then((k) => {
+          conn.kernel = k;
+          if (!c.destroyed) serveLines(c, buf, lineMax, conn);
+        });
+        return;
+      }
+      serveLines(c, buf, lineMax, conn);
     },
     stop() { const w = worker; worker = null; void w?.terminate(); },
   };
+  /** The lines of one MBXRPC1 connection (see serve). */
+  function serveLines(c: import("node:net").Socket, buf: string, lineMax: number, conn: Conn): void {
+    // The caller may have ended its side already (before or during the kernel lookup): that end was seen.
+    let open = 0, ended = c.readableEnded, done = false, draining = false, refused: string | null = null;
+    c.setTimeout(RPC_IDLE_MS);
+    const finish = () => { if ((ended || refused) && !open && !done) { done = true; if (refused) c.end(refused); else c.end(); } };
+    const flow = () => { if (done || refused || ended) return; if (open >= RPC_INFLIGHT_MAX || draining) c.pause(); else c.resume(); };
+    const take = () => {
+      for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        open++;
+        void host.answer(line, c, conn).then((out) => {
+          open--;
+          if (!done && c.writable && !c.write(out) && !draining) { draining = true; c.once("drain", () => { draining = false; flow(); }); }
+          take(); finish(); flow();
+        });
+      }
+      if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
+        // Nothing more is read; the answers already running are written first.
+        buf = "";
+        refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
+        c.removeAllListeners("data");
+        c.resume();
+      }
+      flow();
+    };
+    c.removeAllListeners("data");
+    c.on("data", (d) => { buf += d; take(); finish(); });
+    c.on("end", () => { ended = true; finish(); });
+    c.on("close", () => { done = true; conn.proof = null; });
+    take();
+  }
   return host;
 }

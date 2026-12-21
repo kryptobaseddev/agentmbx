@@ -4,8 +4,9 @@
 // connection once the caller has ended its side and every answer is written. A one-request connection works as before.
 // Request {v:1, id, verb, args, deadline_ms}; answer {v:1, id, ok:true, data} or {v:1, id, ok:false, error:{code, message, outcome, fix?}}.
 // data is the CLI's --json data for the same flags (cli-ops.ts: both call the same bodies). The caller is the socket's peer process,
-// read from its peer credentials (lsof), never from the request; the lease checks are the CLI's own for that pid (withCaller).
-// T935: lsof runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
+// read from its peer credentials (the kernel's LOCAL_PEERPID on macOS, else lsof: mcp-relay.ts peerPid), never from the request;
+// the lease checks are the CLI's own for that pid (withCaller).
+// T935: the peer lookup runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
 // at the birth the connection's first request saw) and reads every pid its lease checks visit fresh (proc.ts ProcView).
 // The verbs run on one worker thread with its own store connection, like a CLI process: a busy store or a slow ps never blocks the
 // daemon's event loop, and the deadline is enforced here, on the daemon's thread.
@@ -288,12 +289,16 @@ export function startRpcHost(node, peerPid, opts = {}) {
         });
     };
     const newConn = () => ({ proof: null, wanted: [] });
-    /** lsof, then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
-    const prove = async (sock, budget) => {
-        const began = Date.now(), pid = await peerPid(sock, budget).catch(() => null);
+    /** The peer pid (kernel or lsof), then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
+    const prove = async (sock, budget, conn) => {
+        const k = conn.kernel;
+        conn.kernel = null; // the kernel's answer serves the first proof only
+        const began = Date.now(), pid = k ? k.pid : await peerPid(sock, budget).catch(() => null);
         if (!pid)
             return null;
         const r = (await readProcsFreshAsync([pid], 1000)).get(pid), born = r && r !== "gone" ? recordedStartEpochMs(r.start) : null;
+        if (k && born !== Math.floor(k.bornUs / 1e6) * 1000)
+            return null;
         return r && r !== "gone" && born !== null && born <= began ? { pid, start: r.start } : null;
     };
     /** Wait for `p` within the request's budget: "late" past it. */
@@ -328,7 +333,7 @@ export function startRpcHost(node, peerPid, opts = {}) {
                 // with outcome none, and a lookup that finishes later never dispatches.
                 if (!conn.proof) {
                     // One proof per connection, shared by its requests. A failed proof is never bound: the next request proves again.
-                    const l = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
+                    const l = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()), conn);
                     void l.then((x) => { if (!x && conn.proof === l)
                         conn.proof = null; });
                 }
@@ -360,54 +365,69 @@ export function startRpcHost(node, peerPid, opts = {}) {
          *  may idle RPC_IDLE_MS between requests (the control socket's other lines keep their 10 s). */
         serve(c, buf, lineMax) {
             const conn = newConn();
-            let open = 0, ended = false, done = false, draining = false, refused = null;
-            c.setTimeout(RPC_IDLE_MS);
-            const finish = () => { if ((ended || refused) && !open && !done) {
-                done = true;
-                if (refused)
-                    c.end(refused);
-                else
-                    c.end();
-            } };
-            const flow = () => { if (done || refused || ended)
-                return; if (open >= RPC_INFLIGHT_MAX || draining)
+            // T950: the kernel's peer first, before any read or write on `c` (see prove): paused until it settles.
+            if (opts.kernelPeer) {
                 c.pause();
-            else
-                c.resume(); };
-            const take = () => {
-                for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
-                    const line = buf.slice(0, nl);
-                    buf = buf.slice(nl + 1);
-                    if (!line.trim())
-                        continue;
-                    open++;
-                    void host.answer(line, c, conn).then((out) => {
-                        open--;
-                        if (!done && c.writable && !c.write(out) && !draining) {
-                            draining = true;
-                            c.once("drain", () => { draining = false; flow(); });
-                        }
-                        take();
-                        finish();
-                        flow();
-                    });
-                }
-                if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
-                    // Nothing more is read; the answers already running are written first.
-                    buf = "";
-                    refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
-                    c.removeAllListeners("data");
-                    c.resume();
-                }
-                flow();
-            };
-            c.removeAllListeners("data");
-            c.on("data", (d) => { buf += d; take(); finish(); });
-            c.on("end", () => { ended = true; finish(); });
-            c.on("close", () => { done = true; conn.proof = null; });
-            take();
+                void opts.kernelPeer(c).catch(() => null).then((k) => {
+                    conn.kernel = k;
+                    if (!c.destroyed)
+                        serveLines(c, buf, lineMax, conn);
+                });
+                return;
+            }
+            serveLines(c, buf, lineMax, conn);
         },
         stop() { const w = worker; worker = null; void w?.terminate(); },
     };
+    /** The lines of one MBXRPC1 connection (see serve). */
+    function serveLines(c, buf, lineMax, conn) {
+        // The caller may have ended its side already (before or during the kernel lookup): that end was seen.
+        let open = 0, ended = c.readableEnded, done = false, draining = false, refused = null;
+        c.setTimeout(RPC_IDLE_MS);
+        const finish = () => { if ((ended || refused) && !open && !done) {
+            done = true;
+            if (refused)
+                c.end(refused);
+            else
+                c.end();
+        } };
+        const flow = () => { if (done || refused || ended)
+            return; if (open >= RPC_INFLIGHT_MAX || draining)
+            c.pause();
+        else
+            c.resume(); };
+        const take = () => {
+            for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
+                const line = buf.slice(0, nl);
+                buf = buf.slice(nl + 1);
+                if (!line.trim())
+                    continue;
+                open++;
+                void host.answer(line, c, conn).then((out) => {
+                    open--;
+                    if (!done && c.writable && !c.write(out) && !draining) {
+                        draining = true;
+                        c.once("drain", () => { draining = false; flow(); });
+                    }
+                    take();
+                    finish();
+                    flow();
+                });
+            }
+            if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
+                // Nothing more is read; the answers already running are written first.
+                buf = "";
+                refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
+                c.removeAllListeners("data");
+                c.resume();
+            }
+            flow();
+        };
+        c.removeAllListeners("data");
+        c.on("data", (d) => { buf += d; take(); finish(); });
+        c.on("end", () => { ended = true; finish(); });
+        c.on("close", () => { done = true; conn.proof = null; });
+        take();
+    }
     return host;
 }

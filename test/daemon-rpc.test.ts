@@ -218,6 +218,151 @@ setTimeout(() => process.stdout.write("ready\\n"), 300); setInterval(() => {}, 1
   assert.match(r.data!.id, /^[0-9A-Z]{26}$/);
 });
 
+// T950: the kernel's LOCAL_PEERPID names the process that last used the caller's end, with its birth in microseconds; without
+// perl, or on a disconnected socket, it answers nothing (lsof answers instead).
+const darwin = { skip: process.platform !== "darwin" };
+/** A perl client of `path`: connects (after `waitS`), writes `line`, and with `fork` hands the fd to a child and exits first. */
+const perlClient = (path: string, line: string, o: { fork?: boolean; waitS?: number } = {}) => spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e",
+  `select(undef, undef, undef, ${o.waitS ?? 0}); my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
+   ${o.fork ? "print $s $ARGV[1]; if (fork()) { exit 0 } sleep 3;" : "$| = 1; print STDOUT \"$$\\n\"; print $s $ARGV[1]; sleep 3;"}`, path, line], { stdio: ["ignore", "pipe", "ignore"] });
+const unixServer = async (t: import("node:test").TestContext, onConn: (c: Socket, line: string) => void) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-kpeer-")), path = join(root, "s.sock");
+  const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); c.removeAllListeners("data"); onConn(c, b); } }); });
+  await new Promise<void>((r) => srv.listen(path, r));
+  t.after(() => { srv.close(); rmSync(root, { recursive: true, force: true }); });
+  return path;
+};
+
+test("T950: kernelPeer names the live last user of the caller's end; no perl or a disconnected socket answers null", darwin, async (t) => {
+  const { kernelPeer, peerSeams } = await import("../src/mcp-relay.ts");
+  let seen!: (v: { k: Awaited<ReturnType<typeof kernelPeer>>; noPerl: unknown }) => void;
+  const got = new Promise<{ k: Awaited<ReturnType<typeof kernelPeer>>; noPerl: unknown }>((r) => { seen = r; });
+  const path = await unixServer(t, async (c) => {
+    const k = await kernelPeer(c), saved = peerSeams.perl;
+    peerSeams.perl = null;
+    const noPerl = await kernelPeer(c).finally(() => { peerSeams.perl = saved; });
+    c.destroy(); seen({ k, noPerl });
+  });
+  const client = perlClient(path, "hello\n");
+  const pid = await new Promise<number>((r) => client.stdout.once("data", (d) => r(Number(String(d)))));
+  const { k, noPerl } = await got;
+  client.kill();
+  assert.equal(k?.pid, pid);
+  assert.ok(k!.bornUs <= Date.now() * 1000 && k!.bornUs > (Date.now() - 60_000) * 1000);
+  assert.equal(noPerl, null);
+  // Disconnected: the peer has closed, so the kernel has no peer to name.
+  let closed!: (v: unknown) => void;
+  const gone = new Promise<unknown>((r) => { closed = r; });
+  const path2 = await unixServer(t, (c) => { setTimeout(async () => closed(await kernelPeer(c)), 300); });
+  const bye = connectTo(path2); bye.write("bye\n", () => bye.destroy());
+  assert.equal(await gone, null);
+});
+
+// The stale last_pid case: the kernel's candidate is a live process that no longer holds the peer end (as a reborn pid would be).
+test("T950: a forked child keeps the fd: the kernel names a pid only when it holds the peer end, else nothing (lsof answers)", darwin, async (t) => {
+  const { kernelPeer } = await import("../src/mcp-relay.ts");
+  /** One connection from a perl `body` (with $s connected to $ARGV[0]); the kernel's answer and the pids the client printed. */
+  const one = async (body: string) => {
+    let seen!: (k: Awaited<ReturnType<typeof kernelPeer>>) => void;
+    const got = new Promise<Awaited<ReturnType<typeof kernelPeer>>>((r) => { seen = r; });
+    const path = await unixServer(t, (c) => setTimeout(async () => { seen(await kernelPeer(c)); c.destroy(); }, 300));
+    const p = spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", `$| = 1; my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1); ${body}`, path], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = ""; p.stdout.on("data", (d) => { out += d; });
+    const k = await got;
+    p.kill(); // the parent; a child sleeps out on its own
+    return { k, pids: out.trim().split(/\s+/).map(Number) };
+  };
+  // The connector writes, forks a child that keeps the fd, closes its own copy and stays alive: last_pid names a live process
+  // that does not hold the socket. Refused.
+  const stale = await one(`print $s "x\\n"; my $k = fork(); if (!$k) { sleep 3; exit 0 } close($s); print "$$ $k\\n"; sleep 3;`);
+  assert.equal(stale.pids.length, 2);
+  assert.equal(stale.k, null);
+  // The connector forks and exits; the child writes, so it is the last user and holds the fd: named.
+  const child = await one(`if (fork()) { exit 0 } print "$$\\n"; print $s "x\\n"; sleep 3;`);
+  assert.equal(child.k?.pid, child.pids[0]);
+});
+
+test("T950: after a kernel lookup the daemon's socket stays non-blocking: a peer that never reads cannot freeze the event loop", darwin, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-block-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "run.mjs"), `import { createServer } from "node:net"; import { spawn } from "node:child_process";
+const { kernelPeer } = await import(${JSON.stringify(resolve("src/mcp-relay.ts"))});
+const path = ${JSON.stringify(join(root, "s.sock"))};
+const srv = createServer((c) => c.once("data", async () => {
+  c.pause();
+  const k = await kernelPeer(c);
+  if (!k) { console.log("no kernel answer"); process.exit(1); }
+  const at = Date.now(); let fired = 0;
+  setTimeout(() => { fired = Date.now() - at; }, 20);
+  c.write(Buffer.alloc(32 << 20)); // far past both socket buffers: blocking, this write never returns
+  setTimeout(() => { console.log(fired > 0 && fired < 1000 ? "ok " + fired : "late " + fired); process.exit(0); }, 300);
+}));
+srv.listen(path, () => spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", 'my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1); print $s "x\\n"; sleep 5;', path], { stdio: "ignore" }));
+`);
+  const child = spawn(process.execPath, [join(root, "run.mjs")], { stdio: ["ignore", "pipe", "pipe"], timeout: 8_000, killSignal: "SIGKILL" });
+  let out = ""; child.stdout.on("data", (d) => { out += d; });
+  const code = await new Promise<number | null>((r) => child.on("close", r));
+  assert.match(out, /^ok \d+/, `event loop froze (exit ${code}): ${out}`);
+});
+
+test("T950: through the RPC host the kernel's pid is the caller; a pid claimed in the request is never read", darwin, async (t) => {
+  const { kernelPeer } = await import("../src/mcp-relay.ts");
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-kclaim-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  let lsof = 0;
+  const host = startRpcHost(node, async () => { lsof++; return null; }, { inline: true, kernelPeer });
+  t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const read: number[] = [], saved = { ...procReadSeams };
+  procReadSeams.readAsync = async (pids, ms) => { read.push(...pids); return saved.readAsync(pids, ms); };
+  t.after(() => { Object.assign(procReadSeams, saved); });
+  const claimed = 1;
+  let answered!: (s: string) => void;
+  const answer = new Promise<string>((r) => { answered = r; });
+  const path = await unixServer(t, (c, b) => { host.serve(c, b, 1 << 20); c.on("data", () => {}); });
+  const client = perlClient(path, enc({ v: 1, id: 1, verb: "status", args: {}, deadline_ms: 3000, pid: claimed, caller: { pid: claimed } }), { waitS: 0.2 });
+  const pidP = new Promise<number>((res) => client.stdout.once("data", (d) => res(Number(String(d)))));
+  // Args are strict, so the claim rides at the top level, where nothing reads it. The answer is read on the daemon side.
+  const r = await new Promise<{ ok: boolean; error?: { code: string } }>((res) => {
+    const orig = host.answer.bind(host);
+    host.answer = async (line, sock, conn) => { const out = await orig(line, sock, conn); res(JSON.parse(Buffer.from(out.trim(), "base64").toString("utf8"))); answered(out); return out; };
+  });
+  await answer;
+  const pid = await pidP;
+  client.kill();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(lsof, 0, "the kernel answered; lsof never ran");
+  assert.ok(pid > 0 && read.includes(pid), `read ${read} for ${pid}`);
+  assert.ok(!read.includes(claimed));
+});
+
+test("T950: the kernel's pid is refused when it is gone or reborn before the birth read; lsof then answers", darwin, async (t) => {
+  const { kernelPeer } = await import("../src/mcp-relay.ts");
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-kstale-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  type Res = { ok: boolean; error?: { code: string; outcome: string } };
+  const run = async (kernel: (c: Socket) => Promise<{ pid: number; bornUs: number } | null>, lsofPid: number | null, client: (path: string) => void, delayMs = 0) => {
+    const calls = { lsof: 0 };
+    const host = startRpcHost(node, async () => { calls.lsof++; return lsofPid; }, { inline: true, kernelPeer: kernel });
+    const res = new Promise<Res>((resolveRes) => {
+      const orig = host.answer.bind(host);
+      host.answer = async (line, sock, conn) => { const out = await orig(line, sock, conn); resolveRes(JSON.parse(Buffer.from(out.trim(), "base64").toString("utf8"))); return out; };
+    });
+    const path = await unixServer(t, (c, b) => setTimeout(() => host.serve(c, b, 1 << 20), delayMs));
+    client(path);
+    return { r: await res, ...calls };
+  };
+  const line = enc({ v: 1, id: 1, verb: "status", args: {}, deadline_ms: 3000 });
+  const local = (path: string) => { const c = connectTo(path); c.write(line); c.on("data", () => {}); c.on("error", () => {}); setTimeout(() => c.destroy(), 2000); };
+  // No kernel answer: lsof names the holder.
+  const none = await run(async () => null, process.pid, local);
+  assert.deepEqual([none.r.ok, none.lsof], [true, 1]);
+  // A kernel answer, but the birth read shows another second (reborn in between): refused, nothing ran.
+  const reborn = await run(async () => ({ pid: process.pid, bornUs: 1_000_000 }), process.pid, local);
+  assert.deepEqual([reborn.r.ok, reborn.r.error?.code, reborn.r.error?.outcome, reborn.lsof], [false, "E_RPC_PEER", "none", 0]);
+  // The real kernel read: the writer forked a child holding the fd and exited, so its pid is gone; lsof answers (here: nobody).
+  const gone = await run(kernelPeer, null, (path) => { perlClient(path, line, { fork: true }); }, 300);
+  assert.deepEqual([gone.r.ok, gone.r.error?.code, gone.r.error?.outcome, gone.lsof], [false, "E_RPC_PEER", "none", 1]);
+});
+
 // Deterministic host behaviour, inline (no worker) with an injected peer lookup, as the AC3 review reproduced it.
 test("the deadline bounds the peer lookup, and unknown, duplicate and committed outcomes are told apart", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-host-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
