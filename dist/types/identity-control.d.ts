@@ -51,7 +51,8 @@ export interface CallerProof {
     state: CallerVerdict;
 }
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
-export declare function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string): CallerProof;
+/** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
+export declare function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable?: boolean): CallerProof;
 export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval): IdentityControlRequest;
 export declare function pendingIdentityControls(store: Store, controlKey: string): IdentityControlRequest[];
 /** Mutation and receipt share a transaction; failed callbacks roll back before the failure receipt. */

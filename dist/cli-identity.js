@@ -166,7 +166,7 @@ function withIdentity(node, selection, descriptors, operation) {
             const row = rowFor(node, descriptor.agent);
             if (!matches(descriptor, row))
                 continue;
-            const proof = inspectIdentityControlCaller(descriptor, caller.pid, requester.start);
+            const proof = inspectIdentityControlCaller(descriptor, caller.pid, requester.start, true);
             if (proof.state === "valid")
                 candidates.set(descriptor.control_key, { descriptor, token: row.token });
             else if (proof.state === "unknown")

@@ -181,6 +181,8 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS): { at: number
 }
 
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
+/** T929: the cached process table when a read answered (not empty) at most maxAgeMs ago, else null. Never reads ps. */
+export const cachedProcTable = (maxAgeMs: number): Map<number, Proc> | null => cache && cache.table.size && Date.now() - cache.at < maxAgeMs ? cache.table : null;
 export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };
 
 /**

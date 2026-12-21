@@ -61,6 +61,8 @@ export declare function psEvidenceTable(maxAgeMs?: number): {
     table: Map<number, PsEvidence>;
 } | null;
 export declare const _resetPsEvidenceCache: () => void;
+/** T929: the cached process table when a read answered (not empty) at most maxAgeMs ago, else null. Never reads ps. */
+export declare const cachedProcTable: (maxAgeMs: number) => Map<number, Proc> | null;
 export declare const _resetProcCache: () => void;
 /**
  * The session id Claude Code currently records for its process `pid` (~/.claude/sessions/<pid>.json). /clear, /resume
