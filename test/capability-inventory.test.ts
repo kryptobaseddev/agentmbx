@@ -15,6 +15,13 @@ test("T846: the capability inventory reads every surface kind from source", () =
   for (const n of ["send", "mbx_inbox", "mbx://guide", "/v1/status", "src/mcp-relay.ts"]) assert.ok(names.has(n), `${n} missing`);
 });
 
+test("T934: the daemon inventory includes both envelope versions exactly once", () => {
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string }[];
+  const paths = all.filter(s => s.kind === "daemon-http").map(s => s.name);
+  assert.deepEqual(paths.filter(p => p.endsWith("/envelopes")), ["/v1/envelopes", "/v2/envelopes"]);
+  assert.ok(!all.some(s => s.kind === "relay-http" && s.name === "/v2/"), "a version prefix is not an endpoint");
+});
+
 test("T846: every surface has a keep/consolidate/remove verdict with a reason, and no verdict outlives its surface", () => {
   assert.deepEqual(check(), []);
 });
@@ -47,6 +54,7 @@ test("T916: missing verdicts fail summary without reading test bodies or promoti
   const fixture = join(root, "scripts/capability-inventory.mjs");
   copyFileSync(script, fixture);
   for (const name of ["cli", "mcp", "http", "relay"]) writeFileSync(join(root, "src", name + ".ts"), "");
+  writeFileSync(join(root, "src/http.ts"), 'post(node, peer.addr, "/v2/envelopes", body);');
   // The test directory is listable but reading this entry as a file would fail.
   mkdirSync(join(root, "test/placeholder.test.ts"));
   symlinkSync(join(root, "scripts"), join(root, "linked"), "junction");

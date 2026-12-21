@@ -65,7 +65,8 @@
    "review": "source-reviewed",
    "reason": "cli.ts:1302-1383 is the long-running host process: HTTP server, 2 s tick (outbox, receipts, wakes, relay), MCP relay (T836), sync, presence, housekeeping. startup-logs.test.ts spawns 'agentmbx daemon'.",
    "tests": [
-    "startup-logs.test.ts"
+    "startup-logs.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "cli:daemon install": {
@@ -653,7 +654,8 @@
    "review": "source-reviewed",
    "reason": "cli.ts:1041-1059 messageReceipts by lease or receipt token, --wait with exit 7.",
    "tests": [
-    "delivery-receipts.test.ts"
+    "delivery-receipts.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "cli:receipts subscribe": {
@@ -751,7 +753,8 @@
    "tests": [
     "cli-ergonomics.test.ts",
     "cli-send-busy.test.ts",
-    "cli-repeated-to.test.ts"
+    "cli-repeated-to.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "cli:setup": {
@@ -905,6 +908,14 @@
     "limits-fuzz.test.ts"
    ]
   },
+  "daemon-http:/v1/envelopes": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Inbound compatibility handler for older senders (src/http.ts:541). The transport compatibility fixture posts a historical envelope and checks its policy. The current sender uses v2 only.",
+   "tests": [
+    "transport-compat.test.ts"
+   ]
+  },
   "daemon-http:/v1/opencode-permission": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -999,7 +1010,8 @@
    "tests": [
     "delivery-receipts.test.ts",
     "remote-receipts.test.ts",
-    "project-mailbox-paired.test.ts"
+    "project-mailbox-paired.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-http:/v1/rotate": {
@@ -1031,6 +1043,16 @@
    "tests": [
     "key-rotation.test.ts",
     "pair-cli.test.ts"
+   ]
+  },
+  "daemon-http:/v2/envelopes": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Direct LAN delivery (src/http.ts:541,631). flushOutbox posts batches here. T850 covers a lost response, restart and receipt propagation.",
+   "tests": [
+    "transport-compat.test.ts",
+    "pair-cli.test.ts",
+    "lan.test.ts"
    ]
   },
   "daemon-job:beacon@10s": {
@@ -1204,7 +1226,7 @@
   "daemon-job:tick@2s": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Core delivery loop (src/cli.ts:1306): HUD heartbeat, key rotations, relay pass, LAN outbox, receipts, wake dispatch, OpenCode permissions, relay settle/move/leases. The tick closure itself is not run by any test; its steps are tested separately (listed).",
+   "reason": "Core delivery loop (src/cli.ts:1306): HUD heartbeat, key rotations, relay pass, LAN outbox, receipts, wake dispatch, OpenCode permissions, relay settle/move/leases. T850 runs the actual daemon tick for LAN delivery, retry and signed receipts. Other steps have separate coverage.",
    "tests": [
     "relay-poll-interval.test.ts",
     "delivery-receipts.test.ts",
@@ -1214,7 +1236,8 @@
     "relay-move.test.ts",
     "relay-leases.test.ts",
     "opencode-permission-host.test.ts",
-    "hooks.test.ts"
+    "hooks.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-job:updCheck@3600s": {
@@ -1800,7 +1823,8 @@
     "inbox-backlog.test.ts",
     "nexus-presence.test.ts",
     "search.test.ts",
-    "task-coord.test.ts"
+    "task-coord.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "module:src/crypto.ts": {
@@ -2871,7 +2895,8 @@
     "wake-project-mail.test.ts",
     "watch-midturn.test.ts",
     "watch.test.ts",
-    "whoami-harness-session.test.ts"
+    "whoami-harness-session.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "module:src/opencode-dual-host.ts": {
@@ -3257,7 +3282,8 @@
    "reason": "Imported by cli.ts, mcp.ts, core.ts for `agentmbx receipts`/mbx_receipts (messageReceipts, waitForReceipts, receipt tokens). It keeps its own RECEIPT_ORDER rank ladder over the same deliveryReceipts rows that receipt-push ranks with TRUTH_ORDER, so `receipts --wait read` counts a metadata-only read or administrative return as read while receipt-push calls it inspected/returned; share one ladder (move receiptTruth/TRUTH_ORDER here or into receipts.ts).",
    "tests": [
     "delivery-receipts.test.ts",
-    "duet-lessons.test.ts"
+    "duet-lessons.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "module:src/receipts.ts": {
@@ -3450,7 +3476,8 @@
     "project-ledger-crosshost.test.ts",
     "project-mailbox-paired.test.ts",
     "relay-v2.test.ts",
-    "remote-receipts.test.ts"
+    "remote-receipts.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "module:src/replay.ts": {
@@ -3672,7 +3699,8 @@
     "store-delivery.test.ts",
     "store-version.test.ts",
     "task-address.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "module:src/stranded.ts": {
@@ -4008,10 +4036,6 @@
   }
  },
  "gaps": [
-  {
-   "id": "cross-device-send-two-daemons",
-   "detail": "No test sends with 'agentmbx send --to name@otherhost' and proves arrival on a second host. Cross-host delivery (lan.test.ts, project-mailbox-paired.test.ts, remote-receipts.test.ts) uses in-process nodes with startServer+flushOutbox, never two 'agentmbx daemon' processes running their 2 s tick."
-  },
   {
    "id": "provider-to-provider-cross-host-wake",
    "detail": "No test proves that mail from one provider's session (e.g. Claude) on host A wakes a different provider's session (Codex, Kimi, OpenCode, Grok) on paired host B. Wake tests are single-host or cover only the watcher on the home host (project-mailbox-paired.test.ts)."
