@@ -27,14 +27,18 @@
   "cli:agents": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1076-1083 prints the local directory with agentDirectoryStates liveness (T699, same answer as mbx_agents). Listed tests only mention the word 'agents' as a field name; none runs the command.",
-   "tests": []
+   "reason": "The local directory shows whether a known mailbox has a live session. The CLI test checks that an unbound agent is offline and includes a reason.",
+   "tests": [
+    "cli-ergonomics.test.ts"
+   ]
   },
   "cli:audit": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1444-1451 reads audit rows (peer_action, yolo_allow, policy.*, owner.*, principal.*) since --since; the only CLI view of the owner audit log. No listed test runs it (they mock store.audit or use 'audit' as a notify value).",
-   "tests": []
+   "reason": "The owner audit log must exclude unrelated events and honor the requested time window. The CLI test checks both filters and JSON details.",
+   "tests": [
+    "cli-ergonomics.test.ts"
+   ]
   },
   "cli:claude": {
    "verdict": "keep",
@@ -111,8 +115,10 @@
   "cli:fleet": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1084-1095 prints fleetRead (cloud contract-4 fleet view, T791). fleet.test.ts tests fleetRead/applyFleet directly; no test runs the CLI.",
-   "tests": []
+   "reason": "The CLI exposes the last cached owner cloud view. The test checks an empty cache, then verifies the source, observation time, host and agent rows against core.fleet.",
+   "tests": [
+    "fleet.test.ts"
+   ]
   },
   "cli:hook permission": {
    "verdict": "keep",
@@ -416,8 +422,10 @@
   "cli:notify-test": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:555 -> notifyTest (cli.ts:1528-1541): reports the macOS notifier and sends a sample wake notice; the only manual check of desktop notifications. No test.",
-   "tests": []
+   "reason": "The CLI exercises desktop delivery for the selected agent. The test captures arguments with a local notifier and checks disabled delivery. OS display and click handling remain unverified.",
+   "tests": [
+    "cli-ergonomics.test.ts"
+   ]
   },
   "cli:owner add-device": {
    "verdict": "keep",
@@ -814,14 +822,18 @@
   "cli:wake mute": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1433-1443 muteWakes until N minutes. project-mailbox-paired.test.ts calls muteWakes directly; no CLI test.",
-   "tests": []
+   "reason": "An owner can pause wake hints while preserving unread mail. The CLI test checks the persisted expiry and a delivery during the mute.",
+   "tests": [
+    "cli-ergonomics.test.ts"
+   ]
   },
   "cli:wake unmute": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1436 muteWakes(node, agent, null). No CLI test.",
-   "tests": []
+   "reason": "An owner can resume wake hints without acknowledging mail. The CLI test verifies the persisted mute clears and the same delivery remains unread.",
+   "tests": [
+    "cli-ergonomics.test.ts"
+   ]
   },
   "cli:watch": {
    "verdict": "keep",
@@ -4100,10 +4112,6 @@
   {
    "id": "claude-channel-idle-wake",
    "detail": "agentmbx claude claims that an idle session wakes when mail arrives. claude-launcher.test.ts only checks that the channel flag is injected."
-  },
-  {
-   "id": "untested-read-views",
-   "detail": "agents, audit, fleet, notify-test, wake mute and wake unmute have no test that runs the command."
   },
   {
    "id": "owner-clear-inert",

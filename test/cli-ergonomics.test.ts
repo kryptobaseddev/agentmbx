@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { wakeMutedUntil } from "../src/wake.ts";
 
 async function fixture(t: { after: (fn: () => void | Promise<void>) => void }, leased = true) {
   const home = mkdtempSync(join(tmpdir(), "mbx-cli-"));
@@ -21,6 +22,63 @@ async function fixture(t: { after: (fn: () => void | Promise<void>) => void }, l
   const send = (subject: string, from = "sender", thread?: string) => n.send({ from, to: ["reader"], subject, body: "body", thread, needs_reply: true, refs: ["src/cli.ts"] }).envelope;
   return { n, cli, send };
 }
+
+test("T863 agents reports an unbound mailbox as offline with a reason", async (t) => {
+  const { n, cli } = await fixture(t, false);
+  n.registerAgent("reader", { role: "reviewer", cli: "codex" });
+  const result = cli("agents");
+  assert.equal(result.status, 0, result.stderr);
+  const fields = result.stdout.trim().split("\t");
+  assert.deepEqual(fields.slice(0, 4), ["reader@test-host", "offline", "reviewer", "codex"]);
+  assert.ok(fields[6]?.trim(), "give the caller a reason to check before restarting");
+});
+
+test("T863 audit distinguishes owner events from wake events, with structured details", async (t) => {
+  const { n, cli } = await fixture(t, false);
+  n.store.db.prepare("INSERT INTO audit (at,event) VALUES (?,?)").run(new Date(Date.now() - 7_200_000).toISOString(), "owner.old");
+  n.store.audit("owner.grant", { agent: "reader" });
+  n.store.audit("wake.muted", { agent: "unrelated" });
+  const result = cli("audit", "--since", "1h", "--json");
+  assert.equal(result.status, 0, result.stderr);
+  const rows = JSON.parse(result.stdout);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].event, "owner.grant");
+  assert.deepEqual(rows[0].detail, { agent: "reader" });
+});
+
+test("T863 wake mute and unmute preserve the same unread delivery", async (t) => {
+  const { n, cli, send } = await fixture(t, false);
+  n.registerAgent("reader");
+  const before = Date.now();
+  const muted = cli("wake", "mute", "reader", "--minutes", "15");
+  assert.equal(muted.status, 0, muted.stderr);
+  const until = wakeMutedUntil(n, "reader");
+  assert.ok(until && muted.stdout.includes(until));
+  assert.ok(Date.parse(until) >= before + 900_000 && Date.parse(until) <= Date.now() + 900_000);
+  const message = send("keep unread");
+  assert.deepEqual(n.inbox("reader").map(m => m.id), [message.id]);
+  const resumed = cli("wake", "unmute", "reader");
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(wakeMutedUntil(n, "reader"), null);
+  assert.deepEqual(n.inbox("reader").map(m => m.id), [message.id]);
+});
+
+test("T863 notify-test targets the selected mailbox through the desktop adapter", { skip: process.platform === "win32" }, async (t) => {
+  const { n } = await fixture(t, false);
+  const notifier = join(n.home, "notify-send");
+  writeFileSync(notifier, '#!/bin/sh\nprintf "%s\\n" "$@" > "$MBX_HOME/notice"\n', { mode: 0o700 });
+  const notify = (disabled: string) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "notify-test", "--as", "reader"], {
+    encoding: "utf8", timeout: 20_000,
+    env: { PATH: n.home, HOME: n.home, MBX_HOME: n.home, MBX_NOTIFIER: notifier, MBX_NO_DESKTOP: disabled, AGENTMBX_DEV: "1" },
+  });
+  const disabled = notify("1");
+  assert.notEqual(disabled.status, 0);
+  assert.match(disabled.stderr, /desktop: disabled/);
+  const result = notify("");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /sent via desktop/);
+  assert.match(readFileSync(join(n.home, "notice"), "utf8"), /Test notification for reader\./);
+});
 
 test("CLI usage errors are one line, with help hints and exit 2", async (t) => {
   const { cli } = await fixture(t);
