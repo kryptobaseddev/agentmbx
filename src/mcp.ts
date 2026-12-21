@@ -563,7 +563,7 @@ function trackRequests(server: object, transport: object) {
   };
 }
 
-export async function runMcp(export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
+export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
   const home = existing?.home ?? defaultHome();
   let logged = false, startupComplete = false, clearStarting = () => {};
   const reportError = (error: unknown) => {
