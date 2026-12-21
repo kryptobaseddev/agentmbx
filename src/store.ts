@@ -300,6 +300,8 @@ export function withBusyRetry<T>(fn: (leftMs: number) => T, o: BusyRetryOptions 
   const now = o.now ?? Date.now, sleep = o.sleep ?? sleepSync, random = o.random ?? Math.random;
   const deadline = o.deadlineMs ?? busyDeadlineMs(), base = Math.max(1, o.baseDelayMs ?? 50), max = Math.max(base, o.maxDelayMs ?? 2000);
   const started = now(), normal = busyTimeoutMs();
+  // T939: restore the busy_timeout in effect before the call (a daemon RPC sets one from its caller's deadline), not the default.
+  const prior = o.store ? o.store.busyTimeout() : normal;
   for (let attempt = 1, ceiling = base; ; attempt++, ceiling = Math.min(max, ceiling * 2)) {
     const left = deadline - (now() - started);
     if (o.store) o.store.setBusyTimeout(Math.max(1, Math.min(normal, o.sliceMs ?? normal, left)));
@@ -309,7 +311,7 @@ export function withBusyRetry<T>(fn: (leftMs: number) => T, o: BusyRetryOptions 
       const wait = Math.round(ceiling / 2 + random() * (ceiling / 2));
       if (now() - started + wait >= deadline) throw new StoreBusyError(attempt, now() - started, error);
       sleep(wait);
-    } finally { if (o.store) try { o.store.setBusyTimeout(normal); } catch { /* a closed store keeps its error */ } }
+    } finally { if (o.store) try { o.store.setBusyTimeout(prior); } catch { /* a closed store keeps its error */ } }
   }
 }
 
@@ -429,6 +431,7 @@ export class Store {
   }
   close() { this.db.close(); }
   /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+  busyTimeout(): number { return Number((this.#rawDb.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout); }
   setBusyTimeout(ms: number) { this.#rawDb.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(ms))}`); }
 
   schemaVersion(): number { return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version; }

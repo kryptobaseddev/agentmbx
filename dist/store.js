@@ -280,6 +280,8 @@ export function withBusyRetry(fn, o = {}) {
     const now = o.now ?? Date.now, sleep = o.sleep ?? sleepSync, random = o.random ?? Math.random;
     const deadline = o.deadlineMs ?? busyDeadlineMs(), base = Math.max(1, o.baseDelayMs ?? 50), max = Math.max(base, o.maxDelayMs ?? 2000);
     const started = now(), normal = busyTimeoutMs();
+    // T939: restore the busy_timeout in effect before the call (a daemon RPC sets one from its caller's deadline), not the default.
+    const prior = o.store ? o.store.busyTimeout() : normal;
     for (let attempt = 1, ceiling = base;; attempt++, ceiling = Math.min(max, ceiling * 2)) {
         const left = deadline - (now() - started);
         if (o.store)
@@ -298,7 +300,7 @@ export function withBusyRetry(fn, o = {}) {
         finally {
             if (o.store)
                 try {
-                    o.store.setBusyTimeout(normal);
+                    o.store.setBusyTimeout(prior);
                 }
                 catch { /* a closed store keeps its error */ }
         }
@@ -433,6 +435,7 @@ export class Store {
     }
     close() { this.db.close(); }
     /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+    busyTimeout() { return Number(this.#rawDb.prepare("PRAGMA busy_timeout").get().timeout); }
     setBusyTimeout(ms) { this.#rawDb.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(ms))}`); }
     schemaVersion() { return this.db.prepare("PRAGMA user_version").get().user_version; }
     /** The agentmbx version that migrated this store to its current schema, when it recorded one. */

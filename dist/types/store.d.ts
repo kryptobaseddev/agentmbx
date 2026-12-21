@@ -82,6 +82,7 @@ export declare class Store {
     });
     close(): void;
     /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+    busyTimeout(): number;
     setBusyTimeout(ms: number): void;
     schemaVersion(): number;
     /** The agentmbx version that migrated this store to its current schema, when it recorded one. */

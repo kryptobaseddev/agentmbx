@@ -8,6 +8,8 @@ import { join, resolve } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { MbxNode } from "../src/node.ts";
 import { Store, StoreBusyError, withBusyRetry } from "../src/store.ts";
+import { sendMessage } from "../src/core.ts";
+import { createHash } from "node:crypto";
 
 const CLI = resolve("bin/agentmbx.js");
 
@@ -163,7 +165,7 @@ test("T938 withBusyRetry sliceMs keeps the deadline on the clock when SQLite's b
   const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
   // A loaded host: SQLite's busy wait runs 60% past the busy_timeout it was given (it counts the sleeps it asked for).
   let clock = 0, timeout = 0;
-  const store = { setBusyTimeout: (ms: number) => { timeout = ms; } } as unknown as Store;
+  const store = { busyTimeout: () => timeout, setBusyTimeout: (ms: number) => { timeout = ms; } } as unknown as Store;
   const run = (sliceMs?: number) => {
     clock = 0;
     const timeouts: number[] = [];
@@ -175,6 +177,59 @@ test("T938 withBusyRetry sliceMs keeps the deadline on the clock when SQLite's b
   const sliced = run(50);
   assert.ok(sliced.timeouts.every((ms) => ms <= 50), "no attempt waits longer than the slice");
   assert.ok(sliced.ended <= 700 + 50 * 0.6, `the busy answer comes within one slice's overrun of the budget (${sliced.ended} ms)`);
+});
+
+test("T939 AC1 withBusyRetry restores the busy_timeout in effect before the call, not the 5 s default", (t) => {
+  const store = new Store(mkdtempSync(join(tmpdir(), "mbx-t939-")), { host: "alpha" });
+  t.after(() => store.close());
+  store.setBusyTimeout(1234); // what a daemon RPC sets from its caller's deadline
+  let clock = 0, calls = 0;
+  const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+  assert.equal(withBusyRetry(() => { if (++calls < 3) throw busy(); return "ok"; },
+    { store, deadlineMs: 1000, sliceMs: 50, now: () => clock, sleep: (ms) => { clock += ms; }, random: () => 0.5 }), "ok");
+  assert.equal(store.busyTimeout(), 1234);
+  assert.throws(() => withBusyRetry(() => { clock += 100; throw busy(); }, { store, deadlineMs: 300, now: () => clock, sleep: (ms) => { clock += ms; } }), StoreBusyError);
+  assert.equal(store.busyTimeout(), 1234, "restored after giving up too");
+});
+
+test("T939 AC2 a duplicate send under an RPC deadline answers the original id or STORE_BUSY within the deadline", (t) => {
+  const home = setup(t);
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  const input = { as: "cleo-watcher", to: "drum", subject: "worker report", body: "one", idempotencyKey: "dup-1" };
+  const first = sendMessage(n, input); // lease-free: it carries a receipt token, so a duplicate rotates it in a write
+  assert.equal(first.duplicate, false);
+  n.store.setBusyTimeout(900); // the RPC's deadline-based value
+  // A fake clock: each busy attempt costs the busy_timeout SQLite was given, as if another writer held the store that long.
+  let clock = 1_000_000;
+  t.mock.method(Date, "now", () => clock);
+  const tx = n.store.tx.bind(n.store), waits: number[] = [];
+  let failures = 2;
+  n.store.tx = (<T>(fn: () => T): T => { const ms = n.store.busyTimeout(); waits.push(ms);
+    if (failures-- > 0) { clock += ms; throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); } return tx(fn); }) as typeof n.store.tx;
+  const dup = sendMessage(n, { ...input, busyDeadlineMs: 800 });
+  assert.deepEqual([dup.duplicate, dup.id, typeof dup.receipt_token], [true, first.id, "string"]);
+  assert.ok(waits.length === 3 && waits.every((ms) => ms <= 50), `each rotation attempt waits one slice, never 5 s: ${waits}`);
+  assert.equal(n.store.busyTimeout(), 900, "the RPC's value is back afterwards");
+  // Held past the deadline: STORE_BUSY (E_BUSY/none over RPC) within the deadline on the clock, and the rotation rolled back.
+  const tokenKey = `receipt-token:${first.id}`, kept = n.store.get(tokenKey);
+  assert.equal(kept, createHash("sha256").update(dup.receipt_token!).digest("hex"));
+  failures = Infinity; waits.length = 0;
+  const started = clock;
+  assert.throws(() => sendMessage(n, { ...input, busyDeadlineMs: 300 }), (e: unknown) => (e as { code?: string; outcome?: string }).code === "STORE_BUSY"
+    && (e as { outcome?: string }).outcome === undefined);
+  assert.ok(clock - started <= 300, `answered within the deadline (${clock - started} ms on the clock)`);
+  assert.ok(waits.length > 1 && waits.every((ms) => ms <= 50), `${waits}`);
+  assert.equal(n.store.get(tokenKey), kept, "the last issued token still works");
+  // A fresh send whose receipts cannot be read after its commit says so: never outcome none.
+  n.store.tx = tx; failures = 0;
+  const message = n.message.bind(n);
+  n.message = (() => { clock += n.store.busyTimeout(); throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); }) as typeof n.message;
+  try {
+    assert.throws(() => sendMessage(n, { ...input, idempotencyKey: "dup-2", busyDeadlineMs: 200 }), (e: unknown) =>
+      (e as { code?: string; outcome?: string; id?: string }).code === "STORE_BUSY" && (e as { outcome?: string }).outcome === "committed"
+      && (e as { id?: string }).id === n.store.get("idem:cleo-watcher:dup-2"));
+  } finally { n.message = message; }
 });
 
 test("TBD-SEND a write transaction held past MBX_SLOW_TX_MS is logged with its pid and command", (t) => {

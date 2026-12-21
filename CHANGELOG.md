@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.98
+
+- **A duplicate daemon RPC `send` on a busy store answers within its deadline (T939).** After the send's busy retry the
+  store's lock wait went back to the 5 s default instead of the caller's deadline-based value, so rotating a duplicate's
+  receipt token, or reading a new message's delivery receipts, could wait past the deadline and answer `E_DEADLINE` with
+  outcome `unknown`. That work now keeps the caller's budget and its 50 ms waits: a duplicate answers its original id or
+  `E_BUSY` (outcome `none`), and a store that stays busy after a new message committed answers outcome `committed`.
+
 ## 0.5.97
 
 - **A daemon RPC `send` against a busy store answers `E_BUSY` before its deadline on slow hosts (T938).** SQLite times
