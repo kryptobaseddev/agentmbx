@@ -1,6 +1,6 @@
 // `agentmbx doctor`: one checklist that says what works, what doesn't, and the one command that fixes it.
 import { rotationLog } from "./key-rotation.ts";
-import { LSOF, procStartEpochMs } from "./proc.ts";
+import { LSOF, procStartEpochMs, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { escalatedCount, phantomMailboxes, returnDays } from "./stranded.ts";
@@ -41,7 +41,8 @@ import { deadHolderLeases, inspectLeaseProcess, type IdentityLease } from "./ide
 import { providerLabel, sameLiveProvider } from "./identity-takeover.ts";
 import { conversationLoopLabel, detectConversationLoops } from "./loop-detector.ts";
 import { opencodeDuplicateLoopChecks } from "./opencode-duplicate-loop.ts";
-import { mbxProcessInventory, mcpOrphanCheck, mcpRelayCheck } from "./mcp-lifecycle.ts";
+import { connectorKey } from "./diagnostics.ts";
+import { mbxProcessInventory, mcpOrphanCheck, mcpRelayCheck, type MbxProcess } from "./mcp-lifecycle.ts";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.ts";
 import { recentMcpStartupErrors } from "./logs.ts";
 import { connectorSkewChecks } from "./connector-skew.ts";
@@ -116,6 +117,25 @@ export function processChecks(home: string): Check[] {
   return [{ id: "process-inventory", level: "info", label: `${inventory.processes.length} agentmbx MCP/watch process(es); read-only` },
     ...inventory.processes.map(p => ({ id: "process", subject: String(p.pid), level: "info" as const,
       label: `${p.kind} pid=${p.pid} ppid=${p.ppid} start=${p.start ?? "unknown"} client=${p.client}${p.clientPid ? ` (pid=${p.clientPid})` : ""} RSS=${p.rssBytes === null ? "unknown" : `${(p.rssBytes / 1024 ** 2).toFixed(1)} MiB`}` }))];
+}
+
+/** T933: an in-process MCP server is 60-150 MiB; one past this has grown (a leak, or an old build's whole-rollout reads). */
+export const MCP_RSS_WARN_BYTES = 500 * 1024 ** 2;
+const ageText = (ms: number) => { const m = Math.floor(ms / 60_000), d = Math.floor(m / 1440), h = Math.floor(m / 60) % 24;
+  return d ? `${d}d${h}h` : h ? `${h}h${m % 60}m` : `${m}m`; };
+/** T933: warn per MCP process above MCP_RSS_WARN_BYTES with its pid, age and the build it reported (connector:<pid>, same birth only). */
+export function oversizedMcpChecks(node: MbxNode | null, processes: MbxProcess[], now = Date.now()): Check[] {
+  return processes.filter(p => p.kind === "mcp" && p.alive !== false && (p.rssBytes ?? 0) > MCP_RSS_WARN_BYTES).map((p) => {
+    const born = p.start ? recordedStartEpochMs(p.start) : null;
+    let build = "unknown";
+    try {
+      const r = JSON.parse(node?.store.get(connectorKey(p.pid)) ?? "null") as { pid?: unknown; start?: unknown; version?: unknown } | null;
+      if (r?.pid === p.pid && typeof r.version === "string" && typeof r.start === "string" && p.start && recordedStartMatches(r.start, p.start)) build = r.version;
+    } catch { /* an unreadable report leaves the build unknown */ }
+    return { id: "mcp-oversized", subject: String(p.pid), level: "warn" as Level,
+      label: `MCP server pid ${p.pid} uses ${(p.rssBytes! / 1024 ** 2).toFixed(0)} MiB RSS (over ${MCP_RSS_WARN_BYTES / 1024 ** 2} MiB): age ${born === null ? "unknown" : ageText(now - born)}, build ${build}`,
+      fix: "restart the session that runs it (or let it move onto the daemon relay at an idle point); doctor never signals it" };
+  });
 }
 
 /** Observational only: doctor must never notify, mark deliveries or consume wake reservations. */
@@ -926,6 +946,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       out.push(await daemonReadiness(node));
     }
   }
+  { const inv = mbxProcessInventory(mbxHome); if (!inv.unavailable) out.push(...oversizedMcpChecks(node, inv.processes)); }
 
   for (const d of detect(ctx)) {
     if (!d.found) { if (d.why !== "not found") add({ id: "harness-detect", subject: d.cli }, "info", `${d.cli}: ${d.why}`); continue; }
