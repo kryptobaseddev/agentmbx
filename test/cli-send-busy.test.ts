@@ -159,6 +159,24 @@ test("TBD-SEND withBusyRetry: jittered exponential backoff, only for busy errors
   for (const w of waits) assert.ok(w <= 200, "no wait over maxDelayMs");
 });
 
+test("T938 withBusyRetry sliceMs keeps the deadline on the clock when SQLite's busy wait oversleeps its timeout", () => {
+  const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+  // A loaded host: SQLite's busy wait runs 60% past the busy_timeout it was given (it counts the sleeps it asked for).
+  let clock = 0, timeout = 0;
+  const store = { setBusyTimeout: (ms: number) => { timeout = ms; } } as unknown as Store;
+  const run = (sliceMs?: number) => {
+    clock = 0;
+    const timeouts: number[] = [];
+    assert.throws(() => withBusyRetry(() => { timeouts.push(timeout); clock += timeout * 1.6; throw busy(); },
+      { store, deadlineMs: 700, sliceMs, maxDelayMs: 50, now: () => clock, sleep: (ms) => { clock += ms; }, random: () => 0.5 }), StoreBusyError);
+    return { ended: clock, timeouts };
+  };
+  assert.ok(run().ended > 1000, "unsliced, the one 700 ms wait ends past a 1 s caller deadline");
+  const sliced = run(50);
+  assert.ok(sliced.timeouts.every((ms) => ms <= 50), "no attempt waits longer than the slice");
+  assert.ok(sliced.ended <= 700 + 50 * 0.6, `the busy answer comes within one slice's overrun of the budget (${sliced.ended} ms)`);
+});
+
 test("TBD-SEND a write transaction held past MBX_SLOW_TX_MS is logged with its pid and command", (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-t774-slow-"));
   const before = process.env.MBX_SLOW_TX_MS;

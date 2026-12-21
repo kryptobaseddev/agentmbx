@@ -109,7 +109,8 @@ export interface SendInput extends Selection {
   receiptToken?: boolean;
   /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
   newMailbox?: boolean;
-  /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929). */
+  /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
+   *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
   busyDeadlineMs?: number;
   /** Lease-free fallback sender when the caller holds no lease (the CLI passes its --as / session-name resolver). Defaults to input.as. */
   fallbackSender?: () => string;
@@ -120,6 +121,8 @@ export type SendResult =
       envelope: Envelope; provenance?: unknown; receipt_token?: string; unverified: boolean }
   | { duplicate: true; id: string; thread: string | null; ref: string; recipients: []; warnings: string[]; receipt_token?: string; receipt_token_reissued?: boolean };
 
+/** T938: one SQLite busy wait under a caller's deadline (see SendInput.busyDeadlineMs). */
+const BUSY_SLICE_MS = 50;
 const splitTo = (to: string | string[]) => (Array.isArray(to) ? to : [to]).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
 
 /**
@@ -225,7 +228,8 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
       }
     }
   };
-  const outcome = withBusyRetry(attempt, { store: node.store, deadlineMs: input.busyDeadlineMs });
+  const outcome = withBusyRetry(attempt, { store: node.store, deadlineMs: input.busyDeadlineMs,
+    ...(input.busyDeadlineMs === undefined ? {} : { sliceMs: BUSY_SLICE_MS, maxDelayMs: BUSY_SLICE_MS }) });
   if ("duplicate" in outcome) {
     const id = outcome.duplicate;
     const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id) as { thread: string } | undefined;
