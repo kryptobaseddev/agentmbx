@@ -315,6 +315,15 @@ export function withBusyRetry<T>(fn: (leftMs: number) => T, o: BusyRetryOptions 
   }
 }
 
+const afterCommits = new WeakMap<object, (() => void)[]>();
+/** T949: run `fn` once `db`'s outermost Store transaction commits, or now outside one. A rolled-back transaction drops it. */
+export function afterCommit(db: DatabaseSync, fn: () => void): void {
+  if (!db.isTransaction) { fn(); return; }
+  let queued = afterCommits.get(db);
+  if (!queued) afterCommits.set(db, queued = []);
+  queued.push(fn);
+}
+
 export class Store {
   db: DatabaseSync;
   #rawDb: DatabaseSync;
@@ -480,6 +489,7 @@ export class Store {
     this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
     const locked = depth || readOnly ? 0 : performance.now();
     this.txDepth++;
+    let committed = false;
     try {
       const r = fn();
       if (r && typeof (r as { then?: unknown }).then === "function") {
@@ -491,6 +501,7 @@ export class Store {
       if (failure) throw failure.error;
       if (!this.#rawDb.isTransaction) throw new Error("SQLite transaction ended before its callback returned");
       this.db.exec(depth ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+      committed = !depth;
       return r;
     } catch (e) {
       if (!this.#rawDb.isTransaction) this.txFailure ??= { error: e };
@@ -505,6 +516,11 @@ export class Store {
     } finally {
       this.txDepth = depth; if (!depth) this.txFailure = null;
       if (locked) this.noteSlowTransaction(locked - asked, performance.now() - locked);
+      const queued = depth ? undefined : afterCommits.get(this.db);
+      if (queued) {
+        afterCommits.delete(this.db);
+        if (committed) for (const fn of queued) try { fn(); } catch { /* advisory work after the commit never fails it */ }
+      }
     }
   }
 

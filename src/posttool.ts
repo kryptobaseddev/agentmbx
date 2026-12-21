@@ -9,6 +9,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { bumpWake } from "./wake-bump.ts";
 
 export const posttoolDir = (home: string): string => join(home, "posttool");
 export const posttoolMarkerPath = (home: string, cli: string, sessionId: string): string =>
@@ -40,8 +41,10 @@ export function bumpPostToolMarker(home: string, cli: string, sessionId: string)
 export const POSTTOOL_FAST_CLIS: readonly string[] = ["claude", "opencode"];
 
 /** Bump markers for every fast-path session bound to `agent` (a delivery can arrive while the agent
- *  holds several sessions; each session's hook must notice). */
+ *  holds several sessions; each session's hook must notice). T949: every delivery path calls this, so it also signals the
+ *  MCP servers that push wakes for `agent` once the delivering transaction commits (wake-bump.ts). */
 export function bumpPostToolMarkersForAgent(db: DatabaseSync, home: string, agent: string): void {
+  bumpWake(db, home, agent);
   try {
     const rows = db.prepare(`SELECT cli,session_id FROM sessions WHERE agent=? AND cli IN (${POSTTOOL_FAST_CLIS.map(() => "?").join(",")}) AND session_id NOT LIKE 'mcp-%'`)
       .all(agent, ...POSTTOOL_FAST_CLIS) as { cli: string; session_id: string }[];

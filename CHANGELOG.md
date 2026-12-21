@@ -11,6 +11,15 @@
   `cleo.resume.command` and `cleo.commands[0]` suggest the passive board command only after it succeeds.
   Otherwise they suggest the briefing section. On older CLEO versions the fallback returns
   `{totals, open}` in `cleo.resume.summary` and up to ten available project roots in `cleo.resume.tasks`.
+- **A Claude session is woken as soon as mail for it commits, not on the next 1.5 s poll (T949).** Every delivery
+  path (send, LAN receive, forwards, renames, imports, unmute, a rebind that makes held mail wakeable again) touches a
+  per-mailbox file under `wake-bump/` once its transaction commits. The session's MCP server, in-process or hosted by
+  the daemon, watches the files of the mailboxes it pushes for and runs its push pass at once. Same-host send-to-wake
+  drops from about 930 ms p50 and 1.4 s p95 to a few milliseconds. The poll stays as a fallback every 10 s
+  (`MBX_PUSH_POLL_MS` overrides it), so a lost notification only delays a wake. A session not yet bound to its identity,
+  and a push that failed, keep the 1.5 s pace. Batching is unchanged: the first wake of an agent's 30 s window goes out
+  at once, and mail inside the window waits for its end, which now has its own timer, as does the end of a mute.
+  Mutes, wake authority, relayed delivery through the session shim (T937) and the daemon's own wake rules are unchanged.
 
 ## 0.5.98
 

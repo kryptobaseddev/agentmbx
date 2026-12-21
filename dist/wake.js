@@ -23,6 +23,7 @@ import { markSkewNoted, wakeSkewNote } from "./connector-skew.js";
 import { codexFailureClass, enqueueCodexQueue, reconcileCodexQueue } from "./codex-queue.js";
 import { identityGeneration } from "./identity-control.js";
 import { leadToAlert } from "./unanswered.js";
+import { bumpWake } from "./wake-bump.js";
 const run = promisify(execFile);
 const attemptId = () => ulid();
 const receipt = (strength, r = {}) => ({ strength, nativeId: null, sessionId: null, nativeStatus: null, providerVersion: null, ...r });
@@ -600,6 +601,8 @@ export function muteWakes(node, agent, until) {
     else
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(muteKey(agent));
     node.store.audit(until ? "wake.muted" : "wake.unmuted", { agent, ...(until ? { until: until.toISOString() } : {}) });
+    if (!until)
+        bumpWake(node.store.db, node.home, agent); // T949: held mail is pushed now, not on the fallback poll
 }
 export const wakeMutedUntil = (node, agent, now = Date.now()) => {
     const until = node.store.get(muteKey(agent));

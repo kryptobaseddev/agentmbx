@@ -70,6 +70,8 @@ export interface BusyRetryOptions {
  * the daemon or the MCP server.
  */
 export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetryOptions): T;
+/** T949: run `fn` once `db`'s outermost Store transaction commits, or now outside one. A rolled-back transaction drops it. */
+export declare function afterCommit(db: DatabaseSync, fn: () => void): void;
 export declare class Store {
     #private;
     db: DatabaseSync;

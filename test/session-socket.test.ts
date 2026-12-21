@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -69,4 +69,32 @@ test("a server whose parent does not own the inherited socket never pushes into 
   sendLeased(n, { from: "boss", to: ["worker"], subject: "s", body: "b", kind: "request" });
   await new Promise((r) => setTimeout(r, 2_000));
   assert.deepEqual(inbox.lines, [], "nothing reaches a socket this server's parent does not own");
+});
+
+test("T949: a send wakes the session from its commit, not the poll; a second send in the window stays batched", async (t) => {
+  const inbox = await fakeInbox(t, `${process.pid}.sock`);
+  const home = mkdtempSync(join(tmpdir(), "mbx-sock-event-"));
+  const n = new MbxNode(home, { host: "alpha" }), c = new Client({ name: "socket-event-test", version: "1" });
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(import.meta.dirname, "../bin/agentmbx.js"), "mcp"],
+    env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_CLI: "claude", MBX_AGENT: "worker", MBX_NO_DESKTOP: "1",
+      MBX_PUSH_POLL_MS: "3600000", // the fallback poll never runs inside this test
+      CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "session-token" } as Record<string, string> }));
+  await c.callTool({ name: "mbx_whoami", arguments: {} });
+  delegateWake(n, "worker");
+  // the bound session's pass subscribes to its mailbox's bump file
+  for (let i = 0; i < 50 && !existsSync(join(home, "wake-bump", "worker")); i++) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(existsSync(join(home, "wake-bump", "worker")), "the session watches its mailbox");
+  await new Promise((r) => setTimeout(r, 200));
+  const t0 = performance.now();
+  sendLeased(n, { from: "boss", to: ["worker"], subject: "now", body: "b", kind: "request" });
+  for (let i = 0; i < 200 && inbox.lines.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+  const ms = performance.now() - t0;
+  assert.equal(inbox.lines.length, 2, "the wake arrived");
+  assert.ok(ms < 500, `the wake came from the send's commit (${ms.toFixed(0)} ms), not the 1 h poll or the 1.5 s retry pace`);
+  // inside the 30 s window, more mail is not a second wake: it stays delivered for the window's end
+  const second = sendLeased(n, { from: "boss", to: ["worker"], subject: "again", body: "b", kind: "request" }).envelope;
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(inbox.lines.length, 2, "no second wake inside the batching window");
+  assert.equal((n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=?").get(second.id) as { state: string }).state, "delivered");
 });

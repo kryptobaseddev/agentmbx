@@ -24,6 +24,7 @@ import { markSkewNoted, wakeSkewNote } from "./connector-skew.ts";
 import { codexFailureClass, enqueueCodexQueue, reconcileCodexQueue, type CodexPending, type CodexQueueContext } from "./codex-queue.ts";
 import { identityGeneration } from "./identity-control.ts";
 import { leadToAlert } from "./unanswered.ts";
+import { bumpWake } from "./wake-bump.ts";
 
 const run = promisify(execFile);
 /** `ok` is true only for an admitted wake or a shown notice. Provider adapters also report the typed `outcome` (T178,
@@ -523,6 +524,7 @@ const muteKey = (agent: string) => `wake-mute:${agent}`, busyKey = (agent: strin
 export function muteWakes(node: MbxNode, agent: string, until: Date | null) {
   if (until) node.store.set(muteKey(agent), until.toISOString()); else node.store.db.prepare("DELETE FROM kv WHERE k=?").run(muteKey(agent));
   node.store.audit(until ? "wake.muted" : "wake.unmuted", { agent, ...(until ? { until: until.toISOString() } : {}) });
+  if (!until) bumpWake(node.store.db, node.home, agent); // T949: held mail is pushed now, not on the fallback poll
 }
 export const wakeMutedUntil = (node: MbxNode, agent: string, now = Date.now()): string | null => {
   const until = node.store.get(muteKey(agent));
