@@ -23,6 +23,7 @@ import { markSkewNoted, wakeSkewNote } from "./connector-skew.js";
 import { codexFailureClass, enqueueCodexQueue, reconcileCodexQueue } from "./codex-queue.js";
 import { identityGeneration } from "./identity-control.js";
 import { leadToAlert } from "./unanswered.js";
+import { bumpWake } from "./wake-bump.js";
 const run = promisify(execFile);
 const attemptId = () => ulid();
 const receipt = (strength, r = {}) => ({ strength, nativeId: null, sessionId: null, nativeStatus: null, providerVersion: null, ...r });
@@ -287,8 +288,10 @@ export function requeueWatchReported(node, now = Date.now()) {
             else
                 node.store.db.prepare("DELETE FROM kv WHERE k=?").run(k);
         });
-        if (requeued.length)
+        if (requeued.length) {
             node.store.audit("wake.reenqueue", { agent: mailbox, ids: requeued.join(","), count: requeued.length });
+            bumpWake(node.store.db, node.home, mailbox); // T949: a pushing MCP server takes the requeued mail now
+        }
     }
 }
 /** T524: why a session that the shared service does not host is never pushed through it. */
@@ -600,6 +603,8 @@ export function muteWakes(node, agent, until) {
     else
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(muteKey(agent));
     node.store.audit(until ? "wake.muted" : "wake.unmuted", { agent, ...(until ? { until: until.toISOString() } : {}) });
+    if (!until)
+        bumpWake(node.store.db, node.home, agent); // T949: held mail is pushed now, not on the fallback poll
 }
 export const wakeMutedUntil = (node, agent, now = Date.now()) => {
     const until = node.store.get(muteKey(agent));
@@ -632,16 +637,22 @@ function reconcileWakes(node, now) {
     }
     // One statement for both restores (an optional mailbox filter), so mail held as unknown goes back to delivered:
     // T913: imported backlog is never restored to delivered (it would re-arm a wake for history).
-    const restore = node.store.db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?) AND ${LIVE_DELIVERY_ROW_SQL}`);
-    restore.run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
+    // T949: RETURNING names the mailboxes whose mail is wakeable again, so their pushing MCP servers are bumped.
+    const restore = node.store.db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?) AND ${LIVE_DELIVERY_ROW_SQL} RETURNING agent`);
+    const restored = new Set();
+    const run = (...args) => { for (const r of restore.all(...args))
+        restored.add(r.agent); };
+    run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
     // T681: an OpenCode session that reported its turn ended (T675 "idle") is past any wake a lost receipt may have hidden. Mail
     // held as unknown from before that report is wakeable again now, not after UNKNOWN_HOLD_MS: T675 skips the stop note for that
     // turn end, so otherwise nothing surfaces it. The next pass applies every usual check and only finds mail still unread.
     for (const s of node.store.db.prepare("SELECT DISTINCT agent, session_id FROM sessions WHERE cli='opencode'").all()) {
         const idle = opencodeIdleAt(s.session_id);
         if (idle !== undefined)
-            restore.run(new Date(idle).toISOString(), s.agent, s.agent);
+            run(new Date(idle).toISOString(), s.agent, s.agent);
     }
+    for (const agent of restored)
+        bumpWake(node.store.db, node.home, agent);
 }
 // ---- T801 (B6): a wake the transport accepted but the session never took up ----------------------------------
 /** A successful wake still unread after this long counts as untaken (the session may be wedged while its process lives). */

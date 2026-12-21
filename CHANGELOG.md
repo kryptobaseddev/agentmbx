@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.99
+
+Wake on commit, a 6x faster caller proof for MBXRPC1, an explicit resync after a long absence, and fixes for co-used leases, sender delivery windows and passive lead reads. Measured with `bench/integration.ts` (T942, see `bench/RESULTS.md`).
+
+- **MBXRPC1 proves a new connection's caller from the kernel on macOS (T950).** A new connection takes about 8 ms p50, down from 52 ms. The daemon reads the peer pid with `LOCAL_PEERPID` and uses it only if the kernel shows that pid holding the peer socket now and the pid was born before the check; otherwise it falls back to lsof. The socket is paused during the lookup and restored to non-blocking on every exit. Linux is unchanged.
+- **Catch-up after a long absence answers an explicit `RESYNC_REQUIRED` (T943).** An identity or project catch-up checkpoint last advanced 21 days ago or more (`RESYNC_HORIZON_DAYS`, exported for cleo sync) refuses fetch and commit with a typed error instead of paging what is left. A fully caught-up mailbox is exempt. `restart: "now"` reports the skipped positions and the open mail; unread mail stays in the inbox.
+- **A relayed sibling keeps working when its co-used holder re-execs (T941).** A Claude session with two AgentMBX servers (plugin and Orca) no longer fails with "no longer holds the lease" after the in-process holder upgrades in place. Diagnostics name the holder pid whose build is stale, and `mbx_whoami` reports `connector_pid`.
+- **`mbx_delivery` shows your newest sends (T940).** It showed the first 100 forever on long-lived mailboxes; it now shows the latest window (optional `limit` 1-100). `mbx_sent` keeps the full history.
+- **Read views are covered by CLI tests (T863)**, and the whole-integration benchmark lives in `bench/` (T942).
 
 - **Current tasks in long threads (T951).** Inbox, watch and wake notices show up to three validated task IDs
   from each message's metadata. The handoff and lead context use the newest unacknowledged message per thread.
@@ -11,6 +19,17 @@
   `cleo.resume.command` and `cleo.commands[0]` suggest the passive board command only after it succeeds.
   Otherwise they suggest the briefing section. On older CLEO versions the fallback returns
   `{totals, open}` in `cleo.resume.summary` and up to ten available project roots in `cleo.resume.tasks`.
+- **A Claude session is woken as soon as mail for it commits, not on the next 1.5 s poll (T949).** Every delivery
+  path (send, LAN receive, forwards, renames, imports, unmute, a rebind or watcher requeue or unknown-hold restore that
+  makes held mail wakeable again) touches a
+  per-mailbox file under `wake-bump/` once its transaction commits. The session's MCP server, in-process or hosted by
+  the daemon, watches the files of the mailboxes it pushes for and runs its push pass at once. Same-host send-to-wake
+  drops from about 930 ms p50 and 1.4 s p95 to a few milliseconds. The poll stays as a fallback every 10 s
+  (`MBX_PUSH_POLL_MS` overrides it), so a lost notification only delays a wake. A session not yet bound to its identity,
+  and a push that failed, keep the 1.5 s pace. Batching is unchanged: the first wake of an agent's 30 s window goes out
+  at once, and mail inside the window waits for its end, which now has its own timer, as does the end of a mute. While
+  a mailbox is batched, bumps run the pass at most every 100 ms. A watch that fails is armed again on the next pass.
+  Mutes, wake authority, relayed delivery through the session shim (T937) and the daemon's own wake rules are unchanged.
 
 ## 0.5.98
 

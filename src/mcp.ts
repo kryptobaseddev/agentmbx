@@ -26,7 +26,7 @@ import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
 import { consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
-import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
+import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
 import { setSessionPresence } from "./presence.ts";
 import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
@@ -48,6 +48,7 @@ import { assertCatchupFresh, catchupHint, catchupUnchanged, commitCatchup, commi
 import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffContext, handoffPointer, openThreadCount, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.ts";
 import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type ReplayPage } from "./replay.ts";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
+import { onWakeBump, rewatchWakeBump } from "./wake-bump.ts";
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
 import { recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
@@ -98,6 +99,17 @@ type ToolList = { listed: number; changed: number; proven: boolean; onList?: () 
 const toolLists = new WeakMap<object, ToolList>();
 const toolList = (server: object): ToolList => { let t = toolLists.get(server); if (!t) toolLists.set(server, t = { listed: 0, changed: 0, proven: false }); return t; };
 const TOOL_LIST_GRACE_MS = 2000;
+/** T949: the push pass runs on each delivery's bump; this poll only catches what a lost notification missed. */
+const PUSH_FALLBACK_MS = 10_000;
+/** The push pass's pace before the session holds its identity, and after a failed push (the old 1.5 s poll). */
+const PUSH_UNBOUND_MS = 1500;
+/** While a mailbox is batched, bumps run the push pass at most this often. */
+const PUSH_BATCHED_GAP_MS = 100;
+/** MBX_PUSH_POLL_MS overrides the fallback poll (tests), within 1 s to 1 h. */
+export function pushFallbackMs(value: string | undefined): number {
+  const n = value === undefined || value.trim() === "" ? NaN : Number(value);
+  return Number.isNaN(n) ? PUSH_FALLBACK_MS : Math.min(3_600_000, Math.max(1000, Math.floor(n)));
+}
 function toolListStatus(server: object, cli: string, now = Date.now()): { state: "stale" | "unconfirmed"; stale: boolean; announced_at: string; fix: string } | null {
   const t = toolLists.get(server);
   if (!t?.changed || t.listed >= t.changed || now - t.changed < TOOL_LIST_GRACE_MS) return null;
@@ -2304,12 +2316,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     description: "Load the AgentMBX guide for this version: how to read, answer, address and coordinate with other agents.",
   }, () => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text: guide() } }] }));
 
-  const timers: ReturnType<typeof setInterval>[] = [];
+  const timers: ReturnType<typeof setInterval>[] = [], disposers: (() => void)[] = [];
   let closed = false;
   const retire = () => {
     if (closed) return;
     closed = true;
     for (const timer of timers) clearInterval(timer);
+    for (const dispose of disposers) dispose();
     process.off("exit", retire);
     try {
       if (!p.relay) node.store.db.exec("PRAGMA busy_timeout=0"); // Terminal cleanup must not wait behind another writer.
@@ -2375,29 +2388,59 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   // Push into this Claude session ourselves: the channel (started with --dangerously-load-development-channels server:mbx)
   // or, with no flag at all, the session inbox socket (T202). Either way the daemon defers to this process.
+  // T949: the pass runs when a delivery to one of its mailboxes commits (wake-bump.ts), at the end of a batching window or
+  // mute, and on a slow fallback poll that catches anything a lost notification missed.
   if (env.channel || env.socket) {
     const deferred = new Set<string>(); // T937: messages whose shim wake was deferred, audited once
-    timers.push(setInterval(async () => {
+    const watches = new Map<string, () => void>(); // mailbox -> unsubscribe from its bumps
+    const fallbackMs = pushFallbackMs(p.env.MBX_PUSH_POLL_MS);
+    let running = false, again = false, laterAt = Infinity, later: ReturnType<typeof setTimeout> | undefined, batchedAt = -Infinity;
+    /** Run a pass at `at` (epoch ms) unless one is already due sooner; past the fallback poll, the poll covers it. */
+    const passAt = (at: number) => {
+      if (at >= laterAt || at - Date.now() >= fallbackMs) return;
+      clearTimeout(later);
+      laterAt = at;
+      later = setTimeout(() => { laterAt = Infinity; kick(); }, Math.max(0, at - Date.now())).unref();
+    };
+    /** One pass at a time; a bump during a pass runs one more pass after it, so no notification is lost and none overlap.
+     *  While a mailbox is batched, passes stay PUSH_BATCHED_GAP_MS apart: each bump would otherwise take a write reservation. */
+    const kick = () => {
+      if (closed) return;
+      if (running) { again = true; return; }
+      if (Date.now() - batchedAt < PUSH_BATCHED_GAP_MS) { passAt(batchedAt + PUSH_BATCHED_GAP_MS); return; }
+      running = true;
+      void (async () => {
+        try { do { again = false; await pushPass(); } while (again && !closed); }
+        finally { running = false; }
+      })();
+    };
+    disposers.push(() => { clearTimeout(later); for (const off of watches.values()) off(); watches.clear(); });
+    const pushPass = async () => {
       try {
-        if (!bound(base) || base.coUse) return; // the holder pushes its own session's wakes (T439)
+        // the holder pushes its own session's wakes (T439). Until this session holds its identity, look again at the old pace.
+        if (!bound(base) || base.coUse) { passAt(Date.now() + PUSH_UNBOUND_MS); return; }
         const agent = base.agent;
-        // Lock hold fix: this tick runs every 1.5 s in every Claude session, and used to take the store's WRITE lock (BEGIN IMMEDIATE)
-        // two to four times per tick even with no mail; with ~100 sessions that was ~100 write transactions a second, which is what
-        // starved hooks and CLI sends ("database is locked"). The common tick (nothing delivered-but-unpushed) is now one read
+        // Lock hold fix: this pass ran every 1.5 s in every Claude session (T949: now on each bump, else every 10 s), and used
+        // to take the store's WRITE lock (BEGIN IMMEDIATE) two to four times per pass even with no mail; with ~100 sessions that
+        // was ~100 write transactions a second, which is what starved hooks and CLI sends ("database is locked"). The common pass (nothing delivered-but-unpushed) is now one read
         // snapshot that takes no writer slot; the write transactions below only run when there is something to push.
         // T493: the project mailboxes this session may read right now (inside its own lease) are pushed too. Their rows are the slot's;
         // policy, mute and the batching window are the lead's.
-        const { slots, pending } = leases.withHeldRead(agent, base.leaseToken!, () => {
+        const { slots, pending, names } = leases.withHeldRead(agent, base.leaseToken!, () => {
           const slots = node.readableSlots(agent);
           const names = [agent, ...node.linkedNames(agent), ...slots];
           // T913: imported backlog stays delivered and is never pushed.
           const pending = node.store.db.prepare(`SELECT 1 FROM deliveries d WHERE d.state='delivered' AND d.agent IN (${names.map(() => "?").join(",")}) AND ${LIVE_DELIVERY_SQL} LIMIT 1`).get(...names) !== undefined;
-          return { slots, pending };
+          return { slots, pending, names };
         });
+        for (const [name, off] of watches) if (!names.includes(name)) { off(); watches.delete(name); }
+        // A new watch runs one more pass once it is registered; a watch that died is armed again here (rewatchWakeBump).
+        for (const name of names) if (!watches.has(name)) watches.set(name, onWakeBump(node.home, name, kick)); else rewatchWakeBump(node.home, name);
         if (!pending) return;
         for (const mailbox of [agent, ...node.linkedNames(agent), ...slots]) {
           const box = isSlotName(mailbox) ? projectMailboxBySlot(node.store, mailbox) : undefined, subject = box ? agent : mailbox;
-          if (wakeMutedUntil(node, subject)) continue; // muted (T179): mail stays delivered and unread, no channel hint
+          const muted = wakeMutedUntil(node, subject);
+          if (muted) { passAt(Date.parse(muted) + 50); continue; } // muted (T179): mail stays delivered and unread, no channel hint
           const { rows, wanted, reservation } = leases.withHeld(agent, base.leaseToken!, () => {
             const rows = node.store.db.prepare(`SELECT m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all(mailbox) as unknown as Parameters<MbxNode["wantsWake"]>[1][];
             const wanted = rows.filter(r => node.wantsWake(subject, r) && hasWakeAuthority(node, subject, r));
@@ -2406,7 +2449,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           });
           if (!rows.length) continue;
           if (wanted.length) {
-            if (reservation?.brake?.startsWith("batched")) continue;
+            if (reservation?.brake?.startsWith("batched")) { // the window's first wake went out: the rest go when it ends
+              batchedAt = Date.now();
+              const last = (node.store.db.prepare("SELECT max(at) at FROM wakes WHERE agent=?").get(subject) as { at: string | null }).at;
+              passAt((last ? Date.parse(last) : Date.now()) + WAKE_LIMITS.perAgentSeconds * 1000 + 50);
+              continue;
+            }
             const linked = box ? ` Read it in mbx_inbox (project section) and acknowledge with mbx_ack project=${box.alias ?? box.slot}.`
               : mailbox === agent ? "" : ` This is your linked mailbox: use agentmbx inbox --as ${mailbox} and agentmbx ack --as ${mailbox} <id>.`;
             // a push that fails never reached the session: refund it and keep the mail delivered for the next tick
@@ -2434,8 +2482,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           }
           leases.withHeld(agent, base.leaseToken!, () => { for (const r of rows) node.setDelivery(r.id, mailbox, "notified"); });
         }
-      } catch (e) { process.stderr.write(`[mbx] channel push failed: ${(e as Error).message}\n`); }
-    }, 1500).unref());
+      } catch (e) {
+        process.stderr.write(`[mbx] channel push failed: ${(e as Error).message}\n`);
+        passAt(Date.now() + PUSH_UNBOUND_MS); // a failed push keeps the old retry pace
+      }
+    };
+    timers.push(setInterval(kick, fallbackMs).unref());
+    passAt(Date.now() + PUSH_UNBOUND_MS); // the first pass at the old first tick: the client has initialized by then
   }
   publishConnector();
   // Keep a live connector referenced independently of inherited stdin. A re-exec generation's
@@ -2497,6 +2550,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           if (start) carryKeys(node.home, { pid: p.pid, start, base: base.key, sessions: Object.fromEntries([...states].map(([sid, s]) => [sid, s.key])) });
           closed = true;
           for (const timer of timers) clearInterval(timer);
+          for (const dispose of disposers) dispose();
           process.off("exit", retire);
         };
         const failed = () => { dropCarriedKeys(node.home, p.pid); closed = false; retire(); };

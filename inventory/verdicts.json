@@ -3835,6 +3835,14 @@
     "version-json.test.ts"
    ]
   },
+  "module:src/wake-bump.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T949: per-mailbox bump file touched after a delivery commits and watched by the MCP push pass, so a Claude session is woken from the commit instead of the 1.5 s poll; imported by posttool.ts, node.ts, wake.ts and mcp.ts.",
+   "tests": [
+    "session-socket.test.ts"
+   ]
+  },
   "module:src/wake-check.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

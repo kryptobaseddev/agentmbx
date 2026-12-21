@@ -8,6 +8,7 @@
 // in a sibling `.last` file; the wrapper runs node only when marker ≠ last.
 import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { bumpWake } from "./wake-bump.js";
 export const posttoolDir = (home) => join(home, "posttool");
 export const posttoolMarkerPath = (home, cli, sessionId) => join(posttoolDir(home), `${cli}-${sessionId}.marker`);
 export const posttoolLastPath = (home, cli, sessionId) => join(posttoolDir(home), `${cli}-${sessionId}.last`);
@@ -32,8 +33,10 @@ export function bumpPostToolMarker(home, cli, sessionId) {
 /** The CLIs whose post-tool hook has a marker fast path: Claude's sh wrapper (T342) and the OpenCode plugin (T341). */
 export const POSTTOOL_FAST_CLIS = ["claude", "opencode"];
 /** Bump markers for every fast-path session bound to `agent` (a delivery can arrive while the agent
- *  holds several sessions; each session's hook must notice). */
+ *  holds several sessions; each session's hook must notice). T949: every delivery path calls this, so it also signals the
+ *  MCP servers that push wakes for `agent` once the delivering transaction commits (wake-bump.ts). */
 export function bumpPostToolMarkersForAgent(db, home, agent) {
+    bumpWake(db, home, agent);
     try {
         const rows = db.prepare(`SELECT cli,session_id FROM sessions WHERE agent=? AND cli IN (${POSTTOOL_FAST_CLIS.map(() => "?").join(",")}) AND session_id NOT LIKE 'mcp-%'`)
             .all(agent, ...POSTTOOL_FAST_CLIS);

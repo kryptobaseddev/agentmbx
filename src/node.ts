@@ -21,6 +21,7 @@ import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck }
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
+import { bumpWake } from "./wake-bump.ts";
 import { privatePath } from "./private-files.ts";
 import { TASK_RE } from "./presence.ts";
 import { backfillProjectKeys, backfillRegistry, projectOf, resolveProject } from "./registry.ts";
@@ -268,6 +269,7 @@ export class MbxNode {
    */
   bindSession(s: { agent: string; cli: string; session_id: string; cwd?: string; pid?: number; session_key?: string; channel?: boolean; mcp_pid?: number; restore_name?: boolean }): string {
     const db = this.store.db, start = procStart(s.pid);
+    let resurfaced = false;
     const bound = this.store.tx(() => {
       // A parent CLI can outlive a crashed MCP child. Retire only keys whose recorded child
       // is positively gone or whose PID now belongs to a different process; unknown stays held.
@@ -358,14 +360,15 @@ export class MbxNode {
         const sameTarget = source?.agent === agent && (sameThread || (source.session_key === key &&
           sessionWakeable({ cli: s.cli, pid: s.pid, session_id: source.session_id, channel: source.channel })));
         // T913: imported backlog is never reset to delivered by a rebind.
-        db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified'
-          AND (note IN ('desktop','stalled') OR (note='untaken' AND ?)) AND ${LIVE_DELIVERY_ROW_SQL}`).run(agent, sameTarget ? 0 : 1);
+        resurfaced = db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified'
+          AND (note IN ('desktop','stalled') OR (note='untaken' AND ?)) AND ${LIVE_DELIVERY_ROW_SQL}`).run(agent, sameTarget ? 0 : 1).changes > 0;
       }
       return agent;
     });
     // T342/T341: a claude or opencode bind can change the session→agent mapping the post-tool hook resolves,
     // so the hook's fast path must run the full decision once. After the tx: fs writes never inside it.
     if (POSTTOOL_FAST_CLIS.includes(s.cli) && s.session_id) bumpPostToolMarker(this.home, s.cli, s.session_id);
+    if (resurfaced) bumpWake(db, this.home, bound); // T949: mail made wakeable again is pushed now, not on the fallback poll
     // T330: every bind records its folder's repository (file reads only, cached; a write only when something changed).
     // A folder fact, not a membership: T538's explicit-membership rule is untouched.
     if (s.cwd) try { recordRepoAssociation(this.store, projectOf(s.cwd)); } catch { /* best effort: the bind itself succeeded */ }
