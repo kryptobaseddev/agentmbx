@@ -58,7 +58,8 @@ test("T937: the relay shim posts a fixed-template wake from Claude's child; the 
   const client = new Client({ name: "wake-shim-test", version: "1" });
   t.after(async () => { await client.close().catch(() => {}); relay.stop(); inbox.server.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const env = { ...process.env, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_AGENT: "relayed", MBX_CLI: "claude", MBX_NO_DESKTOP: "1",
-    CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "0123abcdef" } as Record<string, string>;
+    CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "0123abcdef",
+    MBX_PUSH_POLL_MS: "3600000" } as Record<string, string>; // T949: only the bump can wake it inside this test
   delete env.AGENTMBX_DEV;
   const transport = new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], env, stderr: "ignore" });
   await client.connect(transport);
@@ -71,8 +72,13 @@ test("T937: the relay shim posts a fixed-template wake from Claude's child; the 
 
   // AC1, AC5: mail wakes the session through the shim; the post comes from a descendant of the session, with the token.
   delegateWake(node, "relayed");
+  // T949: the daemon-hosted server watches the mailbox's bump file
+  assert.ok(await until(() => existsSync(join(home, "wake-bump", "relayed"))), "the relayed server watches its mailbox");
+  await sleep(200);
+  const sentAt = performance.now();
   sendLeased(node, { from: "peer", to: ["relayed"], subject: "hello", body: "b", kind: "request" });
   assert.ok(await until(() => inbox.posts.length > 0), "the wake reached the Claude socket");
+  assert.ok(performance.now() - sentAt < 1000, `the relayed wake came from the send's bump (${(performance.now() - sentAt).toFixed(0)} ms)`);
   const [first] = inbox.posts;
   assert.equal(first.fromChild, true, "the poster's ancestry includes the session pid");
   assert.deepEqual(first.lines.map(l => JSON.parse(l)), [{ type: "auth", token: "0123abcdef" },

@@ -48,7 +48,7 @@ import { assertCatchupFresh, catchupHint, catchupUnchanged, commitCatchup, commi
 import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffContext, handoffPointer, openThreadCount, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.ts";
 import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type ReplayPage } from "./replay.ts";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
-import { onWakeBump } from "./wake-bump.ts";
+import { onWakeBump, rewatchWakeBump } from "./wake-bump.ts";
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
 import { recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
@@ -103,6 +103,8 @@ const TOOL_LIST_GRACE_MS = 2000;
 const PUSH_FALLBACK_MS = 10_000;
 /** The push pass's pace before the session holds its identity, and after a failed push (the old 1.5 s poll). */
 const PUSH_UNBOUND_MS = 1500;
+/** While a mailbox is batched, bumps run the push pass at most this often. */
+const PUSH_BATCHED_GAP_MS = 100;
 /** MBX_PUSH_POLL_MS overrides the fallback poll (tests), within 1 s to 1 h. */
 export function pushFallbackMs(value: string | undefined): number {
   const n = value === undefined || value.trim() === "" ? NaN : Number(value);
@@ -2392,7 +2394,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const deferred = new Set<string>(); // T937: messages whose shim wake was deferred, audited once
     const watches = new Map<string, () => void>(); // mailbox -> unsubscribe from its bumps
     const fallbackMs = pushFallbackMs(p.env.MBX_PUSH_POLL_MS);
-    let running = false, again = false, laterAt = Infinity, later: ReturnType<typeof setTimeout> | undefined;
+    let running = false, again = false, laterAt = Infinity, later: ReturnType<typeof setTimeout> | undefined, batchedAt = -Infinity;
     /** Run a pass at `at` (epoch ms) unless one is already due sooner; past the fallback poll, the poll covers it. */
     const passAt = (at: number) => {
       if (at >= laterAt || at - Date.now() >= fallbackMs) return;
@@ -2400,10 +2402,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       laterAt = at;
       later = setTimeout(() => { laterAt = Infinity; kick(); }, Math.max(0, at - Date.now())).unref();
     };
-    /** One pass at a time; a bump during a pass runs one more pass after it, so no notification is lost and none overlap. */
+    /** One pass at a time; a bump during a pass runs one more pass after it, so no notification is lost and none overlap.
+     *  While a mailbox is batched, passes stay PUSH_BATCHED_GAP_MS apart: each bump would otherwise take a write reservation. */
     const kick = () => {
       if (closed) return;
       if (running) { again = true; return; }
+      if (Date.now() - batchedAt < PUSH_BATCHED_GAP_MS) { passAt(batchedAt + PUSH_BATCHED_GAP_MS); return; }
       running = true;
       void (async () => {
         try { do { again = false; await pushPass(); } while (again && !closed); }
@@ -2416,9 +2420,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // the holder pushes its own session's wakes (T439). Until this session holds its identity, look again at the old pace.
         if (!bound(base) || base.coUse) { passAt(Date.now() + PUSH_UNBOUND_MS); return; }
         const agent = base.agent;
-        // Lock hold fix: this tick runs every 1.5 s in every Claude session, and used to take the store's WRITE lock (BEGIN IMMEDIATE)
-        // two to four times per tick even with no mail; with ~100 sessions that was ~100 write transactions a second, which is what
-        // starved hooks and CLI sends ("database is locked"). The common tick (nothing delivered-but-unpushed) is now one read
+        // Lock hold fix: this pass ran every 1.5 s in every Claude session (T949: now on each bump, else every 10 s), and used
+        // to take the store's WRITE lock (BEGIN IMMEDIATE) two to four times per pass even with no mail; with ~100 sessions that
+        // was ~100 write transactions a second, which is what starved hooks and CLI sends ("database is locked"). The common pass (nothing delivered-but-unpushed) is now one read
         // snapshot that takes no writer slot; the write transactions below only run when there is something to push.
         // T493: the project mailboxes this session may read right now (inside its own lease) are pushed too. Their rows are the slot's;
         // policy, mute and the batching window are the lead's.
@@ -2430,7 +2434,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           return { slots, pending, names };
         });
         for (const [name, off] of watches) if (!names.includes(name)) { off(); watches.delete(name); }
-        for (const name of names) if (!watches.has(name)) watches.set(name, onWakeBump(node.home, name, kick));
+        // A new watch runs one more pass once it is registered; a watch that died is armed again here (rewatchWakeBump).
+        for (const name of names) if (!watches.has(name)) watches.set(name, onWakeBump(node.home, name, kick)); else rewatchWakeBump(node.home, name);
         if (!pending) return;
         for (const mailbox of [agent, ...node.linkedNames(agent), ...slots]) {
           const box = isSlotName(mailbox) ? projectMailboxBySlot(node.store, mailbox) : undefined, subject = box ? agent : mailbox;
@@ -2445,6 +2450,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           if (!rows.length) continue;
           if (wanted.length) {
             if (reservation?.brake?.startsWith("batched")) { // the window's first wake went out: the rest go when it ends
+              batchedAt = Date.now();
               const last = (node.store.db.prepare("SELECT max(at) at FROM wakes WHERE agent=?").get(subject) as { at: string | null }).at;
               passAt((last ? Date.parse(last) : Date.now()) + WAKE_LIMITS.perAgentSeconds * 1000 + 50);
               continue;

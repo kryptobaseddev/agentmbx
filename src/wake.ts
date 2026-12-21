@@ -246,7 +246,10 @@ export function requeueWatchReported(node: MbxNode, now = Date.now()): void {
       if (Object.keys(map).length) node.store.set(k, JSON.stringify(map));
       else node.store.db.prepare("DELETE FROM kv WHERE k=?").run(k);
     });
-    if (requeued.length) node.store.audit("wake.reenqueue", { agent: mailbox, ids: requeued.join(","), count: requeued.length });
+    if (requeued.length) {
+      node.store.audit("wake.reenqueue", { agent: mailbox, ids: requeued.join(","), count: requeued.length });
+      bumpWake(node.store.db, node.home, mailbox); // T949: a pushing MCP server takes the requeued mail now
+    }
   }
 }
 
@@ -551,15 +554,19 @@ function reconcileWakes(node: MbxNode, now: number) {
   }
   // One statement for both restores (an optional mailbox filter), so mail held as unknown goes back to delivered:
   // T913: imported backlog is never restored to delivered (it would re-arm a wake for history).
-  const restore = node.store.db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?) AND ${LIVE_DELIVERY_ROW_SQL}`);
-  restore.run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
+  // T949: RETURNING names the mailboxes whose mail is wakeable again, so their pushing MCP servers are bumped.
+  const restore = node.store.db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?) AND ${LIVE_DELIVERY_ROW_SQL} RETURNING agent`);
+  const restored = new Set<string>();
+  const run = (...args: (string | null)[]) => { for (const r of restore.all(...args) as { agent: string }[]) restored.add(r.agent); };
+  run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
   // T681: an OpenCode session that reported its turn ended (T675 "idle") is past any wake a lost receipt may have hidden. Mail
   // held as unknown from before that report is wakeable again now, not after UNKNOWN_HOLD_MS: T675 skips the stop note for that
   // turn end, so otherwise nothing surfaces it. The next pass applies every usual check and only finds mail still unread.
   for (const s of node.store.db.prepare("SELECT DISTINCT agent, session_id FROM sessions WHERE cli='opencode'").all() as { agent: string; session_id: string }[]) {
     const idle = opencodeIdleAt(s.session_id);
-    if (idle !== undefined) restore.run(new Date(idle).toISOString(), s.agent, s.agent);
+    if (idle !== undefined) run(new Date(idle).toISOString(), s.agent, s.agent);
   }
+  for (const agent of restored) bumpWake(node.store.db, node.home, agent);
 }
 
 // ---- T801 (B6): a wake the transport accepted but the session never took up ----------------------------------

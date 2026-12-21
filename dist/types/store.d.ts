@@ -70,7 +70,9 @@ export interface BusyRetryOptions {
  * the daemon or the MCP server.
  */
 export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetryOptions): T;
-/** T949: run `fn` once `db`'s outermost Store transaction commits, or now outside one. A rolled-back transaction drops it. */
+/** T949: run `fn` once `db`'s outermost Store transaction commits, or now outside one. If the outermost transaction rolls
+ *  back, `fn` is dropped. A rolled-back inner savepoint does not drop what it queued: `fn` still runs when the outer
+ *  transaction commits, which costs only one needless push pass. */
 export declare function afterCommit(db: DatabaseSync, fn: () => void): void;
 export declare class Store {
     #private;

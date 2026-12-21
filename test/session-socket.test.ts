@@ -98,3 +98,26 @@ test("T949: a send wakes the session from its commit, not the poll; a second sen
   assert.equal(inbox.lines.length, 2, "no second wake inside the batching window");
   assert.equal((n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=?").get(second.id) as { state: string }).state, "delivered");
 });
+
+test("T949: mail batched inside the 30 s window is pushed when the window ends, not on the next poll", async (t) => {
+  const inbox = await fakeInbox(t, `${process.pid}.sock`);
+  const home = mkdtempSync(join(tmpdir(), "mbx-sock-window-"));
+  const n = new MbxNode(home, { host: "alpha" }), c = new Client({ name: "socket-window-test", version: "1" });
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(import.meta.dirname, "../bin/agentmbx.js"), "mcp"],
+    env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_CLI: "claude", MBX_AGENT: "worker", MBX_NO_DESKTOP: "1",
+      MBX_PUSH_POLL_MS: "3600000", CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "session-token" } as Record<string, string> }));
+  await c.callTool({ name: "mbx_whoami", arguments: {} });
+  delegateWake(n, "worker");
+  for (let i = 0; i < 50 && !existsSync(join(home, "wake-bump", "worker")); i++) await new Promise((r) => setTimeout(r, 100));
+  // a wake 28.8 s ago: the window ends 1.2 s from now
+  n.store.db.prepare("INSERT INTO wakes (agent,thread,at) VALUES (?,?,?)").run("worker", null, new Date(Date.now() - 28_800).toISOString());
+  const t0 = performance.now();
+  sendLeased(n, { from: "boss", to: ["worker"], subject: "batched", body: "b", kind: "request" });
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(inbox.lines.length, 0, "inside the window the mail waits");
+  for (let i = 0; i < 100 && inbox.lines.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+  const ms = performance.now() - t0;
+  assert.equal(inbox.lines.length, 2, "the window's end pushed it");
+  assert.ok(ms > 1000 && ms < 2000, `pushed at the window's end (${ms.toFixed(0)} ms after the send), not on the 1 h poll`);
+});

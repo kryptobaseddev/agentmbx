@@ -24,27 +24,49 @@ export function bumpWake(db: DatabaseSync, home: string, name: string): void {
 interface Watched { watcher?: FSWatcher; listeners: Set<() => void> }
 const watched = new Map<string, Watched>(); // one watcher per file per process, shared by every session pushing for it
 
+/** Runs `fn` after the loop has passed through a poll phase: libuv registers a new watch with kqueue only there, so a
+ *  touch before that is never reported. An immediate queued from inside the check phase waits for the next iteration. */
+const afterRegistration = (fn: () => void) => { setImmediate(() => setImmediate(fn)); };
+
 function arm(path: string, entry: Watched): void {
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
   closeSync(openSync(path, "a", 0o600));
-  entry.watcher = watch(path, { persistent: false }, (type) => {
+  const notify = () => { for (const fn of entry.listeners) fn(); };
+  const watcher = watch(path, { persistent: false }, (type) => {
     // The file was replaced or removed: the watch follows the old inode, so watch the path again.
-    if (type === "rename") { entry.watcher?.close(); try { arm(path, entry); } catch { entry.watcher = undefined; } }
-    for (const fn of entry.listeners) fn();
+    if (type === "rename") { watcher.close(); entry.watcher = undefined; try { arm(path, entry); } catch { /* rewatchWakeBump retries */ } }
+    notify();
   });
-  entry.watcher.on("error", () => { entry.watcher?.close(); entry.watcher = undefined; });
+  watcher.on("error", () => { watcher.close(); if (entry.watcher === watcher) entry.watcher = undefined; });
+  entry.watcher = watcher;
+  // A bump between the caller's last read and the registration is caught by one more pass after it.
+  afterRegistration(notify);
 }
 
-/** Call `fn` whenever `name` is bumped; returns the unsubscribe. A watch that cannot start leaves only the fallback poll. */
+/** Call `fn` whenever `name` is bumped, and once after the watch is registered (the caller reads again then); returns the
+ *  unsubscribe. A watch that cannot start leaves the fallback poll; rewatchWakeBump retries it. */
 export function onWakeBump(home: string, name: string, fn: () => void): () => void {
   const path = bumpPath(home, name);
   if (!path) return () => {};
   const e = watched.get(path) ?? { listeners: new Set<() => void>() };
-  if (!e.watcher) try { arm(path, e); } catch { /* the fallback poll still covers this mailbox */ }
   watched.set(path, e);
   e.listeners.add(fn);
+  if (!e.watcher) try { arm(path, e); } catch { /* the fallback poll still covers this mailbox */ }
+  else afterRegistration(fn); // a shared watch is live already; this subscriber still reads once more
   return () => {
     e.listeners.delete(fn);
     if (!e.listeners.size) { e.watcher?.close(); watched.delete(path); }
   };
 }
+
+/** Watch `name` again if its watch died (an error, EMFILE, a failed re-arm after a rename). Each push pass calls it. */
+export function rewatchWakeBump(home: string, name: string): void {
+  const path = bumpPath(home, name), e = path ? watched.get(path) : undefined;
+  if (path && e?.listeners.size && !e.watcher) try { arm(path, e); } catch { /* the next pass tries again */ }
+}
+
+/** Test seam: the live watcher of `name`, to inject a failure. */
+export const _wakeBumpWatcher = (home: string, name: string): FSWatcher | undefined => {
+  const path = bumpPath(home, name);
+  return path ? watched.get(path)?.watcher : undefined;
+};
