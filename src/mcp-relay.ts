@@ -165,20 +165,39 @@ export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean>
     }));
 }
 
-/** T950: what macOS's kernel says about the peer of an accepted unix socket: the peer socket's last_pid (getsockopt SOL_LOCAL,
- *  LOCAL_PEERPID), and that pid's birth in microseconds (proc_info PROC_PIDTBSDINFO; a zombie or a gone pid answers nothing). */
+/** T950: what macOS's kernel says about the peer of an accepted unix socket: a pid that holds the peer end now, and its birth in
+ *  microseconds, which is before the moment it was seen holding it. */
 export interface KernelPeer { pid: number; bornUs: number }
 /** Test seam: the perl that reads it (null: no kernel read, lsof answers). Production code never reassigns it. */
 export const peerSeams: { perl: string | null } = { perl: process.platform === "darwin" && existsSync("/usr/bin/perl") ? "/usr/bin/perl" : null };
-const KERNEL_PEER_PL = 'my $v = getsockopt(STDIN, 0, 2); defined $v && length($v) >= 4 or exit 2; my $p = unpack("i", $v); $p > 0 or exit 2;'
-  + ' my $b = "\\0" x 136; syscall(336, 2, $p, 3, 0, $b, 136) == 136 or exit 3;'
-  + ' unpack("L", substr($b, 12, 4)) == $p && unpack("L", substr($b, 4, 4)) != 5 or exit 3;'
-  + ' my ($s, $u) = unpack("Q Q", substr($b, 120, 16)); print "$p $s $u";';
+/** Cap on the candidate's fds scanned; a longer table is read only this far, and a miss falls back to lsof. */
+export const KERNEL_PEER_FDS = 4096;
+// The perl, on stdin (a duplicate of the daemon's accepted socket). syscall 336 is proc_info: call 2 PIDINFO (flavor 1 LISTFDS,
+// 3 TBSDINFO), call 3 PIDFDINFO (flavor 3 SOCKETINFO). Offsets are the stable ABI of <sys/proc_info.h> (struct socket_fdinfo:
+// soi_pcb 168, soi_kind 256, unsi_conn_pcb 272; struct proc_bsdinfo: pbi_status 4, pbi_pid 12, pbi_start 120). Numbers only are
+// passed to syscall (perl passes a string as a pointer, so $$ is numified).
+//  1. getsockopt(SOL_LOCAL, LOCAL_PEERPID): the peer socket's last_pid, the candidate.
+//  2. Our end's unsi_conn_pcb: the peer socket's pcb. t0 is taken next.
+//  3. The candidate's socket fds (at most KERNEL_PEER_FDS): one whose soi_pcb is that pcb holds the peer end (lsof's evidence).
+//  4. The candidate's birth, read after: not a zombie, and born before t0. Any step failing exits nonzero: nothing is named.
+const KERNEL_PEER_PL = [
+  'use Time::HiRes ();',
+  'my $v = getsockopt(STDIN, 0, 2); defined $v && length($v) >= 4 or exit 2; my $p = unpack("i", $v); $p > 0 or exit 2;',
+  'sub so { my $b = "\\0" x 2048; my $n = syscall(336, 3, $_[0], 3, $_[1], $b, 2048); $n >= 280 && unpack("l", substr($b, 256, 4)) == 3 ? $b : undef }',
+  'my $me = so(0 + $$, 0) or exit 4; my $peer = unpack("Q", substr($me, 272, 8)); $peer or exit 4;',
+  'my $t0 = int(Time::HiRes::time() * 1e6);',
+  `my $l = "\\0" x (8 * ${KERNEL_PEER_FDS}); my $n = syscall(336, 2, $p, 1, 0, $l, length $l); $n > 0 or exit 5; my $held = 0;`,
+  'for my $i (0 .. int($n / 8) - 1) { my ($fd, $t) = unpack("l L", substr($l, $i * 8, 8)); next unless $t == 2; my $s = so($p, $fd) or next; if (unpack("Q", substr($s, 168, 8)) == $peer) { $held = 1; last } }',
+  '$held or exit 6;',
+  'my $b = "\\0" x 136; syscall(336, 2, $p, 3, 0, $b, 136) == 136 or exit 3;',
+  'unpack("L", substr($b, 12, 4)) == $p && unpack("L", substr($b, 4, 4)) != 5 or exit 3;',
+  'my ($s, $u) = unpack("Q Q", substr($b, 120, 16)); $s * 1e6 + $u < $t0 or exit 7; print "$p $s $u";',
+].join(" ");
 /** T950: the kernel's answer for `sock`, from /usr/bin/perl given a duplicate of its fd as stdin, in a clean environment (no
  *  PERL5OPT or PERL5LIB). The duplicate shares the socket's open file description, and the child's stdio setup clears its
  *  O_NONBLOCK, so the caller must keep `sock` paused and write nothing until this settles; it restores non-blocking mode on every
- *  exit (close, error, timeout kill). ~4 ms against lsof's ~50 ms system-wide scan. No perl, an fd-less or unconnected socket,
- *  or any failure: null. */
+ *  exit (close, error, timeout kill). ~5 ms against lsof's ~50 ms system-wide scan. No perl, an fd-less or unconnected socket,
+ *  a candidate not proven to hold the peer end, or any failure: null. */
 export function kernelPeer(sock: Socket, timeoutMs = 500): Promise<KernelPeer | null> {
   const handle = (sock as unknown as { _handle?: { fd?: number; setBlocking?: (b: boolean) => number } })._handle, fd = handle?.fd;
   const perl = peerSeams.perl;
@@ -289,7 +308,6 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
 
   // allowHalfOpen: the shim's nc half-closes after its header line and waits for the answer, which comes after async checks.
   const control = createServer({ allowHalfOpen: true }, (c) => {
-    const acceptedAt = Date.now();
     let buf = "";
     c.setTimeout(10_000, () => c.destroy());
     c.on("error", () => c.destroy());
@@ -307,7 +325,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       if (buf.startsWith("MBXHOOK1 ")) { c.end(promptHookAnswer(home, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXPOST1 ")) { c.end(postToolAnswer(node, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXSTOP1 ")) { c.end(stopAnswer(node, buf.slice(0, nl))); return; }
-      if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX, acceptedAt); return; } // T935: many requests per connection
+      if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX); return; } // T935: many requests per connection
       let h: RelayHeader, t: Table;
       try {
         h = parseRelayHeader(buf.slice(0, nl));

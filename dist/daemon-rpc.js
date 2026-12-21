@@ -363,13 +363,13 @@ export function startRpcHost(node, peerPid, opts = {}) {
          *  answered as it finishes, at most RPC_INFLIGHT_MAX at once (reading pauses at the cap and while writes back up); once the
          *  caller has ended its side, or a line was too large, and every answer is written, the connection ends. An MBXRPC1 connection
          *  may idle RPC_IDLE_MS between requests (the control socket's other lines keep their 10 s). */
-        serve(c, buf, lineMax, acceptedAt = Date.now()) {
+        serve(c, buf, lineMax) {
             const conn = newConn();
             // T950: the kernel's peer first, before any read or write on `c` (see prove): paused until it settles.
             if (opts.kernelPeer) {
                 c.pause();
                 void opts.kernelPeer(c).catch(() => null).then((k) => {
-                    conn.kernel = k && k.bornUs < acceptedAt * 1000 ? k : null;
+                    conn.kernel = k;
                     if (!c.destroyed)
                         serveLines(c, buf, lineMax, conn);
                 });

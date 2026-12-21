@@ -225,9 +225,9 @@ const darwin = { skip: process.platform !== "darwin" };
 const perlClient = (path: string, line: string, o: { fork?: boolean; waitS?: number } = {}) => spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e",
   `select(undef, undef, undef, ${o.waitS ?? 0}); my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
    ${o.fork ? "print $s $ARGV[1]; if (fork()) { exit 0 } sleep 3;" : "$| = 1; print STDOUT \"$$\\n\"; print $s $ARGV[1]; sleep 3;"}`, path, line], { stdio: ["ignore", "pipe", "ignore"] });
-const unixServer = async (t: import("node:test").TestContext, onConn: (c: Socket, line: string, acceptedAt: number) => void) => {
+const unixServer = async (t: import("node:test").TestContext, onConn: (c: Socket, line: string) => void) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-kpeer-")), path = join(root, "s.sock");
-  const srv = createServer({ allowHalfOpen: true }, (c) => { const at = Date.now(); let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); c.removeAllListeners("data"); onConn(c, b, at); } }); });
+  const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); c.removeAllListeners("data"); onConn(c, b); } }); });
   await new Promise<void>((r) => srv.listen(path, r));
   t.after(() => { srv.close(); rmSync(root, { recursive: true, force: true }); });
   return path;
@@ -256,6 +256,30 @@ test("T950: kernelPeer names the live last user of the caller's end; no perl or 
   const path2 = await unixServer(t, (c) => { setTimeout(async () => closed(await kernelPeer(c)), 300); });
   const bye = connectTo(path2); bye.write("bye\n", () => bye.destroy());
   assert.equal(await gone, null);
+});
+
+// The stale last_pid case: the kernel's candidate is a live process that no longer holds the peer end (as a reborn pid would be).
+test("T950: a forked child keeps the fd: the kernel names a pid only when it holds the peer end, else nothing (lsof answers)", darwin, async (t) => {
+  const { kernelPeer } = await import("../src/mcp-relay.ts");
+  /** One connection from a perl `body` (with $s connected to $ARGV[0]); the kernel's answer and the pids the client printed. */
+  const one = async (body: string) => {
+    let seen!: (k: Awaited<ReturnType<typeof kernelPeer>>) => void;
+    const got = new Promise<Awaited<ReturnType<typeof kernelPeer>>>((r) => { seen = r; });
+    const path = await unixServer(t, (c) => setTimeout(async () => { seen(await kernelPeer(c)); c.destroy(); }, 300));
+    const p = spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", `$| = 1; my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1); ${body}`, path], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = ""; p.stdout.on("data", (d) => { out += d; });
+    const k = await got;
+    p.kill(); // the parent; a child sleeps out on its own
+    return { k, pids: out.trim().split(/\s+/).map(Number) };
+  };
+  // The connector writes, forks a child that keeps the fd, closes its own copy and stays alive: last_pid names a live process
+  // that does not hold the socket. Refused.
+  const stale = await one(`print $s "x\\n"; my $k = fork(); if (!$k) { sleep 3; exit 0 } close($s); print "$$ $k\\n"; sleep 3;`);
+  assert.equal(stale.pids.length, 2);
+  assert.equal(stale.k, null);
+  // The connector forks and exits; the child writes, so it is the last user and holds the fd: named.
+  const child = await one(`if (fork()) { exit 0 } print "$$\\n"; print $s "x\\n"; sleep 3;`);
+  assert.equal(child.k?.pid, child.pids[0]);
 });
 
 test("T950: after a kernel lookup the daemon's socket stays non-blocking: a peer that never reads cannot freeze the event loop", darwin, async (t) => {
@@ -293,7 +317,7 @@ test("T950: through the RPC host the kernel's pid is the caller; a pid claimed i
   const claimed = 1;
   let answered!: (s: string) => void;
   const answer = new Promise<string>((r) => { answered = r; });
-  const path = await unixServer(t, (c, b, at) => { host.serve(c, b, 1 << 20, at); c.on("data", () => {}); });
+  const path = await unixServer(t, (c, b) => { host.serve(c, b, 1 << 20); c.on("data", () => {}); });
   const client = perlClient(path, enc({ v: 1, id: 1, verb: "status", args: {}, deadline_ms: 3000, pid: claimed, caller: { pid: claimed } }), { waitS: 0.2 });
   const pidP = new Promise<number>((res) => client.stdout.once("data", (d) => res(Number(String(d)))));
   // Args are strict, so the claim rides at the top level, where nothing reads it. The answer is read on the daemon side.
@@ -310,7 +334,7 @@ test("T950: through the RPC host the kernel's pid is the caller; a pid claimed i
   assert.ok(!read.includes(claimed));
 });
 
-test("T950: the kernel's pid is refused when it was born after the accept, gone, or reborn before the birth read; lsof then answers", darwin, async (t) => {
+test("T950: the kernel's pid is refused when it is gone or reborn before the birth read; lsof then answers", darwin, async (t) => {
   const { kernelPeer } = await import("../src/mcp-relay.ts");
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-kstale-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
   t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
@@ -322,16 +346,16 @@ test("T950: the kernel's pid is refused when it was born after the accept, gone,
       const orig = host.answer.bind(host);
       host.answer = async (line, sock, conn) => { const out = await orig(line, sock, conn); resolveRes(JSON.parse(Buffer.from(out.trim(), "base64").toString("utf8"))); return out; };
     });
-    const path = await unixServer(t, (c, b, at) => setTimeout(() => host.serve(c, b, 1 << 20, at), delayMs));
+    const path = await unixServer(t, (c, b) => setTimeout(() => host.serve(c, b, 1 << 20), delayMs));
     client(path);
     return { r: await res, ...calls };
   };
   const line = enc({ v: 1, id: 1, verb: "status", args: {}, deadline_ms: 3000 });
   const local = (path: string) => { const c = connectTo(path); c.write(line); c.on("data", () => {}); c.on("error", () => {}); setTimeout(() => c.destroy(), 2000); };
-  // A pid born after the accept (a reused pid): not taken; lsof names the holder.
-  const late = await run(async () => ({ pid: process.pid, bornUs: (Date.now() + 5) * 1000 }), process.pid, local);
-  assert.deepEqual([late.r.ok, late.lsof], [true, 1]);
-  // Born before the accept, but the birth read shows another second (reborn in between): refused, nothing ran.
+  // No kernel answer: lsof names the holder.
+  const none = await run(async () => null, process.pid, local);
+  assert.deepEqual([none.r.ok, none.lsof], [true, 1]);
+  // A kernel answer, but the birth read shows another second (reborn in between): refused, nothing ran.
   const reborn = await run(async () => ({ pid: process.pid, bornUs: 1_000_000 }), process.pid, local);
   assert.deepEqual([reborn.r.ok, reborn.r.error?.code, reborn.r.error?.outcome, reborn.lsof], [false, "E_RPC_PEER", "none", 0]);
   // The real kernel read: the writer forked a child holding the fd and exited, so its pid is gone; lsof answers (here: nobody).

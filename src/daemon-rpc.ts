@@ -256,19 +256,20 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
    *  bound pid fresh, and once the proven process has exited (gone, a zombie, or the pid reused at another birth) the request is
    *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth.
    *
-   *  T950: where the pid comes from. On macOS the kernel names it first (mcp-relay.ts kernelPeer): getsockopt(SOL_LOCAL,
-   *  LOCAL_PEERPID), run by /usr/bin/perl on a duplicate of the fd (no native addon), answers the peer socket's last_pid: the
-   *  process that last sent or received on the caller's end. Nothing the client writes reaches it, so it cannot be claimed. It
-   *  can be stale: a last user that forked a child holding the fd and exited leaves its pid, which a victim may be reborn at.
-   *  So the kernel's pid is taken only when its birth (microseconds, from the same perl) is strictly before the connection was
-   *  accepted: the last user was alive at its connect, which came before the accept, and a process born before then and alive
-   *  now held that pid throughout, so it is the last user. A later birth (or a gone or zombie pid) falls back to lsof, which names
-   *  a live holder. The ps read below must show the same birth second, else the pid was reborn in between: refused. The kernel
-   *  answer is read once, before any I/O on the connection (the socket stays paused; the fd duplicate briefly makes it blocking,
-   *  restored before serving), and only the first proof uses it: a re-proof asks lsof. The kernel's effective-pid delegation
-   *  (SO_DELEGATED, LOCAL_PEEREPID) is not used, and setting it needs root or an entitlement anyway. Without perl, off macOS, or
-   *  on any failure lsof answers as before, and refuses an fd several processes hold. Linux keeps lsof for the pid; its birth
-   *  comes from /proc. */
+   *  T950: where the pid comes from. On macOS the kernel names it first (mcp-relay.ts kernelPeer, /usr/bin/perl on a duplicate of
+   *  the fd, no native addon). getsockopt(SOL_LOCAL, LOCAL_PEERPID) gives a candidate: the peer socket's last_pid, which the
+   *  client cannot write but which can be stale (a last user that handed the fd to a child and exited, its pid since reborn as
+   *  another process). The candidate is taken only when the kernel shows it holding the peer end now, with lsof's own evidence
+   *  scoped to that pid: one of its socket fds has the pcb our end is connected to (proc_info PIDFDSOCKETINFO). Its birth is read
+   *  after that check and must be before the moment the check began; a process born before then and alive after held that pid
+   *  throughout, so it is the process holding the socket. A reborn pid never holds it, so a stale last_pid is refused. A holder
+   *  of the fd acts with the authority of the process that passed it, as above. For a delegated socket (SO_DELEGATED) the kernel
+   *  can report the delegate's effective pid; marking a socket delegated needs root or an entitlement, and the holder check
+   *  decides either way. Not proven (another holder, too many fds, a gone or zombie pid), no
+   *  perl, or off macOS: lsof answers as before, and refuses an fd several processes hold. The ps read below must show the same
+   *  birth second, else the pid was reborn in between: refused. The kernel read runs once, before any I/O on the connection
+   *  (the socket stays paused; the fd duplicate briefly makes it blocking, restored before serving), and only the first proof
+   *  uses it: a re-proof asks lsof. Linux keeps lsof for the pid; its birth comes from /proc. */
   type Proof = { pid: number; start: string };
   type Conn = { proof: Promise<Proof | null> | null; wanted: number[]; kernel?: { pid: number; bornUs: number } | null };
   const newConn = (): Conn => ({ proof: null, wanted: [] });
@@ -323,13 +324,13 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
      *  answered as it finishes, at most RPC_INFLIGHT_MAX at once (reading pauses at the cap and while writes back up); once the
      *  caller has ended its side, or a line was too large, and every answer is written, the connection ends. An MBXRPC1 connection
      *  may idle RPC_IDLE_MS between requests (the control socket's other lines keep their 10 s). */
-    serve(c: import("node:net").Socket, buf: string, lineMax: number, acceptedAt = Date.now()) {
+    serve(c: import("node:net").Socket, buf: string, lineMax: number) {
       const conn = newConn();
       // T950: the kernel's peer first, before any read or write on `c` (see prove): paused until it settles.
       if (opts.kernelPeer) {
         c.pause();
         void opts.kernelPeer(c).catch(() => null).then((k) => {
-          conn.kernel = k && k.bornUs < acceptedAt * 1000 ? k : null;
+          conn.kernel = k;
           if (!c.destroyed) serveLines(c, buf, lineMax, conn);
         });
         return;
