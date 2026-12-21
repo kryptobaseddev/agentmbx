@@ -275,7 +275,7 @@ export const receiptLine = (r: DeliveryReceipt) => `  → ${r.address}: ${r.stat
   + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 
 const DELIVERY_RANKS = new Set(["queued", "delivered", "notified", "read", "acked"]);
-const OWN_DELIVERY_LIMIT = 100;
+export const OWN_DELIVERY_LIMIT = 100;
 /** Same window as the owner diagnostic's connector report. A missing or older report is not a reason to release. */
 const CONNECTOR_FRESH_MS = 5 * 60_000;
 
@@ -301,11 +301,13 @@ export interface OwnDelivery {
 }
 
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export function ownDelivery(node: MbxNode, agent: string, now = Date.now()): OwnDelivery {
+export function ownDelivery(node: MbxNode, agent: string, now = Date.now(), limit = OWN_DELIVERY_LIMIT): OwnDelivery {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > OWN_DELIVERY_LIMIT) fail("CURSOR_INVALID", "Delivery bounds are invalid");
   const sender = `${agent}@${node.host}`;
-  const rows = node.store.db.prepare("SELECT * FROM messages WHERE from_addr=? AND origin='local' ORDER BY id LIMIT ?")
-    .all(sender, OWN_DELIVERY_LIMIT + 1) as unknown as MessageRow[];
-  const page = rows.slice(0, OWN_DELIVERY_LIMIT);
+  // Limit the newest messages before expanding recipients. Preserve the sent page's display order.
+  const rows = node.store.db.prepare("SELECT * FROM messages WHERE from_addr=? AND origin='local' ORDER BY id DESC LIMIT ?")
+    .all(sender, limit + 1) as unknown as MessageRow[];
+  const page = rows.slice(0, limit).reverse();
   const items: OwnDeliveryItem[] = [];
   for (const m of page) {
     for (const r of deliveryReceipts(node, m, now)) {
@@ -317,7 +319,7 @@ export function ownDelivery(node: MbxNode, agent: string, now = Date.now()): Own
       });
     }
   }
-  return { items, truncated: rows.length > OWN_DELIVERY_LIMIT, drafts: null, draft_reason: "no draft store", task_completion: "not-reported" };
+  return { items, truncated: rows.length > limit, drafts: null, draft_reason: "no draft store", task_completion: "not-reported" };
 }
 
 /** Reconnect text when this identity's own connector report is missing or stale. Reads the lease; writes nothing. */
