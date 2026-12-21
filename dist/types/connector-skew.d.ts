@@ -39,6 +39,8 @@ export declare function opencodePluginState(ctx?: SetupCtx, read?: (path: string
 export declare function servedOlderPlugin(serveStart: string | null | undefined, plugin: OpencodePluginState): boolean;
 /** The exact step for a session's OpenCode plugin, or null when the plugin it loaded is current. */
 export declare function opencodePluginStep(plugin: OpencodePluginState, serveStart: string | null | undefined): string | null;
+/** MCP aliases belong to the client. Verify the holder instead of guessing which alias owns the lease. */
+export declare function holderUpgradeGuidance(pid: number, cli: string | null): string;
 /** Doctor rows: one warn per live connector behind the installed build, naming its session and both versions. */
 export declare function connectorSkewChecks(node: MbxNode, opts?: {
     installed?: string;
@@ -47,7 +49,7 @@ export declare function connectorSkewChecks(node: MbxNode, opts?: {
     plugin?: OpencodePluginState;
 }): Check[];
 /** The note a live OpenCode session gets once per (connector version, installed version) pair. */
-export declare function skewNoteText(connector: string, installed: string, pluginStep: string | null): string;
+export declare function skewNoteText(connector: string, installed: string, pluginStep: string | null, pid: number): string;
 export declare const skewNoteKey: (sessionId: string, connector: string, installed: string) => string;
 /**
  * T669: a session whose connector is already current can still run an older plugin module, because nothing hands the

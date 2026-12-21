@@ -2,7 +2,7 @@
 // every MCP server that whoami reports as holding or co-using the identity can still mbx_send and mbx_reply.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, rmSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -42,21 +42,57 @@ function claude(t: TestContext, mode?: Mode) {
   const env: Record<string, string> = { ...process.env, HOME: fakeHome, XDG_CONFIG_HOME: join(fakeHome, ".config"), XDG_DATA_HOME: join(fakeHome, ".local/share"),
     MBX_HOME: home, MBX_CLI: "claude", AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1", MBX_SESSION_SOCKET: "0" } as Record<string, string>;
   for (const k of Object.keys(env)) if (k.startsWith("MBX_MCP_") || ["MBX_AGENT", "MBX_ROLE", "MBX_CHANNEL", "CLAUDE_CODE_MESSAGING_SOCKET"].includes(k)) delete env[k];
-  const connect = async () => {
+  const connect = async (entry = resolve("bin/agentmbx.js")) => {
     const c = new Client({ name: "t914", version: "1" });
     const moves = mode === "both" || (clients.length === 0 ? mode === "holder" : mode === "sibling");
     const own = mode ? { ...env, MBX_MCP_RELAY: "1", MBX_MCP_HANDOVER_CHECK_MS: "1000", MBX_MCP_HANDOVER: moves ? "1" : "0" } : env;
-    await c.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], env: own }));
+    await c.connect(new StdioClientTransport({ command: process.execPath, args: [entry, "mcp"], env: own }));
     clients.push(c);
     return c;
   };
   const call = (c: Client, name: string, args: Record<string, unknown> = {}) => c.callTool({ name, arguments: args }, undefined, { timeout: 10_000 });
-  return { node, write, connect, call, move };
+  return { node, write, connect, call, move, fakeHome };
 }
 const textOf = (r: unknown) => ((r as { content: { text: string }[] }).content ?? []).map(c => c.text).join("\n");
-const who = (r: unknown) => (r as { structuredContent: { agent: string | null; co_use?: string } }).structuredContent;
+const who = (r: unknown) => (r as { structuredContent: { agent: string | null; co_use?: string; connector_pid: number } }).structuredContent;
 
 const leaseRow = (node: MbxNode) => node.store.db.prepare("SELECT token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,released_at FROM identity_leases WHERE name='t914-lead'").get();
+
+test("T941: a sibling's first reply survives an in-place build reload of the live holder", async t => {
+  // Reproduce the Orca holder + relayed plugin on macOS. Other hosts use two stdio clients.
+  const relay = process.platform === "darwin";
+  const { node, write, connect, call, move, fakeHome } = claude(t, relay ? "sibling" : undefined);
+  write("same-conversation");
+  const install = join(fakeHome, "install");
+  mkdirSync(install);
+  for (const file of ["bin", "src", "package.json"]) cpSync(resolve(file), join(install, file), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(install, "node_modules"), "dir");
+  const holder = await connect(join(install, "bin/agentmbx.js"));
+  assert.notEqual((await call(holder, "mbx_identity", { action: "register", name: "t914-lead", role: "lead" })).isError, true);
+  const sibling = await connect();
+  if (relay) await move();
+  assert.match(String(who(await call(sibling, "mbx_whoami")).co_use), /co-using/);
+  node.registerAgent("peer", { role: "peer" });
+  const mail = node.send({ from: "peer", to: ["t914-lead"], subject: "q", body: "first reply" }).envelope.id;
+  const before = leaseRow(node)!;
+  appendFileSync(join(install, "src/cli.ts"), "\n// new build\n");
+  assert.match(textOf(await call(holder, "mbx_whoami")), /switching/);
+  const owner = who(await call(holder, "mbx_whoami"));
+  assert.equal(owner.agent, "t914-lead");
+  const after = leaseRow(node)!;
+  assert.equal(owner.connector_pid, after.holder_pid);
+  assert.equal(after.holder_pid, before.holder_pid);
+  assert.equal(after.holder_start, before.holder_start);
+  assert.notEqual(after.token, before.token);
+  // No sibling whoami or retry in between. The first non-identity operation must work.
+  const reply = await call(sibling, "mbx_reply", { id: mail, body: "once" });
+  assert.notEqual(reply.isError, true, textOf(reply));
+  assert.equal(node.store.db.prepare("SELECT count(*) n FROM messages WHERE from_addr='t914-lead@alpha'").get()!.n, 1);
+  const coUser = who(await call(sibling, "mbx_whoami"));
+  assert.match(String(coUser.co_use), /co-using/);
+  assert.ok(coUser.connector_pid > 0 && coUser.connector_pid !== after.holder_pid);
+  assert.deepEqual(leaseRow(node), after);
+});
 
 // macOS only, like mcp-relay-daemon.test.ts: the relay's peer check reads lsof's macOS unix-socket output.
 for (const mode of [undefined, "holder", "sibling", "both"] as const)

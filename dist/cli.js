@@ -66,6 +66,7 @@ import { applyForward, applyPrune, buildForward, leadForward, migrateBasename, p
 import { installDesktopPlugin, kimiDesktop, kimiDesktopDir, removeDesktopPlugin, writeDesktopPlugin } from "./kimi-desktop.js";
 import { approveKimi, decidePermission, opencodePermissionPass } from "./permission.js";
 import { diagnosticSnapshot } from "./diagnostics.js";
+import { compareVersions, holderUpgradeGuidance } from "./connector-skew.js";
 import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
 import { compactStore, housekeep, storeFootprint } from "./housekeeping.js";
 import { runLeadSuccession } from "./lead-succession.js";
@@ -622,12 +623,14 @@ async function run(argv) {
             die("--limit must be an integer from 1 to 100");
         const home = defaultHome(), daemon = await observeDiagnosticDaemon(home);
         const snapshot = diagnosticSnapshot(home, { mailbox, cli, session_id: sid, limit }, { daemon: daemon.observation });
+        const holder = snapshot.ownership.holder;
+        const behind = compareVersions(snapshot.builds.connector.version, snapshot.builds.installed.version) === -1;
         const result = { ...snapshot, daemon_connection: { state: daemon.state },
             recovery_guidance: [
-                ...(snapshot.builds.connector.version && snapshot.builds.connector.version !== snapshot.builds.installed.version
-                    ? [`The holder's connector runs ${snapshot.builds.connector.version} while ${snapshot.builds.installed.version} is installed: its next mbx tool call switches it to the installed build in the same conversation. If it cannot (an older connector that fails closed), reconnect the mbx MCP server in that conversation; no release or takeover is needed.`] : []),
-                "Call mbx_whoami in the current provider thread to verify its actual connector and identity.",
-                "If its connector is disconnected or stale, reconnect the mbx MCP server before changing ownership.",
+                holder && behind && snapshot.ownership.state === "held"
+                    ? holderUpgradeGuidance(holder.pid, holder.cli)
+                    : "Call mbx_whoami in the current provider thread to verify its actual connector and identity.",
+                "If the holder stays disconnected or stale, reconnect only its MCP server. Keep the session and its ownership.",
                 "Inspect the exact holder before release or owner-approved takeover; this diagnostic command changes nothing."
             ] };
         if (o.json)

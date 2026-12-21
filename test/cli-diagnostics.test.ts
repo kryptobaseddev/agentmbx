@@ -8,6 +8,8 @@ import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { MbxNode } from "../src/node.ts";
 import { SCHEMA_VERSION } from "../src/store.ts";
+import { inspectLeaseProcess } from "../src/identity-leases.ts";
+import { connectorKey } from "../src/diagnostics.ts";
 const cli=(home:string,...args:string[])=>new Promise<{status:number|null;stdout:string;stderr:string}>((resolveResult,reject)=>{
  const child=spawn(process.execPath,[resolve("bin/agentmbx.js"),...args],{env:{...process.env,AGENTMBX_DEV:"1",MBX_HOME:home},stdio:["ignore","pipe","pipe"]});let stdout="",stderr="";
  child.stdout.on("data",x=>stdout+=x);child.stderr.on("data",x=>stderr+=x);child.on("error",reject);child.on("close",status=>resolveResult({status,stdout,stderr}));
@@ -26,6 +28,20 @@ test("diagnostics CLI reports exact mailbox/session with redaction and no byte-s
  assert.equal(s.scope.mailbox,"alice");assert.equal(s.scope.session_id,"thread-a");assert.equal(s.builds.connector.version,null);assert.equal(s.builds.connector.binding_exists,true);assert.equal(s.daemon_connection.state,"unreachable");assert.equal(s.messages.queued_outgoing,1);assert.equal(s.outbox.length,1);assert.equal(s.recovery[0].status,"pending");assert(s.recovery_guidance.some((g:string)=>g.includes("mbx_whoami")));
  for(const secret of ["LEASE_SECRET","CONTROL_SECRET","SESSION_SECRET","PRIVATE_SUBJECT","PRIVATE_BODY","PRIVATE_SECRET","OWNER_SECRET"])assert(!response.stdout.includes(secret),secret);
  assert.deepEqual(rows(),before);assert.deepEqual(readFileSync(join(home,"mbx.db")),bytes);
+});
+
+test("T941: diagnostics direct a stale Claude holder to the right MCP connection", async t => {
+ const {home,node}=fixture(t), now=Date.now(), pid=process.pid, start=inspectLeaseProcess(pid).start!;
+ node.store.db.prepare("INSERT INTO identity_leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run("alice","token",pid,start,"key","claude","thread-a",now,now,1800000,null,null);
+ node.store.set(connectorKey(pid),JSON.stringify({v:1,pid,start,cli:"claude",version:"0.0.1",build:"old",tools:["mbx_whoami"],at:new Date(now).toISOString()}));
+ const response=await cli(home,"diagnostics","--mailbox","alice","--json");
+ assert.equal(response.status,0,response.stderr);
+ const guidance=JSON.parse(response.stdout).recovery_guidance.join(" ");
+ assert.ok(guidance.includes(`holder pid ${pid}`),guidance);
+ assert.match(guidance,/mcp__agentmbx__mbx_whoami/);
+ assert.match(guidance,/mcp__mbx__mbx_whoami/);
+ assert.match(guidance,/co_use/);
+ assert.doesNotMatch(guidance,/next mbx tool call/);
 });
 
 test("daemon observed version is distinct from absent connector and malformed metadata",async t=>{

@@ -725,7 +725,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
      * renames or releases it, and stops acting as the identity as soon as that lease is gone.
      */
     coUse?: boolean;
-    coUseHolderPid?: number;
+    coUseHolder?: Pick<IdentityLease, "holder_pid" | "holder_start" | "claimed_at">;
     activityAt?: number;
     controlAliases?: string[];
     parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
@@ -888,6 +888,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       node.store.set(activityKey(state.agent), JSON.stringify({ at: now, shared }));
     } catch { /* advisory */ }
   };
+  const availabilityFor = (state: State, prior: IdentityLease, recorded: ReturnType<typeof parseProviderRecord>) => {
+    const recordedEvidence = recorded ? leases.processEvidence(recorded.pid) : null;
+    return identityAvailability({ lease: prior, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(prior.name))),
+      now: Date.now(), caller: { cli: env.cli, sessionId: state.sessionId, rootSessionId: state.rootSessionId, providerPid: env.ppid,
+        ...holderProviderView(procTable(), prior.holder_pid, env.ppid, recorded, recordedEvidence, !!env.harnessProvider) } });
+  };
   const claimFor = (state: State, agent: string, explicit: boolean): string => {
     const evidence = { pid: p.pid, start: holderStart() ?? "", keyFp: fingerprint(state.key.publicKey), cli: env.cli, sessionId: state.sessionId };
     // Anchor for a first catch-up checkpoint: the lease row about to be replaced, so a crashed holder's
@@ -921,10 +927,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       if (prior.holder_pid === p.pid && prior.holder_start === holderStart() && prior.cli === env.cli
         && (prior.session_id === state.sessionId || (state.rootSessionId !== undefined && prior.session_id === state.rootSessionId)))
         throw Object.assign(new Error(`identity ${agent} is co-used: held by this process (pid ${p.pid}) for another context of this same session; a sibling MCP client of this session co-uses it`), { code: "IDENTITY_CO_USE", coUse: { agent, token: prior.token } });
-      const recordedEvidence = recorded ? leases.processEvidence(recorded.pid) : null;
-      const a = identityAvailability({ lease: prior, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(agent))),
-        now: Date.now(), caller: { cli: env.cli, sessionId: state.sessionId, rootSessionId: state.rootSessionId, providerPid: env.ppid,
-          ...holderProviderView(procTable(), prior.holder_pid, env.ppid, recorded, recordedEvidence, !!env.harnessProvider) } });
+      const a = availabilityFor(state, prior, recorded);
       if (a.takeover === "same-session" || (explicit && a.takeover === "idle-conversation")) {
         leases.release(agent, prior.token);
         node.store.audit("identity.takeover", { name: agent, kind: a.takeover, previous: { cli: prior.cli, session: prior.session_id, pid: prior.holder_pid }, by: { cli: env.cli, session: state.sessionId } });
@@ -968,8 +971,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (record.root > (state.parent.external?.root ?? -Infinity)) state.parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
   };
   const adoptCoUse = (state: State, co: { agent: string; token: string }) => {
-    const holder = node.store.db.prepare("SELECT holder_pid FROM identity_leases WHERE name=? AND token=?").get(co.agent, co.token) as { holder_pid: number } | undefined;
-    Object.assign(state, { coUseHolderPid: holder?.holder_pid, agent: co.agent, leaseToken: co.token, coUse: true, released: false, pending: undefined, pendingReason: undefined, lostTo: undefined });
+    const holder = node.store.db.prepare("SELECT holder_pid,holder_start,claimed_at FROM identity_leases WHERE name=? AND token=?").get(co.agent, co.token) as State["coUseHolder"];
+    Object.assign(state, { coUseHolder: holder, agent: co.agent, leaseToken: co.token, coUse: true, released: false, pending: undefined, pendingReason: undefined, lostTo: undefined });
     touch(state, true);
     restoreSessionTaint(state);
   };
@@ -1152,8 +1155,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
    */
   const ensureLease = (state: State) => {
     if (!state.leaseToken || state.released) return retryResume(state);
-    const row = node.store.db.prepare("SELECT token,released_at,release_reason,cli,session_id,heartbeat_at,idle_ttl,holder_pid FROM identity_leases WHERE name=?").get(state.agent) as
-      { token: string; released_at: number | null; release_reason: string | null; cli: string; session_id: string; heartbeat_at: number; idle_ttl: number; holder_pid: number } | undefined;
+    const row = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(state.agent) as IdentityLease | undefined;
     const now = Date.now();
     if (row && row.token === state.leaseToken && row.released_at === null && now - row.heartbeat_at < row.idle_ttl) { touch(state); return; }
     const name = state.agent;
@@ -1169,13 +1171,24 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         return;
       }
       if (isSubagent(state)) { Object.assign(state, { agent: "", leaseToken: undefined, coUse: undefined, pending: undefined, pendingReason: undefined }); return; }
+      // T941: exec can create a new claim without changing the process. A token change alone
+      // is insufficient. Recheck the live provider and allow only co-use, never takeover.
+      const prior = state.coUseHolder;
+      if (prior && row && row.released_at === null && row.holder_pid === prior.holder_pid
+        && row.holder_start === prior.holder_start && row.claimed_at > prior.claimed_at
+        && row.cli === env.cli && row.session_id === state.sessionId
+        && !legacyConflicts.has(name) && !node.store.get(`identity-conflict:${name}`)) {
+        const recorded = parseProviderRecord(node.store.get(providerRecordKey(row.holder_pid)));
+        if (!(row.cli === "opencode" && recorded?.harness && !env.harnessProvider) && availabilityFor(state, row, recorded).coUse)
+          return adoptCoUse(state, { agent: name, token: row.token });
+      }
       // T439: the session's live server released, lost or handed off the lease this sibling co-used. Fail closed: this call
       // does not act as the identity. The name stays pending and is re-evaluated (co-use, claim or wait) on the next call.
       Object.assign(state, { agent: "", leaseToken: undefined, coUse: undefined, pending: name,
         pendingReason: `the live MCP server of this ${env.cli} session no longer holds the lease this server co-used` });
       // T483: re-evaluate the new generation in this call. resume/claimFor repeats the exact
       // session/provider and live-process checks; never adopt a token just because the name matches.
-      if (row && row.released_at === null && state.coUseHolderPid !== undefined && row.holder_pid !== state.coUseHolderPid)
+      if (row && row.released_at === null && prior && row.holder_pid !== prior.holder_pid)
         retryResume(state);
       return;
     }
@@ -1745,7 +1758,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), lead_signal: leadSignalBrief(node, project), pending: state.pending ?? null,
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
         project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
-        version: version(), ...staleTools() };
+        version: version(), connector_pid: p.pid, ...staleTools() };
       return text(JSON.stringify(out, null, 2), out);
     }
     let { agent } = state;
@@ -1803,7 +1816,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         : { tainted: false })(taintOf(state)),
       policies: activePolicies(node.store.db, agent, node.host).map((p) => ({ id: p.id, level: p.level, classes: p.classes, from: p.from, projects: p.projects ?? null, expires: p.exp })),
       lead_grant: covered ? { classes: covered.classes, lead: covered.lead, record: covered.record, grant: covered.grant, expires: covered.exp } : null,
-      version: version(), update_available: updateAvailable(node.store), ...staleTools(),
+      version: version(), connector_pid: p.pid, update_available: updateAvailable(node.store), ...staleTools(),
       ...(!reg || AUTO_NAME_RE.test(agent) ? { next: AUTO_NAME_RE.test(agent)
         ? `${agent} was generated by an older AgentMBX. Give this identity a readable name and a role: mbx_whoami {"name":"<project>-<role>","role":"<role>"} (mail follows the rename).`
         : `Register this identity's role: mbx_whoami {"role":"<role>"} (for example lead, reviewer, builder).` } : {}),
