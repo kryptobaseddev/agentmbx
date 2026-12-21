@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.96
+
+- **New-mail notices reach Claude sessions without a "Held message" prompt (T937).** Claude Code 2.1.224 and later
+  hold a post to a bypassPermissions session's inbox unless the post comes from one of that session's own processes.
+  - For a relayed session, the daemon now never posts to Claude's socket itself.
+  - The daemon sends the session's own relay shim a count, and the shim posts a fixed `[mbx] N new: read mbx_inbox`
+    notice, so Claude delivers it unattended. Only the count passes through, so nothing else can be injected into the
+    session.
+  - When no shim can take the count, which is the case for shims started before this release until their session
+    restarts, the wake is deferred. The session's hooks still show `[mbx] N unread`.
+- **Daemon RPC for CLEO (T929, T935).** The daemon answers `MBXRPC1` requests on its control socket, so CLEO calls
+  AgentMBX without starting a Node process per call.
+  - Verbs: `version`, `send`, `inbox`, `status`, `identity.list`, `identity.claim`, `identity.release`, `agents` and
+    `search.tasks`.
+  - Every response carries an `outcome` (`none`, `unknown` or `committed`), and `send` is idempotent.
+  - Every answer arrives before the caller's deadline.
+  - A connection may carry many requests. The caller is proven once per connection, and each request re-reads only the
+    pids it visits.
+  - p95 on a persistent connection: status 3.9 ms, inbox 4.5 ms and send 7.1 ms, against 212 to 321 ms through the CLI.
+- **Long-lived Codex sessions no longer grow the MCP server to gigabytes (T933).** The rollout is now read
+  incrementally rather than whole on every heartbeat. With a 300 MiB rollout the server stayed at 163 MiB, where it
+  used to reach 18 GiB. Doctor now flags any MCP process over 500 MiB.
+
 ## 0.5.95
 
 - **Relayed sessions see their real project again (T936).** Since 0.5.77, a session whose MCP server runs through the
