@@ -20,7 +20,7 @@ import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./rel
 import { SqliteRelayStore } from "./relay-store.js";
 import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
 import { configuredHost, daemonReadiness, doctor, doctorExitCode, doctorJson, failed, formatChecks, listenerPid, looksBusy, processChecks, storeBusyChecks, versionJson } from "./doctor.js";
-import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatus, hudStatusV2, writeHud } from "./hud.js";
+import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.js";
@@ -30,6 +30,7 @@ import { missedCount } from "./catchup.js";
 import { ancestors, processEvidenceSpawns, withProcSnapshot } from "./proc.js";
 import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } from "./posttool.js";
 import { resolveStatusIdentity } from "./status-identity.js";
+import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 import { runStatuslineSuggest } from "./statusline-suggest.js";
 import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
@@ -40,7 +41,7 @@ import { claudeStopDecision, freshStopMail } from "./stop-hook.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { dueLeadReminders, leadHistory } from "./lead-record.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel } from "./node.js";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
@@ -58,7 +59,6 @@ import { dispatchWakes, hasWakeAuthority, humanPromptKey, inboxCommand, isHumanP
 import { kimiMultiHost } from "./kimi-web.js";
 import { bindInstruction, issueBindTicket } from "./bind-ticket.js";
 import { activityKey, identityAvailability, parseActivity } from "./identity-availability.js";
-import { agentDirectoryStates } from "./liveness.js";
 import { fillCleoPresence } from "./cleo-presence.js";
 import { identityLeaseStatus, inspectLeaseProcess } from "./identity-leases.js";
 import { AUTO_NAME_RE, identityProjects, linkedKey, projectOf, recordSessionHint, registeredIdentity, removeStaleProjectBindings, staleProjectBindings } from "./registry.js";
@@ -668,10 +668,8 @@ async function run(argv) {
                 : `${plan.reason ? "Blocked: " + plan.reason : `Would migrate ${plan.ids.length} unread copies from ${plan.source} to ${plan.target}; keep ${plan.preserved} read/acked copies`} (preview; add --apply)`);
         }
         const outputReceipt = (receipt) => {
-            const pending = receipt.status === "pending";
-            process.exitCode = pending ? 75 : receipt.status === "failed" ? 1 : 0;
-            const result = { ...receipt, outcome: pending ? "unknown" : receipt.status,
-                ...(pending ? { check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) };
+            const pending = receipt.status === "pending", { json: result, exitCode } = identityReceiptJson(receipt);
+            process.exitCode = exitCode;
             console.log(o.json ? JSON.stringify(result, null, 2) : `Request ${receipt.id}: ${result.outcome}${pending ? `. Do not resubmit; inspect with agentmbx identity result ${receipt.id}` : `\n${JSON.stringify(receipt.result ?? receipt.error, null, 2)}`}`);
         };
         if (pos[0] === "list" && pos.length === 1) {
@@ -785,32 +783,16 @@ async function run(argv) {
                 die("identity takeover requires --force and an owner signature");
             const cli = str("cli") ?? die("identity commands require --cli and --session"), sid = str("session") ?? die("identity commands require --cli and --session");
             const wait = Number(str("wait-ms") ?? 5000);
-            if (!Number.isSafeInteger(wait) || wait < 0 || wait > 10_000)
-                die("--wait-ms must be an integer from 0 to 10000");
             if (!existsSync(join(defaultHome(), "mbx.db")))
                 throw Object.assign(new Error("mailbox is not initialized"), { code: "NOT_FOUND" });
             const node = new MbxNode();
             try {
-                const target = findIdentityControl(node.store, cli, sid);
-                let approval;
-                if (pos[0] === "takeover") {
+                const approve = async (target) => {
                     const payload = buildIdentityTakeover(node, target, pos[1]);
                     const summary = `Take over ${payload.name}@${payload.host} (host key ${payload.host_fp}) from ${payload.previous.cli} session ${payload.previous.session_id} (key ${payload.previous.key_fp}, generation ${payload.previous.generation}, PID ${payload.previous.pid}, birth ${payload.previous.start}) to ${payload.claimant_cli} session ${payload.claimant_session} (lease session ${payload.claimant_lease_session}, key ${payload.claimant_key}, binding ${payload.claimant_hash}). The previous session loses access; mail is preserved. Approval expires ${new Date(payload.expires_at).toISOString()}.`;
-                    approval = { payload, sig: (await ownerSignCanonical(node.home, canonical(payload), summary)).sig };
-                }
-                const request = submitIdentityControl(node.store, target, pos[0], pos[1], approval);
-                process.stderr.write(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}\n`);
-                const deadline = Date.now() + wait;
-                let receipt = request;
-                try {
-                    while (Date.now() < deadline && receipt.status === "pending") {
-                        await new Promise(resolve => setTimeout(resolve, 50));
-                        receipt = identityControlReceipt(node.store, request.id) ?? receipt;
-                    }
-                }
-                catch {
-                    process.stderr.write("Receipt could not be read; the outcome remains unknown. Inspect the request before resubmitting.\n");
-                }
+                    return { payload, sig: (await ownerSignCanonical(node.home, canonical(payload), summary)).sig };
+                };
+                const { receipt } = await identityRequest(node, pos[0], cli, sid, pos[1], wait, { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`) });
                 return outputReceipt(receipt);
             }
             finally {
@@ -1155,17 +1137,13 @@ async function run(argv) {
                     const known = node.agents().filter((a) => a.host === node.host).map((a) => a.name);
                     if (!known.includes(me) && !node.unreadCount(me))
                         process.stderr.write(`warning: "${me}" is not a known agent here (known: ${known.join(", ") || "none"}). Typo? Register with: agentmbx whoami --as ${me}\n`);
+                    const flags = { all: !!o.all, newest: !!o.newest, since: str("since"), limit: str("limit"), needsReply: !!o["needs-reply"], from: str("from") };
+                    if (o.json)
+                        return console.log(JSON.stringify(inboxJson(node, me, flags), null, 2));
                     const limit = Number(str("limit") ?? 500);
                     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
                         die("--limit must be between 1 and 500");
-                    const rows = node.inbox(me, { all: !!o.all, newest: !!o.newest, since: str("since"), limit,
-                        needsReply: !!o["needs-reply"], from: str("from") });
-                    if (o.json)
-                        return console.log(JSON.stringify(rows.map((m) => {
-                            const e = JSON.parse(m.envelope);
-                            return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-                                needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...sourceFields(m) };
-                        }), null, 2));
+                    const rows = node.inbox(me, { ...flags, limit });
                     rows.forEach((m) => console.log(summaryLine(m)));
                     // T927: how much of the live backlog is from the last 24 hours (stderr, so the listing itself is unchanged).
                     const age = node.ageSplit(me);
@@ -1258,13 +1236,13 @@ async function run(argv) {
                 if (r.receipt_token)
                     process.stderr.write(`receipt token: ${r.receipt_token} (re-issued for the duplicate; the earlier token no longer works)\n`);
                 if (o.json)
-                    return console.log(JSON.stringify({ id: r.id, thread: r.thread, ref: r.ref, duplicate: true, recipients: [], warnings: r.warnings, ...(r.receipt_token ? { receipt_token: r.receipt_token, receipt_token_reissued: true } : {}) }));
+                    return console.log(JSON.stringify(sendJson(r)));
                 return console.log(r.id);
             }
             const recipients = r.recipients;
             r.warnings.forEach((w) => process.stderr.write(`warning: ${w}\n`));
             if (o.json)
-                return console.log(JSON.stringify({ id: r.id, thread: r.thread, ref: r.ref, recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}), ...(r.receipt_token ? { receipt_token: r.receipt_token } : {}) }));
+                return console.log(JSON.stringify(sendJson(r)));
             console.log(r.id);
             if (r.receipt_token)
                 process.stderr.write(`receipt token: ${r.receipt_token} (agentmbx receipts ${r.id} --token <token>)\n`);
@@ -1359,14 +1337,7 @@ async function run(argv) {
                 console.log(delegationNote(node.store.db, name, node.host) ?? "policy: none (ask): other agents' requests need your user's OK");
             });
         }
-        case "agents": {
-            // T699: the same liveness answer as mbx_agents and the send receipt, with its reason as a trailing column.
-            const states = agentDirectoryStates(node);
-            return node.agents().forEach((a) => {
-                const local = states.get(a.name);
-                return console.log(`${a.name}@${a.host}\t${a.host === node.host ? local?.state ?? "offline" : "remote"}\t${a.role ?? ""}\t${a.cli ?? ""}\t${a.last_seen ?? ""}\t${a.description ?? ""}\t${a.host === node.host ? local?.reason ?? "" : ""}`);
-            });
-        }
+        case "agents": return agentsLines(node).forEach((line) => console.log(line));
         case "fleet": {
             // T791: every device and agent of this owner, from the cloud's fleet view (contract 4). A view, never authority.
             const view = fleetRead((k) => node.store.get(k));
@@ -1405,11 +1376,7 @@ async function run(argv) {
                 // (never a shared directory name), not from a lease: a status read works even before a
                 // session has claimed one. Same rule as the statusline adapters: an explicit --session that
                 // does not resolve is unbound — never the provider pid's holder, which may be a sibling.
-                const sid = str("session") ?? null;
-                const resolved = sid
-                    ? resolveStatusIdentity(node, str("cli") ?? "", { sessionId: sid })
-                    : resolveStatusIdentity(node, str("cli") ?? "", { pid: process.ppid });
-                return console.log(JSON.stringify(hudStatus(node, { agent: resolved.name, state: resolved.state, resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to }), null, 2));
+                return console.log(JSON.stringify(statusHudJson(node, str("cli"), str("session")), null, 2));
             }
             const sid = str("session");
             if (sid) {

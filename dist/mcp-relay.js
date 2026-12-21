@@ -22,6 +22,7 @@ import { policyBrief } from "./policy.js";
 import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.js";
 import { logHookSkip } from "./hook-entry.js";
 import { claudeStopDecision } from "./stop-hook.js";
+import { startRpcHost } from "./daemon-rpc.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
@@ -199,6 +200,30 @@ export function peerUnder(sock, pid, t) {
         resolve(!!own && peers.some(x => x.n === `->${own}` && candidates.includes(x.p)));
     }));
 }
+/** T929: the one process at the other end of `sock`, from lsof's unix-socket peers (the same evidence as peerUnder, over every process,
+ *  since the caller names no pid). Unreadable, or a socket several processes share: null. */
+export function peerPid(sock) {
+    const fd = sock._handle?.fd;
+    if (typeof fd !== "number" || fd < 0)
+        return Promise.resolve(null);
+    return new Promise((resolve) => execFile(LSOF, ["-n", "-U", "-F", "pfdn"], { timeout: 3_000, maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
+        let p = 0, f = "", own = "";
+        const peers = [];
+        for (const line of String(out ?? "").split("\n")) {
+            const k = line[0], v = line.slice(1);
+            if (k === "p")
+                p = Number(v);
+            else if (k === "f")
+                f = v;
+            else if (k === "d" && p === process.pid && f === String(fd))
+                own = v;
+            else if (k === "n" && p !== process.pid)
+                peers.push({ p, n: v });
+        }
+        const pids = new Set(peers.filter(x => own && x.n === `->${own}`).map(x => x.p));
+        resolve(pids.size === 1 ? [...pids][0] : null);
+    }));
+}
 /** Listen for shims; returns the live sessions and a stop that ends them without telling the shims the sessions are over. */
 export function startMcpRelay(node, opts = {}) {
     const run = opts.run ?? runMcp;
@@ -206,6 +231,7 @@ export function startMcpRelay(node, opts = {}) {
     // A fresh table: a shim that just started is not in a cached one. An unreadable table never ends a session.
     const table = opts.table ?? (() => procTable(0));
     const peer = opts.peer ?? peerUnder;
+    const rpc = startRpcHost(node, peerPid);
     const alive = (pid, ppid, t = table()) => !t.size || t.get(pid)?.ppid === ppid;
     const home = node.home, dir = relaySessionDir(home), sessions = new Map();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -297,7 +323,14 @@ export function startMcpRelay(node, opts = {}) {
         c.on("data", (d) => {
             buf += d;
             if (buf.length > HEADER_MAX) {
-                c.destroy();
+                // T929: an RPC caller gets a structured refusal; nothing runs. Anything else is dropped as before.
+                if (buf.startsWith("MBXRPC1 ")) {
+                    c.removeAllListeners("data");
+                    c.resume();
+                    c.end(`${Buffer.from(JSON.stringify({ v: 1, id: null, ok: false, error: { code: "E_RPC_TOO_LARGE", message: `the request line is over ${HEADER_MAX} bytes`, outcome: "none" } })).toString("base64")}\n`);
+                }
+                else
+                    c.destroy();
                 return;
             }
             const nl = buf.indexOf("\n");
@@ -314,6 +347,10 @@ export function startMcpRelay(node, opts = {}) {
             }
             if (buf.startsWith("MBXSTOP1 ")) {
                 c.end(stopAnswer(node, buf.slice(0, nl)));
+                return;
+            }
+            if (buf.startsWith("MBXRPC1 ")) {
+                void rpc.answer(buf.slice(0, nl), c).then((line) => c.end(line));
                 return;
             }
             let h, t;
@@ -369,7 +406,7 @@ export function startMcpRelay(node, opts = {}) {
     return {
         sessions,
         /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
-        stop() { clearInterval(sweep); control.close(); for (const s of [...sessions.values()])
+        stop() { clearInterval(sweep); control.close(); rpc.stop(); for (const s of [...sessions.values()])
             end(s, false); },
     };
 }

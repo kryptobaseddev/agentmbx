@@ -66,6 +66,8 @@ export interface SendInput extends Selection {
     receiptToken?: boolean;
     /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
     newMailbox?: boolean;
+    /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929). */
+    busyDeadlineMs?: number;
     /** Lease-free fallback sender when the caller holds no lease (the CLI passes its --as / session-name resolver). Defaults to input.as. */
     fallbackSender?: () => string;
 }
