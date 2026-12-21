@@ -13,23 +13,34 @@ const run = promisify(execFile);
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
 type Endpoint = { addr: string; next: string; fp: string; dnsPort: number };
 
-async function host(t: TestContext, name: string) {
+async function host(t: TestContext, name: string, restore?: string) {
   const home = mkdtempSync(join(tmpdir(), "mbx-pair-cli-"));
-  const env = { HOME: home, MBX_HOME: join(home, "mail"), AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" };
+  const env = { HOME: home, MBX_HOME: join(home, "mail"), AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1",
+    MBX_IDENTITY_PASSPHRASE: "disposable pairing fixture only" };
+  // Import into an empty home before the first process can initialize a different host key.
+  if (restore) {
+    try {
+      const { stdout } = await run(process.execPath, [bin, "identity", "import", restore], { cwd: home, env, timeout: 20000 });
+      assert.ok(stdout.startsWith(`restored ${name} into `));
+    } catch (e) { rmSync(home, { recursive: true, force: true }); throw e; }
+  }
   const child = fork(join(import.meta.dirname, "fixtures/pair-host.ts"), [name], { cwd: home, env, execArgv: [] });
   const exited = new Promise<void>(resolve => {
     child.once("exit", () => resolve());
     child.once("error", () => resolve());
   });
   let daemon: ChildProcess | undefined;
+  async function stopFixture() {
+    if (child.connected) child.disconnect();
+    await exited;
+  }
   t.after(async () => {
     if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
       const stopped = once(daemon, "exit");
       daemon.kill();
       await stopped;
     }
-    if (child.connected) child.disconnect();
-    await exited;
+    await stopFixture();
     rmSync(home, { recursive: true, force: true });
   });
   const endpoint = await new Promise<Endpoint>((resolve, reject) => {
@@ -49,8 +60,7 @@ async function host(t: TestContext, name: string) {
   // Reuse the private host's home and loopback address, replacing the pairing
   // fixture with the actual daemon and its normal retry and receipt ticks.
   async function startDaemon(crashAfterReceive = false) {
-    if (child.connected) child.disconnect();
-    await exited;
+    await stopFixture();
     assert.match(endpoint.addr, /^127\.0\.0\.1:\d+$/);
     const d = fork(bin, ["daemon"], {
       cwd: home, silent: true,
@@ -64,8 +74,46 @@ async function host(t: TestContext, name: string) {
     await t.waitFor(() => assert.ok(log.includes(`listening on ${endpoint.addr}`)), { timeout: 15000 });
     return d;
   }
-  return { ...endpoint, startDaemon, mail: env.MBX_HOME, cli: (...args: string[]) => command(args), discover: (remote: Endpoint) => command(["discover"], remote.dnsPort) };
+  return { ...endpoint, stopFixture, startDaemon, mail: env.MBX_HOME, cli: (...args: string[]) => command(args), discover: (remote: Endpoint) => command(["discover"], remote.dnsPort) };
 }
+
+test("T856: an existing peer accepts a replacement host restored by CLI without re-pairing", async t => {
+  const old = await host(t, "alpha"), peer = await host(t, "beta");
+  const token = (await old.cli("pair")).split("\n").find(l => l.trim().startsWith(`agentmbx join ${old.addr} `))?.trim().split(" ").at(-1);
+  assert.ok(token);
+  await peer.cli("join", old.addr, token);
+  const bundle = join(old.mail, "transfer.json");
+  await old.cli("identity", "export", bundle);
+  await old.stopFixture();
+
+  const replacement = await host(t, "alpha", bundle);
+  assert.notEqual(replacement.mail, old.mail);
+  assert.equal(replacement.fp, old.fp);
+  assert.equal(await replacement.cli("peers"), `beta\tapproved\t${peer.addr}\tkey ${peer.fp}\towner -`);
+  // A port can be reused after shutdown. Authenticate a different endpoint with the original pin.
+  const moved = replacement.addr === old.addr ? replacement.next : replacement.addr;
+  assert.match(await peer.cli("peers", "addr", "alpha", moved), /key verified/);
+  assert.equal(await peer.cli("peers"), `alpha\tapproved\t${moved}\tkey ${old.fp}\towner -`);
+  if (moved !== replacement.addr) await peer.cli("peers", "addr", "alpha", replacement.addr);
+
+  await peer.startDaemon();
+  await replacement.startDaemon();
+  const reader = new MbxNode(peer.mail);
+  try {
+    reader.registerAgent("worker");
+    const { id, receipt_token } = JSON.parse(await replacement.cli("send", "--as", "lead", "--to", "worker@beta",
+      "--kind", "status", "--subject", "restored", "-m", "continue the review", "--json"));
+    assert.ok(id && receipt_token);
+    await t.waitFor(() => assert.ok(reader.message(id)), { timeout: 15000 });
+    const rows = reader.inbox("worker").filter(row => row.id === id);
+    assert.deepEqual(rows.map(r => [r.from_addr, r.body, r.trust]), [["lead@alpha", "continue the review", "verified"]]);
+    reader.ack(id, "worker", null, "review resumed");
+    const receipt = JSON.parse(await replacement.cli("receipts", id, "--token", receipt_token, "--wait", "acked", "--wait-ms", "15000", "--json"));
+    assert.equal(receipt.id, id);
+    const [r] = receipt.recipients;
+    assert.deepEqual([r.address, r.state, r.attestation?.verified, r.attestation?.signer], ["worker@beta", "acked", true, "host:beta"]);
+  } finally { reader.close(); }
+});
 
 test("T850: a direct CLI send survives a receiver crash before the response and settles once", async t => {
   const a = await host(t, "alpha"), b = await host(t, "beta");

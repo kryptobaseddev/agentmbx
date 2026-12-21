@@ -189,6 +189,7 @@
    "review": "source-reviewed",
    "reason": "cli.ts:684 -> identityBackup export (cli.ts:1467-1478): passphrase-sealed host keys/config/peers for machine replacement.",
    "tests": [
+    "pair-cli.test.ts",
     "retention.test.ts"
    ]
   },
@@ -203,8 +204,9 @@
   "cli:identity import": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:684 -> identityBackup import (cli.ts:1480-1484) restores the bundle, backing up an existing identity with --force.",
+   "reason": "identityBackup imports sealed host keys and paired peers. The original peer verifies the replacement address against its existing pin and accepts a verified message without pairing again.",
    "tests": [
+    "pair-cli.test.ts",
     "retention.test.ts"
    ]
   },
@@ -2263,6 +2265,7 @@
    "reason": "Passphrase-sealed host identity export/import for machine replacement; imported by cli.ts.",
    "tests": [
     "key-rotation.test.ts",
+    "pair-cli.test.ts",
     "retention.test.ts"
    ]
   },
@@ -4105,10 +4108,6 @@
   {
    "id": "host-rotate-cli",
    "detail": "host rotate claims peers accept the rotation without re-pairing. Tested only as functions (key-rotation.test.ts); the command and its announce output are not."
-  },
-  {
-   "id": "identity-import-replacement-machine",
-   "detail": "identity import claims paired peers accept the restored host. retention.test.ts only round-trips export/import in one home; no peer is shown accepting the restored key."
   },
   {
    "id": "relay-lease-cli",
