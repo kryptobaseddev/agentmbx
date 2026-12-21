@@ -243,7 +243,14 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     });
   };
   /** One connection's caller proof (T935): the peer pid and its birth, bound together on this thread, shared by its requests, and
-   *  dropped on close or when a request finds the pid gone or reborn. `wanted` is the prefetch hint from the last request. */
+   *  dropped on close or when a request finds the pid gone or reborn. `wanted` is the prefetch hint from the last request.
+   *
+   *  Threat model. A proven connection carries the authority of the process lsof found holding it (pid and birth), and nothing
+   *  more. If that process passes or leaves its fd to another process, the other one acts with the proven process's authority:
+   *  that is delegation, no stronger than the proven process proxying the other's requests itself, which it can always do, so it
+   *  is not checked again per request. What must never happen is acting as a DIFFERENT identity: every request re-reads the
+   *  bound pid fresh, and once the proven process has exited (gone, a zombie, or the pid reused at another birth) the request is
+   *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth. */
   type Proof = { pid: number; start: string };
   type Conn = { proof: Promise<Proof | null> | null; wanted: number[] };
   const newConn = (): Conn => ({ proof: null, wanted: [] });
@@ -273,7 +280,6 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       if (CALLER_VERBS.has(req.verb)) {
         // Every wait before dispatch spends the request's own budget: a lookup still running at the deadline answers E_DEADLINE
         // with outcome none, and a lookup that finishes later never dispatches.
-        const fresh = !conn.proof;
         if (!conn.proof) {
           // One proof per connection, shared by its requests. A failed proof is never bound: the next request proves again.
           const l: Promise<Proof | null> = conn.proof = prove(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
@@ -283,15 +289,6 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         const p = await within(bound, deadlineAt);
         if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS) return tooLate(req);
         if (!p) return answer(failure(req.id, "E_RPC_PEER", "the calling process could not be read from the socket's peer credentials; nothing ran", "none", "use the agentmbx CLI"));
-        // A mutating verb checks again that the socket has one holder, the bound pid: an fd passed on since the proof is refused.
-        if (!fresh && WRITE_VERBS.has(req.verb)) {
-          const again = await within(peerPid(sock, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now())).catch(() => null), deadlineAt);
-          if (again === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS) return tooLate(req);
-          if (again !== p.pid) {
-            if (conn.proof === bound) conn.proof = null;
-            return answer(failure(req.id, "E_RPC_PEER", "the socket is no longer held by the process this connection was proven for; nothing ran", "none", "retry on a new connection"));
-          }
-        }
         pid = p.pid;
         peer = { start: p.start, wanted: conn.wanted };
         const r = await run(req, pid, deadlineAt, peer).catch((e: Error) => failure(req.id, "E_RPC_WORKER", e.message, "none"));

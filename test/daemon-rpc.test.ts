@@ -377,20 +377,28 @@ test("review 1: the peer pid binds with its birth when lsof answers, even when t
   assert.equal(f.lookups, before + 2, "a refused birth left nothing bound");
 });
 
-test("review 2: every mutating verb checks again that the bound pid alone holds the socket", async (t) => {
-  const { node, f, open } = await rpcFixture(t);
+test("review 2: a proven connection whose peer exited is refused on its next request, even after the pid is reused", async (t) => {
+  const { node, f, open, saved } = await rpcFixture(t);
+  const real = (await birthOf(process.pid)).start, savedPs = procSeams.ps;
+  t.after(() => { procSeams.ps = savedPs; });
+  let row = psRow(real);
+  // The injected process view: what a fresh read of the bound pid shows now.
+  procReadSeams.psAsync = async (args, ms) => args.includes(String(process.pid)) && args.includes("-p") ? row : saved(args, ms);
+  procSeams.ps = (args, o) => args.includes(String(process.pid)) && args.includes("-p") ? row : savedPs(args, o);
   const a = open(), send = { as: "solo", to: "peer", subject: "s", body: "x" };
-  a.send(1); a.send(2);
-  await a.answer(1); await a.answer(2);
-  assert.equal(f.lookups, 1, "read-only verbs keep the connection's check");
-  a.send(3, "send", { ...send, idempotency_key: "r2-a" });
-  assert.equal((await a.answer(3)).ok, true);
-  assert.equal(f.lookups, 2, "send looked again");
-  f.lookup = async () => null; // the fd is now shared with another process
-  a.send(4, "send", { ...send, idempotency_key: "r2-b" });
-  const r = await a.answer(4);
+  a.send(1, "send", { ...send, idempotency_key: "r2-a" });
+  assert.equal((await a.answer(1)).ok, true);
+  // The proven process exits (fd passed on first); its pid is reused by another process, born later.
+  row = `${process.pid} 1 S Mon Dec 21 09:00:00 2026\n`;
+  f.lookup = async () => null; // lsof no longer finds the proven process
+  a.send(2, "send", { ...send, idempotency_key: "r2-b" });
+  const r = await a.answer(2);
   assert.deepEqual([r.ok, r.error?.code, r.error?.outcome], [false, "E_RPC_PEER", "none"]);
-  assert.equal(node.store.get("idem:solo:r2-b"), undefined, "nothing was sent");
+  // A zombie (exited, not yet reaped) is refused the same way, and nothing was ever sent as the new process.
+  row = `${process.pid} 1 Z ${real.slice("ps-utc:".length)}\n`;
+  a.send(3, "status");
+  assert.deepEqual([(await a.answer(3)).error?.code], ["E_RPC_PEER"]);
+  assert.equal(node.store.get("idem:solo:r2-b"), undefined);
 });
 
 test("review 3: a request whose deadline passed during its process read is never dispatched", async (t) => {
