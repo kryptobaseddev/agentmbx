@@ -31,7 +31,7 @@ import { setSessionPresence } from "./presence.js";
 import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { messageReceipts, receiptsText } from "./receipt-query.js";
-import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
+import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, OWN_DELIVERY_LIMIT, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
 import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.js";
 import { isLead } from "./lead-record.js";
 import { leadStateBrief } from "./lead-seat.js";
@@ -2533,12 +2533,12 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_delivery", {
         title: "Your own outgoing delivery",
-        description: "This identity's own outgoing delivery, bounded to 100 messages. Each row is one of accepted, queued, delivered, notified, read, or acked. A queued paired-host row includes a failure class, never the raw error. drafts is null (there is no draft store) and task_completion is not-reported: an ack is not a finished task. guidance is empty when this session's connector report is current; otherwise it says to reconnect and leaves ownership where it is. No other mailbox is included. Next: mbx_sent for the message page.",
-        inputSchema: {},
+        description: "Your most recent sends, oldest first within the window. Limit defaults to 100 messages. Use limit 1 for the latest send and all its recipients. States include accepted, queued, delivered, notified, read and acked. Queued failures show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Next: mbx_sent for older history when truncated.",
+        inputSchema: { limit: z.number().int().min(1).max(OWN_DELIVERY_LIMIT).optional() },
         annotations: { readOnlyHint: true },
-    }, () => {
+    }, ({ limit }) => {
         const { agent } = current();
-        const view = { ...ownDelivery(node, agent), guidance: connectorGuidance(node.store, agent) };
+        const view = { ...ownDelivery(node, agent, Date.now(), limit), guidance: connectorGuidance(node.store, agent) };
         return text(JSON.stringify(view), view);
     });
     server.registerTool("mbx_sent", {

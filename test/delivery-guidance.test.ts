@@ -34,6 +34,32 @@ async function world(t: { after: (fn: () => Promise<void>) => void }) {
 
 const parsed = (r: { content: { text: string }[] }) => JSON.parse(r.content[0].text) as OwnDelivery & { guidance: string[] };
 
+test("T940: delivery follows recent sends without losing recipients or access to earlier history", async (t) => {
+  const { n, session } = await world(t);
+  const boss = await session("boss");
+  n.registerAgent("reader");
+  n.registerAgent("reviewer");
+  const send = (to: string[]) => n.send({ from: "boss", to, subject: "check", body: "private" }).envelope.id;
+  const ids = Array.from({ length: 100 }, () => send(["reader"]));
+  const full = parsed(await boss("mbx_delivery"));
+  assert.equal(full.truncated, false);
+  assert.deepEqual(full.items.map(i => i.id), ids);
+
+  const last = send(["reader", "reviewer"]);
+  n.send({ from: "reader", to: ["boss"], subject: "reply", body: "private" });
+  const recent = parsed(await boss("mbx_delivery"));
+  assert.equal(recent.truncated, true);
+  assert.deepEqual(recent.items.map(i => i.id), [...ids.slice(1), last, last]);
+  const one = parsed(await boss("mbx_delivery", { limit: 1 }));
+  assert.equal(one.truncated, true);
+  assert.deepEqual(one.items.map(i => i.id), [last, last]);
+  assert.deepEqual(one.items.map(i => i.peer).sort(), ["reader@alpha", "reviewer@alpha"]);
+  for (const limit of [0, 1.5, 101]) assert.equal((await boss("mbx_delivery", { limit })).isError, true);
+
+  const history = await boss("mbx_sent", { limit: 1 });
+  assert.ok(history.content[0].text.startsWith(ids[0]));
+});
+
 test("T163: own delivery, a class instead of the raw error, and reconnect guidance that leaves the lease", async (t) => {
   const { n, session } = await world(t);
   const boss = await session("boss");

@@ -1312,7 +1312,7 @@
   "mcp-tool:mbx_delivery": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Second view of the same sender receipt rows as mbx_sent (ownDelivery over deliveryReceipts, src/mcp.ts:2056; receipt-push.ts header says mbx_receipts/mbx_sent/agentmbx receipts poll the same rows); its own description says 'Next: mbx_sent'. Fold the bounded state summary and connector guidance into mbx_sent's page.",
+   "reason": "Shares sender receipts with mbx_sent. Preserve the latest-message window, recipient fan-out and connector guidance when consolidating it with paged history. T940 exercises the window after more than 100 sends.",
    "tests": [
     "delivery-guidance.test.ts"
    ]
