@@ -295,8 +295,11 @@
   "cli:lead context": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1650-1669 leadContext + cleoResume (T597 new-lead rebuild), read-only. No CLI test.",
-   "tests": []
+   "reason": "Reads the seat through withCliIdentity and the passive CLEO board outside the store transaction. T854 covers a live MCP session, --no-cleo, the exact offline argv and the legacy summary fallback.",
+   "tests": [
+    "owner.test.ts",
+    "lead-controls.test.ts"
+   ]
   },
   "cli:lead control": {
    "verdict": "keep",
@@ -309,8 +312,10 @@
   "cli:lead grant": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1754-1764 makeLeadGrants on the active owner-signed v1 lead record, owner-signed. No CLI test (lead-grants.test.ts works on records directly).",
-   "tests": []
+   "reason": "The owner signs a grant bound to the current project lead. T854 checks the default outward-reversible class, scope and revocation with a live lead.",
+   "tests": [
+    "owner.test.ts"
+   ]
   },
   "cli:lead inbox": {
    "verdict": "keep",
@@ -341,14 +346,18 @@
   "cli:lead revoke": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1765-1771 makeLeadRevocation + owner signature + revokeLead. No CLI test.",
-   "tests": []
+   "reason": "The owner signs a revocation for the active record. T854 checks both cancellation and removal of the live grant.",
+   "tests": [
+    "owner.test.ts"
+   ]
   },
   "cli:lead set": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1736-1753 makeLead (+ optional makeLeadGrants), owner-signed, storeLead. No CLI test runs it.",
-   "tests": []
+   "reason": "The owner signs a new lead record and, optionally, grants. T854 exercises both forms through the CLI and verifies the effective record.",
+   "tests": [
+    "owner.test.ts"
+   ]
   },
   "cli:lead show": {
    "verdict": "keep",
@@ -4080,10 +4089,6 @@
   {
    "id": "owner-device-cert-push",
    "detail": "owner add-device and revoke-device claim that the certificate is pushed to peers and that the peer then takes your policies. Neither CLI path is tested; wake-policy.test.ts only issues makeDevice records locally."
-  },
-  {
-   "id": "lead-set-grant-revoke-cli",
-   "detail": "lead set, lead grant, lead revoke and lead context have no CLI test. That includes the owner-signature flow and the outward-reversible grants that help says members get."
   },
   {
    "id": "host-rotate-cli",

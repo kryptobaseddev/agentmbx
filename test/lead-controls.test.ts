@@ -394,7 +394,7 @@ test("T597 AC3: a new lead's context follows the ADR-100 2.7 order, bounded, met
   assert.deepEqual({ ...again, generated_at: null }, { ...ctx, generated_at: null });
 });
 
-test("T597 AC3: cleo resume is bounded and optional: missing, slow or failing cleo returns the command, never an error", (t) => {
+test("T597 AC3: the passive board is bounded and optional: missing, slow or failing cleo returns the command", (t) => {
   const w = world(t);
   assert.equal(cleoResume(w.project, null).status, "not-run");
   assert.deepEqual([cleoResume(w.project, () => ({ status: "missing" })).status, cleoResume(w.project, () => ({ status: "timeout" })).status, cleoResume(w.project, () => ({ status: "error", error: "x" })).status], ["missing", "timeout", "error"]);
@@ -404,7 +404,7 @@ test("T597 AC3: cleo resume is bounded and optional: missing, slow or failing cl
   let seen: string[] = [];
   const ok = cleoResume(w.project, (args, o) => { seen = args; assert.equal(o.cwd, w.project); return { status: "ok", stdout: JSON.stringify({ success: true, data: { summary: { open: 30 }, tasks: { items } } }) }; });
   assert.equal(ok.status, "ok");
-  assert.deepEqual(seen, ["resume", "--no-prs", "--limit", "10"], "offline and bounded");
+  assert.deepEqual(seen, ["session", "board", "--no-prs", "--no-mbx", "--no-git-page", "--limit", "10"], "offline, passive and bounded");
   assert.equal(ok.tasks!.length, 10);
   assert.equal(ok.tasks![0]!.claimed_by, "boss");
   assert.ok(ok.tasks!.every((x) => x.title.length <= 160));
@@ -412,4 +412,28 @@ test("T597 AC3: cleo resume is bounded and optional: missing, slow or failing cl
   const path = process.env.PATH;
   process.env.PATH = join(w.project, "no-such-bin");
   try { assert.equal(cleoResume(w.project, runCleo).status, "missing"); } finally { process.env.PATH = path; }
+});
+
+test("T854: only an unsupported board command falls back to a bounded, passive briefing", (t) => {
+  const w = world(t), calls: string[][] = [];
+  const roots = Array.from({ length: 15 }, (_, i) => ({ task: { id: "T" + i, title: "r".repeat(200), stateClass: "paused", claim: { agentId: "boss" } } }));
+  const content = JSON.stringify({ projectAnchors: { roots }, totals: { all: 9000 }, open: { paused: 5 }, next: "cleo resume" });
+  const result = cleoResume(w.project, (args, o) => {
+    calls.push(args);
+    assert.ok(o.timeoutMs > 0 && o.timeoutMs <= 1000);
+    if (calls.length === 1) return { status: "error", error: "E_UNKNOWN_COMMAND" };
+    return { status: "ok", stdout: JSON.stringify({ success: true, data: { section: "resume", content, truncated: false } }) };
+  }, 1000);
+  assert.deepEqual(calls.map(a => a.join(" ")), ["session board --no-prs --no-mbx --no-git-page --limit 10", "briefing inject --section resume --full"]);
+  assert.equal(result.status, "ok");
+  assert.match(result.note, /root/i);
+  assert.deepEqual(result.summary, { totals: { all: 9000 }, open: { paused: 5 } });
+  assert.equal(result.tasks?.length, 10);
+  assert.equal(result.tasks![0]!.claimed_by, "boss");
+  assert.equal(result.tasks![0]!.title.length, 160);
+  for (const status of ["missing", "error", "timeout"] as const) {
+    let n = 0;
+    assert.equal(cleoResume(w.project, () => { n++; return { status }; }).status, status);
+    assert.equal(n, 1);
+  }
 });
