@@ -6,13 +6,14 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { commitCatchup, initCatchup, missedCount, readCatchup } from "../src/catchup.ts";
+import { assertCatchupFresh, commitCatchup, initCatchup, missedCount, readCatchup, restartCatchup, RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "../src/catchup.ts";
+import { RESYNC_HORIZON_MS as ROOT_HORIZON_MS } from "../src/core.ts";
 import { generateKeyPair } from "../src/crypto.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { MbxNode } from "../src/node.ts";
 import { SqliteRelayStore } from "../src/relay-store.ts";
 import { relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle } from "../src/relay-v2.ts";
-import { DEDUP_GRACE_DAYS, RelayCore, startRelayServer } from "../src/relay.ts";
+import { DEDUP_GRACE_DAYS, DEFAULT_QUOTA, RelayCore, startRelayServer } from "../src/relay.ts";
 import { encodeReplayFrame, parseReplayFrame, replayMaximum, type ReplayPage } from "../src/replay.ts";
 
 function claim(node: MbxNode, name: string) {
@@ -172,7 +173,7 @@ test("T928: a lost accept, offline reader and host restarts preserve one copy pe
   const tombstone = lookup();
   assert.ok(tombstone);
   const days = core.quota.retentionDays + DEDUP_GRACE_DAYS;
-  assert.equal(days, 21);
+  assert.equal(days, RESYNC_HORIZON_DAYS, "the shared resync horizon is the relay's dedup horizon");
   const boundary = Date.parse(tombstone.accepted_at) + days * 86_400_000;
   core.sweep(boundary);
   assert.deepEqual(lookup(), tombstone);
@@ -212,4 +213,53 @@ test("T928: a durable checkpoint fetches just the new suffix at several backlog 
     assert.ok(bytes(delta) < bytes(all));
     console.log("T928 suffix", JSON.stringify({ prior, fullBytes: bytes(all), deltaBytes: bytes(delta), fullMs, deltaMs }));
   }
+});
+
+// T943: the consumer side of the shared horizon. Fake clock: every call takes an explicit `now`.
+test("T943: a checkpoint away at or beyond the shared horizon answers RESYNC_REQUIRED, and restart now recovers without skipping silently or re-delivering", t => {
+  assert.equal(RESYNC_HORIZON_DAYS, DEFAULT_QUOTA.retentionDays + DEDUP_GRACE_DAYS);
+  assert.equal(RESYNC_HORIZON_MS, RESYNC_HORIZON_DAYS * 86_400_000);
+  assert.equal(ROOT_HORIZON_MS, RESYNC_HORIZON_MS, "cleo sync imports the same value from the package root");
+  const home = mkdtempSync(join(tmpdir(), "mbx-resync-"));
+  const n = new MbxNode(home, { host: "edge" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }); });
+  const token = claim(n, "reader");
+  const t0 = Date.parse("2026-01-01T00:00:00Z");
+  initCatchup(n.store, "reader", null, "fixture", t0);
+  const send = (subject: string) => n.send({ from: "writer", to: ["reader"], subject, body: "b" }).envelope.id;
+  const captured = send("captured");
+  commitCatchup(n.store, "reader", resume(n, "reader", token, 200).next_cursor, "fixture", t0);
+  n.ack(captured, "reader");
+  const open = send("open"), handled = send("handled");
+  n.ack(handled, "reader");
+  const checkpoint = readCatchup(n.store, "reader")!;
+  assert.equal(checkpoint.updated_at, t0);
+
+  // One millisecond inside the horizon: pages and commits as before.
+  assertCatchupFresh(n.store, "reader", checkpoint, t0 + RESYNC_HORIZON_MS - 1);
+  const page = resume(n, "reader", token, 200);
+  assert.deepEqual(ids(page), [open, handled]);
+
+  // At the horizon: a typed refusal for fetch and commit; nothing moves.
+  const refusal = { code: "RESYNC_REQUIRED", resync_required: { reason: "away_past_horizon", away_ms: RESYNC_HORIZON_MS, horizon_ms: RESYNC_HORIZON_MS,
+    last_captured_at: new Date(t0).toISOString(), position: checkpoint.position, missed: 2 } };
+  assert.throws(() => assertCatchupFresh(n.store, "reader", checkpoint, t0 + RESYNC_HORIZON_MS), refusal);
+  assert.throws(() => commitCatchup(n.store, "reader", page.next_cursor, "fixture", t0 + RESYNC_HORIZON_MS), refusal);
+  assert.deepEqual(readCatchup(n.store, "reader"), checkpoint, "a refused commit never advances");
+  assert.throws(() => assertCatchupFresh(n.store, "reader", checkpoint, t0 + 40 * 86_400_000), { code: "RESYNC_REQUIRED" });
+
+  // Recovery: an explicit restart reports what it passes over and the open mail, then a fresh cursor at the end.
+  const later = t0 + RESYNC_HORIZON_MS;
+  const restarted = restartCatchup(n.store, "reader", "now", "fixture", later);
+  assert.deepEqual(restarted.skipped, { visible: 2, pruned: 0 }, "the passed-over positions are counted, never silent");
+  assert.deepEqual(restarted.open, { total: 1, ids: [open] }, "the open mail is the reconcile snapshot");
+  assert.equal(restarted.position, replayMaximum(n.store, "reader"));
+  assert.equal(restarted.updated_at, later);
+  const audit = n.store.db.prepare("SELECT detail FROM audit WHERE event='catchup.restart' ORDER BY rowid DESC LIMIT 1").get() as { detail: string };
+  assert.match(audit.detail, /"skipped":\{"visible":2,"pruned":0\}/);
+  assertCatchupFresh(n.store, "reader", readCatchup(n.store, "reader")!, later);
+  assert.deepEqual(ids(resume(n, "reader", token, 200)), [], "nothing captured or passed over comes back as new");
+  const next = send("after resync");
+  assert.deepEqual(ids(resume(n, "reader", token, 200)), [next]);
+  assert.deepEqual(n.inbox("reader").map(m => m.id), [open, next], "a restart acks nothing");
 });

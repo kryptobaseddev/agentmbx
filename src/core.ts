@@ -26,6 +26,8 @@ import { nexusStatus as nexusStatusImpl, removeNexusLink, writeNexusLink } from 
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
+// T943: the offline retry horizon shared with cleo sync (one value; a return at or beyond it must resync).
+export { RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "./catchup.ts";
 // task/v1 task-coordination helpers (pure; also exported from agentmbx/relay).
 export * from "./task-coord.ts";
 

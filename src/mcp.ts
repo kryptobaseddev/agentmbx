@@ -44,7 +44,7 @@ import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracke
 import { updateAvailable } from "./update.ts";
 import { installKind, version } from "./version.ts";
 import { connectorKey } from "./diagnostics.ts";
-import { catchupHint, catchupUnchanged, commitCatchup, commitProjectCatchup, ensureCatchup, ensureProjectCatchup, missedCount, moveCatchup, readCatchup, readProjectCatchup, restartCatchup, restartProjectCatchup, CATCHUP_FILTER } from "./catchup.ts";
+import { assertCatchupFresh, catchupHint, catchupUnchanged, commitCatchup, commitProjectCatchup, ensureCatchup, ensureProjectCatchup, missedCount, moveCatchup, readCatchup, readProjectCatchup, restartCatchup, restartProjectCatchup, CATCHUP_FILTER } from "./catchup.ts";
 import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffContext, handoffPointer, openThreadCount, moveHandoff, presentHandoff, readHandoff, saveHandoff, validateHandoff } from "./handoff.ts";
 import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type ReplayPage } from "./replay.ts";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
@@ -482,9 +482,10 @@ export function reservedNewName(name: string, cwd: string): boolean {
 const text = (s: string, structured?: Record<string, unknown>) => ({ content: [{ type: "text" as const, text: s }], ...(structured ? { structuredContent: structured } : {}) });
 /** A refused history page: no messages and no cursor. Lease errors stay thrown. */
 const historyError = (e: unknown) => {
-  const error = e as Error & { code?: string };
-  if (error.code !== "NOT_FOUND" && !error.code?.startsWith("CURSOR_")) return null;
-  return { ...text(JSON.stringify({ error: { code: error.code, message: error.message } })), isError: true as const };
+  const error = e as Error & { code?: string; resync_required?: object };
+  if (error.code !== "NOT_FOUND" && error.code !== "RESYNC_REQUIRED" && !error.code?.startsWith("CURSOR_")) return null;
+  // T943: RESYNC_REQUIRED carries its typed detail (away_ms, horizon_ms, position, missed) beside the message.
+  return { ...text(JSON.stringify({ error: { code: error.code, message: error.message, ...(error.resync_required ? { resync_required: error.resync_required } : {}) } })), isError: true as const };
 };
 
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
@@ -1824,7 +1825,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_catchup", {
     title: "Catch up on what this identity missed",
-    description: "Bounded history replay of this mailbox from its stored checkpoint (or a cursor), independent of ack. Fetching never advances the checkpoint: after durably capturing a page, pass its next_cursor as `commit` (monotonic; repeats are no-ops). Catch-up never acks, marks read or grants authority. restart after a store restore: \"all\" from the beginning, \"now\" to the current end. project_mailbox (name, alias or slot) catches up a project mailbox you lead, with its own checkpoint. Next: mbx_inbox for what needs handling.",
+    description: "Bounded history replay of this mailbox from its stored checkpoint (or a cursor), independent of ack. Fetching never advances the checkpoint: after durably capturing a page, pass its next_cursor as `commit` (monotonic; repeats are no-ops). Catch-up never acks, marks read or grants authority. restart after a store restore: \"all\" from the beginning, \"now\" to the current end; a restart reports what it passes over (skipped) and the open mail (open). A checkpoint last advanced 21 days or more ago answers RESYNC_REQUIRED: recover with restart \"now\". project_mailbox (name, alias or slot) catches up a project mailbox you lead, with its own checkpoint. Next: mbx_inbox for what needs handling.",
     inputSchema: { cursor: z.string().regex(/^[A-Za-z0-9_-]+$/).max(2048).optional().describe("page cursor from a previous mbx_catchup or mbx_replay page of this mailbox"),
       limit: z.number().int().min(1).max(200).optional(), max_bytes: z.number().int().min(2048).max(262144).optional(),
       commit: z.string().max(2048).optional().describe("next_cursor of a page you have durably captured; advances the checkpoint"),
@@ -1857,6 +1858,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
             const box = projectSlotFor(state.agent, project_mailbox);
             return ensureProjectCatchup(node.store, box.slot, state.sessionId);
           }));
+        assertCatchupFresh(node.store, slot, record);
         const from = cursor ?? encodeReplayFrame({ v: 1, epoch: record.epoch, mailbox: slot, filter: CATCHUP_FILTER, position: record.position, end: replayMaximum(node.store, slot) });
         const held = leases.withHeldRead(state.agent, state.leaseToken!, () => {
           const box = projectSlotFor(state.agent, project_mailbox);
@@ -1879,16 +1881,24 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         () => ({ restarted: restart, ...restartCatchup(node.store, state.agent, restart, state.sessionId) })));
       return text(JSON.stringify(out, null, 2), out);
     }
+    // T943: only RESYNC_REQUIRED becomes a typed refusal here; other errors keep their existing path.
+    const resync = <T>(f: () => T): T | NonNullable<ReturnType<typeof historyError>> => {
+      try { return f(); } catch (e) { if ((e as { code?: string }).code === "RESYNC_REQUIRED") return historyError(e)!; throw e; }
+    };
     if (commit !== undefined) {
-      const out = prepareState(state, undefined, () => leases.withHeld(state.agent, state.leaseToken!, () =>
-        ({ ...commitCatchup(node.store, state.agent, commit, state.sessionId), missed: missedCount(node.store, state.agent).missed })));
-      return text(JSON.stringify(out, null, 2), out);
+      return resync(() => {
+        const out = prepareState(state, undefined, () => leases.withHeld(state.agent, state.leaseToken!, () =>
+          ({ ...commitCatchup(node.store, state.agent, commit, state.sessionId), missed: missedCount(node.store, state.agent).missed })));
+        return text(JSON.stringify(out, null, 2), out);
+      });
     }
     const record = readCatchup(node.store, state.agent)
       ?? prepareState(state, undefined, () => leases.withHeld(state.agent, state.leaseToken!, () => {
         const lease = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(state.agent) as IdentityLease | undefined;
         return ensureCatchup(node.store, state.agent, lease ?? null, state.sessionId);
       }));
+    const stale = resync(() => assertCatchupFresh(node.store, state.agent, record));
+    if (stale) return stale;
     const from = cursor ?? encodeReplayFrame({ v: 1, epoch: record.epoch, mailbox: state.agent, filter: CATCHUP_FILTER, position: record.position, end: replayMaximum(node.store, state.agent) });
     const page = discloseHistory(node.replay(state.agent, state.leaseToken!, { cursor: from, limit, maxBytes }));
     const missed = missedCount(node.store, state.agent);
