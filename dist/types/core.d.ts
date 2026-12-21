@@ -66,7 +66,8 @@ export interface SendInput extends Selection {
     receiptToken?: boolean;
     /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
     newMailbox?: boolean;
-    /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929). */
+    /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
+     *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
     busyDeadlineMs?: number;
     /** Lease-free fallback sender when the caller holds no lease (the CLI passes its --as / session-name resolver). Defaults to input.as. */
     fallbackSender?: () => string;

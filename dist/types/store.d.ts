@@ -55,6 +55,9 @@ export interface BusyRetryOptions {
     maxDelayMs?: number;
     /** When given, each attempt's SQLite busy_timeout is cut to the time left, so the deadline also bounds SQLite's own wait. */
     store?: Store;
+    /** T938: the most one attempt's SQLite busy_timeout may be. SQLite counts its busy wait by the sleeps it asked for, not by the
+     *  clock, so on a loaded host one long wait runs well past its timeout; short attempts keep a tight deadline on the clock. */
+    sliceMs?: number;
     now?: () => number;
     sleep?: (ms: number) => void;
     random?: () => number;

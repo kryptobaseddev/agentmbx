@@ -104,6 +104,8 @@ catch (e) {
 } }
 /** Same shape and code as the CLI's own usage errors (exit 2). */
 const usage = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
+/** T938: one SQLite busy wait under a caller's deadline (see SendInput.busyDeadlineMs). */
+const BUSY_SLICE_MS = 50;
 const splitTo = (to) => (Array.isArray(to) ? to : [to]).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
 /**
  * The send path the CLI uses (TBD-SEND): lease, taint, idempotency, receipt token and busy retry, with the lease-free
@@ -229,7 +231,8 @@ function sendMessageImpl(node, input) {
             }
         }
     };
-    const outcome = withBusyRetry(attempt, { store: node.store, deadlineMs: input.busyDeadlineMs });
+    const outcome = withBusyRetry(attempt, { store: node.store, deadlineMs: input.busyDeadlineMs,
+        ...(input.busyDeadlineMs === undefined ? {} : { sliceMs: BUSY_SLICE_MS, maxDelayMs: BUSY_SLICE_MS }) });
     if ("duplicate" in outcome) {
         const id = outcome.duplicate;
         const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id);
