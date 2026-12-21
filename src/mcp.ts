@@ -50,7 +50,7 @@ import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
-import { recordMcpGeneration, startMcpLifecycle } from "./mcp-lifecycle.ts";
+import { recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
 import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.ts";
 import { CONTEXT_ORDER } from "./lead-context.ts";
@@ -449,6 +449,16 @@ export function socketPush(text: string, env: NodeJS.ProcessEnv = process.env): 
       if (token) s.write(JSON.stringify({ type: "auth", token }) + "\n");
       s.end(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n", () => done());
     });
+  });
+}
+
+/** T937: wake a relayed Claude session through its shim, which posts the notice itself (a count only, never text). */
+export function shimWake(path: string, count: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const s = createConnection(path), done = (e?: Error) => { s.destroy(); if (e) reject(e); else resolve(); };
+    s.setTimeout(3_000, () => done(new Error("session shim timed out")));
+    s.on("error", (e) => done(e));
+    s.on("connect", () => s.end(`${Math.max(1, Math.min(9999, Math.trunc(count)))}\n`, () => done()));
   });
 }
 
@@ -2342,6 +2352,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // Push into this Claude session ourselves: the channel (started with --dangerously-load-development-channels server:mbx)
   // or, with no flag at all, the session inbox socket (T202). Either way the daemon defers to this process.
   if (env.channel || env.socket) {
+    const deferred = new Set<string>(); // T937: messages whose shim wake was deferred, audited once
     timers.push(setInterval(async () => {
       try {
         if (!bound(base) || base.coUse) return; // the holder pushes its own session's wakes (T439)
@@ -2380,9 +2391,22 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
                 content: wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked,
                 meta: { count: String(wanted.length), agent, mailbox: box ? subject : mailbox, ...(box ? { project: projectLabel(box) } : {}) },
               } });
+              // T937: Claude holds a post from the daemon's pid, so a relayed session's own shim posts it.
+              else if (p.relay) await shimWake(relayWakePath(node.home, p.pid), wanted.length);
               else await socketPush(wakeText(subject, wanted, box ? projectLabel(box) : undefined, { owner: ownerMarker(node) }) + linked, p.env);
-              node.store.audit("wake.attempt", { agent: subject, session: `claude:${env.sessionId}`, outcome: "admitted", receipt: "transport", via: env.channel ? "claude channel" : "session socket" });
-            } catch (e) { reservation?.release?.(); throw e; }
+              node.store.audit("wake.attempt", { agent: subject, session: `claude:${env.sessionId}`, outcome: "admitted", receipt: "transport", via: env.channel ? "claude channel" : p.relay ? "session shim" : "session socket" });
+            } catch (e) {
+              reservation?.release?.();
+              if (env.channel || !p.relay) throw e;
+              // No shim wake path (an older shim, or it is gone): the mail stays delivered and the session's hooks show the [mbx] line.
+              const fresh = wanted.filter(r => !deferred.has(`${mailbox}:${r.id}`));
+              if (fresh.length) {
+                if (deferred.size > 1000) deferred.clear();
+                for (const r of fresh) deferred.add(`${mailbox}:${r.id}`);
+                node.store.audit("wake.attempt", { agent: subject, session: `claude:${env.sessionId}`, outcome: "deferred", via: "session shim", detail: (e as Error).message.slice(0, 200) });
+              }
+              continue;
+            }
           }
           leases.withHeld(agent, base.leaseToken!, () => { for (const r of rows) node.setDelivery(r.id, mailbox, "notified"); });
         }

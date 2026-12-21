@@ -53,6 +53,25 @@ AGENTMBX_ENTRY=${q(entry)}
 if [ "$1" = "mcp" ] && [ $# -eq 1 ] && [ "\${MBX_MCP_RELAY:-${relayDefault}}" = 1 ] && command -v nc >/dev/null 2>&1; then
   _h="\${MBX_HOME:-$HOME/.local/share/agentmbx}"; _c="$_h/mcp.sock"; _s="$_h/r/$$.sock"; _n=0; _t=0
   _d="$(printf '%s' "$(pwd -P)" | base64 | tr -d '\\n')"; _e="$(env -0 | base64 | tr -d '\\n')"
+  # T937: Claude holds socket posts it cannot trace to its own children, so the daemon never posts to the Claude session socket.
+  # It sends a wake count to $_w, and this shim (Claude's child) posts the notice. Only the leading digits of each line are
+  # used, and the text is a fixed template, so a process that writes to $_w can inject nothing else. One nc and one sh while
+  # idle; they stop with the shim (EXIT trap, before the node fallback), and on the daemon's empty line once the shim is gone.
+  _w="$_h/r/$$.w.sock"; _f="$_h/r/$$.w.fifo"; _wn=""; _wl=""
+  _wstop() { [ -z "$_wn" ] || kill "$_wn" "$_wl" 2>/dev/null; _wn=""; rm -f "$_w" "$_f"; }
+  if [ -S "\${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] && [ "\${CLAUDE_CODE_MESSAGING_SOCKET##*/}" = "$PPID.sock" ] && [ "\${MBX_SESSION_SOCKET:-1}" != 0 ] \\
+    && mkdir -p "$_h/r" && rm -f "$_w" "$_f" && mkfifo -m 600 "$_f"; then
+    _a=""; case "\${CLAUDE_CODE_MESSAGING_TOKEN:-}" in ""|*[!A-Za-z0-9_.-]*) ;; *) _a="{\\"type\\":\\"auth\\",\\"token\\":\\"$CLAUDE_CODE_MESSAGING_TOKEN\\"}" ;; esac
+    (umask 077; exec nc -klU "$_w" </dev/null >"$_f" 2>/dev/null) & _wn=$!
+    (while IFS= read -r _l; do
+      kill -0 $$ 2>/dev/null || break
+      _k="\${_l%%[!0-9]*}"
+      case "$_k" in ""|0*) continue ;; ?????*) _k=9999 ;; esac
+      { [ -z "$_a" ] || printf '%s\\n' "$_a"; printf '{"type":"user","message":{"role":"user","content":"[mbx] %s new: read mbx_inbox"}}\\n' "$_k"; } \\
+        | nc -w 2 -U "$CLAUDE_CODE_MESSAGING_SOCKET"
+    done <"$_f"; kill "$_wn" 2>/dev/null; rm -f "$_w" "$_f") </dev/null >/dev/null 2>&1 & _wl=$!
+    trap _wstop EXIT
+  fi
   while :; do
     _r=""; [ -S "$_c" ] && _r="$(printf 'MBXRELAY1 %s %s %s %s %s\\n' "$$" "$PPID" "$_n" "$_d" "$_e" | nc -U "$_c" 2>/dev/null)"
     if [ "$_r" = ok ]; then
@@ -61,8 +80,8 @@ if [ "$1" = "mcp" ] && [ $# -eq 1 ] && [ "\${MBX_MCP_RELAY:-${relayDefault}}" = 
       _n=$((_n + 1))
     else
       # T930: the in-process server names why the relay was not used (doctor shows it).
-      if [ "$_n" -eq 0 ]; then MBX_MCP_RELAY_REFUSED="\${_r:-no daemon relay at $_c}"; export MBX_MCP_RELAY_REFUSED; break; fi
-      _t=$((_t + 1)); if [ "$_t" -gt 60 ]; then MBX_MCP_RESUMED=1; export MBX_MCP_RESUMED; break; fi
+      if [ "$_n" -eq 0 ]; then MBX_MCP_RELAY_REFUSED="\${_r:-no daemon relay at $_c}"; export MBX_MCP_RELAY_REFUSED; _wstop; trap - EXIT; break; fi
+      _t=$((_t + 1)); if [ "$_t" -gt 60 ]; then MBX_MCP_RESUMED=1; export MBX_MCP_RESUMED; _wstop; trap - EXIT; break; fi
       sleep 1
     fi
   done

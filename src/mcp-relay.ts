@@ -8,12 +8,12 @@
 // connection dropped while the file is still there knows the daemon restarted, and registers again.
 import { execFile } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { MbxNode } from "./node.ts";
 import { inspectLeaseProcess, IdentityLeases } from "./identity-leases.ts";
 import { runMcp, type McpProc } from "./mcp.ts";
-import { relaySessionDir } from "./mcp-lifecycle.ts";
+import { relaySessionDir, relayWakePath } from "./mcp-lifecycle.ts";
 export { relaySessionDir };
 import { LSOF, procTable } from "./proc.ts";
 import { claudeBoundAgent, runPromptFastPath } from "./prompt-hook.ts";
@@ -180,8 +180,12 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   // A previous daemon's session files: keep the live shims' (they register again), drop the dead ones.
   const files = readdirSync(dir), procs = files.length ? table() : new Map();
   for (const f of files) {
-    const pid = Number(f.replace(/\.sock$/, ""));
-    if (procs.size && !(Number.isSafeInteger(pid) && procs.has(pid))) try { unlinkSync(join(dir, f)); } catch { /* gone */ }
+    // T937: <pid>.sock, and the shim's <pid>.w.sock and <pid>.w.fifo. A dead shim's wake listener is told to stop first.
+    const pid = Number(/^(\d+)\./.exec(f)?.[1]);
+    if (procs.size && !(Number.isSafeInteger(pid) && procs.has(pid))) {
+      if (f.endsWith(".w.sock")) pokeWake(join(dir, f), true);
+      else try { unlinkSync(join(dir, f)); } catch { /* gone */ }
+    }
   }
 
   const end = (s: Session, over: boolean) => {
@@ -190,7 +194,8 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     if (sessions.get(s.pid) === s) sessions.delete(s.pid);
     for (const c of s.closers.splice(0)) try { c(); } catch (e) { process.stderr.write(`[agentmbx] relay session ${s.pid}: ${(e as Error).message}\n`); }
     // Closing the listener removes the file: that tells the shim the session is over. A daemon stop keeps it.
-    if (over) s.server.close(); else { s.server.unref(); s.sock?.destroy(); }
+    // T937: an empty line makes the shim's wake listener check that the shim is alive, so a killed shim leaves no nc behind.
+    if (over) { s.server.close(); pokeWake(relayWakePath(home, s.pid), false); } else { s.server.unref(); s.sock?.destroy(); }
   };
 
   const open = (h: RelayHeader, done: (err?: Error) => void) => {
@@ -276,6 +281,16 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
     stop() { clearInterval(sweep); control.close(); for (const s of [...sessions.values()]) end(s, false); },
   };
+}
+
+/** T937: send the shim's wake listener an empty line (it carries no count, so it posts nothing; the listener stops when its
+ *  shim is gone). `unlink` drops the file afterwards, for a shim known to be dead. */
+function pokeWake(path: string, unlink: boolean) {
+  const c = createConnection(path), fin = () => { c.destroy(); if (unlink) try { unlinkSync(path); } catch { /* gone */ } };
+  c.setTimeout(2_000, fin);
+  c.on("error", fin);
+  c.on("connect", () => c.end("\n", fin));
+  c.unref();
 }
 
 /** Leases a dead daemon's session left held by this shim (same pid): released so the shim's next server resumes the name. */

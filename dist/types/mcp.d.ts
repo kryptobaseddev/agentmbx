@@ -130,6 +130,8 @@ export declare function detectHost(ppid?: number, envIn?: NodeJS.ProcessEnv, sel
 };
 /** Queue a no-body wake hint into this Claude session through its inbox socket (NDJSON: auth line, then a user line). */
 export declare function socketPush(text: string, env?: NodeJS.ProcessEnv): Promise<void>;
+/** T937: wake a relayed Claude session through its shim, which posts the notice itself (a count only, never text). */
+export declare function shimWake(path: string, count: number): Promise<void>;
 /** A name only when the owner set MBX_AGENT (T492). A folder, the home directory and `/` do not invent one.
  *  An existing mailbox the owner names with MBX_AGENT, including one already named after a harness, is kept. */
 export declare function agentName(_cwd?: string, env?: NodeJS.ProcessEnv): string | null;
