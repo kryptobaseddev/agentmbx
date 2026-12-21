@@ -219,6 +219,8 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
         return null; // a table with no rows (not even ps itself) is not evidence that anything died
     return psEvidence = { at, table };
 }
+/** The evidence table while it is still fresh, else null. Never reads ps. */
+export const warmPsEvidenceTable = () => psEvidence && performance.now() - psEvidence.at <= PS_EVIDENCE_MAX_AGE_MS ? psEvidence : null;
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
 const psAsync = (args, timeoutMs) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() }, 
 // Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).

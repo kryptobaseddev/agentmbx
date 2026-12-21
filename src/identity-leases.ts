@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.ts";
-import { _resetPsEvidenceCache, currentProcView, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.ts";
+import { _resetPsEvidenceCache, currentProcView, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.ts";
 import type { Store } from "./store.ts";
 
 /** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
@@ -89,6 +89,10 @@ const evidenceCache = new Map<number, { value: ProcessEvidence; at: number }>();
  */
 const settled = (value: ProcessEvidence) => value.alive === false || (value.alive === true && !!value.start);
 
+/** T954: a cold lookup of at most this many pids reads each with its own `ps -p` instead of the full table. */
+const TARGETED_EVIDENCE_MAX = 2;
+const PS_TARGETED_TIMEOUT_MS = 1_000;
+
 let selfEvidenceCache: ProcessEvidence | null = null;
 /** Own pid is alive by definition; its birth time is computed once per process, never per call. */
 function inspectSelf(): ProcessEvidence {
@@ -106,21 +110,34 @@ let parentEvidenceCache: { pid: number; value: ProcessEvidence } | null = null;
  * Evidence for every requested pid from one inventory read: /proc on Linux, otherwise one full `ps -A` table filtered here
  * (T332; never `ps -p <list>`, which takes 0.3-0.7 s on macOS). Liveness is probed now; start times come from the table.
  * `at` is when that inventory was read: a table shared from earlier in the pass is as old as its read, not as this call.
+ * T954: with no fresh table, one or two pids are read with one `ps -p <pid>` each (about 2.5 ms, against about 30 ms for the
+ * table); a pid that read answers unknown falls back to the table. A fresh table still answers without a spawn.
  */
-function psInspectBatch(pids: number[]): { at: number; found: Map<number, ProcessEvidence> } {
+function psInspectBatch(requestedPids: number[]): { at: number; found: Map<number, ProcessEvidence> } {
   const found = new Map<number, ProcessEvidence>(), requested = performance.now();
   const probe = (pid: number): boolean | null => {
     try { process.kill(pid, 0); return true; }
     catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH" ? false : null; }
   };
   if (procSeams.platform === "linux") {
-    for (const pid of pids) {
+    for (const pid of requestedPids) {
       const alive = probe(pid);
       if (alive === false) { found.set(pid, { alive: false, start: null }); continue; }
       const p = readLinuxProcess(pid);
       found.set(pid, p?.dead ? { alive: false, start: null } : { alive, start: p?.start ?? null });
     }
     return { at: requested, found };
+  }
+  let pids = requestedPids;
+  if (pids.length <= TARGETED_EVIDENCE_MAX && !warmPsEvidenceTable()) {
+    const reads = readProcsFresh(pids, PS_TARGETED_TIMEOUT_MS);
+    pids = [];
+    for (const pid of requestedPids) {
+      const r = reads.get(pid) ?? null;
+      if (r === null) pids.push(pid); // unknown read: the table answers below
+      else found.set(pid, r === "gone" ? { alive: false, start: null } : { alive: probe(pid), start: r.start });
+    }
+    if (!pids.length) return { at: requested, found };
   }
   let read = psEvidenceTable();
   // A table shared from earlier in this pass predates a process that is alive but absent from it: read once more.
@@ -130,7 +147,7 @@ function psInspectBatch(pids: number[]): { at: number; found: Map<number, Proces
     // No table (ps failed or timed out): probed liveness only, start stays unknown.
     found.set(pid, row?.zombie ? { alive: false, start: null } : { alive: probe(pid), start: row?.start ?? null });
   }
-  return { at: read?.at ?? requested, found };
+  return { at: Math.min(read?.at ?? requested, requested), found };
 }
 
 /** Batched, cached process evidence for other pids: one inventory read per cache-miss set, never one per pid. */

@@ -2,6 +2,7 @@
 // spawn per cache-miss set; unknown evidence retries with backoff instead of failing closed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,12 +26,23 @@ test("foreign pids are batched into one ps spawn per cache-miss set and cached f
   _resetEvidenceCacheForTests();
   processEvidenceSpawns.count = 0;
   if (process.platform === "linux") { t.skip("ps spawn counting is exercised on the BSD ps path"); return; }
-  const pids = [process.ppid, 1]; // parent and init are both alive on the test hosts
+  const kids = [0, 1].map(() => spawn("sleep", ["30"], { stdio: "ignore" }));
+  t.after(() => { for (const k of kids) k.kill("SIGKILL"); });
+  // T954: one or two cold pids read one `ps -p <pid>` each (about 2.5 ms, against about 30 ms for the table). The pids are
+  // this user's (a root pid such as init answers EPERM to the liveness probe: unknown, so never cached).
+  const pids = [process.ppid, kids[0].pid!];
   const first = inspectLeaseProcesses(pids);
   assert.equal(first.get(process.ppid)?.alive, true);
-  assert.ok(first.get(1)?.start, "init has birth evidence");
-  assert.equal(processEvidenceSpawns.count, 1, "two pids share one ps spawn");
+  assert.ok(first.get(kids[0].pid!)?.start, "a child has birth evidence");
+  assert.equal(processEvidenceSpawns.count, 2, "two cold pids cost one ps -p each");
   inspectLeaseProcesses(pids);
+  assert.equal(processEvidenceSpawns.count, 2, "a second read inside the cache window costs nothing");
+  _resetEvidenceCacheForTests();
+  processEvidenceSpawns.count = 0;
+  const three = inspectLeaseProcesses([...pids, kids[1].pid!]);
+  assert.ok(three.get(kids[1].pid!)?.start, "a child has birth evidence");
+  assert.equal(processEvidenceSpawns.count, 1, "three or more pids share one ps spawn");
+  inspectLeaseProcesses([...pids, kids[1].pid!]);
   assert.equal(processEvidenceSpawns.count, 1, "a second read inside the cache window costs nothing");
   t.after(() => _resetEvidenceCacheForTests());
 });

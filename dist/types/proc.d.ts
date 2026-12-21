@@ -60,6 +60,11 @@ export declare function psEvidenceTable(maxAgeMs?: number): {
     at: number;
     table: Map<number, PsEvidence>;
 } | null;
+/** The evidence table while it is still fresh, else null. Never reads ps. */
+export declare const warmPsEvidenceTable: () => {
+    at: number;
+    table: Map<number, PsEvidence>;
+} | null;
 export declare const _resetPsEvidenceCache: () => void;
 /** One process from a targeted read: its parent, and its birth in lease format (`ps-utc:` lstart, or Linux `linux:` ticks). */
 export type FreshProc = {

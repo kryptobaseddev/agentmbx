@@ -187,6 +187,10 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS): { at: number
   return psEvidence = { at, table };
 }
 
+/** The evidence table while it is still fresh, else null. Never reads ps. */
+export const warmPsEvidenceTable = (): { at: number; table: Map<number, PsEvidence> } | null =>
+  psEvidence && performance.now() - psEvidence.at <= PS_EVIDENCE_MAX_AGE_MS ? psEvidence : null;
+
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
 
 // ---- T935: targeted, fresh process reads for one MBXRPC1 request -------------------------------------------------------
