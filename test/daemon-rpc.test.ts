@@ -218,6 +218,29 @@ setTimeout(() => process.stdout.write("ready\\n"), 300); setInterval(() => {}, 1
   assert.match(r.data!.id, /^[0-9A-Z]{26}$/);
 });
 
+// T950: the kernel's LOCAL_PEERPID names the process that last used the caller's end, not the one that connected, and never what
+// the caller writes; peerPid answers with it and needs no lsof.
+test("T950: the peer pid is the kernel's last user of the caller's end; a claimed pid in the request is ignored", { skip: process.platform !== "darwin" }, async (t) => {
+  const { kernelPeerPid, peerPid } = await import("../src/mcp-relay.ts");
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-kpeer-")), path = join(root, "s.sock");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const got = new Promise<{ line: string; kernel: number | null; peer: number | null }>((res) => {
+    const srv = createServer((s) => s.once("data", async (d) => {
+      const fd = (s as unknown as { _handle: { fd: number } })._handle.fd;
+      res({ line: String(d).trim(), kernel: await kernelPeerPid(fd), peer: await peerPid(s) }); s.destroy(); srv.close();
+    }));
+    srv.listen(path);
+  });
+  // The connector forks and exits; its child writes its own pid and a false claim (the connector's pid) afterwards.
+  spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", `my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1); my $c = $$;
+    if (fork()) { exit 0 } select(undef, undef, undef, 0.3); print $s "$$ claims $c\\n"; sleep 2;`, path], { stdio: "ignore" });
+  const r = await got, [writer, , claimed] = r.line.split(" ").map(Number);
+  assert.ok(writer! > 0 && writer !== claimed);
+  assert.equal(r.kernel, writer);
+  assert.equal(r.peer, writer);
+  assert.equal(await kernelPeerPid(-1), null);
+});
+
 // Deterministic host behaviour, inline (no worker) with an injected peer lookup, as the AC3 review reproduced it.
 test("the deadline bounds the peer lookup, and unknown, duplicate and committed outcomes are told apart", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-host-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });

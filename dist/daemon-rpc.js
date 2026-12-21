@@ -4,8 +4,9 @@
 // connection once the caller has ended its side and every answer is written. A one-request connection works as before.
 // Request {v:1, id, verb, args, deadline_ms}; answer {v:1, id, ok:true, data} or {v:1, id, ok:false, error:{code, message, outcome, fix?}}.
 // data is the CLI's --json data for the same flags (cli-ops.ts: both call the same bodies). The caller is the socket's peer process,
-// read from its peer credentials (lsof), never from the request; the lease checks are the CLI's own for that pid (withCaller).
-// T935: lsof runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
+// read from its peer credentials (the kernel's LOCAL_PEERPID on macOS, else lsof: mcp-relay.ts peerPid), never from the request;
+// the lease checks are the CLI's own for that pid (withCaller).
+// T935: the peer lookup runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
 // at the birth the connection's first request saw) and reads every pid its lease checks visit fresh (proc.ts ProcView).
 // The verbs run on one worker thread with its own store connection, like a CLI process: a busy store or a slow ps never blocks the
 // daemon's event loop, and the deadline is enforced here, on the daemon's thread.
@@ -288,7 +289,7 @@ export function startRpcHost(node, peerPid, opts = {}) {
         });
     };
     const newConn = () => ({ proof: null, wanted: [] });
-    /** lsof, then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
+    /** The peer pid (kernel or lsof), then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
     const prove = async (sock, budget) => {
         const began = Date.now(), pid = await peerPid(sock, budget).catch(() => null);
         if (!pid)

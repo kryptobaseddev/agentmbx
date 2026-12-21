@@ -4,8 +4,9 @@
 // connection once the caller has ended its side and every answer is written. A one-request connection works as before.
 // Request {v:1, id, verb, args, deadline_ms}; answer {v:1, id, ok:true, data} or {v:1, id, ok:false, error:{code, message, outcome, fix?}}.
 // data is the CLI's --json data for the same flags (cli-ops.ts: both call the same bodies). The caller is the socket's peer process,
-// read from its peer credentials (lsof), never from the request; the lease checks are the CLI's own for that pid (withCaller).
-// T935: lsof runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
+// read from its peer credentials (the kernel's LOCAL_PEERPID on macOS, else lsof: mcp-relay.ts peerPid), never from the request;
+// the lease checks are the CLI's own for that pid (withCaller).
+// T935: the peer lookup runs once per connection, and that pid binds to the connection only. Every request still reads the peer fresh (alive,
 // at the birth the connection's first request saw) and reads every pid its lease checks visit fresh (proc.ts ProcView).
 // The verbs run on one worker thread with its own store connection, like a CLI process: a busy store or a slow ps never blocks the
 // daemon's event loop, and the deadline is enforced here, on the daemon's thread.
@@ -252,11 +253,20 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
    *  that is delegation, no stronger than the proven process proxying the other's requests itself, which it can always do, so it
    *  is not checked again per request. What must never happen is acting as a DIFFERENT identity: every request re-reads the
    *  bound pid fresh, and once the proven process has exited (gone, a zombie, or the pid reused at another birth) the request is
-   *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth. */
+   *  refused with E_RPC_PEER/none and the binding is dropped. The connection dies with its peer's birth.
+   *
+   *  T950: where the pid comes from. On macOS the kernel names it: getsockopt(SOL_LOCAL, LOCAL_PEERPID) on this end, run by
+   *  /usr/bin/perl on a duplicate of the fd (no native addon), answers the peer socket's last_pid, which the kernel sets to the
+   *  process that last sent or received on the caller's end. Nothing the client writes reaches it, so it cannot be claimed or
+   *  forged; it is the request's writer (or a process the writer handed the fd to, which is the delegation above). A last user
+   *  that has since exited names a gone pid: the birth read below refuses it, and a pid reused after the lookup began has a later
+   *  birth and is refused the same way (`born <= began`, at the birth's one-second resolution, as with lsof). Where that read
+   *  fails (no perl, not macOS, an unconnected socket) lsof answers as before, and an fd several processes hold is refused there.
+   *  Linux keeps lsof for the pid; its birth already comes from /proc. */
   type Proof = { pid: number; start: string };
   type Conn = { proof: Promise<Proof | null> | null; wanted: number[] };
   const newConn = (): Conn => ({ proof: null, wanted: [] });
-  /** lsof, then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
+  /** The peer pid (kernel or lsof), then the birth of the pid it names. A birth after the lookup began is a reused pid: refused. Either failing binds nothing. */
   const prove = async (sock: import("node:net").Socket, budget: number): Promise<Proof | null> => {
     const began = Date.now(), pid = await peerPid(sock, budget).catch(() => null);
     if (!pid) return null;

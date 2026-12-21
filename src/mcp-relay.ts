@@ -6,7 +6,7 @@
 // runMcp for it, against the daemon's own store connection, with that session's process context (McpProc).
 // The session socket file is the session's life: the daemon removes it when the session ends, so a shim whose
 // connection dropped while the file is still there knows the daemon restarted, and registers again.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
@@ -165,12 +165,34 @@ export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean>
     }));
 }
 
-/** T929: the one process at the other end of `sock`, from lsof's unix-socket peers (the same evidence as peerUnder, over every process,
- *  since the caller names no pid). -b skips the kernel calls that can block (and most of lsof's time); socket addresses still come.
- *  Unreadable, or a socket several processes share: null. */
-export function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null> {
+/** T950: macOS's own answer for the peer of the connected unix socket `fd`: getsockopt(SOL_LOCAL, LOCAL_PEERPID) in /usr/bin/perl,
+ *  which gets a duplicate of `fd` as its stdin and runs nothing else (a clean environment, so no PERL5OPT or PERL5LIB). The kernel
+ *  answers the peer socket's last_pid: the process that last sent or received on the caller's end. ~4 ms against lsof's ~50 ms
+ *  system-wide scan. No perl, not macOS, an unconnected socket or any failure: null (peerPid falls back to lsof). */
+export const PERL = process.platform === "darwin" && existsSync("/usr/bin/perl") ? "/usr/bin/perl" : null;
+const LOCAL_PEERPID_PL = 'my $v = getsockopt(STDIN, 0, 2); defined $v && length($v) >= 4 or exit 2; my $p = unpack("i", $v); $p > 0 or exit 2; print $p;';
+export function kernelPeerPid(fd: number, timeoutMs = 1_000): Promise<number | null> {
+  if (!PERL || fd < 0) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let out = "";
+    const c = spawn(PERL, ["-e", LOCAL_PEERPID_PL], { stdio: [fd, "pipe", "ignore"], env: { LC_ALL: "C" }, timeout: Math.max(1, timeoutMs) });
+    c.stdout?.on("data", (d: Buffer) => { out += d; });
+    c.on("error", () => resolve(null));
+    c.on("close", (code) => { const pid = Number(out); resolve(code === 0 && Number.isInteger(pid) && pid > 0 ? pid : null); });
+  });
+}
+
+/** T929: the one process at the other end of `sock`. macOS asks the kernel first (kernelPeerPid, T950); else, or when that fails,
+ *  lsof's unix-socket peers (the same evidence as peerUnder, over every process, since the caller names no pid). -b skips the
+ *  kernel calls that can block (and most of lsof's time); socket addresses still come. Unreadable, or a socket several processes
+ *  share (lsof): null. */
+export async function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null> {
   const fd = (sock as unknown as { _handle?: { fd?: number } })._handle?.fd;
-  if (typeof fd !== "number" || fd < 0) return Promise.resolve(null);
+  if (typeof fd !== "number" || fd < 0) return null;
+  const began = Date.now(), kernel = await kernelPeerPid(fd, Math.min(timeoutMs, 1_000));
+  if (kernel) return kernel;
+  timeoutMs -= Date.now() - began;
+  if (timeoutMs < 1) return null;
   return new Promise((resolve) => execFile(LSOF, ["-n", "-b", "-w", "-U", "-F", "pfdn"], { timeout: Math.max(1, Math.min(timeoutMs, 3_000)), maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
     let p = 0, f = "", own = "";
     const peers: { p: number; n: string }[] = [];
