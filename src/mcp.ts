@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fingerprint, generateKeyPair } from "./crypto.ts";
-import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, type Envelope, type ExternalExposure, type Grant } from "./envelope.ts";
+import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields, type Envelope, type ExternalExposure, type Grant } from "./envelope.ts";
 import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
@@ -2082,7 +2082,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
     const sections = node.projectInboxes(agent, options);
     const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
-    const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m), ...sourceFields(m) });
+    const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m),
+      ...taskHintFields((JSON.parse(m.envelope) as Envelope).meta?.task_refs), ...sourceFields(m) });
     const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief) })) } : {};
     const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}` : "\n(nothing)"}`);
     if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });

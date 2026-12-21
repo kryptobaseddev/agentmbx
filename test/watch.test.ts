@@ -38,10 +38,12 @@ test("agentmbx watch skips status mail, exits with a no-body hint for a request,
   assert.ok(await until(() => (n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=?").get(status.id) as { state: string }).state === "notified"));
   assert.equal(child.exitCode, null, "status never wakes");
 
-  const m = sendLeased(n, { from: "boss", to: ["worker"], subject: "please review", body: "secret body", kind: "request" }).envelope;
+  const m = sendLeased(n, { from: "boss", to: ["worker"], subject: "please review", body: "secret body T951", kind: "request" }).envelope;
   assert.deepEqual((await dispatchWakes(n)).filter(r => r.agent === "worker"), [], "the daemon defers to a live watcher");
   assert.equal(await exited, 0);
   assert.match(out, /^\[mbx\] 1 new: /);
+  assert.match(out, /request \[T951\]/);
+  assert.doesNotMatch(out, /please review/);
   assert.ok(out.includes(m.id) && !out.includes("secret body") && !out.includes(status.id), "ids of wanted mail only, never bodies");
   assert.match(out, /start this watcher again/);
   assert.equal(liveWatcher(n, "worker"), false, "an exited watcher no longer holds wakes back");

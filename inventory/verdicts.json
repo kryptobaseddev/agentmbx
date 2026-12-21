@@ -274,6 +274,7 @@
    "tests": [
     "cli-ergonomics.test.ts",
     "cli-lease.test.ts",
+    "handoff.test.ts",
     "orca-same-name-binding.test.ts",
     "owner-inbox-read.test.ts"
    ]
@@ -849,9 +850,11 @@
    "review": "source-reviewed",
    "reason": "watch (cli.ts:2559+) blocks until mail for the pinned lease, then prints the hint and exits; Grok/Kimi/Hermes background watcher.",
    "tests": [
-    "watch-midturn.test.ts",
     "hermes-hooks.test.ts",
-    "spawn-budget.test.ts"
+    "lean-notices.test.ts",
+    "spawn-budget.test.ts",
+    "watch-midturn.test.ts",
+    "watch.test.ts"
    ]
   },
   "cli:whoami": {
@@ -1415,6 +1418,7 @@
     "cli-identity-handover.test.ts",
     "control-republish.test.ts",
     "diagnostics.test.ts",
+    "handoff.test.ts",
     "handover-rollback.test.ts",
     "hermes-hook-large-payload.test.ts",
     "hooks.test.ts",

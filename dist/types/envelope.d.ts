@@ -127,6 +127,12 @@ export declare function taskScopes(body: string, ctx?: {
     known?: readonly string[];
     searchTask?: string;
 }): TaskScope[];
+/** T951: a message's task hints, never thread state or authority. Older peers can sign
+ * arbitrary strings in task_refs. Only the bounded CLEO ID vocabulary may reach a wake. */
+export declare function taskHintFields(refs: unknown): {
+    task_refs?: string[];
+};
+export declare function taskRefSuffix(refs: unknown): string;
 export declare function parseMeta(body: string, ctx?: {
     project?: string;
     known?: readonly string[];

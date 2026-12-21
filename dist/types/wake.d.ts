@@ -37,7 +37,7 @@ export declare const isHumanPrompt: (prompt: unknown) => boolean;
 export type WakeTextOptions = {
     owner?: (m: MessageRow) => string | null;
 };
-/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+/** The wake line: `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?] [T123,T456]; ...`, at most 5 entries then "+k".
  *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
  *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
 export declare function wakeText(agent: string, msgs: MessageRow[], project?: string, o?: WakeTextOptions): string;

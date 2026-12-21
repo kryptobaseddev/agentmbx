@@ -4,7 +4,7 @@
 // unverified-sender fallback. Every function is synchronous except identity claim/release, which wait for the holder.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fitSubject, MAX_SUBJECT_INPUT } from "./envelope.js";
+import { fitSubject, MAX_SUBJECT_INPUT, taskHintFields } from "./envelope.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { withCliIdentity } from "./cli-identity.js";
@@ -273,7 +273,7 @@ function inboxImpl(node, sel = {}) {
         return rows.map((m) => {
             const e = JSON.parse(m.envelope);
             return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-                needs_reply: !!e.needs_reply, refs: e.refs, state: m.state ?? "", trust: trustLabel(m) };
+                needs_reply: !!e.needs_reply, refs: e.refs, state: m.state ?? "", trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs) };
         });
     });
 }

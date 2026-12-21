@@ -9,6 +9,7 @@ import { kimiHostedServer } from "./kimi-web.js";
 import { desktopRpc, kimiDesktop, RpcError } from "./kimi-desktop.js";
 import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_LIMITS } from "./node.js";
 import { captureWakeIdentity } from "./wake-identity.js";
+import { taskRefSuffix } from "./envelope.js";
 import { fingerprint } from "./crypto.js";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.js";
 import { ulid } from "./crypto.js";
@@ -58,9 +59,9 @@ const wakeEntry = (m, o) => {
     catch { /* stored rows always parse; a damaged one still gets its id */ }
     const fp = o.owner?.(m) ?? null;
     const kind = /^[a-z][a-z0-9_-]{0,23}$/.test(m.kind) ? m.kind : "message";
-    return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}`;
+    return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}${taskRefSuffix(e.meta?.task_refs)}`;
 };
-/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+/** The wake line: `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?] [T123,T456]; ...`, at most 5 entries then "+k".
  *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
  *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
 export function wakeText(agent, msgs, project, o = {}) {

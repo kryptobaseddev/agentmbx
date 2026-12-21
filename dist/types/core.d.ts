@@ -112,6 +112,8 @@ export interface InboxItem {
     kind: string;
     thread: string;
     reply_to: string | null;
+    /** Up to three task references from this message. Read the full message for project scope. */
+    task_refs?: string[];
     needs_reply: boolean;
     refs: string[];
     state: string;

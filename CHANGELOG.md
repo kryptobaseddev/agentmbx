@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Current tasks in long threads (T951).** Inbox, watch and wake notices show up to three validated task IDs
+  from each message's metadata. The handoff and lead context use the newest unacknowledged message per thread.
+  JSON includes optional `task_refs`. Read the message for project scope. Subjects and thread IDs stay unchanged.
+  Wake prompts still exclude subjects and body text.
+
 - **Passive lead inspection (T854).** `agentmbx lead context` no longer runs session recovery. In JSON,
   `cleo.resume.command` and `cleo.commands[0]` suggest the passive board command only after it succeeds.
   Otherwise they suggest the briefing section. On older CLEO versions the fallback returns

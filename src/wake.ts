@@ -9,6 +9,7 @@ import { kimiHostedServer, type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, kimiDesktop, RpcError, type KimiDesktop } from "./kimi-desktop.ts";
 import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_LIMITS } from "./node.ts";
 import { captureWakeIdentity } from "./wake-identity.ts";
+import { taskRefSuffix } from "./envelope.ts";
 import { fingerprint } from "./crypto.ts";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { ulid } from "./crypto.ts";
@@ -67,14 +68,14 @@ export const isHumanPrompt = (prompt: unknown): boolean => typeof prompt === "st
  *  subject: a wake is submitted as a prompt, and sender-written text there would be an injection path (THREAT-MODEL E2). */
 export type WakeTextOptions = { owner?: (m: MessageRow) => string | null };
 const wakeEntry = (m: MessageRow, o: WakeTextOptions): string => {
-  let e: { kind?: string; needs_reply?: boolean } = {};
+  let e: { needs_reply?: boolean; meta?: { task_refs?: unknown } } = {};
   try { e = JSON.parse(m.envelope) as typeof e; } catch { /* stored rows always parse; a damaged one still gets its id */ }
   const fp = o.owner?.(m) ?? null;
   const kind = /^[a-z][a-z0-9_-]{0,23}$/.test(m.kind) ? m.kind : "message";
-  return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}`;
+  return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}${taskRefSuffix(e.meta?.task_refs)}`;
 };
 
-/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+/** The wake line: `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?] [T123,T456]; ...`, at most 5 entries then "+k".
  *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
  *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
 export function wakeText(agent: string, msgs: MessageRow[], project?: string, o: WakeTextOptions = {}): string {

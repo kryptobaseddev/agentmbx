@@ -4,7 +4,7 @@
 // unverified-sender fallback. Every function is synchronous except identity claim/release, which wait for the holder.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fitSubject, MAX_SUBJECT_INPUT, type Envelope } from "./envelope.ts";
+import { fitSubject, MAX_SUBJECT_INPUT, taskHintFields, type Envelope } from "./envelope.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
@@ -261,6 +261,8 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
 
 /** One inbox entry: the same fields as agentmbx inbox --json. */
 export interface InboxItem { id: string; ts: string; from: string; to: string[]; subject: string; kind: string; thread: string; reply_to: string | null;
+  /** Up to three task references from this message. Read the full message for project scope. */
+  task_refs?: string[];
   needs_reply: boolean; refs: string[]; state: string; trust: string }
 
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
@@ -272,7 +274,7 @@ function inboxImpl(node: MbxNode, sel: Selection & InboxOptions = {}): InboxItem
     const rows = node.inbox(me, { ...sel, limit: sel.limit ?? 500 });
     return rows.map((m) => { const e = JSON.parse(m.envelope) as Envelope;
       return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-        needs_reply: !!e.needs_reply, refs: e.refs, state: (m as MessageRow & { state?: string }).state ?? "", trust: trustLabel(m) }; });
+        needs_reply: !!e.needs_reply, refs: e.refs, state: (m as MessageRow & { state?: string }).state ?? "", trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs) }; });
   });
 }
 

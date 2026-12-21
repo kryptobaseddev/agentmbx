@@ -12,7 +12,7 @@ import { generateEncKeyPair, openBody } from "./body-encryption.ts";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys, type RetiredKeys, type SignedRotation } from "./key-rotation.ts";
 import {
   CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope,
-  createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, type ProvenanceSources, type Draft, type AuthorityCheck, type Envelope, type Grant,
+  createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, taskRefSuffix, type ProvenanceSources, type Draft, type AuthorityCheck, type Envelope, type Grant,
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
@@ -1824,7 +1824,7 @@ export function summaryLine(m: MessageRow): string {
   const e = JSON.parse(m.envelope) as Envelope;
   const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
   const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
-  return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]  ${m.subject}`;
+  return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
 }
 
 // ---- T507: stale-row sweep (dead MCP processes never run their cleanup) -----------------------

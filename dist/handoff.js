@@ -4,6 +4,7 @@
 // references, never status: a task ref is a CLEO id some message this identity can see mentions (signed meta.task_refs), and
 // its status comes only from authorized CLEO evidence at resume time. Nothing here grants authority or marks anything handled.
 import { missedCount, readCatchup } from "./catchup.js";
+import { taskHintFields } from "./envelope.js";
 export const handoffKey = (name) => `handoff:${name}`;
 export const HANDOFF_NOTE_MAX = 4000;
 /** T652: the schema bound is wider than the note limit, so an over-long note reaches cleanNote and is told how much to cut. */
@@ -125,12 +126,12 @@ export function handoffContext(node, name) {
       MAX(COALESCE(json_extract(m.envelope, '$.needs_reply'), 0)) needs_reply
     FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked' GROUP BY m.thread ORDER BY last DESC`)
         .all(name);
-    const head = node.store.db.prepare("SELECT subject, from_addr FROM messages WHERE id=?");
+    const head = node.store.db.prepare("SELECT subject, from_addr, envelope -> '$.meta.task_refs' refs FROM messages WHERE id=?");
     return {
         open_threads: threads.length,
         threads: threads.slice(0, HANDOFF_CONTEXT_THREADS).map((t) => {
             const h = head.get(t.newest);
-            return { thread: t.thread, subject: h.subject, from: h.from_addr, unacked: Number(t.unacked), oldest_unacked_id: t.oldest,
+            return { thread: t.thread, subject: h.subject, ...taskHintFields(h.refs && JSON.parse(h.refs)), from: h.from_addr, unacked: Number(t.unacked), oldest_unacked_id: t.oldest,
                 newest_unacked_id: t.newest, last_activity: t.last, needs_reply: !!t.needs_reply };
         }),
         unread: node.unreadCount(name),
