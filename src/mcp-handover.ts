@@ -14,6 +14,13 @@ export const HANDOVER_AT_ENV = "MBX_MCP_HANDOVER_AT";
 export const RELAY_REFUSED_ENV = "MBX_MCP_RELAY_REFUSED";
 const RETRY_AFTER_FALLBACK_MS = 30 * 60_000;
 export const DEFAULT_HANDOVER_CHECK_MS = 120_000;
+const MIN_HANDOVER_CHECK_MS = 1000, MAX_HANDOVER_CHECK_MS = 2 ** 31 - 1; // setInterval's own limit
+
+/** MBX_MCP_HANDOVER_CHECK_MS: unset, empty or not a number is the default; anything else is clamped to [1 s, 2^31-1 ms]. */
+export function handoverCheckMs(value: string | undefined): number {
+  const n = value === undefined || value.trim() === "" ? NaN : Number(value);
+  return Number.isNaN(n) ? DEFAULT_HANDOVER_CHECK_MS : Math.min(MAX_HANDOVER_CHECK_MS, Math.max(MIN_HANDOVER_CHECK_MS, Math.floor(n)));
+}
 
 /** The launcher's own rule: on by default on macOS, MBX_MCP_RELAY=1 elsewhere, 0 turns it off. */
 export const relayEnabled = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): boolean =>

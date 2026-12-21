@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -12,7 +13,7 @@ import { MbxNode } from "../src/node.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { mcpRelayCheck } from "../src/mcp-lifecycle.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
-import { handoverPlan, probeRelay, readHandoverNote } from "../src/mcp-handover.ts";
+import { handoverCheckMs, handoverPlan, probeRelay, readHandoverNote } from "../src/mcp-handover.ts";
 import { procSeams } from "../src/proc.ts";
 
 const darwin = { skip: process.platform !== "darwin" }; // the relay's peer check reads lsof's macOS unix-socket output
@@ -22,6 +23,9 @@ const until = async (ok: () => boolean, ms = 15_000) => { for (const end = Date.
 const ps = (pid: number) => String(execFileSync("/bin/ps", ["-A", "-o", "pid=,ppid=,rss=,comm="])).split("\n").map(l => l.trim().split(/\s+/))
   .filter(f => Number(f[0]) === pid || Number(f[1]) === pid).map(f => ({ pid: Number(f[0]), rssKiB: Number(f[2]), comm: f.slice(3).join(" ") }));
 const self = (pid: number) => ps(pid).find(x => x.pid === pid);
+/** How many responses on a raw stdout carry this id: each request must be answered exactly once. */
+const answers = (out: string, id: number) => out.split("\n").filter(l => { try { const m = JSON.parse(l); return m.id === id && !("method" in m); } catch { return false; } }).length;
+const INIT = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "1" } } }) + "\n";
 
 function fixture(t: { after(fn: () => unknown): void }, extra: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "mbx-handover-")), home = join(root, "mail"), launcher = join(root, ".local/share/agentmbx/bin/agentmbx");
@@ -29,7 +33,7 @@ function fixture(t: { after(fn: () => unknown): void }, extra: Record<string, st
   writeFileSync(launcher, launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
   const node = new MbxNode(home, { host: "alpha" });
   const env = { ...process.env, HOME: root, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_AGENT: "mover", MBX_CLI: "claude", MBX_NO_DESKTOP: "1",
-    MBX_MCP_HANDOVER_CHECK_MS: "200", AGENTMBX_DEV: "1", ...extra } as Record<string, string>;
+    MBX_MCP_HANDOVER_CHECK_MS: "1000", AGENTMBX_DEV: "1", ...extra } as Record<string, string>;
   for (const k of ["MBX_MCP_REEXEC", "MBX_MCP_REEXEC_BUILD", "MBX_MCP_DETACHED", "MBX_MCP_PROVIDER_PID", "MBX_MCP_ORIGINAL_PID", "MBX_MCP_HANDOVER_AT", "MBX_MCP_RELAY_REFUSED", "MBX_MCP_HANDOVER"]) delete env[k];
   let relay: ReturnType<typeof startMcpRelay> | undefined;
   t.after(() => { relay?.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
@@ -89,7 +93,7 @@ test("a request in flight defers the handover until it is answered", darwin, asy
   t.after(() => { child.stdin.end(); });
   let out = "";
   child.stdout.on("data", d => { out += d; });
-  const answered = (id: number) => out.split("\n").some(l => { try { return JSON.parse(l).id === id; } catch { return false; } });
+  const answered = (id: number) => answers(out, id) > 0;
   const send = (m: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
   send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "1" } } });
   assert.ok(await until(() => answered(1)));
@@ -112,7 +116,7 @@ test("a request in flight defers the handover until it is answered", darwin, asy
   // Half a request, sent with initialized so the server is never idle before it: received, not yet answerable.
   const call = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "mbx_whoami", arguments: {} } });
   write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n" + call.slice(0, 20));
-  await sleep(1500);
+  await sleep(2500); // more than two handover checks (the interval floor is 1 s)
   assert.equal(f.relay()!.sessions.size, 0, "a request in flight defers the handover");
   assert.match(self(live.pid!)!.comm, /node/);
   write(call.slice(20) + "\n");
@@ -122,6 +126,59 @@ test("a request in flight defers the handover until it is answered", darwin, asy
   assert.ok(f.relay()!.sessions.has(live.pid!), "same pid");
   write(JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "mbx_whoami", arguments: {} } }) + "\n");
   assert.ok(await until(() => answered(8)), "the relayed session answers on the same stdio");
+  await sleep(300);
+  assert.deepEqual([answers(out, 1), answers(out, 7), answers(out, 8)], [1, 1, 1], "each request answered exactly once");
+});
+
+// Reviewer repro on #521: a request read in the same chunk as initialized and already dispatched, held after `ready` by a
+// controlled promise (a preload sets the test seam; SIGUSR2 releases it), must hold the handover until its answer is written.
+// early=true: tools/list arrives in the same write as initialized, before configureMcp finishes; early=false: after a whoami.
+for (const early of [true, false]) test(`a request held after dispatch defers the handover and is answered exactly once, early=${early}`, darwin, async (t) => {
+  const f = fixture(t);
+  const preload = join(f.home, "..", "hold-list.mjs");
+  writeFileSync(preload, `import { mcpTestSeams } from ${JSON.stringify(pathToFileURL(resolve("src/mcp.ts")).href)};
+let release; const held = new Promise(r => { release = r; });
+process.on("SIGUSR2", () => release());
+mcpTestSeams.beforeList = async () => { process.stderr.write("HOLD-LIST\\n"); await held; };
+`);
+  const live = spawn(process.execPath, [resolve("bin/agentmbx.js"), "mcp"], { env: { ...f.env, NODE_OPTIONS: `--import=${preload}` }, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { live.stdin.end(); });
+  let out = "", err = "";
+  live.stdout.on("data", d => { out += d; });
+  live.stderr.on("data", d => { err += d; });
+  live.stdin.write(INIT);
+  assert.ok(await until(() => answers(out, 1) === 1), `initialize answered: ${err}`);
+  const line = (m: object) => JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n";
+  const initialized = line({ method: "notifications/initialized" }), list = line({ id: 7, method: "tools/list", params: {} });
+  if (early) live.stdin.write(initialized + list);
+  else {
+    live.stdin.write(initialized + line({ id: 2, method: "tools/call", params: { name: "mbx_whoami", arguments: {} } }));
+    assert.ok(await until(() => answers(out, 2) === 1));
+    live.stdin.write(list);
+  }
+  assert.ok(await until(() => err.includes("HOLD-LIST")), "tools/list was dispatched and is held");
+  f.startRelay();
+  await sleep(3000); // three handover checks with the relay reachable
+  assert.equal(f.relay()!.sessions.size, 0, "a dispatched, unanswered request defers the handover");
+  assert.match(self(live.pid!)!.comm, /node/);
+  assert.equal(answers(out, 7), 0);
+  live.kill("SIGUSR2"); // the fixture's own child: releases the held handler
+  assert.ok(await until(() => answers(out, 7) === 1), "the held tools/list is answered");
+  assert.ok(await until(() => f.relay()!.sessions.has(live.pid!)), "then the idle server hands over, same pid");
+  live.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "mbx_whoami", arguments: {} } }) + "\n");
+  assert.ok(await until(() => answers(out, 8) === 1), "the relayed session answers");
+  await sleep(300);
+  assert.deepEqual([answers(out, 1), answers(out, 7), answers(out, 8)], [1, 1, 1]);
+  if (!early) assert.equal(answers(out, 2), 1);
+  const listed = out.split("\n").filter(l => l.includes('"id":7')).map(l => JSON.parse(l));
+  assert.ok(listed.length === 1 && listed[0].result.tools.length > 10, "one full tools/list response");
+});
+
+test("MBX_MCP_HANDOVER_CHECK_MS is bounded: default for unset or NaN, at least 1 s, at most setInterval's 2^31-1 ms", () => {
+  for (const v of [undefined, "", "  ", "abc", "NaN"]) assert.equal(handoverCheckMs(v), 120_000, String(v));
+  for (const v of ["0", "1", "-5", "200", "999.9", "-Infinity"]) assert.equal(handoverCheckMs(v), 1000, v);
+  assert.equal(handoverCheckMs("1500.7"), 1500);
+  for (const v of ["2147483648", "1e300", "Infinity"]) assert.equal(handoverCheckMs(v), 2 ** 31 - 1, v);
 });
 
 test("handoverPlan and probeRelay name every reason to stay in-process", async () => {
