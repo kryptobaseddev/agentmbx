@@ -8,7 +8,7 @@ import { canonical, sha256 } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
 import { opencodeServeRoot } from "./opencode-provider.ts";
-import { procTable, recordedStartMatches } from "./proc.ts";
+import { procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
 import type { Store } from "./store.ts";
 import { identityTakeoverApprovalSchema, type IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { SCHEMA_VERSION } from "./store.ts";
@@ -83,9 +83,12 @@ const sameBirth = (p: ProcessEvidence, start: string): CallerVerdict =>
 export function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string): CallerProof {
   const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid]);
   const requester = evidence.get(requesterPid) ?? UNKNOWN_PROCESS, parent = evidence.get(target.parent_pid) ?? UNKNOWN_PROCESS, mcp = evidence.get(target.mcp_pid) ?? UNKNOWN_PROCESS;
-  // The ancestry walk must see a requester that may have spawned after any cached process table was
-  // taken, so it bypasses the shared short cache; the three-pid evidence above stays batched and cached.
-  const freshTable = procTable(0);
+  // The ancestry walk must see a requester that may have spawned after any cached process table was taken. T929: a table at
+  // most 1 s old answers only when it already holds this requester at its proven birth (the same process, so the same chain);
+  // otherwise, and whenever either birth cannot be compared, a fresh table is read. The three-pid evidence above stays cached.
+  const cached = procTable(1000), seen = cached.get(requesterPid)?.start;
+  const freshTable = seen && recordedStartEpochMs(seen) !== null && recordedStartEpochMs(requesterStart) !== null
+    && recordedStartMatches(seen, requesterStart) ? cached : procTable(0);
   // A table without the requester (ps failed, or it predates the requester) cannot answer; one with it can, either way.
   let current = requesterPid, ancestry: CallerVerdict = requesterPid === target.parent_pid ? "valid" : freshTable.has(requesterPid) ? "invalid" : "unknown";
   for (let depth = 0; depth < 64; depth++) {
