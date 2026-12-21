@@ -1,6 +1,6 @@
 // Process identity: a PID plus its start time, so a reused PID never inherits a dead session's identity.
 // Linux uses kernel birth ticks and boot identity; other platforms use ps. Tables are cached briefly.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, fstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -143,7 +143,16 @@ export function sameProcess(pid, start) {
     const known = start ? residentStartOf(pid) : null;
     if (known)
         return known === start;
-    const t = procTable();
+    // T935: inside an MBXRPC1 request, the request's fresh read of this pid answers (its birth is in lease format: compare moments).
+    const view = currentProcView();
+    if (view) {
+        const p = view.lookup(pid);
+        if (p === "gone")
+            return false;
+        if (p)
+            return !start || p.start === start || (recordedStartEpochMs(start) ?? NaN) === recordedStartEpochMs(p.start);
+    }
+    const t = view ? new Map() : procTable();
     if (t.size) {
         const p = t.get(pid);
         return !!p && (!start || p.start === start);
@@ -166,7 +175,7 @@ export function provenProcess(pid, start) {
     const known = residentStartOf(pid);
     if (known)
         return known === start;
-    return procTable().size > 0 && sameProcess(pid, start);
+    return (currentProcView() !== null || procTable().size > 0) && sameProcess(pid, start);
 }
 /** This process's ancestors, nearest first (the shell, the agent CLI, its parents …). */
 export function ancestors(pid = process.pid, max = 16) {
@@ -211,6 +220,164 @@ export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS) {
     return psEvidence = { at, table };
 }
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
+const psAsync = (args, timeoutMs) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: PS_UTC_ENV() }, 
+// Exit 1 with no row: no such pid (freshFrom confirms it with ESRCH).
+(e, out) => (e && e.code !== 1 ? reject(e) : resolve(out ?? ""))));
+const PS_UTC_ENV = () => ({ ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" });
+const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4})\s*$/;
+/** Up to this many pids are read one `ps -p` each (about 2.5 ms, in parallel when async); more read one full table (about 30 ms).
+ *  Never `ps -p <list>`: on macOS a list costs 0.25-0.7 s (T332). */
+const TARGETED_MAX = 8;
+const psArgs = (pids) => pids.length === 1 ? ["-o", "pid=,ppid=,stat=,lstart=", "-p", String(pids[0])] : ["-A", "-o", "pid=,ppid=,stat=,lstart="];
+const probeGone = (pid) => { try {
+    process.kill(pid, 0);
+    return false;
+}
+catch (e) {
+    return e.code === "ESRCH";
+} };
+/** Each pid's answer from ps output (null output: the read failed). A pid missing from a successful read is gone only on ESRCH. */
+function freshFrom(pids, out, into) {
+    const rows = new Map();
+    for (const line of (out ?? "").split("\n")) {
+        const m = PS_ROW.exec(line);
+        if (m)
+            rows.set(Number(m[1]), { ppid: Number(m[2]), zombie: m[3].includes("Z"), start: `ps-utc:${m[4].replace(/\s+/g, " ")}` });
+    }
+    for (const pid of pids) {
+        const r = rows.get(pid);
+        into.set(pid, r ? (r.zombie ? "gone" : { ppid: r.ppid, start: r.start }) : out !== null && probeGone(pid) ? "gone" : null);
+    }
+}
+function linuxFresh(pid) {
+    const p = readLinuxProcess(pid);
+    return p ? (p.dead ? "gone" : { ppid: p.ppid, start: p.start }) : probeGone(pid) ? "gone" : null;
+}
+const validPids = (pids) => [...new Set(pids)].filter(p => Number.isSafeInteger(p) && p > 0);
+/** T935: on the RPC worker, reads several pids in parallel on the daemon thread while the worker waits; unset elsewhere. */
+export const procParallel = { readSync: null };
+/** Read `pids` now, synchronously. Nothing is cached: every call reads. */
+export const readProcsFresh = (pids, timeoutMs = 1000) => procReadSeams.readSync(validPids(pids), timeoutMs);
+/** Read `pids` now, in parallel. Nothing is cached: every call reads. */
+export const readProcsFreshAsync = (pids, timeoutMs = 1000) => procReadSeams.readAsync(validPids(pids), timeoutMs);
+/** /proc on Linux (sync either way), else one `ps -p` per pid (the daemon thread's parallel read on the RPC worker). */
+function readSyncImpl(want, timeoutMs) {
+    const out = new Map();
+    if (procSeams.platform === "linux") {
+        for (const pid of want)
+            out.set(pid, linuxFresh(pid));
+        return out;
+    }
+    if (procParallel.readSync && want.length > 1 && want.length <= TARGETED_MAX)
+        return procParallel.readSync(want, timeoutMs);
+    const run = (group) => {
+        processEvidenceSpawns.count += 1;
+        let text;
+        try {
+            text = procSeams.ps(psArgs(group), { env: PS_UTC_ENV(), timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"] });
+        }
+        catch (e) {
+            const so = e;
+            text = so.status === 1 && typeof so.stdout === "string" ? so.stdout : null;
+        }
+        freshFrom(group, text, out);
+    };
+    if (want.length > TARGETED_MAX)
+        run(want);
+    else
+        for (const pid of want)
+            run([pid]);
+    return out;
+}
+async function readAsyncImpl(want, timeoutMs) {
+    const out = new Map();
+    if (procSeams.platform === "linux") {
+        for (const pid of want)
+            out.set(pid, linuxFresh(pid));
+        return out;
+    }
+    const groups = want.length > TARGETED_MAX ? [want] : want.map(p => [p]);
+    await Promise.all(groups.map(async (group) => {
+        processEvidenceSpawns.count += 1;
+        const text = await psAsync(psArgs(group), timeoutMs).catch(() => null);
+        freshFrom(group, text, out);
+    }));
+    return out;
+}
+/** Test seam: the platform's targeted readers, as one interface on every platform. Production code never reassigns them. */
+export const procReadSeams = {
+    readSync: readSyncImpl, readAsync: readAsyncImpl,
+};
+/**
+ * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
+ * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
+ * connection's next request can read them up front, in parallel.
+ */
+export class ProcView {
+    static VIEW_MAX_AGE_MS = 250;
+    asked = new Set();
+    seen = new Map();
+    deadlineAt;
+    /** Reads older than this (performance.now()) never answer: a re-check sets it to its own start (since). */
+    notBefore = -Infinity;
+    /** deadlineAt (Date.now() ms): each read gets only the time left, at most 1 s; past it a lookup is unknown and reads nothing. */
+    constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
+    left() { return Math.min(1000, this.deadlineAt - Date.now()); }
+    keep(at, reads) {
+        for (const [pid, p] of reads) {
+            if (p)
+                this.seen.set(pid, { at, p });
+            else
+                this.seen.delete(pid);
+        }
+    }
+    async prefetch(pids) {
+        const at = performance.now(), ms = this.left();
+        if (ms >= 1)
+            this.keep(at, await readProcsFreshAsync(pids, ms));
+    }
+    /** Until the returned restore runs, only reads taken from now on answer (a lease re-check reads fresh, never reuses). */
+    since() { const prior = this.notBefore; this.notBefore = performance.now(); return () => { this.notBefore = prior; }; }
+    lookupMany(pids) {
+        const now = performance.now(), out = new Map(), missing = [];
+        for (const pid of validPids(pids)) {
+            this.asked.add(pid);
+            const s = this.seen.get(pid);
+            if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS)
+                out.set(pid, s.p);
+            else
+                missing.push(pid);
+        }
+        const ms = this.left();
+        if (missing.length && ms < 1)
+            for (const pid of missing)
+                out.set(pid, null); // past the deadline: unknown, nothing read
+        else if (missing.length) {
+            const at = performance.now(), reads = readProcsFresh(missing, ms);
+            this.keep(at, reads);
+            for (const [pid, p] of reads)
+                out.set(pid, p);
+        }
+        return out;
+    }
+    lookup(pid) { return this.lookupMany([pid]).get(pid) ?? null; }
+    /** A process table over this view for an ancestry walk: get/has read on demand. `unknown` turns true once a lookup could not
+     *  be answered, so a walk broken by a failed read is unknown, never a refusal. Only get and has are served. */
+    table() {
+        const view = this;
+        return new (class extends Map {
+            unknown = false;
+            get(pid) { const p = view.lookup(pid); if (p === null)
+                this.unknown = true; return p && p !== "gone" ? p : undefined; }
+            has(pid) { return this.get(pid) !== undefined; }
+        })();
+    }
+}
+const views = new AsyncLocalStorage();
+/** The request view process evidence answers from, when an MBXRPC1 request is running; else null (the CLI's own reads). */
+export const currentProcView = () => views.getStore() ?? null;
+export const withProcView = (view, fn) => views.run(view, fn);
 /** T929: the cached process table when a read answered (not empty) at most maxAgeMs ago, else null. Never reads ps. */
 export const cachedProcTable = (maxAgeMs) => cache && cache.table.size && Date.now() - cache.at < maxAgeMs ? cache.table : null;
 export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };

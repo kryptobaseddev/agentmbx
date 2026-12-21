@@ -359,9 +359,9 @@ export function startMcpRelay(node, opts = {}) {
                 return;
             }
             if (buf.startsWith("MBXRPC1 ")) {
-                void rpc.answer(buf.slice(0, nl), c).then((line) => c.end(line));
+                rpc.serve(c, buf, HEADER_MAX);
                 return;
-            }
+            } // T935: many requests per connection
             let h, t;
             try {
                 h = parseRelayHeader(buf.slice(0, nl));

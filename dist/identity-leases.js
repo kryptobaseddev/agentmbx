@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.js";
-import { _resetPsEvidenceCache, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.js";
+import { _resetPsEvidenceCache, currentProcView, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.js";
 const callerContext = new AsyncLocalStorage();
 export const currentCaller = () => callerContext.getStore() ?? { pid: process.pid, invoker: process.ppid, env: process.env };
 /** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
@@ -125,6 +125,10 @@ function psInspectBatch(pids) {
 }
 /** Batched, cached process evidence for other pids: one inventory read per cache-miss set, never one per pid. */
 export function inspectLeaseProcesses(pids) {
+    // T935: inside an MBXRPC1 request, the request's own fresh read answers, never this process's shared cache.
+    const view = currentProcView();
+    if (view)
+        return new Map([...view.lookupMany(pids)].map(([pid, p]) => [pid, p === null ? UNKNOWN_PROCESS : p === "gone" ? { alive: false, start: null } : { alive: true, start: p.start }]));
     const now = performance.now();
     const out = new Map();
     const missing = [];

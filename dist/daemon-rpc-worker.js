@@ -3,8 +3,18 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { runRpcVerb } from "./daemon-rpc.js";
 import { MbxNode } from "./node.js";
+import { procParallel } from "./proc.js";
 const { home, host } = workerData;
 let node = null;
+// T935: a re-check of several pids reads them in parallel on the daemon thread (one ps -p each) while this thread waits. A read
+// that has not answered within its timeout is unknown for every pid, never retried from here.
+procParallel.readSync = (pids, ms) => {
+    const sab = new SharedArrayBuffer(8 + 16384), head = new Int32Array(sab, 0, 2);
+    parentPort.postMessage({ ps: { pids, ms, sab } });
+    if (Atomics.wait(head, 0, 0, ms + 50) === "timed-out" || Atomics.load(head, 0) !== 1)
+        return new Map(pids.map((p) => [p, null]));
+    return new Map(JSON.parse(Buffer.from(new Uint8Array(sab, 8, head[1])).toString("utf8")));
+};
 parentPort.on("message", (m) => {
     void (async () => {
         const flag = new Int32Array(m.flag);
@@ -13,11 +23,11 @@ parentPort.on("message", (m) => {
         let res;
         try {
             node ??= new MbxNode(home, { host });
-            res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt);
+            res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt, m.peer);
         }
         catch (e) {
             res = { v: 1, id: m.req.id, ok: false, error: { code: "E_RPC_WORKER", message: e.message, outcome: "unknown" } };
         }
-        parentPort.postMessage({ seq: m.seq, res });
+        parentPort.postMessage({ seq: m.seq, res, peer: m.peer });
     })();
 });
