@@ -18,6 +18,9 @@ test("hidden prefix collisions neither disclose IDs nor hide a visible message",
   assert.throws(() => n.ack(prefix, "stranger"), { code: "NOT_FOUND" });
   assert.equal(n.read(prefix, "reader").id, own);
   assert.equal(n.read(prefix, "sender").id, own);
+  // T958: the id index bounds the search; the match stays LIKE's case-insensitive prefix, and a wildcard is still a wildcard.
+  assert.equal(n.read(own.toLowerCase(), "reader").id, own);
+  assert.equal(n.read(`${own.slice(0, 25)}_`, "reader").id, own);
   assert.equal(n.ack(prefix, "reader"), own);
   n.linkIdentity("shell", "primary");
   const shell = n.send({ from: "sender", to: ["shell"], subject: "linked", body: "linked" }).envelope.id;

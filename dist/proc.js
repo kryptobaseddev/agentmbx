@@ -364,6 +364,20 @@ export class ProcView {
         return out;
     }
     lookup(pid) { return this.lookupMany([pid]).get(pid) ?? null; }
+    /** T958: the parents this request's reads so far show between `from` and `until` (both excluded), nearest first, at most `max`;
+     *  none when `from` is `until` (a walk that visits no parent).
+     *  Reads nothing: a re-check passes them to its own fresh lookupMany, so its ancestry walk costs one parallel read. */
+    readChain(from, until, max) {
+        const out = [];
+        for (let at = from; from !== until && out.length < max;) {
+            const s = this.seen.get(at), up = s && s.p !== "gone" ? s.p.ppid : 0;
+            if (up <= 0 || up === until || up === from || out.includes(up))
+                break;
+            out.push(up);
+            at = up;
+        }
+        return out;
+    }
     /** A process table over this view for an ancestry walk: get/has read on demand. `unknown` turns true once a lookup could not
      *  be answered, so a walk broken by a failed read is unknown, never a refusal. Only get and has are served. */
     table() {

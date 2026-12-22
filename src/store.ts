@@ -6,6 +6,7 @@ import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync,
 import { join } from "node:path";
 import type { Envelope } from "./envelope.ts";
 import { privatePath } from "./private-files.ts";
+import { stage } from "./rpc-stages.ts";
 import { version } from "./version.ts";
 
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
@@ -490,6 +491,7 @@ export class Store {
     const asked = depth || readOnly ? 0 : performance.now();
     this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
     const locked = depth || readOnly ? 0 : performance.now();
+    if (locked) stage("store: begin (write lock)");
     this.txDepth++;
     let committed = false;
     try {
@@ -502,7 +504,9 @@ export class Store {
       const failure = this.txFailure as { error: unknown } | null;
       if (failure) throw failure.error;
       if (!this.#rawDb.isTransaction) throw new Error("SQLite transaction ended before its callback returned");
+      if (locked) stage("store: rest of the transaction");
       this.db.exec(depth ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+      if (locked) stage("store: commit (WAL write)");
       committed = !depth;
       return r;
     } catch (e) {
@@ -522,6 +526,7 @@ export class Store {
       if (queued) {
         afterCommits.delete(this.db);
         if (committed) for (const fn of queued) try { fn(); } catch { /* advisory work after the commit never fails it */ }
+        if (committed) stage("store: after-commit hooks (wake bump touch)");
       }
     }
   }

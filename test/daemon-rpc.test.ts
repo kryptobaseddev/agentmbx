@@ -622,6 +622,34 @@ test("review 6 and unknown-retry: a re-check reads its own fresh evidence; unkno
   });
 });
 
+test("T958: a re-check reads the parents its selection walked in the same fresh read, not one read per parent", async (t) => {
+  const { execFileSync, spawn } = await import("node:child_process");
+  const { inspectIdentityControlCaller } = await import("../src/identity-control.ts");
+  // requester (sleep) -> its shell -> this process, the session's provider parent: the walk has one parent in between.
+  const sh = spawn("/bin/sh", ["-c", "/bin/sleep 30; true"], { stdio: "ignore" });
+  t.after(() => { sh.kill("SIGKILL"); });
+  const { readProcsFreshAsync } = await import("../src/proc.ts");
+  let leaf = 0;
+  for (let i = 0; i < 100 && !leaf; i++) {
+    await sleep(20);
+    try { leaf = Number(execFileSync("/usr/bin/pgrep", ["-P", String(sh.pid)], { encoding: "utf8" }).trim().split("\n")[0]) || 0; } catch { /* not yet */ }
+  }
+  assert.ok(leaf, "the shell's child started");
+  const start = (await birthOf(process.pid)).start, leafStart = ((await readProcsFreshAsync([leaf])).get(leaf) as { start: string }).start;
+  const d = { v: 1 as const, cli: "claude", session_id: "s", lease_session_id: "s", control_key: "k", mcp_pid: process.pid, mcp_start: start,
+    parent_pid: process.pid, parent_start: start, agent: "a", generation: null };
+  const stats = injectReads(t, {});
+  const view = new ProcView();
+  withProcView(view, () => {
+    assert.equal(inspectIdentityControlCaller(d, leaf, leafStart, true).state, "valid", "the selecting proof walked leaf -> shell -> this process");
+    const before = stats.reads;
+    assert.equal(inspectIdentityControlCaller(d, leaf, leafStart).state, "valid");
+    assert.equal(stats.reads - before, 1, "one fresh read answered the re-check and its whole walk");
+  });
+  assert.deepEqual(view.readChain(leaf, process.pid, 5), [sh.pid]);
+  assert.deepEqual(view.readChain(process.pid, process.pid, 5), [], "a caller that is the session's parent walks no parent");
+});
+
 test("review 7: a persistent MBXRPC1 connection outlives the control socket's 10 s idle limit", { timeout: 30_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-idle-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
   const relay = startMcpRelay(node);

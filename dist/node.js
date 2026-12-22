@@ -27,6 +27,7 @@ import { resolveLeadRecipients } from "./lead-record.js";
 import { isSlotName } from "./project-slot.js";
 import { autoAckRead } from "./unanswered.js";
 import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases } from "./project-mailbox.js";
+import { stage } from "./rpc-stages.js";
 import { ARCHIVED_DELIVERY_SQL, isImportedSource, LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, REPLY_EXPIRED_SQL, REPLY_RESOLVED_SQL, Store } from "./store.js";
 export const DEFAULT_PORT = 7373;
 export const RETRY_HOURS = 72;
@@ -942,6 +943,7 @@ export class MbxNode {
         const project = prebuilt ? { to: lead.to, notes: [] } : rewriteProjectAliases(this, lead.to, d.project, replySender);
         const to = project.to;
         let e = prebuilt ?? buildEnvelope({ ...d, to, from: `${fromName}@${this.host}`, known_projects: d.known_projects ?? this.knownProjects() });
+        stage("send: lead and project aliases, build envelope");
         // Positive host attestation comes from the current lease operation, never a draft flag.
         // A prebuilt owner-signed envelope is immutable: changing metadata would invalidate its approval.
         if (prebuilt?.meta.sender_verification === "leased" && (e.from !== `${fromName}@${this.host}` || !hasHeldIdentity(this.store, fromName)))
@@ -961,7 +963,9 @@ export class MbxNode {
                 e.meta.external_since = new Date(writer.root).toISOString();
             }
         }
+        stage("send: sender attestation and provenance");
         const r = this.route(e.to);
+        stage("send: route recipients (fan-out)");
         // T583: an urgent send mentions the agents its recipients resolved to (lead, role:, task: and project aliases included),
         // before signing, so wantsWake treats message and reply mail as wake-worthy for them. A nameless remote target can't be named.
         if (d.urgent && !prebuilt) {
@@ -1007,15 +1011,19 @@ export class MbxNode {
             if (rl)
                 e = attachRelayLease(e, rl);
         }
+        stage("send: mentions, lead marks, on-behalf-of");
         e = signEnvelope(e, this.host, this.key.publicKey, this.key.privateKey);
         const auth = e.authority ? checkAuthority(e, this.ownerPub, this.revoked()) : null;
+        stage("send: sign envelope");
         this.store.tx(() => {
             if (once) {
                 const prior = this.store.get(idempotencyKvKey(fromName, once.key));
                 if (prior)
                     throw Object.assign(new Error(`already sent as ${prior} (same idempotency key)`), { code: "IDEMPOTENT_DUPLICATE", id: prior });
             }
+            stage("send: idempotency check");
             this.store.insertMessage(e, "local", "local", auth);
+            stage("send: insert message");
             // Plain INSERT: a key that appeared since the check above aborts the whole send instead of overwriting it.
             if (once)
                 this.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?)").run(idempotencyKvKey(fromName, once.key), e.id);
@@ -1027,10 +1035,12 @@ export class MbxNode {
             for (const h of r.remote)
                 this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
                     .run(e.id, h, new Date().toISOString(), new Date().toISOString());
+            stage("send: recipient rows");
         });
         // T342: the post-tool hook's fast path must notice this delivery without starting node.
         for (const a of r.local)
             bumpPostToolMarkersForAgent(this.store.db, this.home, a);
+        stage("send: post-tool markers");
         if (auth && !auth.ok)
             r.warnings.push(`owner authority not attached: ${auth.reason}`);
         return { envelope: e, local: [...r.local], remote: [...r.remote], warnings: r.warnings, targets: r.targets,
@@ -1250,7 +1260,12 @@ export class MbxNode {
         AND substr(m.from_addr,1,instr(m.from_addr,'@')-1)=names.value)
       OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id AND d.agent=names.value))` : "";
         const scope = agent ? [JSON.stringify([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)]), this.host] : [];
-        const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.id LIKE ? ${visibility} LIMIT 6`).all(`${id}%`, ...scope);
+        // T958: LIKE is case-insensitive, so SQLite cannot search the id index with it and read every message (7 ms at 10k). Every
+        // stored id is an uppercase ULID (checkShape), so a prefix of letters and digits also bounds the index range of its uppercase
+        // form; LIKE still decides what matches.
+        const upper = id.toUpperCase(), range = /^[0-9A-Z]*$/.test(upper) ? [upper, `${upper}~`] : [];
+        const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.id LIKE ? ${range.length ? "AND m.id >= ? AND m.id < ?" : ""} ${visibility} LIMIT 6`)
+            .all(`${id}%`, ...range, ...scope);
         if (rows.length > 1)
             throw Object.assign(new Error(`id prefix ${id} matches ${rows.length === 6 ? "6+" : rows.length} messages (${rows.slice(0, 3).map((r) => r.id).join(", ")}…); use more characters`), { code: "AMBIGUOUS" });
         return rows[0] ? this.currentAuthority(rows[0]) : undefined;

@@ -83,12 +83,15 @@ const sameBirth = (p: ProcessEvidence, start: string): CallerVerdict =>
 /** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
 export function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable = false): CallerProof {
   // T935: in an MBXRPC1 request, a re-check (no reuseTable) answers only from reads it takes itself.
-  const restore = reuseTable ? null : currentProcView()?.since() ?? null;
-  try { return inspectCaller(target, requesterPid, requesterStart, reuseTable); } finally { restore?.(); }
+  const view = reuseTable ? null : currentProcView(), restore = view?.since() ?? null;
+  // T958: the parents this request's selection walked join the re-check's one fresh read (8 pids at most, proc.ts TARGETED_MAX,
+  // read in parallel), so its walk answers from that read instead of one ps per parent. Every answer is still read after since().
+  const chain = view ? view.readChain(requesterPid, target.parent_pid, 8 - new Set([requesterPid, target.parent_pid, target.mcp_pid]).size) : [];
+  try { return inspectCaller(target, requesterPid, requesterStart, reuseTable, chain); } finally { restore?.(); }
 }
 
-function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable: boolean): CallerProof {
-  const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid]);
+function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable: boolean, chain: number[]): CallerProof {
+  const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid, ...chain]);
   const requester = evidence.get(requesterPid) ?? UNKNOWN_PROCESS, parent = evidence.get(target.parent_pid) ?? UNKNOWN_PROCESS, mcp = evidence.get(target.mcp_pid) ?? UNKNOWN_PROCESS;
   // The ancestry walk must see a requester that may have spawned after any cached process table was taken. T929: a table at
   // most 1 s old answers only when it already holds this requester at its proven birth (the same process, so the same chain);

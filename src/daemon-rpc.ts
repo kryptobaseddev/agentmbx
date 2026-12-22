@@ -23,6 +23,7 @@ import { listIdentityStatus } from "./identity-status.ts";
 import { idempotencyKvKey, type MbxNode } from "./node.ts";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
+import { stage, stagesStart, stagesTake } from "./rpc-stages.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
@@ -39,7 +40,8 @@ export const RPC_INFLIGHT_MAX = 16, RPC_IDLE_MS = 5 * 60_000;
 export type RpcOutcome = "none" | "unknown" | "committed";
 export type RpcId = string | number | null;
 export type RpcError = { code: string; message: string; outcome: RpcOutcome; fix?: string };
-export type RpcResponse = { v: 1; id: RpcId; ok: true; data: unknown } | { v: 1; id: RpcId; ok: false; error: RpcError };
+/** stages (T958): ms per stage, only when the daemon runs with MBX_RPC_STAGES=1 (rpc-stages.ts). */
+export type RpcResponse = ({ v: 1; id: RpcId; ok: true; data: unknown } | { v: 1; id: RpcId; ok: false; error: RpcError }) & { stages?: Record<string, number> };
 export interface RpcRequest { v: 1; id: RpcId; verb: RpcVerb; args: Record<string, unknown>; deadline_ms: number }
 
 type ArgType = "string" | "boolean" | "int" | "list";
@@ -105,12 +107,19 @@ const WANTED_MAX = 16;
 
 /** Run one parsed request for the caller `pid` against `node`. Called on the RPC worker (or inline when no worker file ships). */
 export async function runRpcVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcResponse> {
+  stagesStart();
+  const r = await runPeerVerb(node, req, pid, deadlineAt, peer), stages = stagesTake();
+  return stages ? { ...r, stages } : r;
+}
+
+async function runPeerVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcResponse> {
   if (!pid) return runVerb(node, req, pid, deadlineAt);
   if (!peer?.start) return failure(req.id, "E_RPC_PEER", "the calling process has no proven birth; nothing ran", "none", "retry");
   // The request's own fresh read of the peer and of every pid the connection's last request visited, in parallel. Every read
   // gets only the time left before the answer margin.
   const view = new ProcView(deadlineAt - RPC_ANSWER_MARGIN_MS);
   await view.prefetch([pid, ...peer.wanted]);
+  stage("worker: peer re-read (ps)");
   if (Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS) return failure(req.id, "E_DEADLINE", `the calling process could not be read within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms");
   const p = view.lookup(pid);
   if (p === null) return failure(req.id, "E_RPC_PEER", "the calling process's evidence could not be read; nothing ran", "none", "retry");
@@ -161,6 +170,7 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
       }
     });
     await rpcSeams.afterVerb?.(req);
+    stage("worker: answer");
     return { v: 1, id: req.id, ok: true, data };
   } catch (e) {
     return failure(req.id, ...errorOf(node, req, e));
@@ -288,13 +298,22 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     const late = new Promise<"late">((res) => { timer = setTimeout(() => res("late"), Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now())); });
     try { return await Promise.race([p, late]); } finally { clearTimeout(timer); }
   };
+  /** T958: this thread's stages around the worker's own; the worker round trip less the worker's stages is the hop. */
+  const withHopStages = (r: RpcResponse): RpcResponse => {
+    stage("daemon: worker round trip");
+    const mine = stagesTake();
+    if (!mine) return r;
+    const { "daemon: worker round trip": trip = 0, ...rest } = mine, inner = Object.values(r.stages ?? {}).reduce((x, y) => x + y, 0);
+    return { ...r, stages: { ...rest, ...r.stages, "daemon: worker hop": Math.max(0, trip - inner) } };
+  };
   const tooLate = (req: RpcRequest) => answer(failure(req.id, "E_DEADLINE", `the calling process could not be verified within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms"));
   const host = {
     /** One answer line for one MBXRPC1 line from `sock`. Never throws. Without `conn` the line is a connection of its own. */
     async answer(line: string, sock: import("node:net").Socket, conn: Conn = newConn()): Promise<string> {
       const at = Date.now();
       let req: RpcRequest;
-      try { req = parseRpcLine(line); } catch (e) { return answer((e as { rpc?: RpcResponse }).rpc ?? failure(null, "E_RPC_MALFORMED", String(e))); }
+      stagesStart();
+      try { req = parseRpcLine(line); stage("daemon: parse"); } catch (e) { return answer((e as { rpc?: RpcResponse }).rpc ?? failure(null, "E_RPC_MALFORMED", String(e))); }
       if (req.verb === "version") return answer({ v: 1, id: req.id, ok: true, data: versionData() });
       const deadlineAt = at + req.deadline_ms;
       let pid = 0, peer: PeerBinding | undefined;
@@ -308,6 +327,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         }
         const bound = conn.proof;
         const p = await within(bound, deadlineAt);
+        stage("daemon: caller proof");
         if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS) return tooLate(req);
         if (!p) return answer(failure(req.id, "E_RPC_PEER", "the calling process could not be read from the socket's peer credentials; nothing ran", "none", "use the agentmbx CLI"));
         pid = p.pid;
@@ -315,7 +335,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         const r = await run(req, pid, deadlineAt, peer).catch((e: Error) => failure(req.id, "E_RPC_WORKER", e.message, "none"));
         if (peer.lost && conn.proof === bound) conn.proof = null; // gone or reborn: prove the socket's peer again
         else conn.wanted = peer.wanted;
-        return answer(r);
+        return answer(withHopStages(r));
       }
       try { return answer(await run(req, pid, deadlineAt)); }
       catch (e) { return answer(failure(req.id, "E_RPC_WORKER", (e as Error).message, "none")); }
