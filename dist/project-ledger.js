@@ -4,6 +4,8 @@ import { deliveryReceipts } from "./receipts.js";
 import { resolveProject } from "./project-key.js";
 import { SLOT_GLOB } from "./project-slot.js";
 import { projectIdentities, registeredIdentity } from "./registry.js";
+import { projectLabel, projectMailboxByKey } from "./project-mailbox.js";
+import { isImportedSource } from "./store.js";
 export { LEAD_DEFAULT_TTL_MS, LEAD_MAX_TTL_MS, leadSummary, makeLead, makeLeadRevocation, storeLead, revokeLead, activeLead, isLead, projectLeadView, projectLeadLine, resolveLeadRecipients, } from "./lead-record.js";
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const roleOf = (node, address) => {
@@ -38,6 +40,25 @@ export function inLedger(node, project, id) {
     const w = ledgerWhere(node, project);
     return !!node.store.db.prepare(`SELECT 1 FROM messages WHERE id=? AND ${w.sql}`).get(id, ...w.args);
 }
+/**
+ * The unacked mail of `project`'s office, newest first, metadata only: no subject, no body. Read-only: nothing is marked read
+ * or acked. Only the project's lead, inside its own held lease (readableSlots), may list it. `copy` marks a forwarded or
+ * owner-transferred copy; a direct or routed (sent to an alias) copy, or one of unknown source, is an original. Bounded: the inbox page (messages_page) and LIMIT.
+ */
+export function officeView(node, caller, project, limit = 20) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
+        fail("USAGE_ERROR", "limit must be between 1 and 100");
+    const box = projectMailboxByKey(node.store, resolveProject(project).key);
+    if (!box || !node.readableSlots(caller).includes(box.slot))
+        fail("NOT_LEAD", `only the lead of ${project}, in its own session, can list its office`);
+    const messages = node.inbox(box.slot, { newest: true, limit }).map((m) => {
+        const source = m.source ?? "unknown";
+        return { id: m.id, from: m.from_addr, kind: m.kind, ts: m.ts, needs_reply: JSON.parse(m.envelope).needs_reply === true, source, copy: isImportedSource(source) };
+    });
+    return { project, office: projectLabel(box), messages };
+}
+/** One office line: id, time, sender, kind, needs-reply, and the copy's source when it is not an original. */
+export const officeLine = (m) => `${m.id}  ${m.ts.slice(0, 19)}Z  ${m.from}  [${m.kind}]${m.needs_reply ? " needs-reply" : ""}${m.copy ? `  (${m.source} copy)` : ""}`;
 /** The project ledger for `caller` working in `project`. Bodies: the caller's own mail, or everything for the lead. */
 export function ledgerPage(node, caller, project, o = {}) {
     const limit = o.limit ?? 20;

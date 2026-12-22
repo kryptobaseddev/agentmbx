@@ -275,3 +275,23 @@ test("T493 AC4: project mail is left out of the project ledger before the page l
   assert.equal(privateIds.every((id) => mine.some((m) => m.id === id)), true);
   assert.match(textOf(await call(author, "mbx_read", { ids: [privateIds[0]!] })), /zebrafish secret body/);
 });
+
+test("T970 AC1: mbx_project view=office lists the lead's office newest first, metadata only, and marks nothing read; others are refused", async (t) => {
+  const w = world(t);
+  w.designate("agentmbx-lead");
+  const first = w.send(["agentmbx"]);
+  await new Promise((r) => setTimeout(r, 5));
+  const second = w.send(["agentmbx"], { kind: "request", needs_reply: true });
+  const lead = await w.connect(w.projA, { MBX_AGENT: "agentmbx-lead" });
+  const r = await call(lead, "mbx_project", { view: "office", limit: 1 });
+  const v = json(r);
+  assert.deepEqual(v.messages, [{ id: second, from: "agentmbx-builder@alpha", kind: "request", ts: v.messages[0].ts, needs_reply: true, source: "direct", copy: false }]);
+  assert.match(textOf(r), /newest first \(metadata only; nothing marked read\)/);
+  assert.equal(textOf(r).includes(SUBJECT) || textOf(r).includes("zebrafish"), false, "no subject or body");
+  const worker = await w.connect(w.projA, { MBX_AGENT: "worker" });
+  assert.match(await refused(worker, "mbx_project", { view: "office" }) ?? "", /only the lead/);
+  const d = w.db();
+  const states = d.prepare("SELECT state FROM deliveries WHERE msg_id IN (?,?)").all(first, second).map((x) => x.state);
+  d.close();
+  assert.deepEqual(states, ["delivered", "delivered"]);
+});
