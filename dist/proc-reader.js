@@ -7,8 +7,9 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 // Read per line `<seq> <pid> …`, answer `<seq> <token> …`, one token per pid. syscall 336 is proc_info: call 2 PIDINFO, flavor 3
 // TBSDINFO; struct proc_bsdinfo offsets as in mcp-relay.ts (pbi_status 4, pbi_pid 12, pbi_ppid 16, pbi_start_tvsec 120; 136
-// bytes). Status 5 is SZOMB. ESRCH (3) is gone only when kill 0 agrees; a live zombie gets ESRCH from proc_info but not from kill,
-// so it answers u and ps (stat Z) decides. Numbers only are passed to syscall (perl passes a string as a pointer).
+// bytes). ESRCH (3) is gone only when kill 0 agrees; a live zombie gets ESRCH from proc_info but not from kill, so it answers u and
+// ps (stat Z) decides. The status 5 (SZOMB) check is defensive only: this flavor does not answer a zombie today, but a kernel that
+// did must never make one look alive. Numbers only are passed to syscall (perl passes a string as a pointer).
 const READER_PL = [
     '$| = 1;',
     'while (my $l = <STDIN>) {',
