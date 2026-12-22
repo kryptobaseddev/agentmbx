@@ -3,6 +3,7 @@
 // sessions.pid_start byte-identical. The ps seam forces the BSD ps path, so these run on Linux CI too.
 // T954: with no fresh table, a lookup of one or two pids reads each with its own `ps -p <pid>` (about 2.5 ms, against about
 // 30 ms for the table); an unknown targeted read falls back to the table, and a fresh table still answers without a spawn.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";

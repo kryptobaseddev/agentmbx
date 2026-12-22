@@ -6,8 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store } from "../src/store.ts";
-import { IdentityLeases, inspectLeaseProcess, _resetEvidenceCacheForTests, type LeaseHolder, type ProcessEvidence } from "../src/identity-leases.ts";
-import { psEvidenceTable, readProcsFresh, _resetProcCache, procTable } from "../src/proc.ts";
+import { IdentityLeases, inspectLeaseProcess, inspectLeaseProcesses, _resetEvidenceCacheForTests, type LeaseHolder, type ProcessEvidence } from "../src/identity-leases.ts";
+import { processEvidenceSpawns, psEvidenceTable, readLinuxProcess, readProcsFresh, _resetProcCache, procTable } from "../src/proc.ts";
 import { writeLockSeams } from "../src/write-lock.ts";
 
 function guarded(t: TestContext) {
@@ -18,19 +18,30 @@ function guarded(t: TestContext) {
 }
 const self = (): LeaseHolder => ({ pid: process.pid, start: inspectLeaseProcess(process.pid).start!, keyFp: "aaaa-aaaa-aaaa-aaaa", cli: "test", sessionId: "s" });
 
-test("the seam fails a process read made while a write transaction is open, and allows it outside one", (t) => {
+test("under the write lock evidence entry points answer unknown without reading; the seam fails a read that gets through", (t) => {
   const store = guarded(t);
   _resetProcCache(); _resetEvidenceCacheForTests();
-  for (const read of [(): unknown => psEvidenceTable(0), (): unknown => readProcsFresh([process.pid]), (): unknown => procTable(0)])
-    assert.throws(() => store.tx(read), { code: "PROC_READ_UNDER_WRITE_LOCK" });
-  assert.equal(writeLockSeams.violations.length, 3);
+  const spawns = processEvidenceSpawns.count;
+  store.tx(() => {
+    assert.equal(psEvidenceTable(0), null);
+    assert.deepEqual([...readProcsFresh([process.pid])], [[process.pid, null]]);
+    assert.equal(procTable(0).size, 0);
+    assert.deepEqual(inspectLeaseProcess(process.pid), { alive: null, start: null }, "a cold cache is unknown, not a read");
+    store.tx(() => assert.deepEqual(inspectLeaseProcesses([process.ppid]).get(process.ppid), { alive: null, start: null }));
+  });
+  assert.equal(processEvidenceSpawns.count, spawns, "nothing was spawned under the lock");
+  // A read that reaches the platform under the lock (any path that skips the entry points) fails under the guard.
+  assert.throws(() => store.tx(() => readLinuxProcess(process.pid)), { code: "PROC_READ_UNDER_WRITE_LOCK" });
+  assert.equal(writeLockSeams.violations.length, 1);
   writeLockSeams.violations.length = 0;
-  // A nested savepoint is still under the lock; a read snapshot (BEGIN, no writer slot) and no transaction are not.
-  assert.throws(() => store.tx(() => store.tx(() => readProcsFresh([process.pid]))), { code: "PROC_READ_UNDER_WRITE_LOCK" });
-  writeLockSeams.violations.length = 0;
-  assert.doesNotThrow(() => store.readTx(() => readProcsFresh([process.pid])));
-  assert.doesNotThrow(() => readProcsFresh([process.pid]));
+  // A read snapshot (BEGIN, no writer slot) and no transaction read as before.
+  assert.equal(store.readTx(() => inspectLeaseProcess(process.pid)).alive, true);
+  assert.equal(inspectLeaseProcess(process.pid).alive, true);
+  // A table read before the lock still answers inside it.
+  assert.ok(procTable(0).size > 0);
+  assert.ok(store.tx(() => procTable().size) > 0);
   assert.equal(writeLockSeams.open, 0);
+  assert.deepEqual(writeLockSeams.violations, []);
 });
 
 test("claim, withHeld, renew and release read real process evidence only outside the write lock", (t) => {

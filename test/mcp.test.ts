@@ -1,3 +1,4 @@
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { sendLeased } from "./helpers/leased-send.ts";
 // Drive `mbx mcp` with the official MCP client over stdio.
 import { test } from "node:test";

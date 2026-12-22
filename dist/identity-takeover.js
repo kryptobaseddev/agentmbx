@@ -48,7 +48,7 @@ export function providerLabel(pid, table = procTable()) {
 }
 const lastActivity = (node, row) => parseActivity(node.store.get(activityKey(row.name)))?.at ?? row.claimed_at;
 /** T469: a live holder under this session's own provider is the caller's own MCP, and force is not consent to replace it. */
-export function refuseSelfTakeover(row, claimant, evidence = inspectLeaseProcess(row.holder_pid), lastActivity = row.claimed_at) {
+export function refuseSelfTakeover(row, claimant, evidence = inspectLeaseProcess(row.holder_pid), lastActivity = row.claimed_at, ownProvider = () => sameLiveProvider(row.holder_pid, claimant)) {
     if (row.released_at !== null || row.cli !== claimant.cli || row.session_id !== claimant.lease_session_id)
         return;
     // T608: a sibling idle for the stale threshold is stuck, not serving; the owner may replace it.
@@ -56,7 +56,7 @@ export function refuseSelfTakeover(row, claimant, evidence = inspectLeaseProcess
         return;
     if (!(evidence.alive === true && evidence.start === row.holder_start))
         return;
-    if (!sameLiveProvider(row.holder_pid, claimant))
+    if (!ownProvider())
         return;
     throw refused("identity takeover --force cannot target your own live session MCP; use the harness reconnect controls, never kill or hand-spawn MBX MCPs");
 }
@@ -83,7 +83,9 @@ export function applyIdentityTakeover(node, leases, approval, claimant, operatio
     if (operation.constructor.name === "AsyncFunction")
         throw refused("takeover operations must be synchronous");
     const { payload, sig } = identityTakeoverApprovalSchema.parse(approval);
-    procTable(); // refuseSelfTakeover → sameLiveProvider reads the table inside the write below (T591)
+    // T968: the provider walk (process table, argv0 ps) is read here, never under the write lock. Inside, the displaced holder must
+    // still be payload.previous (same pid, birth and session), so this verdict is about the row the transaction acts on.
+    const p = payload.previous, ownProvider = p.cli === claimant.cli && p.session_id === claimant.lease_session_id && sameLiveProvider(p.pid, claimant);
     return node.store.tx(() => {
         const owner = node.ownerPub, now = Date.now();
         if (!owner || fingerprint(owner) !== payload.owner_fp || !verifyData(owner, canonical(payload), sig))
@@ -103,7 +105,7 @@ export function applyIdentityTakeover(node, leases, approval, claimant, operatio
         const row = lease(node, payload.name);
         if (!row || row.released_at !== null || canonical(previousHolder(row)) !== canonical(payload.previous))
             throw refused("displaced identity generation changed after approval");
-        refuseSelfTakeover(row, claimant, leases.processEvidence(row.holder_pid), lastActivity(node, row));
+        refuseSelfTakeover(row, claimant, leases.processEvidence(row.holder_pid), lastActivity(node, row), () => ownProvider);
         if (!leases.release(payload.name, row.token))
             throw refused("displaced identity could not be released");
         // Retire only bindings belonging to the displaced key. Aliases may use a hook ID

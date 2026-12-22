@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname } from "node:path";
 import { readFileSync, readlinkSync } from "node:fs";
 import { procSeams, procTable } from "./proc.ts";
+import { noteProcRead, underWriteLock } from "./write-lock.ts";
 
 const RUNTIME = /^(?:node|bun)(?:\.exe)?$/;
 
@@ -9,6 +10,8 @@ const RUNTIME = /^(?:node|bun)(?:\.exe)?$/;
 function invokedExecutable(pid: number): string {
   // Linux comm is a mutable, truncated task name, not the executable identity.
   // Fail closed if procfs cannot establish the executable; argv is caller-controlled too.
+  if (underWriteLock()) return ""; // T968: never read under the store write lock; an unknown executable fails closed
+  noteProcRead("an executable read");
   if (process.platform === "linux") {
     try { return readlinkSync(`/proc/${pid}/exe`); } catch { return ""; }
   }
@@ -19,6 +22,8 @@ function invokedExecutable(pid: number): string {
 function darwinArgv0(pids: number[]): Map<number, string> {
   const out = new Map<number, string>();
   if (pids.length === 0) return out;
+  if (underWriteLock()) { for (const pid of pids) out.set(pid, ""); return out; } // T968: unknown, fails closed
+  noteProcRead("a ps argv read");
   const result = spawnSync("ps", ["-ww", "-o", "pid=,args=", "-p", pids.join(",")], { encoding: "utf8", timeout: 1000 });
   for (const line of (result.stdout ?? "").split("\n")) {
     const match = /^\s*(\d+)\s*(.*)$/.exec(line);
@@ -113,6 +118,8 @@ export const isOpencodeServiceArgv = (argv: readonly string[]): boolean =>
  *  in argv[0] fails closed as `unknown`). An empty map means the read failed. */
 export function processArgsTable(pids?: readonly number[]): Map<number, string[]> {
   const out = new Map<number, string[]>();
+  if (underWriteLock()) return out; // T968: an empty map is a failed read: callers fail closed
+  noteProcRead("a process argv table read");
   try {
     if (procSeams.platform === "linux") {
       for (const p of pids ?? []) {

@@ -7,6 +7,10 @@
 export const writeLockSeams = { open: 0, guard: process.env.MBX_TEST_PROC_WRITE_LOCK === "1", violations: [] as string[] };
 
 let reported = false;
+/** True while this thread holds the store write lock. Evidence entry points then answer from what was read before the lock (their
+ *  caches) or unknown, and never read: unknown still refuses, so a cold cache costs a retry, never a read under the lock. */
+export const underWriteLock = (): boolean => writeLockSeams.open > 0;
+
 /** Called at every process-evidence read. Under the guard, a read while a write transaction is open fails. */
 export function noteProcRead(what: string): void {
   if (!writeLockSeams.guard || writeLockSeams.open === 0) return;

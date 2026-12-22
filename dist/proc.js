@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.js";
-import { noteProcRead } from "./write-lock.js";
+import { noteProcRead, underWriteLock } from "./write-lock.js";
 /** lsof by absolute path: it lives in /usr/sbin on macOS, which a launchd or systemd service's PATH usually lacks (T890). */
 export const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(p => existsSync(p)) ?? "lsof";
 /** fstat identity of both client pipe ends; inherited fds and exec keep it. On macOS separate live socket connections can share it, so claimMcpConnection confirms a collision with lsof (T564). */
@@ -123,15 +123,20 @@ function readProcTable(maxAgeMs) {
     }
     return table;
 }
+const LOCKED_TABLE_MAX_MS = 5_000;
 export function procTable(maxAgeMs = 2_000) {
     const snapshot = snapshots.getStore();
+    if (snapshot && (!snapshot.active || performance.now() - snapshot.at > 5000))
+        return new Map();
+    if (snapshot?.table)
+        return snapshot.table;
+    // T968: under the store write lock, only a table read before it answers (at most LOCKED_TABLE_MAX_MS old, as a snapshot's);
+    // none is an empty table, which proof-required callers already treat as unknown. Never a read, warm cache or cold.
+    if (underWriteLock())
+        return cache && Date.now() - cache.at < LOCKED_TABLE_MAX_MS ? cache.table : new Map();
     if (!snapshot)
         return readProcTable(maxAgeMs);
-    if (!snapshot.active || performance.now() - snapshot.at > 5000)
-        return new Map();
-    if (!snapshot.table)
-        snapshot.table = readProcTable(maxAgeMs);
-    return snapshot.table;
+    return snapshot.table = readProcTable(maxAgeMs);
 }
 export const procStart = (pid) => (pid ? procTable().get(pid)?.start ?? null : null);
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
@@ -201,6 +206,8 @@ let psEvidence = null;
 export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS) {
     if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs)
         return psEvidence;
+    if (underWriteLock())
+        return null; // T968: no read under the store write lock; null is unknown
     noteProcRead("a ps evidence table read");
     const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
     processEvidenceSpawns.count += 1;
@@ -266,6 +273,9 @@ export const procParallel = { readSync: null };
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
 export const readProcsFresh = (pids, timeoutMs = 1000) => {
     const want = validPids(pids);
+    // T968: under the store write lock nothing is read: every pid is unknown (null), so the check refuses or retries after it.
+    if (underWriteLock())
+        return new Map(want.map((pid) => [pid, null]));
     if (want.length)
         noteProcRead("a fresh process read");
     return procReadSeams.readSync(want, timeoutMs);

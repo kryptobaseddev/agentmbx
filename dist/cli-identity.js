@@ -261,8 +261,11 @@ function withIdentity(node, selection, descriptors, operation) {
                 const proof = inspectIdentityControlCaller(descriptor, caller.pid, start);
                 if (proof.state === "invalid")
                     throw refused("the calling process no longer matches this session's identity holder");
+                // An unknown proof never takes the write lock: it is refused (and retried) before the transaction.
+                if (!proof.valid)
+                    throw refused("caller process evidence became stale; retry after inspection");
                 const guarded = () => {
-                    if (!proof.valid || performance.now() - proof.at > 5000)
+                    if (performance.now() - proof.at > 5000)
                         throw refused("caller process evidence became stale; retry after inspection");
                     if (canonical(findIdentityControl(node.store, descriptor.cli, descriptor.session_id)) !== canonical(descriptor)
                         || !matches(descriptor, rowFor(node, descriptor.agent)))

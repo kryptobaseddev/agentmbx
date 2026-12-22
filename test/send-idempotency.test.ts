@@ -1,4 +1,5 @@
 // T735: agentmbx send --idempotency-key sends once per sender and key (CLEO's watcher retries).
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";

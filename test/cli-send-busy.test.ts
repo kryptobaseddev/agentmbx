@@ -1,5 +1,6 @@
 // TBD-SEND: a send survives a write lock held longer than SQLite's busy timeout, gives up with a distinct STORE_BUSY exit
 // past its deadline, and a retried send with the same idempotency key is never stored twice.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";

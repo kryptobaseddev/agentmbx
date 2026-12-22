@@ -1,5 +1,6 @@
 // T209 (v0.5.2 R6): prune retires only generated, unheld, empty, inactive mailboxes; forward moves unread mail with the
 // owner's signature; messages are never deleted and a retired name comes back when it is claimed.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
