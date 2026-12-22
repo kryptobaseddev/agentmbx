@@ -5,13 +5,14 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { createConnection } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { procReadSeams } from "../src/proc.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { mcpRelayCheck } from "../src/mcp-lifecycle.ts";
-import { parseRelayHeader, relaySessionPath, startMcpRelay } from "../src/mcp-relay.ts";
+import { kernelPeer, parseRelayHeader, relaySessionPath, shimPeer, startMcpRelay } from "../src/mcp-relay.ts";
 
 const children = (pid: number) => String(execFileSync("/bin/ps", ["-A", "-o", "pid=,ppid=,comm="])).split("\n")
   .map(l => l.trim().split(/\s+/)).filter(f => Number(f[1]) === pid).map(f => f.slice(2).join(" "));
@@ -96,6 +97,56 @@ test("the shim relays a session to the daemon, which serves it and survives a da
   assert.equal(relay.sessions.size, 0);
   assert.equal(existsSync(relaySessionPath(home, shim)), false);
   assert.equal(node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get(), undefined, "the lease is released");
+});
+
+test("T957: shimPeer accepts the shim's descendant holding the peer end and refuses any other pid", { skip: process.platform !== "darwin" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-shimpeer-")), path = join(root, "s.sock");
+  const got = new Promise<Socket>((res) => { const srv = createServer((c) => { c.pause(); res(c); }); srv.listen(path); t.after(() => { srv.close(); rmSync(root, { recursive: true, force: true }); }); });
+  await new Promise(r => setTimeout(r, 50));
+  // sh -> nc, as the shim's `nc -U "$_s"`: nc holds the peer end, its parent is the shim.
+  const sh = spawn("/bin/sh", ["-c", `sleep 3 | nc -U '${path}'`], { stdio: "ignore" });
+  const other = spawn("/bin/sleep", ["3"]);
+  t.after(() => { sh.kill(); other.kill(); });
+  const c = await got;
+  assert.ok(await kernelPeer(c), "the kernel names the holder, so shimPeer does not fall back to lsof");
+  assert.equal(await shimPeer(c, sh.pid!), true);
+  assert.equal(await shimPeer(c, other.pid!), false);
+  // A reborn holder: the holder's ps birth is not the kernel's, so the pid is not trusted even though it is the shim's child.
+  const saved = procReadSeams.readAsync;
+  procReadSeams.readAsync = async (pids) => new Map(pids.map(p => [p, { ppid: sh.pid!, start: "ps-utc:Mon Jan 1 00:00:00 2001" }]));
+  try { assert.equal(await shimPeer(c, sh.pid!), false, "a birth mismatch is refused"); } finally { procReadSeams.readAsync = saved; }
+  c.destroy();
+});
+
+test("T957: a registration's claimed parent is always checked, even when the shim's ps read fails", { skip: process.platform !== "darwin" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-relayppid-")), home = join(root, "mail");
+  const node = new MbxNode(home, { host: "alpha" });
+  let relay = startMcpRelay(node);
+  t.after(() => { relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  for (let i = 0; i < 50 && !existsSync(join(home, "mcp.sock")); i++) await new Promise(r => setTimeout(r, 20));
+  // A real shim-shaped peer (sh, its nc holds the connection) that names its own pid and a parent of its choosing.
+  let failFor = 0;
+  const register = (ppid: number | "real") => new Promise<string>((res) => {
+    const env64 = Buffer.from("MBX_AGENT=thief\0").toString("base64"), cwd64 = Buffer.from("/").toString("base64");
+    const sh = spawn("/bin/sh", ["-c", `printf 'MBXRELAY1 %s %s 0 %s %s\\n' "$$" "${ppid === "real" ? process.pid : ppid}" ${cwd64} ${env64} | nc -U '${join(home, "mcp.sock")}'`]);
+    if (failFor === -1) failFor = sh.pid!;
+    let answer = ""; sh.stdout.on("data", d => { answer += d; }); sh.on("close", () => res(answer));
+  });
+  assert.match(await register(1), /^error shim \d+ is not a live child of 1\n$/, "a parent mismatch is refused");
+  // The shim's own ps -p read fails (unknown, as a timed-out ps): the full table decides, so a forged parent is still refused.
+  const saved = procReadSeams.readAsync;
+  procReadSeams.readAsync = async (pids, ms) => { const m = await saved(pids, ms); if (failFor > 0 && pids.includes(failFor)) m.set(failFor, null); return m; };
+  try {
+    failFor = -1;
+    assert.match(await register(1), /^error shim \d+ is not a live child of 1\n$/, "a failed read never accepts a forged parent");
+    assert.equal(relay.sessions.size, 0);
+    // An unreadable table as well: refused, never skipped.
+    relay.stop(); relay = startMcpRelay(node, { table: () => new Map() });
+    for (let i = 0; i < 50 && !existsSync(join(home, "mcp.sock")); i++) await new Promise(r => setTimeout(r, 20));
+    failFor = -1;
+    assert.match(await register("real"), /^error shim \d+ is not a live child of \d+\n$/, "no evidence of the parent: refused");
+  } finally { procReadSeams.readAsync = saved; }
+  assert.equal(relay.sessions.size, 0);
 });
 
 test("no daemon: the shim runs the in-process server", { skip: process.platform === "win32" }, async (t) => {

@@ -2,7 +2,7 @@
 // MCP cold start, idle RSS) against one or two builds, each in its own temp MBX_HOME, HOME and XDG dirs with its own daemon.
 // It never touches ~/.local/share/agentmbx or the live daemon: every child gets a built-from-scratch environment.
 //
-//   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,e2e,cold,rss] [--json <file>]
+//   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,hook,e2e,cold,rss] [--json <file>]
 //
 // The current build is this checkout's dist/ (bin/agentmbx.js without AGENTMBX_DEV), the same shape npm installs.
 // Prints a markdown table (flow, baseline p50/p95, current p50/p95, speedup); flows a build lacks are n/a.
@@ -19,7 +19,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const arg = (k: string) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : undefined; };
 const N = Math.max(1, Number(arg("n") ?? 30));
-const ONLY = new Set((arg("only") ?? "cli,rpc,mcp,e2e,cold,rss").split(","));
+const ONLY = new Set((arg("only") ?? "cli,rpc,mcp,hook,e2e,cold,rss").split(","));
 const WARMUP = 3;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
@@ -142,6 +142,47 @@ function rpcConnection(sock: string) {
   return { ready, call, close: () => c.end() };
 }
 
+/** T957: a fake Claude for the hook rows. Its own pid is the provider pid: Claude's session file for that pid sits in the temp HOME
+ *  (~/.claude/sessions/<pid>.json, as Claude writes it), it starts the session's MCP server (the launcher's relay shim) and runs every
+ *  hook as Claude does, `sh <launcher> hook <event> --cli claude` with the hook JSON on stdin, so each hook's $PPID is this process.
+ *  The bench's own sessions share the bench's pid and would make the binding ambiguous, hence a process of its own. Each fast path is
+ *  first proven with a launcher that cannot start node (it exits 97 where the node hook would start), then timed through the real one;
+ *  a row whose proof fails fails the run.
+ *  argv: <launcher> <no-node launcher> <claude-posttool.sh> <n> <warm-up>. Prints {rows: {name: ms[]}} or {error}. */
+const HOOK_PROVIDER = String.raw`import { spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const [launcher, noNode, posttool, nStr, wStr] = process.argv.slice(2), N = Number(nStr), WARM = Number(wStr), sid = "bench-hook-" + process.pid;
+mkdirSync(join(process.env.HOME, ".claude/sessions"), { recursive: true });
+writeFileSync(join(process.env.HOME, ".claude/sessions", process.pid + ".json"), JSON.stringify({ pid: process.pid, sessionId: sid, cwd: process.cwd() }));
+const exec = (cmd, args, input, env = {}) => new Promise((res) => { const t0 = performance.now();
+  const c = spawn(cmd, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] }); let out = "", err = "";
+  c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { err += d; });
+  c.on("close", (code) => res({ code, out, err, ms: performance.now() - t0 })); c.stdin.end(JSON.stringify(input)); });
+const fail = (m) => { process.stdout.write(JSON.stringify({ error: m }) + "\n"); process.exit(0); };
+// The session's MCP server: initialize, then mbx_whoami, which binds the mailbox to this Claude session.
+const mcp = spawn("/bin/sh", [launcher, "mcp"], { stdio: ["pipe", "pipe", "ignore"] }); let buf = ""; const waiting = new Map();
+mcp.stdout.on("data", (d) => { buf += d; for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); waiting.get(m.id)?.(m); } });
+const rpc = (id, method, params) => new Promise((res) => { waiting.set(id, res); mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); });
+await rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bench-claude", version: "1" } });
+mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+const who = await rpc(2, "tools/call", { name: "mbx_whoami", arguments: {} });
+if (who.error || who.result?.isError) fail("mbx_whoami: " + JSON.stringify(who).slice(0, 300));
+const hook = (event, l = launcher, env) => exec("/bin/sh", [l, "hook", event, "--cli", "claude"], { session_id: sid, cwd: process.cwd(), hook_event_name: event, prompt: "hello", stop_hook_active: false }, env);
+const post = (l = launcher) => exec("/bin/sh", [posttool, "/bin/sh", l], { session_id: sid, cwd: process.cwd(), hook_event_name: "PostToolUse", tool_name: "Bash" });
+// The first prompt of the entry is the full hook's (resume notice, entry record); the first post-tool writes the marker the sh path compares.
+for (const f of [() => hook("prompt"), () => hook("prompt"), () => post(), () => post(), () => hook("stop")]) { const r = await f(); if (r.code !== 0) fail("priming hook exited " + r.code + ": " + r.err.slice(0, 300)); }
+const rows = {}, proven = {};
+const time = async (name, f, check) => { if (check) { const r = await check(); proven[name] = r.code === 0; }
+  const xs = []; for (let i = 0; i < N + WARM; i++) { const r = await f(); if (r.code !== 0) fail(name + " exited " + r.code + ": " + r.err.slice(0, 300)); if (i >= WARM) xs.push(r.ms); } rows[name] = xs; };
+await time("Claude prompt hook, fast path (MBXHOOK1 via the launcher)", () => hook("prompt"), () => hook("prompt", noNode));
+await time("Claude prompt hook, node path (MBX_HOOK_FASTPATH=0)", () => hook("prompt", launcher, { MBX_HOOK_FASTPATH: "0" }));
+await time("Claude post-tool hook, claude-posttool.sh (nothing new)", () => post(), () => post(noNode));
+await time("Claude Stop hook, fast path (MBXSTOP1 via the launcher)", () => hook("stop"), () => hook("stop", noNode));
+mcp.stdin.end(); process.stdout.write(JSON.stringify({ rows, proven }) + "\n");
+await new Promise((r) => { mcp.once("close", r); setTimeout(r, 3000); }); process.exit(0);
+`;
+
 async function timed(n: number, f: (i: number) => Promise<unknown>): Promise<Stats> {
   for (let i = 0; i < WARMUP; i++) await f(-1 - i);
   const xs: number[] = [];
@@ -218,6 +259,21 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
           if (!x.ok) throw new Error(`rpc status: ${x.error?.code} ${x.error?.message}`);
         }));
       }
+    }
+
+    if (ONLY.has("hook")) {
+      // The fast paths need the daemon's MBXHOOK1/MBXSTOP1 answers and the sh posttool marker check; each row is proven first (see HOOK_PROVIDER).
+      const script = join(w.root, "hook-provider.mjs"), noNode = join(w.root, "agentmbx-no-node");
+      writeFileSync(script, HOOK_PROVIDER);
+      const text = launcherScript({ node: process.execPath, entry: bin }), cut = text.indexOf('\nnode="$AGENTMBX_NODE"');
+      if (cut < 0) throw new Error("launcher has no node section to cut");
+      writeFileSync(noNode, `${text.slice(0, cut)}\nexit 97\n`, { mode: 0o755 });
+      const r = JSON.parse((await run(process.execPath, [script, launcher, noNode, join(b.pkg, "skill", "scripts", "claude-posttool.sh"), String(N), String(WARMUP)],
+        { ...w.env, MBX_AGENT: "bench-hook", MBX_CLI: "claude" }, w.proj)).stdout.trim().split("\n").pop()!) as { rows?: Record<string, number[]>; proven?: Record<string, boolean>; error?: string };
+      if (r.error) throw new Error(`hook rows: ${r.error}`);
+      const unproven = Object.keys(r.rows!).filter((k) => r.proven![k] === false);
+      if (unproven.length) throw new Error(`${b.version}: the fast path did not answer without node (the no-node launcher exited nonzero): ${unproven.join("; ")}`);
+      for (const [k, xs] of Object.entries(r.rows!)) out.set(k, stats(xs));
     }
 
     if (ONLY.has("mcp")) {

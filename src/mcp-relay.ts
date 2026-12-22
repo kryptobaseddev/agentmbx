@@ -15,7 +15,7 @@ import { inspectLeaseProcess, IdentityLeases } from "./identity-leases.ts";
 import { runMcp, type McpProc } from "./mcp.ts";
 import { relaySessionDir, relayWakePath } from "./mcp-lifecycle.ts";
 export { relaySessionDir };
-import { LSOF, procTable } from "./proc.ts";
+import { expireProcTables, LSOF, procTable, readProcsFreshAsync, recordedStartEpochMs } from "./proc.ts";
 import { claudeBoundAgent, runPromptFastPath } from "./prompt-hook.ts";
 import { readPostToolMarker, writePostToolLast } from "./posttool.ts";
 import { activityKey } from "./identity-availability.ts";
@@ -238,15 +238,32 @@ export function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null>
   }));
 }
 
+/** T957: peerUnder from the kernel. kernelPeer names the process holding the peer end (about 5 ms) and one `ps -p` per hop walks
+ *  its parents up to the shim (about 2.5 ms each), in place of a full ps table and an lsof (about 75 ms on every registration
+ *  and again on every session connection). The holder's ps birth must be the kernel's birth second, else its pid was reborn in
+ *  between: refused. The same four hops as peerUnder. No kernel answer (no perl, off macOS, a holder not proven): peerUnder over
+ *  a fresh table, as before. `sock` must be paused, with nothing written, until this settles (kernelPeer). */
+export async function shimPeer(sock: Socket, pid: number, table: () => Table = () => procTable(0)): Promise<boolean> {
+  const k = await kernelPeer(sock);
+  if (!k) return peerUnder(sock, pid, table());
+  for (let x = k.pid, i = 0; ; i++) {
+    if (x === pid) return true;
+    if (i === 3 || x <= 1) return false;
+    const r = (await readProcsFreshAsync([x], 1000)).get(x);
+    if (!r || r === "gone" || (i === 0 && recordedStartEpochMs(r.start) !== Math.floor(k.bornUs / 1e6) * 1000)) return false;
+    x = r.ppid;
+  }
+}
+
 interface Session { pid: number; ppid: number; server: Server; closers: (() => void)[]; ended: boolean; sock?: Socket }
 
 /** Listen for shims; returns the live sessions and a stop that ends them without telling the shims the sessions are over. */
-export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?: () => Table; peer?: typeof peerUnder } = {}) {
+export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?: () => Table; peer?: (sock: Socket, pid: number) => Promise<boolean> } = {}) {
   const run = opts.run ?? runMcp;
   // The shim must be a live child of the harness it names.
   // A fresh table: a shim that just started is not in a cached one. An unreadable table never ends a session.
   const table = opts.table ?? (() => procTable(0));
-  const peer = opts.peer ?? peerUnder;
+  const peer = opts.peer ?? ((sock: Socket, pid: number) => shimPeer(sock, pid, table));
   const rpc = startRpcHost(node, peerPid, { kernelPeer });
   const alive = (pid: number, ppid: number, t = table()) => !t.size || t.get(pid)?.ppid === ppid;
   const home = node.home, dir = relaySessionDir(home), sessions = new Map<number, Session>();
@@ -284,9 +301,12 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     let taken = false;
     s.server.on("connection", (sock: Socket) => {
       if (taken) { sock.destroy(); return; }
-      // No pause(): a socket with no data listener yet buffers, and the transport's listener starts the flow (an explicit pause would stick).
-      void peer(sock, h.pid, table()).then((ok) => {
+      // Paused while the kernel reads the peer (shimPeer). An explicit pause sticks, so the transport's data listener resumes the flow.
+      sock.pause();
+      const flow = (ev: string | symbol) => { if (ev === "data") { sock.off("newListener", flow); process.nextTick(() => sock.resume()); } };
+      void peer(sock, h.pid).then((ok) => {
         if (!ok || taken || s.ended) { sock.destroy(); return; }
+        sock.on("newListener", flow);
         serve(sock);
       });
     });
@@ -326,19 +346,23 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       if (buf.startsWith("MBXPOST1 ")) { c.end(postToolAnswer(node, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXSTOP1 ")) { c.end(stopAnswer(node, buf.slice(0, nl))); return; }
       if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX); return; } // T935: many requests per connection
-      let h: RelayHeader, t: Table;
+      let h: RelayHeader;
       try {
         h = parseRelayHeader(buf.slice(0, nl));
-        t = table();
-        if (!alive(h.pid, h.ppid, t)) throw new Error(`shim ${h.pid} is not a live child of ${h.ppid}`);
         // A shim registers again only after its connection dropped, which ends its session here. A live session is
         // never handed to a second registration, so no other process can take a session over through this socket.
         if (sessions.has(h.pid)) throw new Error(`session ${h.pid} is already live`);
       }
       catch (e) { c.end(`error ${(e as Error).message}\n`); return; }
-      // Only the shim itself (its nc) may register as the shim: another process naming its pid is refused.
-      void peer(c, h.pid, t).then((ok) => {
+      // T957: the shim's parent is read fresh (one ps -p, not the full table) while the kernel names the peer. A failed read falls
+      // back to a fresh full table, and an unreadable table refuses: the claimed parent is always checked. Only the shim itself (its
+      // nc) may register as the shim: another process naming its pid is refused. `c` is already paused, as shimPeer needs.
+      void Promise.all([readProcsFreshAsync([h.pid], 1000), peer(c, h.pid)]).then(([r, ok]) => {
+        const read = r.get(h.pid), parent = read === "gone" ? null : read ? read.ppid : table().get(h.pid)?.ppid;
+        if (parent !== h.ppid) { c.end(`error shim ${h.pid} is not a live child of ${h.ppid}\n`); return; }
         if (!ok) { c.end(`error the connecting process is not shim ${h.pid}\n`); return; }
+        // The hosted server records the shim's and the harness's births next; a cached table from before they started lacks them.
+        expireProcTables();
         if (sessions.has(h.pid)) { c.end(`error session ${h.pid} is already live\n`); return; }
         open(h, (err) => c.end(err ? `error ${err.message}\n` : "ok\n"));
       });

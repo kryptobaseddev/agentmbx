@@ -326,6 +326,9 @@ export const currentProcView = (): ProcView | null => views.getStore() ?? null;
 export const withProcView = <T>(view: ProcView, fn: () => T): T => views.run(view, fn);
 /** T929: the cached process table when a read answered (not empty) at most maxAgeMs ago, else null. Never reads ps. */
 export const cachedProcTable = (maxAgeMs: number): Map<number, Proc> | null => cache && cache.table.size && Date.now() - cache.at < maxAgeMs ? cache.table : null;
+/** T957: drop the cached tables (not this process's remembered birth), so the next lookup reads a process born since: the daemon's
+ *  relay proves a new shim without a full table and then calls this, as its full read used to refresh the cache. */
+export const expireProcTables = (): void => { cache = null; psEvidence = null; };
 export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };
 
 /**

@@ -16,6 +16,9 @@ async function fixture(t: { after: (fn: () => void | Promise<void>) => void }, l
   t.after(async () => { if (leased) await client.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   if (leased) await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"],
     env: { ...process.env, MBX_HOME: home, MBX_AGENT: "reader", MBX_CLI: "claude", AGENTMBX_DEV: "1" } as Record<string, string> }));
+  // connect() returns at initialize; the server claims its lease afterwards (runMcp -> configureMcp after `initialized`). A tool
+  // call waits for that, so the CLI below never races the claim ("no current identity lease belongs to this caller", T957 CI).
+  if (leased) await client.callTool({ name: "mbx_whoami", arguments: {} });
   const cli = (...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], {
     encoding: "utf8", input: "", env: { ...process.env, MBX_HOME: home, MBX_AGENT: "", MBX_DEBUG: "", AGENTMBX_DEV: "1" }, timeout: 20_000,
   });
