@@ -5,13 +5,13 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { createConnection } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { mcpRelayCheck } from "../src/mcp-lifecycle.ts";
-import { parseRelayHeader, relaySessionPath, startMcpRelay } from "../src/mcp-relay.ts";
+import { kernelPeer, parseRelayHeader, relaySessionPath, shimPeer, startMcpRelay } from "../src/mcp-relay.ts";
 
 const children = (pid: number) => String(execFileSync("/bin/ps", ["-A", "-o", "pid=,ppid=,comm="])).split("\n")
   .map(l => l.trim().split(/\s+/)).filter(f => Number(f[1]) === pid).map(f => f.slice(2).join(" "));
@@ -96,6 +96,21 @@ test("the shim relays a session to the daemon, which serves it and survives a da
   assert.equal(relay.sessions.size, 0);
   assert.equal(existsSync(relaySessionPath(home, shim)), false);
   assert.equal(node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get(), undefined, "the lease is released");
+});
+
+test("T957: shimPeer accepts the shim's descendant holding the peer end and refuses any other pid", { skip: process.platform !== "darwin" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-shimpeer-")), path = join(root, "s.sock");
+  const got = new Promise<Socket>((res) => { const srv = createServer((c) => { c.pause(); res(c); }); srv.listen(path); t.after(() => { srv.close(); rmSync(root, { recursive: true, force: true }); }); });
+  await new Promise(r => setTimeout(r, 50));
+  // sh -> nc, as the shim's `nc -U "$_s"`: nc holds the peer end, its parent is the shim.
+  const sh = spawn("/bin/sh", ["-c", `sleep 3 | nc -U '${path}'`], { stdio: "ignore" });
+  const other = spawn("/bin/sleep", ["3"]);
+  t.after(() => { sh.kill(); other.kill(); });
+  const c = await got;
+  assert.ok(await kernelPeer(c), "the kernel names the holder, so shimPeer does not fall back to lsof");
+  assert.equal(await shimPeer(c, sh.pid!), true);
+  assert.equal(await shimPeer(c, other.pid!), false);
+  c.destroy();
 });
 
 test("no daemon: the shim runs the in-process server", { skip: process.platform === "win32" }, async (t) => {

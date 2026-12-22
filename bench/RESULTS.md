@@ -1,4 +1,4 @@
-# AgentMBX whole-integration benchmark (T942)
+# AgentMBX whole-integration benchmark (T942, re-measured for 0.5.100 in T957)
 
 Reproduce with `node bench/integration.ts --n 30 --baseline <dir>`, where `<dir>` is an installed package
 (`npm i --prefix <tmp> agentmbx@0.5.93`, then `<tmp>/node_modules/agentmbx`). Each build runs in its own temp
@@ -9,87 +9,122 @@ build is this checkout's `dist/` (`bin/agentmbx.js` without AGENTMBX_DEV), the s
 ## Results
 
 Machine: Mac17,16 (Apple M5 Pro, 18 cores, 64 GB), macOS 27.2.1, node v26.12.1.
-Measured at 2026-12-21 19:34Z on Apple M5 Pro (18 cores, 64 GB), darwin arm64, node v26.12.1, load average 2.78 3.47 3.61; N=30 timed runs per flow after 3 warm-up runs. Times in ms.
-The current build ran first, then the baseline, on the same machine a few minutes apart.
+Measured at 2026-12-22 00:46Z on Apple M5 Pro (18 cores, 64 GB), darwin arm64, node v26.12.1, load average 6.51 8.08 8.72; N=30 timed runs per flow after 3 warm-up runs. Times in ms.
+The current build ran first, then the baseline, on the same machine a few minutes apart. The machine was shared and busy (load average 6-12 from other agents' test runs), so rows within about 30% are noise; see "Reading the noise" below.
 
-| Flow | Baseline 0.5.93 p50 / p95 | Current 0.5.98 p50 / p95 | Current max | Speedup (p50) |
+| Flow | Baseline 0.5.93 p50 / p95 | Current 0.5.100 p50 / p95 | Current max | Speedup (p50) |
 |---|---|---|---|---|
-| RSS daemon idle at start (MB) | 90.4 MB | 90.7 MB |  | no change |
-| node -e 0 (process floor) | 73.6 / 79.3 | 75.6 / 79.0 | 79.6 | no change |
-| CLI module load only (import dist/cli.js) | 139.4 / 156.2 | 140.8 / 146.8 | 147.3 | no change |
-| CLI --version | 137.3 / 140.5 | 147.2 / 158.4 | 159.8 | 1.07x slower |
-| CLI whoami --json | 217.8 / 235.7 | 227.3 / 239.4 | 239.8 | no change |
-| CLI send | 264.5 / 289.2 | 234.3 / 247.1 | 256.0 | 1.13x faster |
-| CLI inbox --json | 248.4 / 272.9 | 216.3 / 249.3 | 252.6 | 1.15x faster |
-| CLI read | 239.3 / 311.4 | 218.8 / 230.6 | 230.7 | 1.09x faster |
-| CLI ack | 261.7 / 299.7 | 224.5 / 251.0 | 251.2 | 1.17x faster |
-| MBXRPC1 version | n/a | 0.0 / 0.1 | 0.3 | n/a |
-| MBXRPC1 status | n/a | 2.1 / 2.7 | 2.7 | n/a |
-| MBXRPC1 inbox | n/a | 4.0 / 4.7 | 5.2 | n/a |
-| MBXRPC1 send | n/a | 5.9 / 7.8 | 8.1 | n/a |
-| MBXRPC1 status, new connection per call | n/a | 51.0 / 58.3 | 72.1 | n/a |
-| MCP mbx_inbox (in-process) | 0.5 / 0.7 | 0.7 / 1.0 | 1.0 | 1.27x slower |
-| MCP mbx_send (in-process) | 1.6 / 1.9 | 1.6 / 2.1 | 3.3 | 1.05x slower |
-| MCP mbx_inbox (relay shim) | 0.6 / 0.7 | 0.6 / 0.8 | 1.5 | no change |
-| MCP mbx_send (relay shim) | 1.4 / 2.4 | 1.4 / 1.8 | 2.2 | no change |
-| E2E send to wake (in-process MCP) | 924.4 / 1395.3 | 936.8 / 1403.0 | 1438.9 | no change |
-| E2E send to wake (relay shim) | 985.1 / 1474.4 | 888.2 / 1419.2 | 1438.8 | 1.11x faster |
-| MCP cold start to initialize (in-process) | 174.8 / 180.3 | 178.5 / 194.5 | 205.4 | no change |
-| MCP cold start to initialize (relay shim) | 169.6 / 196.7 | 167.3 / 200.2 | 206.0 | no change |
-| RSS idle in-process MCP server (MB) | 103.6 MB | 105.6 MB |  | no change |
-| RSS daemon after the run (MB) | 158.8 MB | 179.6 MB |  | 1.13x larger |
+| RSS daemon idle at start (MB) | 90.5 MB | 90.2 MB |  | no change |
+| node -e 0 (process floor) | 123.4 / 138.2 | 81.3 / 89.6 | 91.0 | 1.52x faster |
+| CLI module load only (import dist/cli.js) | 259.4 / 278.0 | 177.9 / 199.2 | 199.8 | 1.46x faster |
+| CLI --version | 268.1 / 306.5 | 163.1 / 186.2 | 192.5 | 1.64x faster |
+| CLI whoami --json | 339.2 / 401.9 | 228.5 / 264.9 | 267.6 | 1.48x faster |
+| CLI send | 392.0 / 452.4 | 192.6 / 228.3 | 229.3 | 2.03x faster |
+| CLI inbox --json | 320.2 / 362.1 | 212.1 / 241.0 | 241.1 | 1.51x faster |
+| CLI read | 294.0 / 329.8 | 208.4 / 264.8 | 270.2 | 1.41x faster |
+| CLI ack | 312.0 / 326.7 | 215.7 / 245.7 | 251.4 | 1.45x faster |
+| MBXRPC1 version | n/a | 0.1 / 0.1 | 0.1 | n/a |
+| MBXRPC1 status | n/a | 2.6 / 2.9 | 3.0 | n/a |
+| MBXRPC1 inbox | n/a | 5.3 / 6.0 | 6.0 | n/a |
+| MBXRPC1 send | n/a | 8.4 / 9.7 | 9.9 | n/a |
+| MBXRPC1 status, new connection per call | n/a | 9.9 / 12.9 | 22.7 | n/a |
+| Claude prompt hook, fast path (MBXHOOK1 via the launcher) | 15.3 / 18.3 | 13.9 / 15.7 | 15.8 | 1.10x faster |
+| Claude prompt hook, node path (MBX_HOOK_FASTPATH=0) | 430.5 / 457.2 | 316.6 / 369.2 | 402.3 | 1.36x faster |
+| Claude post-tool hook, claude-posttool.sh (nothing new) | 18.1 / 22.8 | 18.0 / 21.5 | 21.6 | no change |
+| Claude Stop hook, fast path (MBXSTOP1 via the launcher) | 13.6 / 15.7 | 12.7 / 14.6 | 15.5 | 1.07x faster |
+| MCP mbx_inbox (in-process) | 0.7 / 1.0 | 0.8 / 1.1 | 1.2 | 1.17x slower |
+| MCP mbx_send (in-process) | 2.8 / 4.1 | 2.5 / 10.4 | 17.4 | 1.12x faster |
+| MCP mbx_inbox (relay shim) | 0.8 / 1.1 | 0.5 / 0.8 | 1.4 | 1.60x faster |
+| MCP mbx_send (relay shim) | 3.6 / 6.2 | 3.2 / 4.3 | 5.9 | 1.13x faster |
+| E2E send to wake (in-process MCP) | 929.5 / 1396.7 | 5.0 / 43.1 | 46.3 | 184.98x faster |
+| E2E send to wake (relay shim) | 961.4 / 1400.8 | 10.2 / 44.0 | 52.8 | 94.30x faster |
+| MCP cold start to initialize (in-process) | 233.8 / 267.2 | 163.3 / 196.2 | 197.8 | 1.43x faster |
+| MCP cold start to initialize (relay shim) | 189.8 / 221.4 | 50.9 / 90.7 | 94.6 | 3.73x faster |
+| RSS idle in-process MCP server (MB) | 107.1 MB | 93.4 MB |  | 1.15x smaller |
+| RSS daemon after the run (MB) | 146.5 MB | 170.7 MB |  | 1.17x larger |
 
 How to read it:
 
 - **CLI**: one `node bin/agentmbx.js <verb>` process per call, under the caller's lease (`--as --cli --session`).
-- **MBXRPC1**: one persistent connection to `mcp.sock`. The CLI has no `status` row, so compare `inbox` and `send` with their
-  CLI rows. 0.5.93 has no MBXRPC1, so its column says n/a.
+- **MBXRPC1**: one persistent connection to `mcp.sock`; the "new connection per call" row is CLEO's one-shot shape. 0.5.93 has no
+  MBXRPC1, so its column says n/a.
+- **Claude hooks** (T957): a fake Claude process of its own (its pid is the provider pid; Claude's `~/.claude/sessions/<pid>.json` for
+  it sits in the temp HOME) starts the session's MCP server through the launcher's relay shim, then runs each hook as Claude does:
+  `sh <launcher> hook <event> --cli claude` with the hook JSON on stdin, and `sh claude-posttool.sh /bin/sh <launcher>` for post-tool.
+  Each fast-path row is first proven with a launcher that cannot start node, so a row that silently fell back to node would be
+  reported (none did, on either build). The node-path row turns the fast path off (`MBX_HOOK_FASTPATH=0`) to show what it saves.
 - **MCP**: an SDK client calls the tool over stdio. The server is either an in-process `agentmbx mcp` (MBX_MCP_RELAY=0) or the
   `sh` + `nc` launcher shim that relays to the server hosted in the daemon.
-- **E2E**: the clock starts when A calls `mbx_send` (kind request) and stops when B's fake Claude inbox socket gets the wake
-  post. The socket is named `<parent pid>.sock`, as Claude names its own (the session-wake-shim test uses the same mechanism).
-  Before each trial the bench clears the 30 s per-agent batching window and staggers the start over 2 s, so the trials sample
-  the push poll's phase evenly.
+- **E2E**: the clock starts when A calls `mbx_send` (kind request) and stops when B's fake Claude inbox socket gets the wake post.
+  Before each trial the bench clears the 30 s per-agent batching window and staggers the start over 2 s.
 - **Cold start**: from spawning a fresh mailbox's server to its `initialize` answer.
 - **RSS**: the median of 5 `ps` samples. Daemon RSS "after the run" comes after 62 relayed sessions were opened and closed.
 
+### Reading the noise
+
+The two builds run one after the other, so a load change between them moves every row. In this run the baseline's process floor
+(`node -e 0`) was 123 ms against the current build's 81 ms: the CLI rows' "1.4-2x faster" above is mostly that, not code. A second
+run 5 minutes later (`--only cli,hook,cold`, load 9) had the floor the other way round (94 against 104 ms) and gave CLI verbs from
+1.16x slower (`--version`) to 1.17x faster (ack), hooks 1.06-1.32x slower, and cold start 1.25x (in-process) and 4.33x (relay) faster.
+Only gains that survive both runs are claimed below. For the CLI, an interleaved A/B (25 rounds, the two builds alternating, load 9)
+isolates the start-up change:
+
+| CLI start-up, interleaved A/B | 0.5.93 p50 | 0.5.100 p50 |
+|---|---|---|
+| `node -e 0` (floor, same for both) | 106.1 | 106.1 |
+| `agentmbx --version` | 192.2 | 152.4 |
+| `agentmbx --version`, compile cache off (`NODE_DISABLE_COMPILE_CACHE=1`) | | 169.6 |
+| `import dist/cli.js`, in-process, no compile cache | 85.0 | 68.4 |
+
+That is 86 ms above the floor down to 46 ms: about 17 ms from node's compile cache (`bin/agentmbx.js`) and about 17-23 ms from
+loading the daemon, doctor, relay-operator, login, retention, pairing and mDNS modules only in the verbs that use them (`src/cli.ts`:
+142 modules and 3.6 MiB down to 120 modules and 3.0 MiB). Every verb pays it, so `whoami`, `inbox`, `send`, `read` and `ack` save
+the same 35-40 ms, which is 15-20% of a call and inside the run-to-run noise of the table above.
+
 ### What changed and what did not, honestly
 
-- **The only large gain is the new path, not the old ones.** An agent that moves from the CLI to MBXRPC1 on a persistent
-  connection goes from 216 ms to 4.0 ms for inbox (about 54x) and from 234 ms to 5.9 ms for send (about 40x). Every flow
-  that also exists in 0.5.93 is roughly where it was.
-- **CLI verbs: within noise.** send, inbox, read and ack came out 1.09-1.17x faster at p50 in this run, and whoami showed no
-  change. An earlier run of the same harness 10 minutes before (load average 4.5) gave 1.05-1.26x faster. Neither run gives
-  more than about 10-15% of signal, so treat the CLI as unchanged. `--version` was 7% slower in this run and 7% faster in the
-  earlier one, which is noise.
-- **MCP tool calls: unchanged.** Both builds stay at 0.5-1.6 ms p50 in-process and through the relay. The in-process
-  mbx_inbox row (0.5 to 0.7 ms) reads 1.27x slower, but the gap is 0.2 ms and flipped to 1.55x faster in the earlier run.
-- **E2E wake: unchanged in-process. The relay is 1.11x faster** (985 to 888 ms p50) because T937's shim posts the wake itself.
-  Both builds stay bound by the 1.5 s push poll (see the first cost below).
-- **Cold start: unchanged** at about 170-180 ms on both paths.
-- **Memory: the idle MCP server is unchanged** at about 104 MB. The idle daemon is unchanged at about 90 MB. **After
-  hosting 62 relayed sessions, the current daemon holds 21 MB more than 0.5.93** (180 MB against 159 MB; the earlier run gave
-  185 MB against 160 MB). The daemon does not give that memory back after the sessions close.
+- **100x: send-to-wake.** 930 ms p50 to 5.0 ms in-process (185x) and 961 to 10.2 ms through the relay shim (94x), p95 1.4 s to
+  43-44 ms (T949 wakes on commit instead of a 1.5 s poll; T954 cut the relay's process lookup). This is the one flow that moved by
+  orders of magnitude, and it is the flow that decides how fast an idle agent notices mail.
+- **10x and more: a new path, not the old one.** An agent that moves from the CLI to MBXRPC1 goes from about 210 ms to 5.3 ms for
+  inbox (40x) and from about 190 ms to 8.4 ms for send (23x). A one-shot MBXRPC1 connection is now 9.9 ms (51 ms in 0.5.98, T950),
+  so CLEO's connection-per-request shape is about 20x faster than the CLI too.
+- **4x: relay-shim cold start** (T957): 190 ms to 44-51 ms in both runs. Profiled with timestamps on the daemon's side (median of 10,
+  ms after the client spawned the shim): the shim's header arrived at 16 ms, the registration's full `ps` table (a synchronous 23 ms
+  that blocks the daemon's event loop) ended at 39, its `lsof -p` peer proof at 90, the shim connected its session socket at 96, and
+  the session socket's second table and lsof ended at 171; `initialize` was answered 1 ms later. Both proofs now ask the kernel
+  (T950's `LOCAL_PEERPID` check, about 5 ms) and walk the holder's parents with one `ps -p` per hop. The same timestamps afterwards:
+  header 16, registration proven 25-27, session socket 32, proven 40. The remaining 16 ms before the header is the shim itself (`sh`,
+  two `base64` pipelines for the folder and environment). Every check is kept: the registration and the session connection must
+  still come from the shim or its descendants, a forged registration is still refused, and a holder whose pid was reborn between the
+  kernel read and `ps` is refused. A full-table fallback stays for no perl, Linux, or a holder the kernel cannot prove.
+- **1.25-1.4x: in-process MCP cold start**, 224-234 ms to 163-179 ms in both runs: the same compile cache and lazy imports.
+- **Unchanged: hooks and tool calls.** The Claude prompt and Stop fast paths answer in 13-20 ms and the post-tool sh path in 17-23 ms
+  on both builds (0.5.93 already had them); the node hook they replace costs 320-430 ms. MCP tool calls stay at 0.5-3.6 ms on both.
+- **Memory: unchanged idle, larger after many sessions.** The idle daemon is 90 MB on both. After hosting 62 relayed sessions the
+  current daemon holds 24 MB more than 0.5.93 (171 against 147 MB), as in the T942 run (21 MB).
+
+### Per agent turn
+
+A Claude turn with T tool calls runs one prompt hook, T post-tool hooks and one Stop hook. With nothing new to say (the common case):
+about 14 + 18 T + 13 ms, so **about 210 ms for a 10-tool turn on both builds**, all of it shell start-ups (sh, nc, awk, cat), none of
+it node. Each MCP mailbox call adds 1-3 ms. Without the fast paths the same turn would start node 12 times (about 4.5 s). When mail
+arrives mid-turn, the post-tool hook asks the daemon (MBXPOST1) instead, and the idle-session wake now lands in 5-10 ms instead of
+about 1 s. A session start through the relay costs about 50 ms (190 ms in 0.5.93).
 
 ## The 3 biggest remaining latency costs
 
-1. **The wake push is a 1.5 s poll: about 930 ms p50 and 1.4 s p95 from send to wake.** In `src/mcp.ts`, the server's push
-   timer (`setInterval(..., 1500)`, both in-process and daemon-hosted) is the only thing that notices new mail for a Claude
-   session. The E2E samples are spread evenly over 0-1.5 s, plus about 2 ms of send (p50 ≈ 1500/2 + send, max 1439 ms). The
-   store write itself takes 1.4-1.6 ms (the mbx_send rows). That puts about 99% of delivery latency in waiting for the next
-   tick. A wake signalled from the send's commit, with the poll kept as a fallback, would bring this to a few ms.
-2. **A CLI call costs 215-235 ms, and about 140 ms of that is spent before the verb starts.** The bare node process takes
-   74 ms (`node -e 0`). Importing `dist/cli.js` with no command brings that to 140 ms: every verb eagerly loads 140 modules and
-   3.5 MiB of source. A CPU profile of the import puts most of its self time in the ESM loader's compile and link
-   (`node:internal/modules/esm/utils`, about 30 ms). The verb body adds about 80 ms more (whoami 227 against --version 147),
-   for opening the store and checking the lease and process. Lazy-loading each verb's modules would cut the 66 ms import share.
-   Callers that can hold a connection (CLEO, hooks) skip all of it with MBXRPC1.
-3. **A one-shot MBXRPC1 connection costs 51 ms against 2 ms on a held connection.** Each new connection proves its peer with
-   `lsof -n -b -w -U -F pfdn` (`peerPid` in `src/mcp-relay.ts`). That command lists every unix socket on the host: about
-   7,300 lines over about 1,400 processes, taking 40 ms on its own (`/usr/bin/time`, 5 runs). The cost grows with the
-   host's process count. A caller that opens one connection per request (CLEO's current shape) pays it every time.
-   Relay-shim registration uses a narrower `lsof -p` plus a `ps` table (`peerUnder`) instead, which is not separated here. LOCAL_PEERPID (`getsockopt` on the accepted socket) would give the same answer in
-   microseconds without a scan, if it can be reached from node, for example through a tiny native helper.
+1. **The post-tool hook, 17-23 ms on every tool call.** `claude-posttool.sh` decides "nothing new" with no node, but it still forks
+   `sh`, an `awk` that scans the hook JSON for `session_id`, and two `cat`s for the marker files. It is the only per-tool-call cost and
+   it scales with the turn: 180 ms of a 10-tool turn. Builtins (`read` for the marker files) and a cheaper `session_id` match would
+   cut the forks; Claude passing the session id in the environment would remove the scan.
+2. **A CLI call still costs 190-280 ms, about 100 ms above the node floor.** About 45-70 ms is module load even after T957: `node.ts`,
+   `core.ts` and `mcp.ts` import each other (core imports mcp for three warning helpers; mcp imports setup and its TOML parser), so
+   any verb loads about 120 modules including the 740 KiB zod chunk. The verb body adds 60-80 ms (store open, lease and process
+   checks). Splitting the core/mcp knot is the next step for the CLI; callers that can hold a connection skip all of it with MBXRPC1.
+3. **The in-process MCP server's cold start, 165-180 ms**, against 45-50 ms through the relay: a node start and the full module graph,
+   on Linux (where the relay is off by default) and wherever MBX_MCP_RELAY=0. The relay's own 45 ms is now the shim's 16 ms of `sh`
+   and `base64` start-up, one `nc` per socket and about 8 ms of kernel and `ps` proof per connection.
 
-Not measured: Linux (the relay and MBXRPC1 peer check are macOS-only), LAN or relay (cross-host) delivery, and stores with a
-large backlog. Each world starts empty.
+Not measured: Linux (the relay and MBXRPC1 peer check are macOS-only), LAN or relay (cross-host) delivery, and stores with a large
+backlog. Each world starts empty.

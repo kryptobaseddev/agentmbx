@@ -3,7 +3,17 @@
 // (Node >= 24 strips types), so development needs no build step.
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { sep } from "node:path";
+import { join, sep } from "node:path";
+import { tmpdir } from "node:os";
+import module from "node:module";
+// T957: every CLI call, hook and MCP server compiles about 3.5 MiB of modules; node's compile cache reuses the compiled code
+// (about 30-40 ms per process). NODE_COMPILE_CACHE picks the directory and NODE_DISABLE_COMPILE_CACHE=1 turns it off, as in node.
+// A default directory this user cannot write (another user's /tmp/node-compile-cache) falls back to a per-user one; failing both, it runs uncached.
+try {
+  const failed = module.constants?.compileCacheStatus?.FAILED ?? 0, cache = module.enableCompileCache;
+  if (typeof cache === "function" && cache().status === failed && !process.env.NODE_COMPILE_CACHE)
+    cache(join(tmpdir(), `agentmbx-compile-cache-${process.getuid?.() ?? "user"}`));
+} catch { /* the cache only saves time */ }
 process.removeAllListeners("warning");
 process.on("warning", (w) => { if (w.name !== "ExperimentalWarning") console.warn(w); });
 const dist = fileURLToPath(new URL("../dist/cli.js", import.meta.url));

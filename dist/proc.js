@@ -382,6 +382,9 @@ export const currentProcView = () => views.getStore() ?? null;
 export const withProcView = (view, fn) => views.run(view, fn);
 /** T929: the cached process table when a read answered (not empty) at most maxAgeMs ago, else null. Never reads ps. */
 export const cachedProcTable = (maxAgeMs) => cache && cache.table.size && Date.now() - cache.at < maxAgeMs ? cache.table : null;
+/** T957: drop the cached tables (not this process's remembered birth), so the next lookup reads a process born since: the daemon's
+ *  relay proves a new shim without a full table and then calls this, as its full read used to refresh the cache. */
+export const expireProcTables = () => { cache = null; psEvidence = null; };
 export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };
 /**
  * The session id Claude Code currently records for its process `pid` (~/.claude/sessions/<pid>.json). /clear, /resume
