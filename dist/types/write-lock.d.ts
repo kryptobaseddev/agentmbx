@@ -9,3 +9,7 @@ export declare const writeLockSeams: {
 export declare const underWriteLock: () => boolean;
 /** Called at every process-evidence read. Under the guard, a read while a write transaction is open fails. */
 export declare function noteProcRead(what: string): void;
+/** T969: called where an evidence entry point answers unknown under the lock because nothing read before it answers (no cache,
+ *  or one too old). Under the guard that is recorded (not thrown: the caller's unknown path still runs): code under the lock
+ *  must use evidence it read before the transaction. */
+export declare function noteLockedMiss(what: string): void;

@@ -1845,7 +1845,10 @@ async function configureMcp(server, node, startupClosed, p) {
                 const result = withProcSnapshot(() => {
                     if (readsProcInWrite())
                         procTable();
-                    return name === "mbx_whoami" ? prepareState(state, target, invoke) : invoke();
+                    if (name === "mbx_whoami")
+                        return prepareState(state, target, invoke);
+                    // T969: a send's `*` and `role:` audience is worked out here, from this snapshot, before the lease transaction.
+                    return name === "mbx_send" || name === "mbx_reply" || name === "mbx_project" ? node.withAudience(invoke) : invoke();
                 });
                 if (result && typeof result === "object" && receiptResult in result)
                     return withProcSnapshot(result[receiptResult]);
