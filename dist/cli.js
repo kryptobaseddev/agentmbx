@@ -80,7 +80,7 @@ import { mcpStarting } from "./mcp-startup.js";
 import { hookDisconnectedNote, hookResumingNote } from "./hook-connection.js";
 import { projectLabel, projectMailboxBySlot, projectsLedBy } from "./project-mailbox.js";
 import { isSlotName } from "./project-slot.js";
-import { sendMessage } from "./core.js";
+import { sendMessage, sendMetadataJson } from "./core.js";
 const HELP = `agentmbx (AgentMBX) — signed messages between AI coding agents, on this machine and across paired machines
 
 Start here
@@ -93,7 +93,7 @@ Start here
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
-  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
+  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json] [--metadata-json '{}']
            [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
@@ -477,7 +477,7 @@ async function run(argv) {
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
-            "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
+            "body-file": { type: "string" }, "idempotency-key": { type: "string" }, "metadata-json": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
             ref: { type: "string", multiple: true }, all: { type: "boolean" }, tasks: { type: "string" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
             context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
             mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
@@ -1239,7 +1239,7 @@ async function run(argv) {
             const r = sendMessage(node, { to: str("to"), subject: str("subject"), body, kind: str("kind"),
                 replyTo: str("reply-to"), needsReply: !!o["needs-reply"], urgent: !!o.urgent, onBehalfOf: str("on-behalf-of"), refs: o.ref ?? [],
                 origin: originArg, payload, context: str("context"), sources: o.source, idempotencyKey: str("idempotency-key"),
-                receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"],
+                metadata: sendMetadataJson(str("metadata-json")), receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"],
                 as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), fallbackSender: as });
             if (r.duplicate) {
                 process.stderr.write(`warning: already sent as ${r.id} (same idempotency key); nothing new was sent\n`);

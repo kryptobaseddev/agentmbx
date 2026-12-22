@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { agentsLines, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
 import { withCliIdentity } from "./cli-identity.js";
-import { sendMessage } from "./core.js";
+import { sendMessage, sendMetadataJson } from "./core.js";
 import { withCaller } from "./identity-leases.js";
 import { listIdentityStatus } from "./identity-status.js";
 import { idempotencyKvKey } from "./node.js";
@@ -38,7 +38,7 @@ const SELECT = { as: "string", cli: "string", session: "string" };
 /** Each verb's flags by snake_case name. Anything else is refused before anything runs. */
 const ARGS = {
     version: {},
-    send: { ...SELECT, to: "list", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
+    send: { ...SELECT, to: "list", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string", metadata_json: "string" },
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     status: { cli: "string", session: "string" },
     "identity.list": { project: "string", all: "boolean" },
@@ -152,7 +152,7 @@ async function runVerb(node, req, pid, deadlineAt) {
             switch (req.verb) {
                 case "version": return versionData();
                 case "send": return sendJson(sendMessage(node, { to: list(a.to) ?? "", subject: s("subject"), body: s("body") ?? "", kind: s("kind"),
-                    replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), as: s("as"), cli: s("cli"), session: s("session"),
+                    replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), metadata: sendMetadataJson(s("metadata_json")), as: s("as"), cli: s("cli"), session: s("session"),
                     // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
                     fallbackSender: () => s("as") ?? node.callerAgent([pid, ...ancestors(pid)])?.agent ?? usage("--as <agent> is required (or run this from inside an agent session with mbx set up)"),
                     busyDeadlineMs: left() }));

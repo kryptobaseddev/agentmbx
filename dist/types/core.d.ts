@@ -67,6 +67,8 @@ export interface SendInput extends Selection {
     receiptToken?: boolean;
     /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
     newMailbox?: boolean;
+    /** Optional signed envelope metadata, including task/v1 control fields. */
+    metadata?: Record<string, unknown>;
     /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
      *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
     busyDeadlineMs?: number;
@@ -102,6 +104,8 @@ export type SendResult = {
  */
 /** The send path the CLI uses (see sendMessageImpl). Throws only MbxError. */
 export declare function sendMessage(node: MbxNode, input: SendInput): SendResult;
+/** Parse optional CLI/RPC envelope metadata as one JSON object. */
+export declare function sendMetadataJson(text: string | undefined): Record<string, unknown> | undefined;
 /** One inbox entry: the same fields as agentmbx inbox --json. */
 export interface InboxItem {
     id: string;

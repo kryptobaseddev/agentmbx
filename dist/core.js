@@ -116,6 +116,21 @@ const splitTo = (to) => (Array.isArray(to) ? to : [to]).flatMap((s) => s.split("
  */
 /** The send path the CLI uses (see sendMessageImpl). Throws only MbxError. */
 export function sendMessage(node, input) { return guard(() => sendMessageImpl(node, input)); }
+/** Parse optional CLI/RPC envelope metadata as one JSON object. */
+export function sendMetadataJson(text) {
+    if (text === undefined)
+        return undefined;
+    let value;
+    try {
+        value = JSON.parse(text);
+    }
+    catch {
+        usage("--metadata-json must be a valid JSON object");
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        usage("--metadata-json must be a JSON object");
+    return value;
+}
 function sendMessageImpl(node, input) {
     const toList = splitTo(input.to);
     if (!toList.length)
@@ -153,6 +168,7 @@ function sendMessageImpl(node, input) {
         const sent = node.send({ from, to: toList, subject: fit.subject,
             body, kind, reply_to: reply?.id ?? null, thread: reply?.thread,
             needs_reply: !!input.needsReply, urgent: !!input.urgent, ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}), refs: input.refs ?? [], unverifiedSender: unverified,
+            ...(input.metadata ? { metadata: input.metadata } : {}),
             ...(declared || taint ? { origin: "external" } : originArg === "agent" ? { origin: originArg } : {}),
             ...(!declared && taint ? { external_since: new Date(taint.root).toISOString() } : {}) }, undefined, undefined, undefined, scope, idemKey ? { key: idemKey } : undefined);
         if (fit.warning)

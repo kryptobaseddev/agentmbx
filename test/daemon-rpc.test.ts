@@ -67,6 +67,7 @@ test("parseRpcLine refuses bad input with outcome none before anything runs", ()
   assert.equal(code(enc({ v: 1, id: 1, verb: "inbox", args: { pid: 1 } })), "E_RPC_ARGS", "the caller pid is never an argument");
   assert.equal(code(enc({ v: 1, id: 1, verb: "send", args: { tasks: "T1" } })), "E_RPC_ARGS");
   assert.equal(code(enc({ v: 1, id: 1, verb: "inbox", args: { limit: "5" } })), "E_RPC_ARGS");
+  assert.equal(code(enc({ v: 1, id: 1, verb: "send", args: { metadata_json: 1 } })), "E_RPC_ARGS");
   assert.equal(code(enc({ v: 1, id: 1, verb: "inbox", deadline_ms: 0 })), "E_RPC_ARGS");
   assert.equal(parseRpcLine(enc({ v: 1, id: "a", verb: "inbox", deadline_ms: 10 ** 9 })).deadline_ms, RPC_DEADLINE_MAX_MS);
 });
@@ -140,6 +141,17 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.equal(again.id, first.id);
   assert.equal(again.duplicate, true);
   assert.deepEqual(again, await cliJson("send", "--as", "relayed", "--to", "peer", "--subject", "hi", "-m", "hello", "--idempotency-key", "k-rpc", "--json"));
+
+  const taskMetadata = { task: { v: "task/v1", op: "claim", stage: "intent", task: "T7", seq: 1, expires_at: "2099-01-01T00:00:00.000Z" } };
+  const taskJson = JSON.stringify(taskMetadata);
+  const taskRpc = data(await rpc("send", { ...sendArgs, metadata_json: taskJson })) as { id: string };
+  const taskCli = await cliJson("send", "--as", "relayed", "--to", "peer", "--subject", "hi", "-m", "hello", "--metadata-json", taskJson, "--json") as { id: string };
+  const metadataOf = (id: string) => {
+    const row = node.store.db.prepare("SELECT envelope FROM messages WHERE id=?").get(id) as { envelope: string };
+    return (JSON.parse(row.envelope) as { metadata: unknown }).metadata;
+  };
+  assert.deepEqual(metadataOf(taskRpc.id), taskMetadata, "MBXRPC1 signs the supplied task/v1 metadata");
+  assert.deepEqual(metadataOf(taskCli.id), taskMetadata, "the CLI signs the same metadata");
 
   // mail for the caller, then the read verbs: byte-identical data.
   node.send({ from: "peer", to: ["relayed"], subject: "T7 for you", body: "about T7", kind: "request", needs_reply: true, refs: [] } as unknown as Parameters<MbxNode["send"]>[0]);
