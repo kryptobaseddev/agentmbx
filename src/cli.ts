@@ -65,7 +65,7 @@ import { compactStore, housekeep, storeFootprint } from "./housekeeping.ts";
 import { runLeadSuccession } from "./lead-succession.ts";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.ts";
 import { applyControl, controlCatalog, controlSummary, planControl } from "./lead-controls.ts";
-import { cleoResume, leadContext, runCleo } from "./lead-context.ts";
+import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-context.ts";
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.ts";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover, type CutoverAuth, type CutoverOp, type CutoverPlan, type CutoverResult } from "./project-inbox.ts";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
@@ -1711,19 +1711,7 @@ async function lead(node: MbxNode, pos: string[], str: (k: string) => string | u
     ctx.cleo.resume = cleoResume(proj!, o["no-cleo"] ? null : runCleo); // outside the store read: a slow cleo never holds it
     ctx.cleo.commands[0] = ctx.cleo.resume.command;
     if (o.json) return console.log(JSON.stringify(ctx));
-    const i = ctx.identity, t = ctx.threads, r = ctx.cleo.resume;
-    const lines = [`${ctx.project}: context for ${i.agent}@${i.host} (${i.is_head ? "lead seat holder" : "not the lead"}), seat ${i.seat.state} at epoch ${i.seat.epoch}, mode ${i.mode.mode}${i.mode.signed ? "" : " (unsigned)"}`,
-      `1 identity: head ${i.seat.head ? `${i.seat.head.agent}@${i.seat.head.host} (${i.seat.head.authority}, ${i.seat.head.id})` : "none"}${i.office ? `; office ${i.office.label} (${i.office.slot})` : ""}`,
-      `2 cleo: ${r.command}: ${r.status}${r.tasks ? ` (${r.tasks.length} task(s): ${r.tasks.map((x) => `${x.id} ${x.state}${x.claimed_by ? ` @${x.claimed_by}` : ""}`).join(", ")})` : ""}; ${r.note}. Then: ${ctx.cleo.commands.join("; ")}`,
-      `3 decisions: ${ctx.decisions.commands.join("; ")}`,
-      `4 digest: ${ctx.digest.signal}${ctx.digest.latest_owner_digest ? `; latest owner digest ${ctx.digest.latest_owner_digest.id} ${ctx.digest.latest_owner_digest.ts}` : ""}`,
-      `5 threads: own ${t.own.open} open, ${t.own.unacked} unacked${t.office ? `; office ${t.office.open} open, ${t.office.unacked} unacked` : ""}`,
-      ...[...t.own.threads, ...(t.office?.threads ?? [])].map((x) => `  ${x.thread}  ${x.last_activity}  ${x.unacked} unacked${x.needs_reply ? " (needs reply)" : ""}${taskRefSuffix(x.task_refs)}  ${x.subject}`),
-      `  replay: own ${t.own.replay.cursor ?? "(no replay epoch)"}${t.office ? `; office ${t.office.replay.cursor ?? "(none)"}` : ""}`,
-      `6 receipts: ${ctx.receipts.total} outstanding${ctx.receipts.items.length ? `: ${ctx.receipts.items.map((x) => `${x.id} -> ${x.recipient} ${x.truth}`).join(", ")}` : ""}`,
-      `7 handoff: ${ctx.handoff.note ? `saved ${ctx.handoff.saved_at}: ${ctx.handoff.note}` : `none (${ctx.handoff.reason})`}`,
-      ...ctx.missing.map((m) => `missing: ${m}`), ctx.guarantees];
-    return console.log(lines.join("\n"));
+    return console.log(leadContextText(ctx));
   }
   if (sub === "control") {
     // T597: the fixed control catalog, the same in every mode; the mode decides only who approves and how the owner hears of it.
