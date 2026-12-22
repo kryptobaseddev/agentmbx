@@ -106,6 +106,17 @@ test("CLI command help retains send options and respects option terminators", as
   assert.match(literal.stderr, /no message --help/);
 });
 
+test("T959 after the fixture's tool-call wait, the first CLI call right after connect always holds the lease", async (t) => {
+  // Without the wait the first call races the server's claim and may exit 1 "no current identity lease belongs to this caller"
+  // (CI shard 2/4 on 037edea); that refusal depends on scheduling and is not reproducible on demand, so only the wait is pinned.
+  for (let i = 0; i < 3; i++) {
+    const { cli } = await fixture(t);
+    const first = cli("inbox", "--as", "reader", "--json");
+    assert.equal(first.status, 0, `round ${i}: ${first.stderr}`);
+    assert.doesNotMatch(first.stderr, /no current identity lease/);
+  }
+});
+
 test("CLI read and ack preserve missing and ambiguous exit codes", async (t) => {
   const { cli, send } = await fixture(t);
   const a = send("a"), b = send("b");
