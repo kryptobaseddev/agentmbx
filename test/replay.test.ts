@@ -1,6 +1,5 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,7 +40,7 @@ test("finite replay snapshots, identical retries and late visibility do not skip
   assert.deepEqual(ids(poll), [newer.id, old.id]);
 });
 
-test("T962: compact rows keep ids and bodies, name the stored envelope by sha256, and page across a boundary", t => {
+test("T962/T963: compact rows keep ids and bodies, carry no envelope or envelope hash, and page across a boundary", t => {
   const f = fixture(t), sent = [f.send("alpha body"), f.send("beta body"), f.send("gamma body")];
   const first = f.node.replay("reader", f.token, { limit: 2 }), second = f.node.replay("reader", f.token, { cursor: first.next_cursor, limit: 2 });
   assert.deepEqual([...ids(first), ...ids(second)], sent.map(m => m.id)); assert.equal(first.has_more, true); assert.equal(second.has_more, false);
@@ -49,7 +48,7 @@ test("T962: compact rows keep ids and bodies, name the stored envelope by sha256
     const full = f.node.read(row.id as string, "reader");
     assert.equal(row.envelope, undefined, "no envelope string duplicates the body");
     assert.equal(row.body, full.body);
-    assert.equal(row.envelope_sha256, createHash("sha256").update(full.envelope, "utf8").digest("hex"));
+    assert.equal(row.envelope_sha256, undefined, "T963: no per-row envelope hash");
     assert.equal(JSON.parse(full.envelope).body, full.body, "read by id still returns the full signed envelope");
     assert.equal(row.authority, f.node.currentAuthority(full).authority, "current authority stays on the row");
   }

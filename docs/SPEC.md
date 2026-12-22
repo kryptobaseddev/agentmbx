@@ -353,8 +353,7 @@ use `mbx_identity` to list, claim, or register before reading mail. Only
 The server returns MCP text content; tools can also provide `structuredContent`.
 `mbx_replay` returns one bounded JSON text page, rather than duplicating its
 message bodies in structured content. Replay and catch-up rows omit the stored
-`envelope` text and carry `envelope_sha256`, its sha256 hex; `mbx_read` returns the
-full envelope and authority by ID. Read-only/idempotent MCP annotations are
+`envelope` text; `mbx_read` returns the full envelope and authority by ID. Read-only/idempotent MCP annotations are
 advisory hints, not permissions or promises of zero state changes.
 
 | Tool | Inputs and defaults | Effect |
