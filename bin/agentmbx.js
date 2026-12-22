@@ -1,18 +1,25 @@
 #!/usr/bin/env node
 // AgentMBX launcher. Installed packages run the compiled dist/; a git checkout runs src/*.ts directly
 // (Node >= 24 strips types), so development needs no build step.
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, sep } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import module from "node:module";
 // T957: every CLI call, hook and MCP server compiles about 3.5 MiB of modules; node's compile cache reuses the compiled code
-// (about 30-40 ms per process). NODE_COMPILE_CACHE picks the directory and NODE_DISABLE_COMPILE_CACHE=1 turns it off, as in node.
-// A default directory this user cannot write (another user's /tmp/node-compile-cache) falls back to a per-user one; failing both, it runs uncached.
+// (about 30-40 ms per process). Node loads whatever it finds in the cache directory and checks neither owner nor mode, so its
+// default (a predictable name in a shared tmpdir on Linux) is never used: the cache lives in this user's own cache directory
+// ($XDG_CACHE_HOME or ~/.cache, then agentmbx/compile-cache), created 0700, and is turned on only when that path is a real
+// directory (not a symlink) owned by this user and writable by no one else. Anything else runs uncached. NODE_COMPILE_CACHE
+// (the user's own choice, which node applies itself) and NODE_DISABLE_COMPILE_CACHE=1 work as in node.
 try {
-  const failed = module.constants?.compileCacheStatus?.FAILED ?? 0, cache = module.enableCompileCache;
-  if (typeof cache === "function" && cache().status === failed && !process.env.NODE_COMPILE_CACHE)
-    cache(join(tmpdir(), `agentmbx-compile-cache-${process.getuid?.() ?? "user"}`));
+  const uid = process.getuid?.();
+  if (typeof module.enableCompileCache === "function" && uid !== undefined && !process.env.NODE_COMPILE_CACHE && !process.env.NODE_DISABLE_COMPILE_CACHE) {
+    const dir = join(process.env.XDG_CACHE_HOME?.startsWith("/") ? process.env.XDG_CACHE_HOME : join(homedir(), ".cache"), "agentmbx", "compile-cache");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (st.isDirectory() && !st.isSymbolicLink() && st.uid === uid && (st.mode & 0o022) === 0) module.enableCompileCache(dir);
+  }
 } catch { /* the cache only saves time */ }
 process.removeAllListeners("warning");
 process.on("warning", (w) => { if (w.name !== "ExperimentalWarning") console.warn(w); });

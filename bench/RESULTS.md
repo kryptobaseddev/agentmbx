@@ -51,8 +51,8 @@ How to read it:
 - **Claude hooks** (T957): a fake Claude process of its own (its pid is the provider pid; Claude's `~/.claude/sessions/<pid>.json` for
   it sits in the temp HOME) starts the session's MCP server through the launcher's relay shim, then runs each hook as Claude does:
   `sh <launcher> hook <event> --cli claude` with the hook JSON on stdin, and `sh claude-posttool.sh /bin/sh <launcher>` for post-tool.
-  Each fast-path row is first proven with a launcher that cannot start node, so a row that silently fell back to node would be
-  reported (none did, on either build). The node-path row turns the fast path off (`MBX_HOOK_FASTPATH=0`) to show what it saves.
+  Each fast-path row is first proven with a launcher that cannot start node, and a row whose proof fails fails the run (every row
+  passed on both builds). The node-path row turns the fast path off (`MBX_HOOK_FASTPATH=0`) to show what it saves.
 - **MCP**: an SDK client calls the tool over stdio. The server is either an in-process `agentmbx mcp` (MBX_MCP_RELAY=0) or the
   `sh` + `nc` launcher shim that relays to the server hosted in the daemon.
 - **E2E**: the clock starts when A calls `mbx_send` (kind request) and stops when B's fake Claude inbox socket gets the wake post.
@@ -95,9 +95,11 @@ the same 35-40 ms, which is 15-20% of a call and inside the run-to-run noise of 
   the session socket's second table and lsof ended at 171; `initialize` was answered 1 ms later. Both proofs now ask the kernel
   (T950's `LOCAL_PEERPID` check, about 5 ms) and walk the holder's parents with one `ps -p` per hop. The same timestamps afterwards:
   header 16, registration proven 25-27, session socket 32, proven 40. The remaining 16 ms before the header is the shim itself (`sh`,
-  two `base64` pipelines for the folder and environment). Every check is kept: the registration and the session connection must
-  still come from the shim or its descendants, a forged registration is still refused, and a holder whose pid was reborn between the
-  kernel read and `ps` is refused. A full-table fallback stays for no perl, Linux, or a holder the kernel cannot prove.
+  two `base64` pipelines for the folder and environment). The checks are the old ones: the registration and the session connection must
+  still come from the shim or its descendants (a holder whose pid was reborn between the kernel read and `ps` is refused), and the
+  shim's claimed parent must be its real one: read with one `ps -p`, and if that read fails, from a fresh full table, refusing when
+  neither answers (in review of the first version a failed read skipped this check; tests now cover a forged parent, a failed read
+  and a reborn holder). A full-table and lsof fallback stays for no perl, Linux, or a holder the kernel cannot prove.
 - **1.25-1.4x: in-process MCP cold start**, 224-234 ms to 163-179 ms in both runs: the same compile cache and lazy imports.
 - **Unchanged: hooks and tool calls.** The Claude prompt and Stop fast paths answer in 13-20 ms and the post-tool sh path in 17-23 ms
   on both builds (0.5.93 already had them); the node hook they replace costs 320-430 ms. MCP tool calls stay at 0.5-3.6 ms on both.
