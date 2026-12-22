@@ -8,8 +8,8 @@ import { buildEnvelope, checkMetadata, checkShape, signEnvelope, verifyEnvelope,
 import { generateKeyPair } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
 import {
-  buildTaskMetadata, checkDecomposeChildren, checkIntentHorizon, checkTaskMeta, parseTaskBody, readTaskMeta, reduceTaskEvents, renderTaskBody, taskActor, taskAddress,
-  taskEnvelopeKind, taskIdempotencyKey, taskSubject, TASK_OPS, TASK_V1, type TaskActor, type TaskMeta, type TaskMetaInput, type TaskObservation,
+  buildTaskMetadata, checkDecomposeChildren, checkIntentHorizon, checkTaskBody, checkTaskMeta, parseTaskBody, readTaskMeta, reduceTaskEvents, renderTaskBody, taskActor, taskAddress,
+  taskEnvelopeKind, taskIdempotencyKey, taskSubject, TASK_LIMITS, TASK_OPS, TASK_V1, type TaskActor, type TaskMeta, type TaskMetaInput, type TaskObservation,
 } from "../src/task-coord.ts";
 import * as core from "../src/core.ts";
 import * as relay from "../src/relay-stateless.ts";
@@ -54,7 +54,7 @@ test("every op builds valid metadata that a v3 envelope carries, signs and verif
 
 test("the schema refuses self-asserted attribution and fields from other ops", () => {
   const base = { v: TASK_V1, op: "progress", stage: "applied", task: "T1", seq: 1 };
-  for (const field of ["actor", "agent", "by", "from", "harness", "provider", "host"]) {
+  for (const field of ["actor", "agent", "by", "from", "harness", "provider", "host", "mutation_grant"]) {
     assert.match(checkTaskMeta({ ...base, [field]: "claude" }) ?? "", /not allowed/, field);
   }
   assert.match(checkTaskMeta({ ...base, to: "x@y" }) ?? "", /not allowed for op progress/);
@@ -203,6 +203,20 @@ test("task body content: prose rides in the body, round-trips, and is validated"
   assert.deepEqual(parseTaskBody("~~~task-body/v1\nnot json\n~~~"), { ok: false, reason: "task body block is not JSON" });
   assert.deepEqual(parseTaskBody("~~~task-body/v1\n{}"), { ok: false, reason: "unterminated task body block" });
   assert.throws(() => renderTaskBody("x", { children: [{ title: "a\nb", acceptance: ["x"] }] }), /title/);
+});
+
+test("task body content: an opaque mutation grant rides sealed, form-checked only", () => {
+  const grant = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJUMSJ9.c2lnX-_0";
+  const back = parseTaskBody(renderTaskBody("Grant attached.", { note: "go", mutation_grant: grant }));
+  assert.ok(back && back.ok);
+  assert.deepEqual(back.content, { note: "go", mutation_grant: grant });
+  const max = "a." + "b".repeat(TASK_LIMITS.maxGrantBytes - 4) + ".c";
+  assert.equal(max.length, TASK_LIMITS.maxGrantBytes);
+  assert.equal(checkTaskBody({ mutation_grant: max }), null);
+  for (const bad of [" " + grant, grant + "\n", "a. b.c", "a.b", "a.b.c.d", "a..c", "a.b.c=", "YQ==.b.c", 42, null, ["a.b.c"], max + "c"])
+    assert.match(checkTaskBody({ mutation_grant: bad }) ?? "", /mutation_grant/, JSON.stringify(bad));
+  assert.throws(() => renderTaskBody("x", { mutation_grant: "a.b" }), /mutation_grant/);
+  assert.match(checkTaskBody({ grant }) ?? "", /field "grant"/);
   assert.throws(() => renderTaskBody("x", { children: [{ title: "a", acceptance: [] }] }), /acceptance/);
   assert.throws(() => renderTaskBody("x", { secret: "y" } as never), /field/);
 });

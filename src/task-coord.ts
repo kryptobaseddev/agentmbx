@@ -7,7 +7,8 @@
 //
 // Rules this module enforces:
 // - The control plane (op, ids, enums, counts, epochs) lives in metadata, which is host-signed but NOT sealed: a relay can
-//   read it. Prose (notes, reasons, child titles and acceptance criteria) goes in the sealed body (renderTaskBody).
+//   read it. Prose (notes, reasons, child titles and acceptance criteria) and a CLEO mutation grant go in the sealed body
+//   (renderTaskBody); a grant is never metadata.
 // - Attribution never comes from the payload: the strict schema has no actor/agent/harness field, and taskActor() reads the
 //   sender from the verified envelope fields only (from, sig.host, sig.key, meta.sender_verification, meta.on_behalf_of).
 // - Ordering and conflicts: CLEO's claim lease decides who holds a task. "epoch" is the claim generation the authority
@@ -42,7 +43,7 @@ const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 /** Caps: lists in metadata and in the body. Metadata as a whole must also pass envelope checkMetadata (4 KiB, depth 4, 64 keys). */
 export const TASK_LIMITS = { maxList: 50, maxSeq: Number.MAX_SAFE_INTEGER, maxMetaBytes: 2048, maxChildren: 20, maxAcs: 20,
-  maxTitle: 200, maxAcText: 500, maxNote: 4000, maxReason: 2000, maxBodyBytes: 64 * 1024, maxIntentHorizonMs: 24 * 60 * 60 * 1000 } as const;
+  maxTitle: 200, maxAcText: 500, maxNote: 4000, maxReason: 2000, maxBodyBytes: 64 * 1024, maxGrantBytes: 8192, maxIntentHorizonMs: 24 * 60 * 60 * 1000 } as const;
 
 export interface TaskHolder { agent: string; session?: string }
 
@@ -291,8 +292,19 @@ export function taskActor(e: Pick<Envelope, "from" | "sig" | "meta">, o: { sende
 // ---- content plane: the sealed body ----------------------------------------------------------------------------------
 
 export interface TaskChildSpec { title: string; acceptance: string[] }
-/** Prose that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
-export interface TaskBodyContent { note?: string; reason?: string; children?: TaskChildSpec[] }
+/** Content that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
+export interface TaskBodyContent {
+  note?: string;
+  reason?: string;
+  children?: TaskChildSpec[];
+  /** A CLEO Nexus mutation grant: a compact JWS exactly as Nexus issued it. Sealed content, never meta. AgentMBX treats it
+   *  as opaque: checkTaskBody checks its form only (three base64url segments, at most TASK_LIMITS.maxGrantBytes) and never
+   *  decodes or verifies it; CLEO does. */
+  mutation_grant?: string;
+}
+
+const BODY_KEYS: ReadonlySet<string> = new Set(["note", "reason", "children", "mutation_grant"]);
+const COMPACT_JWS_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 const FENCE_OPEN = "~~~" + TASK_BODY_V1;
 const FENCE_CLOSE = "~~~";
@@ -300,9 +312,11 @@ const FENCE_CLOSE = "~~~";
 /** Null when x is valid task body content. */
 export function checkTaskBody(x: unknown): string | null {
   if (!isPlain(x)) return "bad task body: must be a plain object";
-  for (const k of Object.keys(x)) if (k !== "note" && k !== "reason" && k !== "children") return "bad task body: field " + JSON.stringify(k.slice(0, 40));
+  for (const k of Object.keys(x)) if (!BODY_KEYS.has(k)) return "bad task body: field " + JSON.stringify(k.slice(0, 40));
   if (x.note !== undefined && (typeof x.note !== "string" || x.note.length > TASK_LIMITS.maxNote)) return "bad task body note";
   if (x.reason !== undefined && (typeof x.reason !== "string" || x.reason.length > TASK_LIMITS.maxReason)) return "bad task body reason";
+  if (x.mutation_grant !== undefined && (typeof x.mutation_grant !== "string" || x.mutation_grant.length > TASK_LIMITS.maxGrantBytes
+    || !COMPACT_JWS_RE.test(x.mutation_grant))) return "bad task body mutation_grant: expected a compact JWS";
   if (x.children !== undefined) {
     if (!Array.isArray(x.children) || x.children.length < 1 || x.children.length > TASK_LIMITS.maxChildren) return "bad task body children";
     for (const c of x.children as unknown[]) {
