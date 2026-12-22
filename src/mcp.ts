@@ -2290,7 +2290,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_project", {
     title: "Project ledger",
-    description: "Mail for this session's project. Use view=backlog for current counts, context for lead recovery, office for private office mail. Default ledger pages project history oldest first via next_cursor, with delivery states and liveness. Bodies are visible to participants and the designated lead. Use mbx_thread for a conversation.",
+    description: "Mail for this session's project. Use view=backlog for current counts, context for lead recovery, office for private office mail. Default ledger pages history oldest first via next_cursor, with delivery states and liveness. Bodies are visible to participants and the designated lead. Next: mbx_thread for a conversation.",
     inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).optional(),
       project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)"),
       view: z.enum(["ledger", "office", "context", "backlog"]).default("ledger").describe("backlog counts unresolved project deliveries and urgency without reading mail. office lists lead-only mail metadata. context gives your lead context.") },
