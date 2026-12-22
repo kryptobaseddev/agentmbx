@@ -10,7 +10,7 @@
 // recovery closes it, and a new head or holder starts a new one (no inherited timer). Budgets cap flapping: at most one notice per
 // 15 minutes and three per day per project and channel. Detection reads metadata only (counts, kinds, times, needs_reply), never a body.
 import { createHash } from "node:crypto";
-import { ARCHIVED_DELIVERY_SQL } from "./store.js";
+import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { escalationLadder, leadState, LEAD_STALE_MS } from "./lead-seat.js";
 import { passProbe, successionCandidates } from "./lead-succession.js";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.js";
@@ -28,8 +28,17 @@ const FROM = "mbx";
 const iso = (ms) => new Date(ms).toISOString();
 const episodeKey = (key) => `lead-episode:${key}`;
 const RUNG_FIELD = { notice: "notice_s", reassign: "reassign_s", owner: "owner_s" };
+/** T972: when the backlog clock started: the oldest unread original or escalating forwarded copy (null: nothing unread waits). */
+export const backlogSince = (b) => {
+    const t = [b?.oldest_unread_at, b?.copies.oldest_unread_at].filter((x) => !!x).sort();
+    return t[0] ?? null;
+};
+/** T972: the original requests and escalating forwarded copies the office holds (read or not). */
+export const backlogPending = (b) => b ? b.pending + b.copies.escalating : 0;
+/** T972: the same predicate for another copy aliased `o` of the message: a live delivery that is not imported (see store.ts). */
+const LIVE_OTHER_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "o.");
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T970: only original requests count toward the backlog and its escalation; forwarded copies are counted apart. */
+ *  T970: original requests and forwarded copies are counted apart; T972: a forwarded copy that is the only live copy escalates too. */
 export function officeBacklog(node, slot) {
     const r = node.store.db.prepare(`SELECT COALESCE(SUM(NOT x.copy),0) pending,
       COALESCE(SUM(NOT x.copy AND x.unread),0) unread,
@@ -37,13 +46,15 @@ export function officeBacklog(node, slot) {
       COALESCE(SUM(NOT x.copy AND m.kind='alert'),0) alerts,
       MIN(CASE WHEN NOT x.copy AND x.unread THEN m.received_at END) oldest_unread_at,
       MIN(CASE WHEN NOT x.copy THEN m.received_at END) oldest_pending_at,
-      COALESCE(SUM(x.copy),0) copies, COALESCE(SUM(x.copy AND x.unread),0) copies_unread
-    FROM (SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread, COALESCE(ds.source IN ('forwarded','owner-transferred'),0) copy
+      COALESCE(SUM(x.copy),0) copies, COALESCE(SUM(x.copy AND x.unread),0) copies_unread,
+      COALESCE(SUM(x.copy AND x.only),0) escalating, MIN(CASE WHEN x.copy AND x.only AND x.unread THEN x.copied_at END) copies_oldest_unread_at
+    FROM (SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread, COALESCE(ds.source IN ('forwarded','owner-transferred'),0) copy, ds.at copied_at,
+        NOT EXISTS (SELECT 1 FROM deliveries o WHERE o.msg_id=d.msg_id AND o.agent NOT IN (d.agent,'owner') AND o.state<>'acked' AND ${LIVE_OTHER_SQL}) only
       FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
       WHERE d.agent=? AND d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}) x JOIN messages m ON m.id=x.msg_id`).get(slot);
     return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts),
         oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at,
-        copies: { pending: Number(r.copies), unread: Number(r.copies_unread) } };
+        copies: { pending: Number(r.copies), unread: Number(r.copies_unread), escalating: Number(r.escalating), oldest_unread_at: r.copies_oldest_unread_at } };
 }
 export const readEpisode = (node, key) => {
     const raw = node.store.get(episodeKey(key));
@@ -60,9 +71,10 @@ function conditionOf(s, backlog, prior, now) {
     const keep = (reason, holder) => prior && prior.reason === reason && prior.epoch === s.epoch && prior.holder === holder ? Date.parse(prior.since) : now;
     const holder = s.liveness?.generation ?? null;
     if (s.state === "live") {
-        if (!backlog?.oldest_unread_at)
+        const since = backlogSince(backlog);
+        if (!since)
             return null;
-        return { reason: "backlog", since: Date.parse(backlog.oldest_unread_at), epoch: s.epoch, holder };
+        return { reason: "backlog", since: Date.parse(since), epoch: s.epoch, holder };
     }
     if (s.state === "stale") {
         // The last usable heartbeat starts the clock (T593); without one, the first time this host saw it stale.
@@ -71,7 +83,7 @@ function conditionOf(s, backlog, prior, now) {
     }
     // A vacancy's clock starts when this home first sees it, not at an expiry long past: succession (T594) fills a confirmed vacancy
     // at once, so the rungs only run for one that stays unfilled. none is only a problem while mail waits for a reader.
-    if (s.state === "none" && !backlog?.pending)
+    if (s.state === "none" && !backlogPending(backlog))
         return null;
     return { reason: "vacant", since: keep("vacant", null), epoch: s.epoch, holder: null };
 }
@@ -127,7 +139,8 @@ function headline(s, ep, now) {
     return `the project has no lead and office mail waits since ${since}`;
 }
 /** T970: forwarded copies, named apart from the original requests ("" when there are none). */
-export const copiesNote = (b) => b.copies.pending ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread)` : "";
+export const copiesNote = (b) => b.copies.pending
+    ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread${b.copies.escalating ? `, ${b.copies.escalating} escalating: no other live copy` : ""})` : "";
 const backlogLine = (b) => b
     ? `office backlog: ${b.pending} unacked original request(s) (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}${copiesNote(b)}`
     : "no office mailbox";
@@ -407,10 +420,11 @@ export function projectLeadSignal(node, project, now = new Date(), probe = {}, s
     const episode = ep ? { id: ep.id, reason: ep.reason, since: ep.since, rungs: Object.keys(ep.rungs).filter((r) => ep.rungs[r].outcome !== "due") } : null;
     const who = s.head ? `${s.head.agent}@${s.head.host}` : "";
     const waiting = (backlog?.pending ? `; ${backlog.pending} office message(s) waiting${backlog.oldest_pending_at ? ` since ${backlog.oldest_pending_at}` : ""}` : "") + (backlog ? copiesNote(backlog) : "");
+    const since = backlogSince(backlog);
     const base = { project, key: s.key, backlog, episode };
     if (s.state === "live") {
-        const late = backlog?.oldest_unread_at && now.getTime() - Date.parse(backlog.oldest_unread_at) >= escalationLadder(node, s.key).notice_s * 1000;
-        return late ? { ...base, signal: "backlog", level: "warn", summary: `BACKLOG: the lead ${who} is live, but office mail has been unread since ${backlog.oldest_unread_at} (${backlog.unread} original request(s) unread, ${backlog.pending} pending${copiesNote(backlog)})` }
+        const late = since && now.getTime() - Date.parse(since) >= escalationLadder(node, s.key).notice_s * 1000;
+        return late ? { ...base, signal: "backlog", level: "warn", summary: `BACKLOG: the lead ${who} is live, but office mail has been unread since ${since} (${backlog.unread} original request(s) unread, ${backlog.pending} pending${copiesNote(backlog)})` }
             : { ...base, signal: "ok", level: "ok", summary: `OK: ${who} leads${waiting}` };
     }
     if (s.state === "stale") {
@@ -421,5 +435,5 @@ export function projectLeadSignal(node, project, now = new Date(), probe = {}, s
         return { ...base, signal: "expired", level: "warn", summary: `LEAD EXPIRED: the claim of ${who} expired ${s.head.exp}; no lead${waiting}` };
     if (s.state === "revoked")
         return { ...base, signal: "revoked", level: "warn", summary: `LEAD REVOKED: ${who} was revoked by the owner; no lead${waiting}` };
-    return { ...base, signal: "no-lead", level: backlog?.pending ? "warn" : "info", summary: `NO LEAD: no lead was ever designated${waiting || "; nothing waiting"}` };
+    return { ...base, signal: "no-lead", level: backlogPending(backlog) ? "warn" : "info", summary: `NO LEAD: no lead was ever designated${waiting || "; nothing waiting"}` };
 }

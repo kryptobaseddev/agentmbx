@@ -17,6 +17,7 @@ import { projectLeadChecks } from "../src/doctor.ts";
 import { MbxNode } from "../src/node.ts";
 import { allocateProjectMailbox, slotFor } from "../src/project-mailbox.ts";
 import { closedKey } from "../src/project-inbox.ts";
+import { moveUnread } from "../src/identity-cleanup.ts";
 import { resolveProject } from "../src/project-key.ts";
 import { offlineWarnings, recipientReceipts } from "../src/receipts.ts";
 import { noteProject } from "../src/registry.ts";
@@ -550,14 +551,16 @@ test("T970 AC2: BACKLOG and the lead escalation count original requests apart fr
   const at = w.T0 + 900 * S;
   w.beat("boss", at); w.set(at);
   const old = (id: string) => w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 - 86_400 * S).toISOString(), id);
-  // A stale forwarded copy and a stale owner-transferred copy, unread for a day: counted apart, never a backlog.
+  // A stale forwarded copy and a stale owner-transferred copy, unread for a day, whose originals are still live and unacked in
+  // their own mailboxes (T972): counted apart, never a backlog, never counted twice.
   const owned = w.mail(w.office).envelope.id, fwd = w.mail(w.office, { needs_reply: true }).envelope.id;
   w.n.store.setDeliverySource(owned, w.office, "owner-transferred", "retired");
   w.n.store.setDeliverySource(fwd, w.office, "forwarded", "prior");
+  w.n.store.addDelivery(owned, "retired"); w.n.store.addDelivery(fwd, "prior");
   old(owned); old(fwd);
   const quiet = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.equal(quiet.signal, "ok", quiet.summary);
-  assert.deepEqual([quiet.backlog?.pending, quiet.backlog?.copies], [0, { pending: 2, unread: 2 }]);
+  assert.deepEqual([quiet.backlog?.pending, quiet.backlog?.copies], [0, { pending: 2, unread: 2, escalating: 0, oldest_unread_at: null }]);
   assert.match(quiet.summary, /2 forwarded copies apart \(2 unread\)/);
   assert.deepEqual(w.fired(at), [], "copies alone never escalate");
   // One original request, unread past the notice rung: BACKLOG, with both counts.
@@ -587,4 +590,36 @@ test("T970 AC2: a request sent to an old alias (migrated basename or pruned pers
   const sig = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.deepEqual([sig.signal, sig.backlog?.pending, sig.backlog?.needs_reply, sig.backlog?.copies.pending], ["backlog", 1, 1, 0]);
   assert.deepEqual(w.fired(at), ["notice"], "addressing an old alias never suppresses escalation");
+});
+
+test("T972 AC1/AC2: unread work forwarded from a dead mailbox into the office (its only live copy) raises BACKLOG and escalates from its forward time; doctor names it apart", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const at = w.T0 + 900 * S;
+  w.beat("boss", at); w.set(at);
+  // A request to a persona that died a day ago, forwarded (prune or forward-retire) into the office at T0+100 s.
+  w.n.registerAgent("gone");
+  const sent = w.mail("gone", { kind: "request", needs_reply: true }).envelope.id;
+  w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 - 86_400 * S).toISOString(), sent);
+  w.n.store.tx(() => moveUnread(w.n, "gone", w.office, { authority: "prune", project: w.key }));
+  assert.equal(w.n.store.deliverySource(sent, "gone"), null, "the source copy moved: the office copy is the only live copy");
+  assert.equal(w.n.store.deliverySource(sent, w.office)?.source, "forwarded");
+  const forwardedAt = new Date(w.T0 + 100 * S).toISOString();
+  w.n.store.db.prepare("UPDATE delivery_sources SET at=? WHERE msg_id=? AND agent=?").run(forwardedAt, sent, w.office);
+  const sig = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
+  assert.deepEqual([sig.signal, sig.backlog?.pending, sig.backlog?.copies], ["backlog", 0, { pending: 1, unread: 1, escalating: 1, oldest_unread_at: forwardedAt }]);
+  assert.match(sig.summary, new RegExp(`^BACKLOG: .*unread since ${forwardedAt} \\(0 original request\\(s\\) unread, 0 pending; 1 forwarded copies apart \\(1 unread, 1 escalating: no other live copy\\)\\)$`));
+  const check = projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!;
+  assert.match(check.label, /1 forwarded copies apart \(1 unread, 1 escalating: no other live copy\)$/);
+  // The clock is the forward time, not the day-old receive time: only the notice rung, never straight to the owner.
+  assert.deepEqual(w.fired(at), ["notice"]);
+  assert.match(w.fromMbx("boss")[0]!.body, /1 escalating: no other live copy/);
+  // The original recipient gets a live copy back (unacked): the office copy no longer counts, so nothing counts twice.
+  w.n.store.addDelivery(sent, "gone");
+  assert.deepEqual(projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }).backlog?.copies, { pending: 1, unread: 1, escalating: 0, oldest_unread_at: null });
+  // Acked there, the office copy is the only live copy again.
+  w.n.store.db.prepare("UPDATE deliveries SET state='acked' WHERE msg_id=? AND agent='gone'").run(sent);
+  assert.equal(projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }).backlog?.copies.escalating, 1);
 });
