@@ -201,10 +201,12 @@ test("T973 review: a daemon held past the shim's 2 s commits nothing; the node f
   // Another connection holds the write lock for 3.5 s: past the shim's 2 s, inside the node hook's 5 s busy wait.
   const code = "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN IMMEDIATE');console.log('held');setTimeout(()=>{d.exec('COMMIT');process.exit(0)},3500);";
   const holder = spawn(process.execPath, ["-e", code, join(home, "mbx.db")], { stdio: ["ignore", "pipe", "inherit"] });
+  // Listen for its close now: on a slow host the node fallbacks outlast the 3.5 s hold, and a listener added after the close never fires.
+  const released = new Promise(r => holder.once("close", r));
   await new Promise<void>(r => holder.stdout!.once("data", () => r()));
   // Two hooks at once: the first holds the daemon's loop in its store wait, the second queues behind it (its accept comes late).
   const [prompt, stop] = await Promise.all([viaShell("prompt"), viaShell("stop")]);
-  await new Promise(r => holder.once("close", r));
+  await released;
   // The node prompt hook fails open on a held store (it logs a skip and marks nothing), so the notice is told exactly once: by it,
   // or by the next prompt. A daemon that committed promptseen for a request nobody read would leave it told never.
   assert.equal(prompt.status, 0);
