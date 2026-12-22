@@ -2624,10 +2624,10 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_project", {
         title: "Project ledger",
-        description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread: those ids are in mbx_inbox project_inboxes. Bodies are shown for your own mail only; the owner-designated project lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
+        description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread (mbx_inbox project_inboxes). Bodies: your own mail only; the owner-designated lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
         inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).default(20),
             project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)"),
-            view: z.enum(["ledger", "office", "context"]).default("ledger").describe("office: lead only, unacked office mail newest first, metadata only, marks nothing read; context: your lead context rebuild (as `agentmbx lead context`), read-only, office threads for the lead only") },
+            view: z.enum(["ledger", "office", "context"]).default("ledger").describe("office: lead only, unacked office mail newest first, metadata only; context: your lead context. Neither marks read") },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit, project: asked, view }) => {
         const { agent } = current();
