@@ -23,7 +23,7 @@ import { listIdentityStatus } from "./identity-status.ts";
 import { idempotencyKvKey, type MbxNode } from "./node.ts";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
-import { stage, stagesStart, stagesTake } from "./rpc-stages.ts";
+import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stages.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
@@ -40,8 +40,9 @@ export const RPC_INFLIGHT_MAX = 16, RPC_IDLE_MS = 5 * 60_000;
 export type RpcOutcome = "none" | "unknown" | "committed";
 export type RpcId = string | number | null;
 export type RpcError = { code: string; message: string; outcome: RpcOutcome; fix?: string };
-/** stages (T958): ms per stage, only when the daemon runs with MBX_RPC_STAGES=1 (rpc-stages.ts). */
-export type RpcResponse = ({ v: 1; id: RpcId; ok: true; data: unknown } | { v: 1; id: RpcId; ok: false; error: RpcError }) & { stages?: Record<string, number> };
+/** stages (T958): ms per stage, and mono (T966): the line's arrival and the answer's encoding on the host's monotonic clock
+ *  (rpc-stages.ts monoMs), only when the daemon runs with MBX_RPC_STAGES=1 (rpc-stages.ts). */
+export type RpcResponse = ({ v: 1; id: RpcId; ok: true; data: unknown } | { v: 1; id: RpcId; ok: false; error: RpcError }) & { stages?: Record<string, number>; mono?: { in: number; out: number } };
 export interface RpcRequest { v: 1; id: RpcId; verb: RpcVerb; args: Record<string, unknown>; deadline_ms: number }
 
 type ArgType = "string" | "boolean" | "int" | "list";
@@ -60,9 +61,23 @@ const ARGS: Record<RpcVerb, Record<string, ArgType>> = {
 };
 /** Verbs that act for the caller: they need its pid. The rest read the store as any process of this user can. */
 const CALLER_VERBS = new Set<RpcVerb>(["send", "inbox", "status", "identity.claim", "identity.release", "search.tasks"]);
-const WRITE_VERBS = new Set<RpcVerb>(["send", "identity.claim", "identity.release"]);
+export const WRITE_VERBS = new Set<RpcVerb>(["send", "identity.claim", "identity.release"]);
 
-const answer = (r: RpcResponse) => `${Buffer.from(JSON.stringify(r), "utf8").toString("base64")}\n`;
+/** T966: an answer the RPC worker already serialized (its JSON text, stages apart), so the hop moves one string, not the answer's
+ *  object graph (an inbox page of 500 rows cost about 0.8 ms to clone). The line is byte for byte what encoding the object gives. */
+export type RpcEncoded = { json: string; stages?: Record<string, number> };
+export type RpcAnswer = RpcResponse | RpcEncoded;
+const isEncoded = (r: RpcAnswer): r is RpcEncoded => typeof (r as RpcEncoded).json === "string" && !("v" in r);
+/** The worker's side: the answer's JSON without stages, which travel apart so the daemon can add its own (stages mode only). */
+export function encodeOnWorker(r: RpcResponse): RpcEncoded {
+  const { stages, ...rest } = r;
+  return stages ? { json: JSON.stringify(rest), stages } : { json: JSON.stringify(rest) };
+}
+export const encodeAnswer = (r: RpcAnswer, mono?: { in: number; out: number }) => {
+  if (!isEncoded(r)) return `${Buffer.from(JSON.stringify(mono ? { ...r, mono } : r), "utf8").toString("base64")}\n`;
+  const extra = (r.stages ? `,"stages":${JSON.stringify(r.stages)}` : "") + (mono ? `,"mono":${JSON.stringify(mono)}` : "");
+  return `${Buffer.from(extra ? `${r.json.slice(0, -1)}${extra}}` : r.json, "utf8").toString("base64")}\n`;
+};
 const failure = (id: RpcId, code: string, message: string, outcome: RpcOutcome = "none", fix?: string): RpcResponse =>
   ({ v: 1, id, ok: false, error: { code, message, outcome, ...(fix ? { fix } : {}) } });
 const bad = (code: string, message: string, id: RpcId = null) => Object.assign(new Error(message), { rpc: failure(id, code, message) });
@@ -210,7 +225,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
   let hasFile = true;
   try { statSync(file); } catch { hasFile = false; } // a single-file executable ships no worker module: run inline
   if (opts.inline) hasFile = false;
-  type Pending = { resolve: (r: RpcResponse) => void; req: RpcRequest; flag: Int32Array; peer?: PeerBinding };
+  type Pending = { resolve: (r: RpcAnswer) => void; req: RpcRequest; flag: Int32Array; peer?: PeerBinding };
   let worker: Worker | null = null, seq = 0;
   const pending = new Map<number, Pending>();
   const lost = (why: string) => {
@@ -231,13 +246,13 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
   const spawn = () => {
     const w = new Worker(file, { workerData: { home: node.home, host: node.host } });
     w.unref();
-    w.on("message", (m: { seq: number; res: RpcResponse; peer: PeerBinding; ps?: { pids: number[]; ms: number; sab: SharedArrayBuffer } }) => {
+    w.on("message", (m: { seq: number; res: RpcAnswer; peer: PeerBinding; ps?: { pids: number[]; ms: number; sab: SharedArrayBuffer } }) => {
       if (m.ps) { answerReads(m.ps); return; } const p = pending.get(m.seq); if (p) { pending.delete(m.seq); if (p.peer && m.peer) Object.assign(p.peer, m.peer); p.resolve(m.res); } });
     w.on("error", (e) => { if (worker === w) lost(e.message); });
     w.on("exit", (code) => { if (worker === w) lost(`exit ${code}`); });
     return w;
   };
-  const run = (req: RpcRequest, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcResponse> => {
+  const run = (req: RpcRequest, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcAnswer> => {
     const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
     if (hasFile) worker ??= spawn();
     return new Promise((resolve) => {
@@ -299,18 +314,20 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     try { return await Promise.race([p, late]); } finally { clearTimeout(timer); }
   };
   /** T958: this thread's stages around the worker's own; the worker round trip less the worker's stages is the hop. */
-  const withHopStages = (r: RpcResponse): RpcResponse => {
+  const withHopStages = (r: RpcAnswer): RpcAnswer => {
     stage("daemon: worker round trip");
     const mine = stagesTake();
     if (!mine) return r;
     const { "daemon: worker round trip": trip = 0, ...rest } = mine, inner = Object.values(r.stages ?? {}).reduce((x, y) => x + y, 0);
     return { ...r, stages: { ...rest, ...r.stages, "daemon: worker hop": Math.max(0, trip - inner) } };
   };
-  const tooLate = (req: RpcRequest) => answer(failure(req.id, "E_DEADLINE", `the calling process could not be verified within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms"));
+  const tooLate = (req: RpcRequest) => (failure(req.id, "E_DEADLINE", `the calling process could not be verified within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms"));
   const host = {
     /** One answer line for one MBXRPC1 line from `sock`. Never throws. Without `conn` the line is a connection of its own. */
-    async answer(line: string, sock: import("node:net").Socket, conn: Conn = newConn()): Promise<string> {
+    async answer(line: string, sock: import("node:net").Socket, conn: Conn = newConn(), inAt = rpcStagesOn ? monoMs() : 0): Promise<string> {
       const at = Date.now();
+      // T966: under MBX_RPC_STAGES=1 the answer carries its arrival and encoding marks; otherwise the line is unchanged.
+      const answer = (r: RpcAnswer) => encodeAnswer(r, inAt ? { in: inAt, out: monoMs() } : undefined);
       let req: RpcRequest;
       stagesStart();
       try { req = parseRpcLine(line); stage("daemon: parse"); } catch (e) { return answer((e as { rpc?: RpcResponse }).rpc ?? failure(null, "E_RPC_MALFORMED", String(e))); }
@@ -328,7 +345,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
         const bound = conn.proof;
         const p = await within(bound, deadlineAt);
         stage("daemon: caller proof");
-        if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS) return tooLate(req);
+        if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS) return answer(tooLate(req));
         if (!p) return answer(failure(req.id, "E_RPC_PEER", "the calling process could not be read from the socket's peer credentials; nothing ran", "none", "use the agentmbx CLI"));
         pid = p.pid;
         peer = { start: p.start, wanted: conn.wanted };
@@ -367,12 +384,13 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     const finish = () => { if ((ended || refused) && !open && !done) { done = true; if (refused) c.end(refused); else c.end(); } };
     const flow = () => { if (done || refused || ended) return; if (open >= RPC_INFLIGHT_MAX || draining) c.pause(); else c.resume(); };
     const take = () => {
+      const inAt = rpcStagesOn ? monoMs() : 0;
       for (let nl = buf.indexOf("\n"); nl >= 0 && open < RPC_INFLIGHT_MAX && !refused; nl = buf.indexOf("\n")) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
         if (!line.trim()) continue;
         open++;
-        void host.answer(line, c, conn).then((out) => {
+        void host.answer(line, c, conn, inAt).then((out) => {
           open--;
           if (!done && c.writable && !c.write(out) && !draining) { draining = true; c.once("drain", () => { draining = false; flow(); }); }
           take(); finish(); flow();
@@ -381,7 +399,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       if (!refused && buf.indexOf("\n") < 0 && buf.length > lineMax) {
         // Nothing more is read; the answers already running are written first.
         buf = "";
-        refused = answer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
+        refused = encodeAnswer(failure(null, "E_RPC_TOO_LARGE", `the request line is over ${lineMax} bytes`));
         c.removeAllListeners("data");
         c.resume();
       }

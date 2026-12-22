@@ -25,3 +25,6 @@ export function stagesTake() {
     laps = null;
     return l ?? undefined;
 }
+/** T966: the system-wide monotonic clock in ms (mach_absolute_time / CLOCK_MONOTONIC), the same in every process on this host,
+ *  so a bench client can place the daemon's arrival and answer marks (`mono`) on its own timeline. */
+export const monoMs = () => Number(process.hrtime.bigint()) / 1e6;

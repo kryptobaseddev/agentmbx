@@ -7,7 +7,9 @@
 // --seed <n> (T958) pre-fills each store with n 1 KiB messages (direct mail both ways and a 4-recipient group) before the daemon
 // starts, so the rows show a lived-in store, as CLEO's replay of 10k messages does. MBXRPC1 send rows then send 1 KiB bodies.
 // --stages (T958) runs each build's daemon with MBX_RPC_STAGES=1 and prints its MBXRPC1 send and inbox rows split by stage (a build
-// without stage timing shows none).
+// without stage timing shows none). T966: it also splits every pooled MBXRPC1 call on the client's side (encode, write, the wire
+// both ways on the host's monotonic clock, the daemon's own span, decode), so the gap between the daemon's stages and what a client
+// waits shows where it goes. A build whose answers carry no `mono` marks shows the client's own segments only.
 //
 // The current build is this checkout's dist/ (bin/agentmbx.js without AGENTMBX_DEV), the same shape npm installs.
 // Prints a markdown table (flow, baseline p50/p95, current p50/p95, speedup); flows a build lacks are n/a.
@@ -41,11 +43,11 @@ function addStages(row: string, i: number, stages: Record<string, number> | unde
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
-export interface Stats { n: number; p50: number; p95: number; max: number }
+export interface Stats { n: number; p50: number; p95: number; p99: number; max: number }
 /** Nearest-rank percentiles over the samples, in ms. */
 export function stats(xs: number[]): Stats {
   const s = [...xs].sort((a, b) => a - b), at = (p: number) => s[Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1))]!;
-  return { n: s.length, p50: at(0.5), p95: at(0.95), max: s[s.length - 1]! };
+  return { n: s.length, p50: at(0.5), p95: at(0.95), p99: at(0.99), max: s[s.length - 1]! };
 }
 type Result = Stats | { na: string } | { mb: number };
 interface Build { label: string; pkg: string; version: string; lib: string }
@@ -146,22 +148,43 @@ async function tool(client: Client, name: string, args: Record<string, unknown>)
   return r;
 }
 
-/** One persistent MBXRPC1 connection: requests go out as lines, answers match by id. */
+/** The host's monotonic clock in ms, the clock the daemon's `mono` marks use (src/rpc-stages.ts monoMs). */
+const mono = () => Number(process.hrtime.bigint()) / 1e6;
+/** --stages (T966): each pooled MBXRPC1 row's client-side segments, sample by sample (ms). */
+const clientSamples = new Map<string, Map<string, number[]>>();
+type Answer = { ok: boolean; data?: unknown; error?: { code: string; message: string }; stages?: Record<string, number>; mono?: { in: number; out: number }; client?: Record<string, number> };
+function addClient(row: string, i: number, x: Answer) {
+  if (i < 0 || !STAGES || !x.client) return;
+  const m = clientSamples.get(row) ?? new Map<string, number[]>(); clientSamples.set(row, m);
+  for (const [k, v] of Object.entries(x.client)) { const xs = m.get(k) ?? []; xs[i] = v; m.set(k, xs); }
+}
+/** One persistent MBXRPC1 connection: requests go out as lines, answers match by id. Each answer carries `client`: its segments
+ *  on this side, and with the daemon's `mono` marks the wire both ways and the daemon's span (T966). */
 function rpcConnection(sock: string) {
-  type Answer = { ok: boolean; data?: unknown; error?: { code: string; message: string }; stages?: Record<string, number> };
-  const c = createConnection(sock), waiting = new Map<string, (r: Answer) => void>();
+  type Wait = { res: (r: Answer) => void; t0: number; enc: number; wrote: number };
+  const c = createConnection(sock), waiting = new Map<string, Wait>();
   let buf = "", seq = 0;
   c.on("data", (x) => {
+    const got = mono();
     buf += x;
     for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
-      const r = JSON.parse(Buffer.from(buf.slice(0, i), "base64").toString("utf8")) as { id: string; ok: boolean };
-      buf = buf.slice(i + 1); waiting.get(r.id)?.(r); waiting.delete(r.id);
+      const r = JSON.parse(Buffer.from(buf.slice(0, i), "base64").toString("utf8")) as Answer & { id: string }, parsed = mono();
+      buf = buf.slice(i + 1);
+      const w = waiting.get(r.id); waiting.delete(r.id);
+      if (!w) continue;
+      r.client = { "client: encode request (JSON + base64)": w.enc - w.t0, "client: socket write": w.wrote - w.enc,
+        ...(r.mono ? { "wire in: client write to daemon line": r.mono.in - w.wrote, "daemon: line to answer": r.mono.out - r.mono.in,
+          "wire out: daemon answer to client data (encode, write, wake)": got - r.mono.out } : { "write to answer data": got - w.wrote }),
+        "client: decode answer (base64 + JSON)": parsed - got, "client total": parsed - w.t0 };
+      w.res(r);
     }
   });
   const ready = new Promise<void>((res, rej) => { c.once("connect", () => res()); c.once("error", rej); });
   const call = (verb: string, args: Record<string, unknown> = {}) => new Promise<Answer>((res) => {
-    const id = `r${++seq}`; waiting.set(id, res);
-    c.write(`MBXRPC1 ${Buffer.from(JSON.stringify({ v: 1, id, verb, args, deadline_ms: 8000 })).toString("base64")}\n`);
+    const id = `r${++seq}`, t0 = mono();
+    const line = `MBXRPC1 ${Buffer.from(JSON.stringify({ v: 1, id, verb, args, deadline_ms: 8000 })).toString("base64")}\n`, enc = mono();
+    const w: Wait = { res, t0, enc, wrote: enc }; waiting.set(id, w);
+    c.write(line); w.wrote = mono();
   });
   return { ready, call, close: () => c.end() };
 }
@@ -239,6 +262,9 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
     const sid = String((who.session as { id?: string } | undefined)?.id ?? who.session_id ?? `mcp-${a.pid}`);
     const sel = ["--as", "bench-a", "--cli", "claude", "--session", sid];
     const cli = (...args: string[]) => run(process.execPath, [bin, ...args], w.env, w.proj);
+    // b: a wake target with a live session (its fake Claude socket), started once for the rpc and e2e rows.
+    let bLive: Promise<unknown> | undefined;
+    const liveB = () => bLive ??= (async () => { const s = await mcpSession(b, w, "bench-b", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-b" }); clients.push(s.client); await tool(s.client, "mbx_whoami", {}); })();
 
     if (ONLY.has("cli")) {
       out.set("node -e 0 (process floor)", await timed(N, () => run(process.execPath, ["-e", "0"], w.env, w.proj)));
@@ -271,17 +297,20 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
         const r = rpcConnection(join(w.home, "mcp.sock")); await r.ready;
         const ok = async (verb: string, args: Record<string, unknown>, row?: string, i = -1) => {
           const x = await r.call(verb, args); if (!x.ok) throw new Error(`rpc ${verb}: ${x.error?.code} ${x.error?.message}`);
-          if (row) addStages(`${b.label} ${b.version}: ${row}`, i, x.stages);
+          if (row) { addStages(`${b.label} ${b.version}: ${row}`, i, x.stages); addClient(`${b.label} ${b.version}: ${row}`, i, x); }
         };
         const rsel = { as: "bench-a", cli: "claude", session: sid };
         out.set("MBXRPC1 version", await timed(N, () => ok("version", {})));
-        out.set("MBXRPC1 status", await timed(N, () => ok("status", { cli: "claude", session: sid })));
+        out.set("MBXRPC1 status", await timed(N, (i) => ok("status", { cli: "claude", session: sid }, "MBXRPC1 status", i)));
         // T961: the inbox's default page (unread, up to 500), --all and --from, each split by stage.
         for (const [row, extra] of [["MBXRPC1 inbox", {}], ["MBXRPC1 inbox --all", { all: true }], ["MBXRPC1 inbox --from bench-sink", { from: "bench-sink" }]] as const)
           out.set(row, await timed(N, (i) => ok("inbox", { ...rsel, ...extra }, row, i)));
         const body = SEED ? KIB : "body";
         out.set("MBXRPC1 send", await timed(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body }, "MBXRPC1 send", i)));
         out.set("MBXRPC1 send to a group of 4", await timed(N, (i) => ok("send", { ...rsel, to: GROUP, subject: `rpc group ${i}`, body }, "MBXRPC1 send to a group of 4", i)));
+        // T966: CLEO's recipients are live sessions, so its sends also wake them (the first one pushes; the rest batch).
+        await liveB();
+        out.set("MBXRPC1 send to a live session (wake target)", await timed(N, (i) => ok("send", { ...rsel, to: "bench-b", subject: `rpc live ${i}`, body }, "MBXRPC1 send to a live session (wake target)", i)));
         r.close();
         // CLEO's shape (T958): the caller runs under two shells below the session's process, so its lease check walks parents.
         const nestedRow = "MBXRPC1 send from a nested shell", client = join(w.root, "rpc-client.mjs");
@@ -354,8 +383,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
         }
         return stats(xs);
       };
-      const bSess = await mcpSession(b, w, "bench-b", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-b" }); clients.push(bSess.client);
-      await tool(bSess.client, "mbx_whoami", {});
+      await liveB();
       out.set("E2E send to wake (in-process MCP)", await e2e("bench-b", "tok-b"));
       const cSess = await mcpSession(b, w, "bench-c", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-c" }, true, launcher); clients.push(cSess.client);
       await tool(cSess.client, "mbx_whoami", {});
@@ -393,7 +421,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
 }
 
 const fmt = (r: Result | undefined) => !r ? "n/a" : "na" in r ? "n/a" : "mb" in r ? `${r.mb.toFixed(1)} MB` : `${r.p50.toFixed(1)} / ${r.p95.toFixed(1)}`;
-const maxOf = (r: Result | undefined) => !r || !("p95" in r) ? "" : r.max.toFixed(1);
+const maxOf = (r: Result | undefined) => !r || !("p95" in r) ? "" : `${r.p99.toFixed(1)} / ${r.max.toFixed(1)}`;
 function speedup(base: Result | undefined, cur: Result | undefined) {
   if (!base || !cur || "na" in base || "na" in cur) return "n/a";
   if ("mb" in base && "mb" in cur) { const x = cur.mb / base.mb; return x >= 1.05 ? `${x.toFixed(2)}x larger` : x <= 0.95 ? `${(1 / x).toFixed(2)}x smaller` : "no change"; }
@@ -412,7 +440,7 @@ async function main() {
   const lines = [
     `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z${SEED ? ` on a store seeded with ${SEED} 1 KiB messages` : ""} on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
     "",
-    `| Flow | Baseline ${baseline?.version ?? "(none)"} p50 / p95 | Current ${current.version} p50 / p95 | Current max | Speedup (p50) |`,
+    `| Flow | Baseline ${baseline?.version ?? "(none)"} p50 / p95 | Current ${current.version} p50 / p95 | Current p99 / max | Speedup (p50) |`,
     "|---|---|---|---|---|",
     ...rows.map((k) => `| ${k} | ${fmt(baseRes.get(k))} | ${fmt(curRes.get(k))} | ${maxOf(curRes.get(k))} | ${speedup(baseRes.get(k), curRes.get(k))} |`),
   ];
@@ -422,6 +450,24 @@ async function main() {
     const cell = (r: string, k: string) => { const xs = stageSamples.get(r)!.get(k); if (!xs) return "-"; const s = stats(Array.from({ length: N }, (_, i) => xs[i] ?? 0)); return `${s.p50.toFixed(2)} / ${s.p95.toFixed(2)}`; };
     lines.push("", `Stages of the MBXRPC1 sends and inbox reads (MBX_RPC_STAGES=1), p50 / p95 ms per stage; a stage's p50s need not add up to the row's.`, "",
       `| Stage | ${rowsOf.join(" | ")} |`, `|---|${rowsOf.map(() => "---|").join("")}`, ...names.map((k) => `| ${k} | ${rowsOf.map((r) => cell(r, k)).join(" | ")} |`));
+  }
+  if (clientSamples.size) {
+    // T966: the same calls seen from the client, p50 / p95 / p99 per segment (a segment's percentiles need not add up to the total's).
+    const rowsOf = [...clientSamples.keys()], names = [...new Set(rowsOf.flatMap((r) => [...clientSamples.get(r)!.keys()]))];
+    const cell = (r: string, k: string) => { const xs = clientSamples.get(r)!.get(k); if (!xs) return "-"; const s = stats(xs.filter((x) => x !== undefined)); return `${s.p50.toFixed(3)} / ${s.p95.toFixed(3)} / ${s.p99.toFixed(3)}`; };
+    lines.push("", `Client side of the pooled MBXRPC1 calls (one persistent connection; wire marks on the host's monotonic clock), p50 / p95 / p99 ms.`, "",
+      `| Segment | ${rowsOf.join(" | ")} |`, `|---|${rowsOf.map(() => "---|").join("")}`, ...names.map((k) => `| ${k} | ${rowsOf.map((r) => cell(r, k)).join(" | ")} |`));
+  }
+  if (clientSamples.size) {
+    // T966: the slowest calls of each pooled row and where their time went (the largest stages and wire segments of that call).
+    lines.push("", "Slowest pooled MBXRPC1 calls (--stages): sample number, client total, then that call's largest stages and segments, ms.", "");
+    for (const [row, segs] of clientSamples) {
+      const totals = segs.get("client total") ?? [], st = stageSamples.get(row);
+      const worst = totals.map((ms, i) => ({ ms, i })).filter((x) => x.ms !== undefined).sort((x, y) => y.ms - x.ms).slice(0, 3);
+      const parts = (i: number) => [...(st ?? new Map()), ...segs].filter(([k]) => k !== "client total" && k !== "daemon: line to answer")
+        .map(([k, xs]) => [k, xs[i] ?? 0] as const).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k, v]) => `${k} ${v.toFixed(2)}`).join("; ");
+      lines.push(`- ${row}: ${worst.map((w) => `#${w.i} ${w.ms.toFixed(1)} (${parts(w.i)})`).join(" | ")}`);
+    }
   }
   process.stdout.write(lines.join("\n") + "\n");
   const json = arg("json");

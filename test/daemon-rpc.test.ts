@@ -11,7 +11,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
-import { parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost } from "../src/daemon-rpc.ts";
+import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
 import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
 import { kernelReaderSeams, kernelReaderStats, _stopKernelReader } from "../src/proc-reader.ts";
@@ -38,6 +38,23 @@ function injectReads(t: import("node:test").TestContext, o: { self?: () => Fresh
 }
 
 const enc = (o: unknown) => `MBXRPC1 ${Buffer.from(JSON.stringify(o)).toString("base64")}\n`;
+
+test("T966: an answer the worker serialized is the same line, byte for byte, as encoding the answer object", () => {
+  const rows = Array.from({ length: 3 }, (_, i) => ({ id: `m${i}`, body: "x\u00e9\n\"q\"", n: i, none: null }));
+  const answers: RpcResponse[] = [
+    { v: 1, id: "r1", ok: true, data: { messages: rows } },
+    { v: 1, id: 7, ok: false, error: { code: "E_BUSY", message: "busy", outcome: "none", fix: "retry later" } },
+    { v: 1, id: null, ok: true, data: "agents\n", stages: { "worker: answer": 0.25, "send: sign envelope": 0.1 } },
+  ];
+  for (const r of answers) {
+    const w = encodeOnWorker(r);
+    assert.ok(!w.json.includes('"stages"'), "stages travel apart from the JSON text");
+    assert.equal(encodeAnswer(w), encodeAnswer(r));
+    const mono = { in: 1.5, out: 2.25 };
+    assert.equal(encodeAnswer(w, mono), encodeAnswer(r, mono), "the stages-mode marks land in the same place");
+    assert.deepEqual(JSON.parse(Buffer.from(encodeAnswer(w, mono).trim(), "base64").toString("utf8")), { ...r, mono });
+  }
+});
 
 test("parseRpcLine refuses bad input with outcome none before anything runs", () => {
   const code = (line: string) => { try { parseRpcLine(line); return "parsed"; } catch (e) { return (e as { rpc: { error: { code: string; outcome: string } } }).rpc.error.code; } };

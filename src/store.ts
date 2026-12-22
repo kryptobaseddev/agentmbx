@@ -1,5 +1,5 @@
 // SQLite store (node:sqlite, WAL). One per host; every mbx process on the host opens it.
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
@@ -330,6 +330,9 @@ export function afterCommit(db: DatabaseSync, fn: () => void): void {
   queued.push(fn);
 }
 
+/** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
+export const STATEMENT_CACHE_MAX = 256;
+
 export class Store {
   db: DatabaseSync;
   #rawDb: DatabaseSync;
@@ -338,6 +341,10 @@ export class Store {
   readonly #home: string;
   private txDepth = 0;
   private txFailure: { error: unknown } | null = null;
+  /** T966: this connection's prepared statements by SQL text, most recently used last (see STATEMENT_CACHE_MAX). Only this Store's
+   *  own handle fills it and close() empties it, so a statement never outlives or crosses its connection. A statement whose
+   *  iterate() ran leaves it (its lazy cursor stays its caller's); every other run resets the statement and clears its bindings. */
+  readonly #statements = new Map<string, { raw: StatementSync; guarded: StatementSync }>();
   constructor(home: string, options: { allowIdentityMigration?: boolean; host?: string } = {}) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     this.#home = home;
@@ -362,6 +369,8 @@ export class Store {
             this.txFailure = { error }; throw error;
           }
           try {
+            if (property === "prepare" && object === this.#rawDb && args.length === 1 && typeof args[0] === "string") return this.#prepared(args[0], () => Reflect.apply(value, object, args) as StatementSync, guarded);
+            if (property === "iterate" && object instanceof StatementSync && this.#statements.get(object.sourceSQL)?.raw === object) this.#statements.delete(object.sourceSQL);
             const result = Reflect.apply(value, object, args);
             return property === "prepare" || property === "iterate" || property === Symbol.iterator ? guarded(result) : result;
           } catch (error) {
@@ -444,7 +453,17 @@ export class Store {
     } catch (e) { this.db.close(); throw e; }
     opening.getStore()?.stores.push(this);
   }
-  close() { this.db.close(); }
+  close() { this.#statements.clear(); this.db.close(); }
+  /** T966: the cached statement for `sql` on this connection, else `make()`'s, kept (compiling one is 10-20 us; a send prepares
+   *  about 25). A failed prepare throws and keeps nothing. */
+  #prepared(sql: string, compile: () => StatementSync, guard: (s: StatementSync) => StatementSync): StatementSync {
+    const hit = this.#statements.get(sql);
+    if (hit) { this.#statements.delete(sql); this.#statements.set(sql, hit); return hit.guarded; }
+    const raw = compile(), guarded = guard(raw);
+    this.#statements.set(sql, { raw, guarded });
+    if (this.#statements.size > STATEMENT_CACHE_MAX) this.#statements.delete(this.#statements.keys().next().value!);
+    return guarded;
+  }
   /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
   busyTimeout(): number { return Number((this.#rawDb.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout); }
   setBusyTimeout(ms: number) { this.#rawDb.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(ms))}`); }
