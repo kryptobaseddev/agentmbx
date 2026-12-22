@@ -52,7 +52,8 @@ import { markMcpStarting } from "./mcp-startup.js";
 import { recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.js";
 import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.js";
-import { CONTEXT_ORDER } from "./lead-context.js";
+import { resolveProject } from "./project-key.js";
+import { CONTEXT_ORDER, cleoResume, leadContext, leadContextText } from "./lead-context.js";
 import { isSlotName } from "./project-slot.js";
 import { recordMcpStartupError } from "./logs.js";
 import { recordCodexHome } from "./codex-home.js";
@@ -2152,7 +2153,8 @@ async function configureMcp(server, node, startupClosed, p) {
             // T493: the project mailboxes this session reads as the project's lead, with their unread counts. Absent for everyone else.
             ...((ps) => ps.length ? { project_mailboxes: ps } : {})(node.projectInboxes(agent, { limit: 1 }).map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread }))),
             // T597: a lead rebuilds its context in the ADR-100 2.7 order (pointer only: whoami runs no cleo and stores nothing).
-            ...((led) => led.length ? { lead_context: { read: `agentmbx lead context --project ${led[0].folder ?? led[0].key} --as ${agent}`, order: [...CONTEXT_ORDER],
+            // T977: this lease is MCP-held, so the CLI declines it; the session's own project is read over MCP, another one with the CLI.
+            ...((led) => led.length ? { lead_context: { read: project && led.some((m) => m.key === resolveProject(project).key) ? `mbx_project {"view":"context"}` : `agentmbx lead context --project ${led[0].folder ?? led[0].key} --as ${agent}`, order: [...CONTEXT_ORDER],
                     note: "read-only: no ACK, no read mark, nothing stored; keep your current task and load it progressively" } } : {})(projectsLedBy(node, agent)),
             // T548: `session` keeps its historical meaning (the lease key fingerprint) for old clients; the id the
             // statusline/HUD key on is the sessions-table session id, reported as `harness_session`; `lease_key` labels it.
@@ -2622,10 +2624,10 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_project", {
         title: "Project ledger",
-        description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread: those ids are in mbx_inbox project_inboxes. Bodies are shown for your own mail only; the owner-designated project lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
+        description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread (mbx_inbox project_inboxes). Bodies: your own mail only; the owner-designated lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
         inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).default(20),
             project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)"),
-            view: z.enum(["ledger", "office"]).default("ledger").describe("office: lead only, unacked office mail newest first, metadata only, marks nothing read") },
+            view: z.enum(["ledger", "office", "context"]).default("ledger").describe("office: lead only, unacked office mail newest first, metadata only; context: your lead context. Neither marks read") },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit, project: asked, view }) => {
         const { agent } = current();
@@ -2633,6 +2635,12 @@ async function configureMcp(server, node, startupClosed, p) {
             throw Object.assign(new Error("this session works in no project folder (home or /): no project ledger"), { code: "NO_PROJECT" });
         if (asked !== undefined && asked !== project)
             throw Object.assign(new Error(`a session sees only the ledger of the project it works in (${project})`), { code: "PROJECT_SCOPE" });
+        if (view === "context") {
+            // T977: the CLI's `lead context` for this MCP-held lease. cleo is not run here (a sync spawn would stall the server): its commands are listed.
+            const ctx = leadContext(node, { project, agent });
+            ctx.cleo.resume = cleoResume(project, null);
+            return text(leadContextText(ctx), ctx);
+        }
         if (view === "office") {
             // T970: newest first and bounded; no noteRead: this view shows no content and changes no state.
             const v = officeView(node, agent, project, limit);
