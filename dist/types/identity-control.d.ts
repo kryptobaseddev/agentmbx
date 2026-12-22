@@ -38,6 +38,19 @@ export declare const identityRequestKey: (id: string) => string;
 export declare const identityGeneration: (token?: string) => string | null;
 export declare function publishIdentityControl(store: Store, descriptor: IdentityControlDescriptor): void;
 export declare function findIdentityControl(store: Store, cli: string, sessionId: string): IdentityControlDescriptor;
+/** T967: a shell of an agy conversation that no tool call named asks its process's MCP transport for the conversation's own
+ *  State (its own key and lease, as a tool call with its conversation id would create). The transport re-proves the requester. */
+export type AgyAdoption = {
+    v: 1;
+    session_id: string;
+    control_key: string;
+    requester_pid: number;
+    requester_start: string;
+    expires_at: number;
+};
+export declare const agyAdoptionKey: (sessionId: string) => string;
+export declare function pendingAgyAdoptions(store: Store, controlKey: string): AgyAdoption[];
+export declare const requestAgyAdoption: (store: Store, a: AgyAdoption) => void;
 export declare function listIdentityControls(store: Store): IdentityControlDescriptor[];
 export declare function identityControlAliases(store: Store, controlKey: string): IdentityControlDescriptor[];
 export declare function removeIdentityControl(store: Store, controlKey: string): void;

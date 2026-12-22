@@ -5,7 +5,7 @@ import { taskHintFields, type Envelope } from "./envelope.ts";
 import { hudStatus, type HudStatus } from "./hud.ts";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { currentCaller } from "./identity-leases.ts";
-import { adoptAgyConversation } from "./cli-identity.ts";
+import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.ts";
 import type { IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { agentDirectoryStates } from "./liveness.ts";
 import { sourceFields, trustLabel, type MbxNode } from "./node.ts";
@@ -59,7 +59,8 @@ export async function identityRequest(node: MbxNode, action: "claim" | "release"
   if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 10_000) usage("--wait-ms must be an integer from 0 to 10000");
   const note = o.note ?? (() => {});
   if (o.role && (action !== "claim" || !name)) usage("--role is only valid with identity claim <name>");
-  if (cli === "agy") adoptAgyConversation(node, session); // T967: a conversation no tool call ever named
+  assertOwnAgyConversation(cli, session);
+  if (cli === "agy") await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
   const target = findIdentityControl(node.store, cli, session);
   const approval = o.approve ? await o.approve(target) : undefined;
   const request = submitIdentityControl(node.store, target, action, name, approval, o.role);

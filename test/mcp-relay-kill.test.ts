@@ -15,11 +15,16 @@ const ncOf = (shim: number) => String(execFileSync("/bin/ps", ["-A", "-o", "pid=
   .map(l => l.trim().split(/\s+/)).find(f => Number(f[1]) === shim && f[2] === "nc" && f.at(-1)?.endsWith(`/r/${shim}.sock`))?.[0];
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-for (const how of ["SIGKILL", "stdin EOF"] as const) test(`T967: ${how} of the relay shim stops its nc and ends the daemon session within 100 ms`, { skip: process.platform !== "darwin" }, async (t) => {
+// The relay is a macOS default, but these paths are the daemon's own and run on Linux too. There the socket peer is not proven
+// (the kernel and lsof reads are macOS-shaped), and the stdin case needs macOS nc, which half-closes on stdin EOF (OpenBSD nc
+// without -N does not).
+const hasNc = (() => { try { execFileSync("/bin/sh", ["-c", "command -v nc"]); return true; } catch { return false; } })();
+for (const how of ["SIGKILL", "stdin EOF"] as const) test(`T967: ${how} of the relay shim stops its nc and ends the daemon session within 100 ms`,
+  { skip: process.platform === "win32" || !hasNc || (how === "stdin EOF" && process.platform !== "darwin") }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-relaykill-")), home = join(root, "mail"), launcher = join(root, "agentmbx");
   writeFileSync(launcher, launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
   const node = new MbxNode(home, { host: "alpha" });
-  const relay = startMcpRelay(node);
+  const relay = startMcpRelay(node, process.platform === "darwin" ? {} : { peer: async () => true });
   const env = { ...process.env, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_AGENT: "", MBX_CLI: "agy", MBX_NO_DESKTOP: "1" } as Record<string, string>;
   delete env.AGENTMBX_DEV;
   // The harness keeps the shim's stdin open after a SIGKILL, as agy does while it waits for the instance's stdout to close. Node

@@ -40,11 +40,13 @@ test("T967: an agy conversation with no mbx tools claims, binds through its hook
   assert.equal(hook("prompt", CONV).stdout, "", "the guidance is given once per conversation");
   assert.equal(sessionReadiness(n, "agy").label, "agy: no mailbox session bindings; receipt not tested");
 
-  // A shell naming another conversation cannot publish it onto this transport; a new name needs a role.
+  // A shell cannot speak for another conversation's id; a new name needs a role.
   assert.notEqual(shell(["identity", "claim", "lab", "--role", "builder", "--cli", "agy", "--session", OTHER]).status, 0);
   const claim = shell(["identity", "claim", "lab", "--role", "builder", "--cli", "agy", "--session", CONV, "--json"]);
   assert.equal(claim.status, 0, claim.stderr + claim.stdout);
   assert.equal(JSON.parse(claim.stdout).status, "completed");
+  const control = (sid: string) => listIdentityControls(n.store).find(d => d.cli === "agy" && d.session_id === sid)!;
+  assert.equal(control(CONV).lease_session_id, CONV, "the conversation has its own State and lease, not the transport's");
 
   // The agy-shaped hook payload now binds the conversation.
   assert.equal(hook("prompt", CONV).status, 0);
@@ -52,19 +54,45 @@ test("T967: an agy conversation with no mbx tools claims, binds through its hook
   assert.equal(row?.agent, "lab");
   assert.doesNotMatch(sessionReadiness(n, "agy").label, /no mailbox session bindings/);
 
+  // Conversation B of the same agy process: lab is A's, so B gets its own State and must claim its own name.
+  const b = (args: string[]) => shell(args, OTHER);
+  assert.notEqual(b(["identity", "claim", "lab", "--cli", "agy", "--session", OTHER]).status, 0, "B cannot claim A's held name");
+  assert.equal(control(OTHER).agent, "", "B's failed claim leaves B unbound, not aliased to lab");
+  assert.notEqual(control(OTHER).control_key, control(CONV).control_key);
+  assert.equal(hook("prompt", OTHER).status, 0);
+  assert.equal((n.store.db.prepare("SELECT agent FROM sessions WHERE cli='agy' AND session_id=?").get(OTHER) as { agent: string } | undefined)?.agent, undefined);
+  const claimB = b(["identity", "claim", "lab2", "--role", "builder", "--cli", "agy", "--session", OTHER, "--json"]);
+  assert.equal(claimB.status, 0, claimB.stderr + claimB.stdout);
+
   const id = sendLeased(n, { from: "sender", to: ["lab"], subject: "hello", body: "ping", kind: "request" }).envelope.id;
+  const idB = sendLeased(n, { from: "sender", to: ["lab2"], subject: "hi b", body: "pong-b", kind: "request" }).envelope.id;
+  // Isolation, both ways: neither conversation reads, acks or releases the other's identity.
+  for (const [who, as, theirs] of [[OTHER, "lab", id], [CONV, "lab2", idB]] as const) {
+    assert.notEqual(shell(["read", theirs, "--as", as, "--cli", "agy", "--session", who], who).status, 0, `${who} cannot read ${as}`);
+    assert.notEqual(shell(["read", theirs, "--as", as], who).status, 0, `${who} cannot read ${as} by environment`);
+    assert.notEqual(shell(["ack", theirs, "--as", as, "--cli", "agy", "--session", who], who).status, 0, `${who} cannot ack ${as}`);
+  }
+  assert.equal(n.unreadCount("lab"), 1); assert.equal(n.unreadCount("lab2"), 1);
+
   const inbox = shell(["inbox", "--as", "lab", "--cli", "agy", "--session", CONV, "--json"]);
   assert.equal(inbox.status, 0, inbox.stderr);
   assert.deepEqual(JSON.parse(inbox.stdout).map((m: { id: string }) => m.id), [id]);
   const read = shell(["read", id, "--as", "lab"]); // the conversation's own environment selects it
   assert.equal(read.status, 0, read.stderr);
   assert.match(read.stdout, /ping/);
-  assert.notEqual(shell(["read", id, "--as", "lab"], OTHER).status, 0, "another conversation of the same agy process is refused");
   const reply = shell(["send", "--as", "lab", "--to", "sender", "--reply-to", id, "-m", "pong", "--cli", "agy", "--session", CONV]);
   assert.equal(reply.status, 0, reply.stderr);
   const ack = shell(["ack", id, "--as", "lab", "--cli", "agy", "--session", CONV]);
   assert.equal(ack.status, 0, ack.stderr);
   assert.equal(n.unreadCount("lab"), 0);
+
+  const held = (name: string) => n.store.db.prepare("SELECT released_at FROM identity_leases WHERE name=?").get(name) as { released_at: number | null };
+  const releaseB = b(["identity", "release", "--cli", "agy", "--session", OTHER, "--json"]);
+  assert.equal(releaseB.status, 0, releaseB.stderr + releaseB.stdout);
+  assert.notEqual(held("lab2").released_at, null, "B released its own identity");
+  assert.equal(held("lab").released_at, null, "A's identity survives B's release");
+  assert.notEqual(shell(["identity", "release", "--cli", "agy", "--session", CONV], OTHER).status, 0, "B cannot release A");
+  assert.equal(held("lab").released_at, null);
 });
 
 test("T967: doctor names an agy MCP instance born after its agy process, with the reconnect step", async (t) => {

@@ -48,6 +48,21 @@ export function findIdentityControl(store, cli, sessionId) {
         throw fail("control endpoint identity mismatch");
     return descriptor;
 }
+const agyAdoptionSchema = z.object({ v: z.literal(1), session_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i),
+    control_key: label, requester_pid: pid, requester_start: label, expires_at: z.number().int().nonnegative() }).strict();
+export const agyAdoptionKey = (sessionId) => `agy-adopt:${sessionId}`;
+export function pendingAgyAdoptions(store, controlKey) {
+    return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' LIMIT 20").all().flatMap(row => {
+        try {
+            const parsed = agyAdoptionSchema.safeParse(JSON.parse(row.v));
+            return parsed.success && parsed.data.control_key === controlKey ? [parsed.data] : [];
+        }
+        catch {
+            return [];
+        }
+    });
+}
+export const requestAgyAdoption = (store, a) => store.set(agyAdoptionKey(a.session_id), JSON.stringify(agyAdoptionSchema.parse(a)));
 export function listIdentityControls(store) {
     return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'identity-control:*'").all().flatMap(row => {
         try {

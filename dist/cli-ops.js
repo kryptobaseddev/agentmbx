@@ -2,7 +2,7 @@ import { taskHintFields } from "./envelope.js";
 import { hudStatus } from "./hud.js";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { currentCaller } from "./identity-leases.js";
-import { adoptAgyConversation } from "./cli-identity.js";
+import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.js";
 import { agentDirectoryStates } from "./liveness.js";
 import { sourceFields, trustLabel } from "./node.js";
 import { stage } from "./rpc-stages.js";
@@ -50,8 +50,9 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
     const note = o.note ?? (() => { });
     if (o.role && (action !== "claim" || !name))
         usage("--role is only valid with identity claim <name>");
+    assertOwnAgyConversation(cli, session);
     if (cli === "agy")
-        adoptAgyConversation(node, session); // T967: a conversation no tool call ever named
+        await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
     const target = findIdentityControl(node.store, cli, session);
     const approval = o.approve ? await o.approve(target) : undefined;
     const request = submitIdentityControl(node.store, target, action, name, approval, o.role);

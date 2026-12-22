@@ -26,7 +26,7 @@ import { startRpcHost } from "./daemon-rpc.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
-const LIVENESS_MS = 5_000, REAPED_MS = 25;
+const LIVENESS_MS = 5_000, REAPED_MS = 50;
 /**
  * T898: the Claude prompt hook answered by the daemon, so the launcher's sh + nc replaces a node start on every prompt.
  * `MBXHOOK1 <provider pid> <base64 hook JSON>` → `ok` (answered, nothing to say), `ok <base64 output>` or `full` (run the node hook).
@@ -394,6 +394,7 @@ export function startMcpRelay(node, opts = {}) {
         const serve = (sock) => {
             taken = true;
             s.sock = sock;
+            reap();
             const p = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
                 relay: { onClose: (cb) => { if (s.ended)
                         cb();
@@ -497,18 +498,28 @@ export function startMcpRelay(node, opts = {}) {
     }, LIVENESS_MS);
     sweep.unref();
     // T967: a SIGKILLed shim cannot stop its nc, which then holds the harness's stdout until the sweep above (Antigravity gives up on
-    // the instance after 100 ms and keeps the conversation's old tool list). One kill(pid, 0) per session ends it once the shim is reaped.
-    const reaped = setInterval(() => {
-        for (const s of [...sessions.values()])
-            try {
-                process.kill(s.pid, 0);
+    // the instance after 100 ms and keeps the conversation's old tool list). One kill(pid, 0) per session ends it once the shim is
+    // reaped. It runs only while a session is live.
+    let reaped;
+    const reap = () => {
+        if (reaped)
+            return;
+        reaped = setInterval(() => {
+            for (const s of [...sessions.values()])
+                try {
+                    process.kill(s.pid, 0);
+                }
+                catch (e) {
+                    if (e.code === "ESRCH")
+                        end(s, true);
+                }
+            if (!sessions.size) {
+                clearInterval(reaped);
+                reaped = undefined;
             }
-            catch (e) {
-                if (e.code === "ESRCH")
-                    end(s, true);
-            }
-    }, REAPED_MS);
-    reaped.unref();
+        }, REAPED_MS);
+        reaped.unref();
+    };
     const ctl = relayControlPath(home);
     try {
         unlinkSync(ctl);
@@ -523,7 +534,7 @@ export function startMcpRelay(node, opts = {}) {
     return {
         sessions,
         /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
-        stop() { clearInterval(sweep); clearInterval(reaped); control.close(); rpc.stop(); for (const s of [...sessions.values()])
+        stop() { clearInterval(sweep); clearInterval(reaped); reaped = undefined; control.close(); rpc.stop(); for (const s of [...sessions.values()])
             end(s, false); },
     };
 }

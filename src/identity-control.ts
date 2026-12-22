@@ -59,6 +59,20 @@ export function findIdentityControl(store: Store, cli: string, sessionId: string
   if (descriptor.cli !== cli || descriptor.session_id !== sessionId) throw fail("control endpoint identity mismatch");
   return descriptor;
 }
+/** T967: a shell of an agy conversation that no tool call named asks its process's MCP transport for the conversation's own
+ *  State (its own key and lease, as a tool call with its conversation id would create). The transport re-proves the requester. */
+export type AgyAdoption = { v: 1; session_id: string; control_key: string; requester_pid: number; requester_start: string; expires_at: number };
+const agyAdoptionSchema: z.ZodType<AgyAdoption> = z.object({ v: z.literal(1), session_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i),
+  control_key: label, requester_pid: pid, requester_start: label, expires_at: z.number().int().nonnegative() }).strict();
+export const agyAdoptionKey = (sessionId: string) => `agy-adopt:${sessionId}`;
+export function pendingAgyAdoptions(store: Store, controlKey: string): AgyAdoption[] {
+  return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' LIMIT 20").all().flatMap(row => {
+    try { const parsed = agyAdoptionSchema.safeParse(JSON.parse(row.v as string)); return parsed.success && parsed.data.control_key === controlKey ? [parsed.data] : []; }
+    catch { return []; }
+  });
+}
+export const requestAgyAdoption = (store: Store, a: AgyAdoption) => store.set(agyAdoptionKey(a.session_id), JSON.stringify(agyAdoptionSchema.parse(a)));
+
 export function listIdentityControls(store: Store): IdentityControlDescriptor[] {
   return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'identity-control:*'").all().flatMap(row => {
     try { const parsed = descriptorSchema.safeParse(JSON.parse(row.v as string)); return parsed.success ? [parsed.data] : []; }
