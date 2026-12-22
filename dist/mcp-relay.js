@@ -458,12 +458,12 @@ export function startMcpRelay(node, opts = {}) {
                 c.end(`error ${e.message}\n`);
                 return;
             }
-            // T957: the shim's parent is read fresh (one ps -p, not the full table) while the kernel names the peer; an unreadable shim
-            // is not refused, as an unreadable table was not. Only the shim itself (its nc) may register as the shim: another process
-            // naming its pid is refused. `c` is already paused, as shimPeer needs.
+            // T957: the shim's parent is read fresh (one ps -p, not the full table) while the kernel names the peer. A failed read falls
+            // back to a fresh full table, and an unreadable table refuses: the claimed parent is always checked. Only the shim itself (its
+            // nc) may register as the shim: another process naming its pid is refused. `c` is already paused, as shimPeer needs.
             void Promise.all([readProcsFreshAsync([h.pid], 1000), peer(c, h.pid)]).then(([r, ok]) => {
-                const shim = r.get(h.pid);
-                if (shim === "gone" || (shim && shim.ppid !== h.ppid)) {
+                const read = r.get(h.pid), parent = read === "gone" ? null : read ? read.ppid : table().get(h.pid)?.ppid;
+                if (parent !== h.ppid) {
                     c.end(`error shim ${h.pid} is not a live child of ${h.ppid}\n`);
                     return;
                 }

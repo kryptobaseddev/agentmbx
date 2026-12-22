@@ -146,7 +146,8 @@ function rpcConnection(sock: string) {
  *  (~/.claude/sessions/<pid>.json, as Claude writes it), it starts the session's MCP server (the launcher's relay shim) and runs every
  *  hook as Claude does, `sh <launcher> hook <event> --cli claude` with the hook JSON on stdin, so each hook's $PPID is this process.
  *  The bench's own sessions share the bench's pid and would make the binding ambiguous, hence a process of its own. Each fast path is
- *  first proven with a launcher that cannot start node (it exits 97 where the node hook would start), then timed through the real one.
+ *  first proven with a launcher that cannot start node (it exits 97 where the node hook would start), then timed through the real one;
+ *  a row whose proof fails fails the run.
  *  argv: <launcher> <no-node launcher> <claude-posttool.sh> <n> <warm-up>. Prints {rows: {name: ms[]}} or {error}. */
 const HOOK_PROVIDER = String.raw`import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -270,10 +271,9 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
       const r = JSON.parse((await run(process.execPath, [script, launcher, noNode, join(b.pkg, "skill", "scripts", "claude-posttool.sh"), String(N), String(WARMUP)],
         { ...w.env, MBX_AGENT: "bench-hook", MBX_CLI: "claude" }, w.proj)).stdout.trim().split("\n").pop()!) as { rows?: Record<string, number[]>; proven?: Record<string, boolean>; error?: string };
       if (r.error) throw new Error(`hook rows: ${r.error}`);
-      for (const [k, xs] of Object.entries(r.rows!)) {
-        if (r.proven![k] === false) process.stderr.write(`[bench] ${b.version}: ${k}: the fast path did not answer (the no-node launcher exited nonzero); timed as it ran\n`);
-        out.set(k, stats(xs));
-      }
+      const unproven = Object.keys(r.rows!).filter((k) => r.proven![k] === false);
+      if (unproven.length) throw new Error(`${b.version}: the fast path did not answer without node (the no-node launcher exited nonzero): ${unproven.join("; ")}`);
+      for (const [k, xs] of Object.entries(r.rows!)) out.set(k, stats(xs));
     }
 
     if (ONLY.has("mcp")) {
