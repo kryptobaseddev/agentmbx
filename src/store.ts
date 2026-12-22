@@ -187,6 +187,10 @@ CREATE TABLE IF NOT EXISTS peers (
 CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, sub TEXT NOT NULL, grant TEXT NOT NULL, exp TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS wakes (agent TEXT NOT NULL, thread TEXT, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (at TEXT NOT NULL, event TEXT NOT NULL, detail TEXT);
+-- T980: local and remote receipts look up actions for one message. Only index usable actions,
+-- so an unrelated malformed historical detail cannot prevent opening the store.
+CREATE INDEX IF NOT EXISTS audit_peer_message ON audit(json_extract(detail,'$.msg'))
+  WHERE event='peer_action' AND json_valid(detail);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Observation-only provenance history, independent of mailbox personas and the expiring v1 taint key.
 -- Additive: old runtimes ignore it and keep their existing policy/approval semantics.

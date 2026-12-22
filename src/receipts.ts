@@ -232,7 +232,8 @@ export interface DeliveryReceipt {
 }
 
 export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now()): DeliveryReceipt[] {
-  const dids = new Map((node.store.db.prepare("SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d FROM audit WHERE event='peer_action' AND json_extract(detail,'$.msg')=? ORDER BY at")
+  const dids = new Map((node.store.db.prepare(`SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d
+    FROM audit WHERE event='peer_action' AND json_valid(detail) AND json_extract(detail,'$.msg')=? ORDER BY at`)
     .all(m.id) as { r: string; d: string }[]).map((x) => [x.r, x.d]));
   const local = (node.store.db.prepare("SELECT agent,state,updated_at,note FROM deliveries WHERE msg_id=? ORDER BY agent").all(m.id) as
     { agent: string; state: string; updated_at: string; note: string | null }[]).map((d) => {
