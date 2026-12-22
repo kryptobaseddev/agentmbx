@@ -265,6 +265,19 @@ export function kernelPeer(sock: Socket, timeoutMs = 500): Promise<KernelPeer | 
   });
 }
 
+/** T974: one perl per daemon reads shim pids on stdin and prints a pid when the kernel reports that process's exit: kqueue (syscall
+ *  362) and kevent (363), EVFILT_PROC (-5) with NOTE_EXIT, EV_ADD|EV_ONESHOT|EV_RECEIPT (0x51). It fires at exit, before the harness
+ *  reaps the shim. A pid already gone (ESRCH, 3) is printed at once. stdin (EVFILT_READ, -1) EOF stops it. */
+const EXIT_WATCH_PL = [
+  'my $kq = syscall(362); $kq >= 0 or exit 2; my $z = pack("q q", 0, 0);',
+  'sub ch { my $c = pack("Q s S L q Q", $_[0], $_[1], $_[2], $_[3], 0, 0); my $o = "\\0" x 32; syscall(363, $kq, $c, 1, $o, 1, $z) == 1 or return -1; (unpack("Q s S L q Q", $o))[4] }',
+  'ch(0, -1, 0x41, 0) == 0 or exit 3; $| = 1; my $buf = "";',
+  'while (1) { my $ev = "\\0" x 512; my $n = syscall(363, $kq, 0, 0, $ev, 16, 0); if ($n < 0) { next if $!{EINTR}; exit 4 }',
+  '  for my $i (0 .. $n - 1) { my ($id, $f) = unpack("Q s", substr($ev, $i * 32, 32));',
+  '    if ($f == -1) { sysread(STDIN, $buf, 4096, length $buf) or exit 0; while ($buf =~ s/^(\\d+)\\n//) { my $p = $1; print "$p\\n" if ch(0 + $p, -5, 0x51, 0x80000000) == 3 } }',
+  '    elsif ($f == -5) { print "$id\\n" } } }',
+].join(" ");
+
 /** T929: the one process at the other end of `sock`, from lsof's unix-socket peers (the same evidence as peerUnder, over every process,
  *  since the caller names no pid). -b skips the kernel calls that can block (and most of lsof's time); socket addresses still come.
  *  Unreadable, or a socket several processes share: null. On macOS an MBXRPC1 connection asks the kernel first (kernelPeer, T950). */
@@ -349,14 +362,23 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     // connection end: otherwise the shim could find the file still there, take it for a daemon restart and register again.
     const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer({ allowHalfOpen: true }), closers: [], ended: false };
     sessions.set(h.pid, s);
+    // T974: the kernel reports the shim's exit (watchExit), and the reaper backs it up, from registration on. A session that ends drops
+    // any connection still waiting on its peer proof. A shim SIGKILLed during the proof (slow on a loaded runner) otherwise kept its
+    // session until the 5 s sweep.
+    watchExit(h.pid);
+    reap();
     let taken = false;
     s.server.on("connection", (sock: Socket) => {
       if (taken) { sock.destroy(); return; }
       // Paused while the kernel reads the peer (shimPeer). An explicit pause sticks, so the transport's data listener resumes the flow.
       sock.pause();
+      s.closers.push(() => { if (!taken) sock.destroy(); });
       const flow = (ev: string | symbol) => { if (ev === "data") { sock.off("newListener", flow); process.nextTick(() => sock.resume()); } };
       void peer(sock, h.pid).then((ok) => {
         if (!ok || taken || s.ended) { sock.destroy(); return; }
+        // T974: a paused socket still emits "end" for an EOF that arrives during the proof (the shim's stdin closed), before serve
+        // listens for it. A proven peer that already hung up has ended its session.
+        if (sock.readableEnded || sock.destroyed) { end(s, true); sock.destroy(); return; }
         sock.on("newListener", flow);
         serve(sock);
       });
@@ -364,7 +386,6 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     const serve = (sock: Socket) => {
       taken = true;
       s.sock = sock;
-      reap();
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
         relay: { onClose: (cb) => { if (s.ended) cb(); else s.closers.push(cb); }, close: () => end(s, true) } };
       sock.on("error", () => end(s, true));
@@ -440,6 +461,35 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     }, REAPED_MS);
     reaped.unref();
   };
+  // T974: the reaper polls every REAPED_MS, and kill(pid, 0) succeeds on a shim its harness has not reaped yet. On macOS the kernel
+  // names the exit as it happens (EXIT_WATCH_PL). No perl, or the watcher gone: the reaper alone, as before.
+  let exits: ReturnType<typeof spawn> | undefined;
+  const watcher = () => {
+    if (process.platform !== "darwin" || !peerSeams.perl) return undefined;
+    if (!exits) {
+      const w = spawn(peerSeams.perl, ["-e", EXIT_WATCH_PL], { stdio: ["pipe", "pipe", "ignore"], env: { LC_ALL: "C" } });
+      let out = "";
+      w.stdout!.on("data", (d: Buffer) => {
+        out += d;
+        for (let nl = out.indexOf("\n"); nl >= 0; nl = out.indexOf("\n")) {
+          const s = sessions.get(Number(out.slice(0, nl)));
+          out = out.slice(nl + 1);
+          if (s) end(s, true);
+        }
+      });
+      const gone = () => { if (exits === w) exits = undefined; };
+      w.on("error", gone).on("exit", gone);
+      w.stdin!.on("error", () => { /* the watcher died: the reaper remains */ });
+      w.unref();
+      (w.stdin as unknown as { unref?: () => void }).unref?.();
+      (w.stdout as unknown as { unref?: () => void }).unref?.();
+      exits = w;
+    }
+    return exits;
+  };
+  // Started with the relay, so a shim killed right after it registers is not waiting on perl's start.
+  watcher();
+  const watchExit = (pid: number) => { watcher()?.stdin!.write(`${pid}\n`); };
   const ctl = relayControlPath(home);
   try { unlinkSync(ctl); } catch { /* absent */ }
   control.listen(ctl, () => { try { chmodSync(ctl, 0o600); } catch { /* the home is private */ } });
@@ -449,7 +499,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   return {
     sessions,
     /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
-    stop() { clearInterval(sweep); clearInterval(reaped); reaped = undefined; control.close(); rpc.stop(); for (const s of [...sessions.values()]) end(s, false); },
+    stop() { clearInterval(sweep); clearInterval(reaped); reaped = undefined; exits?.kill(); exits = undefined; control.close(); rpc.stop(); for (const s of [...sessions.values()]) end(s, false); },
   };
 }
 
