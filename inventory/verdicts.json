@@ -212,7 +212,7 @@
   "cli:identity import": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "identityBackup imports sealed host keys and paired peers. The original peer verifies the replacement address against its existing pin and accepts a verified message without pairing again.",
+   "reason": "The CLI restores host keys and paired peers. In pair-cli.test.ts the original peer accepts the replacement at a new address (T856) and sends encrypted mail to the original relay identity that the replacement reads without pairing again (T956).",
    "tests": [
     "pair-cli.test.ts",
     "retention.test.ts"
@@ -2296,7 +2296,7 @@
   "module:src/identity-backup.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Passphrase-sealed host identity export/import for machine replacement; imported by cli.ts.",
+   "reason": "Passphrase-sealed host identity export/import for machine replacement. T956 in pair-cli.test.ts requires the imported enc.key to read mail sealed before the replacement first contacts the relay.",
    "tests": [
     "key-rotation.test.ts",
     "pair-cli.test.ts",
