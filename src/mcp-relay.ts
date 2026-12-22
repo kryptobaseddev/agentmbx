@@ -349,11 +349,15 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     // connection end: otherwise the shim could find the file still there, take it for a daemon restart and register again.
     const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer({ allowHalfOpen: true }), closers: [], ended: false };
     sessions.set(h.pid, s);
+    // T974: the reaper runs from registration, and a session that ends drops any connection still waiting on its peer proof. A shim
+    // SIGKILLed during the proof (slow on a loaded runner) otherwise kept its session until the 5 s sweep.
+    reap();
     let taken = false;
     s.server.on("connection", (sock: Socket) => {
       if (taken) { sock.destroy(); return; }
       // Paused while the kernel reads the peer (shimPeer). An explicit pause sticks, so the transport's data listener resumes the flow.
       sock.pause();
+      s.closers.push(() => { if (!taken) sock.destroy(); });
       const flow = (ev: string | symbol) => { if (ev === "data") { sock.off("newListener", flow); process.nextTick(() => sock.resume()); } };
       void peer(sock, h.pid).then((ok) => {
         if (!ok || taken || s.ended) { sock.destroy(); return; }
@@ -364,7 +368,6 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     const serve = (sock: Socket) => {
       taken = true;
       s.sock = sock;
-      reap();
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
         relay: { onClose: (cb) => { if (s.ended) cb(); else s.closers.push(cb); }, close: () => end(s, true) } };
       sock.on("error", () => end(s, true));
