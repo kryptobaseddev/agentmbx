@@ -37,14 +37,24 @@ export interface OfficeBacklog {
     alerts: number;
     oldest_unread_at: string | null;
     oldest_pending_at: string | null;
-    /** T970: forwarded and owner-transferred copies (imported backlog), counted apart: they never open or age a backlog episode. */
+    /** T970: forwarded and owner-transferred copies (imported backlog), counted apart from the original requests.
+     *  T972: `escalating` of them (read or not) are the only live copy: no other mailbox but the owner holds a live (direct, routed or
+     *  unknown source, unacked, unarchived) copy of the message, as after a forward from a dead or retired mailbox. They open and age a
+     *  backlog episode from when they reached the office (`oldest_unread_at`, the unread ones' forward time), never from their old
+     *  receive time; a copy whose original is still live elsewhere never counts twice. */
     copies: {
         pending: number;
         unread: number;
+        escalating: number;
+        oldest_unread_at: string | null;
     };
 }
+/** T972: when the backlog clock started: the oldest unread original or escalating forwarded copy (null: nothing unread waits). */
+export declare const backlogSince: (b: OfficeBacklog | null) => string | null;
+/** T972: the original requests and escalating forwarded copies the office holds (read or not). */
+export declare const backlogPending: (b: OfficeBacklog | null) => number;
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T970: only original requests count toward the backlog and its escalation; forwarded copies are counted apart. */
+ *  T970: original requests and forwarded copies are counted apart; T972: a forwarded copy that is the only live copy escalates too. */
 export declare function officeBacklog(node: MbxNode, slot: string): OfficeBacklog;
 export declare const readEpisode: (node: MbxNode, key: string) => Episode | null;
 /** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
