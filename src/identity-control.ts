@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { canonical, sha256 } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
+import { ROLE_RE } from "./registry.ts";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
 import { opencodeServeRoot } from "./opencode-provider.ts";
 import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
@@ -17,7 +18,7 @@ const pid = z.number().int().positive(), label = z.string().min(1).max(300);
 // T813: plain TypeScript public types, so the published .d.ts never imports zod.
 export type IdentityControlDescriptor = { v: 1; cli: string; session_id: string; lease_session_id: string; control_key: string;
   mcp_pid: number; mcp_start: string; parent_pid: number; parent_start: string; agent: string; generation: string | null };
-export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined;
+export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined; role?: string | undefined;
   approval?: IdentityTakeoverApproval | undefined; target: IdentityControlDescriptor; requester_pid: number; requester_start: string;
   created_at: number; expires_at: number; status: "pending" };
 const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
@@ -25,8 +26,9 @@ const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.l
   mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
   generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema: z.ZodType<IdentityControlRequest> = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-  name: z.string().regex(NAME_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
-  created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval");
+  name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+  created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
+  .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
   status: "pending" | "completed" | "failed"; completed_at?: number; result?: unknown; error?: string;
 };
@@ -131,7 +133,7 @@ function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, 
   return { at, valid: state === "valid", state };
 }
 
-export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval): IdentityControlRequest {
+export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string): IdentityControlRequest {
   if (action === "release" && name) throw fail("release does not accept a target name");
   const caller = currentCaller();
   // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
@@ -141,7 +143,7 @@ export function submitIdentityControl(store: Store, target: IdentityControlDescr
   }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
   if (!proof || !requester.start) throw fail("cannot verify requester process identity");
   const now = Date.now();
-  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
+  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(approval ? { approval } : {}), target,
     requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
   return store.tx(() => {
     if (!proof.valid || performance.now() - proof.at > 5000) throw fail("run this command inside the selected provider session; its process ancestry could not be verified");

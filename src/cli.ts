@@ -19,7 +19,7 @@ import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hud
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.ts";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.ts";
-import { agyHookInput, agyHookOutput, agyStopEligible, AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER, AGY_NAG_MS } from "./agy-hook.ts";
+import { agyHookInput, agyHookOutput, agyStopEligible, AGY_CLI_FALLBACK, AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER, AGY_NAG_MS } from "./agy-hook.ts";
 import { resumeNotice, takeResumeEntry, takeServeEntry } from "./resume-notice.ts";
 import { missedCount } from "./catchup.ts";
 import { ancestors, processEvidenceSpawns, withProcSnapshot } from "./proc.ts";
@@ -139,7 +139,7 @@ Messages
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
   agentmbx identity migrate-basename --project <dir> [--apply] [--json]   preview legacy unread copies; --apply requires this session's current project-lead write lease
-  agentmbx identity claim [name] --cli <provider> --session <id> [--wait-ms 5000] [--json]
+  agentmbx identity claim [name] [--role <role>] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (--role registers a new name)
   agentmbx identity release --cli <provider> --session <id> [--wait-ms 5000] [--json]
   agentmbx diagnostics --mailbox <name> [--cli <provider> --session <id>] [--limit 20] [--json]
                   read-only local diagnostics; connector version stays unknown without runtime evidence
@@ -674,7 +674,7 @@ async function run(argv: string[]) {
           return { payload, sig: (await ownerSignCanonical(node.home, canonical(payload), summary)).sig };
         };
         const { receipt } = await identityRequest(node, pos[0], cli, sid, pos[1], wait,
-          { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`) });
+          { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`), role: str("role") });
         return outputReceipt(receipt);
       } finally { node.close(); }
     }
@@ -2221,6 +2221,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
   // Every line starts with [mbx] so OpenCode's plugin keeps the whole list (it drops a run at the first other line).
   const unbound = `${formatUnboundStart(node.home, projectOf(cwd) ?? undefined).split("\n").map(line => `[mbx] ${line}`).join("\n")}\n[mbx] When the owner ends this session or hands it off, call mbx_identity release after your final mailbox work.`;
   const grokUnbound = (cli === "grok" ? grokReleasedInvite(node, sid) : null) ?? unbound;
+  const agyUnbound = `${unbound}\n${AGY_CLI_FALLBACK}`;
   // Lean: the release rule stays as one short clause because /clear and /compact do not re-send the MCP instructions.
   const held = (agent: string) => `[mbx] You are ${agent}@${node.host}${((r) => r ? ` (role: ${r.role})` : "")(registeredIdentity(node.store, agent))}; call mbx_identity release only when the session ends, not per turn.`;
   // T187: only native session.created establishes an entry. Ordinary shared-serve activity is NOT resume.
@@ -2583,10 +2584,12 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     }
     // Guidance on session start; Kimi drops SessionStart context, so a Kimi session gets it once on its first prompt.
     // Kimi and Hermes drop SessionStart output, so their first prompt carries the guidance (Hermes: pre_llm_call context).
-    const guided = `guided:${cli}:${sid}`, first = (cli === "kimi" || cli === "hermes") && !node.store.get(guided);
-    if (event === "session-start") { if (cli !== "hermes") { node.store.set(guided, new Date().toISOString()); emit(cli, "SessionStart", [disconnected, cli === "grok" ? grokUnbound : unbound, link].filter(Boolean).join("\n")); } }
+    // T967: an agy conversation opened before this guidance existed (or whose SessionStart named no conversation) gets it once too.
+    const guided = `guided:${cli}:${sid}`, first = (cli === "kimi" || cli === "hermes" || cli === "agy") && !node.store.get(guided);
+    const unboundFor = cli === "grok" ? grokUnbound : cli === "agy" ? agyUnbound : unbound;
+    if (event === "session-start") { if (cli !== "hermes") { node.store.set(guided, new Date().toISOString()); emit(cli, "SessionStart", [disconnected, unboundFor, link].filter(Boolean).join("\n")); } }
     else if (grokUnboundPost) emit(cli, "PostToolUse", link ? `${grokUnbound}\n${link}` : grokUnbound);
-    else if (disconnected || link || first) { node.store.set(guided, new Date().toISOString()); emit(cli, "UserPromptSubmit", [disconnected, first ? unbound : null, link].filter(Boolean).join("\n")); }
+    else if (disconnected || link || first) { node.store.set(guided, new Date().toISOString()); emit(cli, "UserPromptSubmit", [disconnected, first ? unboundFor : null, link].filter(Boolean).join("\n")); }
   }
 }
 
