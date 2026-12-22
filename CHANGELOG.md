@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`openPulledItem` says whether the sender host is key-pinned (T971).** Called without `senderKeys`, it checks only that `sig.host` matches the host in `from`; the key is whatever the relay authenticated, and nothing ties it to that host. The ok result now carries `host_pinned: boolean`, true only when `senderKeys` was supplied and the relay-authenticated key is pinned for `sig.host`. `sender_host` and `sender_agent` are self-asserted unless `host_pinned` is true; a caller must not record them as a verified sender address otherwise. No in-repo caller attributes a sender from an opened item.
+
 ## 0.5.104
 
 0.5.103 was tagged but never published (its macOS release run failed on a test timing in `test/mcp-relay-handover.test.ts`); its changes (T966, T967) ship in 0.5.104.

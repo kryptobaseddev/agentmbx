@@ -133,6 +133,10 @@ test("hostKey accepts raw base64, base64url, bytes, PEM, KeyObject, JWK and an e
     encKey: { publicKey: enc.publicKey, open: async (b, id) => (await import("../src/body-encryption.ts")).openBody(b, enc.privateKey, id) } });
   const o = await viaOpener.openItem(item);
   assert.equal(o.ok && o.envelope.body, "secret");
+  // T971: without senderKeys the host is self-asserted; with a matching pin it is pinned
+  assert.equal(o.ok && o.host_pinned, false);
+  const pinned = await viaOpener.openItem(item, { senderKeys: (h) => h === "h1" ? [base.publicKey] : undefined });
+  assert.equal(pinned.ok && pinned.host_pinned, true);
 });
 
 test("normalizeOutboundKind maps needs_reply and passes every envelope kind through; recipients cover name@host, *, role: and task:", () => {
@@ -176,6 +180,7 @@ test("round trip: sendEnvelope (metadata, cloud-delegated, broadcast, 3 targets)
     const o = await pc.openItem(page.items[0]!, { senderKeys: (h) => h === "nexus-acme" ? [c.hostKey.publicKey] : undefined });
     assert.equal(o.ok, true, JSON.stringify(o));
     if (!o.ok) continue;
+    assert.equal(o.host_pinned, true);
     assert.equal(o.envelope.body, "Run finished @worker"); assert.deepEqual(o.envelope.metadata, footer);
     assert.deepEqual(o.envelope.to, ["worker@peer1", "*", "role:lead", "task:T14845"]);
     assert.deepEqual([o.sender_host, o.sender_agent, o.envelope.meta.sender_verification], ["nexus-acme", "kimi-dev", "cloud-delegated"]);

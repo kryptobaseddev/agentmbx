@@ -293,6 +293,7 @@ export type OpenedItem = {
     sender_fp: string;
     sender_host: string;
     sender_agent: string;
+    /** True only when senderKeys was supplied and sender_pubkey is pinned for sender_host; otherwise sender_host and sender_agent are self-asserted. */ host_pinned: boolean;
     /** Opened: plaintext body, enc kept, host signature still verifies. */ envelope: Envelope; /** The exact signed wire form. */
     sealed: Envelope;
 } | {
@@ -303,7 +304,9 @@ export type OpenedItem = {
     reason: string;
 };
 /** Decode, verify and open one pulled item. Never throws: a bad item answers ok:false with the reason (quarantine it, then ack past it).
- *  sender_pubkey is the key the RELAY authenticated; pass senderKeys to require a key you pinned (directory/pairing) for the sending host. */
+ *  sender_pubkey is the key the RELAY authenticated; pass senderKeys to require a key you pinned (directory/pairing) for the sending host.
+ *  sender_host and sender_agent are self-asserted (read from the envelope's from, which any relay-authenticated key may sign) unless
+ *  host_pinned is true: never record or attribute them as a verified sender address when host_pinned is false. */
 export declare function openPulledItem(item: PulledItem, encKey: EncKey, o?: {
     senderKeys?: (host: string) => readonly string[] | undefined;
 }): Promise<OpenedItem>;
