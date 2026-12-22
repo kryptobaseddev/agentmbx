@@ -21,7 +21,7 @@ const self = (): LeaseHolder => ({ pid: process.pid, start: inspectLeaseProcess(
 test("the seam fails a process read made while a write transaction is open, and allows it outside one", (t) => {
   const store = guarded(t);
   _resetProcCache(); _resetEvidenceCacheForTests();
-  for (const read of [() => psEvidenceTable(0), () => readProcsFresh([process.pid]), () => procTable(0)])
+  for (const read of [(): unknown => psEvidenceTable(0), (): unknown => readProcsFresh([process.pid]), (): unknown => procTable(0)])
     assert.throws(() => store.tx(read), { code: "PROC_READ_UNDER_WRITE_LOCK" });
   assert.equal(writeLockSeams.violations.length, 3);
   writeLockSeams.violations.length = 0;
