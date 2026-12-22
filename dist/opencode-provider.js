@@ -2,14 +2,16 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname } from "node:path";
 import { readFileSync, readlinkSync } from "node:fs";
 import { procSeams, procTable } from "./proc.js";
-import { noteProcRead, underWriteLock } from "./write-lock.js";
+import { noteLockedMiss, noteProcRead, underWriteLock } from "./write-lock.js";
 const RUNTIME = /^(?:node|bun)(?:\.exe)?$/;
 /** One argv0 for a pid. Linux uses the procfs exe path. A bare name has no known directory. */
 function invokedExecutable(pid) {
     // Linux comm is a mutable, truncated task name, not the executable identity.
     // Fail closed if procfs cannot establish the executable; argv is caller-controlled too.
-    if (underWriteLock())
-        return ""; // T968: never read under the store write lock; an unknown executable fails closed
+    if (underWriteLock()) {
+        noteLockedMiss("an executable read");
+        return "";
+    } // T968: never read under the store write lock; an unknown executable fails closed
     noteProcRead("an executable read");
     if (process.platform === "linux") {
         try {
@@ -27,6 +29,7 @@ function darwinArgv0(pids) {
     if (pids.length === 0)
         return out;
     if (underWriteLock()) {
+        noteLockedMiss("a ps argv read");
         for (const pid of pids)
             out.set(pid, "");
         return out;
@@ -120,8 +123,10 @@ export const isOpencodeServiceArgv = (argv) => argv.some((a) => a === "--service
  *  in argv[0] fails closed as `unknown`). An empty map means the read failed. */
 export function processArgsTable(pids) {
     const out = new Map();
-    if (underWriteLock())
-        return out; // T968: an empty map is a failed read: callers fail closed
+    if (underWriteLock()) {
+        noteLockedMiss("a process argv table read");
+        return out;
+    } // T968: an empty map is a failed read: callers fail closed
     noteProcRead("a process argv table read");
     try {
         if (procSeams.platform === "linux") {

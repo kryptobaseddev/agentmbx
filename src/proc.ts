@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.ts";
-import { noteProcRead, underWriteLock } from "./write-lock.ts";
+import { noteLockedMiss, noteProcRead, underWriteLock } from "./write-lock.ts";
 
 export interface Proc { ppid: number; start: string }
 
@@ -115,7 +115,11 @@ export function procTable(maxAgeMs = 2_000): Map<number, Proc> {
   if (snapshot?.table) return snapshot.table;
   // T968: under the store write lock, only a table read before it answers (at most LOCKED_TABLE_MAX_MS old, as a snapshot's);
   // none is an empty table, which proof-required callers already treat as unknown. Never a read, warm cache or cold.
-  if (underWriteLock()) return cache && Date.now() - cache.at < LOCKED_TABLE_MAX_MS ? cache.table : new Map();
+  if (underWriteLock()) {
+    if (cache && Date.now() - cache.at < LOCKED_TABLE_MAX_MS) return cache.table;
+    noteLockedMiss("a process table read");
+    return new Map();
+  }
   if (!snapshot) return readProcTable(maxAgeMs);
   return snapshot.table = readProcTable(maxAgeMs);
 }
@@ -177,7 +181,7 @@ let psEvidence: { at: number; table: Map<number, PsEvidence> } | null = null;
  */
 export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS): { at: number; table: Map<number, PsEvidence> } | null {
   if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs) return psEvidence;
-  if (underWriteLock()) return null; // T968: no read under the store write lock; null is unknown
+  if (underWriteLock()) { noteLockedMiss("a ps evidence table read"); return null; } // T968: no read under the lock; null is unknown
   noteProcRead("a ps evidence table read");
   const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
   processEvidenceSpawns.count += 1;
@@ -244,7 +248,10 @@ export const procParallel: { readSync: ((pids: number[], timeoutMs: number) => M
 export const readProcsFresh = (pids: Iterable<number>, timeoutMs = 1000): Map<number, FreshRead> => {
   const want = validPids(pids);
   // T968: under the store write lock nothing is read: every pid is unknown (null), so the check refuses or retries after it.
-  if (underWriteLock()) return new Map(want.map((pid) => [pid, null]));
+  if (underWriteLock()) {
+    if (want.length) noteLockedMiss("a fresh process read");
+    return new Map(want.map((pid) => [pid, null]));
+  }
   if (want.length) noteProcRead("a fresh process read");
   return procReadSeams.readSync(want, timeoutMs);
 };

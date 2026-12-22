@@ -237,7 +237,10 @@ export class MbxNode {
      * a live process count, so a reused PID can't inherit a dead session's identity. Returns the agent name actually used.
      */
     bindSession(s) {
-        const db = this.store.db, start = procStart(s.pid);
+        // T969: both starts this stores are read before the transaction: under the write lock a table older than 5 s answers
+        // nothing, so a lock wait would otherwise persist a live process's start as null.
+        const mcpPid = s.session_key && s.mcp_pid && Number.isSafeInteger(s.mcp_pid) && s.mcp_pid > 0 ? s.mcp_pid : null;
+        const db = this.store.db, start = procStart(s.pid), mcpStart = procStart(mcpPid);
         let resurfaced = false;
         const bound = this.store.tx(() => {
             // A parent CLI can outlive a crashed MCP child. Retire only keys whose recorded child
@@ -272,8 +275,8 @@ export class MbxNode {
                 db.prepare("DELETE FROM kv WHERE k=?").run(`mcp-process:${key}`);
             }
             // The serving session process: this one, or under the daemon's relay (T836) the session's shim.
-            if (s.session_key && s.mcp_pid && Number.isSafeInteger(s.mcp_pid) && s.mcp_pid > 0)
-                this.store.set(`mcp-process:${s.session_key}`, JSON.stringify({ pid: s.mcp_pid, start: procStart(s.mcp_pid) }));
+            if (s.session_key && mcpPid)
+                this.store.set(`mcp-process:${s.session_key}`, JSON.stringify({ pid: mcpPid, start: mcpStart }));
             const live = s.pid ? db.prepare("SELECT agent,session_id,session_key,channel,cwd,pid_start,updated_at FROM sessions WHERE cli=? AND pid=?")
                 .all(s.cli, s.pid).filter((r) => this.sameSession(s.pid, r, { proof: true })) : [];
             const provisional = (id) => id.startsWith("mcp-");
@@ -756,11 +759,14 @@ export class MbxNode {
     route(to, forReceive = false, senderLocal) {
         const local = new Set(), remote = new Set(), warnings = [], targets = [];
         const localAgents = new Set(this.agents().filter((a) => a.host === this.host).map((a) => a.name));
-        const live = this.sessionAgents(); // broadcasts reach tracked sessions only; shell senders get mail addressed by name
+        // Broadcasts reach tracked sessions only; shell senders get mail addressed by name. T969: read only for `*` and `role:`, so a
+        // named send (often inside a lease's write transaction) never judges session liveness from the process table.
+        let liveAgents = null;
+        const live = () => liveAgents ??= this.sessionAgents();
         const approved = this.peers().filter((p) => p.state === "approved").map((p) => p.host);
         for (const t of to) {
             if (t === "*") {
-                localAgents.forEach((a) => { if (live.has(a)) {
+                localAgents.forEach((a) => { if (live().has(a)) {
                     local.add(a);
                     targets.push({ to: t, name: a });
                 } });
@@ -770,7 +776,7 @@ export class MbxNode {
             }
             if (t.startsWith("role:")) {
                 const role = t.slice(5);
-                this.agents().filter((a) => a.host === this.host && a.role === role && live.has(a.name)).forEach((a) => { local.add(a.name); targets.push({ to: t, name: a.name }); });
+                this.agents().filter((a) => a.host === this.host && a.role === role && live().has(a.name)).forEach((a) => { local.add(a.name); targets.push({ to: t, name: a.name }); });
                 if (!forReceive)
                     approved.forEach((h) => { remote.add(h); targets.push({ to: t, host: h }); });
                 continue;

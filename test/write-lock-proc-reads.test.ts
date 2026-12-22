@@ -9,6 +9,7 @@ import { Store } from "../src/store.ts";
 import { IdentityLeases, inspectLeaseProcess, inspectLeaseProcesses, _resetEvidenceCacheForTests, type LeaseHolder, type ProcessEvidence } from "../src/identity-leases.ts";
 import { processEvidenceSpawns, psEvidenceTable, readLinuxProcess, readProcsFresh, _resetProcCache, procTable } from "../src/proc.ts";
 import { writeLockSeams } from "../src/write-lock.ts";
+import { MbxNode } from "../src/node.ts";
 
 function guarded(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), "mbx-write-lock-")), store = new Store(home), prior = writeLockSeams.guard;
@@ -18,7 +19,7 @@ function guarded(t: TestContext) {
 }
 const self = (): LeaseHolder => ({ pid: process.pid, start: inspectLeaseProcess(process.pid).start!, keyFp: "aaaa-aaaa-aaaa-aaaa", cli: "test", sessionId: "s" });
 
-test("under the write lock evidence entry points answer unknown without reading; the seam fails a read that gets through", (t) => {
+test("under the write lock evidence entry points answer unknown without reading, the guard records each, and fails a read that gets through", (t) => {
   const store = guarded(t);
   _resetProcCache(); _resetEvidenceCacheForTests();
   const spawns = processEvidenceSpawns.count;
@@ -30,6 +31,10 @@ test("under the write lock evidence entry points answer unknown without reading;
     store.tx(() => assert.deepEqual(inspectLeaseProcesses([process.ppid]).get(process.ppid), { alive: null, start: null }));
   });
   assert.equal(processEvidenceSpawns.count, spawns, "nothing was spawned under the lock");
+  // T969: each cold answer is a guard violation, so a guarded suite fails when its code depends on a cache it did not fill.
+  assert.equal(writeLockSeams.violations.length, 5);
+  assert.ok(writeLockSeams.violations.every((v) => v.includes("answered unknown under the store write lock")));
+  writeLockSeams.violations.length = 0;
   // A read that reaches the platform under the lock (any path that skips the entry points) fails under the guard.
   assert.throws(() => store.tx(() => readLinuxProcess(process.pid)), { code: "PROC_READ_UNDER_WRITE_LOCK" });
   assert.equal(writeLockSeams.violations.length, 1);
@@ -74,5 +79,21 @@ test("a lease row changed between the evidence read and the transaction is refus
   mutate = () => store.db.prepare("UPDATE identity_leases SET holder_start='ps-utc:Thu Jan  1 00:00:00 1970' WHERE name='worker'").run();
   assert.throws(() => leases.withHeld("worker", lease.token, () => { ran = true; }), { code: "IDENTITY_LEASE_LOST" });
   assert.equal(ran, false);
+  assert.deepEqual(writeLockSeams.violations, []);
+});
+
+test("bindSession stores the MCP process start it read before a lock wait that outlasts the locked-table window", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-write-lock-bind-")), node = new MbxNode(home, { host: "alpha" }), prior = writeLockSeams.guard;
+  writeLockSeams.guard = true; writeLockSeams.violations.length = 0;
+  t.after(() => { writeLockSeams.guard = prior; writeLockSeams.violations.length = 0; node.close(); rmSync(home, { recursive: true, force: true }); });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  _resetProcCache();
+  // The lock is granted 6 s after it was requested: a table read before the request is past LOCKED_TABLE_MAX_MS inside it.
+  const tx = node.store.tx.bind(node.store);
+  node.store.tx = <T>(fn: () => T): T => tx(() => { t.mock.timers.tick(6_000); return fn(); });
+  node.bindSession({ agent: "worker", cli: "claude", session_id: "s1", pid: process.pid, session_key: "key-1", mcp_pid: process.pid });
+  const stored = JSON.parse(node.store.get("mcp-process:key-1")!) as { pid: number; start: string | null };
+  assert.equal(stored.pid, process.pid);
+  assert.ok(stored.start, "a live MCP process keeps its start across the lock wait");
   assert.deepEqual(writeLockSeams.violations, []);
 });
