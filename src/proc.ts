@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.ts";
+import { noteProcRead } from "./write-lock.ts";
 
 export interface Proc { ppid: number; start: string }
 
@@ -65,6 +66,7 @@ export function withProcSnapshot<T>(operation: () => T): T {
 
 /** Native Linux evidence works in minimal containers without ps and does not depend on locale/TZ. */
 export function readLinuxProcess(pid: number, bootId?: string): (Proc & { dead: boolean }) | null {
+  noteProcRead("a /proc read");
   try {
     if (!Number.isSafeInteger(pid) || pid <= 0) return null;
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -78,6 +80,7 @@ export function readLinuxProcess(pid: number, bootId?: string): (Proc & { dead: 
 
 function readProcTable(maxAgeMs: number): Map<number, Proc> {
   if (cache && Date.now() - cache.at < maxAgeMs) return cache.table;
+  noteProcRead("a process table read");
   const table = new Map<number, Proc>();
   try {
     if (procSeams.platform === "linux") {
@@ -170,6 +173,7 @@ let psEvidence: { at: number; table: Map<number, PsEvidence> } | null = null;
  */
 export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS): { at: number; table: Map<number, PsEvidence> } | null {
   if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs) return psEvidence;
+  noteProcRead("a ps evidence table read");
   const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
   processEvidenceSpawns.count += 1;
   let out: string;
@@ -232,7 +236,11 @@ const validPids = (pids: Iterable<number>) => [...new Set(pids)].filter(p => Num
 export const procParallel: { readSync: ((pids: number[], timeoutMs: number) => Map<number, FreshRead>) | null } = { readSync: null };
 
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
-export const readProcsFresh = (pids: Iterable<number>, timeoutMs = 1000): Map<number, FreshRead> => procReadSeams.readSync(validPids(pids), timeoutMs);
+export const readProcsFresh = (pids: Iterable<number>, timeoutMs = 1000): Map<number, FreshRead> => {
+  const want = validPids(pids);
+  if (want.length) noteProcRead("a fresh process read");
+  return procReadSeams.readSync(want, timeoutMs);
+};
 /** Read `pids` now, in parallel. Nothing is cached: every call reads. */
 export const readProcsFreshAsync = (pids: Iterable<number>, timeoutMs = 1000): Promise<Map<number, FreshRead>> => procReadSeams.readAsync(validPids(pids), timeoutMs);
 

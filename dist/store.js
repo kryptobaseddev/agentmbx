@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { privatePath } from "./private-files.js";
 import { stage } from "./rpc-stages.js";
 import { version } from "./version.js";
+import { writeLockSeams } from "./write-lock.js";
 export const isImportedSource = (s) => s === "forwarded" || s === "owner-transferred";
 /**
  * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
@@ -540,8 +541,10 @@ export class Store {
         const asked = depth || readOnly ? 0 : performance.now();
         this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
         const locked = depth || readOnly ? 0 : performance.now();
-        if (locked)
+        if (locked) {
             stage("store: begin (write lock)");
+            writeLockSeams.open++;
+        }
         this.txDepth++;
         let committed = false;
         try {
@@ -585,6 +588,8 @@ export class Store {
             this.txDepth = depth;
             if (!depth)
                 this.txFailure = null;
+            if (locked)
+                writeLockSeams.open--;
             if (locked)
                 this.noteSlowTransaction(locked - asked, performance.now() - locked);
             const queued = depth ? undefined : afterCommits.get(this.db);

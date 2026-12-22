@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.js";
+import { noteProcRead } from "./write-lock.js";
 /** lsof by absolute path: it lives in /usr/sbin on macOS, which a launchd or systemd service's PATH usually lacks (T890). */
 export const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(p => existsSync(p)) ?? "lsof";
 /** fstat identity of both client pipe ends; inherited fds and exec keep it. On macOS separate live socket connections can share it, so claimMcpConnection confirms a collision with lsof (T564). */
@@ -69,6 +70,7 @@ export function withProcSnapshot(operation) {
 }
 /** Native Linux evidence works in minimal containers without ps and does not depend on locale/TZ. */
 export function readLinuxProcess(pid, bootId) {
+    noteProcRead("a /proc read");
     try {
         if (!Number.isSafeInteger(pid) || pid <= 0)
             return null;
@@ -87,6 +89,7 @@ export function readLinuxProcess(pid, bootId) {
 function readProcTable(maxAgeMs) {
     if (cache && Date.now() - cache.at < maxAgeMs)
         return cache.table;
+    noteProcRead("a process table read");
     const table = new Map();
     try {
         if (procSeams.platform === "linux") {
@@ -198,6 +201,7 @@ let psEvidence = null;
 export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS) {
     if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs)
         return psEvidence;
+    noteProcRead("a ps evidence table read");
     const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
     processEvidenceSpawns.count += 1;
     let out;
@@ -260,7 +264,12 @@ const validPids = (pids) => [...new Set(pids)].filter(p => Number.isSafeInteger(
 /** T935: on the RPC worker, reads several pids in parallel on the daemon thread while the worker waits; unset elsewhere. */
 export const procParallel = { readSync: null };
 /** Read `pids` now, synchronously. Nothing is cached: every call reads. */
-export const readProcsFresh = (pids, timeoutMs = 1000) => procReadSeams.readSync(validPids(pids), timeoutMs);
+export const readProcsFresh = (pids, timeoutMs = 1000) => {
+    const want = validPids(pids);
+    if (want.length)
+        noteProcRead("a fresh process read");
+    return procReadSeams.readSync(want, timeoutMs);
+};
 /** Read `pids` now, in parallel. Nothing is cached: every call reads. */
 export const readProcsFreshAsync = (pids, timeoutMs = 1000) => procReadSeams.readAsync(validPids(pids), timeoutMs);
 /** T964: on macOS the persistent kernel reader (proc-reader.ts) answers first; ps reads only what it left undecided. */

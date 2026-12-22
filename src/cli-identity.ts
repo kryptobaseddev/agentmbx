@@ -239,11 +239,12 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
       // before the winning lease is checked again. Each retry obtains a new table.
       const { descriptor, token, start } = withProcSnapshot(authorize);
       return leases.prepare([descriptor.agent], [descriptor.mcp_pid], () => {
+        // Re-collect the caller proof fresh for this attempt, before the lease transaction takes the write lock (T968: a process
+        // read under the lock stalls every other writer for up to its 1 s budget). The transaction re-validates the lease row and
+        // the binding against this proof, and refuses if either changed; the freshness window still runs to the operation.
+        const proof = inspectIdentityControlCaller(descriptor, caller.pid, start);
+        if (proof.state === "invalid") throw refused("the calling process no longer matches this session's identity holder");
         const guarded = () => {
-          // Re-collect the caller proof immediately before the operation: the freshness window then
-          // measures from evidence-taken to operation-run, excluding collection time.
-          const proof = inspectIdentityControlCaller(descriptor, caller.pid, start);
-          if (proof.state === "invalid") throw refused("the calling process no longer matches this session's identity holder");
           if (!proof.valid || performance.now() - proof.at > 5000) throw refused("caller process evidence became stale; retry after inspection");
           if (canonical(findIdentityControl(node.store, descriptor.cli, descriptor.session_id)) !== canonical(descriptor)
             || !matches(descriptor, rowFor(node, descriptor.agent))) throw refused("identity binding changed before the operation");

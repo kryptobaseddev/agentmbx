@@ -15,6 +15,11 @@ import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSea
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
 import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
 import { kernelReaderSeams, kernelReaderStats, _stopKernelReader } from "../src/proc-reader.ts";
+import { writeLockSeams } from "../src/write-lock.ts";
+
+// T968: every verb here runs with the write-lock guard (the RPC worker reads the env): a process read under the store write
+// lock fails its request.
+process.env.MBX_TEST_PROC_WRITE_LOCK = "1"; writeLockSeams.guard = true;
 
 /** What a fresh read of this process shows, injected at the platform-neutral reader (ps on macOS, /proc on Linux): self() gives
  *  the answer, undefined meaning the real read. fail() makes a read fail (every pid unknown); delayMs holds an async read. */
