@@ -9,7 +9,11 @@ export interface ReplayOptions {
     topic?: string;
     thread?: string;
 }
-export type ReplayItem = MessageRow | {
+/** T962: a replay row carries no envelope text (its body would appear twice); envelope_sha256 names the stored envelope, read by id returns it. */
+export type ReplayRow = Omit<MessageRow, "envelope"> & {
+    envelope_sha256: string;
+};
+export type ReplayItem = ReplayRow | {
     id: string;
     content_omitted: true;
     reason: "REPLAY_ITEM_TOO_LARGE";

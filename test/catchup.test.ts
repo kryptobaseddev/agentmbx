@@ -2,6 +2,7 @@
 // Fetch pages like replay and never advances; commit is monotonic and lease-fenced; catch-up never
 // acks, marks read, or grants authority.
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -82,6 +83,11 @@ test("CU-02 + CU-06: fetching pages does not advance the checkpoint and mutates 
   const page = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[]; catchup: { position: number; missed: number } };
   assert.deepEqual(page.messages.map((m) => m.id), [m1.id, m2.id]);
   assert.equal(page.catchup.missed, 2);
+  // T962: compact rows, same as replay: no envelope string, its stored sha256 instead.
+  for (const m of page.messages as Record<string, unknown>[]) {
+    const stored = n.store.db.prepare("SELECT envelope FROM messages WHERE id=?").get(m.id as string)!.envelope as string;
+    assert.equal(m.envelope, undefined); assert.equal(m.envelope_sha256, createHash("sha256").update(stored).digest("hex"));
+  }
   const record = readCatchup(n.store, "worker")!;
   assert.ok(record.position < Number(n.store.db.prepare("SELECT MAX(seq) seq FROM mailbox_visibility WHERE mailbox='worker'").get()!.seq));
   const again = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[]; next_cursor: string; catchup: { unchanged: boolean; hint: string; position: number } };

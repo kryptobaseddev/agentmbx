@@ -1043,15 +1043,14 @@ async function run(argv) {
         const page = node.replay(identity.agent, identity.token, { cursor: str("cursor"), limit: numberOption("limit"),
             maxBytes: numberOption("max-bytes"), scanLimit: numberOption("scan-limit"), project: o.project?.[0],
             project_host: str("project-host"), topic: str("topic"), thread: str("thread") });
-        if (page.messages.some(m => "envelope" in m))
+        if (page.messages.some(m => "body" in m))
             withCliIdentity(node, { as: identity.agent, cli: str("cli"), session: str("session") }, (agent, descriptor) => {
                 if (node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(agent)?.token !== identity.token)
                     throw new Error("identity changed before replay disclosure");
+                // Compact rows carry no envelope (T962): disclosure accounting reads the full stored row by id.
                 for (const message of page.messages)
-                    if ("envelope" in message) {
-                        node.read(message.id, agent);
-                        node.observeRead(message, descriptor.cli, descriptor.session_id, "full");
-                    }
+                    if ("body" in message)
+                        node.observeRead(node.read(message.id, agent), descriptor.cli, descriptor.session_id, "full");
             });
         console.log(JSON.stringify(page));
         return;

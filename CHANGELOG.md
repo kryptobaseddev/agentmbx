@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Replay and catch-up rows no longer carry the envelope (T962). Output change:** `agentmbx replay`, `mbx_replay` and `mbx_catchup` rows drop the `envelope` JSON string, which repeated each body, and add `envelope_sha256`, the sha256 hex of the stored envelope text. Ids, bodies, authority, cursors and paging are unchanged; a byte budget now fits about twice as many rows per page. `mbx_read` / `agentmbx read <id>` still returns the full signed envelope and authority.
+
 ## 0.5.101
 
 0.5.100 was tagged but never published (its release run failed on macOS timing bounds in tests); its changes ship in 0.5.101.

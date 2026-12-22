@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -34,6 +35,9 @@ for (const provider of ["claude", "codex"]) test(`${provider} CLI replay parity,
   assert.equal(retry.status, 0, retry.stderr);
   assert.deepEqual(JSON.parse(command(home, ...selected, "--cursor", first.next_cursor, "--limit", "1").stdout), JSON.parse(retry.stdout));
   assert.deepEqual(first.messages.map((m: {id:string})=>m.id), [ids[0]]);
+  const stored = node.message(ids[0])!;
+  assert.equal(first.messages[0].body, stored.body); assert.equal(first.messages[0].envelope, undefined, "T962: compact row");
+  assert.equal(first.messages[0].envelope_sha256, createHash("sha256").update(stored.envelope).digest("hex"));
   assert.deepEqual(JSON.parse(command(home, ...selected).stdout).messages.map((m: {id:string})=>m.id), ids, "lost cursor explicitly rewinds");
   for (const options of [["--cursor", "invalid"], ["--limit", "NaN"], ["--cursor", first.next_cursor, "--topic", "different"], ["--project", "unbound"], ["--as", "someone-else"]])
     assert.notEqual(command(home, ...selected, ...options).status, 0);
