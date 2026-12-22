@@ -35,6 +35,9 @@ export declare function readLinuxProcess(pid: number, bootId?: string): (Proc & 
     dead: boolean;
 }) | null;
 export declare function procTable(maxAgeMs?: number): Map<number, Proc>;
+/** T969: under the store write lock, true when no process table read before the lock answers (procTable() would be empty and
+ *  every recorded start unconfirmed). Reads nothing and records nothing. */
+export declare function lockedTableUnknown(): boolean;
 export declare const procStart: (pid: number | null | undefined) => string | null;
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export declare function residentStartOf(pid: number | null | undefined): string | null;

@@ -3,6 +3,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store } from "../src/store.ts";
@@ -96,4 +97,32 @@ test("bindSession stores the MCP process start it read before a lock wait that o
   assert.equal(stored.pid, process.pid);
   assert.ok(stored.start, "a live MCP process keeps its start across the lock wait");
   assert.deepEqual(writeLockSeams.violations, []);
+});
+
+test("a `*` and a `role:` send inside withHeld reach every live session with a cold or expired process table", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-write-lock-audience-")), node = new MbxNode(home, { host: "alpha" }), prior = writeLockSeams.guard;
+  const kids = [spawn("sleep", ["60"]), spawn("sleep", ["60"])];
+  writeLockSeams.guard = true; writeLockSeams.violations.length = 0;
+  t.after(() => { for (const k of kids) k.kill(); writeLockSeams.guard = prior; writeLockSeams.violations.length = 0; node.close(); rmSync(home, { recursive: true, force: true }); });
+  await Promise.all(kids.map((k) => new Promise((ok) => k.once("spawn", ok))));
+  node.registerAgent("rev-a", { role: "reviewer" }); node.registerAgent("rev-b", { role: "reviewer" });
+  _resetProcCache();
+  kids.forEach((k, i) => node.bindSession({ agent: i ? "rev-b" : "rev-a", cli: "claude", session_id: `s${i}`, pid: k.pid! }));
+  const recorded = node.store.db.prepare("SELECT agent, pid_start FROM sessions ORDER BY agent").all() as { agent: string; pid_start: string | null }[];
+  assert.ok(recorded.length === 2 && recorded.every((r) => r.pid_start), "both sessions carry a recorded start");
+  const leases = new IdentityLeases(node.store), boss = leases.claim("boss", self());
+  const deliveredTo = (id: string) => (node.store.db.prepare("SELECT agent FROM deliveries WHERE msg_id=? ORDER BY agent").all(id) as { agent: string }[]).map((r) => r.agent);
+  const send = (to: string) => leases.withHeld("boss", boss.token, () => node.send({ from: "boss", to: [to], subject: to, body: "b" })).envelope.id;
+  for (const to of ["*", "role:reviewer"]) {
+    // The audience worked out before the transaction (the MCP and CLI send paths): a cold cache is read fresh before the lock.
+    _resetProcCache();
+    assert.deepEqual(deliveredTo(node.withAudience(() => send(to))), ["rev-a", "rev-b"], `${to}: worked out before the lock`);
+    assert.deepEqual(writeLockSeams.violations, []);
+    // No audience worked out first and the table expired (older than the locked window): the audience never shrinks.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 6_000 });
+    assert.deepEqual(deliveredTo(send(to)), ["rev-a", "rev-b"], `${to}: an unknown table under the lock keeps every live session`);
+    t.mock.timers.reset();
+    assert.ok((writeLockSeams.violations as string[]).some((v) => v.includes("a session liveness read")), "and the guard records the miss");
+    writeLockSeams.violations.length = 0;
+  }
 });

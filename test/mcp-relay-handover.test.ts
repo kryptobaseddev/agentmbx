@@ -106,7 +106,7 @@ test("a request in flight defers the handover until it is answered", darwin, asy
   assert.equal(f.relay()!.sessions.size, 0, "MBX_MCP_RELAY=0 never hands over");
   // The note is written by the server's handover check on its own interval: wait for it (a slow runner lags), then read it.
   const offNote = () => readHandoverNote(f.home, child.pid!)?.reason ?? "";
-  await until(() => offNote() !== "", 5_000);
+  assert.ok(await until(() => offNote() !== "", 5_000), "the relay-off note is written");
   assert.match(offNote(), /relay off \(MBX_MCP_RELAY=0\)/);
   child.stdin.end();
 

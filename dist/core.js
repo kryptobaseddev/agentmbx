@@ -184,10 +184,12 @@ function sendMessageImpl(node, input) {
     };
     let receiptToken, unverified = false;
     stage("send: validate");
+    // T969: a `*` or `role:` audience is worked out before the send's write transaction (withAudience), never under its lock.
+    const held = (fn) => toList.some((t) => t === "*" || t.startsWith("role:")) ? node.withAudience(fn) : fn();
     const attempt = () => {
         let entered = false;
         try {
-            return { sent: withCliIdentity(node, { as: input.as, cli: input.cli, session: input.session }, (me, descriptor) => {
+            return { sent: held(() => withCliIdentity(node, { as: input.as, cli: input.cli, session: input.session }, (me, descriptor) => {
                     entered = true;
                     stage("send: caller identity and lease checks");
                     duplicateOf(me);
@@ -198,7 +200,7 @@ function sendMessageImpl(node, input) {
                     if (input.receiptToken)
                         receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
                     return sent;
-                }) };
+                })) };
         }
         catch (error) {
             const dup = duplicateId(error);
@@ -213,7 +215,7 @@ function sendMessageImpl(node, input) {
             if (prior)
                 return { duplicate: prior };
             try {
-                const sent = node.store.tx(() => {
+                const sent = held(() => node.store.tx(() => {
                     const name = sender.split("@")[0];
                     if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(name))
                         throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
@@ -224,7 +226,7 @@ function sendMessageImpl(node, input) {
                     // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
                     receiptToken = issueReceiptToken(node, sent.envelope.id);
                     return sent;
-                });
+                }));
                 sent.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
                 unverified = true;
                 return { sent };

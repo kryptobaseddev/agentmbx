@@ -241,6 +241,9 @@ export declare class MbxNode {
     keepName(cli: string, sessionId: string, agent: string): void;
     /** Local agents with a live, tracked CLI session: the audience of `*` and `role:` (Keaton, 2026-09-26). */
     sessionAgents(): Set<string>;
+    /** T969: run a send with its `*` and `role:` audience (sessionAgents) worked out now, before the lease's write transaction,
+     *  so routing under the lock judges no process liveness. Synchronous; nested and under-lock calls just run `fn`. */
+    withAudience<T>(fn: () => T): T;
     /** How mail reaches this agent when its session is idle. */
     deliveryMode(agent: string, sessions?: {
         agent: string;

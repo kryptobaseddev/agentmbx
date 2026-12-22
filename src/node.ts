@@ -19,7 +19,8 @@ import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
-import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
+import { lockedTableUnknown, procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
+import { noteLockedMiss, underWriteLock } from "./write-lock.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
 import { bumpWake } from "./wake-bump.ts";
 import { privatePath } from "./private-files.ts";
@@ -515,10 +516,24 @@ export class MbxNode {
 
   /** Local agents with a live, tracked CLI session: the audience of `*` and `role:` (Keaton, 2026-09-26). */
   sessionAgents(): Set<string> {
-    const out = new Set<string>();
+    if (this.#audience) return new Set(this.#audience);
+    // T969: under the write lock with no process table read before it, a recorded start cannot be confirmed. Count a fresh
+    // row whose pid still answers rather than drop it: a broadcast never shrinks for lack of evidence (100% delivery).
+    const unknown = lockedTableUnknown();
+    if (unknown) noteLockedMiss("a session liveness read");
+    const out = new Set<string>(), now = Date.now();
     for (const r of this.store.db.prepare("SELECT agent, pid, pid_start, updated_at FROM sessions").all() as { agent: string; pid: number | null; pid_start: string | null; updated_at: string }[])
-      if (r.pid && this.sameSession(r.pid, r)) out.add(r.agent);
+      if (r.pid && (unknown ? now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && alive(r.pid) : this.sameSession(r.pid, r))) out.add(r.agent);
     return out;
+  }
+
+  #audience: Set<string> | null = null;
+  /** T969: run a send with its `*` and `role:` audience (sessionAgents) worked out now, before the lease's write transaction,
+   *  so routing under the lock judges no process liveness. Synchronous; nested and under-lock calls just run `fn`. */
+  withAudience<T>(fn: () => T): T {
+    if (this.#audience || underWriteLock()) return fn();
+    this.#audience = this.sessionAgents();
+    try { return fn(); } finally { this.#audience = null; }
   }
 
   /** How mail reaches this agent when its session is idle. */

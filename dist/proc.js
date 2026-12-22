@@ -142,6 +142,18 @@ export function procTable(maxAgeMs = 2_000) {
         return readProcTable(maxAgeMs);
     return snapshot.table = readProcTable(maxAgeMs);
 }
+/** T969: under the store write lock, true when no process table read before the lock answers (procTable() would be empty and
+ *  every recorded start unconfirmed). Reads nothing and records nothing. */
+export function lockedTableUnknown() {
+    if (!underWriteLock() || currentProcView())
+        return false;
+    const snapshot = snapshots.getStore();
+    if (snapshot && (!snapshot.active || performance.now() - snapshot.at > 5000))
+        return true;
+    if (snapshot?.table)
+        return snapshot.table.size === 0;
+    return !(cache && cache.table.size && Date.now() - cache.at < LOCKED_TABLE_MAX_MS);
+}
 export const procStart = (pid) => (pid ? procTable().get(pid)?.start ?? null : null);
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export function residentStartOf(pid) {
