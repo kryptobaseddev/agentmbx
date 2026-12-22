@@ -5,6 +5,7 @@ import { existsSync, fstatSync, readFileSync, readdirSync, statSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { kernelReaderSeams, readKernelProcs } from "./proc-reader.js";
 /** lsof by absolute path: it lives in /usr/sbin on macOS, which a launchd or systemd service's PATH usually lacks (T890). */
 export const LSOF = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(p => existsSync(p)) ?? "lsof";
 /** fstat identity of both client pipe ends; inherited fds and exec keep it. On macOS separate live socket connections can share it, so claimMcpConnection confirms a collision with lsof (T564). */
@@ -262,7 +263,12 @@ export const procParallel = { readSync: null };
 export const readProcsFresh = (pids, timeoutMs = 1000) => procReadSeams.readSync(validPids(pids), timeoutMs);
 /** Read `pids` now, in parallel. Nothing is cached: every call reads. */
 export const readProcsFreshAsync = (pids, timeoutMs = 1000) => procReadSeams.readAsync(validPids(pids), timeoutMs);
-/** /proc on Linux (sync either way), else one `ps -p` per pid (the daemon thread's parallel read on the RPC worker). */
+/** T964: on macOS the persistent kernel reader (proc-reader.ts) answers first; ps reads only what it left undecided. */
+const kernelReaderOn = () => procSeams.platform === "darwin" && kernelReaderSeams.perl !== null;
+/** The reader's share of a read's timeout (at most this, and at most half): ps always keeps the rest for its fallback. */
+const KERNEL_READ_MAX_MS = 200;
+/** /proc on Linux (sync either way), else one `ps -p` per pid (the daemon thread's parallel read on the RPC worker; there, T964,
+ *  the daemon thread's kernel reader answers first, even for one pid). */
 function readSyncImpl(want, timeoutMs) {
     const out = new Map();
     if (procSeams.platform === "linux") {
@@ -270,7 +276,7 @@ function readSyncImpl(want, timeoutMs) {
             out.set(pid, linuxFresh(pid));
         return out;
     }
-    if (procParallel.readSync && want.length > 1 && want.length <= TARGETED_MAX)
+    if (procParallel.readSync && want.length && want.length <= TARGETED_MAX && (want.length > 1 || kernelReaderOn()))
         return procParallel.readSync(want, timeoutMs);
     const run = (group) => {
         processEvidenceSpawns.count += 1;
@@ -298,10 +304,22 @@ async function readAsyncImpl(want, timeoutMs) {
             out.set(pid, linuxFresh(pid));
         return out;
     }
-    const groups = want.length > TARGETED_MAX ? [want] : want.map(p => [p]);
+    // T964: the kernel reader's answers stand; any pid it left undecided, or every pid when it failed, reads ps with the time left.
+    const began = performance.now(), kernel = kernelReaderOn() ? await readKernelProcs(want, Math.min(KERNEL_READ_MAX_MS, Math.floor(timeoutMs / 2))) : null;
+    const rest = want.filter((pid) => { const k = kernel?.get(pid); if (k)
+        out.set(pid, k); return !k; });
+    if (!rest.length)
+        return out;
+    const left = Math.floor(timeoutMs - (performance.now() - began));
+    if (left < 1) {
+        for (const pid of rest)
+            out.set(pid, null);
+        return out;
+    }
+    const groups = rest.length > TARGETED_MAX ? [rest] : rest.map(p => [p]);
     await Promise.all(groups.map(async (group) => {
         processEvidenceSpawns.count += 1;
-        const text = await psAsync(psArgs(group), timeoutMs).catch(() => null);
+        const text = await psAsync(psArgs(group), left).catch(() => null);
         freshFrom(group, text, out);
     }));
     return out;

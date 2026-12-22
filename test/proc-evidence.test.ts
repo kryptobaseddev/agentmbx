@@ -10,7 +10,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
-import { procSeams, procStart, processEvidenceSpawns, sleepSync, withProcSnapshot, _resetProcCache, _resetPsEvidenceCache } from "../src/proc.ts";
+import { procSeams, procStart, processEvidenceSpawns, readProcsFreshAsync, sleepSync, withProcSnapshot, _resetProcCache, _resetPsEvidenceCache } from "../src/proc.ts";
+import { kernelReaderPid, kernelReaderSeams, kernelReaderStats, psUtcStart, readKernelProcs, _stopKernelReader } from "../src/proc-reader.ts";
 import { IdentityLeases, inspectLeaseProcess, inspectLeaseProcesses, _resetEvidenceCacheForTests } from "../src/identity-leases.ts";
 
 const EVIDENCE = "pid=,stat=,lstart=", TABLE = "pid=,ppid=,lstart=";
@@ -299,4 +300,79 @@ test("T954: a pid we may not signal answers its start from a fresh targeted row,
   sleepSync(1_050);
   inspectLeaseProcesses([1]);
   assert.equal(ps.calls.length, 2, "and expires with it");
+});
+
+// ---- T964: the persistent kernel reader (macOS) ---------------------------------------------------------------------------
+const darwinOnly = { skip: process.platform !== "darwin" ? "the kernel reader is macOS only" : false };
+const psRow = (pid: number) => {
+  const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(execFileSync("ps", ["-o", "ppid=,lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" } }))!;
+  return { ppid: Number(m[1]), start: `ps-utc:${m[2].replace(/\s+/g, " ")}` };
+};
+/** Swap the reader's script for this test (the next read starts a reader running it). */
+function readerScript(t: TestContext, script: string) {
+  const saved = kernelReaderSeams.script;
+  kernelReaderSeams.script = script; _stopKernelReader();
+  t.after(() => { kernelReaderSeams.script = saved; _stopKernelReader(); });
+}
+
+test("T964: psUtcStart prints a birth second as ps-utc lstart does (unpadded day, UTC)", () => {
+  assert.equal(psUtcStart(Date.UTC(2026, 11, 8, 2, 6, 9) / 1000), "ps-utc:Tue Dec 8 02:06:09 2026");
+  assert.equal(psUtcStart(Date.UTC(2026, 9, 21, 23, 59, 59) / 1000), "ps-utc:Wed Oct 21 23:59:59 2026");
+});
+
+test("T964: the kernel reader's parent and birth equal ps for the same processes, so leases claimed under ps still match", darwinOnly, async t => {
+  const pids = [process.pid, process.ppid, child(t)];
+  const k = await readKernelProcs(pids, 1000);
+  for (const pid of pids) assert.deepEqual(k?.get(pid), psRow(pid), `pid ${pid}`);
+});
+
+test("T964: every read asks the kernel at query time: a zombie and an exit are seen on the very next read", darwinOnly, async t => {
+  // A parent that forks a sleeping child, kills it on the first line (a zombie: not reaped) and reaps it on the second.
+  const parent = spawn("/usr/bin/perl", ["-e", '$| = 1; my $c = fork; if (!$c) { sleep 60; exit 0 } print "$c\\n"; <STDIN>; kill 9, $c; sleep 1; print "z\\n"; <STDIN>; waitpid $c, 0; print "r\\n"; <STDIN>;'], { stdio: ["pipe", "pipe", "ignore"] });
+  t.after(() => parent.kill("SIGKILL"));
+  const lines: string[] = [], waiters: (() => void)[] = [];
+  parent.stdout.setEncoding("utf8").on("data", (d: string) => { lines.push(...d.split("\n").filter(Boolean)); waiters.splice(0).forEach(w => w()); });
+  const line = async (n: number) => { while (lines.length < n) await new Promise<void>(r => waiters.push(r)); return lines[n - 1]!; };
+  const pid = Number(await line(1));
+  const spawns = processEvidenceSpawns.count, answered = kernelReaderStats.answered;
+  assert.deepEqual((await readProcsFreshAsync([pid])).get(pid), psRow(pid));
+  assert.deepEqual([processEvidenceSpawns.count, kernelReaderStats.answered], [spawns, answered + 1], "the kernel answered: no ps");
+  parent.stdin.write("\n"); await line(2);
+  assert.equal((await readProcsFreshAsync([pid])).get(pid), "gone", "a zombie is gone on the next read (ps decides what proc_info cannot)");
+  parent.stdin.write("\n"); await line(3);
+  const before = processEvidenceSpawns.count;
+  assert.equal((await readProcsFreshAsync([pid])).get(pid), "gone");
+  assert.equal(processEvidenceSpawns.count, before, "a reaped pid is gone by the kernel's ESRCH, no ps");
+});
+
+test("T964: a crashed, hung or malformed reader falls back to ps for that read and restarts; out of time is unknown; Linux never asks it", darwinOnly, async t => {
+  const pid = child(t), want = psRow(pid);
+  // Crash: the reader this test started is killed while a read is in flight; ps answers that read, the next starts a reader.
+  readerScript(t, kernelReaderSeams.script);
+  await readKernelProcs([pid], 1000);
+  const crashed = kernelReaderPid()!, starts = kernelReaderStats.starts;
+  const inFlight = readProcsFreshAsync([pid]);
+  process.kill(crashed, "SIGKILL");
+  assert.deepEqual((await inFlight).get(pid), want);
+  while (kernelReaderPid() === crashed) await new Promise(r => setTimeout(r, 10));
+  const answered = kernelReaderStats.answered;
+  assert.deepEqual((await readProcsFreshAsync([pid])).get(pid), want);
+  assert.ok(kernelReaderStats.starts > starts && kernelReaderStats.answered === answered + 1, "a new reader answers the next read");
+  // Hang: the reader's share of the timeout passes, it is killed, and ps answers with the time left.
+  readerScript(t, "sleep 30");
+  const began = performance.now(), spawns = processEvidenceSpawns.count;
+  assert.deepEqual((await readProcsFreshAsync([pid], 1000)).get(pid), want);
+  assert.ok(performance.now() - began >= 200 && processEvidenceSpawns.count === spawns + 1, "ps read after the reader's 200 ms");
+  assert.equal(kernelReaderPid(), null, "the hung reader was killed");
+  // Out of time: the reader's share ran out and nothing is left for ps: unknown, never an answer.
+  assert.equal((await readProcsFreshAsync([pid], 2)).get(pid), null);
+  // Malformed: ps answers, and the reader is killed.
+  readerScript(t, '$| = 1; while (<STDIN>) { print "1 p:x:y\\n" }');
+  assert.deepEqual((await readProcsFreshAsync([pid])).get(pid), want);
+  assert.equal(kernelReaderPid(), null, "the malformed reader was killed");
+  // Linux reads /proc and never the reader.
+  const saved = procSeams.platform, asked = kernelReaderStats.answered;
+  procSeams.platform = "linux";
+  try { await readProcsFreshAsync([pid]); } finally { procSeams.platform = saved; }
+  assert.equal(kernelReaderStats.answered, asked);
 });

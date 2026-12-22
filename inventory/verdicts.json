@@ -3245,6 +3245,15 @@
     "watch.test.ts"
    ]
   },
+  "module:src/proc-reader.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T964: macOS persistent /usr/bin/perl proc_info reader behind proc.ts readProcsFresh; per-query kernel reads replace a ps -p spawn per MBXRPC1 peer read and lease re-check, with ps as the fallback.",
+   "tests": [
+    "daemon-rpc.test.ts",
+    "proc-evidence.test.ts"
+   ]
+  },
   "module:src/project-directory.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

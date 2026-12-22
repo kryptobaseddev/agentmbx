@@ -67,7 +67,7 @@ jobs:
       - id: diff
         # The PR's merge commit against its base parent.
         run: |
-          if git diff --name-only HEAD^1 HEAD | grep -qxE 'src/(daemon-rpc|proc|identity-leases)\.ts|test/(daemon-rpc|proc-evidence)\.test\.ts'
+          if git diff --name-only HEAD^1 HEAD | grep -qxE 'src/(daemon-rpc|proc|proc-reader|identity-leases)\.ts|test/(daemon-rpc|proc-evidence)\.test\.ts'
           then echo hit=true >> "$GITHUB_OUTPUT"; else echo hit=false >> "$GITHUB_OUTPUT"; fi
   macos-timing:
     name: macos-15 rpc and proc-evidence

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -14,6 +14,7 @@ import { startMcpRelay } from "../src/mcp-relay.ts";
 import { parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
 import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
+import { kernelReaderSeams, kernelReaderStats, _stopKernelReader } from "../src/proc-reader.ts";
 
 /** What a fresh read of this process shows, injected at the platform-neutral reader (ps on macOS, /proc on Linux): self() gives
  *  the answer, undefined meaning the real read. fail() makes a read fail (every pid unknown); delayMs holds an async read. */
@@ -564,6 +565,25 @@ test("review 2: a proven connection whose peer exited is refused on its next req
   a.send(3, "status");
   assert.deepEqual([(await a.answer(3)).error?.code], ["E_RPC_PEER"]);
   assert.equal(node.store.get("idem:solo:r2-b"), undefined);
+});
+
+test("T964: on macOS the kernel reader answers each request's peer read at query time: a reborn birth is refused on the very next request", darwin, async (t) => {
+  const { node, open } = await rpcFixture(t);
+  // The real reader, but once the flag file exists it reports every birth one second later: the pid now names another process.
+  const flag = join(mkdtempSync(join(tmpdir(), "mbx-t964-")), "reborn"), saved = kernelReaderSeams.script;
+  assert.ok(saved.includes('"p:$pp:$s"'));
+  kernelReaderSeams.script = saved.replace('"p:$pp:$s"', `"p:$pp:" . ($s + (-e "${flag}" ? 1 : 0))`);
+  _stopKernelReader();
+  t.after(() => { kernelReaderSeams.script = saved; _stopKernelReader(); rmSync(dirname(flag), { recursive: true, force: true }); });
+  const a = open(), send = { as: "solo", to: "peer", subject: "s", body: "x" }, answered = kernelReaderStats.answered;
+  a.send(1, "send", { ...send, idempotency_key: "t964-a" });
+  assert.equal((await a.answer(1)).ok, true);
+  assert.ok(kernelReaderStats.answered >= answered + 2, "the proof and the request's peer re-read came from the kernel reader");
+  writeFileSync(flag, "");
+  a.send(2, "send", { ...send, idempotency_key: "t964-b" });
+  const r = await a.answer(2);
+  assert.deepEqual([r.ok, r.error?.code, r.error?.outcome], [false, "E_RPC_PEER", "none"]);
+  assert.equal(node.store.get("idem:solo:t964-b"), undefined, "nothing was sent as the reborn process");
 });
 
 test("review 3: a request whose deadline passed during its process read is never dispatched", async (t) => {
