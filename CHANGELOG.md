@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Project counts skip unrelated delivery checks (T985).** The backlog still visits pending mail across the host. It now checks project scope first, so pending mail from another project avoids extra lookups for copies, archives, office recipients and replies.
+
 - **Check outstanding project mail in one read (T982, T983, T984).** Use `mbx_project {"view":"backlog"}` or `agentmbx inbox --as <agent> --backlog --json` from a session holding its mailbox in the current folder. Both count unresolved original deliveries, unique messages and urgent deliveries. Untagged mail for shared recipients appears separately in `unknownScope`. Only a held lead sees `digestCovered`, the count under pending office digest watermarks. It does not prove that anyone read the messages. The count excludes private office deliveries and messages copied to an office the reader cannot access, so it can omit a personal delivery addressed to another office too. Check the office separately. The read marks nothing and uses an index over outstanding deliveries across this host.
 
 ## 0.5.106
