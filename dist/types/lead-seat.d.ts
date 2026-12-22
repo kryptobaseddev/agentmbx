@@ -178,17 +178,19 @@ export interface LeadLiveness {
     heartbeat_age_s: number | null;
     /** Released only: the same native session still runs (T699), so release alone is not proof the lead is gone. */
     session_running?: boolean;
-    /** T976: an unknown native verdict whose heartbeat is fresh (under 600 s): transient and unverified, never stale. reconnecting:
-     *  the lease still carries the provisional mcp-<pid> session id (an MCP (re)connect before its harness session binds, or a
-     *  harness that gives none). process-unverified: the holder process could not be read right now. connector-only: only the
-     *  shared MCP heartbeat renews it. last_confirmed is that fresh heartbeat. */
+    /** T976: a transient unknown verdict with a fresh heartbeat (under 600 s): unverified, not stale. reconnecting: a live or
+     *  unreadable holder whose lease still carries the provisional mcp-<pid> session id within LEAD_RECONNECT_MS of its claim (an
+     *  MCP (re)connect before its harness session binds). process-unverified: the holder process could not be read right now.
+     *  last_confirmed is that fresh heartbeat. A quiet shared conversation (connector health only) is never labeled: it stays stale. */
     unverified?: {
-        reason: "reconnecting" | "process-unverified" | "connector-only";
+        reason: "reconnecting" | "process-unverified";
         last_confirmed: string;
     };
     cadence_s: number;
     stale_after_s: number;
 }
+/** T976: how long after its claim a provisional mcp-<pid> lease counts as reconnecting (one heartbeat); after it, no native id. */
+export declare const LEAD_RECONNECT_MS = 60000;
 export interface LivenessProbe {
     inspect?: (pid: number) => ProcessEvidence;
 }

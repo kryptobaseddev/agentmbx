@@ -324,13 +324,15 @@ export interface LeadLiveness {
   heartbeat_age_s: number | null;
   /** Released only: the same native session still runs (T699), so release alone is not proof the lead is gone. */
   session_running?: boolean;
-  /** T976: an unknown native verdict whose heartbeat is fresh (under 600 s): transient and unverified, never stale. reconnecting:
-   *  the lease still carries the provisional mcp-<pid> session id (an MCP (re)connect before its harness session binds, or a
-   *  harness that gives none). process-unverified: the holder process could not be read right now. connector-only: only the
-   *  shared MCP heartbeat renews it. last_confirmed is that fresh heartbeat. */
-  unverified?: { reason: "reconnecting" | "process-unverified" | "connector-only"; last_confirmed: string };
+  /** T976: a transient unknown verdict with a fresh heartbeat (under 600 s): unverified, not stale. reconnecting: a live or
+   *  unreadable holder whose lease still carries the provisional mcp-<pid> session id within LEAD_RECONNECT_MS of its claim (an
+   *  MCP (re)connect before its harness session binds). process-unverified: the holder process could not be read right now.
+   *  last_confirmed is that fresh heartbeat. A quiet shared conversation (connector health only) is never labeled: it stays stale. */
+  unverified?: { reason: "reconnecting" | "process-unverified"; last_confirmed: string };
   cadence_s: number; stale_after_s: number;
 }
+/** T976: how long after its claim a provisional mcp-<pid> lease counts as reconnecting (one heartbeat); after it, no native id. */
+export const LEAD_RECONNECT_MS = LEAD_HEARTBEAT_MS;
 export interface LivenessProbe { inspect?: (pid: number) => ProcessEvidence }
 
 /** One holder's liveness, read from the T583 source: the identity lease the shared MCP heartbeat renews, the holder process, and
@@ -360,20 +362,25 @@ export function leadLiveness(node: MbxNode, o: { agent: string; host: string; ke
       { pid: number | null; pid_start: string | null; updated_at: string }[]).some((r) => sessionRowLive(r, o.now));
     return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : `${holder} released its lease and is no longer running`, { session_running: running });
   }
-  if (row.session_id.startsWith("mcp-")) return unverified("reconnecting", `${o.agent} is held by an MCP server whose harness gave no native session id; its conversation cannot be verified`);
   let p: ProcessEvidence;
   try { p = o.inspect ? o.inspect(row.holder_pid) : inspectLeaseProcesses([row.holder_pid]).get(row.holder_pid) ?? UNKNOWN_PROCESS; } catch { p = UNKNOWN_PROCESS; }
   if (p.alive === false) return at("dead", `the holder process of ${holder} (pid ${row.holder_pid}) has exited`);
   if (p.alive === true && p.start && p.start !== row.holder_start) return at("pid-reused", `pid ${row.holder_pid} of ${holder} is now another process`);
+  if (row.session_id.startsWith("mcp-")) {
+    const since = o.now - row.claimed_at;
+    return since >= 0 && since < LEAD_RECONNECT_MS
+      ? unverified("reconnecting", `${o.agent} is held under a provisional session id ${Math.floor(since / 1000)} s after its claim; its MCP is reconnecting and its harness session is not bound yet`)
+      : at("unknown", `${o.agent} is held by an MCP server whose harness gave no native session id; its conversation cannot be verified`);
+  }
   if (age >= LEAD_STALE_MS) return at("stale", `${holder} has not heartbeated for ${Math.floor(age / 1000)} s (stale at ${LEAD_STALE_MS / 1000} s)`);
   if (age < 0) return at("unknown", `the heartbeat of ${holder} is ahead of this clock (the clock moved back); freshness cannot be measured`);
   if (p.alive !== true) return unverified("process-unverified", `the holder process of ${holder} could not be verified right now`);
   // The T583/T699 rule: a shared provider whose conversation was quiet for 600 s is renewed by its MCP alone (connector health).
   const activity = parseActivity(node.store.get(activityKey(o.agent)));
   const l = livenessOf({ lease: row, evidence: p, activity, now: o.now, conflict: node.store.get(`identity-conflict:${o.agent}`) !== undefined });
-  if (l.state === "idle") return unverified("connector-only", `only the shared MCP heartbeat renews ${holder}; that is connector health, not proof its conversation is open (${l.reason})`);
   if (l.state === "unknown") return unverified("process-unverified", l.reason);
-  if (l.state !== "live") return at("unknown", l.reason);
+  if (l.state !== "live") return at("unknown", l.state === "idle"
+    ? `only the shared MCP heartbeat renews ${holder}; that is connector health, not proof its conversation is open (${l.reason})` : l.reason);
   const quiet = activity ? o.now - activity.at : null;
   return quiet !== null && quiet >= 0 && quiet < LEAD_STALE_MS
     ? at("active", `${holder} heartbeated ${Math.floor(age / 1000)} s ago; last mbx activity ${Math.floor(quiet / 1000)} s ago`)

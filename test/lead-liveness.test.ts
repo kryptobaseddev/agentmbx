@@ -254,3 +254,37 @@ test("T976 AC3: a fresh heartbeat whose liveness cannot be verified is labeled u
   w.n.store.db.prepare("UPDATE identity_leases SET session_id=?").run(`mcp-${LEAD_PID}`);
   assert.equal(w.state(w.T0 + 700 * S).liveness?.unverified, undefined);
 });
+
+test("T976 review: a provisional mcp- lease is dead or pid-reused when its process says so, and reconnecting only inside the window", t => {
+  const w = world(t);
+  w.lead();
+  w.claim("first-lead", LEAD_PID, "claude", `mcp-${LEAD_PID}`); // claimed and heartbeated at T0
+  const in10 = w.T0 + 10 * S;
+  w.procs.set(LEAD_PID, { alive: false, start: null });
+  assert.deepEqual([...verdict(w.state(in10)), leadSeatLabel(w.state(in10))], ["stale", "lease-lost", "dead", "stale"]);
+  w.procs.set(LEAD_PID, { alive: true, start: "someone-else" });
+  assert.deepEqual([...verdict(w.state(in10)), leadSeatLabel(w.state(in10))], ["stale", "lease-lost", "pid-reused", "stale"]);
+  w.procs.set(LEAD_PID, { alive: null, start: null });
+  assert.equal(w.state(in10).liveness?.unverified?.reason, "reconnecting", "an unreadable holder inside the window is still reconnecting");
+  w.procs.set(LEAD_PID, { alive: true, start: "lead-birth" });
+  // Past the 60 s window (heartbeat still fresh at 90 s): a harness that never gave a native id is plain unknown, not reconnecting.
+  const late = w.state(w.T0 + 90 * S);
+  assert.deepEqual([...verdict(late), leadSeatLabel(late), late.liveness?.unverified], ["stale", "unknown", "unknown", "stale", undefined]);
+  assert.match(late.reason!, /no native session id/);
+  assert.equal(projectLeadSignal(w.n, w.project, new Date(w.T0 + 90 * S), { inspect: w.inspect }, late).signal, "stale");
+});
+
+test("T976 review: a shared conversation quiet for 2 h, renewed only by its MCP, stays LEAD STALE at warn", t => {
+  const w = world(t);
+  w.lead();
+  const { token } = w.claim("first-lead", LEAD_PID, "codex", "s-shared-thread");
+  w.n.store.set(activityKey("first-lead"), JSON.stringify({ at: w.T0, shared: true }));
+  const at = w.T0 + 7_200 * S;
+  w.n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=? WHERE token=?").run(at - 30 * S, token); // only the MCP heartbeat renews it
+  const s = w.state(at);
+  assert.deepEqual([...verdict(s), leadSeatLabel(s), s.liveness?.unverified], ["stale", "unknown", "unknown", "stale", undefined]);
+  const sig = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }, s);
+  assert.deepEqual([sig.signal, sig.level], ["stale", "warn"]);
+  assert.match(sig.summary, /^LEAD STALE/);
+  assert.equal(leadStateBrief(w.n, w.project, { inspect: w.inspect })?.state, "stale");
+});

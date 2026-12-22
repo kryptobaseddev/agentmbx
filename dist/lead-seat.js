@@ -252,6 +252,8 @@ export function leaseLive(store, agent, now = Date.now()) {
 export const LEAD_HEARTBEAT_MS = MCP_HEARTBEAT_MS;
 /** D039: a lead whose heartbeat is this old (600 s, ten missed beats) is stale. The same threshold as T583's idle conversation. */
 export const LEAD_STALE_MS = SHARED_IDLE_MS;
+/** T976: how long after its claim a provisional mcp-<pid> lease counts as reconnecting (one heartbeat); after it, no native id. */
+export const LEAD_RECONNECT_MS = LEAD_HEARTBEAT_MS;
 /** One holder's liveness, read from the T583 source: the identity lease the shared MCP heartbeat renews, the holder process, and
  *  the T583/T699 availability rule. Read-only. */
 export function leadLiveness(node, o) {
@@ -282,8 +284,6 @@ export function leadLiveness(node, o) {
         const running = node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND session_id=?").all(o.agent, row.cli, row.session_id).some((r) => sessionRowLive(r, o.now));
         return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : `${holder} released its lease and is no longer running`, { session_running: running });
     }
-    if (row.session_id.startsWith("mcp-"))
-        return unverified("reconnecting", `${o.agent} is held by an MCP server whose harness gave no native session id; its conversation cannot be verified`);
     let p;
     try {
         p = o.inspect ? o.inspect(row.holder_pid) : inspectLeaseProcesses([row.holder_pid]).get(row.holder_pid) ?? UNKNOWN_PROCESS;
@@ -295,6 +295,12 @@ export function leadLiveness(node, o) {
         return at("dead", `the holder process of ${holder} (pid ${row.holder_pid}) has exited`);
     if (p.alive === true && p.start && p.start !== row.holder_start)
         return at("pid-reused", `pid ${row.holder_pid} of ${holder} is now another process`);
+    if (row.session_id.startsWith("mcp-")) {
+        const since = o.now - row.claimed_at;
+        return since >= 0 && since < LEAD_RECONNECT_MS
+            ? unverified("reconnecting", `${o.agent} is held under a provisional session id ${Math.floor(since / 1000)} s after its claim; its MCP is reconnecting and its harness session is not bound yet`)
+            : at("unknown", `${o.agent} is held by an MCP server whose harness gave no native session id; its conversation cannot be verified`);
+    }
     if (age >= LEAD_STALE_MS)
         return at("stale", `${holder} has not heartbeated for ${Math.floor(age / 1000)} s (stale at ${LEAD_STALE_MS / 1000} s)`);
     if (age < 0)
@@ -304,12 +310,11 @@ export function leadLiveness(node, o) {
     // The T583/T699 rule: a shared provider whose conversation was quiet for 600 s is renewed by its MCP alone (connector health).
     const activity = parseActivity(node.store.get(activityKey(o.agent)));
     const l = livenessOf({ lease: row, evidence: p, activity, now: o.now, conflict: node.store.get(`identity-conflict:${o.agent}`) !== undefined });
-    if (l.state === "idle")
-        return unverified("connector-only", `only the shared MCP heartbeat renews ${holder}; that is connector health, not proof its conversation is open (${l.reason})`);
     if (l.state === "unknown")
         return unverified("process-unverified", l.reason);
     if (l.state !== "live")
-        return at("unknown", l.reason);
+        return at("unknown", l.state === "idle"
+            ? `only the shared MCP heartbeat renews ${holder}; that is connector health, not proof its conversation is open (${l.reason})` : l.reason);
     const quiet = activity ? o.now - activity.at : null;
     return quiet !== null && quiet >= 0 && quiet < LEAD_STALE_MS
         ? at("active", `${holder} heartbeated ${Math.floor(age / 1000)} s ago; last mbx activity ${Math.floor(quiet / 1000)} s ago`)
