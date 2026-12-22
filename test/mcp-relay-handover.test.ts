@@ -104,7 +104,10 @@ test("a request in flight defers the handover until it is answered", darwin, asy
   // The relay is up and the server is idle, but MBX_MCP_RELAY=0 opts it out.
   await sleep(1000);
   assert.equal(f.relay()!.sessions.size, 0, "MBX_MCP_RELAY=0 never hands over");
-  assert.match(readHandoverNote(f.home, child.pid!)?.reason ?? "", /relay off \(MBX_MCP_RELAY=0\)/);
+  // The note is written by the server's handover check on its own interval: wait for it (a slow runner lags), then read it.
+  const offNote = () => readHandoverNote(f.home, child.pid!)?.reason ?? "";
+  await until(() => offNote() !== "", 5_000);
+  assert.match(offNote(), /relay off \(MBX_MCP_RELAY=0\)/);
   child.stdin.end();
 
   const live = spawn(process.execPath, [resolve("bin/agentmbx.js"), "mcp"], { env: f.env, stdio: ["pipe", "pipe", "ignore"] });
