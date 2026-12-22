@@ -376,3 +376,15 @@ test("T964: a crashed, hung or malformed reader falls back to ps for that read a
   try { await readProcsFreshAsync([pid]); } finally { procSeams.platform = saved; }
   assert.equal(kernelReaderStats.answered, asked);
 });
+
+test("T965: a batch over TARGETED_MAX pids reads one ps table and never asks, or restarts, the kernel reader", darwinOnly, async t => {
+  const pid = child(t);
+  await readKernelProcs([pid], 1000);
+  const live = kernelReaderPid(), starts = kernelReaderStats.starts, answered = kernelReaderStats.answered, spawns = processEvidenceSpawns.count;
+  const pids = [pid, process.pid, process.ppid, ...Array.from({ length: 6 }, (_, i) => 3_000_000 + i)];
+  assert.ok(pids.length > 8);
+  const got = await readProcsFreshAsync(pids);
+  assert.deepEqual(got.get(pid), psRow(pid));
+  assert.deepEqual([kernelReaderStats.answered, kernelReaderStats.starts, kernelReaderPid(), processEvidenceSpawns.count], [answered, starts, live, spawns + 1],
+    "one ps table; the reader was neither asked nor restarted");
+});

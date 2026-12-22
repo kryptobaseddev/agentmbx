@@ -305,7 +305,8 @@ async function readAsyncImpl(want, timeoutMs) {
         return out;
     }
     // T964: the kernel reader's answers stand; any pid it left undecided, or every pid when it failed, reads ps with the time left.
-    const began = performance.now(), kernel = kernelReaderOn() ? await readKernelProcs(want, Math.min(KERNEL_READ_MAX_MS, Math.floor(timeoutMs / 2))) : null;
+    // T965: at most TARGETED_MAX pids a read, so an answer line never nears the reader's 64 KiB cap; more read one ps table.
+    const began = performance.now(), kernel = kernelReaderOn() && want.length <= TARGETED_MAX ? await readKernelProcs(want, Math.min(KERNEL_READ_MAX_MS, Math.floor(timeoutMs / 2))) : null;
     const rest = want.filter((pid) => { const k = kernel?.get(pid); if (k)
         out.set(pid, k); return !k; });
     if (!rest.length)

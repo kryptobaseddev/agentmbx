@@ -1059,12 +1059,16 @@ export class MbxNode {
     const order = (t: string) => opts.newest ? `${t}.ts DESC, ${t}.id DESC` : `${t}.ts, ${t}.id`;
     // T961: the page is chosen first on (ts, id) alone, then only its rows are read whole: sorting every unread message's full row
     // was most of the inbox's time on a large store. INDEXED BY: without ANALYZE stats SQLite takes the id key and reads each row.
+    // T965: a store missing the index (dropped while open) still answers, unhinted: the same rows, only slower.
     // T913: each row carries its copy's source; a copy with no record is unknown (never inferred).
-    const rows = this.store.db.prepare(`SELECT m.*, p.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
-      FROM (SELECT d.msg_id, d.agent, d.state, m.ts, m.id FROM deliveries d JOIN messages m INDEXED BY messages_page ON m.id=d.msg_id
+    const page = (hint: string) => this.store.db.prepare(`SELECT m.*, p.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
+      FROM (SELECT d.msg_id, d.agent, d.state, m.ts, m.id FROM deliveries d JOIN messages m ${hint} ON m.id=d.msg_id
         WHERE ${where.join(" AND ")} ORDER BY ${order("m")} LIMIT ?) p
       JOIN messages m ON m.id=p.msg_id LEFT JOIN delivery_sources ds ON ds.msg_id=p.msg_id AND ds.agent=p.agent
       ORDER BY ${order("p")}`).all(...args, opts.limit ?? 50) as unknown as MessageRow[];
+    let rows: MessageRow[];
+    try { rows = page("INDEXED BY messages_page"); }
+    catch (e) { if (!/no such index: messages_page/.test(String((e as Error)?.message))) throw e; rows = page(""); }
     stage("inbox: query");
     const out = rows.map(m => this.currentAuthority(m));
     stage("inbox: owner authority check");

@@ -1,5 +1,5 @@
 /** One pid's kernel answer: the process (birth in lease format, `ps-utc:` lstart), "gone" (proven: ESRCH from proc_info and
- *  kill 0, or a zombie), or undefined (not decided here: ps reads it). */
+ *  kill 0), or undefined (not decided here, a zombie included: ps reads it). */
 export type KernelRead = {
     ppid: number;
     start: string;

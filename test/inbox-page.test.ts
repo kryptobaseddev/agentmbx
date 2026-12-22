@@ -87,3 +87,13 @@ test("the page is chosen on the covering index; a store opened without it gets i
     } finally { again.close(); }
   } finally { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
+
+test("T965: an inbox whose store lost messages_page while open still answers, unhinted, the same rows", (t) => {
+  const { n } = fixture(t);
+  for (let i = 0; i < 5; i++) sendLeased(n, { from: "sender", to: ["reader"], subject: `m${i}`, body: "b", kind: "request", needs_reply: false });
+  const want = n.inbox("reader");
+  n.store.db.exec("DROP INDEX messages_page");
+  assert.equal(want.length, 5);
+  assert.deepEqual(n.inbox("reader"), want);
+  assert.deepEqual(n.inbox("reader", { all: true, from: "sender", newest: true }), before(n, "reader", { all: true, from: "sender", newest: true }));
+});
