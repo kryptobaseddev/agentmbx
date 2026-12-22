@@ -16,13 +16,14 @@ import { runMcp, type McpProc } from "./mcp.ts";
 import { relaySessionDir, relayWakePath } from "./mcp-lifecycle.ts";
 export { relaySessionDir };
 import { expireProcTables, LSOF, procTable, readProcsFreshAsync, recordedStartEpochMs } from "./proc.ts";
-import { claudeBoundAgent, runPromptFastPath } from "./prompt-hook.ts";
+import { boundHookAgent, controlKey, runPromptFastPath } from "./prompt-hook.ts";
+import { agyHookInput, agyStopEligible } from "./agy-hook.ts";
+import { agyWatcherNote, hookMailLines, hookText, unackedDeliveries } from "./hook-lines.ts";
 import { readPostToolMarker, writePostToolLast } from "./posttool.ts";
 import { activityKey } from "./identity-availability.ts";
-import { policyBrief } from "./policy.ts";
-import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.ts";
+import { delegationNote } from "./policy.ts";
 import { logHookSkip } from "./hook-entry.ts";
-import { claudeStopDecision } from "./stop-hook.ts";
+import { stopDecision } from "./stop-hook.ts";
 import { startRpcHost } from "./daemon-rpc.ts";
 
 export const relayControlPath = (home: string): string => join(home, "mcp.sock");
@@ -57,72 +58,84 @@ export function promptHookAnswer(home: string, line: string): string {
 }
 
 /**
- * T899: the Claude PostToolUse hook's node path, answered by the daemon on its own store connection (no node start, no write-lock
- * contention with the daemon). Same decision as cli.ts hook() for claude post-tool: a bound session records its activity, compares
- * its unread ids with the last ones it was told, and names the count once per new id. `MBXPOST1 <provider pid> <base64 hook JSON>`
- * → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, or any error: the node hook decides). Trust as for MBXHOOK1.
+ * T899, T923, T973: the bound-session hooks answered by the daemon on its own store connection, with the node hook's own decisions
+ * (src/hook-lines.ts, src/stop-hook.ts), so the launcher's sh + nc replaces a node start. `<WORD> <provider pid> <base64 hook JSON>`
+ * → `ok` (answered, nothing to say), `ok <base64 output>` or `full` (run the node hook with the same input). The word names the
+ * provider and the event, so one provider's semantics and output shape never apply to another's input.
+ *
+ * Full, so the node hook decides: an unknown word, bad input, a session not bound to this provider process (binding, lease and
+ * session row must agree, the binding's provider pid is the shim's parent, and the holder is alive), a prompt whose resume entry is
+ * not taken yet (the resume notice is the node hook's), and any error, a busy store included. The decision and all its writes are
+ * one transaction, rolled back before any `full`, and one that took over PROVIDER_HOOK_DEADLINE_MS (the launcher gives up at 2 s) is
+ * rolled back too, so a node fallback always decides from the same store state. The launcher keeps environment-dependent hooks
+ * (MBX_STOP_DIGEST, MBX_SELF_WATCH) on node, so the daemon decides with none of its own: digest off, no watch override.
+ * Trust as for MBXHOOK1: any process of this user can already read the store and the hook state files.
  */
-export function postToolAnswer(node: MbxNode, line: string): string {
-  const [magic, ppid, b64, ...rest] = line.trim().split(" ");
-  const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
-  if (magic !== "MBXPOST1" || rest.length || !(pid > 1) || !b64) return "full\n";
-  let input: { session_id?: unknown };
-  try { input = JSON.parse(Buffer.from(b64, "base64").toString("utf8")); } catch { return "full\n"; }
-  const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
-  if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid)) return "full\n";
-  try {
-    const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
-    if (!agent) return "full\n";
-    // Read the marker BEFORE the mailbox query (T342 review medium 1): a delivery committing after it bumps it again.
-    const marker = readPostToolMarker(node.home, "claude", sid);
-    const done = () => { if (marker !== null) writePostToolLast(node.home, "claude", sid, marker); };
-    node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
-    const key = `toolseen:claude:${sid}:${agent}`;
-    const previous = new Set<string>(JSON.parse(node.store.get(key) ?? "[]"));
-    const ids = (node.store.db.prepare(`SELECT d.msg_id FROM deliveries d WHERE d.agent=? AND d.state NOT IN ('acked','read') AND ${LIVE_DELIVERY_SQL} ORDER BY d.msg_id`).all(agent) as { msg_id: string }[])
-      .map((r) => `${agent}:${r.msg_id}`);
-    const snapshot = JSON.stringify(ids);
-    if (snapshot !== node.store.get(key)) node.store.set(key, snapshot);
-    if (!ids.some((id) => !previous.has(id))) { done(); return "ok\n"; }
-    const n = node.newCount(agent);
-    let out = "";
-    if (n) {
-      const brief = policyBrief(node.store.db, agent, node.host), briefKey = `policy-noticed:claude:${sid}:${agent}`;
-      const newBrief = brief && node.store.get(briefKey) !== brief;
-      out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: `[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}` } }) + "\n";
-      if (newBrief) node.store.set(briefKey, brief);
-    }
-    done();
-    return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
-  } catch { return "full\n"; }
-}
+const PROVIDER_WORDS: Record<string, { cli: "claude" | "codex" | "agy"; event: "prompt" | "post-tool" | "stop" }> = {
+  MBXPOST1: { cli: "claude", event: "post-tool" },
+  MBXSTOP1: { cli: "claude", event: "stop" },
+  MBXCODEXHOOK1: { cli: "codex", event: "prompt" },
+  MBXCODEXSTOP1: { cli: "codex", event: "stop" },
+  MBXAGYHOOK1: { cli: "agy", event: "prompt" },
+  MBXAGYPOST1: { cli: "agy", event: "post-tool" },
+  MBXAGYSTOP1: { cli: "agy", event: "stop" },
+};
+export const PROVIDER_HOOK_DEADLINE_MS = 1500;
+export const isProviderHookLine = (buf: string): boolean => Object.hasOwn(PROVIDER_WORDS, buf.slice(0, buf.indexOf(" ")));
 
-/**
- * T923: the Claude Stop hook answered by the daemon, with the node hook's own decision (claudeStopDecision). `MBXSTOP1 <provider pid>
- * <base64 hook JSON>` → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, bad input or any error: the node hook decides).
- * The launcher sends it only while MBX_STOP_DIGEST is unset, so the digest is off here. Unlike MBXHOOK1 a busy store answers full:
- * a Stop can carry a continuation that must not be lost. The decision and all its writes are one transaction, rolled back before
- * any `full`, so the node hook then decides from the same store state. Trust as for MBXHOOK1.
- */
-export function stopAnswer(node: MbxNode, line: string): string {
+export function providerHookAnswer(node: MbxNode, line: string, started = performance.now()): string {
   const [magic, ppid, b64, ...rest] = line.trim().split(" ");
+  const word = Object.hasOwn(PROVIDER_WORDS, magic ?? "") ? PROVIDER_WORDS[magic!] : undefined;
   const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
-  if (magic !== "MBXSTOP1" || rest.length || !(pid > 1) || !b64) return "full\n";
-  let input: { session_id?: unknown };
+  if (!word || rest.length || !(pid > 1) || !b64) return "full\n";
+  const { cli, event } = word;
+  let input: Record<string, unknown>;
   try { input = JSON.parse(Buffer.from(b64, "base64").toString("utf8")); } catch { return "full\n"; }
-  const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
-  if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid)) return "full\n";
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "full\n";
+  if (cli === "agy") input = agyHookInput(input);
+  const raw = cli === "claude" ? input.session_id : input.session_id ?? input.sessionId ?? input.thread_id;
+  if (typeof raw !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(raw)) return "full\n";
+  const sid = raw;
+  let after: (() => void) | null = null;
   try {
     const out = node.store.tx(() => {
-      const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
-      if (!agent) return null;
-      node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
-      return claudeStopDecision(node, agent, sid, false);
+      const bound = boundHookAgent(node.store.db, cli, sid, pid);
+      if (!bound) return null;
+      const { agent, session } = bound;
+      if (cli !== "claude") { try { process.kill(Number(JSON.parse(node.store.get(controlKey(cli, sid))!).mcp_pid), 0); } catch { return null; } }
+      // The first bound prompt of each entry carries the resume notice and records the entry: that is the node hook's job.
+      if (event === "prompt" && node.store.get(`resume-entry:${cli}:${session.pid}`) !== `${session.pid_start ?? "?"} ${sid}`) return null;
+      node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: cli !== "claude" }));
+      let text = "";
+      if (event === "stop") text = cli === "agy" && !agyStopEligible(input) ? "" : stopDecision(node, cli, agent, sid, false);
+      else if (event === "post-tool") {
+        // Read the marker BEFORE the mailbox query (T342 review medium 1): a delivery committing after it bumps it again.
+        const marker = readPostToolMarker(node.home, cli, sid);
+        after = () => { if (marker !== null) writePostToolLast(node.home, cli, sid, marker); };
+        const key = `toolseen:${cli}:${sid}:${agent}`;
+        const previous = new Set<string>(JSON.parse(node.store.get(key) ?? "[]"));
+        const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+        const snapshot = JSON.stringify(ids);
+        if (snapshot !== node.store.get(key)) node.store.set(key, snapshot);
+        if (ids.some((id) => !previous.has(id))) {
+          const lines = hookMailLines(node, cli, "post-tool", agent, sid, input);
+          if (lines.length) text = hookText(cli, "PostToolUse", lines.join("\n"));
+        }
+      } else {
+        const lines = hookMailLines(node, cli, "prompt", agent, sid, input);
+        if (cli === "agy") { const w = agyWatcherNote(node, agent, sid, () => !!delegationNote(node.store.db, agent, node.host), {}); if (w) lines.push(w); }
+        if (lines.length) text = hookText(cli, "UserPromptSubmit", lines.join("\n"));
+      }
+      if (performance.now() - started > PROVIDER_HOOK_DEADLINE_MS) throw new Error("too slow: the launcher may have run the node hook");
+      return text;
     });
     if (out === null) return "full\n";
+    (after as (() => void) | null)?.();
     return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
   } catch { return "full\n"; } // rolled back: no marker moved
 }
+/** T899 (MBXPOST1) and T923 (MBXSTOP1): the Claude words, now answered by providerHookAnswer. */
+export const postToolAnswer = providerHookAnswer, stopAnswer = providerHookAnswer;
 
 /** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
 export function parseRelayHeader(line: string): RelayHeader {
@@ -348,8 +361,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       if (nl < 0) return;
       c.pause();
       if (buf.startsWith("MBXHOOK1 ")) { c.end(promptHookAnswer(home, buf.slice(0, nl))); return; }
-      if (buf.startsWith("MBXPOST1 ")) { c.end(postToolAnswer(node, buf.slice(0, nl))); return; }
-      if (buf.startsWith("MBXSTOP1 ")) { c.end(stopAnswer(node, buf.slice(0, nl))); return; }
+      if (isProviderHookLine(buf)) { c.end(providerHookAnswer(node, buf.slice(0, nl))); return; } // MBXPOST1, MBXSTOP1, T973's Codex and agy words
       if (buf.startsWith("MBXRPC1 ")) { rpc.serve(c, buf, HEADER_MAX); return; } // T935: many requests per connection
       let h: RelayHeader;
       try {

@@ -89,8 +89,8 @@ test("T923: the launcher sends MBXSTOP1 only for hook stop --cli claude, and fal
   const stub = join(home, "stub-node"), entry = join(home, "stub-entry.js");
   writeFileSync(stub, "#!/bin/sh\ncat >/dev/null\nexit 42\n"); chmodSync(stub, 0o755); writeFileSync(entry, "");
   const script = launcherScript({ node: stub, entry }, "darwin");
-  assert.match(script, /\[ "\$2" = stop \] && \[ -z "\$\{MBX_STOP_DIGEST:-\}" \]/);
-  assert.match(script, /\[ "\$2" = stop \] && _m=MBXSTOP1/);
+  assert.match(script, /\[ "\$2" = stop \] && \[ -n "\$\{MBX_STOP_DIGEST:-\}" \] && _m=""/);
+  assert.match(script, /claude:stop\) _m=MBXSTOP1 ;;/);
   const relay = startMcpRelay(n); t.after(() => relay.stop());
   for (let i = 0; i < 50 && !existsSync(join(home, "mcp.sock")); i++) await new Promise(r => setTimeout(r, 20));
   const sh = join(home, "launcher.sh");
@@ -109,7 +109,7 @@ test("T923: the launcher sends MBXSTOP1 only for hook stop --cli claude, and fal
   assert.equal(shown.status, 0); assert.match(shown.stdout, /"decision":"block".*Before stopping/);
   assert.equal((await viaShell()).stdout, "", "the marker holds on the shell path too");
   send();
-  for (const [cli, input, extra] of [["codex", { session_id: sid }, {}], ["claude", { session_id: "never-bound" }, {}], ["claude", { session_id: sid }, { MBX_STOP_DIGEST: "1" }],
+  for (const [cli, input, extra] of [["codex", { session_id: sid }, {}] /* T973: answered for codex, but this session is claude's */, ["claude", { session_id: "never-bound" }, {}], ["claude", { session_id: sid }, { MBX_STOP_DIGEST: "1" }],
     ["claude", { session_id: sid }, { MBX_HOOK_FASTPATH: "0" }]] as const)
     assert.equal((await viaShell(cli, input, extra)).status, 42, `${cli} ${JSON.stringify(input)} ${JSON.stringify(extra)}: falls through to the node hook (the stub)`);
   // Evidence, not a gate (machine-dependent): a bound Stop with nothing new, through the daemon vs the node hook.

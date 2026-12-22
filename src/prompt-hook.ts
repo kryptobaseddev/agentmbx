@@ -67,22 +67,23 @@ function writeState(file: string, state: State): void {
 
 export interface FastOptions { home: string; deadlineMs: number; input?: Record<string, unknown>; ppid?: number; now?: number; out?: (text: string) => void }
 
-/** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
-/** The agent (and session row) a Claude session is bound to, when the binding, its lease and its session row all agree and the session's provider
- *  process is `ppid`; otherwise null (the full hook decides). Read-only. Shared by the prompt fast path and the daemon (T899). */
-export function claudeBoundAgent(db: DatabaseSync, sid: string, ppid: number): { agent: string; session: Row } | null {
-  const raw = (db.prepare("SELECT v FROM kv WHERE k=?").get(controlKey("claude", sid)) as { v: string } | undefined)?.v;
+/** The agent (and session row) a `cli` session is bound to, when the binding, its lease and its session row all agree and the session's provider
+ *  process is `ppid`; otherwise null (the full hook decides). Read-only. Shared by the prompt fast path and the daemon (T899, T973). */
+export function boundHookAgent(db: DatabaseSync, cli: string, sid: string, ppid: number): { agent: string; session: Row } | null {
+  const raw = (db.prepare("SELECT v FROM kv WHERE k=?").get(controlKey(cli, sid)) as { v: string } | undefined)?.v;
   if (!raw) return null;
   const d = JSON.parse(raw) as Descriptor;
-  if (d.cli !== "claude" || d.session_id !== sid || !d.agent || d.parent_pid !== ppid) return null;
+  if (d.cli !== cli || d.session_id !== sid || !d.agent || d.parent_pid !== ppid) return null;
   const lease = db.prepare("SELECT token,key_fp,cli,session_id,holder_pid,holder_start,released_at FROM identity_leases WHERE name=?").get(d.agent) as Row | undefined;
   if (!lease || lease.released_at !== null || lease.key_fp !== d.control_key || lease.cli !== d.cli || lease.session_id !== d.lease_session_id
     || lease.holder_pid !== d.mcp_pid || lease.holder_start !== d.mcp_start || (d.generation !== sha(String(lease.token)))) return null;
-  const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli='claude' AND session_id=?").get(sid) as Row | undefined;
+  const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli=? AND session_id=?").get(cli, sid) as Row | undefined;
   if (!session || typeof session.session_key !== "string" || fingerprint(session.session_key) !== d.control_key || !session.pid) return null;
   return { agent: d.agent, session };
 }
+export const claudeBoundAgent = (db: DatabaseSync, sid: string, ppid: number) => boundHookAgent(db, "claude", sid, ppid);
 
+/** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
 export function runPromptFastPath(opts: FastOptions): boolean {
   const started = performance.now(), now = opts.now ?? Date.now(), ppid = opts.ppid ?? process.ppid;
   const budget = () => Math.max(1, Math.min(BUSY_WAIT_MS, Math.floor(opts.deadlineMs * 0.6 - (performance.now() - started))));
