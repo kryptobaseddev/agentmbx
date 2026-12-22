@@ -9,6 +9,9 @@ import { stage } from "./rpc-stages.js";
 import { version } from "./version.js";
 import { writeLockSeams } from "./write-lock.js";
 export const isImportedSource = (s) => s === "forwarded" || s === "owner-transferred";
+/** T970: a copy (routed, forwarded or owner-transferred) rather than an original request; direct and unknown are originals. */
+export const isCopySource = (s) => s === "routed" || isImportedSource(s);
+export const COPY_SOURCES_SQL = "'routed','forwarded','owner-transferred'";
 /**
  * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
  * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,

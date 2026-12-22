@@ -32,7 +32,7 @@ import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HO
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { messageReceipts, receiptsText } from "./receipt-query.js";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, OWN_DELIVERY_LIMIT, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
-import { forwardMessage, ledgerPage, projectLeadView } from "./project-ledger.js";
+import { forwardMessage, ledgerPage, officeLine, officeView, projectLeadView } from "./project-ledger.js";
 import { isLead } from "./lead-record.js";
 import { leadStateBrief } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
@@ -2612,14 +2612,20 @@ async function configureMcp(server, node, startupClosed, p) {
         title: "Project ledger",
         description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread: those ids are in mbx_inbox project_inboxes. Bodies are shown for your own mail only; the owner-designated project lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
         inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).default(20),
-            project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)") },
+            project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)"),
+            view: z.enum(["ledger", "office"]).default("ledger").describe("office: lead only, unacked office mail newest first, metadata only, marks nothing read") },
         annotations: { readOnlyHint: true },
-    }, ({ cursor, limit, project: asked }) => {
+    }, ({ cursor, limit, project: asked, view }) => {
         const { agent } = current();
         if (!project)
             throw Object.assign(new Error("this session works in no project folder (home or /): no project ledger"), { code: "NO_PROJECT" });
         if (asked !== undefined && asked !== project)
             throw Object.assign(new Error(`a session sees only the ledger of the project it works in (${project})`), { code: "PROJECT_SCOPE" });
+        if (view === "office") {
+            // T970: newest first and bounded; no noteRead: this view shows no content and changes no state.
+            const v = officeView(node, agent, project, limit);
+            return text(`office ${v.office} of ${v.project}, newest first (metadata only; nothing marked read):\n${v.messages.length ? v.messages.map(officeLine).join("\n") : "(no unacked mail)"}`, v);
+        }
         const page = ledgerPage(node, agent, project, { cursor, limit });
         // The ledger authorizes lead-only bodies too; observe exactly the bodies it returned, not withheld mail.
         noteRead(page.messages.filter(m => m.body !== null).map(m => node.message(m.id)));

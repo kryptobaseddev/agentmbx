@@ -10,7 +10,8 @@ import { deliveryReceipts, type DeliveryReceipt } from "./receipts.ts";
 import { resolveProject } from "./project-key.ts";
 import { SLOT_GLOB } from "./project-slot.ts";
 import { projectIdentities, registeredIdentity } from "./registry.ts";
-import type { MessageRow, Store } from "./store.ts";
+import { projectLabel, projectMailboxByKey } from "./project-mailbox.ts";
+import { isCopySource, type MessageRow, type Store } from "./store.ts";
 
 export {
   LEAD_DEFAULT_TTL_MS, LEAD_MAX_TTL_MS, leadSummary, makeLead, makeLeadRevocation,
@@ -65,6 +66,30 @@ export function inLedger(node: { store: Pick<Store, "db">; host: string }, proje
   const w = ledgerWhere(node, project);
   return !!node.store.db.prepare(`SELECT 1 FROM messages WHERE id=? AND ${w.sql}`).get(id, ...w.args);
 }
+
+// ---- T970: the office, newest first --------------------------------------------------------------
+
+export interface OfficeItem { id: string; from: string; kind: string; ts: string; needs_reply: boolean; source: string; copy: boolean }
+export interface OfficeView { project: string; office: string; messages: OfficeItem[] }
+
+/**
+ * The unacked mail of `project`'s office, newest first, metadata only: no subject, no body. Read-only: nothing is marked read
+ * or acked. Only the project's lead, inside its own held lease (readableSlots), may list it. `copy` marks a routed, forwarded or
+ * owner-transferred copy; a direct copy, or one of unknown source, is an original. Bounded: the inbox page (messages_page) and LIMIT.
+ */
+export function officeView(node: MbxNode, caller: string, project: string, limit = 20): OfficeView {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("USAGE_ERROR", "limit must be between 1 and 100");
+  const box = projectMailboxByKey(node.store, resolveProject(project).key);
+  if (!box || !node.readableSlots(caller).includes(box.slot)) fail("NOT_LEAD", `only the lead of ${project}, in its own session, can list its office`);
+  const messages = node.inbox(box!.slot, { newest: true, limit }).map((m): OfficeItem => {
+    const source = m.source ?? "unknown";
+    return { id: m.id, from: m.from_addr, kind: m.kind, ts: m.ts, needs_reply: (JSON.parse(m.envelope) as Envelope).needs_reply === true, source, copy: isCopySource(source) };
+  });
+  return { project, office: projectLabel(box!), messages };
+}
+/** One office line: id, time, sender, kind, needs-reply, and the copy's source when it is not an original. */
+export const officeLine = (m: OfficeItem): string =>
+  `${m.id}  ${m.ts.slice(0, 19)}Z  ${m.from}  [${m.kind}]${m.needs_reply ? " needs-reply" : ""}${m.copy ? `  (${m.source} copy)` : ""}`;
 
 /** The project ledger for `caller` working in `project`. Bodies: the caller's own mail, or everything for the lead. */
 export function ledgerPage(node: MbxNode, caller: string, project: string, o: { cursor?: string; limit?: number } = {}): LedgerPage {

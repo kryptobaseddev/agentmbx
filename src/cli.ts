@@ -32,7 +32,7 @@ import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStranded
 import { closeIdlePersonas } from "./persona-gc.ts";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
 import { claudeStopDecision, freshStopMail } from "./stop-hook.ts";
-import { activeLead, leadSummary, makeLead, makeLeadRevocation, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
+import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
 import { dueLeadReminders, leadHistory } from "./lead-record.ts";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode, type LeadState } from "./lead-seat.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, type SendProvenanceScope } from "./node.ts";
@@ -115,6 +115,7 @@ Messages
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
   agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
+  agentmbx inbox --as <lead> --office [--project <dir>] [--limit N] [--json]   the lead's project office, newest first, metadata only; marks nothing read
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx archive --as <agent> --before <UTC timestamp> [--preview] [--json] | archive --undo <batch> --as <agent>
@@ -449,12 +450,13 @@ async function run(argv: string[]) {
     "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
     "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
-    before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" },
+    before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" }, office: { type: "boolean" },
     target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" } } });
   if (o.help) return console.log(commandHelp(cmd));
   if (o.tasks !== undefined && (cmd !== "search" || pos.length || !o.json || o.project?.length !== 1 || o.limit !== undefined))
     die("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
   if (o.newest && cmd !== "inbox") die("--newest is for inbox only");
+  if (o.office && (cmd !== "inbox" || o["owner-grant"] || o.all || o.since !== undefined || o["needs-reply"] || o.from !== undefined)) die("--office is for inbox only, with --limit, --project and --json");
   if (cmd === "ack" && (o.since !== undefined || o.limit !== undefined))
     die("ack does not filter by --since or --limit. List the inbox first and acknowledge specific IDs.");
   // T769: a repeated --to used to keep only the last value (exit 0, other recipients silently dropped). Every --to
@@ -942,6 +944,16 @@ async function run(argv: string[]) {
       readOnly: ["inbox", "search"].includes(cmd) }, (me, descriptor) => {
       switch (cmd) {
         case "inbox": {
+          if (o.office) {
+            // T970: the lead's office, newest first, metadata only; read-only (nothing is marked read or acked).
+            const dir = (o.project as string[] | undefined)?.[0];
+            const where = projectOf(resolve(dir ?? process.cwd())) ?? die(`${dir ?? "this folder"} is not a project folder`);
+            const v = officeView(node, me, where!, str("limit") ? Number(str("limit")) : 20);
+            if (o.json) return console.log(JSON.stringify(v, null, 2));
+            if (!v.messages.length) return console.log(`No unacked mail in the office of ${v.office}.`);
+            v.messages.forEach((m) => console.log(officeLine(m)));
+            return;
+          }
           const known = node.agents().filter((a) => a.host === node.host).map((a) => a.name);
           if (!known.includes(me) && !node.unreadCount(me)) process.stderr.write(`warning: "${me}" is not a known agent here (known: ${known.join(", ") || "none"}). Typo? Register with: agentmbx whoami --as ${me}\n`);
           const flags = { all: !!o.all, newest: !!o.newest, since: str("since"), limit: str("limit"), needsReply: !!o["needs-reply"], from: str("from") };

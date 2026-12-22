@@ -15,6 +15,7 @@ import { applyForward, buildForward, moveUnread, pruneCandidates } from "../src/
 import { listIdentityStatus } from "../src/identity-status.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
+import { officeLine, officeView } from "../src/project-ledger.ts";
 import { allocateProjectMailbox, aliasFor, projectMailboxByAlias, projectMailboxBySlot, projectReader, reservedByProjectMailbox, rewriteProjectAliases } from "../src/project-mailbox.ts";
 import { SLOT_GLOB, isSlotName, notSlot, slotFor } from "../src/project-slot.ts";
 import { mailboxLiveness, recipientReceipts } from "../src/receipts.ts";
@@ -475,6 +476,33 @@ test("T913: a lead sees the same project-mailbox copy source in its project inbo
     }
     assert.equal(w.n.read(moved, "agentmbx-lead").source_origin, "agentmbx-builder");
   });
+});
+
+test("T970 AC1: the lead lists its office newest first, bounded, metadata only, and nothing is marked read or acked", (t) => {
+  const w = world(t);
+  const { mailbox } = allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const old = w.n.send(w.draft(["agentmbx"], { subject: "old original" })).envelope.id;
+  const moved = w.n.send(w.draft(["agentmbx-builder"], { subject: "forwarded copy", kind: "request", needs_reply: true })).envelope.id;
+  w.n.store.tx(() => moveUnread(w.n, "agentmbx-builder", mailbox.slot, { authority: "lead", project: CLEO_ID, route: false }));
+  const fresh = w.n.send(w.draft(["agentmbx"], { subject: "newest original", kind: "request", needs_reply: true })).envelope.id;
+  const ts = (id: string, at: string) => w.n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(at, id);
+  ts(old, "2026-10-01T00:00:00.000Z"); ts(moved, "2026-11-01T00:00:00.000Z"); ts(fresh, "2026-12-21T00:00:00.000Z");
+  const states = () => w.deliveriesOf(old).concat(w.deliveriesOf(moved), w.deliveriesOf(fresh));
+  const before = states();
+  const notLead = (e: Error & { code?: string }) => e.code === "NOT_LEAD";
+  assert.throws(() => officeView(w.n, "agentmbx-lead", w.folder), notLead, "outside its own lease it lists nothing");
+  const ls = new IdentityLeases(w.n.store);
+  const member = w.hold("agentmbx-builder", "member-s");
+  assert.throws(() => ls.withHeldRead("agentmbx-builder", member.token, () => officeView(w.n, "agentmbx-builder", w.folder)), notLead, "a member is not the lead");
+  const lease = w.hold("agentmbx-lead", "lead-s", process.ppid);
+  const v = ls.withHeldRead("agentmbx-lead", lease.token, () => officeView(w.n, "agentmbx-lead", w.folder, 2));
+  assert.deepEqual(v.messages.map((m) => m.id), [fresh, moved], "newest first, bounded by limit");
+  assert.deepEqual(Object.keys(v.messages[0]!).sort(), ["copy", "from", "id", "kind", "needs_reply", "source", "ts"], "metadata only: no subject or body");
+  assert.deepEqual(v.messages.map((m) => [m.kind, m.needs_reply, m.source, m.copy]), [["request", true, "direct", false], ["request", true, "forwarded", true]]);
+  assert.match(officeLine(v.messages[1]!), /\[request\] needs-reply {2}\(forwarded copy\)$/);
+  assert.deepEqual(states(), before, "no read mark and no ack");
+  assert.throws(() => ls.withHeldRead("agentmbx-lead", lease.token, () => officeView(w.n, "agentmbx-lead", w.folder, 101)), /limit/);
 });
 
 // ── ratchet: every deliveries query is classified, so a new one cannot silently list project slots ──────────

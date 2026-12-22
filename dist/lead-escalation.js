@@ -10,7 +10,7 @@
 // recovery closes it, and a new head or holder starts a new one (no inherited timer). Budgets cap flapping: at most one notice per
 // 15 minutes and three per day per project and channel. Detection reads metadata only (counts, kinds, times, needs_reply), never a body.
 import { createHash } from "node:crypto";
-import { LIVE_DELIVERY_SQL } from "./store.js";
+import { ARCHIVED_DELIVERY_SQL, COPY_SOURCES_SQL } from "./store.js";
 import { escalationLadder, leadState, LEAD_STALE_MS } from "./lead-seat.js";
 import { passProbe, successionCandidates } from "./lead-succession.js";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.js";
@@ -28,16 +28,22 @@ const FROM = "mbx";
 const iso = (ms) => new Date(ms).toISOString();
 const episodeKey = (key) => `lead-episode:${key}`;
 const RUNG_FIELD = { notice: "notice_s", reassign: "reassign_s", owner: "owner_s" };
-/** Office backlog from delivery and message metadata only: states, kinds, receive times and the needs_reply flag. */
+/** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
+ *  T970: only original requests count toward the backlog and its escalation; routed or forwarded copies are counted apart. */
 export function officeBacklog(node, slot) {
-    const r = node.store.db.prepare(`SELECT COUNT(*) pending,
-      COALESCE(SUM(d.state IN ('queued','delivered','notified')),0) unread,
-      COALESCE(SUM(COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=1),0) needs_reply,
-      COALESCE(SUM(m.kind='alert'),0) alerts,
-      MIN(CASE WHEN d.state IN ('queued','delivered','notified') THEN m.received_at END) oldest_unread_at,
-      MIN(m.received_at) oldest_pending_at
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked' AND ${LIVE_DELIVERY_SQL}`).get(slot);
-    return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts), oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at };
+    const r = node.store.db.prepare(`SELECT COALESCE(SUM(NOT x.copy),0) pending,
+      COALESCE(SUM(NOT x.copy AND x.unread),0) unread,
+      COALESCE(SUM(NOT x.copy AND COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=1),0) needs_reply,
+      COALESCE(SUM(NOT x.copy AND m.kind='alert'),0) alerts,
+      MIN(CASE WHEN NOT x.copy AND x.unread THEN m.received_at END) oldest_unread_at,
+      MIN(CASE WHEN NOT x.copy THEN m.received_at END) oldest_pending_at,
+      COALESCE(SUM(x.copy),0) copies, COALESCE(SUM(x.copy AND x.unread),0) copies_unread
+    FROM (SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread, COALESCE(ds.source IN (${COPY_SOURCES_SQL}),0) copy
+      FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
+      WHERE d.agent=? AND d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}) x JOIN messages m ON m.id=x.msg_id`).get(slot);
+    return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts),
+        oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at,
+        copies: { pending: Number(r.copies), unread: Number(r.copies_unread) } };
 }
 export const readEpisode = (node, key) => {
     const raw = node.store.get(episodeKey(key));
@@ -120,8 +126,10 @@ function headline(s, ep, now) {
         return `the lead claim of ${who} was revoked; the project has no lead`;
     return `the project has no lead and office mail waits since ${since}`;
 }
+/** T970: routed/forwarded copies, named apart from the original requests ("" when there are none). */
+export const copiesNote = (b) => b.copies.pending ? `; ${b.copies.pending} routed/forwarded copies apart (${b.copies.unread} unread)` : "";
 const backlogLine = (b) => b
-    ? `office backlog: ${b.pending} unacked (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}`
+    ? `office backlog: ${b.pending} unacked original request(s) (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}${copiesNote(b)}`
     : "no office mailbox";
 /** Send one notice exactly once per (episode, rung): the T735 idempotency key makes a retry after an uncertain send a no-op. */
 export function sendOnce(node, key, d) {
@@ -398,11 +406,11 @@ export function projectLeadSignal(node, project, now = new Date(), probe = {}, s
     const ep = readEpisode(node, s.key);
     const episode = ep ? { id: ep.id, reason: ep.reason, since: ep.since, rungs: Object.keys(ep.rungs).filter((r) => ep.rungs[r].outcome !== "due") } : null;
     const who = s.head ? `${s.head.agent}@${s.head.host}` : "";
-    const waiting = backlog?.pending ? `; ${backlog.pending} office message(s) waiting${backlog.oldest_pending_at ? ` since ${backlog.oldest_pending_at}` : ""}` : "";
+    const waiting = (backlog?.pending ? `; ${backlog.pending} office message(s) waiting${backlog.oldest_pending_at ? ` since ${backlog.oldest_pending_at}` : ""}` : "") + (backlog ? copiesNote(backlog) : "");
     const base = { project, key: s.key, backlog, episode };
     if (s.state === "live") {
         const late = backlog?.oldest_unread_at && now.getTime() - Date.parse(backlog.oldest_unread_at) >= escalationLadder(node, s.key).notice_s * 1000;
-        return late ? { ...base, signal: "backlog", level: "warn", summary: `BACKLOG: the lead ${who} is live, but office mail has been unread since ${backlog.oldest_unread_at}` }
+        return late ? { ...base, signal: "backlog", level: "warn", summary: `BACKLOG: the lead ${who} is live, but office mail has been unread since ${backlog.oldest_unread_at} (${backlog.unread} original request(s) unread, ${backlog.pending} pending${copiesNote(backlog)})` }
             : { ...base, signal: "ok", level: "ok", summary: `OK: ${who} leads${waiting}` };
     }
     if (s.state === "stale") {

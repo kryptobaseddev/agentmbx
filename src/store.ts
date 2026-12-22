@@ -14,6 +14,9 @@ export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acke
 /** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
 export type DeliverySource = "direct" | "routed" | "forwarded" | "owner-transferred" | "unknown";
 export const isImportedSource = (s: string | null | undefined): boolean => s === "forwarded" || s === "owner-transferred";
+/** T970: a copy (routed, forwarded or owner-transferred) rather than an original request; direct and unknown are originals. */
+export const isCopySource = (s: string | null | undefined): boolean => s === "routed" || isImportedSource(s);
+export const COPY_SOURCES_SQL = "'routed','forwarded','owner-transferred'";
 /**
  * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
  * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
