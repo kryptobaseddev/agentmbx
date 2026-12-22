@@ -372,7 +372,12 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       if (taken) { sock.destroy(); return; }
       // Paused while the kernel reads the peer (shimPeer). An explicit pause sticks, so the transport's data listener resumes the flow.
       sock.pause();
-      s.closers.push(() => { if (!taken) sock.destroy(); });
+      // T978: a socket error while the proof is pending (a reset by the peer) is this connection's alone: without a listener it
+      // threw in the daemon. serve adds its own. A connection that closes unserved drops its closer, so a session keeps none.
+      sock.on("error", () => sock.destroy());
+      const closer = () => { if (!taken) sock.destroy(); };
+      s.closers.push(closer);
+      sock.once("close", () => { const i = s.closers.indexOf(closer); if (i >= 0) s.closers.splice(i, 1); });
       const flow = (ev: string | symbol) => { if (ev === "data") { sock.off("newListener", flow); process.nextTick(() => sock.resume()); } };
       void peer(sock, h.pid).then((ok) => {
         if (!ok || taken || s.ended) { sock.destroy(); return; }
@@ -381,7 +386,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
         if (sock.readableEnded || sock.destroyed) { end(s, true); sock.destroy(); return; }
         sock.on("newListener", flow);
         serve(sock);
-      });
+      }).catch((e: unknown) => { process.stderr.write(`[agentmbx] relay session ${h.pid}: peer proof failed: ${(e as Error).message}\n`); sock.destroy(); });
     });
     const serve = (sock: Socket) => {
       taken = true;
@@ -439,7 +444,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
         expireProcTables();
         if (sessions.has(h.pid)) { c.end(`error session ${h.pid} is already live\n`); return; }
         open(h, (err) => c.end(err ? `error ${err.message}\n` : "ok\n"));
-      });
+      }).catch((e: unknown) => { process.stderr.write(`[agentmbx] relay registration ${h.pid}: ${(e as Error).message}\n`); c.destroy(); });
     });
   });
   // One sweep for every session: a shim whose harness died (or that died itself) ends its session.
