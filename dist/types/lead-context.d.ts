@@ -175,3 +175,5 @@ export declare function leadContext(node: MbxNode, o: {
     guarantees: string;
 };
 export type LeadContext = ReturnType<typeof leadContext>;
+/** The text form of a lead context, shared by `agentmbx lead context` and mbx_project view "context". */
+export declare function leadContextText(ctx: LeadContext): string;
