@@ -8,18 +8,11 @@ import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData } from "./crypto.js";
 import { buildGrant, CAPS, grantPayload, NAME_RE, taskRefSuffix } from "./envelope.js";
-import { advertise, browse, lanIPv4 } from "./discovery.js";
-import { announceRotations, flushOutbox, flushReceipts, addrSignature, healPeerAddr, healStuckPeers, notifyUnpair, sendPresence, pairJoin, pairWith, pullPolicies, pushPolicy, refreshDirectory, refreshPeerEncKeys, startServer, advertisedAddr } from "./http.js";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
-import { relayMoveBody, relayMovePass, relayMoveTargetError } from "./relay-move.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy } from "./daemon-guard.js";
-import { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer } from "./relay.js";
-import { SqliteRelayStore } from "./relay-store.js";
-import { backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock } from "./relay-ops.js";
-import { configuredHost, daemonReadiness, doctor, doctorExitCode, doctorJson, failed, formatChecks, listenerPid, looksBusy, processChecks, storeBusyChecks, versionJson } from "./doctor.js";
 import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
@@ -32,7 +25,6 @@ import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } fr
 import { resolveStatusIdentity } from "./status-identity.js";
 import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
-import { runStatuslineSuggest } from "./statusline-suggest.js";
 import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.js";
 import { closeIdlePersonas } from "./persona-gc.js";
@@ -47,13 +39,11 @@ import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
-import { explainWake, formatWakeExplanation } from "./wake-explain.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
 import { installKind, version } from "./version.js";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.js";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin } from "./setup.js";
-import { startMcpRelay } from "./mcp-relay.js";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.js";
 import { dispatchWakes, hasWakeAuthority, humanPromptKey, inboxCommand, isHumanPrompt, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, isWakePrompt, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.js";
 import { kimiMultiHost } from "./kimi-web.js";
@@ -67,7 +57,6 @@ import { installDesktopPlugin, kimiDesktop, kimiDesktopDir, removeDesktopPlugin,
 import { approveKimi, decidePermission, opencodePermissionPass } from "./permission.js";
 import { diagnosticSnapshot } from "./diagnostics.js";
 import { compareVersions, holderUpgradeGuidance } from "./connector-skew.js";
-import { configuredRetention, prune, pruneBatched, retentionDays } from "./retention.js";
 import { compactStore, housekeep, storeFootprint } from "./housekeeping.js";
 import { runLeadSuccession } from "./lead-succession.js";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.js";
@@ -75,7 +64,6 @@ import { applyControl, controlCatalog, controlSummary, planControl } from "./lea
 import { cleoResume, leadContext, runCleo } from "./lead-context.js";
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.js";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
-import { exportIdentity, identityInitialized, importIdentity } from "./identity-backup.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.js";
@@ -83,10 +71,8 @@ import { runProbe, storeProbeIO } from "./probe.js";
 import { leadGrantsSummary, leadGrantsView, makeLeadGrants, storeLeadGrants, withLeadGrants } from "./lead-grants.js";
 import { resolveProject } from "./project-key.js";
 import { readCloudEnrolment } from "./cloud-key.js";
-import { DEFAULT_LOGIN_BASE_URL, cleoHandlesLogin, defaultLoginIO, hostJwk, parseCleoAssertion, parseLoginBase, runCleoLogin, runLogin } from "./login.js";
 import { buildIdentityTakeover } from "./identity-takeover.js";
 import { publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
-import { armDaemonSync } from "./sync-daemon.js";
 import { armNexusPresence, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
 import { armConversationLoopReports } from "./loop-detector.js";
 import { mcpStarting } from "./mcp-startup.js";
@@ -361,6 +347,7 @@ const RELAY_LOCK_WAIT_MS = 60_000;
 /** The relay operator's side of `agentmbx relay`: everything that works on a relay store (T165, T167). */
 async function relayServerCommand(pos, o, str) {
     const sub = pos[0] ?? "serve";
+    const [{ backupStore, readOps, restoredFrom, restoreStore, rotateEpochOp, STORE_DB, waitForLock }, { DEFAULT_QUOTA, parseRelayKey, RelayCore, startRelayServer }, { SqliteRelayStore }] = await Promise.all([import("./relay-ops.js"), import("./relay.js"), import("./relay-store.js")]);
     if (sub === "keygen") {
         const k = generateKeyPair();
         console.log(`MBX_RELAY_KEY=${k.privateKey}`);
@@ -526,6 +513,7 @@ async function run(argv) {
         if (o.json) { // T804 agentmbx.version/v1: read-only, never starts the daemon
             if (o.check)
                 die("version --json does not combine with --check");
+            const { listenerPid, versionJson } = await import("./doctor.js");
             const home = defaultHome(), seen = await observeDiagnosticDaemon(home);
             let port = null;
             try {
@@ -550,6 +538,7 @@ async function run(argv) {
         return setup(o, str);
     if (cmd === "doctor") {
         if (pos[0] === "wake") {
+            const { explainWake, formatWakeExplanation } = await import("./wake-explain.js");
             // TBD-WAKE: read-only explanation of one recipient's wake authority and wake path.
             const recipient = pos[1] ?? die("doctor wake <recipient> [--from <sender>[@host]] [--json]");
             if (!NAME_RE.test(recipient))
@@ -566,6 +555,7 @@ async function run(argv) {
                 wn.close();
             }
         }
+        const { configuredHost, doctor, doctorExitCode, doctorJson, failed, formatChecks, looksBusy, processChecks, storeBusyChecks } = await import("./doctor.js");
         // T803 agentmbx.doctor/v1: one JSON object on stdout; exit 0 ok/info, 1 any fail, 2 worst is warn. Read-only.
         const report = (checks) => {
             if (!o.json)
@@ -607,6 +597,7 @@ async function run(argv) {
         return;
     }
     if (cmd === "init") {
+        const { advertisedAddr } = await import("./http.js");
         const n = new MbxNode(defaultHome(), { host: str("host"), port: str("port") ? Number(str("port")) : undefined, bind: str("bind") });
         console.log(`mbx home: ${n.home}\nhost: ${n.host}  key: ${fingerprint(n.key.publicKey)}  listens on ${n.config.bind}:${n.config.port}  advertised as ${advertisedAddr(n)}`);
         console.log(n.ownerPub ? `owner key: ${fingerprint(n.ownerPub)}` : "owner key: none yet (run: agentmbx owner init)");
@@ -810,7 +801,7 @@ async function run(argv) {
         // T369: `statusline suggest` — a dry-run placement proposal (JSON + human text) for the MBX
         // segment; --apply writes only where setup's own status line edit can (never a user's own).
         if (pos[0] === "suggest")
-            return runStatuslineSuggest({ cliFlag: str("cli"), session: str("session"), apply: !!o.apply, json: !!o.json, positionals: pos.slice(1) });
+            return (await import("./statusline-suggest.js")).runStatuslineSuggest({ cliFlag: str("cli"), session: str("session"), apply: !!o.apply, json: !!o.json, positionals: pos.slice(1) });
         // T313: render from the daemon-written HUD snapshot BEFORE any node exists — no store open, no
         // migration, no key creation on an empty home (review: the 40 ms render budget is one cat).
         // copilot/cursor/gemini speak Claude's statusLine.command shape (session_id on stdin); like every
@@ -875,6 +866,7 @@ async function run(argv) {
         // T257: device authorization, then the host-key-bound exchange. The access token is not stored.
         if (pos.length)
             die("login accepts options, not positional arguments");
+        const { DEFAULT_LOGIN_BASE_URL, cleoHandlesLogin, defaultLoginIO, hostJwk, parseCleoAssertion, parseLoginBase, runCleoLogin, runLogin } = await import("./login.js");
         const base = str("base-url") ?? DEFAULT_LOGIN_BASE_URL;
         parseLoginBase(base);
         if (o["print-host-jwk"]) {
@@ -1427,6 +1419,7 @@ version ${version()} (${installKind()})`);
         case "host": {
             if (pos[0] !== "rotate")
                 die("host rotate");
+            const { announceRotations } = await import("./http.js");
             const r = node.rotateKeys();
             console.log(`host key rotated: ${fingerprint(r.rec.old_pub)} -> ${fingerprint(r.rec.new_pub)} (encryption key rotated too)`);
             for (const a of await announceRotations(node, fetch, true))
@@ -1436,6 +1429,7 @@ version ${version()} (${installKind()})`);
             return;
         }
         case "peers": {
+            const { healPeerAddr, notifyUnpair } = await import("./http.js");
             if (pos[0] === "addr") {
                 const host = pos[1] ?? die("peers addr <host> <host:port>"), addr = withPort(pos[2] ?? die("peers addr <host> <host:port>"));
                 if (!node.approvedPeer(host))
@@ -1464,7 +1458,7 @@ version ${version()} (${installKind()})`);
                 return pairToken(node, str("ttl"));
             if (!str("compare"))
                 process.stderr.write("note: 'pair <addr>' is the manual code-compare flow ('pair --compare <addr>'); plain 'agentmbx pair' prints a one-time token instead\n");
-            const r = await pairWith(node, withPort(compareAddr));
+            const r = await (await import("./http.js")).pairWith(node, withPort(compareAddr));
             console.log(`Pairing with ${r.host}\n  its host key:  ${r.key}\n  its owner key: ${r.owner ?? "none"}\n\n  CODE: ${r.code}\n
 Check that ${r.host} shows the SAME code (its daemon log, or 'agentmbx peers' there). If it matches, run on BOTH hosts:
   here:       agentmbx pair approve ${r.host} ${r.code}
@@ -1476,7 +1470,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             const target = pos[0] ?? die("join <host|host:port> <TOKEN>");
             const token = pos.slice(1).join("") || die("join <host|host:port> <TOKEN>   (the token 'agentmbx pair' printed on the other machine)");
             const addr = await resolveJoinAddr(node, target);
-            const r = await pairJoin(node, addr, token).catch((e) => die(e.message));
+            const r = await (await import("./http.js")).pairJoin(node, addr, token).catch((e) => die(e.message));
             console.log(`paired with ${r.host} (${addr})\n  its host key:  ${r.key}\n  its owner key: ${r.owner ?? "none"}\nBoth hosts now accept each other's messages. Try: agentmbx agents`);
             if (r.owner && !node.ownerPub)
                 console.log(`owner: to let your owner key (${r.owner}) set policies here, run on ${r.host}: agentmbx owner add-device ${node.host}   (one Touch ID / passphrase approval)`);
@@ -1484,7 +1478,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             return;
         }
         case "discover": {
-            const seen = await browse(3_000);
+            const seen = await (await import("./discovery.js")).browse(3_000);
             if (!seen.length)
                 return console.log("no AgentMBX hosts answered within 3 s (the daemon advertises over mDNS; if multicast is blocked, use explicit addresses)");
             for (const s of seen.sort((a, b) => a.host.localeCompare(b.host))) {
@@ -1598,6 +1592,10 @@ If the codes differ, do not approve: someone is in the middle.`);
                 return installService(node.home);
             if (pos[0] === "uninstall")
                 return uninstallService();
+            // T957: the daemon's own modules load here, not with every CLI verb.
+            const [{ addrSignature, announceRotations, flushOutbox, flushReceipts, healStuckPeers, pullPolicies, refreshDirectory, refreshPeerEncKeys, sendPresence, startServer }, { advertise, browse }, { startMcpRelay }, { armDaemonSync }, { relayMovePass }, { configuredRetention, pruneBatched }] = await Promise.all([
+                import("./http.js"), import("./discovery.js"), import("./mcp-relay.js"), import("./sync-daemon.js"), import("./relay-move.js"), import("./retention.js")
+            ]);
             let busy = false;
             const tick = async () => {
                 if (busy)
@@ -1799,6 +1797,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             return;
         }
         case "retention": {
+            const { configuredRetention, retentionDays } = await import("./retention.js");
             const cfg = join(node.home, "config.json");
             const c = JSON.parse(readFileSync(cfg, "utf8"));
             if (pos[0] === "set" || pos[0] === "off") {
@@ -1816,6 +1815,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             return console.log(days ? `retention: ${days} days (the daemon prunes every 10 min, online in bounded passes)` : "retention off (default): nothing is pruned automatically");
         }
         case "maintenance": {
+            const { configuredRetention, pruneBatched } = await import("./retention.js");
             // Store durability: footprint, then one bounded housekeeping pass (and online retention when configured). Safe
             // while agents run: short transactions, a time budget, and a busy store just stops the pass.
             if (pos.length)
@@ -1843,6 +1843,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             return;
         }
         case "prune": {
+            const { configuredRetention, prune, retentionDays } = await import("./retention.js");
             if (pos.length)
                 die("prune [--older-than <days>] [--dry-run]");
             const days = str("older-than") !== undefined ? retentionDays(str("older-than")) : configuredRetention(node.config)
@@ -1900,7 +1901,7 @@ const identityPassphrase = (confirm) => {
     return p;
 };
 async function identityBackup(action, file, force) {
-    const home = defaultHome();
+    const home = defaultHome(), { exportIdentity, identityInitialized, importIdentity } = await import("./identity-backup.js");
     if (action === "export") {
         if (!identityInitialized(home))
             throw Object.assign(new Error(`no host identity in ${home} (run agentmbx init)`), { code: "NOT_FOUND" });
@@ -1936,6 +1937,7 @@ async function pairToken(node, ttl = "10m") {
     // warn early if nothing here will answer the join
     const local = node.config.bind === "0.0.0.0" ? "127.0.0.1" : node.config.bind;
     const up = await fetch(`http://${local}:${port}/v1/pair/hello`, { signal: AbortSignal.timeout(1_500) }).then((r) => r.ok, () => false);
+    const [{ advertisedAddr }, { lanIPv4 }] = await Promise.all([import("./http.js"), import("./discovery.js")]);
     const lines = [`agentmbx join ${withPort(advertisedAddr(node))} ${token}`, ...lanIPv4().map((ip) => `agentmbx join ${ip}:${port} ${token}`)];
     console.log(`Pairing token for ${node.host} (single use, expires ${new Date(expires_at).toLocaleTimeString()}):
 
@@ -1954,7 +1956,7 @@ async function resolveJoinAddr(node, target) {
     if (/[.:]/.test(target))
         return withPort(target);
     const name = target.toLowerCase();
-    const hit = (await browse(3_000)).find((s) => s.host === name);
+    const hit = (await (await import("./discovery.js")).browse(3_000)).find((s) => s.host === name);
     if (hit) {
         const p = node.approvedPeer(name);
         if (p && fingerprint(p.pubkey) !== hit.fp)
@@ -2402,7 +2404,7 @@ async function owner(node, pos, str, o) {
         const err = issueSigned(node.store.db, { rec, sig }, node.host);
         if (err)
             die(err);
-        const [r] = await pushPolicy(node, [{ rec, sig }]);
+        const [r] = await (await import("./http.js")).pushPolicy(node, [{ rec, sig }]);
         node.store.audit("owner.add_device", { host, key: fingerprint(peer.pubkey), device: rec.id });
         return console.log(`${host} is now one of your machines until ${rec.exp.slice(0, 10)} (certificate ${rec.seq}): it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`} Renew before then with the same command.`);
     }
@@ -2418,7 +2420,7 @@ async function owner(node, pos, str, o) {
         const err = issueSigned(node.store.db, { rec, sig }, node.host);
         if (err)
             die(err);
-        const results = await pushPolicy(node, [{ rec, sig }]);
+        const results = await (await import("./http.js")).pushPolicy(node, [{ rec, sig }]);
         node.store.audit("owner.revoke_device", { host, device: rec.device_id, seq_le: rec.seq_le });
         return console.log(`${host} (device ${rec.device_id}) is no longer certified as yours. Pushed to ${results.filter((x) => x.ok).length} of ${results.length} paired host(s); the rest pick it up on their next pull.`);
     }
@@ -2470,6 +2472,7 @@ async function owner(node, pos, str, o) {
         // 0.5.64 (LEGACY-RELAY-REPOINTER section 2.2 A/B): one owner-signed decision that moves hosts to a *.cleocode.dev relay.
         const to = (str("to") ?? die("owner relay-move --to <agents> --target <url> --key <fingerprint>")).split(",").map((x) => x.trim()).filter(Boolean);
         const target = str("target") ?? die("owner relay-move needs --target <https://<relay>.cleocode.dev/p/<project>>");
+        const { relayMoveBody, relayMoveTargetError } = await import("./relay-move.js");
         const bad = relayMoveTargetError(target);
         if (bad)
             die(`--target ${target}: ${bad}`);
@@ -2531,7 +2534,7 @@ async function policy(node, pos, str, o) {
         const err = issueSigned(node.store.db, { rec, sig }, node.host);
         if (err)
             die(`not published: ${err}`);
-        const pushed = await pushPolicy(node, [{ rec, sig }]);
+        const pushed = await (await import("./http.js")).pushPolicy(node, [{ rec, sig }]);
         node.store.audit(rec.type === "revocation" ? "policy.revoke" : "policy.set", { id: rec.id, summary: policySummary(rec), hosts: pushed });
         for (const p of pushed)
             console.log(`  ${p.host}: ${p.ok ? "applied" : `not yet (${p.error}); it retries within a minute when the host is reachable`}`);
@@ -3578,7 +3581,7 @@ async function setup(o, str) {
             console.log(`host already initialized; --host ignored (edit ${join(home, "config.json")} to rename)`);
         if (existsSync(join(home, "config.json"))) {
             const node = new MbxNode(home);
-            const check = await daemonReadiness(node);
+            const check = await (await import("./doctor.js")).daemonReadiness(node);
             if (check.state === "matching") {
                 console.log(existsSync(servicePath())
                     ? `daemon: matching AgentMBX already running on port ${node.config.port} (service definition present)`
