@@ -176,14 +176,18 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   const locker = spawn(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]);
     db.exec("BEGIN IMMEDIATE"); process.stdout.write("locked\\n"); setTimeout(() => { db.exec("COMMIT"); db.close(); }, 6000);`, join(home, "mbx.db")]);
   await new Promise<void>((res) => locker.stdout.once("data", () => res()));
-  // Repeated calls, and calls queued behind one another, each answer E_BUSY/none inside their own 1000 ms deadline.
+  // Repeated calls, and calls queued behind one another, each answer E_BUSY/none inside their own 1000 ms deadline. The daemon
+  // answers RPC_ANSWER_MARGIN_MS before the deadline from its receipt; the time measured here also carries the caller process's
+  // relay and connect, so it gets a bounded slack (T960: 1019 ms on a loaded macOS runner); a call that waited out the one before
+  // it (store waits end 250 ms before the deadline) would still answer after 1.5 s.
+  const BUSY_SLACK_MS = 400;
   const timed = async (key: string) => { const t0 = Date.now(), r = await rpc("send", { ...sendArgs, idempotency_key: key }, { deadline_ms: 1000 }); return { r, ms: Date.now() - t0 }; };
   const busyCalls = [await timed("k-busy"), await timed("k-busy-2"), await timed("k-busy-3"), ...await Promise.all([timed("k-busy-4"), timed("k-busy-5")])];
   await new Promise((res) => locker.once("exit", res));
   for (const { r, ms } of busyCalls) {
     assert.equal(r.ok, false, JSON.stringify(r));
     assert.deepEqual([r.error!.code, r.error!.outcome], ["E_BUSY", "none"], JSON.stringify(r.error));
-    assert.ok(ms < 1000, `answered after ${ms} ms`);
+    assert.ok(ms < 1000 + BUSY_SLACK_MS, `answered after ${ms} ms`);
   }
   assert.equal((node.store.db.prepare("SELECT count(*) n FROM messages").get() as { n: number }).n, before);
   for (const k of ["k-busy", "k-busy-2", "k-busy-3", "k-busy-4", "k-busy-5"]) assert.equal(node.store.get(`idem:relayed:${k}`), undefined);
@@ -447,7 +451,10 @@ test("one connection carries many requests: one peer lookup, answers by id, a re
   const a = open();
   a.send("slow"); a.send(2); a.send(3);
   const order = (await a.until(3)).map((r) => [r.id, r.ok]);
-  assert.deepEqual(order, [[2, true], [3, true], ["slow", true]]);
+  // 2 and 3 run concurrently, so either may answer first (T960: a macOS runner answered 3 first); the protocol guarantees only
+  // that answers are not held in send order behind the slow one.
+  assert.deepEqual(order[2], ["slow", true]);
+  assert.deepEqual(order.slice(0, 2).sort((x, y) => Number(x[0]) - Number(y[0])), [[2, true], [3, true]]);
   assert.equal(lookups, 1, "the peer lookup runs once per connection");
   // The peer is read fresh on every request: reborn, it is refused with nothing run, and the binding is dropped.
   reborn = true;
