@@ -51,8 +51,12 @@ export function findIdentityControl(store, cli, sessionId) {
 const agyAdoptionSchema = z.object({ v: z.literal(1), session_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i),
     control_key: label, requester_pid: pid, requester_start: label, expires_at: z.number().int().nonnegative() }).strict();
 export const agyAdoptionKey = (sessionId) => `agy-adopt:${sessionId}`;
-export function pendingAgyAdoptions(store, controlKey) {
-    return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' LIMIT 20").all().flatMap(row => {
+/** This transport's requests. Expired or malformed rows of any transport (a dead transport never reads its own) are swept first,
+ *  and the limit applies after the transport filter, so leftovers can never hide a live request. */
+export function pendingAgyAdoptions(store, controlKey, now = Date.now()) {
+    store.db.prepare(`DELETE FROM kv WHERE k GLOB 'agy-adopt:*' AND CASE WHEN json_valid(v)
+    THEN coalesce(json_extract(v,'$.expires_at') <= ?, 1) ELSE 1 END`).run(now);
+    return store.db.prepare(`SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' AND json_extract(v,'$.control_key')=? LIMIT 20`).all(controlKey).flatMap(row => {
         try {
             const parsed = agyAdoptionSchema.safeParse(JSON.parse(row.v));
             return parsed.success && parsed.data.control_key === controlKey ? [parsed.data] : [];

@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
-import { listIdentityControls, publishIdentityControl } from "../src/identity-control.ts";
+import { listIdentityControls, pendingAgyAdoptions, publishIdentityControl, requestAgyAdoption } from "../src/identity-control.ts";
 import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { agyMcpRestarts, sessionReadiness } from "../src/doctor.ts";
 import { AGY_CLI_FALLBACK } from "../src/agy-hook.ts";
@@ -111,4 +111,16 @@ test("T967: doctor names an agy MCP instance born after its agy process, with th
   assert.match(check!.label, new RegExp(`agy pid ${process.pid}: its mbx MCP instance \\(pid ${mcp.pid}\\) restarted`));
   assert.match(check!.fix!, /agy --conversation <id>/);
   assert.match(check!.fix!, /identity claim <name> --cli agy --session "\$ANTIGRAVITY_CONVERSATION_ID"/);
+});
+
+test("T967: stale adoption rows of dead transports never hide a live request", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-agy-adopt-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const sid = (i: number) => `${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`;
+  for (let i = 0; i < 25; i++) requestAgyAdoption(n.store, { v: 1, session_id: sid(i), control_key: `dead-${i}`, requester_pid: 2, requester_start: "x", expires_at: Date.now() - 1 });
+  for (let i = 25; i < 50; i++) requestAgyAdoption(n.store, { v: 1, session_id: sid(i), control_key: "other-live", requester_pid: 2, requester_start: "x", expires_at: Date.now() + 60_000 });
+  requestAgyAdoption(n.store, { v: 1, session_id: CONV, control_key: "mine", requester_pid: 2, requester_start: "x", expires_at: Date.now() + 60_000 });
+  assert.deepEqual(pendingAgyAdoptions(n.store, "mine").map(a => a.session_id), [CONV]);
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM kv WHERE k GLOB 'agy-adopt:*'").get()!.n, 26, "the expired rows are swept");
 });

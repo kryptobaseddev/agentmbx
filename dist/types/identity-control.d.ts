@@ -49,7 +49,9 @@ export type AgyAdoption = {
     expires_at: number;
 };
 export declare const agyAdoptionKey: (sessionId: string) => string;
-export declare function pendingAgyAdoptions(store: Store, controlKey: string): AgyAdoption[];
+/** This transport's requests. Expired or malformed rows of any transport (a dead transport never reads its own) are swept first,
+ *  and the limit applies after the transport filter, so leftovers can never hide a live request. */
+export declare function pendingAgyAdoptions(store: Store, controlKey: string, now?: number): AgyAdoption[];
 export declare const requestAgyAdoption: (store: Store, a: AgyAdoption) => void;
 export declare function listIdentityControls(store: Store): IdentityControlDescriptor[];
 export declare function identityControlAliases(store: Store, controlKey: string): IdentityControlDescriptor[];
