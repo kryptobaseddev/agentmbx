@@ -1,0 +1,164 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { MbxNode } from "../src/node.ts";
+import { IdentityLeases } from "../src/identity-leases.ts";
+import { canonical, signData } from "../src/crypto.ts";
+import { unlockOwnerKey } from "../src/owner.ts";
+import { makeLead, storeLead } from "../src/lead-record.ts";
+import { projectBacklog } from "../src/project-backlog.ts";
+import { surfacedKey } from "../src/stranded.ts";
+import { noteProject } from "../src/registry.ts";
+import { bindWakeLease } from "./helpers/wake-lease.ts";
+
+const bin = join(import.meta.dirname, "../bin/agentmbx.js");
+function fixture(t: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-backlog-")));
+  const project = (name: string, key: string) => {
+    const dir = join(root, name);
+    mkdirSync(join(dir, ".cleo"), { recursive: true });
+    writeFileSync(join(dir, ".cleo/project-id"), key + "\n");
+    return dir;
+  };
+  const a = project("alpha-app", "alpha-id"), b = project("beta-app", "beta-id");
+  const n = new MbxNode(join(root, "home"), { host: "alpha" });
+  t.after(() => { n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  for (const agent of ["reader", "sender", "shared", "cli-user", "mcp-user"]) n.registerAgent(agent);
+  noteProject(n.store, "reader", a, true);
+  noteProject(n.store, "shared", a, true);
+  noteProject(n.store, "shared", b, true);
+  const env = { PATH: process.env.PATH!, MBX_HOME: n.home, HOME: root, MBX_NO_DESKTOP: "1", AGENTMBX_DEV: process.env.AGENTMBX_DEV ?? "1" };
+  const send = (to: string[], project?: string) => n.send({ from: "sender", to, project, kind: "message", subject: "private-test-subject", body: "secret" }).envelope.id;
+  return { a, b, n, env, send };
+}
+
+test("T982: count originals by scope, urgency and recipient, excluding settled and copied mail", t => {
+  const { a, b, n, send } = fixture(t);
+  const backlog = () => projectBacklog(n, "reader", a);
+  send(["reader"], a);
+  assert.equal(n.store.archive("reader", "2099-01-01T00:00:00.000Z").count, 1);
+  n.ack(send(["reader"], a), "reader");
+  const ask = (reply_by?: string) => n.send({ from: "sender", to: ["reader"], subject: "question", body: "x",
+    kind: "request", needs_reply: true, project: a, metadata: reply_by ? { reply_by } : undefined }).envelope;
+  ask("2000-01-01T00:00:00.000Z");
+  const answered = ask();
+  n.send({ from: "reader", to: ["sender"], kind: "reply", body: "done", subject: "answer", reply_to: answered.id, thread: answered.thread });
+  assert.equal(backlog().deliveries, 0);
+  const original = send(["reader"], a);
+  n.store.addDelivery(original, "shared", "delivered", { source: "forwarded" });
+  n.store.addDelivery(original, "sender", "delivered", { source: "owner-transferred" });
+  send(["shared"]);
+  send(["reader"], b);
+  send(["reader", "shared"], a);
+  n.send({ from: "sender", to: ["reader"], kind: "alert", project: b, project_key: "alpha-id", subject: "same project on another host", body: "x" });
+  const question = ask();
+  n.setDelivery(question.id, "reader", "read");
+  assert.deepEqual(backlog(), { project: a, deliveries: 5, messages: 4, urgent: 2, unknownScope: 1, digestCovered: null });
+  assert.deepEqual(projectBacklog(n, "reader", b), { project: b, deliveries: 1, messages: 1, urgent: 0, unknownScope: 1, digestCovered: null });
+});
+
+test("T982: a recorded alias belongs to the same project, but a conflicting key wins", t => {
+  const { a, n, send } = fixture(t);
+  const alias = join(a, "..", "linked-worktree");
+  symlinkSync(a, alias, "junction");
+  noteProject(n.store, "reader", alias, true);
+  send(["reader"], alias);
+  send(["reader"]);
+  n.send({ from: "sender", to: ["reader"], project: alias, project_key: "beta-id",
+    kind: "alert", subject: "different project", body: "x" });
+  assert.deepEqual(projectBacklog(n, "reader", a),
+    { project: a, deliveries: 2, messages: 2, urgent: 0, unknownScope: 0, digestCovered: null });
+});
+
+test("T982: only a held lead sees pending digest coverage, never the office messages themselves", t => {
+  const { a, n, send } = fixture(t);
+  const holder = bindWakeLease(n, { agent: "cli-user", cli: "claude", session_id: "digest", pid: process.pid, cwd: a });
+  const owner = unlockOwnerKey(n.home, "test-only-passphrase");
+  const record = makeLead({ project: a, agent: "cli-user", host: n.host, ownerPub: owner.publicKey });
+  storeLead(n, record, signData(owner.privateKey, canonical(record)));
+  const newest = send(["reader"], a);
+  const digest = send(["alpha-app"], a);
+  n.store.set(surfacedKey("reader"), JSON.stringify({ newest, digest, at: Date.now() }));
+  const leases = new IdentityLeases(n.store);
+  const head = () => leases.withHeldRead("cli-user", holder.token, () => projectBacklog(n, "cli-user", a));
+  assert.equal(projectBacklog(n, "cli-user", a).digestCovered, null);
+  assert.equal(projectBacklog(n, "reader", a).digestCovered, null);
+  assert.deepEqual(head(), { project: a, deliveries: 1, messages: 1, urgent: 0, unknownScope: 0, digestCovered: 1 });
+  send(["reader"], a);
+  assert.equal(head().digestCovered, 1);
+  const slot = n.store.db.prepare("SELECT slot FROM project_mailboxes WHERE key=?").get("alpha-id")!.slot as string;
+  n.store.setDelivery(digest, slot, "acked");
+  assert.equal(head().digestCovered, 0);
+  n.store.set(surfacedKey("reader"), "bad saved digest");
+  assert.equal(head().digestCovered, 0);
+  send(["reader", "alpha-app"], a);
+  assert.equal(projectBacklog(n, "shared", a).deliveries, 2, "office recipients are private even when also addressed to a member");
+});
+
+test("T982: CLI and MCP return the same read-only counts and refuse other projects", async t => {
+  const { a, b, n, env, send } = fixture(t);
+  const msg = send(["reader", "shared"], a);
+  send(["shared"], b);
+  const cli = (...args: string[]) => spawnSync(process.execPath, [bin, "inbox", "--as", "cli-user", "--cli", "claude", "--session", "backlog-session", "--backlog", "--json", ...args], { cwd: a, env, encoding: "utf8" });
+  bindWakeLease(n, { agent: "cli-user", cli: "claude", session_id: "backlog-session", pid: process.pid, cwd: a });
+  const client = new Client({ name: "backlog", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], cwd: a, env: { ...env, MBX_AGENT: "mcp-user", MBX_CLI: "claude" } }));
+  try {
+    await client.callTool({ name: "mbx_whoami", arguments: {} });
+    const state = () => ["SELECT msg_id,agent,state,updated_at FROM deliveries", "SELECT name,token,released_at FROM identity_leases", "SELECT * FROM policies", "SELECT * FROM session_exposures"].map(sql => n.store.db.prepare(sql).all());
+    const before = state();
+    const res = cli();
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const call = (project: string) => client.callTool({ name: "mbx_project", arguments: { view: "backlog", project } });
+    const ok = await call(a);
+    assert.equal(ok.isError, undefined);
+    assert.deepEqual(ok.structuredContent, JSON.parse(res.stdout));
+    assert.equal(ok.structuredContent!.deliveries, 2);
+    assert.equal(ok.structuredContent!.messages, 1);
+    assert.equal(ok.structuredContent!.digestCovered, null);
+    assert(!JSON.stringify(ok).includes(msg));
+    assert.doesNotMatch(JSON.stringify(ok), /private-test-subject|secret|sender@alpha/);
+    assert.equal((await call(b)).isError, true);
+    for (const page of [{ limit: 1 }, { cursor: "old-cursor" }]) {
+      assert.equal((await client.callTool({ name: "mbx_project", arguments: { view: "backlog", ...page } })).isError, true);
+    }
+    assert.notEqual(cli("--project", b).status, 0);
+    assert.notEqual(cli("--limit", "1").status, 0);
+    assert.notEqual(cli("--office").status, 0);
+    assert.deepEqual(state(), before);
+  } finally { await client.close(); }
+});
+
+test("T983: reopening repairs the pending index and the actual aggregate seeks by state", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-backlog-index-"));
+  const old = new MbxNode(home, { host: "alpha" });
+  const version = old.store.schemaVersion();
+  old.close();
+  const previous = new DatabaseSync(join(home, "mbx.db"));
+  previous.exec("DROP INDEX deliveries_pending");
+  previous.close();
+  const n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true }); });
+  assert.equal(n.store.schemaVersion(), version);
+  const db = n.store.db, prepare = db.prepare.bind(db);
+  const plans: string[] = [];
+  t.mock.method(db, "prepare", (sql: string) => {
+    if (sql.includes("WITH pending AS")) {
+      const params = Object.fromEntries([...sql.matchAll(/\$\w+/g)].map(([key]) => [key, null]));
+      plans.push(...prepare("EXPLAIN QUERY PLAN " + sql).all(params).map(r => String(r.detail)));
+    }
+    return prepare(sql);
+  });
+  const before = prepare("SELECT total_changes() n").get()!.n;
+  assert.equal(projectBacklog(n, "reader", home).deliveries, 0);
+  assert.equal(prepare("SELECT total_changes() n").get()!.n, before);
+  assert.ok(plans.some(p => p.includes("SEARCH d USING COVERING INDEX deliveries_pending")));
+  assert.deepEqual(plans.filter(p => p.startsWith("SCAN ") && p !== "SCAN work"), []);
+  assert.ok(plans.every(p => !p.includes("audit")));
+});

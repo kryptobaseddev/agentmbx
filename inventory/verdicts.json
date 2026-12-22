@@ -280,13 +280,14 @@
   "cli:inbox": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:921-931 (leased) and cli.ts:903-909 (--owner-grant, ownerGrantInbox); CLI fallback for mbx_inbox.",
+   "reason": "Leased agent inbox, office, owner-grant and project backlog views. Mirrors MCP inbox and project counts for CLI providers.",
    "tests": [
     "cli-ergonomics.test.ts",
     "cli-lease.test.ts",
     "handoff.test.ts",
     "orca-same-name-binding.test.ts",
-    "owner-inbox-read.test.ts"
+    "owner-inbox-read.test.ts",
+    "project-backlog.test.ts"
    ]
   },
   "cli:init": {
@@ -1489,8 +1490,9 @@
   "mcp-tool:mbx_project": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Project ledger with lead-only bodies (ledgerPage, src/mcp.ts:2090); no other tool gives the project-wide traffic view.",
+   "reason": "Project ledger, lead context and office, plus read-only backlog totals for agents resuming without a history walk.",
    "tests": [
+    "project-backlog.test.ts",
     "project-ledger.test.ts",
     "project-mailbox-mcp.test.ts",
     "provenance-send-context.test.ts"
@@ -1817,6 +1819,7 @@
     "login.test.ts",
     "owner.test.ts",
     "pair-cli.test.ts",
+    "project-backlog.test.ts",
     "project-mailbox.test.ts",
     "prompt-hook.test.ts",
     "setup.test.ts",
@@ -2698,6 +2701,7 @@
     "lead-liveness.test.ts",
     "lean-notices.test.ts",
     "opencode-reconnect.test.ts",
+    "project-backlog.test.ts",
     "project-names.test.ts",
     "same-session-takeover.test.ts",
     "send-urgent.test.ts",
@@ -3272,6 +3276,14 @@
     "write-lock-proc-reads.test.ts"
    ]
   },
+  "module:src/project-backlog.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Single read-only count of outstanding project deliveries for CLI inbox --backlog and MCP mbx_project. Identifies ambiguous scope without disclosing messages or walking ledger history.",
+   "tests": [
+    "project-backlog.test.ts"
+   ]
+  },
   "module:src/project-directory.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3785,9 +3797,11 @@
     "identity-lease-process-races.test.ts",
     "identity-leases.test.ts",
     "mcp-startup-fastpath.test.ts",
+    "pair-cli.test.ts",
     "policy-caps.test.ts",
     "policy.test.ts",
     "private-files.test.ts",
+    "project-backlog.test.ts",
     "project-mailbox.test.ts",
     "prompt-hook.test.ts",
     "prune-lock-time.test.ts",
@@ -3797,8 +3811,7 @@
     "store-delivery.test.ts",
     "store-version.test.ts",
     "task-address.test.ts",
-    "version-json.test.ts",
-    "pair-cli.test.ts"
+    "version-json.test.ts"
    ]
   },
   "module:src/stranded.ts": {

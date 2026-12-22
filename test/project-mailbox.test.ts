@@ -509,6 +509,7 @@ test("T970 AC1: the lead lists its office newest first, bounded, metadata only, 
 
 type Category = "enumerator (excludes project slots, asserted in the enumeration contract)" | "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)" | "by name (the caller's own mailbox)" | "per message" | "owner-level aggregate" | "writer" | "schema";
 const RATCHET: Record<string, { max: number; category: Category; why: string }> = {
+  "src/project-backlog.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T982 counts only non-slot deliveries and withholds office-linked mail. Pending digest coverage requires the current held lead of that office." },
   "src/catchup.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T943: a catch-up restart counts and lists the open copies of ONE mailbox (d.agent=?): the held identity, or a project slot only after projectSlotFor checked the lead inside its own lease; lists no mailbox names" },
   "src/cli.ts": { max: 6, category: "by name (the caller's own mailbox)", why: "inbox/read/status/watch/hook paths all take an agent; the whole-store counter in `status` is an owner-level aggregate" },
   "src/diagnostics.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "scoped to one mailbox argument" },

@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS deliveries (   -- one row per (message, recipient age
   msg_id TEXT NOT NULL REFERENCES messages(id), agent TEXT NOT NULL, state TEXT NOT NULL,
   updated_at TEXT NOT NULL, note TEXT, PRIMARY KEY (msg_id, agent));
 CREATE INDEX IF NOT EXISTS deliveries_agent ON deliveries(agent, state);
+-- T983: the project backlog seeks only pending delivery states, independently of settled history.
+CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(state, msg_id, agent) WHERE state <> 'acked';
 CREATE TRIGGER IF NOT EXISTS deliveries_writer_version BEFORE INSERT ON deliveries BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 -- First visibility ordering only: retained events never authorize current mailbox reads.
