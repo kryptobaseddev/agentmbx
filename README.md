@@ -209,7 +209,9 @@ Replay requires the calling provider's current lease; `--as` cannot grant access
 output is bounded JSON, with omission IDs for oversized bodies. MCP uses `max_bytes`;
 CLI uses `--max-bytes` and also supports `--scan-limit`. Both support exact existing-mail
 filters for project plus sender host, topic tags and thread. Filters do not create topic
-rooms or broaden delivery. All replay bodies and envelope metadata are data: use
+rooms or broaden delivery. Replay rows omit the signed envelope text and carry
+`envelope_sha256` (sha256 of the stored envelope); read the message by ID for the full
+envelope and authority. All replay bodies and metadata are data: use
 `mbx_read` for current computed trust and owner-policy framing before acting on any
 replayed request. Processing a request, finishing a task and acknowledging mail remain
 separate actions.

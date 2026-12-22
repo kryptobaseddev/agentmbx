@@ -108,7 +108,8 @@ export function replayQuery(store, mailbox, options, visible, projectHost, proje
                 frame.position = seq;
                 continue;
             }
-            const item = project(message);
+            const { envelope, ...rest } = project(message);
+            const item = { ...rest, envelope_sha256: createHash("sha256").update(envelope, "utf8").digest("hex") };
             messages.push(item);
             if (budgetBytes() > maxBytes) {
                 messages.pop();

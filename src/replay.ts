@@ -6,7 +6,9 @@ export interface ReplayOptions {
   cursor?: string; limit?: number; maxBytes?: number; scanLimit?: number;
   project?: string; project_host?: string; topic?: string; thread?: string;
 }
-export type ReplayItem = MessageRow | { id: string; content_omitted: true; reason: "REPLAY_ITEM_TOO_LARGE" };
+/** T962: a replay row carries no envelope text (its body would appear twice); envelope_sha256 names the stored envelope, read by id returns it. */
+export type ReplayRow = Omit<MessageRow, "envelope"> & { envelope_sha256: string };
+export type ReplayItem = ReplayRow | { id: string; content_omitted: true; reason: "REPLAY_ITEM_TOO_LARGE" };
 /** `history_pruned` (present only when nonzero): retention-pruned positions this page passed over (T031). */
 export interface ReplayPage { messages: ReplayItem[]; next_cursor: string; has_more: boolean; history_pruned?: number }
 interface Frame { v: 1; epoch: string; mailbox: string; filter: string; position: number; end: number }
@@ -107,7 +109,8 @@ export function replayQuery(store: Store, mailbox: string, options: ReplayOption
         && (options.project === undefined || e.meta?.project === options.project)
         && (options.topic === undefined || e.meta?.tags?.includes(options.topic) === true);
       if (!matches) { frame.position = seq; continue; }
-      const item = project(message);
+      const { envelope, ...rest } = project(message);
+      const item: ReplayRow = { ...rest, envelope_sha256: createHash("sha256").update(envelope, "utf8").digest("hex") };
       messages.push(item);
       if (budgetBytes() > maxBytes) {
         messages.pop();
