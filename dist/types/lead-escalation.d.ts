@@ -28,7 +28,8 @@ export interface Episode {
     urgent_coalesced?: number;
 }
 export interface OfficeBacklog {
-    /** Unacked original copies in the office (read or not): delivered directly, or of unknown source (never inferred). */
+    /** Unacked original requests in the office (read or not): direct, routed (sent to an alias or old name: still the only live
+     *  copy) or of unknown source (never inferred). */
     pending: number;
     /** Original copies nobody has opened (queued, delivered, notified). */
     unread: number;
@@ -36,14 +37,14 @@ export interface OfficeBacklog {
     alerts: number;
     oldest_unread_at: string | null;
     oldest_pending_at: string | null;
-    /** T970: routed, forwarded and owner-transferred copies, counted apart: they never open or age a backlog episode. */
+    /** T970: forwarded and owner-transferred copies (imported backlog), counted apart: they never open or age a backlog episode. */
     copies: {
         pending: number;
         unread: number;
     };
 }
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T970: only original requests count toward the backlog and its escalation; routed or forwarded copies are counted apart. */
+ *  T970: only original requests count toward the backlog and its escalation; forwarded copies are counted apart. */
 export declare function officeBacklog(node: MbxNode, slot: string): OfficeBacklog;
 export declare const readEpisode: (node: MbxNode, key: string) => Episode | null;
 /** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
@@ -54,7 +55,7 @@ export declare function takeBudget(node: MbxNode, key: string, channel: string, 
  * budget decides. The caller still writes its exactly-once marker for every copy.
  */
 export declare function coalesceUrgentNotice(node: MbxNode, key: string, now?: number): boolean;
-/** T970: routed/forwarded copies, named apart from the original requests ("" when there are none). */
+/** T970: forwarded copies, named apart from the original requests ("" when there are none). */
 export declare const copiesNote: (b: OfficeBacklog) => string;
 export interface EscalationOutcome {
     key: string;

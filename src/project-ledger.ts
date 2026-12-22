@@ -11,7 +11,7 @@ import { resolveProject } from "./project-key.ts";
 import { SLOT_GLOB } from "./project-slot.ts";
 import { projectIdentities, registeredIdentity } from "./registry.ts";
 import { projectLabel, projectMailboxByKey } from "./project-mailbox.ts";
-import { isCopySource, type MessageRow, type Store } from "./store.ts";
+import { isImportedSource, type MessageRow, type Store } from "./store.ts";
 
 export {
   LEAD_DEFAULT_TTL_MS, LEAD_MAX_TTL_MS, leadSummary, makeLead, makeLeadRevocation,
@@ -74,8 +74,8 @@ export interface OfficeView { project: string; office: string; messages: OfficeI
 
 /**
  * The unacked mail of `project`'s office, newest first, metadata only: no subject, no body. Read-only: nothing is marked read
- * or acked. Only the project's lead, inside its own held lease (readableSlots), may list it. `copy` marks a routed, forwarded or
- * owner-transferred copy; a direct copy, or one of unknown source, is an original. Bounded: the inbox page (messages_page) and LIMIT.
+ * or acked. Only the project's lead, inside its own held lease (readableSlots), may list it. `copy` marks a forwarded or
+ * owner-transferred copy; a direct or routed (sent to an alias) copy, or one of unknown source, is an original. Bounded: the inbox page (messages_page) and LIMIT.
  */
 export function officeView(node: MbxNode, caller: string, project: string, limit = 20): OfficeView {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("USAGE_ERROR", "limit must be between 1 and 100");
@@ -83,7 +83,7 @@ export function officeView(node: MbxNode, caller: string, project: string, limit
   if (!box || !node.readableSlots(caller).includes(box.slot)) fail("NOT_LEAD", `only the lead of ${project}, in its own session, can list its office`);
   const messages = node.inbox(box!.slot, { newest: true, limit }).map((m): OfficeItem => {
     const source = m.source ?? "unknown";
-    return { id: m.id, from: m.from_addr, kind: m.kind, ts: m.ts, needs_reply: (JSON.parse(m.envelope) as Envelope).needs_reply === true, source, copy: isCopySource(source) };
+    return { id: m.id, from: m.from_addr, kind: m.kind, ts: m.ts, needs_reply: (JSON.parse(m.envelope) as Envelope).needs_reply === true, source, copy: isImportedSource(source) };
   });
   return { project, office: projectLabel(box!), messages };
 }

@@ -542,7 +542,7 @@ test("T892: an idle lead with office mail unread past the reassign rung is a dut
   assert.ok(notes.some((x) => /lead is idle/.test(x)), "the desktop is told");
 });
 
-test("T970 AC2: BACKLOG and the lead escalation count original requests apart from routed/forwarded copies, and escalate on originals only", (t) => {
+test("T970 AC2: BACKLOG and the lead escalation count original requests apart from forwarded copies, and escalate on originals only", (t) => {
   const w = world(t);
   w.mode("balanced");
   w.member("boss", w.T0);
@@ -550,25 +550,41 @@ test("T970 AC2: BACKLOG and the lead escalation count original requests apart fr
   const at = w.T0 + 900 * S;
   w.beat("boss", at); w.set(at);
   const old = (id: string) => w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 - 86_400 * S).toISOString(), id);
-  // A stale routed copy and a stale forwarded copy, unread for a day: counted apart, never a backlog.
-  const routed = w.mail(w.office).envelope.id, fwd = w.mail(w.office, { needs_reply: true }).envelope.id;
-  w.n.store.setDeliverySource(routed, w.office, "routed", "oldname");
+  // A stale forwarded copy and a stale owner-transferred copy, unread for a day: counted apart, never a backlog.
+  const owned = w.mail(w.office).envelope.id, fwd = w.mail(w.office, { needs_reply: true }).envelope.id;
+  w.n.store.setDeliverySource(owned, w.office, "owner-transferred", "retired");
   w.n.store.setDeliverySource(fwd, w.office, "forwarded", "prior");
-  old(routed); old(fwd);
+  old(owned); old(fwd);
   const quiet = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.equal(quiet.signal, "ok", quiet.summary);
   assert.deepEqual([quiet.backlog?.pending, quiet.backlog?.copies], [0, { pending: 2, unread: 2 }]);
-  assert.match(quiet.summary, /2 routed\/forwarded copies apart \(2 unread\)/);
+  assert.match(quiet.summary, /2 forwarded copies apart \(2 unread\)/);
   assert.deepEqual(w.fired(at), [], "copies alone never escalate");
   // One original request, unread past the notice rung: BACKLOG, with both counts.
   const orig = w.mail(w.office, { kind: "request", needs_reply: true }).envelope.id;
   w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 + 100 * S).toISOString(), orig);
   const late = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.deepEqual([late.signal, late.backlog?.pending, late.backlog?.needs_reply, late.backlog?.copies.pending], ["backlog", 1, 1, 2]);
-  assert.match(late.summary, /^BACKLOG: .*\(1 original request\(s\) unread, 1 pending; 2 routed\/forwarded copies apart \(2 unread\)\)$/);
+  assert.match(late.summary, /^BACKLOG: .*\(1 original request\(s\) unread, 1 pending; 2 forwarded copies apart \(2 unread\)\)$/);
   // doctor (real process evidence, so this fixture's lead reads stale there) names the two counts apart too.
   const check = projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!;
-  assert.match(check.label, /1 office message\(s\) waiting since .*; 2 routed\/forwarded copies apart \(2 unread\)$/);
+  assert.match(check.label, /1 office message\(s\) waiting since .*; 2 forwarded copies apart \(2 unread\)$/);
   assert.deepEqual(w.fired(at), ["notice"]);
-  assert.match(w.fromMbx("boss")[0]!.body, /1 unacked original request\(s\) \(1 unread, 1 needs_reply, 0 alert\).*; 2 routed\/forwarded copies apart \(2 unread\)/);
+  assert.match(w.fromMbx("boss")[0]!.body, /1 unacked original request\(s\) \(1 unread, 1 needs_reply, 0 alert\).*; 2 forwarded copies apart \(2 unread\)/);
+});
+
+test("T970 AC2: a request sent to an old alias (migrated basename or pruned persona) that lands routed in the office is an original: BACKLOG fires and it escalates", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const at = w.T0 + 900 * S;
+  w.beat("boss", at); w.set(at);
+  w.n.store.set("alias:old-persona", w.office); // what a basename migration or a prune leaves behind
+  const sent = w.mail("old-persona", { kind: "request", needs_reply: true }).envelope.id;
+  assert.deepEqual(w.n.store.deliverySource(sent, w.office), { source: "routed", origin: "old-persona" }, "its only live copy is the routed office copy");
+  w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 + 100 * S).toISOString(), sent);
+  const sig = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
+  assert.deepEqual([sig.signal, sig.backlog?.pending, sig.backlog?.needs_reply, sig.backlog?.copies.pending], ["backlog", 1, 1, 0]);
+  assert.deepEqual(w.fired(at), ["notice"], "addressing an old alias never suppresses escalation");
 });

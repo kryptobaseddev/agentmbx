@@ -10,7 +10,7 @@
 // recovery closes it, and a new head or holder starts a new one (no inherited timer). Budgets cap flapping: at most one notice per
 // 15 minutes and three per day per project and channel. Detection reads metadata only (counts, kinds, times, needs_reply), never a body.
 import { createHash } from "node:crypto";
-import { ARCHIVED_DELIVERY_SQL, COPY_SOURCES_SQL } from "./store.js";
+import { ARCHIVED_DELIVERY_SQL } from "./store.js";
 import { escalationLadder, leadState, LEAD_STALE_MS } from "./lead-seat.js";
 import { passProbe, successionCandidates } from "./lead-succession.js";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.js";
@@ -29,7 +29,7 @@ const iso = (ms) => new Date(ms).toISOString();
 const episodeKey = (key) => `lead-episode:${key}`;
 const RUNG_FIELD = { notice: "notice_s", reassign: "reassign_s", owner: "owner_s" };
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T970: only original requests count toward the backlog and its escalation; routed or forwarded copies are counted apart. */
+ *  T970: only original requests count toward the backlog and its escalation; forwarded copies are counted apart. */
 export function officeBacklog(node, slot) {
     const r = node.store.db.prepare(`SELECT COALESCE(SUM(NOT x.copy),0) pending,
       COALESCE(SUM(NOT x.copy AND x.unread),0) unread,
@@ -38,7 +38,7 @@ export function officeBacklog(node, slot) {
       MIN(CASE WHEN NOT x.copy AND x.unread THEN m.received_at END) oldest_unread_at,
       MIN(CASE WHEN NOT x.copy THEN m.received_at END) oldest_pending_at,
       COALESCE(SUM(x.copy),0) copies, COALESCE(SUM(x.copy AND x.unread),0) copies_unread
-    FROM (SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread, COALESCE(ds.source IN (${COPY_SOURCES_SQL}),0) copy
+    FROM (SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread, COALESCE(ds.source IN ('forwarded','owner-transferred'),0) copy
       FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
       WHERE d.agent=? AND d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}) x JOIN messages m ON m.id=x.msg_id`).get(slot);
     return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts),
@@ -126,8 +126,8 @@ function headline(s, ep, now) {
         return `the lead claim of ${who} was revoked; the project has no lead`;
     return `the project has no lead and office mail waits since ${since}`;
 }
-/** T970: routed/forwarded copies, named apart from the original requests ("" when there are none). */
-export const copiesNote = (b) => b.copies.pending ? `; ${b.copies.pending} routed/forwarded copies apart (${b.copies.unread} unread)` : "";
+/** T970: forwarded copies, named apart from the original requests ("" when there are none). */
+export const copiesNote = (b) => b.copies.pending ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread)` : "";
 const backlogLine = (b) => b
     ? `office backlog: ${b.pending} unacked original request(s) (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}${copiesNote(b)}`
     : "no office mailbox";

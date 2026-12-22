@@ -50,8 +50,8 @@ export interface OfficeView {
 }
 /**
  * The unacked mail of `project`'s office, newest first, metadata only: no subject, no body. Read-only: nothing is marked read
- * or acked. Only the project's lead, inside its own held lease (readableSlots), may list it. `copy` marks a routed, forwarded or
- * owner-transferred copy; a direct copy, or one of unknown source, is an original. Bounded: the inbox page (messages_page) and LIMIT.
+ * or acked. Only the project's lead, inside its own held lease (readableSlots), may list it. `copy` marks a forwarded or
+ * owner-transferred copy; a direct or routed (sent to an alias) copy, or one of unknown source, is an original. Bounded: the inbox page (messages_page) and LIMIT.
  */
 export declare function officeView(node: MbxNode, caller: string, project: string, limit?: number): OfficeView;
 /** One office line: id, time, sender, kind, needs-reply, and the copy's source when it is not an original. */
