@@ -370,10 +370,10 @@ export function deliverOwnerDigest(node: MbxNode, now = Date.now()): string | nu
   return body;
 }
 
-export type LeadSignalName = "ok" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
+export type LeadSignalName = "ok" | "unverified" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
 export interface ProjectLeadSignal {
   project: string; key: string; signal: LeadSignalName; level: "ok" | "info" | "warn";
-  /** One line an owner understands at a glance: NO LEAD, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
+  /** One line an owner understands at a glance: NO LEAD, LEAD UNVERIFIED, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
   summary: string;
   backlog: OfficeBacklog | null;
   episode: { id: string; reason: EpisodeReason; since: string; rungs: Rung[] } | null;
@@ -398,6 +398,9 @@ export function projectLeadSignal(node: MbxNode, project: string, now = new Date
     return late ? { ...base, signal: "backlog", level: "warn", summary: `BACKLOG: the lead ${who} is live, but office mail has been unread since ${since} (${backlog!.unread} original request(s) unread, ${backlog!.pending} pending${copiesNote(backlog!)})` }
       : { ...base, signal: "ok", level: "ok", summary: `OK: ${who} leads${waiting}` };
   }
+  const u = s.state === "stale" ? s.liveness?.unverified : undefined;
+  // T976: a fresh heartbeat is never LEAD STALE; the transient, unverified state says so, with when it was last confirmed.
+  if (u) return { ...base, signal: "unverified", level: "info", summary: `LEAD UNVERIFIED (${u.reason}): ${who} heartbeated ${s.liveness!.heartbeat_age_s} s ago, last confirmed ${u.last_confirmed}; not stale (stale at ${LEAD_STALE_MS / 1000} s), but ${s.reason}${waiting}` };
   if (s.state === "stale") {
     const beat = s.liveness?.heartbeat_at, age = s.liveness?.heartbeat_age_s;
     return { ...base, signal: "stale", level: "warn", summary: `LEAD STALE: ${who || "the head"} (${s.evidence}${beat ? `, last heartbeat ${beat}${age !== null && age !== undefined ? `, ${age} s ago` : ""}` : ""}; stale at ${LEAD_STALE_MS / 1000} s)${waiting}` };

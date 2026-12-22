@@ -33,7 +33,7 @@ import { stopDecision, freshStopMail } from "./stop-hook.js";
 import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { dueLeadReminders, leadHistory } from "./lead-record.js";
-import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
+import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
@@ -2032,7 +2032,7 @@ async function lead(node, pos, str, o) {
     const csv = (x) => x?.split(",").map((p) => p.trim()).filter(Boolean);
     const dir = str("project") ?? (Array.isArray(o.project) ? o.project[0] : undefined); // --project is a multiple option
     const project = dir ? (projectOf(resolve(dir)) ?? die(`${dir} is the home folder or /, not a project`)) : undefined;
-    const stateLine = (s) => `${s.state}${s.evidence ? ` [${s.evidence}]` : ""}${s.reason ? ` (${s.reason})` : ""} at epoch ${s.epoch}${s.head ? `, head ${s.head.agent}@${s.head.host} (${s.head.authority === "mode" ? "appointed under the mode" : "owner-signed"}, id ${s.head.id})` : ""}${s.liveness ? `; liveness ${s.liveness.state}${s.liveness.heartbeat_age_s !== null ? `, heartbeat ${s.liveness.heartbeat_age_s} s ago` : ""} (stale at ${s.liveness.stale_after_s} s, home ${s.liveness.home})${s.state === "live" ? `: ${s.liveness.reason}` : ""}` : ""}; mode ${s.mode.mode} (${s.mode.source}${s.mode.authorized ? `, generation ${s.mode.gen}` : ", not signed: nothing is automatic"})`;
+    const stateLine = (s) => `${leadSeatLabel(s)}${s.liveness?.unverified ? ` (${s.liveness.unverified.reason}, last confirmed ${s.liveness.unverified.last_confirmed})` : ""}${s.evidence ? ` [${s.evidence}]` : ""}${s.reason ? ` (${s.reason})` : ""} at epoch ${s.epoch}${s.head ? `, head ${s.head.agent}@${s.head.host} (${s.head.authority === "mode" ? "appointed under the mode" : "owner-signed"}, id ${s.head.id})` : ""}${s.liveness ? `; liveness ${s.liveness.state}${s.liveness.heartbeat_age_s !== null ? `, heartbeat ${s.liveness.heartbeat_age_s} s ago` : ""} (stale at ${s.liveness.stale_after_s} s, home ${s.liveness.home})${s.state === "live" ? `: ${s.liveness.reason}` : ""}` : ""}; mode ${s.mode.mode} (${s.mode.source}${s.mode.authorized ? `, generation ${s.mode.gen}` : ", not signed: nothing is automatic"})`;
     if (sub === "state") {
         // T592: the queryable lead state (ADR-100 2.5): live, stale, expired, revoked or none, with the seat epoch and the effective mode.
         const s = leadState(node, project ?? projectOf(process.cwd()) ?? die("lead state needs --project <dir> (or run it inside a project)"));

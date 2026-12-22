@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { activityKey } from "../src/identity-availability.ts";
-import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
+import { IdentityLeases, inspectLeaseProcess, type ProcessEvidence } from "../src/identity-leases.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { GLOBAL_SCOPE, LEAD_ESCALATION_DEFAULT, effectiveMode, escalationLadder, makeLeadMode, modeGeneration, storeLeadMode, type EscalationLadder, type LeadMode } from "../src/lead-seat.ts";
 import { LEAD_REPLACE_STALE_MS, runLeadSuccession } from "../src/lead-succession.ts";
@@ -166,6 +166,8 @@ test("T596 AC1: offline and unknown sends queue durably with an immediate notice
   const w2 = world(t);
   w2.mode("balanced");
   w2.staleHead("old-lead", "mcp-old-lead");
+  // T976: the receipt reads real process evidence, and a dead pid is now reported dead even on an mcp- lease; hold it by this live process.
+  w2.n.store.db.prepare("UPDATE identity_leases SET holder_pid=?, holder_start=? WHERE name='old-lead'").run(process.pid, inspectLeaseProcess(process.pid).start);
   const s2 = w2.mail(w2.office);
   const rc2 = recipientReceipts(w2.n, s2.envelope.id, s2.targets, w2.T0 + 900 * S).find((x) => x.address === `${w2.office}@alpha`)!;
   assert.match(rc2.detail, /the availability of the lead old-lead@alpha is unknown/);

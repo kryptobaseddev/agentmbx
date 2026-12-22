@@ -103,13 +103,13 @@ export declare function runLeadEscalation(node: MbxNode, o?: {
  * key, so a crash or a failed send neither loses nor repeats a digest.
  */
 export declare function deliverOwnerDigest(node: MbxNode, now?: number): string | null;
-export type LeadSignalName = "ok" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
+export type LeadSignalName = "ok" | "unverified" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
 export interface ProjectLeadSignal {
     project: string;
     key: string;
     signal: LeadSignalName;
     level: "ok" | "info" | "warn";
-    /** One line an owner understands at a glance: NO LEAD, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
+    /** One line an owner understands at a glance: NO LEAD, LEAD UNVERIFIED, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
     summary: string;
     backlog: OfficeBacklog | null;
     episode: {
