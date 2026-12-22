@@ -18,6 +18,9 @@ test("hidden prefix collisions neither disclose IDs nor hide a visible message",
   assert.throws(() => n.ack(prefix, "stranger"), { code: "NOT_FOUND" });
   assert.equal(n.read(prefix, "reader").id, own);
   assert.equal(n.read(prefix, "sender").id, own);
+  // T958: the id index bounds the search; the match stays LIKE's case-insensitive prefix, and a wildcard is still a wildcard.
+  assert.equal(n.read(own.toLowerCase(), "reader").id, own);
+  assert.equal(n.read(`${own.slice(0, 25)}_`, "reader").id, own);
   assert.equal(n.ack(prefix, "reader"), own);
   n.linkIdentity("shell", "primary");
   const shell = n.send({ from: "sender", to: ["shell"], subject: "linked", body: "linked" }).envelope.id;
@@ -54,4 +57,14 @@ test("MCP and scoped CLI thread/reply paths resolve only visible prefixes", asyn
   assert.equal(cli.status, 0, cli.stderr); assert.match(cli.stdout, /visible-body/); assert.doesNotMatch(cli.stdout, /secret/);
   const ack = spawnSync(process.execPath, [bin, "ack", "--thread", prefix, "--as", "reader"], { env, encoding: "utf8" });
   assert.equal(ack.status, 0, ack.stderr); assert.match(ack.stdout, new RegExp(own));
+});
+
+test("v2 import ids (lowercase v2-<raw>) still resolve by short prefix", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-prefix-v2-")), n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // The same envelope shape importV2 (src/cli.ts) stores.
+  const e = { v: 3, id: "v2-legacy-one", ts: new Date().toISOString(), from: "old@legacy", to: ["reader"], thread: "v2-legacy-one", reply_to: null,
+    kind: "message", subject: "legacy", body: "legacy", needs_reply: false, refs: [], meta: { mentions: [], directives: [], tags: [], task_refs: [] }, authority: null, enc: null } as never;
+  n.store.insertMessage(e, "legacy", "legacy", null); n.store.addDelivery("v2-legacy-one", "reader", "delivered", null);
+  for (const p of ["v", "V", "v2", "v2-", "v2-leg", "V2-LEG"]) assert.equal(n.read(p, "reader").id, "v2-legacy-one", p);
 });

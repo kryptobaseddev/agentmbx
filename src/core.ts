@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fitSubject, MAX_SUBJECT_INPUT, taskHintFields, type Envelope } from "./envelope.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
+import { stage } from "./rpc-stages.ts";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { withCliIdentity } from "./cli-identity.ts";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL, type SessionTaint } from "./session-taint.ts";
@@ -187,13 +188,16 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
     return dup?.code === "IDEMPOTENT_DUPLICATE" && dup.id ? dup.id : null;
   };
   let receiptToken: string | undefined, unverified = false;
+  stage("send: validate");
   const attempt = (): { duplicate: string } | { sent: ReturnType<MbxNode["send"]> } => {
     let entered = false;
     try {
       return { sent: withCliIdentity(node, { as: input.as, cli: input.cli, session: input.session }, (me, descriptor) => {
         entered = true;
+        stage("send: caller identity and lease checks");
         duplicateOf(me);
         const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
+        stage("send: idempotency key and taint");
         const sent = noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
           context: input.context, payload, sources }), taint);
         if (input.receiptToken) receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
@@ -247,6 +251,7 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
       ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) };
   }
   const r = outcome.sent;
+  stage("send: lease release");
   let recipients: RecipientReceipt[];
   try { recipients = busyRetry(() => recipientReceipts(node, r.envelope.id, r.targets)); }
   catch (error) {
@@ -254,7 +259,9 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
     throw Object.assign(new Error(`message ${r.envelope.id} was committed, but the store stayed locked while its delivery receipts were read; do not resend it`, { cause: error }),
       { code: "STORE_BUSY", id: r.envelope.id, outcome: "committed" });
   }
+  stage("send: delivery receipts");
   r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
+  stage("send: warnings");
   return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
     warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }

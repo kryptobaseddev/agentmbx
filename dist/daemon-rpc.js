@@ -22,6 +22,7 @@ import { listIdentityStatus } from "./identity-status.js";
 import { idempotencyKvKey } from "./node.js";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.js";
 import { projectOf } from "./registry.js";
+import { stage, stagesStart, stagesTake } from "./rpc-stages.js";
 import { busyTimeoutMs, isStoreBusy } from "./store.js";
 import { version } from "./version.js";
 export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "agents", "search.tasks"];
@@ -99,6 +100,11 @@ export const rpcSeams = { afterVerb: null };
 const WANTED_MAX = 16;
 /** Run one parsed request for the caller `pid` against `node`. Called on the RPC worker (or inline when no worker file ships). */
 export async function runRpcVerb(node, req, pid, deadlineAt, peer) {
+    stagesStart();
+    const r = await runPeerVerb(node, req, pid, deadlineAt, peer), stages = stagesTake();
+    return stages ? { ...r, stages } : r;
+}
+async function runPeerVerb(node, req, pid, deadlineAt, peer) {
     if (!pid)
         return runVerb(node, req, pid, deadlineAt);
     if (!peer?.start)
@@ -107,6 +113,7 @@ export async function runRpcVerb(node, req, pid, deadlineAt, peer) {
     // gets only the time left before the answer margin.
     const view = new ProcView(deadlineAt - RPC_ANSWER_MARGIN_MS);
     await view.prefetch([pid, ...peer.wanted]);
+    stage("worker: peer re-read (ps)");
     if (Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS)
         return failure(req.id, "E_DEADLINE", `the calling process could not be read within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms");
     const p = view.lookup(pid);
@@ -165,6 +172,7 @@ async function runVerb(node, req, pid, deadlineAt) {
             }
         });
         await rpcSeams.afterVerb?.(req);
+        stage("worker: answer");
         return { v: 1, id: req.id, ok: true, data };
     }
     catch (e) {
@@ -312,14 +320,25 @@ export function startRpcHost(node, peerPid, opts = {}) {
             clearTimeout(timer);
         }
     };
+    /** T958: this thread's stages around the worker's own; the worker round trip less the worker's stages is the hop. */
+    const withHopStages = (r) => {
+        stage("daemon: worker round trip");
+        const mine = stagesTake();
+        if (!mine)
+            return r;
+        const { "daemon: worker round trip": trip = 0, ...rest } = mine, inner = Object.values(r.stages ?? {}).reduce((x, y) => x + y, 0);
+        return { ...r, stages: { ...rest, ...r.stages, "daemon: worker hop": Math.max(0, trip - inner) } };
+    };
     const tooLate = (req) => answer(failure(req.id, "E_DEADLINE", `the calling process could not be verified within the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry with a longer deadline_ms"));
     const host = {
         /** One answer line for one MBXRPC1 line from `sock`. Never throws. Without `conn` the line is a connection of its own. */
         async answer(line, sock, conn = newConn()) {
             const at = Date.now();
             let req;
+            stagesStart();
             try {
                 req = parseRpcLine(line);
+                stage("daemon: parse");
             }
             catch (e) {
                 return answer(e.rpc ?? failure(null, "E_RPC_MALFORMED", String(e)));
@@ -339,6 +358,7 @@ export function startRpcHost(node, peerPid, opts = {}) {
                 }
                 const bound = conn.proof;
                 const p = await within(bound, deadlineAt);
+                stage("daemon: caller proof");
                 if (p === "late" || Date.now() >= deadlineAt - RPC_ANSWER_MARGIN_MS)
                     return tooLate(req);
                 if (!p)
@@ -350,7 +370,7 @@ export function startRpcHost(node, peerPid, opts = {}) {
                     conn.proof = null; // gone or reborn: prove the socket's peer again
                 else
                     conn.wanted = peer.wanted;
-                return answer(r);
+                return answer(withHopStages(r));
             }
             try {
                 return answer(await run(req, pid, deadlineAt));

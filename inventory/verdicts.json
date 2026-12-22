@@ -3598,6 +3598,14 @@
     "roster.test.ts"
    ]
   },
+  "module:src/rpc-stages.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by daemon-rpc.ts, core.ts, node.ts and store.ts; opt-in per-stage timing of an MBXRPC1 request (MBX_RPC_STAGES=1, bench/integration.ts --stages), a null test when off.",
+   "tests": [
+    "rpc-stages.test.ts"
+   ]
+  },
   "module:src/service.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

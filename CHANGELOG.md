@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **MBXRPC1 send profiled stage by stage and cut on a lived-in store (T958).** A send's delivery receipt looked its message up with a case-insensitive `LIKE`, which SQLite cannot search the id index with, so it read every message: about 7 ms on a store of 10k messages, now about 0.1 ms. Message ids are matched the same way, inside the index range of their uppercase form. An MBXRPC1 lease re-check now reads the caller's parents in the same fresh read as the caller and its holder, instead of one `ps` per parent, so a caller under shells (CLEO's shape) saves a read per shell. Every read is still taken after the re-check starts. `MBX_RPC_STAGES=1` on the daemon adds per-stage timings to each answer; `bench/integration.ts --seed 10000 --stages` prints them, with group and nested-shell send rows.
+
 ## 0.5.100
 
 Faster session starts and CLI start-up, and a re-measured whole-integration benchmark against 0.5.93 (`bench/RESULTS.md`): send-to-wake 930 -> 5 ms p50 in-process and 961 -> 10 ms through the relay; relay-shim cold start 190 -> about 45-50 ms.

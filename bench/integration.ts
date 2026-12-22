@@ -2,7 +2,12 @@
 // MCP cold start, idle RSS) against one or two builds, each in its own temp MBX_HOME, HOME and XDG dirs with its own daemon.
 // It never touches ~/.local/share/agentmbx or the live daemon: every child gets a built-from-scratch environment.
 //
-//   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,hook,e2e,cold,rss] [--json <file>]
+//   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,hook,e2e,cold,rss] [--json <file>] [--seed 10000] [--stages]
+//
+// --seed <n> (T958) pre-fills each store with n 1 KiB messages (direct mail both ways and a 4-recipient group) before the daemon
+// starts, so the rows show a lived-in store, as CLEO's replay of 10k messages does. MBXRPC1 send rows then send 1 KiB bodies.
+// --stages (T958) runs each build's daemon with MBX_RPC_STAGES=1 and prints its MBXRPC1 send rows split by stage (a build
+// without stage timing shows none).
 //
 // The current build is this checkout's dist/ (bin/agentmbx.js without AGENTMBX_DEV), the same shape npm installs.
 // Prints a markdown table (flow, baseline p50/p95, current p50/p95, speedup); flows a build lacks are n/a.
@@ -21,6 +26,18 @@ const arg = (k: string) => { const i = process.argv.indexOf(`--${k}`); return i 
 const N = Math.max(1, Number(arg("n") ?? 30));
 const ONLY = new Set((arg("only") ?? "cli,rpc,mcp,hook,e2e,cold,rss").split(","));
 const WARMUP = 3;
+const SEED = Math.max(0, Number(arg("seed") ?? 0));
+/** The group a seeded bench sends to: four registered agents with no session (no wake target). */
+const GROUP = ["bench-sink", "bench-g1", "bench-g2", "bench-g3"];
+const KIB = "x".repeat(1024);
+const STAGES = process.argv.includes("--stages");
+/** --stages: each MBXRPC1 send row's timed samples, stage by stage (ms). */
+const stageSamples = new Map<string, Map<string, number[]>>();
+function addStages(row: string, i: number, stages: Record<string, number> | undefined) {
+  if (i < 0 || !stages) return;
+  const m = stageSamples.get(row) ?? new Map<string, number[]>(); stageSamples.set(row, m);
+  for (const [k, v] of Object.entries(stages)) { const xs = m.get(k) ?? []; xs[i] = v; m.set(k, xs); }
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
@@ -63,11 +80,17 @@ const { createOwnerKey, unlockOwnerKey } = await import(${u("owner.js")});
 const { acceptSigned, makePolicy } = await import(${u("policy.js")});
 const { canonical, signData } = await import(${u("crypto.js")});
 const n = new MbxNode(process.env.MBX_HOME, { host: "bench", port: ${port}, bind: "127.0.0.1" });
-for (const a of ["bench-a", "bench-b", "bench-c", "bench-sink"]) n.registerAgent(a);
+for (const a of ["bench-a", "bench-b", "bench-c", ...${JSON.stringify(GROUP)}]) n.registerAgent(a);
 createOwnerKey(n.home, "bench-only-passphrase"); n.syncOwner();
 const owner = unlockOwnerKey(n.home, "bench-only-passphrase");
 for (const a of ["bench-b", "bench-c"]) { const rec = makePolicy({ level: "autonomous", agents: [a], hosts: [n.host], ownerPub: owner.publicKey });
   const e = acceptSigned(n.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, n.host); if (e) throw new Error(e); }
+// --seed: direct mail both ways between bench-a and bench-sink, and group mail from bench-a, 1 KiB each.
+const body = ${JSON.stringify(KIB)}, group = ${JSON.stringify(GROUP)};
+for (let i = 0; i < ${SEED}; i++) {
+  const k = i % 4, from = k === 1 || k === 2 ? "bench-sink" : "bench-a", to = k === 3 ? group : k === 0 ? ["bench-sink"] : ["bench-a"];
+  n.send({ from, to, subject: "seed " + i, body, kind: "message", needs_reply: false, refs: [] });
+}
 n.close();`);
   await run(process.execPath, [script], w.env, w.proj);
 }
@@ -82,7 +105,7 @@ function run(cmd: string, args: string[], env: Record<string, string>, cwd: stri
 
 /** The build's real `agentmbx daemon`, isolated by its world; ready once its control socket accepts connections. */
 async function startDaemon(b: Build, w: World): Promise<ChildProcess> {
-  const d = spawn(process.execPath, [join(b.pkg, "bin", "agentmbx.js"), "daemon"], { env: w.env, cwd: w.proj, stdio: ["ignore", "pipe", "pipe"] });
+  const d = spawn(process.execPath, [join(b.pkg, "bin", "agentmbx.js"), "daemon"], { env: STAGES ? { ...w.env, MBX_RPC_STAGES: "1" } : w.env, cwd: w.proj, stdio: ["ignore", "pipe", "pipe"] });
   let log = ""; d.stdout!.on("data", (x) => { log += x; }); d.stderr!.on("data", (x) => { log += x; });
   const sock = join(w.home, "mcp.sock");
   for (let i = 0; i < 200; i++) {
@@ -125,7 +148,8 @@ async function tool(client: Client, name: string, args: Record<string, unknown>)
 
 /** One persistent MBXRPC1 connection: requests go out as lines, answers match by id. */
 function rpcConnection(sock: string) {
-  const c = createConnection(sock), waiting = new Map<string, (r: { ok: boolean; data?: unknown; error?: { code: string; message: string } }) => void>();
+  type Answer = { ok: boolean; data?: unknown; error?: { code: string; message: string }; stages?: Record<string, number> };
+  const c = createConnection(sock), waiting = new Map<string, (r: Answer) => void>();
   let buf = "", seq = 0;
   c.on("data", (x) => {
     buf += x;
@@ -135,7 +159,7 @@ function rpcConnection(sock: string) {
     }
   });
   const ready = new Promise<void>((res, rej) => { c.once("connect", () => res()); c.once("error", rej); });
-  const call = (verb: string, args: Record<string, unknown> = {}) => new Promise<{ ok: boolean; data?: unknown; error?: { code: string; message: string } }>((res) => {
+  const call = (verb: string, args: Record<string, unknown> = {}) => new Promise<Answer>((res) => {
     const id = `r${++seq}`; waiting.set(id, res);
     c.write(`MBXRPC1 ${Buffer.from(JSON.stringify({ v: 1, id, verb, args, deadline_ms: 8000 })).toString("base64")}\n`);
   });
@@ -245,13 +269,33 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
       if (!hasRpc) for (const v of ["version", "status", "inbox", "send"]) out.set(`MBXRPC1 ${v}`, { na: "no MBXRPC1" });
       else {
         const r = rpcConnection(join(w.home, "mcp.sock")); await r.ready;
-        const ok = async (verb: string, args: Record<string, unknown>) => { const x = await r.call(verb, args); if (!x.ok) throw new Error(`rpc ${verb}: ${x.error?.code} ${x.error?.message}`); };
+        const ok = async (verb: string, args: Record<string, unknown>, row?: string, i = -1) => {
+          const x = await r.call(verb, args); if (!x.ok) throw new Error(`rpc ${verb}: ${x.error?.code} ${x.error?.message}`);
+          if (row) addStages(`${b.label} ${b.version}: ${row}`, i, x.stages);
+        };
         const rsel = { as: "bench-a", cli: "claude", session: sid };
         out.set("MBXRPC1 version", await timed(N, () => ok("version", {})));
         out.set("MBXRPC1 status", await timed(N, () => ok("status", { cli: "claude", session: sid })));
         out.set("MBXRPC1 inbox", await timed(N, () => ok("inbox", rsel)));
-        out.set("MBXRPC1 send", await timed(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body: "body" })));
+        const body = SEED ? KIB : "body";
+        out.set("MBXRPC1 send", await timed(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body }, "MBXRPC1 send", i)));
+        out.set("MBXRPC1 send to a group of 4", await timed(N, (i) => ok("send", { ...rsel, to: GROUP, subject: `rpc group ${i}`, body }, "MBXRPC1 send to a group of 4", i)));
         r.close();
+        // CLEO's shape (T958): the caller runs under two shells below the session's process, so its lease check walks parents.
+        const nestedRow = "MBXRPC1 send from a nested shell", client = join(w.root, "rpc-client.mjs");
+        writeFileSync(client, `import { createConnection } from "node:net";
+const { sock, args, n, warmup } = JSON.parse(process.env.MBXB_RPC);
+const c = createConnection(sock), waiting = new Map(); let buf = "", seq = 0;
+c.on("data", (x) => { buf += x; for (let i = buf.indexOf("\\n"); i >= 0; i = buf.indexOf("\\n")) { const r = JSON.parse(Buffer.from(buf.slice(0, i), "base64").toString("utf8")); buf = buf.slice(i + 1); waiting.get(r.id)?.(r); } });
+await new Promise((res) => c.once("connect", res));
+const call = (a) => new Promise((res) => { const id = "n" + ++seq; waiting.set(id, res); c.write("MBXRPC1 " + Buffer.from(JSON.stringify({ v: 1, id, verb: "send", args: a, deadline_ms: 8000 })).toString("base64") + "\\n"); });
+const out = [];
+for (let i = -warmup; i < n; i++) { const t0 = performance.now(), r = await call({ ...args, subject: "nested " + i }); if (!r.ok) throw new Error(JSON.stringify(r.error)); if (i >= 0) out.push({ ms: performance.now() - t0, stages: r.stages }); }
+c.end(); process.stdout.write(JSON.stringify(out));`);
+        const inner = `${process.execPath} ${client}; true`;
+        const nested = JSON.parse((await run("/bin/sh", ["-c", `/bin/sh -c '${inner}'; true`], { ...w.env, MBXB_RPC: JSON.stringify({ sock: join(w.home, "mcp.sock"), args: { ...rsel, to: "bench-sink", body }, n: N, warmup: WARMUP }) }, w.proj)).stdout) as { ms: number; stages?: Record<string, number> }[];
+        out.set(nestedRow, stats(nested.map((x) => x.ms)));
+        nested.forEach((x, i) => addStages(`${b.label} ${b.version}: ${nestedRow}`, i, x.stages));
         // CLEO's one-shot shape: a new connection per request, so the daemon proves the peer (lsof) every time
         out.set("MBXRPC1 status, new connection per call", await timed(N, async () => {
           const one = rpcConnection(join(w.home, "mcp.sock")); await one.ready;
@@ -364,12 +408,19 @@ async function main() {
   const baseRes = baseline ? await measure(baseline, existsSync(join(baseline.lib, "daemon-rpc.js"))) : new Map<string, Result>();
   const rows = [...new Set([...curRes.keys(), ...baseRes.keys()])];
   const lines = [
-    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
+    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z${SEED ? ` on a store seeded with ${SEED} 1 KiB messages` : ""} on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
     "",
     `| Flow | Baseline ${baseline?.version ?? "(none)"} p50 / p95 | Current ${current.version} p50 / p95 | Current max | Speedup (p50) |`,
     "|---|---|---|---|---|",
     ...rows.map((k) => `| ${k} | ${fmt(baseRes.get(k))} | ${fmt(curRes.get(k))} | ${maxOf(curRes.get(k))} | ${speedup(baseRes.get(k), curRes.get(k))} |`),
   ];
+  if (stageSamples.size) {
+    // A stage a sample never reached counts 0 for it, so each column's p50 rows describe the same samples.
+    const rowsOf = [...stageSamples.keys()], names = [...new Set(rowsOf.flatMap((r) => [...stageSamples.get(r)!.keys()]))];
+    const cell = (r: string, k: string) => { const xs = stageSamples.get(r)!.get(k); if (!xs) return "-"; const s = stats(Array.from({ length: N }, (_, i) => xs[i] ?? 0)); return `${s.p50.toFixed(2)} / ${s.p95.toFixed(2)}`; };
+    lines.push("", `Stages of the MBXRPC1 sends (MBX_RPC_STAGES=1), p50 / p95 ms per stage; a stage's p50s need not add up to the row's.`, "",
+      `| Stage | ${rowsOf.join(" | ")} |`, `|---|${rowsOf.map(() => "---|").join("")}`, ...names.map((k) => `| ${k} | ${rowsOf.map((r) => cell(r, k)).join(" | ")} |`));
+  }
   process.stdout.write(lines.join("\n") + "\n");
   const json = arg("json");
   if (json) writeFileSync(json, JSON.stringify({ baseline: Object.fromEntries(baseRes), current: Object.fromEntries(curRes) }, null, 2));

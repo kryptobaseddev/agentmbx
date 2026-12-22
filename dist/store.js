@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { privatePath } from "./private-files.js";
+import { stage } from "./rpc-stages.js";
 import { version } from "./version.js";
 export const isImportedSource = (s) => s === "forwarded" || s === "owner-transferred";
 /**
@@ -511,6 +512,8 @@ export class Store {
         const asked = depth || readOnly ? 0 : performance.now();
         this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
         const locked = depth || readOnly ? 0 : performance.now();
+        if (locked)
+            stage("store: begin (write lock)");
         this.txDepth++;
         let committed = false;
         try {
@@ -525,7 +528,11 @@ export class Store {
                 throw failure.error;
             if (!this.#rawDb.isTransaction)
                 throw new Error("SQLite transaction ended before its callback returned");
+            if (locked)
+                stage("store: rest of the transaction");
             this.db.exec(depth ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+            if (locked)
+                stage("store: commit (WAL write)");
             committed = !depth;
             return r;
         }
@@ -561,6 +568,8 @@ export class Store {
                             fn();
                         }
                         catch { /* advisory work after the commit never fails it */ }
+                if (committed)
+                    stage("store: after-commit hooks (wake bump touch)");
             }
         }
     }
