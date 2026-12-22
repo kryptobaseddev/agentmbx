@@ -35,7 +35,7 @@ import { messageReceipts, receiptsText } from "./receipt-query.ts";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, OWN_DELIVERY_LIMIT, ownDelivery, receiptLine, recipientReceipts, sentPage, type RecipientReceipt } from "./receipts.ts";
 import { forwardMessage, ledgerPage, officeLine, officeView, projectLeadView } from "./project-ledger.ts";
 import { isLead } from "./lead-record.ts";
-import { leadStateBrief } from "./lead-seat.ts";
+import { leadProbe, leadStateBrief, type LivenessProbe } from "./lead-seat.ts";
 import { projectLeadSignal } from "./lead-escalation.ts";
 
 import { buildRoster, rosterText } from "./roster.ts";
@@ -185,9 +185,9 @@ const REEXEC_PARENT_AGENT = "MBX_MCP_PARENT_AGENT";
  * only for an original process that has not bound an identity yet.
  */
 /** T596: the owner-visible project-lead signal for mbx_whoami: ok, stale, no-lead, expired, revoked or backlog, with one line. */
-const leadSignalBrief = (node: MbxNode, project: string | undefined) => {
+const leadSignalBrief = (node: MbxNode, project: string | undefined, probe: LivenessProbe = {}) => {
   if (!project) return null;
-  try { const s = projectLeadSignal(node, project); return { signal: s.signal, level: s.level, summary: s.summary }; } catch { return null; }
+  try { const s = projectLeadSignal(node, project, new Date(), probe); return { signal: s.signal, level: s.level, summary: s.summary }; } catch { return null; }
 };
 
 const handoverProvider = (node: MbxNode | undefined, ppid: number): number | undefined => {
@@ -1466,6 +1466,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString() })); } catch { /* best effort: diagnostics then reports no observation */ }
   };
   const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
+  let whoamiLeadProbe: LivenessProbe = {};
   // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
   // Keep message storage/idempotency fenced; this callback only formats the committed result.
   const receiptResult = Symbol("receiptResult");
@@ -1517,6 +1518,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       }
       const state = contextFor(a[1]);
       followProvider(state);
+      // T976: whoami reports the lead from inside this session's lease write, where an unread holder pid is unknown (T968).
+      // Read the lead's process evidence here, before any write, so whoami and the CLI see the same lead.
+      whoamiLeadProbe = {};
+      if (name === "mbx_whoami") try { whoamiLeadProbe = leadProbe(node, project); } catch { /* the brief then reads as before */ }
       // Identity tools work for an unbound session (they are how it gets one); everything else needs this session's own lease.
       // TBD-READ: mbx_owner_inbox reads under the owner's signed inbox-read grant, so it needs no lease of its own either.
       const identityTool = name === "mbx_identity" || name === "mbx_whoami" || name === "mbx_agents" || name === "mbx_owner_inbox";
@@ -1773,7 +1778,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
-        lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project), lead_signal: leadSignalBrief(node, project), pending: state.pending ?? null,
+        lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), pending: state.pending ?? null,
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
         project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
         version: version(), connector_pid: p.pid, ...staleTools() };
@@ -1811,8 +1816,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (covered) auditLeadGrantUse(node.store, { grant: { lead: covered.lead, record: covered.record, grants: covered.grant, exp: covered.exp }, agent, cli: env.cli, via: "whoami" });
     const out = { agent, host: node.host, address: `${agent}@${node.host}`, role: reg?.role ?? me?.role ?? null, description: reg?.description ?? me?.description ?? null,
       registered: !!reg, project: project ?? null, lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null,
-      lead_state: leadStateBrief(node, project), // T592: live|stale|expired|revoked|none, the seat epoch and the effective mode
-      lead_signal: leadSignalBrief(node, project), // T596: NO LEAD / LEAD STALE / LEAD EXPIRED / LEAD REVOKED / BACKLOG / OK
+      lead_state: leadStateBrief(node, project, whoamiLeadProbe), // T592: live|stale|expired|revoked|none, the seat epoch and the effective mode
+      lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), // T596: NO LEAD / LEAD STALE / LEAD EXPIRED / LEAD REVOKED / BACKLOG / OK
       // T493: the project mailboxes this session reads as the project's lead, with their unread counts. Absent for everyone else.
       ...((ps) => ps.length ? { project_mailboxes: ps } : {})(node.projectInboxes(agent, { limit: 1 }).map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread }))),
       // T597: a lead rebuilds its context in the ADR-100 2.7 order (pointer only: whoami runs no cleo and stores nothing).

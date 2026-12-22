@@ -268,6 +268,7 @@ export function leadLiveness(node, o) {
     const ev = { scope: "native", session: { cli: row.cli, session_id: row.session_id }, generation: identityGeneration(row.token),
         heartbeat_at: new Date(row.heartbeat_at).toISOString(), heartbeat_age_s: Math.floor(age / 1000) };
     const at = (state, reason, extra = {}) => ({ ...base, ...ev, state, reason, ...extra });
+    const unverified = (why, reason) => at("unknown", reason, age >= 0 && age < LEAD_STALE_MS ? { unverified: { reason: why, last_confirmed: ev.heartbeat_at } } : {});
     const holder = `${row.cli} session ${row.session_id}`;
     if (row.released_at !== null) {
         const why = row.release_reason ?? "released";
@@ -282,7 +283,7 @@ export function leadLiveness(node, o) {
         return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : `${holder} released its lease and is no longer running`, { session_running: running });
     }
     if (row.session_id.startsWith("mcp-"))
-        return at("unknown", `${o.agent} is held by an MCP server whose harness gave no native session id; its conversation cannot be verified`);
+        return unverified("reconnecting", `${o.agent} is held by an MCP server whose harness gave no native session id; its conversation cannot be verified`);
     let p;
     try {
         p = o.inspect ? o.inspect(row.holder_pid) : inspectLeaseProcesses([row.holder_pid]).get(row.holder_pid) ?? UNKNOWN_PROCESS;
@@ -299,13 +300,16 @@ export function leadLiveness(node, o) {
     if (age < 0)
         return at("unknown", `the heartbeat of ${holder} is ahead of this clock (the clock moved back); freshness cannot be measured`);
     if (p.alive !== true)
-        return at("unknown", `the holder process of ${holder} could not be verified right now`);
+        return unverified("process-unverified", `the holder process of ${holder} could not be verified right now`);
     // The T583/T699 rule: a shared provider whose conversation was quiet for 600 s is renewed by its MCP alone (connector health).
     const activity = parseActivity(node.store.get(activityKey(o.agent)));
     const l = livenessOf({ lease: row, evidence: p, activity, now: o.now, conflict: node.store.get(`identity-conflict:${o.agent}`) !== undefined });
+    if (l.state === "idle")
+        return unverified("connector-only", `only the shared MCP heartbeat renews ${holder}; that is connector health, not proof its conversation is open (${l.reason})`);
+    if (l.state === "unknown")
+        return unverified("process-unverified", l.reason);
     if (l.state !== "live")
-        return at("unknown", l.state === "idle"
-            ? `only the shared MCP heartbeat renews ${holder}; that is connector health, not proof its conversation is open (${l.reason})` : l.reason);
+        return at("unknown", l.reason);
     const quiet = activity ? o.now - activity.at : null;
     return quiet !== null && quiet >= 0 && quiet < LEAD_STALE_MS
         ? at("active", `${holder} heartbeated ${Math.floor(age / 1000)} s ago; last mbx activity ${Math.floor(quiet / 1000)} s ago`)
@@ -351,12 +355,27 @@ export function leadAvailabilityNote(node, project, now = new Date(), probe = {}
                     : s.evidence === "unverified" ? "the lead record failed verification"
                         : `the availability of the lead ${who} is unknown${beat ? ` (last heartbeat ${beat})` : ""}`;
 }
+/** T976: the label every surface shows. A stale verdict on unknown evidence with a fresh heartbeat is "unverified", never stale;
+ *  the seat state itself is unchanged (succession still refuses unknown evidence). */
+export const leadSeatLabel = (s) => s.state === "stale" && s.liveness?.unverified ? "unverified" : s.state;
+/** T976: the lead holder's process evidence, read now, for a leadState that runs later under a store write (mbx_whoami runs
+ *  inside the caller's lease write, where T968 answers an unread pid unknown). Call it outside any transaction. */
+export function leadProbe(node, project, now = new Date()) {
+    if (!project)
+        return {};
+    const r = currentHead(node, project, resolveProject(project).key, now)?.record;
+    const row = r && r.host === node.host ? node.store.db.prepare("SELECT holder_pid FROM identity_leases WHERE name=? AND released_at IS NULL").get(r.agent) : undefined;
+    if (!row)
+        return {};
+    const table = inspectLeaseProcesses([row.holder_pid]);
+    return { inspect: (pid) => table.get(pid) ?? inspectLeaseProcesses([pid]).get(pid) ?? UNKNOWN_PROCESS };
+}
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
-export function leadStateBrief(node, project) {
+export function leadStateBrief(node, project, probe = {}) {
     if (!project)
         return null;
-    const s = leadState(node, project);
-    return { state: s.state, evidence: s.evidence, liveness: s.liveness?.state ?? null, heartbeat_age_s: s.liveness?.heartbeat_age_s ?? null, epoch: s.epoch, mode: s.mode.mode, mode_source: s.mode.source, mode_signed: s.mode.authorized };
+    const s = leadState(node, project, new Date(), probe), u = leadSeatLabel(s) === "unverified" ? s.liveness.unverified : undefined;
+    return { state: leadSeatLabel(s), evidence: s.evidence, liveness: s.liveness?.state ?? null, heartbeat_age_s: s.liveness?.heartbeat_age_s ?? null, epoch: s.epoch, mode: s.mode.mode, mode_source: s.mode.source, mode_signed: s.mode.authorized, ...(u ? { unverified: u } : {}) };
 }
 /**
  * Appoint `agent` as lead of `project` automatically, under the owner-signed mode: the primitive S4 succession calls.

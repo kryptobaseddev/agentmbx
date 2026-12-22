@@ -178,6 +178,14 @@ export interface LeadLiveness {
     heartbeat_age_s: number | null;
     /** Released only: the same native session still runs (T699), so release alone is not proof the lead is gone. */
     session_running?: boolean;
+    /** T976: an unknown native verdict whose heartbeat is fresh (under 600 s): transient and unverified, never stale. reconnecting:
+     *  the lease still carries the provisional mcp-<pid> session id (an MCP (re)connect before its harness session binds, or a
+     *  harness that gives none). process-unverified: the holder process could not be read right now. connector-only: only the
+     *  shared MCP heartbeat renews it. last_confirmed is that fresh heartbeat. */
+    unverified?: {
+        reason: "reconnecting" | "process-unverified" | "connector-only";
+        last_confirmed: string;
+    };
     cadence_s: number;
     stale_after_s: number;
 }
@@ -226,9 +234,15 @@ export declare const QUEUED_NOT_READ = "queued is not read: nobody has opened it
 /** T596 AC1: what a sender is told about a project office (or `lead`) whose lead is not live, with the time it went away.
  *  Null when the lead is live. Metadata only. */
 export declare function leadAvailabilityNote(node: MbxNode, project: string, now?: Date, probe?: LivenessProbe): string | null;
+/** T976: the label every surface shows. A stale verdict on unknown evidence with a fresh heartbeat is "unverified", never stale;
+ *  the seat state itself is unchanged (succession still refuses unknown evidence). */
+export declare const leadSeatLabel: (s: LeadState) => LeadSeatState | "unverified";
+/** T976: the lead holder's process evidence, read now, for a leadState that runs later under a store write (mbx_whoami runs
+ *  inside the caller's lease write, where T968 answers an unread pid unknown). Call it outside any transaction. */
+export declare function leadProbe(node: MbxNode, project: string | undefined, now?: Date): LivenessProbe;
 /** The short form mbx_whoami shows: state, epoch and the effective mode, no records. */
-export declare function leadStateBrief(node: MbxNode, project: string | undefined): {
-    state: LeadSeatState;
+export declare function leadStateBrief(node: MbxNode, project: string | undefined, probe?: LivenessProbe): {
+    state: LeadSeatState | "unverified";
     evidence: StaleEvidence | null;
     liveness: LeadLivenessState | null;
     heartbeat_age_s: number | null;
@@ -236,6 +250,7 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
     mode: LeadMode;
     mode_source: EffectiveMode["source"];
     mode_signed: boolean;
+    unverified?: LeadLiveness["unverified"];
 } | null;
 /**
  * Appoint `agent` as lead of `project` automatically, under the owner-signed mode: the primitive S4 succession calls.

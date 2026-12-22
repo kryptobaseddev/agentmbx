@@ -11,10 +11,11 @@ import { identityGeneration } from "../src/identity-control.ts";
 import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import {
-  GLOBAL_SCOPE, LEAD_HEARTBEAT_MS, LEAD_STALE_MS, appointLead, leadState, leadStateBrief, localLeadSeat, makeLeadMode, storeLeadMode,
+  GLOBAL_SCOPE, LEAD_HEARTBEAT_MS, LEAD_STALE_MS, appointLead, leadSeatLabel, leadState, leadStateBrief, localLeadSeat, makeLeadMode, storeLeadMode,
 } from "../src/lead-seat.ts";
 import { MCP_HEARTBEAT_MS } from "../src/mcp.ts";
 import { MbxNode } from "../src/node.ts";
+import { projectLeadSignal } from "../src/lead-escalation.ts";
 import { procStart } from "../src/proc.ts";
 
 const S = 1000;
@@ -221,4 +222,35 @@ test("T593 AC2/AC4: stale lease-lost evidence allows replacement; a candidate wi
   assert.deepEqual([appointment.epoch, appointment.control, appointment.agent], [2, "lead.replace-stale", "candidate"]);
   // Liveness took no lease: the old lead's lease row is untouched by the appointment.
   assert.equal((w.n.store.db.prepare("SELECT released_at FROM identity_leases WHERE name='first-lead'").get() as { released_at: number | null }).released_at, null);
+});
+
+test("T976 AC3: a fresh heartbeat whose liveness cannot be verified is labeled unverified (with its reason and last confirmation), never stale", t => {
+  const w = world(t);
+  w.lead();
+  w.claim("first-lead", LEAD_PID, "claude", `mcp-${LEAD_PID}`); // right after a reconnect: the provisional session id
+  const fresh = w.T0 + 29 * S;
+  const s = w.state(fresh);
+  assert.deepEqual(verdict(s), ["stale", "unknown", "unknown"], "the seat verdict is unchanged: succession still refuses unknown evidence");
+  assert.equal(leadSeatLabel(s), "unverified");
+  assert.deepEqual(s.liveness?.unverified, { reason: "reconnecting", last_confirmed: new Date(w.T0).toISOString() });
+  const sig = projectLeadSignal(w.n, w.project, new Date(fresh), { inspect: w.inspect }, s);
+  assert.deepEqual([sig.signal, sig.level], ["unverified", "info"]);
+  assert.match(sig.summary, /^LEAD UNVERIFIED \(reconnecting\): first-lead@alpha heartbeated 29 s ago, last confirmed .*; not stale/);
+  assert.doesNotMatch(sig.summary, /STALE/);
+  // An unreadable holder process with a fresh heartbeat is the same transient state.
+  w.n.store.db.prepare("UPDATE identity_leases SET session_id='s-first-lead'").run();
+  w.procs.set(LEAD_PID, { alive: null, start: null });
+  assert.equal(w.state(fresh).liveness?.unverified?.reason, "process-unverified");
+  // Real stale detection is not weakened: 600 s is stale on lease-lost evidence, and a dead or reused pid says so.
+  w.procs.set(LEAD_PID, { alive: true, start: "lead-birth" });
+  const old = w.state(w.T0 + 600 * S);
+  assert.deepEqual([...verdict(old), leadSeatLabel(old), old.liveness?.unverified], ["stale", "lease-lost", "stale", "stale", undefined]);
+  assert.equal(projectLeadSignal(w.n, w.project, new Date(w.T0 + 600 * S), { inspect: w.inspect }, old).signal, "stale");
+  w.procs.set(LEAD_PID, { alive: false, start: null });
+  assert.deepEqual([...verdict(w.state(fresh)), leadSeatLabel(w.state(fresh))], ["stale", "lease-lost", "dead", "stale"]);
+  w.procs.set(LEAD_PID, { alive: true, start: "someone-else" });
+  assert.deepEqual([...verdict(w.state(fresh)), leadSeatLabel(w.state(fresh))], ["stale", "lease-lost", "pid-reused", "stale"]);
+  // An mcp- lease past 600 s is not "fresh": no transient label.
+  w.n.store.db.prepare("UPDATE identity_leases SET session_id=?").run(`mcp-${LEAD_PID}`);
+  assert.equal(w.state(w.T0 + 700 * S).liveness?.unverified, undefined);
 });
