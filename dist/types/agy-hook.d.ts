@@ -19,3 +19,5 @@ export declare const AGY_WATCHER_INSTRUCTION = "[mbx] This session can't be woke
 /** The repeat of the Antigravity watcher instruction when no watcher is running and the full text was already given. */
 export declare const AGY_WATCHER_REMINDER = "[mbx] No mbx watcher is running, so mail cannot wake this session. Start it: run_command CommandLine \"agentmbx watch\", WaitMsBeforeAsync 500, IsDaemon false.";
 export declare const AGY_NAG_MS: number;
+/** T967: one line for an unbound agy conversation whose tool list has no mbx tools (a restarted MCP instance keeps the old list). */
+export declare const AGY_CLI_FALLBACK = "[mbx] No mbx_* tools in this conversation? Use your shell: agentmbx identity claim <name> [--role <role>] --cli agy --session \"$ANTIGRAVITY_CONVERSATION_ID\", then agentmbx inbox | read <id> | ack <id> | send --to <sender> --reply-to <id> -m \"\u2026\", each with --as <name> --cli agy --session \"$ANTIGRAVITY_CONVERSATION_ID\".";

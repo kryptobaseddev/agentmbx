@@ -24,7 +24,7 @@ import { opencodeProviderPid } from "./opencode-provider.js";
 import { sharedConversationCli } from "./cli-identity.js";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.js";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.js";
-import { consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
+import { agyAdoptionKey, consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS } from "./node.js";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.js";
 import { setSessionPresence } from "./presence.js";
@@ -1493,6 +1493,40 @@ async function configureMcp(server, node, startupClosed, p) {
         }
         catch { /* best effort */ }
     }
+    /** One conversation's own State on this shared transport (OpenCode, Codex, agy): its own key, lease and remembered name. */
+    const conversationState = (sid, rootSid) => {
+        let state = states.get(sid);
+        if (!state) {
+            const priorRelease = detached?.sessions.find(s => s.sessionId === sid);
+            if (priorRelease) {
+                state = { agent: priorRelease.agent, sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
+                prepareState(state, undefined, () => publishControl(state));
+                restoreSessionTaint(state);
+                states.set(sid, state);
+                return state;
+            }
+            // A service process and transport serve many sessions: each resumes only its own remembered identity, never the
+            // transport's or another thread's. Metadata grants no authority; the lease does.
+            state = { agent: "", sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, ...(rootSid ? { rootSessionId: rootSid } : {}) };
+            const remembered = node.store.get(`name:${env.cli}:${sid}`) ?? (rootSid ? rememberedName(state) : null);
+            const s = state;
+            if (remembered && !legacyConflicts.has(remembered) && !node.store.get(`identity-conflict:${remembered}`))
+                resume(s, remembered);
+            if (!bound(s))
+                prepareState(s, undefined, () => publishControl(s));
+            const raced = states.get(sid); // a concurrent first call may have registered its state first
+            if (raced) {
+                if (rootSid && !raced.rootSessionId)
+                    raced.rootSessionId = rootSid;
+                return raced;
+            }
+            states.set(sid, state);
+        }
+        else if (rootSid && !state.rootSessionId) {
+            state.rootSessionId = rootSid;
+        }
+        return state;
+    };
     const contextFor = (extra) => {
         if (env.cli !== "opencode" && env.cli !== "codex" && env.cli !== "agy")
             return base;
@@ -1532,37 +1566,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 base.rootSessionId = rootSid;
             return base;
         }
-        let state = states.get(sid);
-        if (!state) {
-            const priorRelease = detached?.sessions.find(s => s.sessionId === sid);
-            if (priorRelease) {
-                state = { agent: priorRelease.agent, sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
-                prepareState(state, undefined, () => publishControl(state));
-                restoreSessionTaint(state);
-                states.set(sid, state);
-                return state;
-            }
-            // A service process and transport serve many sessions: each resumes only its own remembered identity, never the
-            // transport's or another thread's. Metadata grants no authority; the lease does.
-            state = { agent: "", sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, ...(rootSid ? { rootSessionId: rootSid } : {}) };
-            const remembered = node.store.get(`name:${env.cli}:${sid}`) ?? (rootSid ? rememberedName(state) : null);
-            const s = state;
-            if (remembered && !legacyConflicts.has(remembered) && !node.store.get(`identity-conflict:${remembered}`))
-                resume(s, remembered);
-            if (!bound(s))
-                prepareState(s, undefined, () => publishControl(s));
-            const raced = states.get(sid); // a concurrent first call may have registered its state first
-            if (raced) {
-                if (rootSid && !raced.rootSessionId)
-                    raced.rootSessionId = rootSid;
-                return raced;
-            }
-            states.set(sid, state);
-        }
-        else if (rootSid && !state.rootSessionId) {
-            state.rootSessionId = rootSid;
-        }
-        return state;
+        return conversationState(sid, rootSid);
     };
     // relay tracking: a message this session sends after reading one is one hop further, and inherits an external origin.
     // `reply`: the session is answering this message (mbx_reply, mbx_send reply_to), which re-exposes it to the content.
@@ -2723,6 +2727,16 @@ async function configureMcp(server, node, startupClosed, p) {
     timers.push(setInterval(() => {
         try {
             node.store.assertCurrent(version());
+            // T967: an agy conversation's shell asked for the conversation's own State; only a proven descendant of this agy gets one.
+            if (env.cli === "agy")
+                for (const a of pendingAgyAdoptions(node.store, fingerprint(base.key.publicKey))) {
+                    node.store.db.prepare("DELETE FROM kv WHERE k=?").run(agyAdoptionKey(a.session_id));
+                    const transport = controlDescriptor(base, base.sessionId);
+                    if (a.expires_at <= Date.now() || states.has(a.session_id) || !transport
+                        || inspectIdentityControlCaller(transport, a.requester_pid, a.requester_start).state !== "valid")
+                        continue;
+                    conversationState(a.session_id);
+                }
             for (const state of [base, ...states.values()])
                 for (const request of pendingIdentityControls(node.store, fingerprint(state.key.publicKey))) {
                     // Explicit optional fields restore undefined values added by a failed operation.

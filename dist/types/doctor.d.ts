@@ -73,6 +73,10 @@ export declare function strandedMail(node: MbxNode): Check[];
  *  expired or revoked lead, no lead with office mail waiting, or office mail unread past the notice rung under a live lead;
  *  info: no lead and nothing waiting. Read-only: it never appoints, moves or notifies. */
 export declare function projectLeadChecks(node: MbxNode, now?: Date): Check[];
+/** Antigravity keeps a conversation's tool list when it restarts an MCP instance (T967), so a conversation opened before the
+ *  restart may show no mbx tools. agy names no conversation's start: an mbx instance born after its agy process is the evidence
+ *  (conversations open since before the instance started), and unreadable births say so. Read-only. */
+export declare function agyMcpRestarts(node: MbxNode, graceMs?: number): Check[];
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
 export declare function pendingIdentities(node: MbxNode): Check[];
 /** T837: store size and how much of it is free pages; the daemon returns them once the store is INCREMENTAL. Read-only. */

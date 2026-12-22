@@ -18,6 +18,7 @@ export type IdentityControlRequest = {
     id: string;
     action: "claim" | "release" | "takeover";
     name?: string | undefined;
+    role?: string | undefined;
     approval?: IdentityTakeoverApproval | undefined;
     target: IdentityControlDescriptor;
     requester_pid: number;
@@ -37,6 +38,21 @@ export declare const identityRequestKey: (id: string) => string;
 export declare const identityGeneration: (token?: string) => string | null;
 export declare function publishIdentityControl(store: Store, descriptor: IdentityControlDescriptor): void;
 export declare function findIdentityControl(store: Store, cli: string, sessionId: string): IdentityControlDescriptor;
+/** T967: a shell of an agy conversation that no tool call named asks its process's MCP transport for the conversation's own
+ *  State (its own key and lease, as a tool call with its conversation id would create). The transport re-proves the requester. */
+export type AgyAdoption = {
+    v: 1;
+    session_id: string;
+    control_key: string;
+    requester_pid: number;
+    requester_start: string;
+    expires_at: number;
+};
+export declare const agyAdoptionKey: (sessionId: string) => string;
+/** This transport's requests. Expired or malformed rows of any transport (a dead transport never reads its own) are swept first,
+ *  and the limit applies after the transport filter, so leftovers can never hide a live request. */
+export declare function pendingAgyAdoptions(store: Store, controlKey: string, now?: number): AgyAdoption[];
+export declare const requestAgyAdoption: (store: Store, a: AgyAdoption) => void;
 export declare function listIdentityControls(store: Store): IdentityControlDescriptor[];
 export declare function identityControlAliases(store: Store, controlKey: string): IdentityControlDescriptor[];
 export declare function removeIdentityControl(store: Store, controlKey: string): void;
@@ -53,7 +69,7 @@ export interface CallerProof {
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
 /** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
 export declare function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable?: boolean): CallerProof;
-export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval): IdentityControlRequest;
+export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string): IdentityControlRequest;
 export declare function pendingIdentityControls(store: Store, controlKey: string): IdentityControlRequest[];
 /** Mutation and receipt share a transaction; failed callbacks roll back before the failure receipt. */
 export declare function consumeIdentityControl(store: Store, request: IdentityControlRequest, current: IdentityControlDescriptor, proof: {

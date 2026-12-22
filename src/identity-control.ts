@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { canonical, sha256 } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
+import { ROLE_RE } from "./registry.ts";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
 import { opencodeServeRoot } from "./opencode-provider.ts";
 import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
@@ -17,7 +18,7 @@ const pid = z.number().int().positive(), label = z.string().min(1).max(300);
 // T813: plain TypeScript public types, so the published .d.ts never imports zod.
 export type IdentityControlDescriptor = { v: 1; cli: string; session_id: string; lease_session_id: string; control_key: string;
   mcp_pid: number; mcp_start: string; parent_pid: number; parent_start: string; agent: string; generation: string | null };
-export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined;
+export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined; role?: string | undefined;
   approval?: IdentityTakeoverApproval | undefined; target: IdentityControlDescriptor; requester_pid: number; requester_start: string;
   created_at: number; expires_at: number; status: "pending" };
 const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
@@ -25,8 +26,9 @@ const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.l
   mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
   generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema: z.ZodType<IdentityControlRequest> = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-  name: z.string().regex(NAME_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
-  created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval");
+  name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+  created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
+  .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
   status: "pending" | "completed" | "failed"; completed_at?: number; result?: unknown; error?: string;
 };
@@ -57,6 +59,24 @@ export function findIdentityControl(store: Store, cli: string, sessionId: string
   if (descriptor.cli !== cli || descriptor.session_id !== sessionId) throw fail("control endpoint identity mismatch");
   return descriptor;
 }
+/** T967: a shell of an agy conversation that no tool call named asks its process's MCP transport for the conversation's own
+ *  State (its own key and lease, as a tool call with its conversation id would create). The transport re-proves the requester. */
+export type AgyAdoption = { v: 1; session_id: string; control_key: string; requester_pid: number; requester_start: string; expires_at: number };
+const agyAdoptionSchema: z.ZodType<AgyAdoption> = z.object({ v: z.literal(1), session_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i),
+  control_key: label, requester_pid: pid, requester_start: label, expires_at: z.number().int().nonnegative() }).strict();
+export const agyAdoptionKey = (sessionId: string) => `agy-adopt:${sessionId}`;
+/** This transport's requests. Expired or malformed rows of any transport (a dead transport never reads its own) are swept first,
+ *  and the limit applies after the transport filter, so leftovers can never hide a live request. */
+export function pendingAgyAdoptions(store: Store, controlKey: string, now = Date.now()): AgyAdoption[] {
+  store.db.prepare(`DELETE FROM kv WHERE k GLOB 'agy-adopt:*' AND CASE WHEN json_valid(v)
+    THEN coalesce(json_extract(v,'$.expires_at') <= ?, 1) ELSE 1 END`).run(now);
+  return store.db.prepare(`SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' AND json_extract(v,'$.control_key')=? LIMIT 20`).all(controlKey).flatMap(row => {
+    try { const parsed = agyAdoptionSchema.safeParse(JSON.parse(row.v as string)); return parsed.success && parsed.data.control_key === controlKey ? [parsed.data] : []; }
+    catch { return []; }
+  });
+}
+export const requestAgyAdoption = (store: Store, a: AgyAdoption) => store.set(agyAdoptionKey(a.session_id), JSON.stringify(agyAdoptionSchema.parse(a)));
+
 export function listIdentityControls(store: Store): IdentityControlDescriptor[] {
   return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'identity-control:*'").all().flatMap(row => {
     try { const parsed = descriptorSchema.safeParse(JSON.parse(row.v as string)); return parsed.success ? [parsed.data] : []; }
@@ -131,7 +151,7 @@ function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, 
   return { at, valid: state === "valid", state };
 }
 
-export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval): IdentityControlRequest {
+export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string): IdentityControlRequest {
   if (action === "release" && name) throw fail("release does not accept a target name");
   const caller = currentCaller();
   // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
@@ -141,7 +161,7 @@ export function submitIdentityControl(store: Store, target: IdentityControlDescr
   }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
   if (!proof || !requester.start) throw fail("cannot verify requester process identity");
   const now = Date.now();
-  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
+  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(approval ? { approval } : {}), target,
     requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
   return store.tx(() => {
     if (!proof.valid || performance.now() - proof.at > 5000) throw fail("run this command inside the selected provider session; its process ancestry could not be verified");

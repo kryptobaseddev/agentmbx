@@ -28,7 +28,7 @@ import { startRpcHost } from "./daemon-rpc.ts";
 export const relayControlPath = (home: string): string => join(home, "mcp.sock");
 export const relaySessionPath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
-const LIVENESS_MS = 5_000;
+const LIVENESS_MS = 5_000, REAPED_MS = 50;
 
 export interface RelayHeader { pid: number; ppid: number; resumed: boolean; cwd: string; env: NodeJS.ProcessEnv }
 
@@ -287,7 +287,8 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     for (const c of s.closers.splice(0)) try { c(); } catch (e) { process.stderr.write(`[agentmbx] relay session ${s.pid}: ${(e as Error).message}\n`); }
     // Closing the listener removes the file: that tells the shim the session is over. A daemon stop keeps it.
     // T937: an empty line makes the shim's wake listener check that the shim is alive, so a killed shim leaves no nc behind.
-    if (over) { s.server.close(); pokeWake(relayWakePath(home, s.pid), false); } else { s.server.unref(); s.sock?.destroy(); }
+    // T967: the connection goes too, so the shim's nc exits (closing the listener alone left it holding the harness's stdout).
+    if (over) { s.server.close(); s.sock?.destroy(); pokeWake(relayWakePath(home, s.pid), false); } else { s.server.unref(); s.sock?.destroy(); }
   };
 
   const open = (h: RelayHeader, done: (err?: Error) => void) => {
@@ -296,7 +297,9 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     // Only a shim whose session file the previous daemon left behind is resuming.
     if (h.resumed && existsSync(path)) releaseStaleLeases(node, h.pid);
     try { unlinkSync(path); } catch { /* absent */ }
-    const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer(), closers: [], ended: false };
+    // T967: half-open, so the client's EOF (the shim's stdin closed) ends the session, and removes its file, before nc sees the
+    // connection end: otherwise the shim could find the file still there, take it for a daemon restart and register again.
+    const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer({ allowHalfOpen: true }), closers: [], ended: false };
     sessions.set(h.pid, s);
     let taken = false;
     s.server.on("connection", (sock: Socket) => {
@@ -313,9 +316,11 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     const serve = (sock: Socket) => {
       taken = true;
       s.sock = sock;
+      reap();
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
         relay: { onClose: (cb) => { if (s.ended) cb(); else s.closers.push(cb); }, close: () => end(s, true) } };
       sock.on("error", () => end(s, true));
+      sock.on("end", () => end(s, true));
       sock.on("close", () => end(s, true));
       void run(node, p).catch((e: unknown) => { process.stderr.write(`[agentmbx] relay session ${h.pid}: ${(e as Error).message}\n`); end(s, true); sock.destroy(); });
     };
@@ -375,6 +380,18 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     for (const s of [...sessions.values()]) if (!alive(s.pid, s.ppid, t)) end(s, true);
   }, LIVENESS_MS);
   sweep.unref();
+  // T967: a SIGKILLed shim cannot stop its nc, which then holds the harness's stdout until the sweep above (Antigravity gives up on
+  // the instance after 100 ms and keeps the conversation's old tool list). One kill(pid, 0) per session ends it once the shim is
+  // reaped. It runs only while a session is live.
+  let reaped: ReturnType<typeof setInterval> | undefined;
+  const reap = () => {
+    if (reaped) return;
+    reaped = setInterval(() => {
+      for (const s of [...sessions.values()]) try { process.kill(s.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") end(s, true); }
+      if (!sessions.size) { clearInterval(reaped); reaped = undefined; }
+    }, REAPED_MS);
+    reaped.unref();
+  };
   const ctl = relayControlPath(home);
   try { unlinkSync(ctl); } catch { /* absent */ }
   control.listen(ctl, () => { try { chmodSync(ctl, 0o600); } catch { /* the home is private */ } });
@@ -384,7 +401,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   return {
     sessions,
     /** Daemon exit: retire every hosted session but keep the files, so each shim registers with the next daemon. */
-    stop() { clearInterval(sweep); control.close(); rpc.stop(); for (const s of [...sessions.values()]) end(s, false); },
+    stop() { clearInterval(sweep); clearInterval(reaped); reaped = undefined; control.close(); rpc.stop(); for (const s of [...sessions.values()]) end(s, false); },
   };
 }
 

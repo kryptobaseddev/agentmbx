@@ -448,6 +448,31 @@ export function projectLeadChecks(node, now = new Date()) {
         out.push({ id: "project-lead", subject: "*more*", level: "info", label: "project-lead checks bounded to 50 project offices" });
     return out;
 }
+/** Antigravity keeps a conversation's tool list when it restarts an MCP instance (T967), so a conversation opened before the
+ *  restart may show no mbx tools. agy names no conversation's start: an mbx instance born after its agy process is the evidence
+ *  (conversations open since before the instance started), and unreadable births say so. Read-only. */
+export function agyMcpRestarts(node, graceMs = 30_000) {
+    const out = [];
+    for (const d of listIdentityControls(node.store)) {
+        if (d.cli !== "agy" || !d.session_id.startsWith("mcp-") || d.session_id !== d.lease_session_id)
+            continue; // one per instance
+        const mcp = inspectLeaseProcess(d.mcp_pid), agy = inspectLeaseProcess(d.parent_pid);
+        if (mcp.alive !== true || agy.alive !== true || mcp.start !== d.mcp_start || agy.start !== d.parent_start)
+            continue; // not live now
+        const born = recordedStartEpochMs(d.mcp_start), agyBorn = recordedStartEpochMs(d.parent_start);
+        const subject = `agy pid ${d.parent_pid}`;
+        if (born === null || agyBorn === null) {
+            out.push({ id: "agy-mcp-restart", subject, level: "info", label: `${subject}: cannot tell whether its mbx MCP instance (pid ${d.mcp_pid}) restarted after its conversations started` });
+            continue;
+        }
+        if (born - agyBorn <= graceMs)
+            continue;
+        out.push({ id: "agy-mcp-restart", subject, level: "warn",
+            label: `${subject}: its mbx MCP instance (pid ${d.mcp_pid}) restarted ${new Date(born).toISOString()}, ${Math.round((born - agyBorn) / 60_000)} min after agy started; a conversation open since before then keeps its old tool list and may show no mbx tools`,
+            fix: `reconnect: start a new agy conversation, or quit agy and resume it with agy --conversation <id>; until then, in that conversation's shell: agentmbx identity claim <name> --cli agy --session "$ANTIGRAVITY_CONVERSATION_ID"` });
+    }
+    return out;
+}
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
 export function pendingIdentities(node) {
     const out = [];
@@ -1194,7 +1219,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
     }
     if (node) {
         for (const d of detect(ctx).filter((d) => d.found))
-            out.push(sessionReadiness(node, d.cli));
+            out.push(sessionReadiness(node, d.cli), ...(d.cli === "agy" ? agyMcpRestarts(node) : []));
         for (const c of kimiServerHooks(ctx.home))
             out.push(c);
         for (const c of kimiHookEvidence(node))
