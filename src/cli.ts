@@ -35,6 +35,7 @@ import { stopDecision, freshStopMail } from "./stop-hook.ts";
 import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
 import { dueLeadReminders, leadHistory } from "./lead-record.ts";
+import { backlogLine, projectBacklog } from "./project-backlog.ts";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode, type LeadState } from "./lead-seat.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, type SendProvenanceScope } from "./node.ts";
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
@@ -117,6 +118,7 @@ Messages
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
   agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
   agentmbx inbox --as <lead> --office [--project <dir>] [--limit N] [--json]   the lead's project office, newest first, metadata only; marks nothing read
+  agentmbx inbox --as <agent> --backlog [--json]   unresolved deliveries and urgency for the current project, counts only
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
   agentmbx ack <id>… | --all | --thread <id>  --as <agent> [--note "…"]
   agentmbx archive --as <agent> --before <UTC timestamp> [--preview] [--json] | archive --undo <batch> --as <agent>
@@ -451,12 +453,14 @@ async function run(argv: string[]) {
     "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
     "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
-    before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" }, office: { type: "boolean" },
+    before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" }, office: { type: "boolean" }, backlog: { type: "boolean" },
     target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" } } });
   if (o.help) return console.log(commandHelp(cmd));
   if (o.tasks !== undefined && (cmd !== "search" || pos.length || !o.json || o.project?.length !== 1 || o.limit !== undefined))
     die("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
   if (o.newest && cmd !== "inbox") die("--newest is for inbox only");
+  if (o.backlog && (cmd !== "inbox" || pos.length || o.office || o["owner-grant"] || o.all || o.newest || o.since !== undefined || o["needs-reply"] || o.from !== undefined || o.limit !== undefined || (o.project?.length ?? 0) > 1))
+    die("use inbox --backlog for unfiltered counts in the current project");
   if (o.office && (cmd !== "inbox" || o["owner-grant"] || o.all || o.since !== undefined || o["needs-reply"] || o.from !== undefined)) die("--office is for inbox only, with --limit, --project and --json");
   if (cmd === "ack" && (o.since !== undefined || o.limit !== undefined))
     die("ack does not filter by --since or --limit. List the inbox first and acknowledge specific IDs.");
@@ -945,6 +949,13 @@ async function run(argv: string[]) {
       readOnly: ["inbox", "search"].includes(cmd) }, (me, descriptor) => {
       switch (cmd) {
         case "inbox": {
+          if (o.backlog) {
+            const project = projectOf(process.cwd()), asked = (o.project as string[] | undefined)?.[0];
+            if (!project || (asked !== undefined && projectOf(asked) !== project))
+              die("inbox --backlog requires the current project folder");
+            const result = projectBacklog(node, me, project!);
+            return console.log(o.json ? JSON.stringify(result) : backlogLine(result));
+          }
           if (o.office) {
             // T970: the lead's office, newest first, metadata only; read-only (nothing is marked read or acked).
             const dir = (o.project as string[] | undefined)?.[0];

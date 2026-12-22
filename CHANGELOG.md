@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Check outstanding project mail in one read (T982, T983, T984).** Use `mbx_project {"view":"backlog"}` or `agentmbx inbox --as <agent> --backlog --json` from a session holding its mailbox in the current folder. Both count unresolved original deliveries, unique messages and urgent deliveries. Untagged mail for shared recipients appears separately in `unknownScope`. Only a held lead sees `digestCovered`, the count under pending office digest watermarks. It does not prove that anyone read the messages. The count excludes private office deliveries and messages copied to an office the reader cannot access, so it can omit a personal delivery addressed to another office too. Check the office separately. The read marks nothing and uses an index over outstanding deliveries across this host.
+
 ## 0.5.106
 
 v0.5.105 was tagged but never published: its release run timed out in the T973 held-daemon test (T979, a race in the test). 0.5.106 carries everything listed under 0.5.105 plus the entries below.

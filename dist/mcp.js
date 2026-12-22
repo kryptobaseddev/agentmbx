@@ -33,6 +33,7 @@ import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { messageReceipts, receiptsText } from "./receipt-query.js";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, OWN_DELIVERY_LIMIT, ownDelivery, receiptLine, recipientReceipts, sentPage } from "./receipts.js";
 import { forwardMessage, ledgerPage, officeLine, officeView, projectLeadView } from "./project-ledger.js";
+import { backlogLine, projectBacklog } from "./project-backlog.js";
 import { isLead } from "./lead-record.js";
 import { leadProbe, leadStateBrief } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
@@ -1823,7 +1824,8 @@ async function configureMcp(server, node, startupClosed, p) {
                 // These handlers only query SQLite. mbx_read advances delivery state despite its
                 // readOnlyHint, and whoami can rename, so neither belongs in this snapshot set.
                 // mbx_read and mbx_thread mark the reader's copies read (T207), so they take the write path.
-                const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
+                const backlog = name === "mbx_project" && a[0]?.view === "backlog";
+                const readOnly = backlog || ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
                 // Replay prepares its own process evidence before taking the held-read snapshot.
                 // Wrapping it again would inspect a fresh lease instance inside an open transaction.
                 // Catch-up pages through replay and takes its own held lease per path (read for fetch,
@@ -1853,6 +1855,8 @@ async function configureMcp(server, node, startupClosed, p) {
                     return node.store.db.prepare("SELECT * FROM messages WHERE thread=?").all(threadId).some(visible);
                 };
                 const result = withProcSnapshot(() => {
+                    if (backlog)
+                        return invoke();
                     if (readsProcInWrite())
                         procTable();
                     if (name === "mbx_whoami")
@@ -2624,10 +2628,10 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_project", {
         title: "Project ledger",
-        description: "The mail traffic of the project folder this session works in: messages stamped with the project or sent to or by its agents, oldest first, each with its recipients' roles, delivery states and liveness. History, not the office's unread (mbx_inbox project_inboxes). Bodies: your own mail only; the owner-designated lead sees every body. Page with next_cursor. Next: mbx_thread for one conversation; a lead can mbx_forward a message.",
-        inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).default(20),
+        description: "Mail for this session's project. Use view=backlog for current counts, context for lead recovery, office for private office mail. Default ledger pages history oldest first via next_cursor, with delivery states and liveness. Bodies are visible to participants and the designated lead. Next: mbx_thread for a conversation.",
+        inputSchema: { cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).optional(),
             project: z.string().max(1024).optional().describe("must be the folder this session works in (the default)"),
-            view: z.enum(["ledger", "office", "context"]).default("ledger").describe("office: lead only, unacked office mail newest first, metadata only; context: your lead context. Neither marks read") },
+            view: z.enum(["ledger", "office", "context", "backlog"]).default("ledger").describe("backlog counts unresolved project deliveries and urgency without reading mail. office lists lead-only mail metadata. context gives your lead context.") },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit, project: asked, view }) => {
         const { agent } = current();
@@ -2635,6 +2639,12 @@ async function configureMcp(server, node, startupClosed, p) {
             throw Object.assign(new Error("this session works in no project folder (home or /): no project ledger"), { code: "NO_PROJECT" });
         if (asked !== undefined && asked !== project)
             throw Object.assign(new Error(`a session sees only the ledger of the project it works in (${project})`), { code: "PROJECT_SCOPE" });
+        if (view === "backlog") {
+            if (cursor !== undefined || limit !== undefined)
+                throw Object.assign(new Error("backlog counts cannot be paged"), { code: "CURSOR_INVALID" });
+            const result = projectBacklog(node, agent, project);
+            return text(backlogLine(result), { ...result });
+        }
         if (view === "context") {
             // T977: the CLI's `lead context` for this MCP-held lease. cleo is not run here (a sync spawn would stall the server): its commands are listed.
             const ctx = leadContext(node, { project, agent });
