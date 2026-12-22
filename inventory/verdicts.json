@@ -3254,6 +3254,15 @@
     "proc-evidence.test.ts"
    ]
   },
+  "module:src/write-lock.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T968: Store.tx counts this thread's open write transactions; proc.ts reads (ps, kernel reader, /proc) call noteProcRead, which under MBX_TEST_PROC_WRITE_LOCK=1 fails a process read made while the store write lock is held.",
+   "tests": [
+    "daemon-rpc.test.ts",
+    "write-lock-proc-reads.test.ts"
+   ]
+  },
   "module:src/project-directory.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

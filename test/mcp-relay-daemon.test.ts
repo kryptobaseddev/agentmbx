@@ -1,4 +1,5 @@
 // T836: a session's MCP server runs inside the daemon behind the launcher's shell shim (sh + nc).
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";

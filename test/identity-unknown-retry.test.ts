@@ -2,6 +2,7 @@
 // UNKNOWN_RETRY_DELAYS_MS schedule; a definite refusal is thrown at once, so it adds no latency. Covers the CLI caller
 // check, the requester check that used to run once before the retry loop, and submitIdentityControl. The procSeams fake
 // BSD ps (T332) answers over real live pids, so these run on Linux CI too.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

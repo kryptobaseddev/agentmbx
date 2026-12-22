@@ -1,5 +1,6 @@
 // T930: an in-process MCP server moves onto the daemon relay at an idle point, keeping its pid, stdio, identity and tools.
 // Fixtures as in mcp-relay-daemon.test.ts: the test process plays the daemon (startMcpRelay) on an isolated temp home.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";

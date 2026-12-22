@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.ts";
+import { underWriteLock } from "./write-lock.ts";
 import { _resetPsEvidenceCache, currentProcView, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.ts";
 import type { Store } from "./store.ts";
 
@@ -178,13 +179,15 @@ export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEviden
   const out = new Map<number, ProcessEvidence>();
   const missing: number[] = [];
   for (const pid of new Set(pids.filter(p => Number.isSafeInteger(p) && p > 0))) {
-    if (pid === process.pid) { out.set(pid, inspectSelf()); continue; }
+    if (pid === process.pid && (selfEvidenceCache || !underWriteLock())) { out.set(pid, inspectSelf()); continue; }
     if (pid === process.ppid && parentEvidenceCache?.pid === pid) { out.set(pid, parentEvidenceCache.value); continue; }
     const cached = evidenceCache.get(pid);
     if (cached && now - cached.at <= EVIDENCE_CACHE_MS) out.set(pid, cached.value);
     else missing.push(pid);
   }
-  if (missing.length) {
+  // T968: under the store write lock only the caches answer; a miss is unknown, never a read (unknown still refuses).
+  if (missing.length && underWriteLock()) for (const pid of missing) out.set(pid, UNKNOWN_PROCESS);
+  else if (missing.length) {
     // Stamp answers with the inventory's read time (T340): a table shared for up to a second must not restart the
     // per-pid cache window, or one read could answer for nearly two seconds.
     const { at, found } = psInspectBatch(missing);

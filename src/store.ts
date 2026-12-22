@@ -8,6 +8,7 @@ import type { Envelope } from "./envelope.ts";
 import { privatePath } from "./private-files.ts";
 import { stage } from "./rpc-stages.ts";
 import { version } from "./version.ts";
+import { writeLockSeams } from "./write-lock.ts";
 
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
 /** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
@@ -513,7 +514,7 @@ export class Store {
     const asked = depth || readOnly ? 0 : performance.now();
     this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
     const locked = depth || readOnly ? 0 : performance.now();
-    if (locked) stage("store: begin (write lock)");
+    if (locked) { stage("store: begin (write lock)"); writeLockSeams.open++; }
     this.txDepth++;
     let committed = false;
     try {
@@ -543,6 +544,7 @@ export class Store {
       throw original;
     } finally {
       this.txDepth = depth; if (!depth) this.txFailure = null;
+      if (locked) writeLockSeams.open--;
       if (locked) this.noteSlowTransaction(locked - asked, performance.now() - locked);
       const queued = depth ? undefined : afterCommits.get(this.db);
       if (queued) {

@@ -1,0 +1,78 @@
+// T968: no write transaction performs a process-evidence read, and a lease row that changes between the read and the transaction
+// is refused (or re-read once, fresh, and then refused).
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Store } from "../src/store.ts";
+import { IdentityLeases, inspectLeaseProcess, inspectLeaseProcesses, _resetEvidenceCacheForTests, type LeaseHolder, type ProcessEvidence } from "../src/identity-leases.ts";
+import { processEvidenceSpawns, psEvidenceTable, readLinuxProcess, readProcsFresh, _resetProcCache, procTable } from "../src/proc.ts";
+import { writeLockSeams } from "../src/write-lock.ts";
+
+function guarded(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-write-lock-")), store = new Store(home), prior = writeLockSeams.guard;
+  writeLockSeams.guard = true; writeLockSeams.violations.length = 0;
+  t.after(() => { writeLockSeams.guard = prior; writeLockSeams.violations.length = 0; store.close(); rmSync(home, { recursive: true, force: true }); });
+  return store;
+}
+const self = (): LeaseHolder => ({ pid: process.pid, start: inspectLeaseProcess(process.pid).start!, keyFp: "aaaa-aaaa-aaaa-aaaa", cli: "test", sessionId: "s" });
+
+test("under the write lock evidence entry points answer unknown without reading; the seam fails a read that gets through", (t) => {
+  const store = guarded(t);
+  _resetProcCache(); _resetEvidenceCacheForTests();
+  const spawns = processEvidenceSpawns.count;
+  store.tx(() => {
+    assert.equal(psEvidenceTable(0), null);
+    assert.deepEqual([...readProcsFresh([process.pid])], [[process.pid, null]]);
+    assert.equal(procTable(0).size, 0);
+    assert.deepEqual(inspectLeaseProcess(process.pid), { alive: null, start: null }, "a cold cache is unknown, not a read");
+    store.tx(() => assert.deepEqual(inspectLeaseProcesses([process.ppid]).get(process.ppid), { alive: null, start: null }));
+  });
+  assert.equal(processEvidenceSpawns.count, spawns, "nothing was spawned under the lock");
+  // A read that reaches the platform under the lock (any path that skips the entry points) fails under the guard.
+  assert.throws(() => store.tx(() => readLinuxProcess(process.pid)), { code: "PROC_READ_UNDER_WRITE_LOCK" });
+  assert.equal(writeLockSeams.violations.length, 1);
+  writeLockSeams.violations.length = 0;
+  // A read snapshot (BEGIN, no writer slot) and no transaction read as before.
+  assert.equal(store.readTx(() => inspectLeaseProcess(process.pid)).alive, true);
+  assert.equal(inspectLeaseProcess(process.pid).alive, true);
+  // A table read before the lock still answers inside it.
+  assert.ok(procTable(0).size > 0);
+  assert.ok(store.tx(() => procTable().size) > 0);
+  assert.equal(writeLockSeams.open, 0);
+  assert.deepEqual(writeLockSeams.violations, []);
+});
+
+test("claim, withHeld, renew and release read real process evidence only outside the write lock", (t) => {
+  const store = guarded(t), leases = new IdentityLeases(store), holder = self();
+  _resetEvidenceCacheForTests();
+  const lease = leases.claim("worker", holder);
+  _resetEvidenceCacheForTests();
+  assert.equal(leases.withHeld("worker", lease.token, () => { store.set("k", "v"); return 1; }), 1);
+  _resetEvidenceCacheForTests();
+  assert.equal(leases.renew("worker", lease.token).token, lease.token);
+  assert.equal(leases.release("worker", lease.token), true);
+  assert.deepEqual(writeLockSeams.violations, []);
+});
+
+test("a lease row changed between the evidence read and the transaction is refused", (t) => {
+  const store = guarded(t), holder = self();
+  let mutate: (() => void) | null = null;
+  // The inspect seam runs where the evidence is read: a concurrent writer changes the row right after it.
+  const inspect = (pid: number): ProcessEvidence => { const p = inspectLeaseProcess(pid); const m = mutate; mutate = null; m?.(); return p; };
+  const leases = new IdentityLeases(store, { inspect });
+  const lease = leases.claim("worker", holder);
+  // A successor generation (new token) between the read and the lock: the held operation never runs.
+  mutate = () => store.db.prepare("UPDATE identity_leases SET token='successor' WHERE name='worker'").run();
+  let ran = false;
+  assert.throws(() => leases.withHeld("worker", lease.token, () => { ran = true; }), { code: "IDENTITY_LEASE_LOST" });
+  assert.equal(ran, false);
+  // Same token, a different holder birth: the evidence read does not pair with the new row, so it is re-read once, fresh, and
+  // the fresh read refuses (the live process is not the recorded holder).
+  store.db.prepare("UPDATE identity_leases SET token=? WHERE name='worker'").run(lease.token);
+  mutate = () => store.db.prepare("UPDATE identity_leases SET holder_start='ps-utc:Thu Jan  1 00:00:00 1970' WHERE name='worker'").run();
+  assert.throws(() => leases.withHeld("worker", lease.token, () => { ran = true; }), { code: "IDENTITY_LEASE_LOST" });
+  assert.equal(ran, false);
+  assert.deepEqual(writeLockSeams.violations, []);
+});

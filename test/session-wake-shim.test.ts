@@ -1,5 +1,6 @@
 // T937: a relayed Claude session is woken by its own relay shim (Claude's child), never by a post from the daemon's pid,
 // which Claude Code 2.1.224+ holds for approval in a bypassPermissions session.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";

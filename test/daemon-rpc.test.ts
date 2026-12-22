@@ -1,4 +1,5 @@
 // T929: MBXRPC1 on the daemon's control socket answers the CLI's --json data, for the caller its peer credentials name.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
