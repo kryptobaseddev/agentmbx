@@ -27,6 +27,7 @@ export declare const TASK_LIMITS: {
     readonly maxNote: 4000;
     readonly maxReason: 2000;
     readonly maxBodyBytes: number;
+    readonly maxGrantBytes: 8192;
     readonly maxIntentHorizonMs: number;
 };
 export interface TaskHolder {
@@ -135,11 +136,15 @@ export interface TaskChildSpec {
     title: string;
     acceptance: string[];
 }
-/** Prose that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
+/** Content that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
 export interface TaskBodyContent {
     note?: string;
     reason?: string;
     children?: TaskChildSpec[];
+    /** A CLEO Nexus mutation grant: a compact JWS exactly as Nexus issued it. Sealed content, never meta. AgentMBX treats it
+     *  as opaque: checkTaskBody checks its form only (three base64url segments, at most TASK_LIMITS.maxGrantBytes) and never
+     *  decodes or verifies it; CLEO does. */
+    mutation_grant?: string;
 }
 /** Null when x is valid task body content. */
 export declare function checkTaskBody(x: unknown): string | null;

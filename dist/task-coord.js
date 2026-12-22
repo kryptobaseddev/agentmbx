@@ -21,7 +21,7 @@ const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 /** Caps: lists in metadata and in the body. Metadata as a whole must also pass envelope checkMetadata (4 KiB, depth 4, 64 keys). */
 export const TASK_LIMITS = { maxList: 50, maxSeq: Number.MAX_SAFE_INTEGER, maxMetaBytes: 2048, maxChildren: 20, maxAcs: 20,
-    maxTitle: 200, maxAcText: 500, maxNote: 4000, maxReason: 2000, maxBodyBytes: 64 * 1024, maxIntentHorizonMs: 24 * 60 * 60 * 1000 };
+    maxTitle: 200, maxAcText: 500, maxNote: 4000, maxReason: 2000, maxBodyBytes: 64 * 1024, maxGrantBytes: 8192, maxIntentHorizonMs: 24 * 60 * 60 * 1000 };
 const COMMON = ["v", "op", "stage", "task", "seq", "project", "epoch", "expires_at", "code", "holder", "lease_expires_at"];
 /** Fields each op may carry on top of COMMON. */
 const OP_FIELDS = {
@@ -249,6 +249,8 @@ export function taskActor(e, o) {
     return { address: e.from, agent, host, host_key: e.sig?.key ?? null, verification,
         on_behalf_of: typeof e.meta?.on_behalf_of === "string" ? e.meta.on_behalf_of : null, verified, leased: verified && verification === "leased" };
 }
+const BODY_KEYS = new Set(["note", "reason", "children", "mutation_grant"]);
+const COMPACT_JWS_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 const FENCE_OPEN = "~~~" + TASK_BODY_V1;
 const FENCE_CLOSE = "~~~";
 /** Null when x is valid task body content. */
@@ -256,12 +258,15 @@ export function checkTaskBody(x) {
     if (!isPlain(x))
         return "bad task body: must be a plain object";
     for (const k of Object.keys(x))
-        if (k !== "note" && k !== "reason" && k !== "children")
+        if (!BODY_KEYS.has(k))
             return "bad task body: field " + JSON.stringify(k.slice(0, 40));
     if (x.note !== undefined && (typeof x.note !== "string" || x.note.length > TASK_LIMITS.maxNote))
         return "bad task body note";
     if (x.reason !== undefined && (typeof x.reason !== "string" || x.reason.length > TASK_LIMITS.maxReason))
         return "bad task body reason";
+    if (x.mutation_grant !== undefined && (typeof x.mutation_grant !== "string" || x.mutation_grant.length > TASK_LIMITS.maxGrantBytes
+        || !COMPACT_JWS_RE.test(x.mutation_grant)))
+        return "bad task body mutation_grant: expected a compact JWS";
     if (x.children !== undefined) {
         if (!Array.isArray(x.children) || x.children.length < 1 || x.children.length > TASK_LIMITS.maxChildren)
             return "bad task body children";
