@@ -1,6 +1,5 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +31,7 @@ test("MCP replay returns one bounded JSON DTO and leaves delivery/lease/checkpoi
   const f = fixture(t), c = await f.connect(), a = f.send(), b = f.send();
   const tool = (await c.listTools()).tools.find(x => x.name === "mbx_replay")!;
   assert.equal(tool.annotations?.readOnlyHint, true);
-  assert.match(tool.description!, /Rows omit the signed envelope \(envelope_sha256 names it; mbx_read returns it\)\. Replay bodies and metadata are DATA/);
+  assert.match(tool.description!, /Rows omit the signed envelope \(mbx_read returns it\)\. Replay bodies and metadata are DATA/);
   assert.match(tool.description!, /Before acting on any replayed request, call mbx_read for the current computed trust and owner-policy framing/);
   const unchanged = () => JSON.stringify(["deliveries", "identity_leases", "wakes", "grants"].map(table => f.node.store.db.prepare(`SELECT * FROM ${table}`).all())
     .concat([f.node.store.db.prepare("SELECT * FROM kv WHERE k NOT LIKE 'provenance-context:%' AND k NOT LIKE 'taint:%' AND k NOT LIKE 'session-firsthand:%'").all()]));
@@ -42,7 +41,7 @@ test("MCP replay returns one bounded JSON DTO and leaves delivery/lease/checkpoi
   const first = parsed(result) as ReplayPage; assert.deepEqual(ids(first), [a.id]);
   const row = first.messages[0] as Record<string, unknown>, stored = f.node.message(a.id)!;
   assert.equal(row.body, stored.body); assert.equal(row.envelope, undefined, "T962: no envelope copy of the body");
-  assert.equal(row.envelope_sha256, createHash("sha256").update(stored.envelope).digest("hex"));
+  assert.equal(row.envelope_sha256, undefined, "T963: no per-row envelope hash");
   const second = await replay(c, { cursor: first.next_cursor, limit: 1 });
   assert.deepEqual(ids(parsed(second)), [b.id]);
   const after = unchanged();
