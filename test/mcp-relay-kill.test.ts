@@ -27,7 +27,7 @@ for (const how of ["SIGKILL", "stdin EOF"] as const) test(`T967: ${how} of the r
   const holder = spawn("/bin/sleep", ["30"], { stdio: ["ignore", "pipe", "ignore"] });
   const shim = spawn("/bin/sh", [launcher, "mcp"], { env, stdio: [how === "SIGKILL" ? holder.stdout : "pipe", "pipe", "ignore"] });
   let eof = false;
-  shim.stdout.on("end", () => { eof = true; }).resume();
+  shim.stdout!.on("end", () => { eof = true; }).resume();
   t.after(() => { shim.kill("SIGKILL"); holder.kill(); relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   let nc: number | undefined;
   for (let i = 0; i < 200 && !(relay.sessions.size && (nc = Number(ncOf(shim.pid!)) || undefined)); i++) await new Promise(r => setTimeout(r, 50));
