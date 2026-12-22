@@ -2199,6 +2199,15 @@
     "prompt-hook.test.ts"
    ]
   },
+  "module:src/hook-lines.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T973: the bound prompt and post-tool hook decisions (hookMailLines, hookText, agyWatcherNote) shared by cli.ts (node hook) and mcp-relay.ts (daemon Codex and agy answers), so both paths print the same bytes.",
+   "tests": [
+    "provider-hook.test.ts",
+    "hooks.test.ts"
+   ]
+  },
   "module:src/housekeeping.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3756,7 +3765,7 @@
   "module:src/stop-hook.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T923: the one Claude Stop decision (claudeStopDecision) and the Stop fresh-mail filter; imported by cli.ts (node hook) and mcp-relay.ts (daemon MBXSTOP1 answer).",
+   "reason": "T923/T973: the one Claude, Codex and agy Stop decision (stopDecision) and the Stop fresh-mail filter; imported by cli.ts (node hook) and mcp-relay.ts (daemon MBXSTOP1, MBXCODEXSTOP1, MBXAGYSTOP1 answers).",
    "tests": [
     "stop-hook.test.ts",
     "hook-stop-read.test.ts"

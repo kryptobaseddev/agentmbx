@@ -15,28 +15,47 @@ import { runMcp } from "./mcp.js";
 import { relaySessionDir, relayWakePath } from "./mcp-lifecycle.js";
 export { relaySessionDir };
 import { expireProcTables, LSOF, procTable, readProcsFreshAsync, recordedStartEpochMs } from "./proc.js";
-import { claudeBoundAgent, runPromptFastPath } from "./prompt-hook.js";
+import { boundHookAgent, controlKey, runPromptFastPath } from "./prompt-hook.js";
+import { agyHookInput, agyStopEligible } from "./agy-hook.js";
+import { agyWatcherNote, hookMailLines, hookText, unackedDeliveries } from "./hook-lines.js";
 import { readPostToolMarker, writePostToolLast } from "./posttool.js";
 import { activityKey } from "./identity-availability.js";
-import { policyBrief } from "./policy.js";
-import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.js";
+import { delegationNote } from "./policy.js";
 import { logHookSkip } from "./hook-entry.js";
-import { claudeStopDecision } from "./stop-hook.js";
+import { stopDecision } from "./stop-hook.js";
 import { startRpcHost } from "./daemon-rpc.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
 const LIVENESS_MS = 5_000, REAPED_MS = 50;
 /**
+ * T973 review: the launcher's nc gives up 2 s after it starts, then runs the node hook with the same input. An answer the daemon
+ * commits after that is written to a socket nobody reads, and the node hook then finds its markers moved (a lost notice or Stop
+ * continuation). So every hook answer must finish inside the shim's window, counted from the earlier of the connection's accept
+ * and the shim's own clock: the launcher sends `date +%s` as a trailing field, because a daemon loop held by an earlier request
+ * accepts a queued connection late. A whole-second stamp only moves the end earlier, never later. Store waits are cut to what is
+ * left, a request with under HOOK_MARGIN_MS left answers `full` at once, and nothing commits past the window less the margin.
+ */
+export const SHIM_WAIT_MS = 2000, HOOK_MARGIN_MS = 300;
+/** The epoch ms by which this hook answer must have committed, or null when it has no time left (answer `full`). */
+export function hookWindowEnd(acceptedAt, stamp, now = Date.now()) {
+    const shim = stamp !== undefined && /^\d{1,12}$/.test(stamp) ? Number(stamp) * 1000 : Infinity;
+    const end = Math.min(acceptedAt, shim) + SHIM_WAIT_MS - HOOK_MARGIN_MS;
+    return end - now >= HOOK_MARGIN_MS ? end : null;
+}
+/**
  * T898: the Claude prompt hook answered by the daemon, so the launcher's sh + nc replaces a node start on every prompt.
- * `MBXHOOK1 <provider pid> <base64 hook JSON>` → `ok` (answered, nothing to say), `ok <base64 output>` or `full` (run the node hook).
+ * `MBXHOOK1 <provider pid> <base64 hook JSON> [<shim epoch s>]` → `ok` (answered, nothing to say), `ok <base64 output>` or `full` (run the node hook).
  * It runs the same read-only fast path with bounded store waits. Trust: the provider pid is the caller's claim, as the hook's own
  * parent was; any process of this user can already read the store and the hook state files, so this grants nothing new.
  */
-export function promptHookAnswer(home, line) {
-    const [magic, ppid, b64, ...rest] = line.trim().split(" ");
+export function promptHookAnswer(home, line, acceptedAt = Date.now()) {
+    const [magic, ppid, b64, stamp, ...rest] = line.trim().split(" ");
     const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
     if (magic !== "MBXHOOK1" || rest.length || !(pid > 1) || !b64)
+        return "full\n";
+    const end = hookWindowEnd(acceptedAt, stamp);
+    if (end === null)
         return "full\n";
     let input;
     try {
@@ -49,7 +68,7 @@ export function promptHookAnswer(home, line) {
         return "full\n";
     let out = "";
     try {
-        if (!runPromptFastPath({ home, deadlineMs: 6000, input: input, ppid: pid, out: (t) => { out += t; } }))
+        if (!runPromptFastPath({ home, deadlineMs: end - Date.now(), input: input, ppid: pid, out: (t) => { out += t; } }))
             return "full\n";
     }
     catch (e) {
@@ -61,16 +80,36 @@ export function promptHookAnswer(home, line) {
     return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
 }
 /**
- * T899: the Claude PostToolUse hook's node path, answered by the daemon on its own store connection (no node start, no write-lock
- * contention with the daemon). Same decision as cli.ts hook() for claude post-tool: a bound session records its activity, compares
- * its unread ids with the last ones it was told, and names the count once per new id. `MBXPOST1 <provider pid> <base64 hook JSON>`
- * → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, or any error: the node hook decides). Trust as for MBXHOOK1.
+ * T899, T923, T973: the bound-session hooks answered by the daemon on its own store connection, with the node hook's own decisions
+ * (src/hook-lines.ts, src/stop-hook.ts), so the launcher's sh + nc replaces a node start. `<WORD> <provider pid> <base64 hook JSON>`
+ * → `ok` (answered, nothing to say), `ok <base64 output>` or `full` (run the node hook with the same input). The word names the
+ * provider and the event, so one provider's semantics and output shape never apply to another's input.
+ *
+ * Full, so the node hook decides: an unknown word, bad input, a session not bound to this provider process (binding, lease and
+ * session row must agree, the binding's provider pid is the shim's parent, and its MCP holder is alive with the recorded birth), a
+ * prompt whose resume entry is not taken yet (the resume notice is the node hook's), and any error, a busy store included. The
+ * decision and all its writes are one transaction, rolled back before any `full`, and it never commits after the shim's window
+ * (hookWindowEnd), so a node fallback always decides from the same store state. The launcher keeps environment-dependent hooks
+ * (MBX_STOP_DIGEST, MBX_SELF_WATCH) on node, so the daemon decides with none of its own: digest off, no watch override.
+ * Trust as for MBXHOOK1: any process of this user can already read the store and the hook state files.
  */
-export function postToolAnswer(node, line) {
-    const [magic, ppid, b64, ...rest] = line.trim().split(" ");
+const PROVIDER_WORDS = {
+    MBXPOST1: { cli: "claude", event: "post-tool" },
+    MBXSTOP1: { cli: "claude", event: "stop" },
+    MBXCODEXHOOK1: { cli: "codex", event: "prompt" },
+    MBXCODEXSTOP1: { cli: "codex", event: "stop" },
+    MBXAGYHOOK1: { cli: "agy", event: "prompt" },
+    MBXAGYPOST1: { cli: "agy", event: "post-tool" },
+    MBXAGYSTOP1: { cli: "agy", event: "stop" },
+};
+export const isProviderHookLine = (buf) => Object.hasOwn(PROVIDER_WORDS, buf.slice(0, buf.indexOf(" ")));
+export function providerHookAnswer(node, line, acceptedAt = Date.now()) {
+    const [magic, ppid, b64, stamp, ...rest] = line.trim().split(" ");
+    const word = Object.hasOwn(PROVIDER_WORDS, magic ?? "") ? PROVIDER_WORDS[magic] : undefined;
     const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
-    if (magic !== "MBXPOST1" || rest.length || !(pid > 1) || !b64)
+    if (!word || rest.length || !(pid > 1) || !b64)
         return "full\n";
+    const { cli, event } = word;
     let input;
     try {
         input = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
@@ -78,83 +117,102 @@ export function postToolAnswer(node, line) {
     catch {
         return "full\n";
     }
-    const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
-    if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid))
+    if (!input || typeof input !== "object" || Array.isArray(input))
         return "full\n";
+    if (cli === "agy")
+        input = agyHookInput(input);
+    const raw = cli === "claude" ? input.session_id : input.session_id ?? input.sessionId ?? input.thread_id;
+    if (typeof raw !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(raw))
+        return "full\n";
+    const sid = raw;
+    const end = hookWindowEnd(acceptedAt, stamp);
+    if (end === null)
+        return "full\n";
+    let after = null;
+    const prior = node.store.busyTimeout();
     try {
-        const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
-        if (!agent)
+        // The MCP holder of a shared or Codex binding must be the live process the binding names (pid and birth), read before the
+        // write lock (T968); the transaction re-checks that the binding and its lease still name that holder.
+        let holder = null;
+        if (cli !== "claude") {
+            const d = JSON.parse(node.store.get(controlKey(cli, sid)) ?? "null");
+            if (!d || typeof d.mcp_pid !== "number" || typeof d.mcp_start !== "string")
+                return "full\n";
+            const ev = inspectLeaseProcess(d.mcp_pid);
+            if (ev.alive !== true || ev.start !== d.mcp_start)
+                return "full\n";
+            holder = { pid: d.mcp_pid, start: d.mcp_start };
+        }
+        // Store waits end with the shim's window (as daemon-rpc.ts bounds them by the caller's deadline), never the 5 s default.
+        const left = end - Date.now();
+        if (left < 1)
             return "full\n";
-        // Read the marker BEFORE the mailbox query (T342 review medium 1): a delivery committing after it bumps it again.
-        const marker = readPostToolMarker(node.home, "claude", sid);
-        const done = () => { if (marker !== null)
-            writePostToolLast(node.home, "claude", sid, marker); };
-        node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
-        const key = `toolseen:claude:${sid}:${agent}`;
-        const previous = new Set(JSON.parse(node.store.get(key) ?? "[]"));
-        const ids = node.store.db.prepare(`SELECT d.msg_id FROM deliveries d WHERE d.agent=? AND d.state NOT IN ('acked','read') AND ${LIVE_DELIVERY_SQL} ORDER BY d.msg_id`).all(agent)
-            .map((r) => `${agent}:${r.msg_id}`);
-        const snapshot = JSON.stringify(ids);
-        if (snapshot !== node.store.get(key))
-            node.store.set(key, snapshot);
-        if (!ids.some((id) => !previous.has(id))) {
-            done();
-            return "ok\n";
-        }
-        const n = node.newCount(agent);
-        let out = "";
-        if (n) {
-            const brief = policyBrief(node.store.db, agent, node.host), briefKey = `policy-noticed:claude:${sid}:${agent}`;
-            const newBrief = brief && node.store.get(briefKey) !== brief;
-            out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: `[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}` } }) + "\n";
-            if (newBrief)
-                node.store.set(briefKey, brief);
-        }
-        done();
-        return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
-    }
-    catch {
-        return "full\n";
-    }
-}
-/**
- * T923: the Claude Stop hook answered by the daemon, with the node hook's own decision (claudeStopDecision). `MBXSTOP1 <provider pid>
- * <base64 hook JSON>` → `ok`, `ok <base64 output>` or `full` (unbound, not this provider, bad input or any error: the node hook decides).
- * The launcher sends it only while MBX_STOP_DIGEST is unset, so the digest is off here. Unlike MBXHOOK1 a busy store answers full:
- * a Stop can carry a continuation that must not be lost. The decision and all its writes are one transaction, rolled back before
- * any `full`, so the node hook then decides from the same store state. Trust as for MBXHOOK1.
- */
-export function stopAnswer(node, line) {
-    const [magic, ppid, b64, ...rest] = line.trim().split(" ");
-    const pid = /^\d{1,10}$/.test(ppid ?? "") ? Number(ppid) : NaN;
-    if (magic !== "MBXSTOP1" || rest.length || !(pid > 1) || !b64)
-        return "full\n";
-    let input;
-    try {
-        input = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-    }
-    catch {
-        return "full\n";
-    }
-    const sid = input && typeof input === "object" && !Array.isArray(input) ? input.session_id : undefined;
-    if (typeof sid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sid))
-        return "full\n";
-    try {
+        node.store.setBusyTimeout(left);
         const out = node.store.tx(() => {
-            const agent = claudeBoundAgent(node.store.db, sid, pid)?.agent;
-            if (!agent)
+            const bound = boundHookAgent(node.store.db, cli, sid, pid);
+            if (!bound)
                 return null;
-            node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: false }));
-            return claudeStopDecision(node, agent, sid, false);
+            const { agent, session } = bound;
+            if (holder) {
+                const d = JSON.parse(node.store.get(controlKey(cli, sid)) ?? "null");
+                if (d?.mcp_pid !== holder.pid || d?.mcp_start !== holder.start)
+                    return null;
+            }
+            // The first bound prompt of each entry carries the resume notice and records the entry: that is the node hook's job.
+            if (event === "prompt" && node.store.get(`resume-entry:${cli}:${session.pid}`) !== `${session.pid_start ?? "?"} ${sid}`)
+                return null;
+            node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: cli !== "claude" }));
+            let text = "";
+            if (event === "stop")
+                text = cli === "agy" && !agyStopEligible(input) ? "" : stopDecision(node, cli, agent, sid, false);
+            else if (event === "post-tool") {
+                // Read the marker BEFORE the mailbox query (T342 review medium 1): a delivery committing after it bumps it again.
+                const marker = readPostToolMarker(node.home, cli, sid);
+                after = () => { if (marker !== null)
+                    writePostToolLast(node.home, cli, sid, marker); };
+                const key = `toolseen:${cli}:${sid}:${agent}`;
+                const previous = new Set(JSON.parse(node.store.get(key) ?? "[]"));
+                const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+                const snapshot = JSON.stringify(ids);
+                if (snapshot !== node.store.get(key))
+                    node.store.set(key, snapshot);
+                if (ids.some((id) => !previous.has(id))) {
+                    const lines = hookMailLines(node, cli, "post-tool", agent, sid, input);
+                    if (lines.length)
+                        text = hookText(cli, "PostToolUse", lines.join("\n"));
+                }
+            }
+            else {
+                const lines = hookMailLines(node, cli, "prompt", agent, sid, input);
+                if (cli === "agy") {
+                    const w = agyWatcherNote(node, agent, sid, () => !!delegationNote(node.store.db, agent, node.host), {});
+                    if (w)
+                        lines.push(w);
+                }
+                if (lines.length)
+                    text = hookText(cli, "UserPromptSubmit", lines.join("\n"));
+            }
+            if (Date.now() > end)
+                throw new Error("too slow: the launcher may have run the node hook");
+            return text;
         });
         if (out === null)
             return "full\n";
+        after?.();
         return out ? `ok ${Buffer.from(out, "utf8").toString("base64")}\n` : "ok\n";
     }
     catch {
         return "full\n";
     } // rolled back: no marker moved
+    finally {
+        try {
+            node.store.setBusyTimeout(prior);
+        }
+        catch { /* closed */ }
+    }
 }
+/** T899 (MBXPOST1) and T923 (MBXSTOP1): the Claude words, now answered by providerHookAnswer. */
+export const postToolAnswer = providerHookAnswer, stopAnswer = providerHookAnswer;
 /** `MBXRELAY1 <pid> <ppid> <reconnects> <base64 cwd> <base64 env -0>` */
 export function parseRelayHeader(line) {
     const [magic, pid, ppid, n, cwd, env, ...rest] = line.trim().split(" ");
@@ -417,6 +475,7 @@ export function startMcpRelay(node, opts = {}) {
     // allowHalfOpen: the shim's nc half-closes after its header line and waits for the answer, which comes after async checks.
     const control = createServer({ allowHalfOpen: true }, (c) => {
         let buf = "";
+        const acceptedAt = Date.now(); // T973 review: a hook's window counts from here (or the shim's own stamp, if earlier)
         c.setTimeout(10_000, () => c.destroy());
         c.on("error", () => c.destroy());
         c.on("data", (d) => {
@@ -437,17 +496,13 @@ export function startMcpRelay(node, opts = {}) {
                 return;
             c.pause();
             if (buf.startsWith("MBXHOOK1 ")) {
-                c.end(promptHookAnswer(home, buf.slice(0, nl)));
+                c.end(promptHookAnswer(home, buf.slice(0, nl), acceptedAt));
                 return;
             }
-            if (buf.startsWith("MBXPOST1 ")) {
-                c.end(postToolAnswer(node, buf.slice(0, nl)));
+            if (isProviderHookLine(buf)) {
+                c.end(providerHookAnswer(node, buf.slice(0, nl), acceptedAt));
                 return;
-            }
-            if (buf.startsWith("MBXSTOP1 ")) {
-                c.end(stopAnswer(node, buf.slice(0, nl)));
-                return;
-            }
+            } // MBXPOST1, MBXSTOP1, T973's Codex and agy words
             if (buf.startsWith("MBXRPC1 ")) {
                 rpc.serve(c, buf, HEADER_MAX);
                 return;

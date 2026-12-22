@@ -19,7 +19,7 @@ import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hud
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.ts";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.ts";
-import { agyHookInput, agyHookOutput, agyStopEligible, AGY_CLI_FALLBACK, AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER, AGY_NAG_MS } from "./agy-hook.ts";
+import { agyHookInput, agyStopEligible, AGY_CLI_FALLBACK } from "./agy-hook.ts";
 import { resumeNotice, takeResumeEntry, takeServeEntry } from "./resume-notice.ts";
 import { missedCount } from "./catchup.ts";
 import { ancestors, processEvidenceSpawns, withProcSnapshot } from "./proc.ts";
@@ -31,7 +31,8 @@ import { messageReceipts, receiptsText, waitForReceipts, type MessageReceipts, t
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.ts";
 import { closeIdlePersonas } from "./persona-gc.ts";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
-import { claudeStopDecision, freshStopMail } from "./stop-hook.ts";
+import { stopDecision, freshStopMail } from "./stop-hook.ts";
+import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
 import { dueLeadReminders, leadHistory } from "./lead-record.ts";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadState, makeLeadMode, modeGeneration, storeLeadMode, type LeadState } from "./lead-seat.ts";
@@ -39,7 +40,7 @@ import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxN
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { sessionStartLeadAudit } from "./lead-grants.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
-import { storedPolicies, activePolicies, dueReminders, policyBrief, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
+import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
   makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
@@ -48,7 +49,7 @@ import { installKind, version } from "./version.ts";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
-import { dispatchWakes, hasWakeAuthority, humanPromptKey, inboxCommand, isHumanPrompt, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, isWakePrompt, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
+import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { bindInstruction, issueBindTicket } from "./bind-ticket.ts";
 import { activityKey, identityAvailability, parseActivity } from "./identity-availability.ts";
@@ -2382,43 +2383,9 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         if (snapshot !== node.store.get(key)) node.store.set(key, snapshot);
         if (!ids.some((id) => !previous.has(id))) { posttoolDone(); return; }
       }
-      if (event === "prompt" && isHumanPrompt(input.prompt)) node.store.set(humanPromptKey(agent), new Date().toISOString());
       if (event === "prompt" || event === "post-tool") {
-        const n = node.newCount(agent), lines: string[] = [];
-        // A wake prompt is itself the notice: don't repeat it in the same turn (owner, 2026-10-02).
-        const wakePrompt = event === "prompt" && isWakePrompt(input.prompt);
-        // The policy recap is sent once per session, and again only when the policies change.
-        const brief = policyBrief(node.store.db, agent, node.host), briefKey = `policy-noticed:${cli}:${sid ?? process.ppid}:${agent}`;
-        const newBrief = brief && node.store.get(briefKey) !== brief;
-        // T584: a prompt names an unread id once. Post-tool keeps its own toolseen gate above.
-        // The snapshot is recorded on a wake prompt too, so the next human prompt does not repeat those ids.
-        if (event === "prompt") {
-          const promptKey = `promptseen:${cli}:${sid ?? process.ppid}:${agent}`;
-          const previous = new Set<string>(JSON.parse(node.store.get(promptKey) ?? "[]"));
-          const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
-          const snapshot = JSON.stringify(ids);
-          if (snapshot !== (node.store.get(promptKey) ?? "[]")) node.store.set(promptKey, snapshot);
-          if (n && !wakePrompt && ids.some((id) => !previous.has(id))) {
-            lines.push(`[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}`);
-            if (newBrief) node.store.set(briefKey, brief);
-          }
-        } else if (n && !wakePrompt) {
-          lines.push(`[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}`);
-          if (newBrief) node.store.set(briefKey, brief);
-        }
-        // T670: read-but-unacked mail is not unread. A prompt names it once per session and again only when that set changes.
-        if (event === "prompt" && !wakePrompt) {
-          const readKey = `readseen:${cli}:${sid ?? process.ppid}:${agent}`;
-          const readIds = unackedDeliveries(node, agent).filter((r) => r.state === "read").map(r => r.msg_id);
-          const readSnap = JSON.stringify(readIds);
-          if (readSnap !== (node.store.get(readKey) ?? "[]")) {
-            node.store.set(readKey, readSnap);
-            if (readIds.length) lines.push(`[mbx] ${readAckLine(readIds.length)}`);
-          }
-          // T765: work mail read 30+ min ago with no reply or ack is named by id (shares its throttle with the Stop reminder).
-          const due = unansweredReminder(node, agent, `${cli}:${sid ?? process.ppid}`);
-          if (due) lines.push(due);
-        }
+        // T973: the mail lines are shared with the daemon's Codex and agy answers (src/hook-lines.ts).
+        const lines = hookMailLines(node, cli, event, agent, String(sid ?? process.ppid), input);
         // T189: on_session_start output is dropped and a resume does not fire it, so the first bound turn of each entry (a new
         // conversation, --resume, /new, /resume, a compression's new id) carries the bounded resume notice (T184 spec R5-R9).
         // T185: the same deferral for a Claude entry whose SessionStart ran unbound or still resuming (C3: prompts only, never
@@ -2438,7 +2405,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
           if (w) lines.push(w);
         }
         if (event === "prompt" && cli === "agy" && !liveWatcher(node, agent)) {
-          const w = agyWatcherNote(node, agent, sid ?? process.ppid, !!delegationNote(node.store.db, agent, node.host));
+          const w = agyWatcherNote(node, agent, sid ?? process.ppid, () => !!delegationNote(node.store.db, agent, node.host));
           if (w) lines.push(w);
         }
         // T348 review medium 2: the owner-visible case is a LIVE watcher plus a legacy [mbx-watch]
@@ -2461,7 +2428,8 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         if (cli === "grok" && typeof input.reason === "string" && input.reason !== "end_turn") return;
         if (cli === "agy" && !agyStopEligible(input)) return;
         // T923: Claude's Stop is one shared decision, also answered by the daemon (MBXSTOP1) with no node start.
-        if (cli === "claude") { const out = claudeStopDecision(node, agent, String(sid ?? process.ppid), stopDigest()); if (out) process.stdout.write(out); return; }
+        // T973: Codex and agy share it too (MBXCODEXSTOP1, MBXAGYSTOP1).
+        if (cli === "claude" || cli === "codex" || cli === "agy") { const out = stopDecision(node, cli, agent, String(sid ?? process.ppid), stopDigest()); if (out) process.stdout.write(out); return; }
         const mark = `stopseen:${cli}:${sid ?? process.ppid}`, seen = node.store.get(mark) ?? new Date(Date.now() - 10 * 60_000).toISOString();
         // T673: only mail not read yet. Read mail was seen (and often answered) already: continuing for it cost a turn in the same
         // session and again in a new one (restart, reopen) within the fallback window; read-but-unacked mail rides T670's prompt line.
@@ -2490,7 +2458,6 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
           const due = unansweredReminder(node, agent, `${cli}:${sid ?? process.ppid}`);
           if (due && node.allowContinue(agent, null)) {
             if (cli === "kimi") { process.stderr.write(`${due}\n`); process.exitCode = 2; return; }
-            if (cli === "agy") { const out = agyHookOutput("Stop", due); if (out) console.log(out); return; }
             console.log(JSON.stringify({ decision: "block", reason: due }));
             return;
           }
@@ -2516,11 +2483,6 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
           if (w) node.store.set(kimiNagKey, new Date().toISOString());
           process.stderr.write(w ? `${reason}\n${w}\n` : `${reason}\n`);
           process.exitCode = 2; // Kimi: exit 2 + stderr continues the turn. The mail does; the nag is bounded.
-          return;
-        }
-        if (cli === "agy") {
-          const out = agyHookOutput("Stop", reason);
-          if (out) console.log(out);
           return;
         }
         console.log(JSON.stringify({ decision: "block", reason }));
@@ -2807,38 +2769,13 @@ function kimiWatcherNote(node: MbxNode, agent: string, session: string | number,
   return Number.isFinite(last) ? KIMI_WATCHER_REMINDER : full;
 }
 
-/** T670: the agent's unacked live deliveries with their state, for the hook notices (one query for both of their uses).
- *  T913: imported backlog never triggers a notice. */
-function unackedDeliveries(node: MbxNode, agent: string): { msg_id: string; state: string }[] {
-  return node.store.db.prepare(`SELECT d.msg_id, d.state FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL} ORDER BY d.msg_id`).all(agent) as { msg_id: string; state: string }[];
-}
-
-/** T670: read-but-unacked mail, named apart from unread mail in the hook notices. */
-function readAckLine(n: number): string {
-  return `${n} read, unacked`;
-}
-
-/** T725: Antigravity watcher note for one prompt: the full instruction once, then a one-line reminder at most every
- *  AGY_NAG_MS while no watcher runs. An explicit MBX_SELF_WATCH choice is the full text once and is not
- *  repeated as the short reminder. */
-function agyWatcherNote(node: MbxNode, agent: string, session: string | number, delegated: boolean): string | null {
-  if (liveWatcher(node, agent)) return null;
-  const full = selfWatchInstruction({ delegated, cli: "agy" });
-  if (!full) return null;
-  const key = `agynag:${session}:${agent}`, last = Date.parse(node.store.get(key) ?? "");
-  if (Number.isFinite(last) && (full !== AGY_WATCHER_INSTRUCTION || Date.now() - last < AGY_NAG_MS)) return null;
-  node.store.set(key, new Date().toISOString());
-  return Number.isFinite(last) ? AGY_WATCHER_REMINDER : full;
-}
-
 function emit(cli: string, event: string, context: string) {
   if (cli === "hermes") { const out = hermesHookOutput(event, context); if (out) console.log(out); return; } // T460: {"context"} on pre_llm_call only
-  if (cli === "agy") { const out = agyHookOutput(event, context); if (out) console.log(out); return; }
   // B2b (T391): Kimi and OpenCode have no hookSpecificOutput protocol. OpenCode's plugin captures
   // plain hook stdout and injects only the [mbx]/probe-ok runs it recognizes as ours (see
   // opencodePluginSource in setup.ts). Claude Code reads the JSON shape; Codex and Grok keep theirs.
   if (cli === "kimi" || cli === "opencode") return console.log(context);
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: context } }));
+  process.stdout.write(hookText(cli, event, context)); // agy's {"injectSteps"} or the hookSpecificOutput line (src/hook-lines.ts)
 }
 
 // ---- v2 import -------------------------------------------------------------------------------

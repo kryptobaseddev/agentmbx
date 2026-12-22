@@ -22,12 +22,16 @@ export interface FastOptions {
     now?: number;
     out?: (text: string) => void;
 }
-/** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
-/** The agent (and session row) a Claude session is bound to, when the binding, its lease and its session row all agree and the session's provider
- *  process is `ppid`; otherwise null (the full hook decides). Read-only. Shared by the prompt fast path and the daemon (T899). */
-export declare function claudeBoundAgent(db: DatabaseSync, sid: string, ppid: number): {
+/** The agent (and session row) a `cli` session is bound to, when the binding, its lease and its session row all agree and the session's provider
+ *  process is `ppid`; otherwise null (the full hook decides). Read-only. Shared by the prompt fast path and the daemon (T899, T973). */
+export declare function boundHookAgent(db: DatabaseSync, cli: string, sid: string, ppid: number): {
     agent: string;
     session: Row;
 } | null;
+export declare const claudeBoundAgent: (db: DatabaseSync, sid: string, ppid: number) => {
+    agent: string;
+    session: Row;
+} | null;
+/** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
 export declare function runPromptFastPath(opts: FastOptions): boolean;
 export {};
