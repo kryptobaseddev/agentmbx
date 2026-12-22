@@ -22,16 +22,18 @@ for (const how of ["SIGKILL", "stdin EOF"] as const) test(`T967: ${how} of the r
   const relay = startMcpRelay(node);
   const env = { ...process.env, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_AGENT: "", MBX_CLI: "agy", MBX_NO_DESKTOP: "1" } as Record<string, string>;
   delete env.AGENTMBX_DEV;
-  // The harness keeps the shim's stdin open after a SIGKILL, as agy does while it waits for the instance's stdout to close.
-  const shim = spawn("/bin/sh", [launcher, "mcp"], { env, stdio: ["pipe", "pipe", "ignore"] });
+  // The harness keeps the shim's stdin open after a SIGKILL, as agy does while it waits for the instance's stdout to close. Node
+  // closes a dead child's stdin pipe itself, so for SIGKILL the write end belongs to another process (a sleep) that keeps it open.
+  const holder = spawn("/bin/sleep", ["30"], { stdio: ["ignore", "pipe", "ignore"] });
+  const shim = spawn("/bin/sh", [launcher, "mcp"], { env, stdio: [how === "SIGKILL" ? holder.stdout : "pipe", "pipe", "ignore"] });
   let eof = false;
   shim.stdout.on("end", () => { eof = true; }).resume();
-  t.after(() => { shim.kill("SIGKILL"); relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  t.after(() => { shim.kill("SIGKILL"); holder.kill(); relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   let nc: number | undefined;
   for (let i = 0; i < 200 && !(relay.sessions.size && (nc = Number(ncOf(shim.pid!)) || undefined)); i++) await new Promise(r => setTimeout(r, 50));
   assert.ok(nc && relay.sessions.size === 1, "the shim registered and runs its data-phase nc");
   const at = performance.now();
-  if (how === "SIGKILL") shim.kill("SIGKILL"); else shim.stdin.end();
+  if (how === "SIGKILL") shim.kill("SIGKILL"); else shim.stdin!.end();
   while ((alive(nc) || relay.sessions.size || !eof) && performance.now() - at < 2000) await new Promise(r => setTimeout(r, 5));
   const took = performance.now() - at;
   assert.equal(alive(nc), false, "the shim's nc is gone");

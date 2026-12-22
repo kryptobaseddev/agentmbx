@@ -73,6 +73,31 @@ function restoreSharedConversation(node, cli, session) {
     publishIdentityControl(node.store, alias);
     return alias;
 }
+const AGY_SID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+/**
+ * T967: only a tool call with Antigravity's conversation metadata gives an agy conversation its own control endpoint. A
+ * conversation whose tool list never had mbx (the harness restarted the MCP instance after it opened, or dropped its tools)
+ * therefore had none: no claim, hook binding or CLI lease could reach it. Called from a shell of that conversation, publish it
+ * onto its agy process's one live MCP transport control (mcp-*). The caller must be a proven descendant of that agy process
+ * (the MCP lease's own trust boundary) and name its own conversation (ANTIGRAVITY_CONVERSATION_ID). Anything else: null.
+ */
+export function adoptAgyConversation(node, session) {
+    if (!AGY_SID.test(session) || node.store.get(identityControlKey("agy", session)) !== undefined)
+        return null;
+    const caller = currentCaller();
+    if (caller.env.ANTIGRAVITY_CONVERSATION_ID?.trim() !== session)
+        return null;
+    const requester = inspectLeaseProcess(caller.pid);
+    if (requester.alive !== true || !requester.start)
+        return null;
+    const transports = listIdentityControls(node.store).filter(d => d.cli === "agy" && d.session_id.startsWith("mcp-") && d.session_id === d.lease_session_id
+        && inspectIdentityControlCaller(d, caller.pid, requester.start).state === "valid");
+    if (transports.length !== 1)
+        return null;
+    const alias = { ...transports[0], session_id: session };
+    publishIdentityControl(node.store, alias);
+    return alias;
+}
 /** A live OpenCode control under this serve whose lease still matches. Deprecated: use sharedHolderLive. */
 function opencodeHolderLive(node, descriptor) {
     return sharedHolderLive(node, descriptor);
@@ -167,7 +192,9 @@ function withIdentity(node, selection, descriptors, operation) {
             if (!matches(descriptor, row))
                 continue;
             const proof = inspectIdentityControlCaller(descriptor, caller.pid, requester.start, true);
-            if (proof.state === "valid")
+            // T967: one agy transport answers for its own mcp-* id and each conversation published onto it; keep this conversation's.
+            const kept = candidates.get(descriptor.control_key)?.descriptor;
+            if (proof.state === "valid" && !(kept?.cli === "agy" && kept.session_id === caller.env.ANTIGRAVITY_CONVERSATION_ID?.trim()))
                 candidates.set(descriptor.control_key, { descriptor, token: row.token });
             else if (proof.state === "unknown")
                 unknown++;
@@ -197,7 +224,8 @@ function withIdentity(node, selection, descriptors, operation) {
         if (!selection.session && descriptor.cli === "agy") {
             if (!envAgySid)
                 throw refused("agy serves many sessions: specify --cli and --session");
-            if (descriptor.session_id !== envAgySid || descriptor.lease_session_id !== envAgySid)
+            // T967: or a conversation published onto its agy process's transport lease (adoptAgyConversation).
+            if (descriptor.session_id !== envAgySid || (descriptor.lease_session_id !== envAgySid && !descriptor.lease_session_id.startsWith("mcp-")))
                 throw Object.assign(refused("calling conversation does not match the active agy session lease; specify --cli and --session"), { code: "IDENTITY_NO_CALLER_LEASE" });
         }
         const [name, host, extra] = selection.as?.split("@") ?? [descriptor.agent];

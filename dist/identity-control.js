@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "./vendor/zod.js";
 import { canonical, sha256 } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
+import { ROLE_RE } from "./registry.js";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { opencodeServeRoot } from "./opencode-provider.js";
 import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
@@ -17,8 +18,9 @@ const descriptorSchema = z.object({ v: z.literal(1), cli: label, session_id: lab
     mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
     generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-    name: z.string().regex(NAME_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
-    created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval");
+    name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+    created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
+    .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 const fail = (message) => Object.assign(new Error(message), { code: "IDENTITY_CONTROL_REFUSED" });
 export const identityControlKey = (cli, sessionId) => `identity-control:${sha256(canonical([cli, sessionId]))}`;
 export const identityRequestKey = (id) => `identity-request:${z.string().uuid().parse(id)}`;
@@ -126,7 +128,7 @@ function inspectCaller(target, requesterPid, requesterStart, reuseTable, chain) 
     const at = performance.now();
     return { at, valid: state === "valid", state };
 }
-export function submitIdentityControl(store, target, action, name, approval) {
+export function submitIdentityControl(store, target, action, name, approval, role) {
     if (action === "release" && name)
         throw fail("release does not accept a target name");
     const caller = currentCaller();
@@ -138,7 +140,7 @@ export function submitIdentityControl(store, target, action, name, approval) {
     if (!proof || !requester.start)
         throw fail("cannot verify requester process identity");
     const now = Date.now();
-    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
+    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(approval ? { approval } : {}), target,
         requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
     return store.tx(() => {
         if (!proof.valid || performance.now() - proof.at > 5000)

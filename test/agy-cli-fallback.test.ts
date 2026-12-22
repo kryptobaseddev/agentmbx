@@ -2,15 +2,16 @@
 // the agy process: the MCP server, the hooks and the CLI calls are its children, as they are agy's (a shell, never a real agy).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
-import { listIdentityControls } from "../src/identity-control.ts";
-import { sessionReadiness } from "../src/doctor.ts";
+import { listIdentityControls, publishIdentityControl } from "../src/identity-control.ts";
+import { inspectLeaseProcess } from "../src/identity-leases.ts";
+import { agyMcpRestarts, sessionReadiness } from "../src/doctor.ts";
 import { AGY_CLI_FALLBACK } from "../src/agy-hook.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
 
@@ -64,4 +65,22 @@ test("T967: an agy conversation with no mbx tools claims, binds through its hook
   const ack = shell(["ack", id, "--as", "lab", "--cli", "agy", "--session", CONV]);
   assert.equal(ack.status, 0, ack.stderr);
   assert.equal(n.unreadCount("lab"), 0);
+});
+
+test("T967: doctor names an agy MCP instance born after its agy process, with the reconnect step", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-agy-restart-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  await new Promise(r => setTimeout(r, 1100)); // a birth second later than this process's
+  const mcp = spawn("/bin/sleep", ["30"]);
+  t.after(() => { mcp.kill(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  for (let i = 0; i < 50 && !inspectLeaseProcess(mcp.pid!).start; i++) await new Promise(r => setTimeout(r, 20));
+  const me = inspectLeaseProcess(process.pid).start!, born = inspectLeaseProcess(mcp.pid!).start!;
+  publishIdentityControl(n.store, { v: 1, cli: "agy", session_id: `mcp-${mcp.pid}`, lease_session_id: `mcp-${mcp.pid}`, control_key: "aaaa-bbbb-cccc-dddd",
+    mcp_pid: mcp.pid!, mcp_start: born, parent_pid: process.pid, parent_start: me, agent: "", generation: null });
+  assert.deepEqual(agyMcpRestarts(n), [], "an instance started with agy (within the grace) is not a restart");
+  const [check] = agyMcpRestarts(n, 0);
+  assert.equal(check?.level, "warn");
+  assert.match(check!.label, new RegExp(`agy pid ${process.pid}: its mbx MCP instance \\(pid ${mcp.pid}\\) restarted`));
+  assert.match(check!.fix!, /agy --conversation <id>/);
+  assert.match(check!.fix!, /identity claim <name> --cli agy --session "\$ANTIGRAVITY_CONVERSATION_ID"/);
 });

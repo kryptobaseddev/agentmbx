@@ -297,7 +297,9 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     // Only a shim whose session file the previous daemon left behind is resuming.
     if (h.resumed && existsSync(path)) releaseStaleLeases(node, h.pid);
     try { unlinkSync(path); } catch { /* absent */ }
-    const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer(), closers: [], ended: false };
+    // T967: half-open, so the client's EOF (the shim's stdin closed) ends the session, and removes its file, before nc sees the
+    // connection end: otherwise the shim could find the file still there, take it for a daemon restart and register again.
+    const s: Session = { pid: h.pid, ppid: h.ppid, server: createServer({ allowHalfOpen: true }), closers: [], ended: false };
     sessions.set(h.pid, s);
     let taken = false;
     s.server.on("connection", (sock: Socket) => {
@@ -317,6 +319,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
         relay: { onClose: (cb) => { if (s.ended) cb(); else s.closers.push(cb); }, close: () => end(s, true) } };
       sock.on("error", () => end(s, true));
+      sock.on("end", () => end(s, true));
       sock.on("close", () => end(s, true));
       void run(node, p).catch((e: unknown) => { process.stderr.write(`[agentmbx] relay session ${h.pid}: ${(e as Error).message}\n`); end(s, true); sock.destroy(); });
     };
