@@ -626,6 +626,9 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
+/** T966: delivered rows marked notified per transaction by a wake pass. */
+export const MARK_BATCH = 500;
+
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[]> {
   const codexBlocked = await reconcileCodexQueue(node.store, CODEX(), p => keepCodexNotice(node, p));
@@ -641,7 +644,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));
     const subject = isSlotName(r.agent) ? leaders.get(r.agent)! : r.agent;
-    if (subject !== null) byAgent.set(subject, [...(byAgent.get(subject) ?? []), r]);
+    if (subject !== null) { const xs = byAgent.get(subject); if (xs) xs.push(r); else byAgent.set(subject, [r]); } // T966: not a copy per row
   }
   const out: { agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[] = [];
   for (const [agent, rows] of byAgent) {
@@ -662,7 +665,9 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     if (held.some(g => g.session.channel)) continue;
     if (liveWatcher(node, agent, now)) continue; // its own watcher reports the mail and marks it notified
     const wanted = rows.filter((r) => node.wantsWake(agent, r));
-    const markAll = () => rows.forEach((r) => node.setDelivery(r.id, r.agent, "notified"));
+    // T966: one transaction per MARK_BATCH rows, not one commit per row: a backlog of 10k delivered rows held the daemon's
+    // event loop 1.4 s (every MBXRPC1 answer waited), and now takes one commit per batch, each a short hold of the write lock.
+    const markAll = () => { for (let i = 0; i < rows.length; i += MARK_BATCH) node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); }); };
     if (!wanted.length) { markAll(); continue; }
     if (wakeMutedUntil(node, agent, now)) continue; // muted: no hint and no notice; the mail stays delivered and unread
     const busy = JSON.parse(node.store.get(busyKey(agent)) ?? "null") as { n: number; next: number; at?: number } | null;

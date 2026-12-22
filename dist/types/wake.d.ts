@@ -185,6 +185,8 @@ export declare function flagUntakenWakes(node: MbxNode, now?: number): {
 export declare const watcherKey: (agent: string) => string;
 export declare const WATCHER_FRESH_MS = 15000;
 export declare function liveWatcher(node: MbxNode, agent: string, now?: number): boolean;
+/** T966: delivered rows marked notified per transaction by a wake pass. */
+export declare const MARK_BATCH = 500;
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export declare function dispatchWakes(node: MbxNode, now?: number): Promise<{
     agent: string;

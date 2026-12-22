@@ -1,7 +1,7 @@
 // T929: the daemon's MBXRPC1 worker thread. It holds its own store connection, like a CLI process, and runs each verb for the
 // caller pid the daemon read from the socket. Requests interleave only at awaits (an identity claim waiting for its holder). A request the daemon already cancelled (flag 2), or one past its deadline, never runs.
 import { parentPort, workerData } from "node:worker_threads";
-import { runRpcVerb } from "./daemon-rpc.js";
+import { encodeOnWorker, runRpcVerb, WRITE_VERBS } from "./daemon-rpc.js";
 import { MbxNode } from "./node.js";
 import { procParallel } from "./proc.js";
 const { home, host } = workerData;
@@ -28,6 +28,14 @@ parentPort.on("message", (m) => {
         catch (e) {
             res = { v: 1, id: m.req.id, ok: false, error: { code: "E_RPC_WORKER", message: e.message, outcome: "unknown" } };
         }
-        parentPort.postMessage({ seq: m.seq, res, peer: m.peer });
+        // T966: the answer crosses as its JSON text (one string to copy), not as an object graph to clone.
+        let out;
+        try {
+            out = encodeOnWorker(res);
+        }
+        catch (e) {
+            out = encodeOnWorker({ v: 1, id: m.req.id, ok: false, error: { code: "E_RPC_WORKER", message: `the answer could not be encoded: ${e.message}`, outcome: res.ok && WRITE_VERBS.has(m.req.verb) ? "unknown" : "none" } });
+        }
+        parentPort.postMessage({ seq: m.seq, res: out, peer: m.peer });
     })();
 });
