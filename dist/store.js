@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread, ts);
 CREATE INDEX IF NOT EXISTS messages_received ON messages(received_at);
 CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr, id);
+-- T961: the inbox pages by (ts, id) over a mailbox's deliveries; this covers that sort and the --from and --since filters, so the
+-- page is chosen without reading each message's row. Additive: an older reader ignores it (no version change).
+CREATE INDEX IF NOT EXISTS messages_page ON messages(id, ts, from_addr);
 CREATE TRIGGER IF NOT EXISTS messages_writer_version BEFORE INSERT ON messages BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, body, content='messages', content_rowid='rowid');

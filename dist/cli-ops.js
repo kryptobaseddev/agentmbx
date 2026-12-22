@@ -4,6 +4,7 @@ import { findIdentityControl, identityControlReceipt, submitIdentityControl } fr
 import { currentCaller } from "./identity-leases.js";
 import { agentDirectoryStates } from "./liveness.js";
 import { sourceFields, trustLabel } from "./node.js";
+import { stage } from "./rpc-stages.js";
 import { resolveStatusIdentity } from "./status-identity.js";
 const usage = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 /** `send --json`. */
@@ -17,11 +18,14 @@ export function inboxJson(node, me, f) {
     const limit = Number(f.limit ?? 500);
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
         usage("--limit must be between 1 and 500");
-    return node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
+    stage("inbox: caller identity and lease checks");
+    const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
         const e = JSON.parse(m.envelope);
         return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
             needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };
     });
+    stage("inbox: shape rows");
+    return rows;
 }
 /** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
 export function statusHudJson(node, cli, session) {

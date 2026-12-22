@@ -1056,11 +1056,19 @@ export class MbxNode {
     if (opts.live || opts.needsReply) where.push(LIVE_DELIVERY_SQL);
     // T927: archived copies are retired from the inbox; --all still lists them (with acked mail).
     else if (!opts.all) where.push(`NOT ${ARCHIVED_DELIVERY_SQL}`);
-    const order = opts.newest ? "m.ts DESC, m.id DESC" : "m.ts, m.id";
+    const order = (t: string) => opts.newest ? `${t}.ts DESC, ${t}.id DESC` : `${t}.ts, ${t}.id`;
+    // T961: the page is chosen first on (ts, id) alone, then only its rows are read whole: sorting every unread message's full row
+    // was most of the inbox's time on a large store. INDEXED BY: without ANALYZE stats SQLite takes the id key and reads each row.
     // T913: each row carries its copy's source; a copy with no record is unknown (never inferred).
-    return (this.store.db.prepare(`SELECT m.*, d.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
-      FROM deliveries d JOIN messages m ON m.id=d.msg_id LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
-      WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`).all(...args, opts.limit ?? 50) as unknown as MessageRow[]).map(m => this.currentAuthority(m));
+    const rows = this.store.db.prepare(`SELECT m.*, p.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
+      FROM (SELECT d.msg_id, d.agent, d.state, m.ts, m.id FROM deliveries d JOIN messages m INDEXED BY messages_page ON m.id=d.msg_id
+        WHERE ${where.join(" AND ")} ORDER BY ${order("m")} LIMIT ?) p
+      JOIN messages m ON m.id=p.msg_id LEFT JOIN delivery_sources ds ON ds.msg_id=p.msg_id AND ds.agent=p.agent
+      ORDER BY ${order("p")}`).all(...args, opts.limit ?? 50) as unknown as MessageRow[];
+    stage("inbox: query");
+    const out = rows.map(m => this.currentAuthority(m));
+    stage("inbox: owner authority check");
+    return out;
   }
 
   /**

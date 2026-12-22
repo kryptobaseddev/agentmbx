@@ -8,6 +8,7 @@ import { currentCaller } from "./identity-leases.ts";
 import type { IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { agentDirectoryStates } from "./liveness.ts";
 import { sourceFields, trustLabel, type MbxNode } from "./node.ts";
+import { stage } from "./rpc-stages.ts";
 import { resolveStatusIdentity } from "./status-identity.ts";
 
 const usage = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
@@ -24,11 +25,14 @@ export interface InboxFlags { all?: boolean; newest?: boolean; since?: string; l
 export function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<string, unknown>[] {
   const limit = Number(f.limit ?? 500);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) usage("--limit must be between 1 and 500");
-  return node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
+  stage("inbox: caller identity and lease checks");
+  const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
     const e = JSON.parse(m.envelope) as Envelope;
     return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
       needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };
   });
+  stage("inbox: shape rows");
+  return rows;
 }
 
 /** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
