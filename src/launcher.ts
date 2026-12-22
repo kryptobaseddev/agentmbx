@@ -90,7 +90,8 @@ fi
 # node hook below with the same input. The heredoc expands $_hj once; its text is never re-scanned, so the input cannot run commands.
 # T923: the Claude Stop hook does the same (MBXSTOP1) while MBX_STOP_DIGEST is unset; the daemon does not see the hook's environment.
 # T973: Codex prompt and stop and agy prompt, post-tool and stop too, each with its own word (the daemon formats per provider).
-# agy's prompt keeps node while MBX_SELF_WATCH or MBX_KIMI_WATCH is set: its watcher note reads them.
+# agy's prompt keeps node while MBX_SELF_WATCH or MBX_KIMI_WATCH is set: its watcher note reads them. The trailing "date +%s"
+# lets the daemon count nc's 2 s from this shim's start, so it never commits an answer after the node fallback has run.
 _m=""
 if [ "$1" = hook ] && [ "$3" = --cli ] && [ $# -eq 4 ] && [ "\${MBX_HOOK_RELAY:-${relayDefault}}" = 1 ] && [ "\${MBX_HOOK_FASTPATH:-1}" != 0 ]; then
   case "$4:$2" in
@@ -103,7 +104,7 @@ if [ -n "$_m" ] && command -v nc >/dev/null 2>&1; then
   _c="\${MBX_HOME:-$HOME/.local/share/agentmbx}/mcp.sock"
   if [ -S "$_c" ]; then
     _hj="$(cat)"
-    _r="$(printf '%s %s %s\\n' "$_m" "$PPID" "$(printf '%s' "$_hj" | base64 | tr -d '\\n')" | nc -w 2 -U "$_c" 2>/dev/null)"
+    _r="$(printf '%s %s %s %s\\n' "$_m" "$PPID" "$(printf '%s' "$_hj" | base64 | tr -d '\\n')" "$(date +%s)" | nc -w 2 -U "$_c" 2>/dev/null)"
     case "$_r" in
       ok) exit 0 ;;
       "ok "*) printf '%s' "\${_r#ok }" | base64 -d 2>/dev/null; exit 0 ;;

@@ -182,3 +182,39 @@ test("T973: through the shim the daemon answers with no node start; down, slow o
   assert.equal(late.status, 42); assert.equal(late.stdin, `${body}\n`);
   assert.ok(late.ms >= 1900 && late.ms < 6000, `gave up after ${late.ms.toFixed(0)} ms`);
 });
+
+test("T973 review: a daemon held past the shim's 2 s commits nothing; the node fallback gives the one notice and the one continuation", { timeout: 120_000 }, async t => {
+  const { home, n, env, input, send, daemon } = await session(t, "agy");
+  const sh = join(home, "launcher.sh");
+  writeFileSync(sh, launcherScript({ node: process.execPath, entry: bin }, "darwin")); // the real node hook is the fallback
+  const relay = startMcpRelay(n); t.after(() => relay.stop());
+  for (let i = 0; i < 50 && !existsSync(join(home, "mcp.sock")); i++) await new Promise(r => setTimeout(r, 20));
+  const viaShell = (event: string) => new Promise<{ status: number | null; stdout: string }>((done) => {
+    const c = spawn("sh", [sh, "hook", event, "--cli", "agy"], { env: env() });
+    let stdout = "";
+    c.stdout!.on("data", (d) => { stdout += d; });
+    c.on("close", (status) => done({ status, stdout }));
+    c.stdin!.end(JSON.stringify(input()));
+  });
+  send();
+  const wakes = () => (n.store.db.prepare("SELECT count(*) c FROM wakes").get() as { c: number }).c, before = wakes();
+  // Another connection holds the write lock for 3.5 s: past the shim's 2 s, inside the node hook's 5 s busy wait.
+  const code = "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN IMMEDIATE');console.log('held');setTimeout(()=>{d.exec('COMMIT');process.exit(0)},3500);";
+  const holder = spawn(process.execPath, ["-e", code, join(home, "mbx.db")], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise<void>(r => holder.stdout!.once("data", () => r()));
+  // Two hooks at once: the first holds the daemon's loop in its store wait, the second queues behind it (its accept comes late).
+  const [prompt, stop] = await Promise.all([viaShell("prompt"), viaShell("stop")]);
+  await new Promise(r => holder.once("close", r));
+  // The node prompt hook fails open on a held store (it logs a skip and marks nothing), so the notice is told exactly once: by it,
+  // or by the next prompt. A daemon that committed promptseen for a request nobody read would leave it told never.
+  assert.equal(prompt.status, 0);
+  const later = daemon("prompt");
+  assert.equal([prompt.stdout, later].filter(o => /"ephemeralMessage":"\[mbx\] 1 unread/.test(o)).length, 1, `the prompt notice is told once: ${JSON.stringify([prompt.stdout, later])}`);
+  // The same for Stop: the continuation rides this Stop (node, after the lock) or the next one, never neither and never both.
+  assert.equal(stop.status, 0);
+  const next = daemon("stop");
+  assert.equal([stop.stdout, next].filter(o => /^\{"decision":"continue","reason":"\[mbx\] .*Before stopping/.test(o)).length, 1, `the Stop continuation is told once: ${JSON.stringify([stop.stdout, next])}`);
+  assert.equal(wakes(), before + 1, "one continuation recorded: the daemon committed nothing for the requests the shims gave up on");
+  assert.equal(daemon("prompt"), "", "and not again");
+  assert.equal(daemon("stop"), "");
+});
