@@ -1262,8 +1262,9 @@ export class MbxNode {
         const scope = agent ? [JSON.stringify([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)]), this.host] : [];
         // T958: LIKE is case-insensitive, so SQLite cannot search the id index with it and read every message (7 ms at 10k). Every
         // stored id is an uppercase ULID (checkShape), so a prefix of letters and digits also bounds the index range of its uppercase
-        // form; LIKE still decides what matches.
-        const upper = id.toUpperCase(), range = /^[0-9A-Z]*$/.test(upper) ? [upper, `${upper}~`] : [];
+        // form; LIKE still decides what matches. The one exception is v2 imports (`v2-<raw>`, lowercase): a prefix of "v2-" skips the
+        // range, and a longer v2 prefix contains "-", which skips it too. No ULID starts with "V" (its first character is 0-7).
+        const upper = id.toUpperCase(), range = /^[0-9A-Z]+$/.test(upper) && !"V2-".startsWith(upper) ? [upper, `${upper}~`] : [];
         const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.id LIKE ? ${range.length ? "AND m.id >= ? AND m.id < ?" : ""} ${visibility} LIMIT 6`)
             .all(`${id}%`, ...range, ...scope);
         if (rows.length > 1)

@@ -58,3 +58,13 @@ test("MCP and scoped CLI thread/reply paths resolve only visible prefixes", asyn
   const ack = spawnSync(process.execPath, [bin, "ack", "--thread", prefix, "--as", "reader"], { env, encoding: "utf8" });
   assert.equal(ack.status, 0, ack.stderr); assert.match(ack.stdout, new RegExp(own));
 });
+
+test("v2 import ids (lowercase v2-<raw>) still resolve by short prefix", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-prefix-v2-")), n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // The same envelope shape importV2 (src/cli.ts) stores.
+  const e = { v: 3, id: "v2-legacy-one", ts: new Date().toISOString(), from: "old@legacy", to: ["reader"], thread: "v2-legacy-one", reply_to: null,
+    kind: "message", subject: "legacy", body: "legacy", needs_reply: false, refs: [], meta: { mentions: [], directives: [], tags: [], task_refs: [] }, authority: null, enc: null } as never;
+  n.store.insertMessage(e, "legacy", "legacy", null); n.store.addDelivery("v2-legacy-one", "reader", "delivered", null);
+  for (const p of ["v", "V", "v2", "v2-", "v2-leg", "V2-LEG"]) assert.equal(n.read(p, "reader").id, "v2-legacy-one", p);
+});
