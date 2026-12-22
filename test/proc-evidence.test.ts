@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
 import { procSeams, procStart, processEvidenceSpawns, sleepSync, withProcSnapshot, _resetProcCache, _resetPsEvidenceCache } from "../src/proc.ts";
-import { IdentityLeases, inspectLeaseProcess, inspectLeaseProcesses, UNKNOWN_RETRY_DELAYS_MS, _resetEvidenceCacheForTests } from "../src/identity-leases.ts";
+import { IdentityLeases, inspectLeaseProcess, inspectLeaseProcesses, _resetEvidenceCacheForTests } from "../src/identity-leases.ts";
 
 const EVIDENCE = "pid=,stat=,lstart=", TABLE = "pid=,ppid=,lstart=";
 type Row = { pid: number; ppid?: number; stat?: string; utc: string; local?: string };
@@ -30,16 +30,20 @@ const serve = (rows: Row[]) => (args: string[]) => {
   const pid = targetedPid(args);
   return pid !== null ? targetedOut(rows, pid) : args[2] === EVIDENCE ? evidenceOut(rows) : tableOut(rows);
 };
+/** identity-leases.ts PS_INSPECT_BUDGET_MS: one inspection's ps reads share this budget (T954). */
+const INSPECT_BUDGET_MS = 1_000;
+/** T960: a wall-clock bound only catches a hang; the timeouts ps was given prove the budget, whatever the runner's load. */
+const SANITY_MS = 5_000;
 const timedOut = () => Object.assign(new Error("spawnSync ps ETIMEDOUT"), { code: "ETIMEDOUT" });
 
 /** Swap in a fake BSD ps; every call is recorded. The handler may throw to model a timeout. */
 function fakePs(t: TestContext, handler: (args: string[], timeout: number) => string) {
-  const saved = { platform: procSeams.platform, ps: procSeams.ps }, calls: string[][] = [];
+  const saved = { platform: procSeams.platform, ps: procSeams.ps }, calls: string[][] = [], timeouts: number[] = [];
   procSeams.platform = "darwin";
-  procSeams.ps = (args, options) => { calls.push(args); return handler(args, options.timeout ?? Infinity); };
+  procSeams.ps = (args, options) => { calls.push(args); timeouts.push(options.timeout ?? Infinity); return handler(args, options.timeout ?? Infinity); };
   _resetEvidenceCacheForTests(); _resetProcCache();
   t.after(() => { Object.assign(procSeams, saved); _resetEvidenceCacheForTests(); _resetProcCache(); });
-  return { calls, evidenceReads: () => calls.filter(a => a.join(" ") === `-A -o ${EVIDENCE}`).length, targetedReads: () => calls.filter(a => a.includes("-p")).length };
+  return { calls, timeouts, evidenceReads: () => calls.filter(a => a.join(" ") === `-A -o ${EVIDENCE}`).length, targetedReads: () => calls.filter(a => a.includes("-p")).length };
 }
 function child(t: TestContext) {
   const c = spawn("sleep", ["30"], { stdio: "ignore" });
@@ -176,9 +180,13 @@ test("a slow ps timeout does not poison the 250/500 ms retries of a held operati
   const reads = ps.calls.length, began = performance.now();
   assert.equal(withProcSnapshot(() => leases.withHeld("holder", claimed.token, () => 42)), 42);
   const elapsed = performance.now() - began;
+  // A cached timeout would survive the 250 ms retry and need the 500 ms one: the first retry reading ps again (third call) and
+  // succeeding (no fourth) is the proof, by call sequence rather than by wall clock (T960: macOS runners took 1.5 s).
   assert.deepEqual(ps.calls.slice(reads).map(args => targetedPid(args) ?? args.join(" ")), [holder, `-A -o ${EVIDENCE}`, holder], "the first retry read ps again");
-  // A cached timeout would survive the 250 ms retry and need the 500 ms one: 600 + 250 + 500 ms.
-  assert.ok(elapsed < 600 + UNKNOWN_RETRY_DELAYS_MS[0] + UNKNOWN_RETRY_DELAYS_MS[1], `succeeded on the first retry (${Math.round(elapsed)} ms)`);
+  const [first, fallback] = ps.timeouts.slice(reads);
+  assert.ok(first <= INSPECT_BUDGET_MS, `the first read got ${first} ms`);
+  assert.ok(fallback <= INSPECT_BUDGET_MS - 600, `the table fallback got only what the 600 ms read left of the budget (${fallback} ms)`);
+  assert.ok(elapsed < SANITY_MS, `succeeded on the first retry (${Math.round(elapsed)} ms)`);
 });
 
 test("a live pid missing from a shared table reads once more; a pid proven gone is an answer", t => {
@@ -271,8 +279,11 @@ test("T954: a dead pid whose targeted read timed out is dead only by ESRCH", t =
     const ps = fakePs(t, (args, timeout) => { sleepSync(Math.min(600, timeout)); throw timedOut(); });
     const began = performance.now();
     assert.deepEqual(inspectLeaseProcesses([gone.pid!]).get(gone.pid!), { alive: false, start: null }, "ESRCH proves it gone");
-    assert.ok(performance.now() - began < 1_100, "the targeted read and the table share one budget");
     assert.deepEqual(ps.calls.map(args => targetedPid(args) ?? args.join(" ")), [gone.pid!, `-A -o ${EVIDENCE}`]);
+    // T960: the timeouts ps was given prove the shared budget; the elapsed time only rules out a hang.
+    assert.ok(ps.timeouts[0] <= INSPECT_BUDGET_MS && ps.timeouts[1] <= INSPECT_BUDGET_MS - 600,
+      `the targeted read and the table share one budget (timeouts ${ps.timeouts.join(", ")} ms)`);
+    assert.ok(performance.now() - began < SANITY_MS);
     // A live pid whose reads all time out is unknown, never dead.
     const live = child(t);
     assert.deepEqual(inspectLeaseProcesses([live]).get(live), { alive: true, start: null });
