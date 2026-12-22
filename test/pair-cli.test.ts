@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import { execFile, fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { MbxNode } from "../src/node.ts";
+import { relayDrainOutbox, relayEnrol, relayPull } from "../src/relay-client.ts";
+import { RelayCore, startRelayServer } from "../src/relay.ts";
 
 const run = promisify(execFile);
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -77,11 +80,16 @@ async function host(t: TestContext, name: string, restore?: string) {
   return { ...endpoint, stopFixture, startDaemon, mail: env.MBX_HOME, cli: (...args: string[]) => command(args), discover: (remote: Endpoint) => command(["discover"], remote.dnsPort) };
 }
 
-test("T856: an existing peer accepts a replacement host restored by CLI without re-pairing", async t => {
+async function pairedHosts(t: TestContext) {
   const old = await host(t, "alpha"), peer = await host(t, "beta");
   const token = (await old.cli("pair")).split("\n").find(l => l.trim().startsWith(`agentmbx join ${old.addr} `))?.trim().split(" ").at(-1);
   assert.ok(token);
   await peer.cli("join", old.addr, token);
+  return { old, peer };
+}
+
+test("T856: an existing peer accepts a replacement host restored by CLI without re-pairing", async t => {
+  const { old, peer } = await pairedHosts(t);
   const bundle = join(old.mail, "transfer.json");
   await old.cli("identity", "export", bundle);
   await old.stopFixture();
@@ -113,6 +121,49 @@ test("T856: an existing peer accepts a replacement host restored by CLI without 
     const [r] = receipt.recipients;
     assert.deepEqual([r.address, r.state, r.attestation?.verified, r.attestation?.signer], ["worker@beta", "acked", true, "host:beta"]);
   } finally { reader.close(); }
+});
+
+test("T956: a CLI replacement reads encrypted return mail addressed to the original relay identity", async t => {
+  const { old, peer } = await pairedHosts(t);
+  const core = new RelayCore();
+  const server = await startRelayServer(core, 0, "127.0.0.1");
+  t.after(() => new Promise<void>(resolve => server.close(() => { core.store.close(); resolve(); })));
+  const relay = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const original = new MbxNode(old.mail);
+  const recipient = original.key.publicKey;
+  try {
+    assert.ok(await relayEnrol(original, relay));
+    assert.equal(core.getEncAdByKey(recipient)?.enc_pub, original.encKey.publicKey);
+  } finally { original.close(); }
+
+  const bundle = join(old.mail, "transfer.json");
+  await old.cli("identity", "export", bundle);
+  await old.stopFixture();
+  const replacement = await host(t, "alpha", bundle);
+  await replacement.stopFixture();
+  await peer.stopFixture();
+
+  // Seal before the replacement's first relay contact. A freshly generated key
+  // must never mask a lost enc.key by advertising itself to the sender first.
+  const sender = new MbxNode(peer.mail);
+  const body = "resume the held review";
+  try {
+    const { envelope } = sender.send({ from: "worker", to: ["lead@alpha"], kind: "status", subject: "return", body });
+    assert.deepEqual(await relayDrainOutbox(sender, relay), { pushed: 1, failed: 0 });
+    const [queued] = core.inspect(recipient);
+    assert.equal(queued.envelope.id, envelope.id);
+    assert.ok(queued.envelope.enc);
+    assert.notEqual(queued.envelope.body, body);
+
+    const reader = new MbxNode(replacement.mail);
+    try {
+      assert.equal(await relayPull(reader, relay), 1);
+      assert.equal(await relayPull(reader, relay), 0);
+      assert.equal(core.inspect(recipient).length, 0);
+      assert.deepEqual(reader.inbox("lead").map(r => [r.id, r.from_addr, r.body, r.trust]),
+        [[envelope.id, "worker@beta", body, "verified"]]);
+    } finally { reader.close(); }
+  } finally { sender.close(); }
 });
 
 test("T850: a direct CLI send survives a receiver crash before the response and settles once", async t => {
