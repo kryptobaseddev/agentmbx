@@ -6,7 +6,7 @@
 //
 // --seed <n> (T958) pre-fills each store with n 1 KiB messages (direct mail both ways and a 4-recipient group) before the daemon
 // starts, so the rows show a lived-in store, as CLEO's replay of 10k messages does. MBXRPC1 send rows then send 1 KiB bodies.
-// --stages (T958) runs each build's daemon with MBX_RPC_STAGES=1 and prints its MBXRPC1 send rows split by stage (a build
+// --stages (T958) runs each build's daemon with MBX_RPC_STAGES=1 and prints its MBXRPC1 send and inbox rows split by stage (a build
 // without stage timing shows none).
 //
 // The current build is this checkout's dist/ (bin/agentmbx.js without AGENTMBX_DEV), the same shape npm installs.
@@ -31,7 +31,7 @@ const SEED = Math.max(0, Number(arg("seed") ?? 0));
 const GROUP = ["bench-sink", "bench-g1", "bench-g2", "bench-g3"];
 const KIB = "x".repeat(1024);
 const STAGES = process.argv.includes("--stages");
-/** --stages: each MBXRPC1 send row's timed samples, stage by stage (ms). */
+/** --stages: each MBXRPC1 send and inbox row's timed samples, stage by stage (ms). */
 const stageSamples = new Map<string, Map<string, number[]>>();
 function addStages(row: string, i: number, stages: Record<string, number> | undefined) {
   if (i < 0 || !stages) return;
@@ -276,7 +276,9 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
         const rsel = { as: "bench-a", cli: "claude", session: sid };
         out.set("MBXRPC1 version", await timed(N, () => ok("version", {})));
         out.set("MBXRPC1 status", await timed(N, () => ok("status", { cli: "claude", session: sid })));
-        out.set("MBXRPC1 inbox", await timed(N, () => ok("inbox", rsel)));
+        // T961: the inbox's default page (unread, up to 500), --all and --from, each split by stage.
+        for (const [row, extra] of [["MBXRPC1 inbox", {}], ["MBXRPC1 inbox --all", { all: true }], ["MBXRPC1 inbox --from bench-sink", { from: "bench-sink" }]] as const)
+          out.set(row, await timed(N, (i) => ok("inbox", { ...rsel, ...extra }, row, i)));
         const body = SEED ? KIB : "body";
         out.set("MBXRPC1 send", await timed(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body }, "MBXRPC1 send", i)));
         out.set("MBXRPC1 send to a group of 4", await timed(N, (i) => ok("send", { ...rsel, to: GROUP, subject: `rpc group ${i}`, body }, "MBXRPC1 send to a group of 4", i)));
@@ -418,7 +420,7 @@ async function main() {
     // A stage a sample never reached counts 0 for it, so each column's p50 rows describe the same samples.
     const rowsOf = [...stageSamples.keys()], names = [...new Set(rowsOf.flatMap((r) => [...stageSamples.get(r)!.keys()]))];
     const cell = (r: string, k: string) => { const xs = stageSamples.get(r)!.get(k); if (!xs) return "-"; const s = stats(Array.from({ length: N }, (_, i) => xs[i] ?? 0)); return `${s.p50.toFixed(2)} / ${s.p95.toFixed(2)}`; };
-    lines.push("", `Stages of the MBXRPC1 sends (MBX_RPC_STAGES=1), p50 / p95 ms per stage; a stage's p50s need not add up to the row's.`, "",
+    lines.push("", `Stages of the MBXRPC1 sends and inbox reads (MBX_RPC_STAGES=1), p50 / p95 ms per stage; a stage's p50s need not add up to the row's.`, "",
       `| Stage | ${rowsOf.join(" | ")} |`, `|---|${rowsOf.map(() => "---|").join("")}`, ...names.map((k) => `| ${k} | ${rowsOf.map((r) => cell(r, k)).join(" | ")} |`));
   }
   process.stdout.write(lines.join("\n") + "\n");

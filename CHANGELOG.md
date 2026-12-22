@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **MBXRPC1 inbox profiled stage by stage and cut on a lived-in store (T961).** Half the inbox's time on a store of 10k messages was its query: it sorted every unread message's full row (body and envelope) to keep the first 500. The page is now chosen on `(ts, id)` alone through a new covering index, `messages_page (id, ts, from_addr)`, which also serves `--from` and `--since`, and only the page's rows are read whole: the query stage takes about 3.6 ms instead of 10 (p50, 10k store). The index is additive: a store gains it when it is opened, as with earlier indexes, and older readers ignore it. Every filter lists the same rows in the same order as before (a test compares them with the previous query), and the two fresh per-request process reads are unchanged. `bench/integration.ts --stages` adds inbox rows (default page, `--all`, `--from`) split by stage.
 - **Replay and catch-up rows no longer carry the envelope (T962). Output change:** `agentmbx replay`, `mbx_replay` and `mbx_catchup` rows drop the `envelope` JSON string, which repeated each body, and add `envelope_sha256`, the sha256 hex of the stored envelope text. Ids, bodies, authority, cursors and paging are unchanged; a byte budget now fits about twice as many rows per page. `mbx_read` / `agentmbx read <id>` still returns the full signed envelope and authority.
 
 ## 0.5.101
