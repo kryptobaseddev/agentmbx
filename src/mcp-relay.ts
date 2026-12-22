@@ -361,6 +361,9 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       const flow = (ev: string | symbol) => { if (ev === "data") { sock.off("newListener", flow); process.nextTick(() => sock.resume()); } };
       void peer(sock, h.pid).then((ok) => {
         if (!ok || taken || s.ended) { sock.destroy(); return; }
+        // T974: a paused socket still emits "end" for an EOF that arrives during the proof (the shim's stdin closed), before serve
+        // listens for it. A proven peer that already hung up has ended its session.
+        if (sock.readableEnded || sock.destroyed) { end(s, true); sock.destroy(); return; }
         sock.on("newListener", flow);
         serve(sock);
       });

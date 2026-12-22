@@ -450,6 +450,13 @@ export function startMcpRelay(node, opts = {}) {
                     sock.destroy();
                     return;
                 }
+                // T974: a paused socket still emits "end" for an EOF that arrives during the proof (the shim's stdin closed), before serve
+                // listens for it. A proven peer that already hung up has ended its session.
+                if (sock.readableEnded || sock.destroyed) {
+                    end(s, true);
+                    sock.destroy();
+                    return;
+                }
                 sock.on("newListener", flow);
                 serve(sock);
             });
