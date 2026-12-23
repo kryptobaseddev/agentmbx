@@ -240,8 +240,10 @@
   "cli:identity prune": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:591-608 pruneCandidates/applyPrune (T209/T495) retires unheld generated mailboxes, forwarding unread to the project mailbox. Unit-tested in identity-cleanup.test.ts and identity-forward-project.test.ts; no test runs the CLI.",
-   "tests": []
+   "reason": "cli.ts identity prune (T209/T495/T1010) previews inactive generated mailboxes and rechecks activity and destination in the write transaction. The CLI regression covers preview, apply, retry and follow-up delivery across processes and projects.",
+   "tests": [
+    "identity-forward-project.test.ts"
+   ]
   },
   "cli:identity release": {
    "verdict": "keep",
@@ -3329,6 +3331,7 @@
    "review": "source-reviewed",
    "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports.",
    "tests": [
+    "identity-forward-project.test.ts",
     "project-key-store.test.ts",
     "project-lead-address.test.ts",
     "project-lead-mcp.test.ts",
