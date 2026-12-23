@@ -57,6 +57,8 @@ export declare function procTable(maxAgeMs?: number): Map<number, Proc>;
 /** T969: under the store write lock, true when no process table read before the lock answers (procTable() would be empty and
  *  every recorded start unconfirmed). Reads nothing and records nothing. */
 export declare function lockedTableUnknown(): boolean;
+/** Birth time in the table's raw lstart format. This process and its parent answer from memory (residentStartOf), never a read:
+ *  on the MCP loop (T997) the prefetch reads no table for them, so a table lookup there was empty once the cache aged out (T1000). */
 export declare const procStart: (pid: number | null | undefined) => string | null;
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export declare function residentStartOf(pid: number | null | undefined): string | null;

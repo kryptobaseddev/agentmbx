@@ -2,7 +2,7 @@
 // Exec replacement keeps the PID and client pipe. Unsupported runtimes retain the bounded legacy proxy.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -10,6 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { psEvidenceTable } from "../src/proc.ts";
+import { recordMcpGeneration } from "../src/mcp-lifecycle.ts";
 import { execFileSync } from "node:child_process";
 
 const RELOADS = 3;
@@ -19,7 +20,12 @@ const countLiveMcpProcesses = (install: string) => {
   return lines.filter(l => l.includes(join(install, "bin/agentmbx.js")) && l.includes(" mcp")).length;
 };
 
-for (const forceLegacy of [false, true]) test(`after ${RELOADS} reloads ${forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`, async t => {
+// T1000: slowProxy is a seam in this test's own preload (no host load): the original proxy's process read of the generation it follows
+// lasts until that generation has handed over and exited (at most 5 s), as a slow ps on a loaded runner can. The proxy must then follow
+// the newer record instead of closing the transport for the generation it read before the check.
+for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, true]]) test(`after ${RELOADS} reloads ${slowProxy ? "unsupported exec survives a proxy whose process reads outlast each handover" : forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`,
+  // The seam holds the ps read; Linux answers process evidence from /proc instead, with no seam, and the proxy logic is shared.
+  { skip: slowProxy && process.platform === "linux" ? "the seam holds the macOS ps read; Linux reads /proc" : false }, async t => {
   const execSupported = !forceLegacy && typeof process.execve === "function";
   const root = mkdtempSync(join(tmpdir(), "mbx-lifecycle-")), install = join(root, "install"), home = join(root, "mail");
   mkdirSync(install);
@@ -41,8 +47,27 @@ for (const forceLegacy of [false, true]) test(`after ${RELOADS} reloads ${forceL
   delete env.MBX_MCP_REEXEC_BUILD;
   delete env.MBX_MCP_DETACHED;
   delete env.MBX_MCP_PROVIDER_PID;
+  const stalled = join(root, "proxy-stalled-on");
   if (forceLegacy) {
-    const preload = join(root, "unsupported-exec.mjs"); writeFileSync(preload, "process.execve = undefined;");
+    const preload = join(root, "unsupported-exec.mjs");
+    const stall = !slowProxy ? "" : `
+      if (!process.env.MBX_MCP_REEXEC) {
+        const { procReadSeams } = await import(${JSON.stringify(new URL(`file://${join(install, "dist/proc.js")}`).href)});
+        const { readFileSync, writeFileSync } = await import("node:fs");
+        const record = ${JSON.stringify(join(home, "mcp-generation"))} + "/" + process.pid, read = procReadSeams.readSync;
+        const followed = () => { try { return JSON.parse(readFileSync(record, "utf8")).pid; } catch { return null; } };
+        const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+        procReadSeams.readSync = (pids, ms) => {
+          const target = followed(), row = target && pids.includes(target) ? read([target], ms).get(target) : null;
+          // Not this proxy's own child: a stalled parent could not reap it, so it would never read as gone.
+          if (row && row !== "gone" && row.ppid !== process.pid) {
+            writeFileSync(${JSON.stringify(stalled)}, String(target));
+            for (let t = Date.now(); Date.now() - t < 5000 && !(followed() !== target && gone(target));) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+          }
+          return read(pids, ms);
+        };
+      }`;
+    writeFileSync(preload, `process.execve = undefined;${stall}`);
     env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --import=${preload}`;
   }
 
@@ -65,6 +90,12 @@ for (const forceLegacy of [false, true]) test(`after ${RELOADS} reloads ${forceL
     // Restore the missing tool so the replacement can serve it; append a no-op to cli.js so the
     // code fingerprint changes and a handover is triggered.
     if (generation === 1) writeFileSync(mcpPath, currentMcp);
+    // slowProxy: deploy only once the proxy's process read is held on the server about to hand over (its own child excepted).
+    if (slowProxy && generation >= 3) {
+      const held = () => existsSync(stalled) && readFileSync(stalled, "utf8") === String(holderPids[holderPids.length - 1]);
+      for (let t = Date.now(); Date.now() - t < 5_000 && !held();) await new Promise(r => setTimeout(r, 25));
+      assert.ok(held(), "the proxy's process read must be held on the server about to hand over");
+    }
     appendFileSync(join(install, "dist/cli.js"), `\n// deployed build ${generation}\n`);
     assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true, "trigger call must finish");
 
@@ -250,4 +281,16 @@ test("a crashed current generation closes the provider transport", async t => {
     live = countLiveMcpProcesses(install);
   }
   assert.equal(live, 0, `expected zero live MCP processes after current-generation crash, found ${live} (pids=${holderPids.join(",")}; stderr: ${stderrLines.join(" | ")})`);
+});
+
+// T1000: a spawn handler's write is a compare-and-set: it never replaces a record that already names a newer generation.
+test("a late generation record never replaces a newer generation's record", () => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-generation-cas-")), original = 4_000_001, older = 4_000_002, newer = 4_000_003;
+  try {
+    recordMcpGeneration(home, original, { pid: newer, start: null });
+    recordMcpGeneration(home, original, { pid: 4_000_004, start: null }, [older, original]);
+    assert.equal(JSON.parse(readFileSync(join(home, "mcp-generation", String(original)), "utf8")).pid, newer, "a write over another generation's record is skipped");
+    recordMcpGeneration(home, original, { pid: 4_000_005, start: null }, [newer, original]);
+    assert.equal(JSON.parse(readFileSync(join(home, "mcp-generation", String(original)), "utf8")).pid, 4_000_005, "the named generation's successor is recorded");
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

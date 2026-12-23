@@ -166,7 +166,9 @@ export function lockedTableUnknown(): boolean {
   return !(cache && cache.table.size && Date.now() - cache.at < LOCKED_TABLE_MAX_MS);
 }
 
-export const procStart = (pid: number | null | undefined): string | null => (pid ? procTable().get(pid)?.start ?? null : null);
+/** Birth time in the table's raw lstart format. This process and its parent answer from memory (residentStartOf), never a read:
+ *  on the MCP loop (T997) the prefetch reads no table for them, so a table lookup there was empty once the cache aged out (T1000). */
+export const procStart = (pid: number | null | undefined): string | null => (pid ? residentStartOf(pid) ?? procTable().get(pid)?.start ?? null : null);
 
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export function residentStartOf(pid: number | null | undefined): string | null {

@@ -240,7 +240,11 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
   let spawned = false;
   child.once("spawn", () => {
     spawned = true;
-    if (child.pid) recordMcpGeneration(lifecycle!.home, originalPid, { pid: child.pid, start: inspectLeaseProcess(child.pid).start });
+    // T1000: record the new generation at once, birthless; it records its own birth on its first lifecycle poll. Reading the birth
+    // here (a ps read, seconds on a slow runner) let the new generation hand over and record its own successor first, so this
+    // late write pointed the original proxy at an exited process, and the proxy closed the transport.
+    // Only over this generation's own record (or the original's): a delayed spawn event never points the proxy back past a newer one.
+    if (child.pid) recordMcpGeneration(lifecycle!.home, originalPid, { pid: child.pid, start: null }, [process.pid, originalPid]);
     if (!process.env[REEXEC_ENV]) lifecycle!.retireToProxy();
     try {
       retired?.();
@@ -1470,8 +1474,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
   let calls: Promise<void> = Promise.resolve();
-  const holderPids = () => (node.store.db.prepare("SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL UNION SELECT pid FROM sessions WHERE pid IS NOT NULL")
-    .all() as { pid: number }[]).map((r) => r.pid);
+  // T1000: every pid a handler may look up: holders, bound sessions, recorded MCP children (bindSession's stale-key check, the
+  // legacy-holder check), and this session's own server and provider, which under the relay, a re-exec or an OpenCode harness
+  // are not this process or its parent (so no remembered birth answers them, and a first bind must find them in the table).
+  const holderPids = () => [p.pid, env.ppid, ...(node.store.db.prepare(`SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL
+    UNION SELECT pid FROM sessions WHERE pid IS NOT NULL UNION SELECT json_extract(v,'$.pid') FROM kv WHERE k GLOB 'mcp-process:*'`)
+    .all() as { pid: unknown }[]).map((r) => Number(r.pid))];
   let whoamiLeadProbe: LivenessProbe = {};
   // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
   // Keep message storage/idempotency fenced; this callback only formats the committed result.
