@@ -22,6 +22,12 @@ const unknown: ProcessEvidence = { alive: null, start: null };
 const recordPath = (home: string, processPid: number) => join(home, "mcp-lifecycle", `${processPid}.json`);
 const clientSchema = recordSchema.shape.client.unwrap();
 const generationPath = (home: string, originalPid: number) => join(home, "mcp-generation", String(originalPid));
+/** T1014: a generation record names the generation the original proxy follows and its sequence number; an older build's record has none. */
+const generationSchema = z.object({ pid, start: birth, seq: z.number().int().min(1).max(2 ** 31 - 1).optional() });
+type Generation = z.infer<typeof generationSchema>;
+/** T1014: env carrying a spawned generation's sequence number, its spawner's plus one; the original proxy is 0. */
+export const GENERATION_SEQ_ENV = "MBX_MCP_GENERATION";
+export const generationSeq = (): number => { const n = Number(process.env[GENERATION_SEQ_ENV]); return Number.isSafeInteger(n) && n > 0 ? n : 0; };
 
 type ConnectionClaim = { state: "held"; release(): void } | { state: "duplicate"; pid: number } | { state: "unknown" | "retry" };
 
@@ -125,23 +131,27 @@ function claimEndpoint(home: string, endpoint: string, start: string): EndpointC
   }
 }
 
-function readGeneration(home: string, originalPid: number): Client | null {
+function readGeneration(home: string, originalPid: number): Generation | null {
   try {
     const path = generationPath(home, originalPid);
     if (statSync(path).size > 4096) return null;
-    const parsed = clientSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
+    const parsed = generationSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
     return parsed.success ? parsed.data : null;
   } catch { return null; }
 }
 
-/** The original proxy follows the newest generation, including its birth rather than PID alone. With `over`, the write happens only
- *  while the record is absent or names one of those pids (T1000: a late write never replaces a newer generation's record). */
-export function recordMcpGeneration(home: string, originalPid: number, next: Client, over?: number[]): void {
+/** The original proxy follows the newest generation, including its birth rather than PID alone. T1014: a write carrying `seq` is a
+ *  compare-and-set on the sequence: it lands only over no record, a record without a number (an older build's), a lower number, or
+ *  the same generation's own record (its birth). A late spawn event at any depth therefore never replaces a newer generation's record. */
+export function recordMcpGeneration(home: string, originalPid: number, next: Generation): void {
   const path = generationPath(home, pid.parse(originalPid));
   try {
-    if (over) { const current = readGeneration(home, originalPid); if (current && !over.includes(current.pid)) return; }
+    if (next.seq !== undefined) {
+      const current = readGeneration(home, originalPid);
+      if (current?.seq !== undefined && !(next.seq > current.seq || next.seq === current.seq && next.pid === current.pid)) return;
+    }
     mkdirSync(join(home, "mcp-generation"), { recursive: true, mode: 0o700 });
-    writeFileSync(`${path}.tmp`, JSON.stringify(clientSchema.parse(next)), { mode: 0o600 });
+    writeFileSync(`${path}.tmp`, JSON.stringify(generationSchema.strict().parse(next)), { mode: 0o600 });
     renameSync(`${path}.tmp`, path);
   } catch { /* A missing generation record is unknown; client/pipe/signal shutdown remains independent. */ }
 }
@@ -233,7 +243,7 @@ export function startMcpLifecycle(home: string) {
         && readGeneration(home, process.pid)?.pid === generation.pid) { shutdown(); return; }
     }
     if (role === "generation" && generation?.pid === process.pid && !generation.start && start)
-      recordMcpGeneration(home, originalPid, { pid: process.pid, start });
+      recordMcpGeneration(home, originalPid, { pid: process.pid, start, seq: generationSeq() || undefined });
     save();
   }, 2_000);
   return {
