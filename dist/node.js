@@ -241,6 +241,9 @@ export class MbxNode {
         // T969: both starts this stores are read before the transaction: under the write lock a table older than 5 s answers
         // nothing, so a lock wait would otherwise persist a live process's start as null.
         const mcpPid = s.session_key && s.mcp_pid && Number.isSafeInteger(s.mcp_pid) && s.mcp_pid > 0 ? s.mcp_pid : null;
+        // The table is read here too, not only through procStart (which answers this process and its parent from memory, T1000):
+        // the transaction's owner check below reads procStart(owner.pid) under the lock, where only a table read before it answers.
+        procTable();
         const db = this.store.db, start = procStart(s.pid), mcpStart = procStart(mcpPid);
         let resurfaced = false;
         const bound = this.store.tx(() => {
