@@ -16,7 +16,7 @@ import { noteProject } from "../src/registry.ts";
 import { inspectLeaseProcess, _resetEvidenceCacheForTests, type IdentityLease } from "../src/identity-leases.ts";
 import { refuseSelfTakeover } from "../src/identity-takeover.ts";
 import type { IdentityControlDescriptor } from "../src/identity-control.ts";
-import { _resetProcCache, loopSeams, onEventLoop, prefetchProcEvidence, procSeams, procTable } from "../src/proc.ts";
+import { _resetProcCache, loopSeams, onEventLoop, prefetchProcEvidence, procSeams, procStart, procTable } from "../src/proc.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -97,6 +97,30 @@ test("T997: on the loop a failed or timed-out prefetch answers unknown, never li
   assert.equal(table.size, 0, "no table: every recorded start is unconfirmed");
   assert.equal(evidence.start, null, "no birth, so a lease can never be judged live");
   assert.equal(syncReads, 0, "nothing reads synchronously on the loop");
+});
+
+test("T1000: on the loop, after the table cache aged out, this process and its parent still answer procStart from memory", async t => {
+  const prior = { ...procSeams };
+  t.after(() => { Object.assign(procSeams, prior); _resetProcCache(); _resetEvidenceCacheForTests(); });
+  _resetProcCache(); _resetEvidenceCacheForTests();
+  let tableReads = 0;
+  procSeams.platform = "darwin";
+  procSeams.ps = () => { throw new Error("no synchronous read on the loop"); };
+  procSeams.psAsync = async (args) => {
+    if (args.join(" ").includes("stat=")) return `${process.pid} S Tue Dec 22 17:41:37 2026\n${process.ppid} S Tue Dec 22 17:41:36 2026\n`;
+    tableReads += 1;
+    return `${process.pid} ${process.ppid} Tue Dec 22 09:41:37 2026\n${process.ppid} 1 Tue Dec 22 09:41:36 2026\n`;
+  };
+  await prefetchProcEvidence();
+  assert.equal(tableReads, 1, "the cold call reads the table once and remembers both births");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 5_000); // the cache window (2 s) has passed, as between two slow MCP calls
+  const since = await prefetchProcEvidence();
+  assert.equal(tableReads, 1, "known births need no table read");
+  const [table, self, parent] = onEventLoop(since, () => [procTable(), procStart(process.pid), procStart(process.ppid)] as const);
+  assert.equal(table.size, 0, "the aged table does not answer on the loop");
+  assert.equal(self, "Tue Dec 22 09:41:37 2026");
+  assert.equal(parent, "Tue Dec 22 09:41:36 2026", "a session bound on the loop keeps its pid_start (the hermes claim lost it on macos-15-intel)");
 });
 
 test("T997: a holder born after the cached evidence table makes the prefetch read it again", async t => {

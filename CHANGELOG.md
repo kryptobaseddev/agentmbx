@@ -9,6 +9,8 @@
 
 - **No process reads on the MCP event loop (T997).** Every MCP tool call and the 60 s heartbeat read the process tables in the background before their handler runs, so a slow cold read no longer stalls other calls in the same MCP process. The handler answers from those tables. A read that fails or times out leaves the process unknown, never live, and lease checks still refuse. A takeover also reads process names in the background. If it cannot, the T469 guard still refuses to replace the caller's own OpenCode MCP.
 
+- **A claim on the MCP loop keeps its session's process birth (T1000).** After T997, a claim or bind more than 2 s after the last process table read stored its session with no parent birth time, because the loop read no table for this process and its parent. The next Hermes hook then refused the binding, and the first bound turn lost its resume notice (seen on macOS Intel). This process and its parent now answer their birth time from memory, as other process checks already did.
+
 - **Responsive MCP backlog reads (T994, T995, T996).** An MCP ping can complete while a project backlog read checks holder processes. The RPC worker checks the caller's lease and counts mail in one read snapshot. Relay sessions share the worker. The single-file build includes it too.
 
 - **Missed polling (T990, T991).** Project backlog and doctor now use the receipt deadline of three missed heartbeats for delivery. A live process can stop polling before its identity lease expires. Doctor warns separately about conflicting or uncertain holders. Only the held lead on the office home host sees private counts and digest coverage. Succession rules are unchanged.
