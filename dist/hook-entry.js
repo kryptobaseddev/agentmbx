@@ -41,6 +41,52 @@ export function logHookSkip(home, line) {
     }
     catch { /* advisory */ }
 }
+/**
+ * T1001: is another process holding the store's write lock, for `budgetMs` by the wall clock? Every hook child takes the write lock
+ * while it opens the store, so under a held lock it can only fail. SQLite's busy_timeout counts the sleeps it asked for, not the
+ * clock: on a loaded macOS-Intel runner the 150 ms wait ran 1-3.5 s before the child gave up. This probe uses no SQLite wait
+ * (timeout 0) and short sleeps checked against the clock, so a held lock costs `budgetMs` plus one sleep and no child process.
+ * A missing store, or any error but a busy one, is "not locked": the child decides as before.
+ */
+export function storeWriteLocked(home, budgetMs) {
+    const file = join(home, "mbx.db");
+    try {
+        statSync(file);
+    }
+    catch {
+        return false;
+    }
+    const started = performance.now();
+    let db;
+    try {
+        const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+        db = new DatabaseSync(file, { timeout: 0 });
+        for (;;) {
+            try {
+                db.exec("BEGIN IMMEDIATE");
+                db.exec("ROLLBACK");
+                return false;
+            }
+            catch (error) {
+                if (!BUSY.test(String(error?.message)))
+                    return false;
+                const left = budgetMs - (performance.now() - started);
+                if (left <= 0)
+                    return true;
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, Math.ceil(left)));
+            }
+        }
+    }
+    catch {
+        return false;
+    }
+    finally {
+        try {
+            db?.close();
+        }
+        catch { /* advisory */ }
+    }
+}
 const isSea = () => { try {
     return !!process.getBuiltinModule("node:sea")?.isSea?.();
 }
@@ -162,6 +208,22 @@ async function supervise(args) {
     // T896: the Claude prompt fast path runs on a worker thread here (one node start, deadline still enforced); undecided falls through.
     if (event === "prompt" && cli === "claude" && input && process.env.MBX_HOOK_FASTPATH !== "0")
         await promptFastPath(home, deadline, started, input);
+    // T1001: a store write-locked past the hook's store wait is skipped here, before a child is started (the child would only fail there).
+    // Nothing is lost: hooks refresh state, and the next hook redoes the bind, marks and notice this one would have written.
+    // The wait is the child's own store wait (MBX_BUSY_TIMEOUT_MS, else 150 ms), cut to the time left before the deadline.
+    const storeWait = Number(process.env.MBX_BUSY_TIMEOUT_MS ?? HOOK_BUSY_TIMEOUT_MS), left = deadline - (performance.now() - started);
+    const budget = Number.isFinite(storeWait) && storeWait >= 0 ? Math.min(storeWait, left) : Math.min(HOOK_BUSY_TIMEOUT_MS, left);
+    if (storeWriteLocked(home, budget)) {
+        const ms = Math.round(performance.now() - started), reason = budget < storeWait ? "deadline" : "store busy";
+        logHookSkip(home, `skipped hook ${event ?? "?"} --cli ${cli}: ${reason} after ${ms} ms, store write-locked, no child started; the next hook redoes its writes (deadline ${deadline} ms, pid ${process.pid})`);
+        const file = process.env.MBX_HOOK_TIMING_LOG;
+        if (file)
+            try {
+                appendFileSync(file, JSON.stringify({ event: event ?? "?", cli, ms, total_ms: Math.round(performance.now()), deadline, outcome: `skipped: ${reason} (store write-locked)`, status: null }) + "\n");
+            }
+            catch { /* advisory */ }
+        process.exit(0);
+    }
     const remaining = Math.max(1, Math.floor(deadline - (performance.now() - started)));
     const childArgs = isSea() ? process.argv.slice(2) : [...process.execArgv, ...process.argv.slice(1)];
     const r = spawnSync(process.execPath, childArgs, {
