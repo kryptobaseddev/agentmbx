@@ -2,6 +2,7 @@
 
 ## 0.5.108
 
+- **Lease renewal checks the relay pin over any spelling of the relay URL (T1012).** `agent-lease renew --enrolment` and the daemon's renewals matched the pinned relay key by the URL exactly as typed, so a relay URL written with a trailing slash found no pin and the renewal skipped the check. Pins now match with trailing slashes stripped, as the stored-lease match does, so a lease from another relay key is refused. A renewal whose relay pin cannot be checked (URL spellings pinned to different keys, or an owner-named key not pinned yet) is refused instead of renewing unchecked.
 - **Agent enrolment and lease renewal (T858).** `owner enrol-agent` accepts `--agent`. Enrolment and revocation honor `--project`. Switching relays requires an explicit enrolment. An explicit `--ttl` requests a fresh lease within the stored enrolment’s limit.
 - **A delayed spawn event no longer closes a legacy-reload session (T1008).** Where exec replacement is unavailable, if one generation's spawn event was delayed while its successor handed over again, the successor's record write was skipped and the late write then pointed the original proxy at a generation that had already exited, so the proxy closed the transport. Each spawned generation now knows the pid of the generation that spawned it, and its record write may replace that spawner's record, so the late write is the one skipped. The reload seam tests now hold and release the proxy and the spawn event explicitly, and fail on the old code every run.
 

@@ -15,7 +15,7 @@ import { acceptSigned, makePolicy } from "../src/policy.ts";
 import { checkShape, signEnvelope, type Envelope } from "../src/envelope.ts";
 import { createOwnerKey, ownerPublicKey, unlockOwnerKey } from "../src/owner.ts";
 import { flushOutbox, startServer } from "../src/http.ts";
-import { agentKeyInit, attachRelayLease, checkRelayLease, currentLease, makeEnrolment, renewDueLeases, renewLease, saveLease, storedLease, verifyLeaseChain, type RelayIdentityLease, type StoredLease } from "../src/relay-lease.ts";
+import { agentKeyInit, attachRelayLease, checkRelayLease, currentLease, makeEnrolment, pinnedRelayKey, renewDueLeases, renewLease, saveLease, storedLease, verifyLeaseChain, type RelayIdentityLease, type StoredLease } from "../src/relay-lease.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 const CLI = resolve("bin/agentmbx.js");
@@ -273,6 +273,40 @@ test("T858 CLI: a fresh host enrols, reuses and renews a lease, then retains the
   const stopped = JSON.parse(await cli("agent-lease", "show", "--as", agent, "--json"));
   assert.equal(stopped.current, false);
   assert.match(stopped.stopped, /revoked/i);
+});
+
+test("T1012 CLI: renew --enrolment with a trailing-slash relay URL checks the pin, and a wrong relay key is refused", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-relay-pin-"));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const options = { cwd: home, timeout: 30_000, encoding: "utf8" as const, env: { PATH: process.env.PATH, HOME: home, MBX_HOME: home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } };
+  const exec = promisify(execFile);
+  const cli = async (...args: string[]) => (await exec(process.execPath, [CLI, ...args], options)).stdout.trim();
+  await cli("init", "--host", "box", "--bind", "127.0.0.1", "--port", "7431");
+  const agent = "vida-dev", pub = await cli("agent-key", "init", "--as", agent);
+  const owner = generateKeyPair(), pinned = generateKeyPair(), wrong = generateKeyPair();
+  const rec = makeEnrolment({ project: "vida", ownerPub: owner.publicKey, agent, host: "box", agentPub: pub, caps: ["wake.request"], days: 30, maxLeaseS: 900 });
+  const enr = { rec, sig: signData(owner.privateKey, canonical(rec)) };
+  let signer = pinned;
+  const server = createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/p/vida/v2/relay/info") return void res.end(JSON.stringify({ v: 2, relay_pubkey: pinned.publicKey, epoch: "e1", limits: {} }));
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    if (req.url !== "/p/vida/v2/agents/lease") return void res.writeHead(404).end("{}");
+    const m = mintLease(signer, enr, (JSON.parse(raw) as { session_pub: string }).session_pub);
+    res.end(JSON.stringify({ lease: m.lease, sig: m.sig, enrolment: enr }));
+  });
+  await new Promise<void>((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
+  t.after(() => new Promise<void>(ok => { server.closeAllConnections(); server.close(() => ok()); }));
+  const relay = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/p/vida";
+  assert.match(await cli("relay", "set", relay), /pinned/); // the pin is stored under the URL as typed, with no trailing slash
+  const renew = (...args: string[]) => cli("agent-lease", "renew", "--as", agent, "--json", "--force", "--relay", relay + "/", "--enrolment", rec.id, ...args);
+  assert.equal(JSON.parse(await renew()).current, true, "a lease signed by the pinned key renews over the slashed URL");
+  signer = wrong;
+  await assert.rejects(renew(), /not signed by the pinned relay key/);
+  // A pin that cannot be checked refuses the renewal instead of skipping the check.
+  assert.throws(() => pinnedRelayKey([{ k: `relay-key:${relay}`, v: pinned.publicKey }, { k: `relay-key:${relay}/`, v: wrong.publicKey }], relay + "/"), /more than one pinned key/);
+  assert.throws(() => pinnedRelayKey([{ k: `relay-key-expect:${relay}/`, v: "1a2b-3c4d-5e6f-7a8b" }], relay), /not pinned yet/);
+  assert.equal(pinnedRelayKey([{ k: `relay-key:${relay}//`, v: pinned.publicKey }], relay), pinned.publicKey);
 });
 
 test("H2 AC6 the daemon hook renews a stored lease at 2/3 of its lifetime, once a minute at most, and never a stopped one", async (t) => {

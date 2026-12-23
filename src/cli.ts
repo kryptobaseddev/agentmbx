@@ -43,7 +43,7 @@ import { sessionStartLeadAudit } from "./lead-grants.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
 import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
   makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
-import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
+import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
@@ -1088,7 +1088,7 @@ async function run(argv: string[]) {
       }
       const ttlS = ttl !== undefined && prev && sameRelay && (!enrolmentId || enrolmentId === prev.enrolment.rec.id)
         ? Math.min(ttl, prev.enrolment.rec.max_lease_s) : ttl;
-      const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
+      const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS, pinnedRelayPub: pinnedRelayKey(relayPins(node), relay) });
       node.store.audit("relay_lease.renewed", { agent: name, enrolment_id: s.lease.enrolment_id, exp: s.lease.exp });
       return show(s);
     }
@@ -1388,7 +1388,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             for (const r of await relayMovePass(node)) if (r.status !== "retry") process.stderr.write(`[mbx] relay move: ${r.status === "moved" ? `moved ${r.from ?? "(none)"} -> ${r.to} (key ${r.key_fp})` : r.status === "already" ? `already on ${r.to}` : `rejected: ${r.reason}`}\n`);
           } catch (e) { process.stderr.write(`[mbx] relay move pass failed: ${(e as Error).message}\n`); }
           // H2: keep relay-issued identity leases of agents sending from this host fresh (renew at 2/3 of the lifetime)
-          const leases = await renewDueLeases(node.home, (r) => node.store.get(`relay-key:${r}`) ?? null);
+          const leases = await renewDueLeases(node.home, (r) => pinnedRelayKey(relayPins(node), r));
           for (const x of leases.failed) process.stderr.write(`[mbx] relay lease for ${x.agent}: ${x.error}\n`);
         } catch (e) { process.stderr.write(`[mbx] ${(e as Error).message}\n`); } finally { busy = false; }
       };
@@ -1562,6 +1562,7 @@ async function identityBackup(action: "export" | "import", file: string, force: 
 }
 
 // ---- token pairing ---------------------------------------------------------------------------
+const relayPins = (node: MbxNode) => node.store.db.prepare("SELECT k, v FROM kv WHERE k LIKE 'relay-key%'").all() as { k: string; v: string }[];
 const stuckHosts = (node: MbxNode) => (node.store.db.prepare("SELECT DISTINCT host FROM outbox WHERE attempts>=2").all() as { host: string }[]).map((r) => r.host);
 const withPort = (a: string) => (/:\d+$/.test(a) ? a : `${a}:${DEFAULT_PORT}`);
 

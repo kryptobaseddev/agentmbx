@@ -226,6 +226,24 @@ export async function postOwnerRecord(relay, path, rec, sig, f = fetch) {
         throw Object.assign(new Error("relay answered " + res.status + (j.error ? ": " + String(j.error) : "")), { code: "RELAY_REFUSED" });
     return j;
 }
+/** T1012: the relay key this host pinned for a relay URL. `relay set` stores the URL as typed, so pins match with trailing slashes
+ *  stripped, the same way the stored-lease match does. A pin that cannot be checked (spellings of the URL pinned to different
+ *  keys, or an owner-named key not pinned yet) throws, so the renewal is refused instead of skipping the check. */
+export function pinnedRelayKey(kv, relay) {
+    const norm = (u) => u.replace(/\/+$/, ""), want = norm(relay), pins = new Set();
+    let expected = false;
+    for (const { k, v } of kv) {
+        if (k.startsWith("relay-key:") && norm(k.slice(10)) === want)
+            pins.add(v);
+        else if (k.startsWith("relay-key-expect:") && norm(k.slice(17)) === want)
+            expected = true;
+    }
+    if (pins.size > 1)
+        throw Object.assign(new Error(`relay ${want} has more than one pinned key on this host: confirm one with agentmbx relay set ${want} --key <fingerprint>`), { code: "LEASE_RENEW_FAILED" });
+    if (!pins.size && expected)
+        throw Object.assign(new Error(`relay ${want} has an owner-named key that is not pinned yet, so the lease cannot be checked: the daemon pins it on first contact`), { code: "LEASE_RENEW_FAILED" });
+    return [...pins][0] ?? null;
+}
 /** Daemon hook (CLIENT-HOOKS.md step 3): renew every stored, unstopped lease at 2/3 of its lifetime. One try per agent a minute;
  *  a 403 stops the lease (agent-lease show says so). `pin` returns the relay key this host pinned for a relay URL. */
 const lastTry = new Map();
