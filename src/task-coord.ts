@@ -378,7 +378,7 @@ export interface TaskView {
   task: string;
   /** The holder the task authority confirmed (an authority applied claim). Only this grants holder rights. */
   holder: { agent: string; session: string | null; epoch: number; lease_expires_at: string | null; confirmed: true; lease_lapsed: boolean } | null;
-  /** The claim generation, set and advanced only by authority applied claims. */
+  /** The claim generation, set by authority applied claims and advanced by their applied decompositions. */
   epoch: number | null;
   /** An unconfirmed self-report (a non-authority applied claim naming its sender). Never fences, never grants holder rights. */
   reported: { agent: string; session: string | null; epoch: number; lease_expires_at: string | null } | null;
@@ -404,8 +404,8 @@ export interface TaskView {
 
 export interface ReduceOptions {
   /** Which signers are the task authority. Match on the pinned host key fingerprint (actor.host_key), never on the address
-   *  alone: an address is only a name. Only the authority's applied claim/release set the holder and the epoch, and only
-   *  its done is confirmed; without this nothing is confirmed and nobody holds the task. */
+   *  alone: an address is only a name. Only the authority's applied claim/release set the holder, its claims and applied
+   *  decompositions set the epoch, and only its done is confirmed; without this nothing is confirmed and nobody holds the task. */
   isAuthority?: (actor: TaskActor) => boolean;
   /** Accept unverified senders' events (default false: they are ignored). They are still never the authority. */
   allowUnverified?: boolean;
@@ -440,8 +440,8 @@ type Admitted = TaskObservation & { ms: number; auth: boolean };
  *  1. Admit: invalid metadata, an unparseable ts and (by default) unverified senders are ignored BEFORE dedupe, so an
  *     invalid or unverified copy never hides the genuine one; duplicates are keyed on (envelope id, signing host key).
  *  2. A sender reusing a seq with a different payload is a conflict and the later copy is ignored.
- *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Claims set
- *     the holder and epoch; an applied decompose may advance it once in pass 2. Older epochs are stale.
+ *  3. Pass 1, generations: the authority's applied claims, decompositions and releases, in each authority sender's seq
+ *     order. Claims set the holder and epoch; an applied decompose may advance it once. Older epochs are stale.
  *  4. Pass 2, everything else: per sender in seq order, senders interleaved by envelope ts. Holder-side events (progress,
  *     block, unblock, release, decompose, handoff, review_request, done) count only from the authority or the confirmed
  *     holder, under the current epoch, sent before the holder's lease lapsed. An older epoch is stale; a newer one is
@@ -486,8 +486,8 @@ export function reduceTaskEvents(task: string, observations: readonly TaskObserv
   const answers: { op: TaskOp; ref: string | null; by: string | null; ms: number }[] = [];
   const answer = (x: Admitted, by: string | null) => answers.push({ op: x.task.op, ref: x.reply_to ?? null, by, ms: x.ms });
 
-  // 3. pass 1: authority claims and releases (unique is already in (sender, seq) order)
-  const isGeneration = (x: Admitted) => x.auth && x.task.stage === "applied" && (x.task.op === "claim" || x.task.op === "release");
+  // 3. pass 1: authority claims, decompositions and releases (unique is already in (sender, seq) order)
+  const isGeneration = (x: Admitted) => x.auth && x.task.stage === "applied" && (x.task.op === "claim" || x.task.op === "decompose" || x.task.op === "release");
   for (const x of unique.filter(isGeneration)) {
     const t = x.task;
     if (t.op === "claim") {
@@ -502,6 +502,16 @@ export function reduceTaskEvents(task: string, observations: readonly TaskObserv
       v.epoch = epoch;
       v.release_reported = null;
       answer(x, holder.agent);
+    } else if (t.op === "decompose") {
+      if (t.epoch !== undefined && v.epoch !== null && t.epoch < v.epoch) { ignore(x, "stale epoch " + t.epoch + " < " + v.epoch); continue; }
+      if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch + 1)) {
+        v.conflicts.push("authority decompose at epoch " + t.epoch + " ahead of the claim epoch " + v.epoch + " (" + x.id + ")");
+        ignore(x, "decompose epoch ahead of the confirmed claim");
+        continue;
+      }
+      if (t.epoch !== undefined && v.epoch !== null && t.epoch === v.epoch + 1) v.epoch = t.epoch;
+      for (const c of t.child_ids ?? []) if (!v.child_ids.includes(c)) v.child_ids.push(c);
+      answer(x, x.actor.address);
     } else {
       if (t.epoch !== undefined && v.epoch !== null && t.epoch < v.epoch) { ignore(x, "stale epoch " + t.epoch + " < " + v.epoch); continue; }
       if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch)) {
@@ -571,8 +581,7 @@ export function reduceTaskEvents(task: string, observations: readonly TaskObserv
     const fromHolder = v.holder !== null && v.holder.agent === sender;
     if (!auth && !fromHolder) { ignore(x, "not from the holder or the task authority"); continue; }
     if (v.epoch !== null && t.epoch !== undefined && t.epoch < v.epoch) { ignore(x, "stale epoch " + t.epoch + " < " + v.epoch); continue; }
-    const epochAdvance = auth && t.op === "decompose" && v.epoch !== null && t.epoch === v.epoch + 1;
-    if (t.epoch !== undefined && (v.epoch === null || (t.epoch > v.epoch && !epochAdvance))) {
+    if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch)) {
       v.conflicts.push(sender + " acted under epoch " + t.epoch + " ahead of the confirmed claim epoch " + v.epoch + " (" + x.id + ")");
       ignore(x, "epoch ahead of the confirmed claim (parked)");
       continue;
@@ -588,10 +597,7 @@ export function reduceTaskEvents(task: string, observations: readonly TaskObserv
       case "progress": if (t.state) v.state = t.state; if (t.pct !== undefined) v.pct = t.pct; break;
       case "block": v.blocked = { by: t.blocked_by ?? [], needs: t.needs ?? null, since: x.ts }; break;
       case "unblock": v.blocked = null; break;
-      case "decompose":
-        if (epochAdvance) v.epoch = t.epoch!;
-        for (const c of t.child_ids ?? []) if (!v.child_ids.includes(c)) v.child_ids.push(c);
-        break;
+      case "decompose": for (const c of t.child_ids ?? []) if (!v.child_ids.includes(c)) v.child_ids.push(c); break;
       case "handoff": v.handoffs.push({ to: t.to!, by: sender, at: x.ts }); break;
       case "review_request": v.reviews.push({ pr: t.pr!, head: t.head!, acs: [...t.acs!], reviewer: t.reviewer ?? null, by: sender }); break;
       case "done": v.done = { confirmed: auth, by: sender, pr: t.pr ?? null, commit: t.commit ?? null }; break;

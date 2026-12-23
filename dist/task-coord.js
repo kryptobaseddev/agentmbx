@@ -342,8 +342,8 @@ const HOLDER_OPS = new Set(["release", "progress", "block", "unblock", "decompos
  *  1. Admit: invalid metadata, an unparseable ts and (by default) unverified senders are ignored BEFORE dedupe, so an
  *     invalid or unverified copy never hides the genuine one; duplicates are keyed on (envelope id, signing host key).
  *  2. A sender reusing a seq with a different payload is a conflict and the later copy is ignored.
- *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Claims set
- *     the holder and epoch; an applied decompose may advance it once in pass 2. Older epochs are stale.
+ *  3. Pass 1, generations: the authority's applied claims, decompositions and releases, in each authority sender's seq
+ *     order. Claims set the holder and epoch; an applied decompose may advance it once. Older epochs are stale.
  *  4. Pass 2, everything else: per sender in seq order, senders interleaved by envelope ts. Holder-side events (progress,
  *     block, unblock, release, decompose, handoff, review_request, done) count only from the authority or the confirmed
  *     holder, under the current epoch, sent before the holder's lease lapsed. An older epoch is stale; a newer one is
@@ -395,8 +395,8 @@ export function reduceTaskEvents(task, observations, o = {}) {
     }
     const answers = [];
     const answer = (x, by) => answers.push({ op: x.task.op, ref: x.reply_to ?? null, by, ms: x.ms });
-    // 3. pass 1: authority claims and releases (unique is already in (sender, seq) order)
-    const isGeneration = (x) => x.auth && x.task.stage === "applied" && (x.task.op === "claim" || x.task.op === "release");
+    // 3. pass 1: authority claims, decompositions and releases (unique is already in (sender, seq) order)
+    const isGeneration = (x) => x.auth && x.task.stage === "applied" && (x.task.op === "claim" || x.task.op === "decompose" || x.task.op === "release");
     for (const x of unique.filter(isGeneration)) {
         const t = x.task;
         if (t.op === "claim") {
@@ -414,6 +414,23 @@ export function reduceTaskEvents(task, observations, o = {}) {
             v.epoch = epoch;
             v.release_reported = null;
             answer(x, holder.agent);
+        }
+        else if (t.op === "decompose") {
+            if (t.epoch !== undefined && v.epoch !== null && t.epoch < v.epoch) {
+                ignore(x, "stale epoch " + t.epoch + " < " + v.epoch);
+                continue;
+            }
+            if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch + 1)) {
+                v.conflicts.push("authority decompose at epoch " + t.epoch + " ahead of the claim epoch " + v.epoch + " (" + x.id + ")");
+                ignore(x, "decompose epoch ahead of the confirmed claim");
+                continue;
+            }
+            if (t.epoch !== undefined && v.epoch !== null && t.epoch === v.epoch + 1)
+                v.epoch = t.epoch;
+            for (const c of t.child_ids ?? [])
+                if (!v.child_ids.includes(c))
+                    v.child_ids.push(c);
+            answer(x, x.actor.address);
         }
         else {
             if (t.epoch !== undefined && v.epoch !== null && t.epoch < v.epoch) {
@@ -522,8 +539,7 @@ export function reduceTaskEvents(task, observations, o = {}) {
             ignore(x, "stale epoch " + t.epoch + " < " + v.epoch);
             continue;
         }
-        const epochAdvance = auth && t.op === "decompose" && v.epoch !== null && t.epoch === v.epoch + 1;
-        if (t.epoch !== undefined && (v.epoch === null || (t.epoch > v.epoch && !epochAdvance))) {
+        if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch)) {
             v.conflicts.push(sender + " acted under epoch " + t.epoch + " ahead of the confirmed claim epoch " + v.epoch + " (" + x.id + ")");
             ignore(x, "epoch ahead of the confirmed claim (parked)");
             continue;
@@ -557,8 +573,6 @@ export function reduceTaskEvents(task, observations, o = {}) {
                 v.blocked = null;
                 break;
             case "decompose":
-                if (epochAdvance)
-                    v.epoch = t.epoch;
                 for (const c of t.child_ids ?? [])
                     if (!v.child_ids.includes(c))
                         v.child_ids.push(c);

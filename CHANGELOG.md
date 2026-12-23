@@ -2,7 +2,7 @@
 
 ## 0.5.108
 
-- **task/v1 decompose advances the holder's claim epoch (T14981).** An authority-signed applied decompose now advances the current claim epoch by exactly one while preserving the confirmed holder, so that holder's subsequent release, progress and done facts remain valid at the new epoch. Older and multi-step epochs stay rejected.
+- **task/v1 decompose advances the holder's claim epoch (T14981).** An authority-signed applied decompose now advances the current claim epoch by exactly one while preserving the confirmed holder, so that holder's subsequent release, progress and done facts remain valid at the new epoch. Older and multi-step epochs stay rejected. Authority facts fold in sender sequence order, so reordered delivery and a later take-over or force cannot discard the decomposition. Reducers before 0.5.108 do not apply the new epoch-bearing fact: they record a conflict or stale ignore and keep their previous child view. Epoch-free legacy decompositions remain readable.
 
 - **Hooks give up fast on a write-locked store (T1001).** Every hook child takes the store's write lock while it opens the store, so under a held lock it could only fail, and SQLite's 150 ms busy wait counts the sleeps it asks for, not the clock: on the macOS-Intel runner it ran 1-3.5 s per hook. The supervisor now checks the lock itself with no SQLite wait, on the clock, for the same 150 ms (cut to the deadline), and skips the hook without starting a child. The skip is logged in `hook-skips.log`, and the next hook redoes the bind, marks and notice it would have written.
 

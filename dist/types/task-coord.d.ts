@@ -186,7 +186,7 @@ export interface TaskView {
         confirmed: true;
         lease_lapsed: boolean;
     } | null;
-    /** The claim generation, set and advanced only by authority applied claims. */
+    /** The claim generation, set by authority applied claims and advanced by their applied decompositions. */
     epoch: number | null;
     /** An unconfirmed self-report (a non-authority applied claim naming its sender). Never fences, never grants holder rights. */
     reported: {
@@ -259,8 +259,8 @@ export interface TaskView {
 }
 export interface ReduceOptions {
     /** Which signers are the task authority. Match on the pinned host key fingerprint (actor.host_key), never on the address
-     *  alone: an address is only a name. Only the authority's applied claim/release set the holder and the epoch, and only
-     *  its done is confirmed; without this nothing is confirmed and nobody holds the task. */
+     *  alone: an address is only a name. Only the authority's applied claim/release set the holder, its claims and applied
+     *  decompositions set the epoch, and only its done is confirmed; without this nothing is confirmed and nobody holds the task. */
     isAuthority?: (actor: TaskActor) => boolean;
     /** Accept unverified senders' events (default false: they are ignored). They are still never the authority. */
     allowUnverified?: boolean;
@@ -276,8 +276,8 @@ export declare function checkIntentHorizon(t: Pick<TaskMeta, "stage" | "expires_
  *  1. Admit: invalid metadata, an unparseable ts and (by default) unverified senders are ignored BEFORE dedupe, so an
  *     invalid or unverified copy never hides the genuine one; duplicates are keyed on (envelope id, signing host key).
  *  2. A sender reusing a seq with a different payload is a conflict and the later copy is ignored.
- *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Claims set
- *     the holder and epoch; an applied decompose may advance it once in pass 2. Older epochs are stale.
+ *  3. Pass 1, generations: the authority's applied claims, decompositions and releases, in each authority sender's seq
+ *     order. Claims set the holder and epoch; an applied decompose may advance it once. Older epochs are stale.
  *  4. Pass 2, everything else: per sender in seq order, senders interleaved by envelope ts. Holder-side events (progress,
  *     block, unblock, release, decompose, handoff, review_request, done) count only from the authority or the confirmed
  *     holder, under the current epoch, sent before the holder's lease lapsed. An older epoch is stale; a newer one is

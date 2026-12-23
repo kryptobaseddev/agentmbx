@@ -290,6 +290,47 @@ test("reduce: an applied decompose advances the epoch for the next holder operat
   assert.deepEqual(v.ignored, []);
 });
 
+test("reduce: decompose survives reordered delivery and a later take-over or force", () => {
+  const old = actor("worker-a@linux-box"), next = actor("worker-b@mac-mini");
+  for (const mode of ["take-over", "force"] as const) {
+    const events = [
+      obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 1, epoch: 1, holder: { agent: old.address } }, 0),
+      obs(AUTH, { op: "decompose", stage: "applied", task: "T1", seq: 2, epoch: 2, child_ids: ["T5"] }, 1),
+      obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 3, epoch: 3, holder: { agent: next.address }, mode }, 2),
+      obs(old, { op: "progress", stage: "applied", task: "T1", seq: 1, epoch: 2, pct: 90 }, 3),
+      obs(next, { op: "progress", stage: "applied", task: "T1", seq: 1, epoch: 3, pct: 20 }, 4),
+    ];
+    for (const order of orders(events)) {
+      const v = reduceTaskEvents("T1", order, { isAuthority });
+      assert.equal(v.epoch, 3);
+      assert.equal(v.holder?.agent, next.address);
+      assert.deepEqual(v.child_ids, ["T5"]);
+      assert.equal(v.pct, 20);
+      assert.deepEqual(v.conflicts, []);
+      assert.deepEqual(v.ignored.map((i) => i.reason), ["not from the holder or the task authority"]);
+    }
+  }
+});
+
+test("reduce: only an authority decompose advances the epoch, and only by one", () => {
+  const worker = actor("worker-a@linux-box");
+  const events = [
+    obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 1, epoch: 4, holder: { agent: worker.address } }, 0),
+    obs(worker, { op: "decompose", stage: "applied", task: "T1", seq: 1, epoch: 5, child_ids: ["T6"] }, 1),
+    obs(AUTH, { op: "decompose", stage: "applied", task: "T1", seq: 2, epoch: 6, child_ids: ["T7"] }, 2),
+    obs(worker, { op: "progress", stage: "applied", task: "T1", seq: 2, epoch: 4, pct: 50 }, 4),
+  ];
+  for (const order of orders(events)) {
+    const v = reduceTaskEvents("T1", order, { isAuthority });
+    assert.equal(v.epoch, 4);
+    assert.equal(v.holder?.agent, worker.address);
+    assert.deepEqual(v.child_ids, []);
+    assert.equal(v.pct, 50);
+    assert.equal(v.conflicts.length, 2);
+    assert.deepEqual(v.ignored.map((i) => i.reason).sort(), ["decompose epoch ahead of the confirmed claim", "epoch ahead of the confirmed claim (parked)"]);
+  }
+});
+
 test("claim mode force: accepted, needs an epoch when applied, and a stale-epoch force is fenced like take-over", () => {
   const live = actor("worker-a@linux-box"), forcer = actor("worker-b@mac-mini");
   assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "intent", task: "T1", seq: 1, mode: "force", expires_at: "2026-12-13T20:00:00.000Z" }), null);
