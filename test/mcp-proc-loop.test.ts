@@ -39,7 +39,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
   storeLead(n, record, signData(owner.privateKey, canonical(record)));
   const incoming = n.send({ from: "sender", to: ["mcp-user"], project, kind: "request", needs_reply: true, subject: "question", body: "x" }).envelope;
 
-  const marker = join(root, "reading"), violations = join(root, "violations"), hook = join(root, "hook.mjs");
+  const marker = join(root, "reading"), violations = join(root, "violations"), hook = join(root, "hook.mjs"), lags = join(root, "lags");
   // Both the stdio server and its RPC worker inherit --import. The BSD path runs on Linux too; every read costs 350 ms.
   writeFileSync(hook, `
     import { loopSeams, procReadSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
@@ -53,7 +53,16 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     const { ps, psAsync } = procSeams, readSync = procReadSeams.readSync;
     procSeams.ps = (args, o) => { onLoop("ps " + args.join(" ")); if (isMainThread) stall(); return ps(args, o); };
     procReadSeams.readSync = (pids, ms) => { onLoop("fresh read " + pids.join(",")); if (isMainThread) stall(); return readSync(pids, ms); };
-    procSeams.psAsync = async (args, o) => { writeFileSync(${JSON.stringify(marker)}, "1"); await new Promise((r) => setTimeout(r, 350)); return psAsync(args, o); };
+    // The server's own loop: the longest gap between 2 ms ticks while an injected read waits, so a slow ping is attributed to this
+    // loop (a stall here) or to the client process and host (no stall here).
+    let tick = performance.now(), gap = 0;
+    if (isMainThread) setInterval(() => { const now = performance.now(); gap = Math.max(gap, now - tick); tick = now; }, 2).unref();
+    procSeams.psAsync = async (args, o) => {
+      writeFileSync(${JSON.stringify(marker)}, "1"); tick = performance.now(); gap = 0;
+      await new Promise((r) => setTimeout(r, 350));
+      if (isMainThread) appendFileSync(${JSON.stringify(lags)}, gap.toFixed(2) + "\\n");
+      return psAsync(args, o);
+    };
     process.on("exit", () => { if (isMainThread && loopSeams.violations.length) appendFileSync(${JSON.stringify(violations)}, loopSeams.violations.join("\\n---\\n")); });
   `);
   const client = new Client({ name: "loop-ping", version: "1" });
@@ -65,6 +74,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     ["mbx_thread", { id: incoming.id }], ["mbx_project", {}], ["mbx_project", { view: "office" }], ["mbx_project", { view: "context" }],
   ];
   const pings: string[] = [];
+  let seen = 0;
   try {
     for (const [name, args] of calls) {
       if (existsSync(marker)) unlinkSync(marker);
@@ -77,8 +87,10 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       const elapsed = performance.now() - start, during = !finished;
       const result = await answer;
       assert.notEqual(result.isError, true, `${name} ${JSON.stringify(args)}: ${text(result)}`);
-      pings.push(`${name}${args.view ? `:${args.view}` : ""} ${elapsed.toFixed(2)} ms`);
-      assert.ok(during && elapsed < 20, `${name}: the ping must finish during the 350 ms read in under 20 ms (${elapsed.toFixed(2)} ms, during=${during})`);
+      const lines = existsSync(lags) ? readFileSync(lags, "utf8").trim().split("\n") : [], serverGap = Math.max(0, ...lines.slice(seen).map(Number));
+      seen = lines.length;
+      pings.push(`${name}${args.view ? `:${args.view}` : ""} ${elapsed.toFixed(2)} ms (server loop gap ${serverGap.toFixed(2)} ms)`);
+      assert.ok(during && elapsed < 20, `${name}: the ping must finish during the 350 ms read in under 20 ms (${elapsed.toFixed(2)} ms, during=${during}; the server's longest loop gap in the read was ${serverGap.toFixed(2)} ms)`);
     }
     t.diagnostic(`pings during a 350 ms cold read: ${pings.join(", ")}`);
   } finally { await client.close(); }
