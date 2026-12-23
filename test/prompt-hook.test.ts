@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -221,6 +221,25 @@ test("T1001: a hook facing a write-locked store gives up on the clock without a 
   assert.equal(run("post-tool").stdout, "", "and its told mark was written then");
 });
 
+test("T1001: a Claude prompt the worker cannot decide (no worker module) still answers from the child's read-only path under the lock", async t => {
+  const { run, send, hold, home } = await session(t);
+  assert.equal(run().status, 0); // the one-time entry through the full hook while the store is free
+  send();
+  // A copy of the checkout without src/prompt-hook-worker.ts: the supervisor's worker branch gives no decision (as a single-file build).
+  const copy = mkdtempSync(join(tmpdir(), "mbx-noworker-")); t.after(() => rmSync(copy, { recursive: true, force: true }));
+  for (const d of ["bin", "src"]) cpSync(resolve(d), join(copy, d), { recursive: true });
+  cpSync(resolve("package.json"), join(copy, "package.json"));
+  symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
+  rmSync(join(copy, "src", "prompt-hook-worker.ts"));
+  const lock = await hold();
+  const r = spawnSync(process.execPath, [join(copy, "bin", "agentmbx.js"), "hook", "prompt", "--cli", "claude"], {
+    input: JSON.stringify({ session_id: "real-hook-session", cwd: process.cwd(), prompt: "hello" }), encoding: "utf8", timeout: 20_000,
+    env: { ...process.env, MBX_HOME: home, MBX_AGENT: "unrelated", AGENTMBX_DEV: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /1 unread/, "the notice arrives under the lock, not a store-busy skip");
+  await lock.release();
+});
+
 test("storeWriteLocked: false for a free or missing store, true only after its budget on the clock", async t => {
   const { home, hold } = await session(t);
   assert.equal(storeWriteLocked(join(home, "missing"), 50), false);
@@ -313,7 +332,7 @@ test("N1: a child that printed its notice and then stalls is killed, but the not
   assert.equal(run().stdout, "", "and once marked it is not repeated");
 });
 
-test("a child truly blocked inside SQLite is cut off at the deadline: exit 0, no output, one skip line", async t => {
+test("a hook whose store wait outlasts the deadline under a held lock is cut off at the deadline: exit 0, no output, one skip line", async t => {
   const { run, hold, skipLog } = await session(t);
   assert.equal(run().status, 0);
   const lock = await hold();

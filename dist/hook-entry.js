@@ -151,7 +151,7 @@ export function completeHookOutput(stdout) {
 /**
  * T896: the Claude prompt fast path (read-only, bounded store waits) on a worker thread, so an ordinary prompt costs one node start
  * instead of two (about 0.2 s less per prompt), while this thread still enforces the deadline. "done" = answered, skipped or cut off
- * (this process exits); "child" = run the supervised child as before.
+ * (this process exits); "child" = run the supervised child as before; "undecided" = the worker ran and left it to the full hook.
  */
 async function promptFastPath(home, deadline, started, input) {
     if (isSea())
@@ -196,7 +196,7 @@ async function promptFastPath(home, deadline, started, input) {
     }
     if (code === 1)
         process.exit(0);
-    return "child";
+    return "undecided";
 }
 /** Run as the supervisor. Exits the process itself when it supervised the hook; returns "full" when it could not. */
 async function supervise(args) {
@@ -206,14 +206,16 @@ async function supervise(args) {
     // The deadline covers the stdin read too: a provider that is slow to close the pipe uses up its own budget, not extra time.
     const input = tty ? undefined : Buffer.from(readStdin(0, deadline), "utf8");
     // T896: the Claude prompt fast path runs on a worker thread here (one node start, deadline still enforced); undecided falls through.
-    if (event === "prompt" && cli === "claude" && input && process.env.MBX_HOOK_FASTPATH !== "0")
-        await promptFastPath(home, deadline, started, input);
+    const claudeFast = event === "prompt" && cli === "claude" && process.env.MBX_HOOK_FASTPATH !== "0";
+    const fast = claudeFast && input ? await promptFastPath(home, deadline, started, input) : undefined;
     // T1001: a store write-locked past the hook's store wait is skipped here, before a child is started (the child would only fail there).
     // Nothing is lost: hooks refresh state, and the next hook redoes the bind, marks and notice this one would have written.
+    // A Claude prompt the worker did not decide (a single-file build, no worker module, an unparseable payload) still goes to the
+    // child, whose own read-only fast path answers from WAL reads under the lock; only the worker's "undecided" is probed.
     // The wait is the child's own store wait (MBX_BUSY_TIMEOUT_MS, else 150 ms), cut to the time left before the deadline.
     const storeWait = Number(process.env.MBX_BUSY_TIMEOUT_MS ?? HOOK_BUSY_TIMEOUT_MS), left = deadline - (performance.now() - started);
     const budget = Number.isFinite(storeWait) && storeWait >= 0 ? Math.min(storeWait, left) : Math.min(HOOK_BUSY_TIMEOUT_MS, left);
-    if (storeWriteLocked(home, budget)) {
+    if ((!claudeFast || fast === "undecided") && storeWriteLocked(home, budget)) {
         const ms = Math.round(performance.now() - started), reason = budget < storeWait ? "deadline" : "store busy";
         logHookSkip(home, `skipped hook ${event ?? "?"} --cli ${cli}: ${reason} after ${ms} ms, store write-locked, no child started; the next hook redoes its writes (deadline ${deadline} ms, pid ${process.pid})`);
         const file = process.env.MBX_HOOK_TIMING_LOG;
