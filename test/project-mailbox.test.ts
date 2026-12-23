@@ -532,7 +532,7 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/project-mailbox.ts": { max: 1, category: "writer", why: "allocation checks that a slot name has no deliveries" },
   "src/receipts.ts": { max: 1, category: "per message", why: "the recipients of one message; a slot shows as a project mailbox" },
   "src/relay-v2.ts": { max: 1, category: "per message", why: "re-queues receipts for one message" },
-  "src/roster.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T801: untaken counts per mailbox for live roster rows, with notSlot(); matched only against identity names" },
+  "src/liveness.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T1004: one shared untaken count query for CLI and MCP roster rows, with notSlot(); matched only against local identity names" },
   "src/resume-notice.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T189: the resume notice's open-thread count for the bound agent (d.agent=?); counts only, lists no names" },
   "src/retention.ts": { max: 7, category: "per message", why: "an unacked slot delivery keeps its message from being pruned; the 7th is pruneBatched's DELETE FROM deliveries for the ids in temp.prune_ids, the same per-message delete as prune() (PR #409)" },
   "src/store.ts": { max: 5, category: "schema", why: "triggers and the legacy visibility backfill; T913 deliverySource reads one (message, named mailbox) copy's source; T927 archivable selects only the named holder's own copies (d.agent=?)" },

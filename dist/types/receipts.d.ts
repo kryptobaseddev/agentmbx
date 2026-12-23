@@ -66,6 +66,8 @@ export interface OwnDeliveryItem {
     id: string;
     peer: string;
     state: "accepted" | "queued" | "delivered" | "notified" | "read" | "acked";
+    /** Receipt evidence only. Never copy arbitrary recipient notes into the summary. */
+    wake?: "untaken";
     failure: {
         code: string | null;
         attempts: number;
@@ -80,7 +82,7 @@ export interface OwnDelivery {
     task_completion: "not-reported";
 }
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export declare function ownDelivery(node: MbxNode, agent: string, now?: number, limit?: number): OwnDelivery;
+export declare function ownDelivery(node: MbxNode, agent: string, _now?: number, limit?: number): OwnDelivery;
 /** Reconnect text when this identity's own connector report is missing or stale. Reads the lease; writes nothing. */
 export declare function connectorGuidance(store: Store, agent: string, now?: number): string[];
 export interface SentItem {

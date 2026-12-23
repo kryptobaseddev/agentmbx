@@ -82,6 +82,9 @@ export declare function livenessSnapshot(o: LivenessSnapshot): Map<string, Agent
 export declare function agentLivenessBatch(node: MbxNode, names: readonly string[], o?: LivenessOptions): Map<string, AgentLiveness>;
 /** The same answer for one name; every surface uses this or the batch, never its own rule. */
 export declare function agentLiveness(node: MbxNode, name: string, o?: LivenessOptions): AgentLiveness;
+/** T1004: the CLI and MCP append the same warning to a held row. The explicit
+ * unacked predicate permits the deliveries_pending partial index on large stores. */
+export declare function untakenWakeWarnings(node: MbxNode): Map<string, string>;
 /**
  * The `agentmbx agents` display for this host's directory: local names carry the shared liveness token and reason.
  * A shell participant (`agentmbx send --as`) has no session and no lease; it stays visible as live for two hours
