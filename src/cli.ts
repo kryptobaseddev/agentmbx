@@ -106,7 +106,7 @@ Messages
   agentmbx agent-lease renew|show --as <name> [--relay <project url>] [--enrolment <id>] [--ttl 60-3600] [--force]
            relay-issued identity lease (the daemon renews at 2/3 of its lifetime); sends from <name> on this host attach it
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
-  agentmbx owner revoke-agent --relay <url> <enrolment id>     owner-signed (Touch ID / passphrase)
+  agentmbx owner revoke-agent --relay <url> <enrolment id> [--project <id>]     owner-signed (Touch ID / passphrase)
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
   agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
@@ -1079,13 +1079,16 @@ async function run(argv: string[]) {
       const ttl = str("ttl") === undefined ? undefined : Number(str("ttl"));
       if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 60 || ttl > 3600)) die("--ttl must be 60-3600 seconds");
       const enrolmentId = str("enrolment");
+      const sameRelay = prev && relay.replace(/\/+$/, "") === prev.relay.replace(/\/+$/, "");
       if (prev && !enrolmentId) {
         // A cached enrolment belongs to its relay, even on an explicit or due renewal.
-        if (relay.replace(/\/+$/, "") !== prev.relay.replace(/\/+$/, "")) die("changing relay requires --enrolment <id>");
+        if (!sameRelay) die("changing relay requires --enrolment <id>");
         if (!o.force && ttl === undefined && !renewDue(prev) && !prev.stopped) return show(prev);
         relay = prev.relay; // Preserve the exact URL used for the stored relay pin.
       }
-      const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS: ttl, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
+      const ttlS = ttl !== undefined && prev && sameRelay && (!enrolmentId || enrolmentId === prev.enrolment.rec.id)
+        ? Math.min(ttl, prev.enrolment.rec.max_lease_s) : ttl;
+      const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
       node.store.audit("relay_lease.renewed", { agent: name, enrolment_id: s.lease.enrolment_id, exp: s.lease.exp });
       return show(s);
     }

@@ -512,7 +512,7 @@ test("a request's process view never keeps an unknown read and reads every pid a
 
 // ---- T935 review: each test below failed before its fix -------------------------------------------------------------------
 type Ans = { id: unknown; ok: boolean; data?: Record<string, unknown>; error?: { code: string; outcome: string } };
-const birthOf = async (pid: number) => (await (await import("../src/proc.ts")).readProcsFreshAsync([pid])).get(pid) as { start: string };
+const birthOf = async (pid: number) => (await (await import("../src/proc.ts")).readProcsFreshAsync([pid], 10_000)).get(pid) as { start: string }; // T1007: no runner stall past 1 s
 /** An inline RPC host behind its own socket, with an injected peer lookup, and a client that matches answers by id. */
 async function rpcFixture(t: import("node:test").TestContext, lineMax = 1 << 20) {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-rev-")), node = new MbxNode(join(root, "mail"), { host: "alpha" }), sock = join(root, "s.sock");
@@ -680,7 +680,7 @@ test("T958: a re-check reads the parents its selection walked in the same fresh 
     try { leaf = Number(execFileSync("/usr/bin/pgrep", ["-P", String(sh.pid)], { encoding: "utf8" }).trim().split("\n")[0]) || 0; } catch { /* not yet */ }
   }
   assert.ok(leaf, "the shell's child started");
-  const start = (await birthOf(process.pid)).start, leafStart = ((await readProcsFreshAsync([leaf])).get(leaf) as { start: string }).start;
+  const start = (await birthOf(process.pid)).start, leafStart = ((await readProcsFreshAsync([leaf], 10_000)).get(leaf) as { start: string }).start;
   const d = { v: 1 as const, cli: "claude", session_id: "s", lease_session_id: "s", control_key: "k", mcp_pid: process.pid, mcp_start: start,
     parent_pid: process.pid, parent_start: start, agent: "a", generation: null };
   const stats = injectReads(t, {});

@@ -36,6 +36,9 @@ const serve = (rows: Row[]) => (args: string[]) => {
 const INSPECT_BUDGET_MS = 1_000;
 /** T960: a wall-clock bound only catches a hang; the timeouts ps was given prove the budget, whatever the runner's load. */
 const SANITY_MS = 5_000;
+/** T1007: real reads that check content or counts get this long, so a runner stall past the 1 s production timeout
+ *  (a correct, fail-closed unknown) cannot fail them; the T964 2 ms read still proves out of time is unknown. */
+const STALL_MS = 10_000;
 const timedOut = () => Object.assign(new Error("spawnSync ps ETIMEDOUT"), { code: "ETIMEDOUT" });
 
 /** Swap in a fake BSD ps; every call is recorded. The handler may throw to model a timeout. */
@@ -309,11 +312,12 @@ const psRow = (pid: number) => {
   const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(execFileSync("ps", ["-o", "ppid=,lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" } }))!;
   return { ppid: Number(m[1]), start: `ps-utc:${m[2].replace(/\s+/g, " ")}` };
 };
-/** Swap the reader's script for this test (the next read starts a reader running it). */
+/** Swap the reader's script for this test (the next read starts a reader running it). T1007: t.after hooks run first in, first
+ *  out, so each restores the real script, never the one the previous swap left (that left "sleep 30" for the next test). */
+const REAL_READER_SCRIPT = kernelReaderSeams.script;
 function readerScript(t: TestContext, script: string) {
-  const saved = kernelReaderSeams.script;
   kernelReaderSeams.script = script; _stopKernelReader();
-  t.after(() => { kernelReaderSeams.script = saved; _stopKernelReader(); });
+  t.after(() => { kernelReaderSeams.script = REAL_READER_SCRIPT; _stopKernelReader(); });
 }
 
 test("T964: psUtcStart prints a birth second as ps-utc lstart does (unpadded day, UTC)", () => {
@@ -323,7 +327,7 @@ test("T964: psUtcStart prints a birth second as ps-utc lstart does (unpadded day
 
 test("T964: the kernel reader's parent and birth equal ps for the same processes, so leases claimed under ps still match", darwinOnly, async t => {
   const pids = [process.pid, process.ppid, child(t)];
-  const k = await readKernelProcs(pids, 1000);
+  const k = await readKernelProcs(pids, STALL_MS);
   for (const pid of pids) assert.deepEqual(k?.get(pid), psRow(pid), `pid ${pid}`);
 });
 
@@ -336,13 +340,13 @@ test("T964: every read asks the kernel at query time: a zombie and an exit are s
   const line = async (n: number) => { while (lines.length < n) await new Promise<void>(r => waiters.push(r)); return lines[n - 1]!; };
   const pid = Number(await line(1));
   const spawns = processEvidenceSpawns.count, answered = kernelReaderStats.answered;
-  assert.deepEqual((await readProcsFreshAsync([pid])).get(pid), psRow(pid));
+  assert.deepEqual((await readProcsFreshAsync([pid], STALL_MS)).get(pid), psRow(pid));
   assert.deepEqual([processEvidenceSpawns.count, kernelReaderStats.answered], [spawns, answered + 1], "the kernel answered: no ps");
   parent.stdin.write("\n"); await line(2);
-  assert.equal((await readProcsFreshAsync([pid])).get(pid), "gone", "a zombie is gone on the next read (ps decides what proc_info cannot)");
+  assert.equal((await readProcsFreshAsync([pid], STALL_MS)).get(pid), "gone", "a zombie is gone on the next read (ps decides what proc_info cannot)");
   parent.stdin.write("\n"); await line(3);
   const before = processEvidenceSpawns.count;
-  assert.equal((await readProcsFreshAsync([pid])).get(pid), "gone");
+  assert.equal((await readProcsFreshAsync([pid], STALL_MS)).get(pid), "gone");
   assert.equal(processEvidenceSpawns.count, before, "a reaped pid is gone by the kernel's ESRCH, no ps");
 });
 
@@ -350,26 +354,26 @@ test("T964: a crashed, hung or malformed reader falls back to ps for that read a
   const pid = child(t), want = psRow(pid);
   // Crash: the reader this test started is killed while a read is in flight; ps answers that read, the next starts a reader.
   readerScript(t, kernelReaderSeams.script);
-  await readKernelProcs([pid], 1000);
+  await readKernelProcs([pid], STALL_MS);
   const crashed = kernelReaderPid()!, starts = kernelReaderStats.starts;
-  const inFlight = readProcsFreshAsync([pid]);
+  const inFlight = readProcsFreshAsync([pid], STALL_MS);
   process.kill(crashed, "SIGKILL");
   assert.deepEqual((await inFlight).get(pid), want);
   while (kernelReaderPid() === crashed) await new Promise(r => setTimeout(r, 10));
   const answered = kernelReaderStats.answered;
-  assert.deepEqual((await readProcsFreshAsync([pid])).get(pid), want);
+  assert.deepEqual((await readProcsFreshAsync([pid], STALL_MS)).get(pid), want);
   assert.ok(kernelReaderStats.starts > starts && kernelReaderStats.answered === answered + 1, "a new reader answers the next read");
   // Hang: the reader's share of the timeout passes, it is killed, and ps answers with the time left.
   readerScript(t, "sleep 30");
   const began = performance.now(), spawns = processEvidenceSpawns.count;
-  assert.deepEqual((await readProcsFreshAsync([pid], 1000)).get(pid), want);
+  assert.deepEqual((await readProcsFreshAsync([pid], STALL_MS)).get(pid), want);
   assert.ok(performance.now() - began >= 200 && processEvidenceSpawns.count === spawns + 1, "ps read after the reader's 200 ms");
   assert.equal(kernelReaderPid(), null, "the hung reader was killed");
   // Out of time: the reader's share ran out and nothing is left for ps: unknown, never an answer.
   assert.equal((await readProcsFreshAsync([pid], 2)).get(pid), null);
   // Malformed: ps answers, and the reader is killed.
   readerScript(t, '$| = 1; while (<STDIN>) { print "1 p:x:y\\n" }');
-  assert.deepEqual((await readProcsFreshAsync([pid])).get(pid), want);
+  assert.deepEqual((await readProcsFreshAsync([pid], STALL_MS)).get(pid), want);
   assert.equal(kernelReaderPid(), null, "the malformed reader was killed");
   // Linux reads /proc and never the reader.
   const saved = procSeams.platform, asked = kernelReaderStats.answered;
@@ -380,11 +384,11 @@ test("T964: a crashed, hung or malformed reader falls back to ps for that read a
 
 test("T965: a batch over TARGETED_MAX pids reads one ps table and never asks, or restarts, the kernel reader", darwinOnly, async t => {
   const pid = child(t);
-  await readKernelProcs([pid], 1000);
+  await readKernelProcs([pid], STALL_MS);
   const live = kernelReaderPid(), starts = kernelReaderStats.starts, answered = kernelReaderStats.answered, spawns = processEvidenceSpawns.count;
   const pids = [pid, process.pid, process.ppid, ...Array.from({ length: 6 }, (_, i) => 3_000_000 + i)];
   assert.ok(pids.length > 8);
-  const got = await readProcsFreshAsync(pids);
+  const got = await readProcsFreshAsync(pids, STALL_MS);
   assert.deepEqual(got.get(pid), psRow(pid));
   assert.deepEqual([kernelReaderStats.answered, kernelReaderStats.starts, kernelReaderPid(), processEvidenceSpawns.count], [answered, starts, live, spawns + 1],
     "one ps table; the reader was neither asked nor restarted");

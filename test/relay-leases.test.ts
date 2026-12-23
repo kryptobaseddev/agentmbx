@@ -263,6 +263,10 @@ test("T858 CLI: a fresh host enrols, reuses and renews a lease, then retains the
   assert.equal(shorter.relay, relay);
   assert.equal(Date.parse(shorter.exp) - Date.parse(shorter.iat), 180_000);
   assert.equal(sessions.length, 3);
+  const capped = JSON.parse(await renew("--ttl", "3600"));
+  assert.equal(enrolled.rec.max_lease_s, 900);
+  assert.equal(Date.parse(capped.exp) - Date.parse(capped.iat), 900_000);
+  assert.equal(sessions.length, 4);
   assert.deepEqual(await sign("revoke-agent", result.enrolment_id), { revoked: result.enrolment_id });
   assert.equal(revoked, true);
   await assert.rejects(renew("--force"), /revoked/i);

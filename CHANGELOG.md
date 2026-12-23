@@ -2,6 +2,10 @@
 
 ## 0.5.108
 
+- **Agent enrolment and lease renewal (T858).** `owner enrol-agent` accepts `--agent`. Enrolment and revocation honor `--project`. Switching relays requires an explicit enrolment. An explicit `--ttl` requests a fresh lease within the stored enrolment’s limit.
+
+- **Process-read tests no longer depend on runner speed (T1007).** Tests that check what a real process read returns now give it 10 s instead of the 1 s production timeout, so a runner stall can no longer turn a correct fail-closed unknown into a test failure. A 2 ms read still proves that a read out of time is unknown, never live. The kernel-reader tests also restore the real reader script after each test. Before, the next test started with a reader that never answered. The production timeout stays at 1 s.
+
 - **Unread work after a wake (T1004).** The CLI, daemon and MCP roster now show the same count of work messages a live or idle agent has yet to read after a wake. Reading the message clears its warning. Sender delivery summaries flag these messages with `wake: "untaken"` and skip the per-recipient process lookups used for detailed receipts.
 - **The first backlog call no longer pays for the RPC worker start (T1003).** The daemon starts its one RPC worker in the background when it starts, and the worker opens its store before taking jobs. A project backlog call waits up to 10 s for that start, then gets its full 3000 ms deadline for the read itself. A worker that stops or never starts still answers `E_RPC_WORKER`.
 
