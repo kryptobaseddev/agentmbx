@@ -170,6 +170,14 @@ function psInspectBatch(requestedPids: number[]): { at: number; found: Map<numbe
   return { at: Math.min(read?.at ?? at, at), found };
 }
 
+/** T997: true when `pid`'s lease evidence answers from a cache now, with no read (this process, its parent, or a fresh entry). */
+export function evidenceSettled(pid: number): boolean {
+  if (pid === process.pid) return !!selfEvidenceCache;
+  if (pid === process.ppid && parentEvidenceCache?.pid === pid) return true;
+  const cached = evidenceCache.get(pid);
+  return !!cached && performance.now() - cached.at <= EVIDENCE_CACHE_MS - 500; // the handler must still find it fresh
+}
+
 /** Batched, cached process evidence for other pids: one inventory read per cache-miss set (T954: or one `ps -p` per pid for one or two). */
 export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEvidence> {
   // T935: inside an MBXRPC1 request, the request's own fresh read answers, never this process's shared cache.

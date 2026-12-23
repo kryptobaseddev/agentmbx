@@ -15,7 +15,7 @@ import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_
 import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
-import { DEFAULT_IDENTITY_IDLE_TTL_MS, IdentityLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
+import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
 import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.ts";
 import { CodexActivity } from "./codex-activity.ts";
 import { reviveMailbox } from "./identity-cleanup.ts";
@@ -1483,7 +1483,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
     // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
     return register(name, config, (...a: unknown[]) => {
-      const turn = calls.then(() => prefetchProcEvidence(holderPids)).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+      const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled)).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
       calls = turn.then(() => {}, () => {});
       return turn.then((x) => x.r);
     });

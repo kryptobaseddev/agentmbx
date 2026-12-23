@@ -107,11 +107,14 @@ test("T997: a holder born after the cached evidence table makes the prefetch rea
     if (args.join(" ").includes("stat=")) { evidenceReads += 1; return "    1 Ss   Tue Dec 22 17:41:37 2026\n"; }
     return "    1     0 Tue Dec 22 17:41:37 2026\n";
   };
-  await prefetchProcEvidence();
-  await prefetchProcEvidence(() => [1]);
-  assert.equal(evidenceReads, 1, "a fresh table that holds every wanted pid answers");
-  await prefetchProcEvidence(() => [process.pid]);
-  assert.equal(evidenceReads, 2, "a live wanted pid missing from the table reads it again");
+  const others = (pid: number) => pid === process.pid || pid === process.ppid;
+  await prefetchProcEvidence(() => [1], others);
+  await prefetchProcEvidence(() => [1], others);
+  assert.equal(evidenceReads, 1, "a fresh table that holds every unsettled pid answers");
+  await prefetchProcEvidence(() => [1], () => true);
+  assert.equal(evidenceReads, 1, "settled evidence needs no read");
+  await prefetchProcEvidence(() => [1], (pid) => pid === process.ppid);
+  assert.equal(evidenceReads, 2, "a live unsettled pid missing from the table reads it again");
 });
 
 test("T997: only proc.ts and opencode-provider.ts spawn ps behind the loop guard", () => {

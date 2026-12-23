@@ -260,24 +260,26 @@ const LOOP_READ_TIMEOUT_MS = 1000;
 let tableRead: Promise<void> | null = null, evidenceRead: Promise<void> | null = null;
 /**
  * T997: read the process table and the ps evidence table off the event loop, for an MCP tool call about to run its synchronous
- * handler under onEventLoop. A table still fresh enough is kept; concurrent calls share one read. Returns the call's start, from
- * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. A live pid of `wanted` (the holders the
- * handler may judge) missing from a fresh evidence table re-reads it, as psEvidenceTable(0) would for a process born since.
+ * handler under onEventLoop. `pids` are the processes the handler may judge (lease holders, sessions); `settled(pid)` is true when
+ * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
+ * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
+ * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
+ * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
  */
-export async function prefetchProcEvidence(wanted: () => number[] = () => []): Promise<{ wall: number; mono: number }> {
+export async function prefetchProcEvidence(pids: () => number[] = () => [], settled: (pid: number) => boolean = () => false): Promise<{ wall: number; mono: number }> {
   const fresh = loopSeams.fresh, since = { wall: Date.now(), mono: performance.now() };
   if (procSeams.platform === "linux") return since;
+  const live = validPids([process.pid, process.ppid, ...pids()]).filter((pid) => !probeGone(pid));
   const reads: Promise<void>[] = [];
-  if (fresh || !cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS) {
+  if (fresh || (live.some((pid) => residentStartOf(pid) === null) && (!cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS))) {
     reads.push(tableRead ??= (async () => {
       processEvidenceSpawns.count += 1;
       const out = await procSeams.psAsync(PROC_TABLE_ARGS, { env: { ...process.env, LC_ALL: "C" }, timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
       keepProcTable(Date.now(), parseProcTable(out));
     })().finally(() => { tableRead = null; }));
   }
-  const table = psEvidence?.table;
-  if (fresh || !table || performance.now() - psEvidence!.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS
-    || validPids(wanted()).some((pid) => !table.has(pid) && !probeGone(pid))) {
+  const open = live.filter((pid) => !settled(pid)), table = psEvidence?.table;
+  if (fresh || (open.length && (!table || performance.now() - psEvidence!.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
     reads.push(evidenceRead ??= (async () => {
       const at = performance.now();
       processEvidenceSpawns.count += 1;

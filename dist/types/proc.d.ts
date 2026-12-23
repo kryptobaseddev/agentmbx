@@ -90,11 +90,13 @@ export declare const warmPsEvidenceTable: () => {
 export declare const _resetPsEvidenceCache: () => void;
 /**
  * T997: read the process table and the ps evidence table off the event loop, for an MCP tool call about to run its synchronous
- * handler under onEventLoop. A table still fresh enough is kept; concurrent calls share one read. Returns the call's start, from
- * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. A live pid of `wanted` (the holders the
- * handler may judge) missing from a fresh evidence table re-reads it, as psEvidenceTable(0) would for a process born since.
+ * handler under onEventLoop. `pids` are the processes the handler may judge (lease holders, sessions); `settled(pid)` is true when
+ * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
+ * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
+ * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
+ * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
  */
-export declare function prefetchProcEvidence(wanted?: () => number[]): Promise<{
+export declare function prefetchProcEvidence(pids?: () => number[], settled?: (pid: number) => boolean): Promise<{
     wall: number;
     mono: number;
 }>;
