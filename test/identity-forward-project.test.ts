@@ -63,6 +63,31 @@ function world(t: TestContext) {
 
 // ── AC1: prune hands unread mail to the project mailbox ──────────────────────────────────────────────────
 
+test("T1011 prune keeps an inactive generated mailbox designated as project lead", (t) => {
+  const w = world(t), name = GEN("c");
+  w.member(name, w.A);
+  w.lead(w.A, name);
+  w.age(name);
+  const { retire, kept } = pruneCandidates(w.n);
+  assert.ok(!retire.some(row => row.name === name));
+  assert.match(kept.find(row => row.name === name)?.reason ?? "", /project lead/);
+});
+
+test("T1011 appointing a lead after preview blocks retirement and forwarding", (t) => {
+  const w = world(t), name = GEN("d");
+  allocateProjectMailbox(w.n, w.A);
+  w.member(name, w.A);
+  const id = w.mail(name, "awaiting lead review");
+  w.age(name);
+  const before = w.deliveriesOf(id);
+  const { retire } = pruneCandidates(w.n);
+  assert.deepEqual(retire.map(r => r.name), [name]);
+  w.lead(w.A, name);
+  assert.throws(() => applyPrune(w.n, retire, "test"), /changed/i);
+  assert.equal(isRetired(w.n, name), false);
+  assert.deepEqual(w.deliveriesOf(id), before);
+});
+
 test("T1010 CLI identity prune: preview, apply and retry preserve mail across processes and projects", (t) => {
   const w = world(t);
   const dead = GEN("a"), recent = GEN("b");

@@ -132,6 +132,11 @@ export function mailboxActivity(node, name) {
     const times = [stats.at, sent, seen, lease ? new Date(lease.released_at ?? lease.heartbeat_at).toISOString() : null].filter((t) => !!t).map(t => Date.parse(t)).filter(Number.isFinite);
     return { stats, lease, last: times.length ? Math.max(...times) : null };
 }
+// Owner records and succession seats both protect lead mail across session changes.
+const leadNamesSql = "SELECT json_extract(record,'$.agent') a FROM project_leads UNION ALL SELECT json_extract(record,'$.agent') FROM lead_seats WHERE record IS NOT NULL";
+export function protectedLeadNames(node) {
+    return new Set(node.store.db.prepare(leadNamesSql).all().map(r => r.a));
+}
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
  * holds, with no traffic for `days` and a safe destination for any unread mail. Everything else is listed with the reason it is kept.
@@ -145,6 +150,7 @@ export function pruneCandidates(node, o = {}) {
         ...db.prepare(`SELECT DISTINCT agent name FROM deliveries WHERE ${notSlot("agent")}`).all().map(r => r.name),
         ...db.prepare("SELECT name FROM identity_leases").all().map(r => r.name),
     ]);
+    const leads = protectedLeadNames(node);
     const retire = [], kept = [];
     for (const name of [...names].sort()) {
         if (isRetired(node, name))
@@ -158,6 +164,10 @@ export function pruneCandidates(node, o = {}) {
         }
         if (registeredIdentity(node.store, name)) {
             keep("registered");
+            continue;
+        }
+        if (leads.has(name)) {
+            keep("project lead");
             continue;
         }
         // T495: unread mail no longer keeps a dead mailbox alive when its project has a mailbox to take it; the rest of the gates still apply.
@@ -217,6 +227,7 @@ export function applyPrune(node, rows, by) {
             const { stats, last, lease } = mailboxActivity(node, r.name);
             const current = r.forward && projectForwardFor(node, r.name, Number(stats.unacked));
             if (!AUTO_NAME_RE.test(r.name) || isRetired(node, r.name) || registeredIdentity(node.store, r.name)
+                || node.store.db.prepare(`SELECT 1 FROM (${leadNamesSql}) WHERE a=? LIMIT 1`).get(r.name)
                 || Number(stats.total) !== r.messages || Number(stats.unacked) !== (r.forward?.unread ?? 0)
                 || (last === null ? null : new Date(last).toISOString()) !== r.last_activity
                 || pruneChecks.get(r) !== pruneState(node, r.name, lease, node.store.get(activityKey(r.name)))
