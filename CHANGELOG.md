@@ -2,6 +2,8 @@
 
 ## 0.5.108
 
+- **task/v1 decompose advances the holder's claim epoch (T14981).** An authority-signed applied decompose now advances the current claim epoch by exactly one while preserving the confirmed holder, so that holder's subsequent release, progress and done facts remain valid at the new epoch. Older and multi-step epochs stay rejected.
+
 - **Hooks give up fast on a write-locked store (T1001).** Every hook child takes the store's write lock while it opens the store, so under a held lock it could only fail, and SQLite's 150 ms busy wait counts the sleeps it asks for, not the clock: on the macOS-Intel runner it ran 1-3.5 s per hook. The supervisor now checks the lock itself with no SQLite wait, on the clock, for the same 150 ms (cut to the deadline), and skips the hook without starting a child. The skip is logged in `hook-skips.log`, and the next hook redoes the bind, marks and notice it would have written.
 
 - **No process reads on the MCP event loop (T997).** Every MCP tool call and the 60 s heartbeat read the process tables in the background before their handler runs, so a slow cold read no longer stalls other calls in the same MCP process. The handler answers from those tables. A read that fails or times out leaves the process unknown, never live, and lease checks still refuse. A takeover also reads process names in the background. If it cannot, the T469 guard still refuses to replace the caller's own OpenCode MCP.
