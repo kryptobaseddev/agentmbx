@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -193,4 +194,48 @@ test("T997: a synchronous ps or lsof spawn lives only in these non-handler funct
     });
   }
   assert.deepEqual([...sites].sort(), allowed);
+});
+
+test("T1000: a session whose provider is not this server's parent (re-exec, relay) binds on the loop with its real birth, never NULL", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-loop-provider-")));
+  // The provider: a separate, idle process (it only waits), so the session's pid is neither the server nor its parent.
+  const provider = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
+  const n = new MbxNode(join(root, "home"), { host: "alpha" });
+  const client = new Client({ name: "hermes", version: "test" });
+  t.after(async () => { await client.close(); provider.kill(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  let born: string | null = null;
+  for (let i = 0; i < 100 && !born; i++) { born = inspectLeaseProcess(provider.pid!).start; if (!born) await delay(20); }
+  assert.ok(born, "the provider's birth is readable");
+  const env: Record<string, string> = { PATH: process.env.PATH!, HOME: root, AGENTMBX_DEV: "1", MBX_HOME: n.home, MBX_CLI: "hermes", MBX_NO_DESKTOP: "1",
+    MBX_AGENT: "relayed", MBX_MCP_REEXEC: "1", MBX_MCP_PROVIDER_PID: String(provider.pid), MBX_MCP_PROVIDER_START: born! };
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], cwd: root, env }));
+  assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true);
+  const released = await client.callTool({ name: "mbx_identity", arguments: { action: "release" } });
+  assert.notEqual(released.isError, true, text(released));
+  n.store.db.prepare("DELETE FROM sessions WHERE pid=?").run(provider.pid!); // the provider's first bind is the claim below
+  await delay(2_500); // the server's process table cache (2 s) has aged out, as between two calls on a slow runner
+  const claimed = await client.callTool({ name: "mbx_identity", arguments: { action: "claim", name: "relayed" } });
+  const rows = n.store.db.prepare("SELECT pid_start FROM sessions WHERE pid=?").all(provider.pid!) as { pid_start: string | null }[];
+  if (claimed.isError) assert.equal(rows.length, 0, "a refused bind stores nothing");
+  else {
+    assert.ok(rows.length > 0, "the claim bound the provider's session");
+    assert.ok(rows.every((r) => r.pid_start !== null), `the bind stored the provider's birth, never NULL: ${JSON.stringify(rows)}`);
+  }
+  assert.notEqual(claimed.isError, true, `with the provider prefetched the claim succeeds: ${text(claimed)}`);
+});
+
+test("T1000: on the loop, bindSession refuses a session whose birth the prefetch did not read instead of storing NULL", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-loop-bind-")));
+  const prior = { ...procSeams };
+  const n = new MbxNode(join(root, "home"), { host: "alpha" });
+  t.after(() => { Object.assign(procSeams, prior); _resetProcCache(); _resetEvidenceCacheForTests(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  _resetProcCache(); _resetEvidenceCacheForTests();
+  procSeams.platform = "darwin";
+  procSeams.ps = () => { throw new Error("no synchronous read on the loop"); };
+  procSeams.psAsync = () => Promise.reject(new Error("timed out"));
+  const since = await prefetchProcEvidence();
+  const other = process.ppid + 1_000_000; // neither this process nor its parent: no remembered birth
+  const bind = () => onEventLoop(since, () => n.bindSession({ agent: "relayed", cli: "hermes", session_id: "s-relay", pid: other }));
+  assert.throws(bind, (e: { code?: string }) => e.code === "IDENTITY_STATUS_UNKNOWN");
+  assert.equal(n.store.db.prepare("SELECT COUNT(*) n FROM sessions").get()!.n, 0, "nothing is stored");
 });

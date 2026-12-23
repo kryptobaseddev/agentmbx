@@ -19,7 +19,7 @@ import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
-import { lockedTableUnknown, procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
+import { lockedTableUnknown, onProcLoop, procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
 import { noteLockedMiss, underWriteLock } from "./write-lock.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
 import { bumpWake } from "./wake-bump.ts";
@@ -277,6 +277,9 @@ export class MbxNode {
     // the transaction's owner check below reads procStart(owner.pid) under the lock, where only a table read before it answers.
     procTable();
     const db = this.store.db, start = procStart(s.pid), mcpStart = procStart(mcpPid);
+    // T1000: on the MCP loop a start the call's prefetch did not read is unknown; refuse rather than store a live process as NULL.
+    if (onProcLoop() && ((s.pid && !start) || (mcpPid && !mcpStart)))
+      throw Object.assign(new Error(`session process ${s.pid && !start ? s.pid : mcpPid} birth is unknown on this call; retry after inspection recovers`), { code: "IDENTITY_STATUS_UNKNOWN" });
     let resurfaced = false;
     const bound = this.store.tx(() => {
       // A parent CLI can outlive a crashed MCP child. Retire only keys whose recorded child
