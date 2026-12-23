@@ -300,9 +300,10 @@ let tableRead = null, evidenceRead = null;
 /**
  * T997: read the process table and the ps evidence table off the event loop, for an MCP tool call about to run its synchronous
  * handler under onEventLoop. A table still fresh enough is kept; concurrent calls share one read. Returns the call's start, from
- * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
+ * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. A live pid of `wanted` (the holders the
+ * handler may judge) missing from a fresh evidence table re-reads it, as psEvidenceTable(0) would for a process born since.
  */
-export async function prefetchProcEvidence() {
+export async function prefetchProcEvidence(wanted = () => []) {
     const fresh = loopSeams.fresh, since = { wall: Date.now(), mono: performance.now() };
     if (procSeams.platform === "linux")
         return since;
@@ -314,7 +315,9 @@ export async function prefetchProcEvidence() {
             keepProcTable(Date.now(), parseProcTable(out));
         })().finally(() => { tableRead = null; }));
     }
-    if (fresh || !psEvidence || performance.now() - psEvidence.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS) {
+    const table = psEvidence?.table;
+    if (fresh || !table || performance.now() - psEvidence.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS
+        || validPids(wanted()).some((pid) => !table.has(pid) && !probeGone(pid))) {
         reads.push(evidenceRead ??= (async () => {
             const at = performance.now();
             processEvidenceSpawns.count += 1;

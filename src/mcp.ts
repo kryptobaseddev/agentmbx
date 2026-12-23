@@ -1470,6 +1470,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
   let calls: Promise<void> = Promise.resolve();
+  const holderPids = () => (node.store.db.prepare("SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL UNION SELECT pid FROM sessions WHERE pid IS NOT NULL")
+    .all() as { pid: number }[]).map((r) => r.pid);
   let whoamiLeadProbe: LivenessProbe = {};
   // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
   // Keep message storage/idempotency fenced; this callback only formats the committed result.
@@ -1481,7 +1483,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
     // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
     return register(name, config, (...a: unknown[]) => {
-      const turn = calls.then(prefetchProcEvidence).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+      const turn = calls.then(() => prefetchProcEvidence(holderPids)).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
       calls = turn.then(() => {}, () => {});
       return turn.then((x) => x.r);
     });

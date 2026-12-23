@@ -97,6 +97,23 @@ test("T997: on the loop a failed or timed-out prefetch answers unknown, never li
   assert.equal(syncReads, 0, "nothing reads synchronously on the loop");
 });
 
+test("T997: a holder born after the cached evidence table makes the prefetch read it again", async t => {
+  const prior = { ...procSeams };
+  t.after(() => { Object.assign(procSeams, prior); _resetProcCache(); _resetEvidenceCacheForTests(); });
+  _resetProcCache(); _resetEvidenceCacheForTests();
+  let evidenceReads = 0;
+  procSeams.platform = "darwin";
+  procSeams.psAsync = async (args) => {
+    if (args.join(" ").includes("stat=")) { evidenceReads += 1; return "    1 Ss   Tue Dec 22 17:41:37 2026\n"; }
+    return "    1     0 Tue Dec 22 17:41:37 2026\n";
+  };
+  await prefetchProcEvidence();
+  await prefetchProcEvidence(() => [1]);
+  assert.equal(evidenceReads, 1, "a fresh table that holds every wanted pid answers");
+  await prefetchProcEvidence(() => [process.pid]);
+  assert.equal(evidenceReads, 2, "a live wanted pid missing from the table reads it again");
+});
+
 test("T997: only proc.ts and opencode-provider.ts spawn ps behind the loop guard", () => {
   // Every other synchronous ps spawn in src runs outside MCP tool handlers (CLI, doctor, startup); a new one must justify itself here.
   const allowed = new Set(["proc.ts", "opencode-provider.ts", "mcp-lifecycle.ts", "doctor.ts", "cli.ts", "mcp.ts"]);

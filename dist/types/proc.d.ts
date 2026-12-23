@@ -91,9 +91,10 @@ export declare const _resetPsEvidenceCache: () => void;
 /**
  * T997: read the process table and the ps evidence table off the event loop, for an MCP tool call about to run its synchronous
  * handler under onEventLoop. A table still fresh enough is kept; concurrent calls share one read. Returns the call's start, from
- * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
+ * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. A live pid of `wanted` (the holders the
+ * handler may judge) missing from a fresh evidence table re-reads it, as psEvidenceTable(0) would for a process born since.
  */
-export declare function prefetchProcEvidence(): Promise<{
+export declare function prefetchProcEvidence(wanted?: () => number[]): Promise<{
     wall: number;
     mono: number;
 }>;
