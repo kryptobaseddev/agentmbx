@@ -2608,7 +2608,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_delivery", {
         title: "Your own outgoing delivery",
-        description: "Recent sends, oldest first. Limit 1–100 (default 100) keeps all recipients per send. States include accepted, queued, delivered, notified, read and acked. On notified rows wake=untaken means the session was woken but mail stayed unread. Queued errors show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Use mbx_sent for older history.",
+        description: "Recent sends, oldest first. Limit 1–100 (default 100) keeps all recipients per send. States include accepted, queued, delivered, notified, read and acked. On notified rows wake=untaken means the session was woken but mail stayed unread. Queued errors show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Next: mbx_sent for older history.",
         inputSchema: { limit: z.number().int().min(1).max(OWN_DELIVERY_LIMIT).optional() },
         annotations: { readOnlyHint: true },
     }, ({ limit }) => {
