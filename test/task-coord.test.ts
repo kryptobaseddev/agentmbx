@@ -273,6 +273,39 @@ test("reduce: fencing drops a previous holder's events after a take-over", () =>
   assert.ok(v.ignored.every((i) => /stale epoch 1 < 2|not from the holder/.test(i.reason)), JSON.stringify(v.ignored));
 });
 
+test("claim mode force: accepted, needs an epoch when applied, and a stale-epoch force is fenced like take-over", () => {
+  const live = actor("worker-a@linux-box"), forcer = actor("worker-b@mac-mini");
+  assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "intent", task: "T1", seq: 1, mode: "force", expires_at: "2026-12-13T20:00:00.000Z" }), null);
+  assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "applied", task: "T1", seq: 2, mode: "force", holder: { agent: forcer.address } }), "bad task: an applied claim carries its epoch");
+  assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "intent", task: "T1", seq: 1, mode: "steal", expires_at: "2026-12-13T20:00:00.000Z" }), "bad task.mode");
+  const claim = obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 1, epoch: 3, holder: { agent: live.address }, lease_expires_at: "2026-12-13T21:00:00.000Z" }, 0);
+  const forced = reduceTaskEvents("T1", [claim, obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 2, epoch: 4, holder: { agent: forcer.address }, mode: "force" }, 1)], { isAuthority });
+  assert.equal(forced.holder?.agent, forcer.address);
+  assert.equal(forced.epoch, 4);
+  const stale = reduceTaskEvents("T1", [claim, obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 2, epoch: 2, holder: { agent: forcer.address }, mode: "force" }, 1)], { isAuthority });
+  assert.equal(stale.holder?.agent, live.address);
+  assert.equal(stale.epoch, 3);
+  assert.deepEqual(stale.ignored.map((i) => i.reason), ["stale epoch 2 < 3"]);
+});
+
+test("claim modes acquire, renew and take-over build byte-identical metadata (unchanged by force)", () => {
+  const holder = { agent: "worker@mac-mini", session: "ses_1" };
+  const cases: [TaskMetaInput, string][] = [
+    [{ op: "claim", stage: "intent", task: "T1", seq: 1, mode: "acquire", expires_at: "2026-12-13T20:00:00.000Z" },
+      '{"task":{"v":"task/v1","op":"claim","stage":"intent","task":"T1","seq":1,"mode":"acquire","expires_at":"2026-12-13T20:00:00.000Z"}}'],
+    [{ op: "claim", stage: "applied", task: "T1", seq: 2, epoch: 3, mode: "renew", holder, lease_expires_at: "2026-12-13T20:30:00.000Z" },
+      '{"task":{"v":"task/v1","op":"claim","stage":"applied","task":"T1","seq":2,"epoch":3,"mode":"renew","holder":{"agent":"worker@mac-mini","session":"ses_1"},"lease_expires_at":"2026-12-13T20:30:00.000Z"}}'],
+    [{ op: "claim", stage: "applied", task: "T1", seq: 3, epoch: 4, mode: "take-over", holder },
+      '{"task":{"v":"task/v1","op":"claim","stage":"applied","task":"T1","seq":3,"epoch":4,"mode":"take-over","holder":{"agent":"worker@mac-mini","session":"ses_1"}}}'],
+  ];
+  for (const [input, bytes] of cases) {
+    assert.equal(JSON.stringify(buildTaskMetadata(input)), bytes);
+    const read = readTaskMeta(JSON.parse(bytes));
+    assert.ok(read && read.ok);
+    assert.equal(JSON.stringify({ task: read.task }), bytes);
+  }
+});
+
 test("reduce: only the holder or the authority moves a task; unverified senders are ignored", () => {
   const holder = actor("worker-a@linux-box"), stranger = actor("drive-by@elsewhere"), forged = actor("worker-a@linux-box", false);
   const v = reduceTaskEvents("T1", [

@@ -23,7 +23,8 @@ export const TASK_OPS = ["claim", "release", "progress", "block", "unblock", "de
 export type TaskOp = (typeof TASK_OPS)[number];
 export const TASK_STAGES = ["intent", "applied", "refused"] as const;
 export type TaskStage = (typeof TASK_STAGES)[number];
-export const CLAIM_MODES = ["acquire", "renew", "take-over"] as const;
+/** take-over overrides an expired lease; force overrides a live one (owner-approved). Both carry the new epoch. */
+export const CLAIM_MODES = ["acquire", "renew", "take-over", "force"] as const;
 export const PROGRESS_STATES = ["active", "testing", "in_review", "paused"] as const;
 export const BLOCK_NEEDS = ["owner", "agent", "external"] as const;
 export const VERDICTS = ["met", "unmet"] as const;
