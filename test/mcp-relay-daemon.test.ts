@@ -75,6 +75,13 @@ test("the shim relays a session to the daemon, which serves it and survives a da
   assert.match(text(await client.callTool({ name: "mbx_whoami", arguments: {} })), /relayed/);
   const sent = await client.callTool({ name: "mbx_send", arguments: { to: ["peer"], subject: "via relay", body: "hello" } });
   assert.notEqual(sent.isError, true, text(sent));
+  const backlog = async () => {
+    const reply = await client.callTool({ name: "mbx_project", arguments: { view: "backlog" } });
+    assert.notEqual(reply.isError, true, text(reply));
+    return reply.structuredContent;
+  };
+  const beforeRestart = await backlog();
+  assert.partialDeepStrictEqual(beforeRestart, { deliveries: 1 });
 
   // Daemon restart: the hosted server goes away, the shim's file stays, it registers with the next relay and resumes.
   relay.stop();
@@ -87,6 +94,7 @@ test("the shim relays a session to the daemon, which serves it and survives a da
   assert.equal(node.store.db.prepare("SELECT holder_pid FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get()?.holder_pid, shim,
     `the resumed session holds its name again: ${again}`);
   assert.notEqual((await client.callTool({ name: "mbx_inbox", arguments: {} })).isError, true);
+  assert.deepEqual(await backlog(), beforeRestart, "fresh relay worker preserves held project counts");
   // T909: a daemon restart on the same build announces the catalog, but the session already has it: no warning.
   await new Promise(r => setTimeout(r, 2100));
   const whoami = (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { tool_list?: unknown };

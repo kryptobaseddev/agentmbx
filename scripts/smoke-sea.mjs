@@ -62,6 +62,11 @@ try {
     } finally { db.close(); }
   };
   const beforeReplay = snapshot();
+  const backlog = await rpc("tools/call", { name: "mbx_project", arguments: { view: "backlog" } });
+  check(!backlog.isError && Number.isInteger(backlog.structuredContent?.deliveries),
+    `MCP backlog uses the embedded worker: ${backlog.content?.[0]?.text}`);
+  const counts = JSON.parse(run("inbox", "--as", "smoker", "--backlog", "--json"));
+  check(JSON.stringify(counts) === JSON.stringify(backlog.structuredContent), "packaged CLI and MCP backlog counts agree");
   const replay = async (args) => {
     const result = await rpc("tools/call", { name: "mbx_replay", arguments: args });
     check(!result.isError && result.content?.length === 1, "replay returns one successful JSON page");

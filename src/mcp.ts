@@ -34,7 +34,8 @@ import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
 import { messageReceipts, receiptsText } from "./receipt-query.ts";
 import { assertKnownRecipients, connectorGuidance, deliveryReceipts, offlineWarnings, OWN_DELIVERY_LIMIT, ownDelivery, receiptLine, recipientReceipts, sentPage, type RecipientReceipt } from "./receipts.ts";
 import { forwardMessage, ledgerPage, officeLine, officeView, projectLeadView } from "./project-ledger.ts";
-import { backlogLine, projectBacklog } from "./project-backlog.ts";
+import { backlogLine, type ProjectBacklog } from "./project-backlog.ts";
+import type { startRpcHost } from "./daemon-rpc.ts";
 import { isLead } from "./lead-record.ts";
 import { leadProbe, leadStateBrief, type LivenessProbe } from "./lead-seat.ts";
 import { projectLeadSignal } from "./lead-escalation.ts";
@@ -72,7 +73,7 @@ export interface McpProc {
   /** The client already initialized (a shim reconnecting after a daemon restart, or MBX_MCP_RESUMED=1 on its fallback). */
   resumed?: boolean;
   /** Under the daemon: no build handover (the daemon's restart is the reload) and no process lifecycle. */
-  relay?: { onClose(cb: () => void): void; close(): void };
+  relay?: { onClose(cb: () => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
 }
 export const selfProc = (): McpProc => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
   resumed: process.env.MBX_MCP_RESUMED === "1" });
@@ -1546,7 +1547,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // readOnlyHint, and whoami can rename, so neither belongs in this snapshot set.
         // mbx_read and mbx_thread mark the reader's copies read (T207), so they take the write path.
         const backlog = name === "mbx_project" && (a[0] as { view?: string } | undefined)?.view === "backlog";
-        const readOnly = backlog || ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
+        // The backlog worker takes its own withHeldRead. Never hold a transaction across the worker hop.
+        if (backlog) return requests.run(state, () => cb(...a));
+        const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
         // Replay prepares its own process evidence before taking the held-read snapshot.
         // Wrapping it again would inspect a fresh lease instance inside an open transaction.
         // Catch-up pages through replay and takes its own held lease per path (read for fetch,
@@ -1576,7 +1579,6 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           return (node.store.db.prepare("SELECT * FROM messages WHERE thread=?").all(threadId) as unknown as MessageRow[]).some(visible);
         };
         const result = withProcSnapshot(() => {
-          if (backlog) return invoke();
           if (readsProcInWrite()) procTable();
           if (name === "mbx_whoami") return prepareState(state, target, invoke);
           // T969: a send's `*` and `role:` audience is worked out here, from this snapshot, before the lease transaction.
@@ -2288,6 +2290,23 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return text(receiptsText(view), view as unknown as Record<string, unknown>);
   });
 
+  let localRpc: ReturnType<typeof startRpcHost> | undefined;
+  const readBacklog = async (state: State, folder: string) => {
+    const { agent, leaseToken } = state;
+    if (!leaseToken) throw new Error("backlog requires a held mailbox");
+    let read = p.relay?.backlog;
+    if (!read) {
+      const { startRpcHost } = await import("./daemon-rpc.ts");
+      if (closed) throw new Error("MCP session closed");
+      localRpc ??= startRpcHost(node, async () => null);
+      read = localRpc.backlog;
+    }
+    const result = await read(agent, leaseToken, folder);
+    if (closed || state.released || state.agent !== agent || state.leaseToken !== leaseToken)
+      throw Object.assign(new Error("mailbox changed during backlog read"), { code: "IDENTITY_LEASE_LOST" });
+    return text(backlogLine(result), { ...result });
+  };
+
   server.registerTool("mbx_project", {
     title: "Project ledger",
     description: "Mail for this session's project. Use view=backlog for current counts, context for lead recovery, office for private office mail. Default ledger pages history oldest first via next_cursor, with delivery states and liveness. Bodies are visible to participants and the designated lead. Next: mbx_thread for a conversation.",
@@ -2301,8 +2320,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (asked !== undefined && asked !== project) throw Object.assign(new Error(`a session sees only the ledger of the project it works in (${project})`), { code: "PROJECT_SCOPE" });
     if (view === "backlog") {
       if (cursor !== undefined || limit !== undefined) throw Object.assign(new Error("backlog counts cannot be paged"), { code: "CURSOR_INVALID" });
-      const result = projectBacklog(node, agent, project);
-      return text(backlogLine(result), { ...result });
+      return readBacklog(current(), project);
     }
     if (view === "context") {
       // T977: the CLI's `lead context` for this MCP-held lease. cleo is not run here (a sync spawn would stall the server): its commands are listed.
@@ -2354,6 +2372,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const retire = () => {
     if (closed) return;
     closed = true;
+    localRpc?.stop();
     for (const timer of timers) clearInterval(timer);
     for (const dispose of disposers) dispose();
     process.off("exit", retire);

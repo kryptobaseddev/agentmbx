@@ -1,0 +1,36 @@
+import type { SendResult } from "./core.ts";
+import { type HudStatus } from "./hud.ts";
+import { findIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
+import type { IdentityTakeoverApproval } from "./identity-takeover.ts";
+import { type MbxNode } from "./node.ts";
+/** `send --json`. */
+export declare function sendJson(r: SendResult): Record<string, unknown>;
+export interface InboxFlags {
+    all?: boolean;
+    newest?: boolean;
+    since?: string;
+    limit?: string;
+    needsReply?: boolean;
+    from?: string;
+}
+/** `inbox --json` for `me` (call inside its lease). */
+export declare function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<string, unknown>[];
+/** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
+export declare function statusHudJson(node: MbxNode, cli: string | undefined, session: string | undefined): HudStatus;
+/** `agents`: one tab-separated line per agent (it has no --json). */
+export declare function agentsLines(node: MbxNode): string[];
+/** `identity claim|release|takeover --json`: submit to the session's MCP holder and wait up to waitMs for its receipt. exit 75 = pending. */
+export declare function identityRequest(node: MbxNode, action: "claim" | "release" | "takeover", cli: string, session: string, name: string | undefined, waitMs: number, o?: {
+    approve?: (target: ReturnType<typeof findIdentityControl>) => Promise<IdentityTakeoverApproval>;
+    note?: (line: string) => void;
+    role?: string;
+}): Promise<{
+    json: Record<string, unknown>;
+    exitCode: number;
+    receipt: IdentityControlReceipt;
+}>;
+/** The JSON and exit code the CLI prints for an identity request receipt. */
+export declare function identityReceiptJson(receipt: IdentityControlReceipt): {
+    json: Record<string, unknown>;
+    exitCode: number;
+};

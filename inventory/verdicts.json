@@ -1490,8 +1490,9 @@
   "mcp-tool:mbx_project": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Project ledger, lead context and office, plus read-only backlog totals for agents resuming without a history walk.",
+   "reason": "Project ledger, lead context and office, plus read-only backlog totals for agents resuming without a history walk. T995 checks the same counts across relay restart.",
    "tests": [
+    "mcp-relay-daemon.test.ts",
     "project-backlog.test.ts",
     "project-ledger.test.ts",
     "project-mailbox-mcp.test.ts",
@@ -4164,17 +4165,19 @@
   "module:src/daemon-rpc.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T929: MBXRPC1 on mcp.sock (parseRpcLine, runRpcVerb, startRpcHost): CLEO's mailbox verbs without a CLI spawn, caller pid from peer credentials, deadline and outcome on every error; imported by mcp-relay.ts.",
+   "reason": "T929: MBXRPC1 on mcp.sock (parseRpcLine, runRpcVerb, startRpcHost): CLEO's mailbox verbs without a CLI spawn, caller pid from peer credentials, deadline and outcome on every error. T994 shares the worker with MCP but never accepts backlog jobs over the socket.",
    "tests": [
-    "daemon-rpc.test.ts"
+    "daemon-rpc.test.ts",
+    "project-backlog.test.ts"
    ]
   },
   "module:src/daemon-rpc-worker.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T929: the worker thread daemon-rpc.ts starts, with its own store connection, so an RPC's busy waits and ps calls never block the daemon's event loop.",
+   "reason": "T929: the worker thread daemon-rpc.ts starts, with its own store connection, so an RPC's busy waits and ps calls never block the daemon's event loop. T994 validates the MCP lease and reads project counts in one snapshot.",
    "tests": [
-    "daemon-rpc.test.ts"
+    "daemon-rpc.test.ts",
+    "project-backlog.test.ts"
    ]
   }
  },

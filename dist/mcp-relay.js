@@ -485,7 +485,7 @@ export function startMcpRelay(node, opts = {}) {
             taken = true;
             s.sock = sock;
             const p = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
-                relay: { onClose: (cb) => { if (s.ended)
+                relay: { backlog: rpc.backlog, onClose: (cb) => { if (s.ended)
                         cb();
                     else
                         s.closers.push(cb); }, close: () => end(s, true) } };
