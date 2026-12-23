@@ -67,6 +67,16 @@ export function inLedger(node: { store: Pick<Store, "db">; host: string }, proje
   return !!node.store.db.prepare(`SELECT 1 FROM messages WHERE id=? AND ${w.sql}`).get(id, ...w.args);
 }
 
+/** Check a whole pending mailbox against the same ledger as inLedger, including archived unacked copies.
+ * NOT EXISTS counts a missing message or an unknown (SQL NULL) membership as outside. */
+export function countOutsideLedger(node: MbxNode, project: string, agent: string): number {
+  const w = ledgerWhere(node, project);
+  const row = node.store.db.prepare(`SELECT COUNT(*) AS outside FROM deliveries AS pending
+    WHERE pending.agent=? AND pending.state<>'acked'
+      AND NOT EXISTS (SELECT 1 FROM messages WHERE id=pending.msg_id AND ${w.sql})`).get(agent, ...w.args);
+  return Number(row!.outside);
+}
+
 // ---- T970: the office, newest first --------------------------------------------------------------
 
 export interface OfficeItem { id: string; from: string; kind: string; ts: string; needs_reply: boolean; source: string; copy: boolean }

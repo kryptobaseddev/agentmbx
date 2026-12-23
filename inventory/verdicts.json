@@ -80,7 +80,8 @@
    "reason": "cli.ts:1302-1383 is the long-running host process: HTTP server, 2 s tick (outbox, receipts, wakes, relay), MCP relay (T836), sync, presence, housekeeping. startup-logs.test.ts spawns 'agentmbx daemon'.",
    "tests": [
     "startup-logs.test.ts",
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "cli:daemon install": {
@@ -240,8 +241,10 @@
   "cli:identity prune": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:591-608 pruneCandidates/applyPrune (T209/T495) retires unheld generated mailboxes, forwarding unread to the project mailbox. Unit-tested in identity-cleanup.test.ts and identity-forward-project.test.ts; no test runs the CLI.",
-   "tests": []
+   "reason": "cli.ts identity prune (T209/T495/T1010) previews inactive generated mailboxes and rechecks activity and destination in the write transaction. The CLI regression covers preview, apply, retry and follow-up delivery across processes and projects.",
+   "tests": [
+    "identity-forward-project.test.ts"
+   ]
   },
   "cli:identity release": {
    "verdict": "keep",
@@ -305,7 +308,8 @@
    "review": "source-reviewed",
    "reason": "src/cli.ts join consumes the advertised address and single-use token printed by pair. The other host confirms the new peer using its own CLI.",
    "tests": [
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "cli:lead context": {
@@ -581,7 +585,8 @@
    "review": "source-reviewed",
    "reason": "src/cli.ts pairToken offers a one-time join command. The separate --compare flow requires both sides to approve a matching code. The CLI test exercises both.",
    "tests": [
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "cli:pair approve": {
@@ -698,7 +703,8 @@
    "reason": "cli.ts:1041-1059 messageReceipts by lease or receipt token, --wait with exit 7.",
    "tests": [
     "delivery-receipts.test.ts",
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "cli:receipts subscribe": {
@@ -771,7 +777,8 @@
    "reason": "cli.ts:1251-1266 relayPin (fail closed on key mismatch) then writes config.relay.",
    "tests": [
     "relay-client.test.ts",
-    "relay-enrolment.test.ts"
+    "relay-enrolment.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "cli:relay unset": {
@@ -815,7 +822,8 @@
     "cli-ergonomics.test.ts",
     "cli-send-busy.test.ts",
     "cli-repeated-to.test.ts",
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "cli:setup": {
@@ -1078,7 +1086,8 @@
     "delivery-receipts.test.ts",
     "remote-receipts.test.ts",
     "project-mailbox-paired.test.ts",
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "daemon-http:/v1/rotate": {
@@ -1119,7 +1128,8 @@
    "tests": [
     "transport-compat.test.ts",
     "pair-cli.test.ts",
-    "lan.test.ts"
+    "lan.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "daemon-job:beacon@10s": {
@@ -1304,7 +1314,8 @@
     "relay-leases.test.ts",
     "opencode-permission-host.test.ts",
     "hooks.test.ts",
-    "pair-cli.test.ts"
+    "pair-cli.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "daemon-job:updCheck@3600s": {
@@ -1351,7 +1362,8 @@
     "project-replay.test.ts",
     "same-session-sibling.test.ts",
     "sender-receipts.test.ts",
-    "spawn-budget.test.ts"
+    "spawn-budget.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "mcp-tool:mbx_agents": {
@@ -1448,7 +1460,8 @@
     "session-status.test.ts",
     "tool-shape.test.ts",
     "wake-dispatch.test.ts",
-    "whoami-harness-session.test.ts"
+    "whoami-harness-session.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "mcp-tool:mbx_inbox": {
@@ -1535,7 +1548,8 @@
     "same-session-takeover.test.ts",
     "sender-receipts.test.ts",
     "session-status.test.ts",
-    "spawn-budget.test.ts"
+    "spawn-budget.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "mcp-tool:mbx_receipts": {
@@ -1873,7 +1887,8 @@
    "reason": "Codex experimental queue wake path (enqueue and reconcile pending notices with durable receipts); imported by wake.ts.",
    "tests": [
     "codex-queue.test.ts",
-    "wake-outcomes.test.ts"
+    "wake-outcomes.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "module:src/connector-skew.ts": {
@@ -3329,6 +3344,7 @@
    "review": "source-reviewed",
    "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports.",
    "tests": [
+    "identity-forward-project.test.ts",
     "project-key-store.test.ts",
     "project-lead-address.test.ts",
     "project-lead-mcp.test.ts",
@@ -3515,7 +3531,8 @@
    "review": "source-reviewed",
    "reason": "Daemon relay pass pacing (relayTick, relayDue, Retry-After, idle backoff); imported by cli.ts and relay-v2.ts (rememberMinPoll). It is the orchestrator of the v2 pass and small; could fold into relay-v2 but has a distinct, tested responsibility.",
    "tests": [
-    "relay-poll-interval.test.ts"
+    "relay-poll-interval.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "module:src/relay-stateless.ts": {
@@ -3550,7 +3567,8 @@
     "relay-enrolment.test.ts",
     "relay-grant.test.ts",
     "relay-recovery.test.ts",
-    "relay-v2.test.ts"
+    "relay-v2.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "module:src/relay.ts": {
@@ -4023,7 +4041,8 @@
     "wake-policy.test.ts",
     "wake-project-mail.test.ts",
     "watch-midturn.test.ts",
-    "watch.test.ts"
+    "watch.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "relay-http:/v1/relay/ack": {
@@ -4081,7 +4100,8 @@
    "reason": "Epoch-checked ack of pulled items (src/relay.ts:614) used by relay-v2.ts:713 and the stateless client (relay-stateless.ts:215).",
    "tests": [
     "relay-v2.test.ts",
-    "relay-stateless.test.ts"
+    "relay-stateless.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "relay-http:/v2/relay/enc-key": {
@@ -4105,7 +4125,8 @@
     "relay-poll-interval.test.ts",
     "relay-grant.test.ts",
     "relay-move.test.ts",
-    "relay-recovery.test.ts"
+    "relay-recovery.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "relay-http:/v2/relay/items": {
@@ -4117,7 +4138,8 @@
     "relay-stateless.test.ts",
     "relay-store.test.ts",
     "relay-crash-drills.test.ts",
-    "relay-grant.test.ts"
+    "relay-grant.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "relay-http:/v2/relay/rotate": {
@@ -4216,10 +4238,6 @@
   {
    "id": "owner-clear-inert",
    "detail": "owner clear/attest stores a signed clearance that no code reads (currentSessionClearance has no caller), so the help line's 'session-wide exposure snapshot' does nothing yet."
-  },
-  {
-   "id": "cross-device-wake-e2e",
-   "detail": "Only wake-policy.test.ts AC6/AC7 cover a paired host's mail waking a session, and they call alpha.receive() in-process then dispatchWakes with a stub wake. No test carries mail over the real /v1/envelopes LAN hop or the /v2/relay/items relay and then wakes an idle session through a provider adapter (claude/codex/kimi/opencode/hermes/grok); relay tests (relay-v2, relay-stateless) never call dispatchWakes."
   },
   {
    "id": "per-provider-receipt-truth",

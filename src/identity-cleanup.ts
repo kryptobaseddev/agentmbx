@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { canonical, fingerprint, verifyData } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
-import { inLedger } from "./project-ledger.ts";
+import { countOutsideLedger, inLedger } from "./project-ledger.ts";
 import { leadingReaders, projectKeysOf, projectLabel, projectMailboxByKey } from "./project-mailbox.ts";
 import { isSlotName, notSlot } from "./project-slot.ts";
 import { identityAvailability, activityKey, parseActivity } from "./identity-availability.ts";
@@ -88,6 +88,13 @@ export const isRetired = (node: MbxNode, name: string) => node.store.get(retired
 export interface PruneForward { slot: string; label: string; unread: number }
 export interface PruneRow { name: string; reason: string; messages: number; last_activity: string | null; forward?: PruneForward }
 
+// Lease and project changes need not advance last_activity. Keep the scan's preconditions local to the
+// candidate, out of CLI output. A serialized preview cannot authorize an apply in another process.
+const pruneChecks = new WeakMap<PruneRow, string>();
+function pruneState(node: MbxNode, name: string, lease: IdentityLease | undefined, activity: string | undefined) {
+  return JSON.stringify([lease, activity, projectKeysOf(node.store, name)]);
+}
+
 /**
  * The project mailbox that takes over a dead generated mailbox's unread mail, or the reason it cannot. It needs exactly ONE project
  * binding whose key has an allocated project mailbox homed on this host. Every unread message must also be in that project's ledger:
@@ -101,9 +108,8 @@ function projectForwardFor(node: MbxNode, name: string, unread: number): PruneFo
   if (keys.length > 1) return `bound to ${keys.length} projects: ${hint}`;
   const box = projectMailboxByKey(node.store, keys[0]);
   if (!box || box.home_host !== node.host) return `its project has no project mailbox on ${node.host} yet (agentmbx lead set), or ${hint}`;
-  const ids = (node.store.db.prepare("SELECT msg_id FROM deliveries WHERE agent=? AND state<>'acked'").all(name) as { msg_id: string }[]).map((r) => r.msg_id);
-  const outside = ids.filter((id) => !inLedger(node, box.key, id)).length;
-  if (outside) return `${outside} of ${ids.length} unread message(s) are outside the project's ledger: ${hint} with your owner signature`;
+  const outside = countOutsideLedger(node, box.key, name);
+  if (outside) return `${outside} of ${unread} unread message(s) are outside the project's ledger: ${hint} with your owner signature`;
   return { slot: box.slot, label: projectLabel(box), unread };
 }
 
@@ -121,9 +127,15 @@ export function mailboxActivity(node: MbxNode, name: string) {
   return { stats, lease, last: times.length ? Math.max(...times) : null };
 }
 
+// Owner records and succession seats both protect lead mail across session changes.
+const leadNamesSql = "SELECT json_extract(record,'$.agent') a FROM project_leads UNION ALL SELECT json_extract(record,'$.agent') FROM lead_seats WHERE record IS NOT NULL";
+export function protectedLeadNames(node: MbxNode) {
+  return new Set((node.store.db.prepare(leadNamesSql).all() as { a: string | null }[]).map(r => r.a));
+}
+
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
- * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.
+ * holds, with no traffic for `days` and a safe destination for any unread mail. Everything else is listed with the reason it is kept.
  */
 export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number; inspect?: (pid: number) => ProcessEvidence } = {}) {
   const now = o.now ?? Date.now(), cutoff = now - (o.days ?? 7) * 86_400_000, inspect = o.inspect ?? inspectLeaseProcess;
@@ -134,6 +146,7 @@ export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number;
     ...(db.prepare(`SELECT DISTINCT agent name FROM deliveries WHERE ${notSlot("agent")}`).all() as { name: string }[]).map(r => r.name),
     ...(db.prepare("SELECT name FROM identity_leases").all() as { name: string }[]).map(r => r.name),
   ]);
+  const leads = protectedLeadNames(node);
   const retire: PruneRow[] = [], kept: PruneRow[] = [];
   for (const name of [...names].sort()) {
     if (isRetired(node, name)) continue;
@@ -142,6 +155,7 @@ export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number;
     const keep = (reason: string) => kept.push({ ...row, reason });
     if (!AUTO_NAME_RE.test(name)) { keep("chosen name"); continue; }
     if (registeredIdentity(node.store, name)) { keep("registered"); continue; }
+    if (leads.has(name)) { keep("project lead"); continue; }
     // T495: unread mail no longer keeps a dead mailbox alive when its project has a mailbox to take it; the rest of the gates still apply.
     let forward: PruneForward | undefined;
     if (Number(stats.unacked)) {
@@ -151,9 +165,12 @@ export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number;
     }
     if (last !== null && last > cutoff) { keep(`active within ${o.days ?? 7} days`); continue; }
     const evidence = lease && lease.released_at === null ? inspect(lease.holder_pid) : { alive: null, start: null };
-    const a = identityAvailability({ lease, evidence, activity: parseActivity(node.store.get(activityKey(name))), now });
+    const activity = node.store.get(activityKey(name));
+    const a = identityAvailability({ lease, evidence, activity: parseActivity(activity), now });
     if (!a.claimable) { keep(a.reason); continue; }
-    retire.push({ ...row, reason: forward ? `generated name, unheld, inactive; its ${forward.unread} unread message(s) go to the project mailbox ${forward.label}` : "generated name, unheld, no unread mail, inactive", ...(forward ? { forward } : {}) });
+    const candidate = { ...row, reason: forward ? `generated name, unheld, inactive; its ${forward.unread} unread message(s) go to the project mailbox ${forward.label}` : "generated name, unheld, no unread mail, inactive", ...(forward ? { forward } : {}) };
+    pruneChecks.set(candidate, pruneState(node, name, lease, activity));
+    retire.push(candidate);
   }
   return { retire, kept };
 }
@@ -183,6 +200,18 @@ export function retireMailbox(node: MbxNode, name: string, by: string) {
 export function applyPrune(node: MbxNode, rows: PruneRow[], by: string): { retired: number; forwarded: number } {
   let forwarded = 0;
   for (const r of rows) node.store.tx(() => {
+    // Another process can deliver, claim or rebind a name after the scan. Check again under the write lock
+    // before touching either mailbox. A retry rescans and skips any earlier, already retired rows.
+    const { stats, last, lease } = mailboxActivity(node, r.name);
+    const current = r.forward && projectForwardFor(node, r.name, Number(stats.unacked));
+    if (!AUTO_NAME_RE.test(r.name) || isRetired(node, r.name) || registeredIdentity(node.store, r.name)
+      || node.store.db.prepare(`SELECT 1 FROM (${leadNamesSql}) WHERE a=? LIMIT 1`).get(r.name)
+      || Number(stats.total) !== r.messages || Number(stats.unacked) !== (r.forward?.unread ?? 0)
+      || (last === null ? null : new Date(last).toISOString()) !== r.last_activity
+      || pruneChecks.get(r) !== pruneState(node, r.name, lease, node.store.get(activityKey(r.name)))
+      || typeof current === "string" || current?.slot !== r.forward?.slot) {
+      throw new Error(`Mailbox ${r.name} changed after the prune scan. Rerun agentmbx identity prune to refresh the plan.`);
+    }
     if (r.forward) forwarded += moveUnread(node, r.name, r.forward.slot, { authority: "prune", project: projectKeysOf(node.store, r.name)[0] }).moved;
     retireMailbox(node, r.name, by);
   });

@@ -34,6 +34,9 @@ export declare function inLedger(node: {
     store: Pick<Store, "db">;
     host: string;
 }, project: string, id: string): boolean;
+/** Check a whole pending mailbox against the same ledger as inLedger, including archived unacked copies.
+ * NOT EXISTS counts a missing message or an unknown (SQL NULL) membership as outside. */
+export declare function countOutsideLedger(node: MbxNode, project: string, agent: string): number;
 export interface OfficeItem {
     id: string;
     from: string;

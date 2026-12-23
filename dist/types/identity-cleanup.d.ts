@@ -55,9 +55,10 @@ export declare function mailboxActivity(node: MbxNode, name: string): {
     lease: IdentityLease | undefined;
     last: number | null;
 };
+export declare function protectedLeadNames(node: MbxNode): Set<string | null>;
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
- * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.
+ * holds, with no traffic for `days` and a safe destination for any unread mail. Everything else is listed with the reason it is kept.
  */
 export declare function pruneCandidates(node: MbxNode, o?: {
     days?: number;
