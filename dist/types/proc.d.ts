@@ -16,11 +16,30 @@ type PsOptions = {
     timeout?: number;
     stdio?: StdioOptions;
 };
-/** Test seam (T332): the platform branch and the ps runner. Production code never reassigns either. */
+/** Test seam (T332): the platform branch and the ps runners. Production code never reassigns them. */
 export declare const procSeams: {
     platform: NodeJS.Platform;
     ps: (args: string[], options: PsOptions) => string;
+    psAsync: (args: string[], options: PsOptions) => Promise<string>;
 };
+/**
+ * T997: an MCP tool call runs its synchronous handler on the event loop, where a cold ps read stalls every other call of the
+ * process. prefetchProcEvidence reads the tables off the loop first; inside onEventLoop, process reads answer from them (or from
+ * a cache still fresh) and a miss is unknown, never a synchronous read. Linux reads /proc files, no spawn, so it is exempt.
+ * `guard` (MBX_TEST_PROC_LOOP=1, or set in a test) records each miss in `violations`; `fresh` (tests) makes every prefetch read.
+ */
+export declare const loopSeams: {
+    depth: number;
+    sinceWall: number;
+    sinceMono: number;
+    fresh: boolean;
+    guard: boolean;
+    violations: string[];
+};
+/** True while an MCP tool handler runs on the event loop (see loopSeams). */
+export declare const onProcLoop: () => boolean;
+/** Called where a read on the loop answers unknown because the call's prefetch left nothing fresh. */
+export declare function noteLoopMiss(what: string): void;
 /** Synchronous sleep for retry backoff; evidence paths must stay synchronous. */
 export declare const sleepSync: (ms: number) => void;
 /**
@@ -69,6 +88,29 @@ export declare const warmPsEvidenceTable: () => {
     table: Map<number, PsEvidence>;
 } | null;
 export declare const _resetPsEvidenceCache: () => void;
+/**
+ * T997: read the process table and the ps evidence table off the event loop, for an MCP tool call about to run its synchronous
+ * handler under onEventLoop. `pids` are the processes the handler may judge (lease holders, sessions); `settled(pid)` is true when
+ * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
+ * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
+ * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
+ * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
+ * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
+ */
+export declare function prefetchProcEvidence(pids?: () => number[], settled?: (pid: number) => boolean, opts?: {
+    argv?: boolean;
+}): Promise<{
+    wall: number;
+    mono: number;
+}>;
+/** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
+ *  read none or the read failed, which callers treat as unknown. */
+export declare const loopArgv0: () => Map<number, string> | null;
+/** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
+export declare function onEventLoop<T>(since: {
+    wall: number;
+    mono: number;
+}, fn: () => T): T;
 /** One process from a targeted read: its parent, and its birth in lease format (`ps-utc:` lstart, or Linux `linux:` ticks). */
 export type FreshProc = {
     ppid: number;

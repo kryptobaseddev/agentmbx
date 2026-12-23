@@ -6,7 +6,7 @@ import { NAME_RE } from "./envelope.js";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
 import { inspectLeaseProcess } from "./identity-leases.js";
 import { opencodeProviderPid } from "./opencode-provider.js";
-import { procTable } from "./proc.js";
+import { loopArgv0, onProcLoop, procTable } from "./proc.js";
 const label = z.string().min(1).max(300).regex(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u), fp = z.string().regex(/^[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/), hash = z.string().regex(/^[a-f0-9]{64}$/);
 const previousSchema = z.object({ generation: hash, cli: label, session_id: label, key_fp: fp,
     pid: z.number().int().positive(), start: label }).strict();
@@ -28,6 +28,9 @@ const lease = (node, name) => node.store.db.prepare("SELECT * FROM identity_leas
  */
 export function sameLiveProvider(holderPid, claimant, table = procTable()) {
     if (holderPid === claimant.mcp_pid)
+        return true;
+    // T997: on the MCP loop the walk reads only this call's prefetched argv0; without it the walk is unknown, so stay locked.
+    if (onProcLoop() && !loopArgv0())
         return true;
     const holder = opencodeProviderPid(holderPid, table);
     const mine = opencodeProviderPid(claimant.mcp_pid, table);

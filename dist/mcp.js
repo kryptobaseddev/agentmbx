@@ -14,7 +14,7 @@ import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_
 import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.js";
 import { kimiMultiHost } from "./kimi-web.js";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.js";
-import { DEFAULT_IDENTITY_IDLE_TTL_MS, IdentityLeases, inspectLeaseProcess } from "./identity-leases.js";
+import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess } from "./identity-leases.js";
 import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.js";
 import { CodexActivity } from "./codex-activity.js";
 import { reviveMailbox } from "./identity-cleanup.js";
@@ -39,7 +39,7 @@ import { leadProbe, leadStateBrief } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
-import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
+import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { installKind, version } from "./version.js";
 import { connectorKey } from "./diagnostics.js";
@@ -1728,6 +1728,9 @@ async function configureMcp(server, node, startupClosed, p) {
         catch { /* best effort: diagnostics then reports no observation */ }
     };
     const register = server.registerTool.bind(server);
+    let calls = Promise.resolve();
+    const holderPids = () => node.store.db.prepare("SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL UNION SELECT pid FROM sessions WHERE pid IS NOT NULL")
+        .all().map((r) => r.pid);
     let whoamiLeadProbe = {};
     // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
     // Keep message storage/idempotency fenced; this callback only formats the committed result.
@@ -1737,7 +1740,14 @@ async function configureMcp(server, node, startupClosed, p) {
         tools.push(name);
         if (cb.constructor.name === "AsyncFunction")
             throw new Error(`MCP handler ${name} must be synchronous to preserve its lease fence`);
+        // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
+        // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
         return register(name, config, (...a) => {
+            const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled, { argv: name === "mbx_identity" && a[0]?.action === "takeover" })).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+            calls = turn.then(() => { }, () => { });
+            return turn.then((x) => x.r);
+        });
+        function call(...a) {
             try {
                 node.store.assertCurrent(version());
             }
@@ -1878,7 +1888,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 Object.assign(state, before);
                 throw e;
             }
-        });
+        }
     };
     const handoff = (agent) => ({ agent, address: `${agent}@${node.host}`, role: registeredIdentity(node.store, agent)?.role ?? null, unread: node.unreadCount(agent),
         missed: missedCount(node.store, agent).missed,
@@ -2965,7 +2975,10 @@ async function configureMcp(server, node, startupClosed, p) {
     // Keep a live connector referenced independently of inherited stdin. A re-exec generation's
     // input can be unref'd by its provider; without this handle it exits immediately after its
     // catalog notification and retires the lease. EOF/close/handover retire() clears this timer.
-    timers.push(setInterval(() => {
+    // T997: like a tool call, each beat reads its process evidence off the loop first, in turn with the calls.
+    const beat = () => {
+        if (closed)
+            return;
         publishConnector();
         for (const state of [base, ...states.values()]) {
             if (state.released)
@@ -2993,6 +3006,11 @@ async function configureMcp(server, node, startupClosed, p) {
                 process.stderr.write(`[mbx] heartbeat for ${state.agent} failed: ${e.message}\n`);
             }
         }
+    };
+    timers.push(setInterval(() => {
+        const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled)).then((since) => onEventLoop(since, beat));
+        calls = turn.then(() => { }, () => { });
+        turn.catch((e) => process.nextTick(() => { throw e; })); // stays an uncaught failure, as it was from the timer
     }, MCP_HEARTBEAT_MS));
     if (!p.relay)
         watchRelayHandover();

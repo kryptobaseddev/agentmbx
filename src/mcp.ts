@@ -15,7 +15,7 @@ import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_
 import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
-import { DEFAULT_IDENTITY_IDLE_TTL_MS, IdentityLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
+import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
 import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.ts";
 import { CodexActivity } from "./codex-activity.ts";
 import { reviveMailbox } from "./identity-cleanup.ts";
@@ -42,7 +42,7 @@ import { projectLeadSignal } from "./lead-escalation.ts";
 
 import { buildRoster, rosterText } from "./roster.ts";
 import { CLIS, skillFiles } from "./setup.ts";
-import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.ts";
+import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.ts";
 import { updateAvailable } from "./update.ts";
 import { installKind, version } from "./version.ts";
 import { connectorKey } from "./diagnostics.ts";
@@ -1469,6 +1469,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString() })); } catch { /* best effort: diagnostics then reports no observation */ }
   };
   const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
+  let calls: Promise<void> = Promise.resolve();
+  const holderPids = () => (node.store.db.prepare("SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL UNION SELECT pid FROM sessions WHERE pid IS NOT NULL")
+    .all() as { pid: number }[]).map((r) => r.pid);
   let whoamiLeadProbe: LivenessProbe = {};
   // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
   // Keep message storage/idempotency fenced; this callback only formats the committed result.
@@ -1477,7 +1480,15 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   (server as { registerTool: unknown }).registerTool = (name: string, config: unknown, cb: (...a: unknown[]) => unknown) => {
     tools.push(name);
     if (cb.constructor.name === "AsyncFunction") throw new Error(`MCP handler ${name} must be synchronous to preserve its lease fence`);
+    // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
+    // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
     return register(name, config, (...a: unknown[]) => {
+      const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled,
+        { argv: name === "mbx_identity" && (a[0] as { action?: string } | undefined)?.action === "takeover" })).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+      calls = turn.then(() => {}, () => {});
+      return turn.then((x) => x.r);
+    });
+    function call(...a: unknown[]) {
       try { node.store.assertCurrent(version()); }
       catch (e) {
         // The same installed build cannot fix a newer schema; keep returning its normal tool refusal.
@@ -1592,7 +1603,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         }
         return result;
       } catch (e) { Object.assign(state, before); throw e; }
-    });
+    }
   };
 
   const handoff = (agent: string) => ({ agent, address: `${agent}@${node.host}`, role: registeredIdentity(node.store, agent)?.role ?? null, unread: node.unreadCount(agent),
@@ -2554,7 +2565,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // Keep a live connector referenced independently of inherited stdin. A re-exec generation's
   // input can be unref'd by its provider; without this handle it exits immediately after its
   // catalog notification and retires the lease. EOF/close/handover retire() clears this timer.
-  timers.push(setInterval(() => {
+  // T997: like a tool call, each beat reads its process evidence off the loop first, in turn with the calls.
+  const beat = () => {
+    if (closed) return;
     publishConnector();
     for (const state of [base, ...states.values()]) {
       if (state.released) continue;
@@ -2571,6 +2584,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         process.stderr.write(`[mbx] heartbeat for ${state.agent} failed: ${(e as Error).message}\n`);
       }
     }
+  };
+  timers.push(setInterval(() => {
+    const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled)).then((since) => onEventLoop(since, beat));
+    calls = turn.then(() => {}, () => {});
+    turn.catch((e: unknown) => process.nextTick(() => { throw e; })); // stays an uncaught failure, as it was from the timer
   }, MCP_HEARTBEAT_MS));
   if (!p.relay) watchRelayHandover();
 
