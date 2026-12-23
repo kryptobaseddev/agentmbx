@@ -44,6 +44,8 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
   writeFileSync(hook, `
     import { loopSeams, procReadSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
     import { appendFileSync, writeFileSync } from "node:fs";
+    import { Session } from "node:inspector";
+    import { PerformanceObserver } from "node:perf_hooks";
     import { isMainThread } from "node:worker_threads";
     procSeams.platform = "darwin";
     loopSeams.fresh = true;
@@ -55,12 +57,51 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     procReadSeams.readSync = (pids, ms) => { onLoop("fresh read " + pids.join(",")); if (isMainThread) stall(); return readSync(pids, ms); };
     // The server's own loop: the longest gap between 2 ms ticks while an injected read waits, so a slow ping is attributed to this
     // loop (a stall here) or to the client process and host (no stall here).
-    let tick = performance.now(), gap = 0;
-    if (isMainThread) setInterval(() => { const now = performance.now(); gap = Math.max(gap, now - tick); tick = now; }, 2).unref();
+    // A CPU profile of each read's window names what held the longest gap (its busiest stack, or GC), so a failure names its cause.
+    let tick = performance.now(), gap = 0, gc = 0, active = 0, started = Promise.resolve();
+    const session = new Session();
+    const post = (m, p = {}) => new Promise((res, rej) => session.post(m, p, (e, v) => (e ? rej(e) : res(v))));
+    if (isMainThread) {
+      setInterval(() => { const now = performance.now(); gap = Math.max(gap, now - tick); tick = now; }, 2).unref();
+      new PerformanceObserver((list) => { for (const e of list.getEntries()) gc = Math.max(gc, e.duration); }).observe({ entryTypes: ["gc"] });
+      session.connect();
+      await post("Profiler.enable"); await post("Profiler.setSamplingInterval", { interval: 250 });
+    }
+    const held = (profile) => {
+      const byId = new Map(profile.nodes.map((n) => [n.id, n])), parent = new Map();
+      for (const n of profile.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+      let t = profile.startTime, run = [], best = [];
+      profile.samples.forEach((id, i) => {
+        t += profile.timeDeltas[i];
+        const name = byId.get(id).callFrame.functionName;
+        if (name === "(idle)" || name === "(program)") { if (run.length > best.length) best = run; run = []; } else run.push(id);
+      });
+      if (run.length > best.length) best = run;
+      const counts = new Map();
+      for (const id of best) {
+        const frames = [];
+        for (let x = id; x !== undefined && frames.length < 6; x = parent.get(x)) {
+          const f = byId.get(x).callFrame;
+          if (f.functionName !== "(root)") frames.push((f.functionName || "(anon)") + " " + f.url.split("/").pop() + ":" + (f.lineNumber + 1));
+        }
+        const k = frames.join(" < ");
+        counts.set(k, (counts.get(k) ?? 0) + 1);
+      }
+      const top = [...counts].sort((a, b) => b[1] - a[1])[0];
+      return top ? "busiest run about " + (best.length / 4).toFixed(1) + " ms, mostly " + top[0] : "no busy run";
+    };
     procSeams.psAsync = async (args, o) => {
-      writeFileSync(${JSON.stringify(marker)}, "1"); tick = performance.now(); gap = 0;
+      // The profiler starts before the marker, so its own start-up is not inside the measured window.
+      const first = isMainThread && active++ === 0;
+      if (first) started = post("Profiler.start").then(() => { tick = performance.now(); gap = 0; gc = 0; });
+      if (isMainThread) await started;
+      writeFileSync(${JSON.stringify(marker)}, "1");
       await new Promise((r) => setTimeout(r, 350));
-      if (isMainThread) appendFileSync(${JSON.stringify(lags)}, gap.toFixed(2) + "\\n");
+      if (first) {
+        const { profile } = await post("Profiler.stop");
+        appendFileSync(${JSON.stringify(lags)}, gap.toFixed(2) + "\\t" + gc.toFixed(2) + "\\t" + (gap > 10 ? held(profile) : "") + "\\n");
+      }
+      if (isMainThread) active--;
       return psAsync(args, o);
     };
     process.on("exit", () => { if (isMainThread && loopSeams.violations.length) appendFileSync(${JSON.stringify(violations)}, loopSeams.violations.join("\\n---\\n")); });
@@ -87,10 +128,12 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       const elapsed = performance.now() - start, during = !finished;
       const result = await answer;
       assert.notEqual(result.isError, true, `${name} ${JSON.stringify(args)}: ${text(result)}`);
-      const lines = existsSync(lags) ? readFileSync(lags, "utf8").trim().split("\n") : [], serverGap = Math.max(0, ...lines.slice(seen).map(Number));
+      const lines = existsSync(lags) ? readFileSync(lags, "utf8").trim().split("\n").map((l) => l.split("\t")) : [];
+      const window = lines.slice(seen).sort((a, b) => Number(b[0]) - Number(a[0]))[0] ?? ["0", "0", ""];
       seen = lines.length;
-      pings.push(`${name}${args.view ? `:${args.view}` : ""} ${elapsed.toFixed(2)} ms (server loop gap ${serverGap.toFixed(2)} ms)`);
-      assert.ok(during && elapsed < 20, `${name}: the ping must finish during the 350 ms read in under 20 ms (${elapsed.toFixed(2)} ms, during=${during}; the server's longest loop gap in the read was ${serverGap.toFixed(2)} ms)`);
+      const server = `server loop gap ${window[0]} ms, longest GC ${window[1]} ms${window[2] ? `, ${window[2]}` : ""}`;
+      pings.push(`${name}${args.view ? `:${args.view}` : ""} ${elapsed.toFixed(2)} ms (${server})`);
+      assert.ok(during && elapsed < 20, `${name}: the ping must finish during the 350 ms read in under 20 ms (${elapsed.toFixed(2)} ms, during=${during}; ${server})`);
     }
     t.diagnostic(`pings during a 350 ms cold read: ${pings.join(", ")}`);
   } finally { await client.close(); }
