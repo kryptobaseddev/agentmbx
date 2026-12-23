@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,7 +15,7 @@ import { Store, SCHEMA_VERSION, defaultBusyTimeoutMs } from "../src/store.ts";
 import { identityControlKey } from "../src/identity-control.ts";
 import { activityKey } from "../src/identity-availability.ts";
 import { humanPromptKey, isHumanPrompt } from "../src/wake.ts";
-import { DEFAULT_HOOK_DEADLINE_MS, HOOK_BUSY_TIMEOUT_MS, HOOK_DEADLINE_MS, completeHookOutput, deadlineFor, judgeHookResult, logHookSkip } from "../src/hook-entry.ts";
+import { DEFAULT_HOOK_DEADLINE_MS, HOOK_BUSY_TIMEOUT_MS, HOOK_DEADLINE_MS, completeHookOutput, deadlineFor, judgeHookResult, logHookSkip, storeWriteLocked } from "../src/hook-entry.ts";
 import { STATE_MAX_AGE_MS, pruneHookState, FAST_SCHEMA_VERSION, activityKeyOf, controlKey, humanPromptKeyOf, isHumanPromptText } from "../src/prompt-hook.ts";
 import { storeBusyChecks } from "../src/doctor.ts";
 
@@ -202,6 +202,57 @@ test("every hook event exits 0 within a few seconds while the store is write-loc
   assert.ok(skipLog() === "" || /skipped hook/.test(skipLog()));
 });
 
+test("T1001: a hook facing a write-locked store gives up on the clock without a child, and the next hook delivers what it skipped", async t => {
+  const { run, send, hold, skipLog } = await session(t);
+  assert.equal(run().status, 0); // binds the session while the store is free
+  send();
+  const lock = await hold();
+  // Slowness injected in the test: the whole hook gets only 1 s. SQLite's own 150 ms busy wait counts requested sleeps, not the clock.
+  const skipped = run("post-tool", { MBX_HOOK_DEADLINE_MS: "1000" });
+  assert.equal(skipped.status, 0, skipped.stderr); assert.equal(skipped.stdout, "");
+  const line = skipLog().match(/skipped hook post-tool --cli claude: store busy after (\d+) ms, store write-locked, no child started/);
+  assert.ok(line, skipLog());
+  assert.ok(Number(line[1]) >= HOOK_BUSY_TIMEOUT_MS && Number(line[1]) < 1000, `the supervisor waited ${line[1]} ms for the lock`);
+  assert.ok(skipped.ms < 3500, `took ${skipped.ms} ms`);
+  await lock.release();
+  const next = run("post-tool");
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stdout, /1 unread/, "the notice the skipped hook would have given is delivered by the next hook");
+  assert.equal(run("post-tool").stdout, "", "and its told mark was written then");
+});
+
+test("T1001: a Claude prompt the worker cannot decide (no worker module) still answers from the child's read-only path under the lock", async t => {
+  const { run, send, hold, home } = await session(t);
+  assert.equal(run().status, 0); // the one-time entry through the full hook while the store is free
+  send();
+  // A copy of the checkout without src/prompt-hook-worker.ts: the supervisor's worker branch gives no decision (as a single-file build).
+  const copy = mkdtempSync(join(tmpdir(), "mbx-noworker-")); t.after(() => rmSync(copy, { recursive: true, force: true }));
+  for (const d of ["bin", "src"]) cpSync(resolve(d), join(copy, d), { recursive: true });
+  cpSync(resolve("package.json"), join(copy, "package.json"));
+  symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
+  rmSync(join(copy, "src", "prompt-hook-worker.ts"));
+  const lock = await hold();
+  const r = spawnSync(process.execPath, [join(copy, "bin", "agentmbx.js"), "hook", "prompt", "--cli", "claude"], {
+    input: JSON.stringify({ session_id: "real-hook-session", cwd: process.cwd(), prompt: "hello" }), encoding: "utf8", timeout: 20_000,
+    env: { ...process.env, MBX_HOME: home, MBX_AGENT: "unrelated", AGENTMBX_DEV: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /1 unread/, "the notice arrives under the lock, not a store-busy skip");
+  await lock.release();
+});
+
+test("storeWriteLocked: false for a free or missing store, true only after its budget on the clock", async t => {
+  const { home, hold } = await session(t);
+  assert.equal(storeWriteLocked(join(home, "missing"), 50), false);
+  assert.equal(storeWriteLocked(home, 50), false);
+  const lock = await hold();
+  const t0 = performance.now();
+  assert.equal(storeWriteLocked(home, 50), true);
+  const ms = performance.now() - t0;
+  assert.ok(ms >= 50 && ms < 1000, `${ms} ms`);
+  await lock.release();
+  assert.equal(storeWriteLocked(home, 50), false);
+});
+
 test("the full hook under the 150 ms store wait fails open with a skip line instead of 'database is locked'", async t => {
   const { run, hold, skipLog } = await session(t);
   assert.equal(run().status, 0);
@@ -281,11 +332,12 @@ test("N1: a child that printed its notice and then stalls is killed, but the not
   assert.equal(run().stdout, "", "and once marked it is not repeated");
 });
 
-test("a child truly blocked inside SQLite is cut off at the deadline: exit 0, no output, one skip line", async t => {
+test("a hook whose store wait outlasts the deadline under a held lock is cut off at the deadline: exit 0, no output, one skip line", async t => {
   const { run, hold, skipLog } = await session(t);
   assert.equal(run().status, 0);
   const lock = await hold();
-  // The full hook with a 60 s store wait sits inside sqlite's busy handler (a synchronous call no timer can interrupt).
+  // The full hook with a 60 s store wait: a child would sit inside sqlite's busy handler (a synchronous call no timer can interrupt);
+  // T1001: the supervisor now waits for the lock itself, on the clock, so the deadline cuts it off before any child starts.
   const r = run("prompt", { MBX_HOOK_FASTPATH: "0", MBX_BUSY_TIMEOUT_MS: "60000", MBX_HOOK_DEADLINE_MS: "1200" }, {}, "claude", "blocked-session");
   assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, "");
   assert.ok(r.ms < 4500, `took ${r.ms} ms`);
