@@ -1251,7 +1251,11 @@ async function configureMcp(server, node, startupClosed, p) {
     const followProvider = (state) => {
         // A stat of the session file; the process table is read only when the id it names differs from this session's.
         // A co-user publishes no binding or control endpoint of its own: the holder follows the session (T439).
-        const id = state === base ? providerSession() : null;
+        const tracked = state === base ? providerSession() : null;
+        // T718: a Kimi prompt hook can move the lease and delete the old alias before this connector's next call.
+        const rebound = !tracked && env.cli === "kimi" && state === base && state.leaseToken ? node.store.db.prepare(`SELECT s.session_id FROM sessions s JOIN identity_leases l ON l.cli=s.cli AND l.session_id=s.session_id AND l.name=s.agent
+       WHERE s.cli=? AND s.session_key=? AND l.name=? AND l.token=? AND l.released_at IS NULL`).get(env.cli, state.key.publicKey, state.agent, state.leaseToken) : undefined;
+        const id = tracked ?? rebound?.session_id ?? null;
         if (!id || id === state.sessionId)
             return;
         // T914: a co-user is this same provider process. Once the holder has followed the provider's own session file to

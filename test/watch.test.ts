@@ -108,6 +108,24 @@ test("T438: watch admits only the current conversation, and records that session
   assert.ok(attempts().some((a) => a.outcome === "not_submitted" && a.session === "conv-current" && a.pid === elsewhere.pid));
 });
 
+test("T718: a Kimi reply survives the prompt hook's alias-to-session rebind", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const home = mkdtempSync(join(tmpdir(), "mbx-kimi-rebind-send-"));
+  const n = new MbxNode(home, { host: "alpha" }), c = new Client({ name: "kimi-rebind-send", version: "1" });
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_CLI: "kimi", MBX_AGENT: "worker", MBX_NO_DESKTOP: "1", MBX_DEBUG: "" } as Record<string, string>;
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], env }));
+  assert.equal(((await c.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string }).agent, "worker");
+  const request = sendLeased(n, { from: "boss", to: ["worker"], subject: "reply after rebind", body: "continue", kind: "request" }).envelope;
+  const prompt = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "hook", "prompt", "--cli", "kimi"],
+    { input: JSON.stringify({ session_id: "session_t718", cwd: process.cwd(), prompt: "continue" }), encoding: "utf8", env });
+  assert.equal(prompt.status, 0, prompt.stderr);
+  assert.deepEqual(n.sessionsFor("worker").map(s => s.session_id), ["session_t718"]);
+  assert.equal(n.store.db.prepare("SELECT session_id FROM identity_leases WHERE name='worker'").get()?.session_id, "session_t718");
+  const reply = await c.callTool({ name: "mbx_reply", arguments: { id: request.id, body: "reply after the hook rebind" } });
+  assert.notEqual(reply.isError, true, JSON.stringify(reply.content));
+});
+
 test("T435: agentmbx watch exits for unread desktop-notified mail and ignores read mail", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-watch-desktop-"));
   const n = new MbxNode(home, { host: "alpha" }), c = new Client({ name: "watch-desktop", version: "1" });
