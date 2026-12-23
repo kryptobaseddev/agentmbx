@@ -57,7 +57,7 @@ export declare function mailboxActivity(node: MbxNode, name: string): {
 };
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
- * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.
+ * holds, with no traffic for `days` and a safe destination for any unread mail. Everything else is listed with the reason it is kept.
  */
 export declare function pruneCandidates(node: MbxNode, o?: {
     days?: number;

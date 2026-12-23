@@ -4,17 +4,19 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
+import { activityKey } from "../src/identity-availability.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { applyPrune, authorizeLeadForward, isRetired, leadForward, pruneCandidates, reviveMailbox } from "../src/identity-cleanup.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
 import { pruneSummary } from "../src/doctor.ts";
+import { countOutsideLedger, inLedger } from "../src/project-ledger.ts";
 import { allocateProjectMailbox, leadingReaders, projectKeysOf, projectsLedBy } from "../src/project-mailbox.ts";
 import { recipientReceipts } from "../src/receipts.ts";
 import { noteProject, registerIdentity } from "../src/registry.ts";
@@ -60,6 +62,111 @@ function world(t: TestContext) {
 }
 
 // ── AC1: prune hands unread mail to the project mailbox ──────────────────────────────────────────────────
+
+test("T1010 CLI identity prune: preview, apply and retry preserve mail across processes and projects", (t) => {
+  const w = world(t);
+  const dead = GEN("a"), recent = GEN("b");
+  const { mailbox } = allocateProjectMailbox(w.n, w.A);
+  allocateProjectMailbox(w.n, w.B);
+  w.member(dead, w.A); w.member(recent, w.B);
+  const handled = w.mail(dead, "resolved"); w.n.ack(handled, dead);
+  const pending = w.mail(dead, "pending");
+  w.age(dead);
+  const other = w.mail(recent, "another project");
+  const run = (...args: string[]) => {
+    const r = spawnSync(process.execPath, [join(import.meta.dirname, "../bin/agentmbx.js"), "identity", "prune", "--json", ...args], {
+      cwd: w.B, timeout: 60_000, encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: w.n.home, MBX_HOME: w.n.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const dry = run();
+  assert.equal(dry.applied, false);
+  assert.equal(dry.retire.length, 1);
+  assert.equal(dry.retire[0].name, dead);
+  assert.deepEqual(dry.retire[0].forward, { slot: mailbox.slot, label: "alpha", unread: 1 });
+  assert.throws(() => applyPrune(w.n, dry.retire, "test"), /changed/i);
+  assert.equal(isRetired(w.n, dead), false);
+  assert.deepEqual(w.deliveriesOf(pending), [{ agent: dead, state: "delivered" }]);
+  const applied = run("--apply");
+  assert.equal(applied.applied, true);
+  assert.equal(applied.forwarded, 1);
+  assert.deepEqual(applied.retire, dry.retire);
+  const retry = run("--apply");
+  assert.deepEqual(retry.retire, []);
+  assert.equal(retry.forwarded, 0);
+  assert.equal(isRetired(w.n, dead), true);
+  assert.equal(w.audits("identity.retired").length, 1);
+  assert.deepEqual(w.deliveriesOf(handled), [{ agent: dead, state: "acked" }]);
+  assert.deepEqual(w.deliveriesOf(other), [{ agent: recent, state: "delivered" }]);
+  for (const id of [pending, w.mail(dead, "follow-up")])
+    assert.deepEqual(w.deliveriesOf(id), [{ agent: mailbox.slot, state: "delivered" }]);
+});
+
+test("T1010 bulk membership matches per-message checks for mixed projects and excludes acknowledged mail", (t) => {
+  const w = world(t), dead = GEN("a");
+  w.member(dead, w.B);
+  w.member("alice", w.A);
+  const included = w.mail(dead, "from project member", "alice");
+  const outside = w.mail(dead, "unrelated");
+  assert.equal(inLedger(w.n, CLEO_A, included), true);
+  assert.equal(inLedger(w.n, CLEO_A, outside), false);
+  assert.equal(countOutsideLedger(w.n, CLEO_A, dead), 1);
+  assert.equal(countOutsideLedger(w.n, CLEO_B, dead), 0);
+  w.n.ack(outside, dead);
+  assert.equal(countOutsideLedger(w.n, CLEO_A, dead), 0);
+});
+
+test("T1010 a delivery after planning cancels retirement of an empty mailbox", (t) => {
+  const w = world(t), dead = GEN("a");
+  allocateProjectMailbox(w.n, w.A);
+  w.member(dead, w.A);
+  w.age(dead);
+  const plan = pruneCandidates(w.n).retire;
+  assert.equal(plan.length, 1);
+  const id = w.mail(dead, "new request");
+  assert.throws(() => applyPrune(w.n, plan, "test"), /changed/i);
+  assert.equal(isRetired(w.n, dead), false);
+  assert.deepEqual(w.deliveriesOf(id), [{ agent: dead, state: "delivered" }]);
+  assert.equal(w.audits("identity.retired").length, 0);
+  assert.deepEqual(projectKeysOf(w.n.store, dead), [CLEO_A]);
+});
+
+test("T1010 a new project or session activity keeps an empty mailbox even with unchanged delivery times", (t) => {
+  const w = world(t), rebound = GEN("a"), active = GEN("b");
+  for (const name of [rebound, active]) { w.member(name, w.A); w.age(name); }
+  const plan = pruneCandidates(w.n).retire;
+  assert.deepEqual(plan.map(r => r.name), [rebound, active]);
+  noteProject(w.n.store, rebound, w.B, true);
+  w.n.store.set(activityKey(active), JSON.stringify({ at: Date.now(), shared: true }));
+  for (const row of plan) {
+    assert.throws(() => applyPrune(w.n, [row], "test"), /changed/i);
+    assert.equal(isRetired(w.n, row.name), false);
+  }
+  assert.deepEqual(projectKeysOf(w.n.store, rebound), [CLEO_A, CLEO_B].sort());
+});
+
+test("T1010 a changed project binding or new holder stops an already planned forward", (t) => {
+  const w = world(t);
+  allocateProjectMailbox(w.n, w.A);
+  allocateProjectMailbox(w.n, w.B);
+  const rebound = GEN("a"), claimed = GEN("b");
+  w.member(rebound, w.A); w.member(claimed, w.A);
+  const first = w.mail(rebound), second = w.mail(claimed);
+  w.age(rebound); w.age(claimed);
+  const plan = pruneCandidates(w.n).retire;
+  assert.deepEqual(plan.map(r => r.name), [rebound, claimed]);
+  noteProject(w.n.store, rebound, w.B, true);
+  w.hold(claimed, "new-session");
+  for (const row of plan) {
+    assert.throws(() => applyPrune(w.n, [row], "test"), /changed/i);
+    assert.equal(isRetired(w.n, row.name), false);
+  }
+  assert.deepEqual(w.deliveriesOf(first), [{ agent: rebound, state: "delivered" }]);
+  assert.deepEqual(w.deliveriesOf(second), [{ agent: claimed, state: "delivered" }]);
+  assert.equal(w.audits("identity.forward").length, 0);
+});
 
 test("T495 AC1: a pruned generated mailbox's unread mail moves to its project mailbox, the mailbox is retired, and the old name still routes there", (t) => {
   const w = world(t);
