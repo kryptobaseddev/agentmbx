@@ -23,7 +23,9 @@ const countLiveMcpProcesses = (install: string) => {
 // T1000: slowProxy is a seam in this test's own preload (no host load): the original proxy's process read of the generation it follows
 // lasts until that generation has handed over and exited (at most 5 s), as a slow ps on a loaded runner can. The proxy must then follow
 // the newer record instead of closing the transport for the generation it read before the check.
-for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, true]]) test(`after ${RELOADS} reloads ${slowProxy ? "unsupported exec survives a proxy whose process reads outlast each handover" : forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`, async t => {
+for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, true]]) test(`after ${RELOADS} reloads ${slowProxy ? "unsupported exec survives a proxy whose process reads outlast each handover" : forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`,
+  // The seam holds the ps read; Linux answers process evidence from /proc instead, with no seam, and the proxy logic is shared.
+  { skip: slowProxy && process.platform === "linux" ? "the seam holds the macOS ps read; Linux reads /proc" : false }, async t => {
   const execSupported = !forceLegacy && typeof process.execve === "function";
   const root = mkdtempSync(join(tmpdir(), "mbx-lifecycle-")), install = join(root, "install"), home = join(root, "mail");
   mkdirSync(install);
