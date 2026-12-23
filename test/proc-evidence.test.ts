@@ -384,7 +384,8 @@ test("T964: a crashed, hung or malformed reader falls back to ps for that read a
 
 test("T965: a batch over TARGETED_MAX pids reads one ps table and never asks, or restarts, the kernel reader", darwinOnly, async t => {
   const pid = child(t);
-  await readKernelProcs([pid], STALL_MS);
+  // T1009: the warm-up must answer. A reader script leaked from an earlier test never answers: fail here, not 10 s slower.
+  assert.deepEqual((await readKernelProcs([pid], STALL_MS))?.get(pid), psRow(pid), "the warm-up reader answered");
   const live = kernelReaderPid(), starts = kernelReaderStats.starts, answered = kernelReaderStats.answered, spawns = processEvidenceSpawns.count;
   const pids = [pid, process.pid, process.ppid, ...Array.from({ length: 6 }, (_, i) => 3_000_000 + i)];
   assert.ok(pids.length > 8);
