@@ -14,6 +14,7 @@ import { recordMcpGeneration } from "../src/mcp-lifecycle.ts";
 import { execFileSync } from "node:child_process";
 
 const RELOADS = 3;
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 const countLiveMcpProcesses = (install: string) => {
   const lines = String(execFileSync("/bin/ps", ["-eo", "pid,args"])).split("\n");
@@ -21,8 +22,10 @@ const countLiveMcpProcesses = (install: string) => {
 };
 
 // T1000: slowProxy is a seam in this test's own preload (no host load): the original proxy's process read of the generation it follows
-// lasts until that generation has handed over and exited (at most 5 s), as a slow ps on a loaded runner can. The proxy must then follow
-// the newer record instead of closing the transport for the generation it read before the check.
+// is held, as a slow ps on a loaded runner can hold it, until the test releases it after that generation has handed over and exited.
+// The proxy must then follow the newer record instead of closing the transport for the generation it read before the check.
+// T1008: the hold engages only on a record that carries a birth, so the proxy's birthless-first-sighting grace can never mask the
+// close, and the test releases it explicitly and waits for that poll's outcome, so the old proxy closes every run.
 for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, true]]) test(`after ${RELOADS} reloads ${slowProxy ? "unsupported exec survives a proxy whose process reads outlast each handover" : forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`,
   // The seam holds the ps read; Linux answers process evidence from /proc instead, with no seam, and the proxy logic is shared.
   { skip: slowProxy && process.platform === "linux" ? "the seam holds the macOS ps read; Linux reads /proc" : false }, async t => {
@@ -47,7 +50,7 @@ for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, tr
   delete env.MBX_MCP_REEXEC_BUILD;
   delete env.MBX_MCP_DETACHED;
   delete env.MBX_MCP_PROVIDER_PID;
-  const stalled = join(root, "proxy-stalled-on");
+  const stalled = join(root, "proxy-stalled-on"), release = join(root, "proxy-release"), polls = join(root, "proxy-polls");
   if (forceLegacy) {
     const preload = join(root, "unsupported-exec.mjs");
     const stall = !slowProxy ? "" : `
@@ -55,16 +58,23 @@ for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, tr
         const { procReadSeams } = await import(${JSON.stringify(new URL(`file://${join(install, "dist/proc.js")}`).href)});
         const { readFileSync, writeFileSync } = await import("node:fs");
         const record = ${JSON.stringify(join(home, "mcp-generation"))} + "/" + process.pid, read = procReadSeams.readSync;
-        const followed = () => { try { return JSON.parse(readFileSync(record, "utf8")).pid; } catch { return null; } };
-        const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+        const { existsSync } = await import("node:fs");
+        const followed = () => { try { return JSON.parse(readFileSync(record, "utf8")); } catch { return null; } };
         procReadSeams.readSync = (pids, ms) => {
-          const target = followed(), row = target && pids.includes(target) ? read([target], ms).get(target) : null;
+          const target = followed()?.start ? followed().pid : null, row = target && pids.includes(target) ? read([target], ms).get(target) : null;
           // Not this proxy's own child: a stalled parent could not reap it, so it would never read as gone.
-          if (row && row !== "gone" && row.ppid !== process.pid) {
+          if (row && row !== "gone" && row.ppid !== process.pid && !existsSync(${JSON.stringify(release)})) {
             writeFileSync(${JSON.stringify(stalled)}, String(target));
-            for (let t = Date.now(); Date.now() - t < 5000 && !(followed() !== target && gone(target));) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+            // Held until the test releases it; the bound only keeps a broken run from hanging.
+            for (let t = Date.now(); Date.now() - t < 30_000 && !existsSync(${JSON.stringify(release)});) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
           }
           return read(pids, ms);
+        };
+        // Count the lifecycle polls this proxy completes; a poll that closes the transport exits before it is counted.
+        const every = globalThis.setInterval; let completed = 0;
+        globalThis.setInterval = function (fn, ms, ...rest) {
+          if (ms !== 2000 || !String(fn).includes("MBX_MCP_ORIGINAL_PID")) return every.call(this, fn, ms, ...rest);
+          return every.call(this, (...args) => { fn(...args); writeFileSync(${JSON.stringify(polls)}, String(++completed)); }, ms, ...rest);
         };
       }`;
     writeFileSync(preload, `process.execve = undefined;${stall}`);
@@ -93,7 +103,7 @@ for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, tr
     // slowProxy: deploy only once the proxy's process read is held on the server about to hand over (its own child excepted).
     if (slowProxy && generation >= 3) {
       const held = () => existsSync(stalled) && readFileSync(stalled, "utf8") === String(holderPids[holderPids.length - 1]);
-      for (let t = Date.now(); Date.now() - t < 5_000 && !held();) await new Promise(r => setTimeout(r, 25));
+      for (let t = Date.now(); Date.now() - t < 10_000 && !held();) await new Promise(r => setTimeout(r, 25));
       assert.ok(held(), "the proxy's process read must be held on the server about to hand over");
     }
     appendFileSync(join(install, "dist/cli.js"), `\n// deployed build ${generation}\n`);
@@ -143,6 +153,14 @@ for (const [forceLegacy, slowProxy] of [[false, false], [true, false], [true, tr
       assert.equal(current, holderPids[0], "exec preserves the original provider-launched PID");
       assert.equal(live, 1, `expected one MCP after reload ${generation}; stderr: ${stderrLines.join(" | ")}`);
     } else assert.ok(live <= 2, "unsupported exec retains only the original proxy plus current server");
+    // slowProxy: the server the proxy's read is held on has handed over and exited; release the read and see that poll through.
+    if (slowProxy && generation >= 3) {
+      const proxy = transport.pid!, completed = () => existsSync(polls) ? Number(readFileSync(polls, "utf8")) : 0, before = completed();
+      writeFileSync(release, "");
+      for (let t = Date.now(); Date.now() - t < 30_000 && completed() === before && alive(proxy);) await new Promise(r => setTimeout(r, 25));
+      assert.ok(alive(proxy), `the proxy must not close the transport for a generation that already handed over (stderr: ${stderrLines.join(" | ")})`);
+      assert.ok(completed() > before, "the held proxy poll must complete");
+    }
   }
 
   // Sanity: the final server can still serve.
@@ -293,4 +311,84 @@ test("a late generation record never replaces a newer generation's record", () =
     recordMcpGeneration(home, original, { pid: 4_000_005, start: null }, [newer, original]);
     assert.equal(JSON.parse(readFileSync(join(home, "mcp-generation", String(original)), "utf8")).pid, 4_000_005, "the named generation's successor is recorded");
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// T1008: generation N's spawn event is held (a seam in this test's preload, no host load) while N+1 hands over to N+2. N+1's record
+// write must land over N's record, and N's late write must then be skipped, so the original proxy follows N+2 rather than the exited
+// N+1. Connection claims are unknown here so N+1 can serve while N, whose spawn handler would release its claim, is still held.
+test("a held spawn event of one generation never points the proxy at an exited later generation", async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-held-spawn-")), install = join(root, "install"), home = join(root, "mail");
+  mkdirSync(install);
+  for (const path of ["bin", "dist", "package.json"]) cpSync(resolve(path), join(install, path), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(install, "node_modules"), "dir");
+  const node = new MbxNode(home, { host: "alpha" }), client = new Client({ name: "held-spawn-test", version: "1" });
+  t.after(async () => { await client.close().catch(() => {}); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const held = join(root, "held-child"), release = join(root, "release"), polls = join(root, "proxy-polls"), preload = join(root, "preload.mjs");
+  writeFileSync(preload, `
+    import cp from "node:child_process";
+    import { existsSync, writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    process.execve = undefined;
+    const { connectionSeams } = await import(${JSON.stringify(new URL(`file://${join(install, "dist/mcp-lifecycle.js")}`).href)});
+    connectionSeams.endpoint = () => null;
+    if (!process.env.MBX_MCP_REEXEC) {
+      // Count the lifecycle polls the proxy completes; a poll that closes the transport exits before it is counted.
+      const every = globalThis.setInterval; let completed = 0;
+      globalThis.setInterval = function (fn, ms, ...rest) {
+        if (ms !== 2000 || !String(fn).includes("MBX_MCP_ORIGINAL_PID")) return every.call(this, fn, ms, ...rest);
+        return every.call(this, (...args) => { fn(...args); writeFileSync(${JSON.stringify(polls)}, String(++completed)); }, ms, ...rest);
+      };
+    } else if (process.ppid === Number(process.env.MBX_MCP_ORIGINAL_PID)) {
+      // Generation N (the proxy's own child): its replacement's spawn event reaches the handler only once the test releases it.
+      const spawn = cp.spawn;
+      cp.spawn = function (command, args, options) {
+        const child = spawn.call(this, command, args, options);
+        if (!options?.env?.MBX_MCP_REEXEC) return child;
+        const once = child.once.bind(child);
+        child.once = (event, fn) => event !== "spawn" ? once(event, fn) : once(event, (...a) => {
+          writeFileSync(${JSON.stringify(held)}, String(child.pid));
+          const wait = setInterval(() => { if (existsSync(${JSON.stringify(release)})) { clearInterval(wait); fn(...a); } }, 25);
+        });
+        return child;
+      };
+      syncBuiltinESMExports();
+    }`);
+  const env: NodeJS.ProcessEnv = { ...process.env, MBX_HOME: home, MBX_AGENT: "held-spawn-reader", MBX_CLI: "claude", MBX_NO_DESKTOP: "1" };
+  for (const key of ["AGENTMBX_DEV", "MBX_MCP_REEXEC", "MBX_MCP_REEXEC_BUILD", "MBX_MCP_DETACHED", "MBX_MCP_PROVIDER_PID"]) delete env[key];
+  env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --import=${preload}`;
+  const transport = new StdioClientTransport({ command: process.execPath, args: [join(install, "bin/agentmbx.js"), "mcp"], env: env as Record<string, string>, stderr: "pipe" });
+  const stderrLines: string[] = [];
+  (transport as unknown as { stderr: { on: (ev: string, cb: (d: unknown) => void) => void } }).stderr.on("data", d => stderrLines.push(String(d)));
+  await client.connect(transport);
+  const proxy = transport.pid!, record = join(home, "mcp-generation", String(proxy));
+  const followed = () => { try { return JSON.parse(readFileSync(record, "utf8")).pid as number; } catch { return null; } };
+  const until = async (label: string, done: () => boolean) => {
+    for (let t = Date.now(); Date.now() - t < 20_000 && !done();) await new Promise(r => setTimeout(r, 25));
+    assert.ok(done(), `${label} (stderr: ${stderrLines.join(" | ")})`);
+  };
+  const deploy = async (build: number) => {
+    appendFileSync(join(install, "dist/cli.js"), `\n// deployed build ${build}\n`);
+    await client.callTool({ name: "mbx_whoami", arguments: {} }); // Served on the old build; the handover follows it.
+  };
+  assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: { name: "held-spawn-reader", role: "builder" } })).isError, true);
+
+  await deploy(1); // The proxy hands over to N.
+  await until("the proxy must record generation N", () => followed() !== null && followed() !== proxy);
+  const n = followed()!;
+  await client.listTools(); // N serves.
+  await deploy(2); // N spawns N+1; N's spawn event is held.
+  await until("N's spawn event must be held", () => existsSync(held));
+  const n1 = Number(readFileSync(held, "utf8"));
+  await client.listTools(); // N paused its input, so N+1 answers.
+  await deploy(3); // N+1 hands over to N+2 and exits.
+  await until("N+1 must exit after handing over", () => !alive(n1)); // It exits from its spawn handler, after its record write.
+  writeFileSync(release, ""); // N's late spawn event: its write must not point the proxy back at the exited N+1.
+  await until("N must exit once its spawn event is handled", () => !alive(n));
+  const completed = () => existsSync(polls) ? Number(readFileSync(polls, "utf8")) : 0, before = completed();
+  // Three polls: the proxy's first sighting of a birthless generation gets one poll of grace before a gone one closes it.
+  await until("the proxy must complete three polls or close", () => completed() >= before + 3 || !alive(proxy));
+  assert.ok(alive(proxy), `the proxy must keep the transport open (followed ${followed()}, N ${n}, N+1 ${n1}; stderr: ${stderrLines.join(" | ")})`);
+  const n2 = followed()!;
+  assert.ok(n2 !== n && n2 !== n1 && alive(n2), "the proxy follows the live N+2");
+  assert.ok((await client.listTools()).tools.length > 0, "the session stays connected");
 });
