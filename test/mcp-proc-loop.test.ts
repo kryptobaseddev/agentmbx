@@ -43,10 +43,11 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
   // Both the stdio server and its RPC worker inherit --import. The BSD path runs on Linux too; every read costs 350 ms.
   writeFileSync(hook, `
     import { loopSeams, procReadSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
-    import { appendFileSync, writeFileSync } from "node:fs";
+    import { appendFileSync } from "node:fs";
+    import { rename, writeFile } from "node:fs/promises";
     import { Session } from "node:inspector";
     import { PerformanceObserver } from "node:perf_hooks";
-    import { isMainThread } from "node:worker_threads";
+    import { isMainThread, threadId } from "node:worker_threads";
     procSeams.platform = "darwin";
     loopSeams.fresh = true;
     loopSeams.guard = true;
@@ -59,7 +60,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     // loop (a stall here) or to the client process and host (no stall here).
     // A CPU profile of each read's window names what held the longest gap (its busiest stack, or GC), so a failure names its cause.
     // It samples at V8's default 1 ms: a finer interval costs the loop enough on a slow runner to distort the window it measures.
-    let tick = performance.now(), gap = 0, gc = 0, active = 0, started = Promise.resolve();
+    let tick = performance.now(), gap = 0, gc = 0, active = 0, marks = 0, started = Promise.resolve();
     const session = new Session();
     const post = (m, p = {}) => new Promise((res, rej) => session.post(m, p, (e, v) => (e ? rej(e) : res(v))));
     if (isMainThread) {
@@ -95,15 +96,20 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       // The profiler starts before the marker, so its own start-up is not inside the measured window.
       const first = isMainThread && active++ === 0;
       if (first) started = post("Profiler.start").then(() => { tick = performance.now(); gap = 0; gc = 0; });
+      try {
       if (isMainThread) await started;
-      writeFileSync(${JSON.stringify(marker)}, "1");
+      // The marker is written off the loop and appears only when complete (rename): a synchronous write here stalls the very loop
+      // this window measures (writeFileSync held it about 22 ms on macos-15 CI), and the client could ping while it was still open.
+      // Concurrent reads (on any thread) each write their own temporary name, so no rename can lose its source to another read.
+      const tmp = ${JSON.stringify(marker)} + "." + process.pid + "." + threadId + "." + (++marks);
+      await writeFile(tmp, "1"); await rename(tmp, ${JSON.stringify(marker)});
       await new Promise((r) => setTimeout(r, 350));
       if (first) {
         // The window's gap is taken before Profiler.stop: serializing the profile blocks the loop itself (33 ms on macos-15 CI).
         const windowGap = gap, windowGc = gc, { profile } = await post("Profiler.stop");
         appendFileSync(${JSON.stringify(lags)}, windowGap.toFixed(2) + "\\t" + windowGc.toFixed(2) + "\\t" + (windowGap > 10 ? held(profile) : "") + "\\n");
       }
-      if (isMainThread) active--;
+      } finally { if (isMainThread) active--; }
       return psAsync(args, o);
     };
     process.on("exit", () => { if (isMainThread && loopSeams.violations.length) appendFileSync(${JSON.stringify(violations)}, loopSeams.violations.join("\\n---\\n")); });
