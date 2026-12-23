@@ -21,8 +21,10 @@
   "cli:agent-lease renew": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1010-1028 calls renewLease and audits relay_lease.renewed; manual counterpart of the daemon's renewDueLeases (cli.ts:1326). Only 'agent-lease show' is run by relay-leases.test.ts; renewLease is unit-tested there, the CLI path is not.",
-   "tests": []
+   "reason": "A new CLI process can reuse a current lease offline or request a new one. T858 checks reuse, relay selection, explicit TTL, forced renewal and persistent stop after a relay refusal.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
   },
   "cli:agent-lease show": {
    "verdict": "keep",
@@ -293,8 +295,10 @@
   "cli:init": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "cli.ts:525-530 creates the host identity (MbxNode with --host/--port/--bind) and prints it; setup already does the same when config.json is missing (cli.ts:2830-2835) but takes only --host. Merge: give setup --port/--bind and keep init as an alias. None of the 11 listed tests runs it (they run git init).",
-   "tests": []
+   "reason": "Setup also creates the host identity but only accepts --host. Give setup --port and --bind and keep init as an alias. T858 checks that a second init reports the same identity and listener settings.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
   },
   "cli:join": {
    "verdict": "keep",
@@ -489,7 +493,7 @@
   "cli:owner enrol-agent": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1777-1798 owner-signed makeEnrolment posted to the relay /v2/agents/enrol (H2). relay-leases.test.ts runs only its project-mismatch refusal.",
+   "reason": "A remote agent needs owner enrolment before renewal. T858 verifies a signed CLI request at /v2/agents/enrol on a loopback relay and checks the reason for a project mismatch.",
    "tests": [
     "relay-leases.test.ts"
    ]
@@ -529,8 +533,10 @@
   "cli:owner revoke-agent": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1783-1790 makeEnrolmentRevocation posted to /v2/agents/revoke. No test runs it.",
-   "tests": []
+   "reason": "T858 verifies the signed CLI revocation at /v2/agents/revoke. The loopback relay rejects the next renewal and a fresh agent-lease show reports the stop.",
+   "tests": [
+    "relay-leases.test.ts"
+   ]
   },
   "cli:owner revoke-clearance": {
    "verdict": "remove",
@@ -4194,10 +4200,6 @@
   {
    "id": "host-rotate-cli",
    "detail": "host rotate claims peers accept the rotation without re-pairing. Tested only as functions (key-rotation.test.ts); the command and its announce output are not."
-  },
-  {
-   "id": "relay-lease-cli",
-   "detail": "agent-lease renew, owner revoke-agent and the success path of owner enrol-agent are not run as commands. relay-leases.test.ts covers agent-key init, agent-lease show and one enrol-agent refusal."
   },
   {
    "id": "daemon-install-service",

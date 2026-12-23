@@ -5,14 +5,15 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
-import type { Server } from "node:http";
+import { execFile, spawnSync } from "node:child_process";
+import { createServer, type Server } from "node:http";
+import { promisify } from "node:util";
 import type { AddressInfo } from "node:net";
 import { MbxNode } from "../src/node.ts";
 import { canonical, generateKeyPair, signData, verifyData, type KeyPair } from "../src/crypto.ts";
 import { acceptSigned, makePolicy } from "../src/policy.ts";
 import { checkShape, signEnvelope, type Envelope } from "../src/envelope.ts";
-import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
+import { createOwnerKey, ownerPublicKey, unlockOwnerKey } from "../src/owner.ts";
 import { flushOutbox, startServer } from "../src/http.ts";
 import { agentKeyInit, attachRelayLease, checkRelayLease, currentLease, makeEnrolment, renewDueLeases, renewLease, saveLease, storedLease, verifyLeaseChain, type RelayIdentityLease, type StoredLease } from "../src/relay-lease.ts";
 
@@ -161,6 +162,113 @@ test("H2 AC5 CLI: agent-key init prints only the public key; agent-lease show re
   assert.equal(s.status, 0, s.stderr); assert.equal(s.stdout.trim(), "null");
   const bad = cli("owner", "enrol-agent", "--relay", RELAY, "--project", "other", "--agent", "vida-dev", "--host", "box", "--agent-key", k.stdout.trim());
   assert.equal(bad.status, 2, bad.stderr);
+  assert.match(bad.stderr, /--project other does not match the relay URL/);
+  const multiple = cli("owner", "revoke-agent", "example", "--relay", RELAY, "--project", "vida", "--project", "other");
+  assert.equal(multiple.status, 2, multiple.stderr);
+  assert.match(multiple.stderr, /single --project/);
+});
+
+test("T858 CLI: a fresh host enrols, reuses and renews a lease, then retains the relay's revocation", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-relay-cli-"));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const options = {
+    cwd: home, timeout: 30_000, encoding: "utf8" as const,
+    env: { PATH: process.env.PATH, HOME: home, MBX_HOME: home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" },
+  };
+  const exec = promisify(execFile);
+  const cli = async (...args: string[]) => (await exec(process.execPath, [CLI, ...args], options)).stdout.trim();
+  const initialized = await cli("init", "--host", "box", "--bind", "127.0.0.1", "--port", "7431");
+  assert.match(initialized, /host: box .*listens on 127\.0\.0\.1:7431/);
+  assert.equal(await cli("init"), initialized, "a new CLI process keeps the same host identity and settings");
+  createOwnerKey(home, PASS);
+  const owner = ownerPublicKey(home)!;
+  const agent = "vida-dev", pub = await cli("agent-key", "init", "--as", agent);
+  const relayKey = generateKeyPair();
+  let enrolled: Parameters<typeof mintLease>[1] | undefined;
+  let revoked = false;
+  const sessions: string[] = [];
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      if (req.url === "/p/vida/v2/agents/lease") {
+        assert.ok(enrolled);
+        assert.equal(body.enrolment_id, enrolled.rec.id);
+        assert.equal(req.headers["x-mbx-key"], pub);
+        if (revoked) {
+          res.writeHead(403).end(JSON.stringify({ error: "enrolment revoked" }));
+          return;
+        }
+        sessions.push(body.session_pub);
+        const { lease, sig } = mintLease(relayKey, enrolled, body.session_pub, { ttlS: body.ttl_s ?? 600 });
+        res.end(JSON.stringify({ lease, sig, enrolment: enrolled }));
+        return;
+      }
+      assert.equal(body.rec.project, "vida");
+      assert.ok(verifyData(owner, canonical(body.rec), body.sig));
+      if (req.url === "/p/vida/v2/agents/enrol") {
+        assert.equal(body.rec.agent_pub, pub);
+        assert.equal(body.rec.agent, agent);
+        assert.equal(body.rec.host, "box");
+        enrolled = body;
+      } else {
+        assert.equal(req.url, "/p/vida/v2/agents/revoke");
+        assert.ok(enrolled);
+        assert.equal(body.rec.enrolment_id, enrolled.rec.id);
+        revoked = true;
+      }
+      res.end("{}");
+    } catch (e) { res.writeHead(400).end(JSON.stringify({ error: String(e) })); }
+  });
+  await new Promise<void>((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
+  t.after(() => new Promise<void>(ok => { server.closeAllConnections(); server.close(() => ok()); }));
+  const relay = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/p/vida";
+  // The real file-owner prompt requires a terminal. Only the disposable owner above signs for this loopback fixture.
+  const sign = async (sub: "enrol-agent" | "revoke-agent", ...args: string[]) => {
+    const command = [process.execPath, CLI, "owner", sub, "--relay", relay, "--json", ...args];
+    // macOS script(1) requires a terminal even on its parent side. CI and node:test use pipes.
+    const job = exec("python3", ["-c", "import os,pty,sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))", ...command], options);
+    let screen = "", answered = false;
+    job.child.stdout!.on("data", chunk => {
+      screen += chunk;
+      if (!answered && screen.includes("Owner passphrase:")) {
+        answered = true;
+        job.child.stdin!.write(PASS + "\n");
+      }
+    });
+    const { stdout } = await job;
+    assert.ok(answered);
+    return JSON.parse(stdout.split(/\r?\n/).find(line => line.startsWith("{")) ?? "null");
+  };
+  const result = await sign("enrol-agent", "--agent", agent, "--host", "box", "--agent-key", pub, "--caps", "wake.request");
+  assert.ok(enrolled);
+  assert.equal(result.enrolment_id, enrolled.rec.id);
+  const renew = (...args: string[]) => cli("agent-lease", "renew", "--as", agent, "--json", ...args);
+  const first = JSON.parse(await renew("--relay", relay, "--enrolment", result.enrolment_id));
+  assert.equal(first.current, true);
+  assert.equal(first.project, "vida");
+  assert.deepEqual(first.caps, ["wake.request"]);
+  assert.deepEqual(JSON.parse(await renew()), first);
+  assert.deepEqual(JSON.parse(await renew("--relay", relay + "/")), first);
+  await assert.rejects(renew("--ttl", "59"), /--ttl must be 60-3600/);
+  await assert.rejects(renew("--relay", relay + "-other"), /--enrolment/);
+  await assert.rejects(renew("--force", "--relay", relay + "-other"), /--enrolment/);
+  assert.equal(sessions.length, 1, "fresh process reuses a current lease without a network round trip");
+  assert.equal(JSON.parse(await renew("--force")).current, true);
+  assert.equal(sessions.length, 2);
+  assert.notEqual(sessions[0], sessions[1]);
+  const shorter = JSON.parse(await renew("--ttl", "180", "--relay", relay + "/"));
+  assert.equal(shorter.relay, relay);
+  assert.equal(Date.parse(shorter.exp) - Date.parse(shorter.iat), 180_000);
+  assert.equal(sessions.length, 3);
+  assert.deepEqual(await sign("revoke-agent", result.enrolment_id), { revoked: result.enrolment_id });
+  assert.equal(revoked, true);
+  await assert.rejects(renew("--force"), /revoked/i);
+  const stopped = JSON.parse(await cli("agent-lease", "show", "--as", agent, "--json"));
+  assert.equal(stopped.current, false);
+  assert.match(stopped.stopped, /revoked/i);
 });
 
 test("H2 AC6 the daemon hook renews a stored lease at 2/3 of its lifetime, once a minute at most, and never a stopped one", async (t) => {

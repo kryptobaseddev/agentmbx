@@ -439,6 +439,7 @@ async function run(argv: string[]) {
   }
   if (cmd === "claude") return launchClaude(rest); // every argument belongs to Claude Code: parse nothing here
   const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
+    ...(cmd === "owner" ? { agent: { type: "string" as const } } : {}),
     help: { type: "boolean", short: "h" }, force: { type: "boolean" },
     as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
     "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
@@ -1074,11 +1075,17 @@ async function run(argv: string[]) {
       if (pos[0] === "show") return show(storedLease(node.home, name));
       if (pos[0] !== "renew") die("usage: agentmbx agent-lease renew|show --as <name> [--relay <url>] [--enrolment <id>] [--ttl <seconds>]");
       const prev = storedLease(node.home, name);
-      const relay = str("relay") ?? prev?.relay ?? relayFor(node) ?? die("agent-lease renew needs --relay <project base url>");
-      if (!o.force && prev && !renewDue(prev) && !prev.stopped && !str("enrolment")) return show(prev);
+      let relay = str("relay") ?? prev?.relay ?? relayFor(node) ?? die("agent-lease renew needs --relay <project base url>");
       const ttl = str("ttl") === undefined ? undefined : Number(str("ttl"));
       if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 60 || ttl > 3600)) die("--ttl must be 60-3600 seconds");
-      const s = await renewLease(node.home, name, { relay, enrolmentId: str("enrolment"), ttlS: ttl, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
+      const enrolmentId = str("enrolment");
+      if (prev && !enrolmentId) {
+        // A cached enrolment belongs to its relay, even on an explicit or due renewal.
+        if (relay.replace(/\/+$/, "") !== prev.relay.replace(/\/+$/, "")) die("changing relay requires --enrolment <id>");
+        if (!o.force && ttl === undefined && !renewDue(prev) && !prev.stopped) return show(prev);
+        relay = prev.relay; // Preserve the exact URL used for the stored relay pin.
+      }
+      const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS: ttl, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
       node.store.audit("relay_lease.renewed", { agent: name, enrolment_id: s.lease.enrolment_id, exp: s.lease.exp });
       return show(s);
     }
@@ -1834,7 +1841,9 @@ async function owner(node: MbxNode, pos: string[], str: (k: string) => string | 
   if (sub === "enrol-agent" || sub === "revoke-agent") {
     // H2: owner-signed agent enrolment / revocation at a relay (Touch ID or passphrase via ownerSignCanonical)
     const relay = str("relay") ?? die(`owner ${sub} needs --relay <project base url, e.g. https://relay.example/p/vida>`);
-    const project = (str("project") ?? relayProjectOf(relay)) || die("--project <id> is required when the relay URL has no /p/<project>");
+    const projects = o.project as string[] | undefined;
+    if (projects && projects.length !== 1) die("expected a single --project <id>");
+    const project = (projects?.[0] ?? relayProjectOf(relay)) || die("--project <id> is required when the relay URL has no /p/<project>");
     if (relayProjectOf(relay) && relayProjectOf(relay) !== project) die(`--project ${project} does not match the relay URL (/p/${relayProjectOf(relay)})`);
     const info = ownerInfo(node.home) ?? die("no owner key on this machine: run 'agentmbx owner init'");
     if (sub === "revoke-agent") {
