@@ -15,6 +15,7 @@ import { makeLead, storeLead } from "../src/lead-record.ts";
 import { projectBacklog } from "../src/project-backlog.ts";
 import { surfacedKey } from "../src/stranded.ts";
 import { noteProject } from "../src/registry.ts";
+import { LIVE_DELIVERY_SQL } from "../src/store.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -133,6 +134,30 @@ test("T982: CLI and MCP return the same read-only counts and refuse other projec
     assert.notEqual(cli("--office").status, 0);
     assert.deepEqual(state(), before);
   } finally { await client.close(); }
+});
+
+test("T985: foreign project deliveries never reach the per-delivery metadata checks", t => {
+  const { a, b, n, send } = fixture(t);
+  const local = send(["reader"], a);
+  const foreign = n.send({ from: "sender", to: ["shared"], kind: "message", project: b,
+    subject: "unrelated", body: "x" }).envelope;
+  // Keep CI deterministic. Count actual SQL evaluations, independent of host speed.
+  n.store.tx(() => {
+    for (let i = 1; i < 20_000; i++) {
+      const id = "01MAF" + String(i).padStart(21, "0");
+      assert.ok(n.store.insertMessage({ ...foreign, id, thread: id }, "local", "local", null));
+      n.store.addDelivery(id, "shared");
+    }
+  });
+  const db = n.store.db, prepare = db.prepare.bind(db);
+  const checked: string[] = [];
+  db.function("record_probe", id => { checked.push(String(id)); return 1; });
+  t.mock.method(db, "prepare", (sql: string) => prepare(sql.replace(LIVE_DELIVERY_SQL,
+    `(record_probe(d.msg_id) AND ${LIVE_DELIVERY_SQL})`)));
+  assert.deepEqual(projectBacklog(n, "reader", a),
+    { project: a, deliveries: 1, messages: 1, urgent: 0, unknownScope: 0, digestCovered: null });
+  assert.equal(checked.length, 1);
+  assert.equal(checked[0], local);
 });
 
 test("T983: reopening repairs the pending index and the actual aggregate seeks by state", t => {
