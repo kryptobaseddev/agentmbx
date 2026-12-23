@@ -13,6 +13,8 @@ import { canonical, signData } from "../src/crypto.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { projectBacklog } from "../src/project-backlog.ts";
+import { mailboxLiveness } from "../src/receipts.ts";
+import { strandedMail } from "../src/doctor.ts";
 import { surfacedKey } from "../src/stranded.ts";
 import { noteProject } from "../src/registry.ts";
 import { LIVE_DELIVERY_SQL } from "../src/store.ts";
@@ -90,7 +92,8 @@ test("T982: only a held lead sees pending digest coverage, never the office mess
   const head = () => leases.withHeldRead("cli-user", holder.token, () => projectBacklog(n, "cli-user", a));
   assert.equal(projectBacklog(n, "cli-user", a).digestCovered, null);
   assert.equal(projectBacklog(n, "reader", a).digestCovered, null);
-  assert.deepEqual(head(), { project: a, deliveries: 1, messages: 1, urgent: 0, unknownScope: 0, digestCovered: 1 });
+  assert.deepEqual(head(), { project: a, deliveries: 1, messages: 1, urgent: 0, unknownScope: 0, digestCovered: 1,
+    lead: { officeUnread: 1, forwardedUnread: 0, stranded: 1, strandedUrgent: 0, unknownHolder: 0 } });
   send(["reader"], a);
   assert.equal(head().digestCovered, 1);
   const slot = n.store.db.prepare("SELECT slot FROM project_mailboxes WHERE key=?").get("alpha-id")!.slot as string;
@@ -100,6 +103,57 @@ test("T982: only a held lead sees pending digest coverage, never the office mess
   assert.equal(head().digestCovered, 0);
   send(["reader", "alpha-app"], a);
   assert.equal(projectBacklog(n, "shared", a).deliveries, 2, "office recipients are private even when also addressed to a member");
+});
+
+test("T987: office unread, offline deliveries, ambiguous scope and uncertain holders stay separate", t => {
+  const { a, b, n, send } = fixture(t);
+  const holder = bindWakeLease(n, { agent: "cli-user", cli: "claude", session_id: "office", pid: process.pid, cwd: a });
+  const owner = unlockOwnerKey(n.home, "test-only-passphrase");
+  const record = makeLead({ project: a, agent: "cli-user", host: n.host, ownerPub: owner.publicKey });
+  storeLead(n, record, signData(owner.privateKey, canonical(record)));
+  const leases = new IdentityLeases(n.store);
+  const count = () => leases.withHeldRead("cli-user", holder.token, () => projectBacklog(n, "cli-user", a));
+  const slot = n.store.db.prepare("SELECT slot FROM project_mailboxes WHERE key=?").get("alpha-id")!.slot as string;
+  n.store.setDelivery(send(["alpha-app"], a), slot, "read");
+  send(["alpha-app"], a);
+  n.store.addDelivery(send(["reader"], a), slot, "delivered", { source: "forwarded" });
+  n.setDelivery(n.send({ from: "sender", to: ["reader"], project: a, kind: "alert", subject: "urgent", body: "x" }).envelope.id, "reader", "read");
+  send(["reader"], b);
+  send(["shared"]);
+  send(["shared"], a);
+  n.store.set("identity-conflict:shared", "test");
+  n.ack(send(["reader"], a), "reader");
+  send(["cli-user"], a);
+  assert.equal(projectBacklog(n, "cli-user", a).lead, undefined, "identity without a held scope");
+  const answer = count();
+  assert.equal(answer.unknownScope, 1);
+  assert.equal(answer.deliveries, 4);
+  assert.deepEqual(answer.lead, { officeUnread: 1, forwardedUnread: 1, stranded: 2, strandedUrgent: 1, unknownHolder: 1 });
+  bindWakeLease(n, { agent: "reader", cli: "codex", session_id: "new-reader", pid: process.pid, cwd: a });
+  assert.deepEqual(count().lead, { officeUnread: 1, forwardedUnread: 1, stranded: 0, strandedUrgent: 0, unknownHolder: 1 });
+  const beat = n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=? WHERE name='reader'");
+  beat.run(Date.now() - 240_000);
+  assert.equal(mailboxLiveness(n, "reader").state, "offline", "three missed polls but still a live process");
+  const checks = strandedMail(n);
+  assert.equal(checks.find(c => c.subject === "reader")?.id, "stranded-mail");
+  assert.equal(checks.find(c => c.subject === "shared")?.id, "mail-holder-unknown");
+  assert.equal(count().lead!.stranded, 2);
+  beat.run(Date.now() + 60_000);
+  assert.equal(strandedMail(n).find(c => c.subject === "reader")?.id, "mail-holder-unknown");
+  assert.equal(count().lead!.unknownHolder, 3, "clock reversal must not imply delivery");
+  beat.run(Date.now());
+  assert.equal(count().lead!.stranded, 0);
+  const group = send(["reader"], a);
+  n.store.tx(() => {
+    for (let i = 0; i < 260; i++) n.store.addDelivery(group, "offline-" + i, "delivered");
+  });
+  const large = count();
+  assert.equal(large.deliveries, 265);
+  assert.equal(large.lead!.stranded + large.lead!.unknownHolder, 264);
+  assert.ok(large.lead!.unknownHolder >= 9, "unexamined holders are explicitly unknown");
+  n.store.db.prepare("UPDATE project_mailboxes SET home_host='remote' WHERE slot=?").run(slot);
+  assert.equal(count().lead, undefined, "a local lead cannot read a remote office");
+  assert.equal(count().digestCovered, null);
 });
 
 test("T982: CLI and MCP return the same read-only counts and refuse other projects", async t => {
@@ -123,6 +177,7 @@ test("T982: CLI and MCP return the same read-only counts and refuse other projec
     assert.equal(ok.structuredContent!.deliveries, 2);
     assert.equal(ok.structuredContent!.messages, 1);
     assert.equal(ok.structuredContent!.digestCovered, null);
+    assert.equal(ok.structuredContent!.lead, undefined);
     assert(!JSON.stringify(ok).includes(msg));
     assert.doesNotMatch(JSON.stringify(ok), /private-test-subject|secret|sender@alpha/);
     assert.equal((await call(b)).isError, true);
@@ -133,6 +188,25 @@ test("T982: CLI and MCP return the same read-only counts and refuse other projec
     assert.notEqual(cli("--limit", "1").status, 0);
     assert.notEqual(cli("--office").status, 0);
     assert.deepEqual(state(), before);
+    const owner = unlockOwnerKey(n.home, "test-only-passphrase");
+    const appoint = (agent: string) => {
+      const record = makeLead({ project: a, agent, host: n.host, ownerPub: owner.publicKey });
+      storeLead(n, record, signData(owner.privateKey, canonical(record)));
+    };
+    appoint("cli-user");
+    send(["alpha-app"], a);
+    const prior = state();
+    const lead = JSON.parse(cli().stdout);
+    assert.deepEqual(lead.lead, { officeUnread: 1, forwardedUnread: 0, stranded: 2, strandedUrgent: 0, unknownHolder: 0 });
+    assert.deepEqual((await call(a)).structuredContent, ok.structuredContent);
+    assert.deepEqual(state(), prior);
+    appoint("mcp-user");
+    const after = state();
+    assert.equal(JSON.parse(cli().stdout).lead, undefined, "former lead still holds its own lease");
+    const replacement = await call(a);
+    assert.deepEqual(replacement.structuredContent, lead);
+    assert.doesNotMatch(JSON.stringify(replacement), /private-test-subject|reader|shared|sender@alpha/);
+    assert.deepEqual(state(), after);
   } finally { await client.close(); }
 });
 

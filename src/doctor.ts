@@ -341,11 +341,13 @@ export function strandedMail(node: MbxNode): Check[] {
   const rows = node.store.db.prepare(`SELECT d.agent name, COUNT(*) unread FROM deliveries d WHERE d.state <> 'acked' AND NOT ${ARCHIVED_DELIVERY_SQL} GROUP BY d.agent HAVING unread > 0`)
     .all() as { name: string; unread: number }[];
   const stranded = rows.filter((r) => r.name !== "owner").map((r) => ({ ...r, liveness: mailboxLiveness(node, r.name) }))
-    .filter((r) => !r.liveness.live)
-    .map((r) => ({ name: r.name, unread: r.unread, detail: r.liveness.detail }))
+    .filter((r) => ["offline", "conflict", "unknown"].includes(r.liveness.state))
+    .map((r) => ({ name: r.name, unread: r.unread, detail: r.liveness.detail, uncertain: r.liveness.state !== "offline" }))
     .sort((a, b) => b.unread - a.unread || a.name.localeCompare(b.name));
   const days = returnDays(node);
   const out: Check[] = stranded.slice(0, STRANDED_MAX).map((s) => { const p = phantoms.get(s.name);
+    if (s.uncertain) return { id: "mail-holder-unknown", subject: s.name, level: "warn" as Level,
+      label: `${s.name}: holder unverified for ${s.unread} unacked message(s) — ${s.detail}` };
     const esc = escalatedCount(node, s.name);
     const escLabel = esc ? `; ${esc} urgent message(s) (alert/needs-reply) escalated to the owner with a desktop notice` : "";
     // T493: a project mailbox waits for its lead, not for a session to claim it.
@@ -359,7 +361,12 @@ export function strandedMail(node: MbxNode): Check[] {
     label: `${s.name}: ${s.unread} unread message(s) stranded — ${s.detail}${escLabel}`,
     fix: `the owning agent resumes it with mbx_identity {"action":"claim","name":"${s.name}"}, or the owner forwards the mail: agentmbx identity forward ${s.name} <to>`
       + (days && !node.establishedLocalName(s.name) ? `; ${s.name} is not an agent here, so new mail to it goes back to its sender after ${days} days` : "") }; });
-  if (stranded.length > STRANDED_MAX) out.push({ id: "stranded-mail-more", level: "warn" as Level, label: `… ${stranded.length - STRANDED_MAX} more mailbox(es) with stranded unread mail` });
+  if (stranded.length > STRANDED_MAX) {
+    const rest = stranded.slice(STRANDED_MAX);
+    const uncertain = rest.filter(s => s.uncertain).length;
+    out.push({ id: "stranded-mail-more", level: "warn" as Level,
+      label: `… ${rest.length - uncertain} more mailbox(es) with stranded unread mail` + (uncertain ? `, ${uncertain} with unverified holders` : "") });
+  }
   return out;
 }
 

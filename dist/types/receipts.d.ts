@@ -1,4 +1,5 @@
 import { type ProcessEvidence } from "./identity-leases.ts";
+import { type LivenessState } from "./liveness.ts";
 import { type MbxNode, type RouteTarget } from "./node.ts";
 import { type MessageRow, type Store } from "./store.ts";
 export type RecipientState = "live-wake" | "live-next-prompt" | "offline" | "queued-no-holder" | "forwarded" | "remote";
@@ -21,6 +22,9 @@ export interface MailboxLiveness {
     /** A proven wake path exists for that binding (T688 shared service, or a registered T659 poller). */
     wakeable?: boolean;
 }
+/** Delivery liveness for a bounded set of member mailboxes (never project slots).
+ * Keep the receipt polling deadline even when the process and lease are still live. */
+export declare function memberMailboxStates(node: MbxNode, names: readonly string[], now: number): Map<string, LivenessState>;
 /** Is a session holding `name` right now — or still there with its lease released? One answer from liveness.ts
  *  (T699), so a receipt cannot call a wakeable session "offline" while the agent list calls it "live". */
 export declare function mailboxLiveness(node: MbxNode, name: string, now?: number, o?: {
