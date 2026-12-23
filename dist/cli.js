@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData } from "./crypto.js";
-import { buildGrant, CAPS, grantPayload, NAME_RE, taskRefSuffix } from "./envelope.js";
+import { buildGrant, CAPS, grantPayload, NAME_RE } from "./envelope.js";
 import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";

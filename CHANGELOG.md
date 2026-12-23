@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.107
 
 - **Project counts skip unrelated delivery checks (T985).** The backlog still visits pending mail across the host. It now checks project scope first, so pending mail from another project avoids extra lookups for copies, archives, office recipients and replies.
 
