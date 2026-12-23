@@ -13,6 +13,8 @@ import { canonical, signData } from "../src/crypto.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { projectBacklog } from "../src/project-backlog.ts";
+import { mailboxLiveness } from "../src/receipts.ts";
+import { strandedMail } from "../src/doctor.ts";
 import { surfacedKey } from "../src/stranded.ts";
 import { noteProject } from "../src/registry.ts";
 import { LIVE_DELIVERY_SQL } from "../src/store.ts";
@@ -129,6 +131,18 @@ test("T987: office unread, offline deliveries, ambiguous scope and uncertain hol
   assert.deepEqual(answer.lead, { officeUnread: 1, forwardedUnread: 1, stranded: 2, strandedUrgent: 1, unknownHolder: 1 });
   bindWakeLease(n, { agent: "reader", cli: "codex", session_id: "new-reader", pid: process.pid, cwd: a });
   assert.deepEqual(count().lead, { officeUnread: 1, forwardedUnread: 1, stranded: 0, strandedUrgent: 0, unknownHolder: 1 });
+  const beat = n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=? WHERE name='reader'");
+  beat.run(Date.now() - 240_000);
+  assert.equal(mailboxLiveness(n, "reader").state, "offline", "three missed polls but still a live process");
+  const checks = strandedMail(n);
+  assert.equal(checks.find(c => c.subject === "reader")?.id, "stranded-mail");
+  assert.equal(checks.find(c => c.subject === "shared")?.id, "mail-holder-unknown");
+  assert.equal(count().lead!.stranded, 2);
+  beat.run(Date.now() + 60_000);
+  assert.equal(strandedMail(n).find(c => c.subject === "reader")?.id, "mail-holder-unknown");
+  assert.equal(count().lead!.unknownHolder, 3, "clock reversal must not imply delivery");
+  beat.run(Date.now());
+  assert.equal(count().lead!.stranded, 0);
   const group = send(["reader"], a);
   n.store.tx(() => {
     for (let i = 0; i < 260; i++) n.store.addDelivery(group, "offline-" + i, "delivered");
@@ -137,6 +151,9 @@ test("T987: office unread, offline deliveries, ambiguous scope and uncertain hol
   assert.equal(large.deliveries, 265);
   assert.equal(large.lead!.stranded + large.lead!.unknownHolder, 264);
   assert.ok(large.lead!.unknownHolder >= 9, "unexamined holders are explicitly unknown");
+  n.store.db.prepare("UPDATE project_mailboxes SET home_host='remote' WHERE slot=?").run(slot);
+  assert.equal(count().lead, undefined, "a local lead cannot read a remote office");
+  assert.equal(count().digestCovered, null);
 });
 
 test("T982: CLI and MCP return the same read-only counts and refuse other projects", async t => {

@@ -2,11 +2,11 @@
 import { hasHeldScope } from "./identity-leases.ts";
 import { officeBacklog } from "./lead-escalation.ts";
 import { isLead } from "./lead-record.ts";
-import { agentLivenessBatch } from "./liveness.ts";
 import type { MbxNode } from "./node.ts";
 import { resolveProject } from "./project-key.ts";
 import { projectMailboxByKey } from "./project-mailbox.ts";
 import { SLOT_GLOB } from "./project-slot.ts";
+import { memberMailboxStates } from "./receipts.ts";
 import { LIVE_DELIVERY_SQL, REPLY_EXPIRED_SQL, REPLY_RESOLVED_SQL } from "./store.ts";
 import { surfacedKey } from "./stranded.ts";
 
@@ -80,12 +80,12 @@ export function projectBacklog(node: MbxNode, caller: string, project: string, n
   const result: ProjectBacklog = { project, deliveries, messages, urgent, unknownScope, digestCovered };
   if (office) {
     const { unread, copies } = officeBacklog(node, office);
-    const holders = agentLivenessBatch(node, members.map(m => m.agent), { now });
+    const holders = memberMailboxStates(node, members.map(m => m.agent), now);
     // Keep conflicts, unconfirmed processes and overflow unknown. An idle binding
     // can resume on its next turn and must not count as offline.
     let stranded = 0, strandedUrgent = 0, unknownHolder = deliveries;
     for (const m of members) {
-      const state = holders.get(m.agent)?.state;
+      const state = holders.get(m.agent);
       if (state === "offline") {
         stranded += m.deliveries;
         strandedUrgent += m.urgent;

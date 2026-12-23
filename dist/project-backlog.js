@@ -2,10 +2,10 @@
 import { hasHeldScope } from "./identity-leases.js";
 import { officeBacklog } from "./lead-escalation.js";
 import { isLead } from "./lead-record.js";
-import { agentLivenessBatch } from "./liveness.js";
 import { resolveProject } from "./project-key.js";
 import { projectMailboxByKey } from "./project-mailbox.js";
 import { SLOT_GLOB } from "./project-slot.js";
+import { memberMailboxStates } from "./receipts.js";
 import { LIVE_DELIVERY_SQL, REPLY_EXPIRED_SQL, REPLY_RESOLVED_SQL } from "./store.js";
 import { surfacedKey } from "./stranded.js";
 // Bound session and process lookups even on a host with thousands of retired identities.
@@ -64,12 +64,12 @@ export function projectBacklog(node, caller, project, now = Date.now()) {
     const result = { project, deliveries, messages, urgent, unknownScope, digestCovered };
     if (office) {
         const { unread, copies } = officeBacklog(node, office);
-        const holders = agentLivenessBatch(node, members.map(m => m.agent), { now });
+        const holders = memberMailboxStates(node, members.map(m => m.agent), now);
         // Keep conflicts, unconfirmed processes and overflow unknown. An idle binding
         // can resume on its next turn and must not count as offline.
         let stranded = 0, strandedUrgent = 0, unknownHolder = deliveries;
         for (const m of members) {
-            const state = holders.get(m.agent)?.state;
+            const state = holders.get(m.agent);
             if (state === "offline") {
                 stranded += m.deliveries;
                 strandedUrgent += m.urgent;

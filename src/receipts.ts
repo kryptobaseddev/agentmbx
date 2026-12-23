@@ -2,7 +2,7 @@
 // "stored in a mailbox" for "an agent will see it". Liveness is one answer from liveness.ts (T699): the lease, the
 // session binding and the serve kind together. Native push eligibility uses the dispatcher's exact lease/binding guard.
 import { identityLeaseStatus, inspectLeaseProcess, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
-import { agentLiveness } from "./liveness.ts";
+import { agentLiveness, agentLivenessBatch, type LivenessState } from "./liveness.ts";
 import type { Envelope } from "./envelope.ts";
 import { GROK_NO_PUSH, type MbxNode, type RouteTarget } from "./node.ts";
 import { type MessageRow, type Store } from "./store.ts";
@@ -39,6 +39,31 @@ export interface MailboxLiveness {
 /** A holder renews its lease every minute; three missed beats mean its session is suspended or gone. Receipts are
  *  stricter than the 30-minute lease idle TTL: mail nobody is polling should read as undelivered sooner (T204). */
 const STALE_HEARTBEAT_MS = 3 * 60_000;
+type HolderBeat = Pick<IdentityLease, "heartbeat_at" | "released_at">;
+const missedPolls = (row: HolderBeat, now: number) =>
+  row.released_at === null && now - row.heartbeat_at >= STALE_HEARTBEAT_MS;
+
+// A process can hold its lease but no longer be polling. Use the same delivery
+// state for individual receipts, doctor and the lead's batched read.
+function deliveryState(state: LivenessState, row: HolderBeat | undefined, now: number): LivenessState {
+  if (state === "conflict") return state;
+  if (!row || missedPolls(row, now)) return "offline";
+  if (row.released_at === null && row.heartbeat_at > now) return "unknown";
+  return state;
+}
+
+/** Delivery liveness for a bounded set of member mailboxes (never project slots).
+ * Keep the receipt polling deadline even when the process and lease are still live. */
+export function memberMailboxStates(node: MbxNode, names: readonly string[], now: number): Map<string, LivenessState> {
+  const states = new Map<string, LivenessState>();
+  if (!names.length) return states;
+  const live = agentLivenessBatch(node, names, { now });
+  const rows = node.store.db.prepare(`SELECT name,heartbeat_at,released_at FROM identity_leases
+    WHERE name IN (${names.map(() => "?").join(",")})`).all(...names) as (HolderBeat & { name: string })[];
+  const beats = new Map(rows.map(row => [row.name, row]));
+  for (const [name, holder] of live) states.set(name, deliveryState(holder.state, beats.get(name), now));
+  return states;
+}
 
 /** Is a session holding `name` right now — or still there with its lease released? One answer from liveness.ts
  *  (T699), so a receipt cannot call a wakeable session "offline" while the agent list calls it "live". */
@@ -57,11 +82,14 @@ export function mailboxLiveness(node: MbxNode, name: string, now = Date.now(), o
   }
   const l = agentLiveness(node, name, { now, ...(o.inspect ? { inspect: o.inspect } : {}) });
   const row = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name) as unknown as IdentityLease | undefined;
-  if (l.state === "conflict") return { live: false, state: "conflict", reason: l.reason, detail: l.reason };
+  const state = deliveryState(l.state, row, now);
+  if (state === "conflict") return { live: false, state, reason: l.reason, detail: l.reason };
   if (!row) return { live: false, state: "offline", reason: l.reason, detail: "no session has ever held this mailbox; it is read when an agent claims it" };
   const holder = `${row.cli} session ${row.session_id.slice(0, 12)}`;
-  const silent = row.released_at === null && now - row.heartbeat_at >= STALE_HEARTBEAT_MS;
-  if (l.state === "offline" || silent) {
+  if (state === "unknown" && row.heartbeat_at > now)
+    return { live: true, state, reason: "heartbeat ahead of this clock", detail: `heartbeat of ${holder} is ahead of this clock; polling is unverified` };
+  if (state === "offline") {
+    const silent = missedPolls(row, now);
     const status = row.released_at === null ? identityLeaseStatus(row, now, inspectLeaseProcess(row.holder_pid)) : null;
     const why = row.release_reason ?? (silent ? `no heartbeat for ${Math.round((now - row.heartbeat_at) / 60_000)} min` : status?.reason ?? "released");
     return { live: false, state: "offline", reason: l.reason,
@@ -75,7 +103,7 @@ export function mailboxLiveness(node: MbxNode, name: string, now = Date.now(), o
     : l.state === "unknown" ? `held by ${holder} (process unconfirmed, heartbeat ${Math.round((now - row.heartbeat_at) / 1000)} s ago)${note}`
     : `held by ${holder}${note}`;
   return {
-    live: true, state: l.state, reason: l.reason, detail,
+    live: true, state, reason: l.reason, detail,
     ...(l.idleKind === "released" ? { released: true } : {}),
     ...(l.wakeable !== undefined ? { wakeable: l.wakeable } : {}),
   };
