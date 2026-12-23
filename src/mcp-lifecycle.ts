@@ -134,10 +134,12 @@ function readGeneration(home: string, originalPid: number): Client | null {
   } catch { return null; }
 }
 
-/** The original proxy follows the newest generation, including its birth rather than PID alone. */
-export function recordMcpGeneration(home: string, originalPid: number, next: Client): void {
+/** The original proxy follows the newest generation, including its birth rather than PID alone. With `over`, the write happens only
+ *  while the record is absent or names one of those pids (T1000: a late write never replaces a newer generation's record). */
+export function recordMcpGeneration(home: string, originalPid: number, next: Client, over?: number[]): void {
   const path = generationPath(home, pid.parse(originalPid));
   try {
+    if (over) { const current = readGeneration(home, originalPid); if (current && !over.includes(current.pid)) return; }
     mkdirSync(join(home, "mcp-generation"), { recursive: true, mode: 0o700 });
     writeFileSync(`${path}.tmp`, JSON.stringify(clientSchema.parse(next)), { mode: 0o600 });
     renameSync(`${path}.tmp`, path);

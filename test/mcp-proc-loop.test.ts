@@ -58,6 +58,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     // The server's own loop: the longest gap between 2 ms ticks while an injected read waits, so a slow ping is attributed to this
     // loop (a stall here) or to the client process and host (no stall here).
     // A CPU profile of each read's window names what held the longest gap (its busiest stack, or GC), so a failure names its cause.
+    // It samples at V8's default 1 ms: a finer interval costs the loop enough on a slow runner to distort the window it measures.
     let tick = performance.now(), gap = 0, gc = 0, active = 0, started = Promise.resolve();
     const session = new Session();
     const post = (m, p = {}) => new Promise((res, rej) => session.post(m, p, (e, v) => (e ? rej(e) : res(v))));
@@ -65,18 +66,18 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       setInterval(() => { const now = performance.now(); gap = Math.max(gap, now - tick); tick = now; }, 2).unref();
       new PerformanceObserver((list) => { for (const e of list.getEntries()) gc = Math.max(gc, e.duration); }).observe({ entryTypes: ["gc"] });
       session.connect();
-      await post("Profiler.enable"); await post("Profiler.setSamplingInterval", { interval: 250 });
+      await post("Profiler.enable"); await post("Profiler.setSamplingInterval", { interval: 1000 });
     }
     const held = (profile) => {
       const byId = new Map(profile.nodes.map((n) => [n.id, n])), parent = new Map();
       for (const n of profile.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
-      let t = profile.startTime, run = [], best = [];
+      let run = [], runMs = 0, best = [], bestMs = 0;
       profile.samples.forEach((id, i) => {
-        t += profile.timeDeltas[i];
         const name = byId.get(id).callFrame.functionName;
-        if (name === "(idle)" || name === "(program)") { if (run.length > best.length) best = run; run = []; } else run.push(id);
+        if (name === "(idle)" || name === "(program)") { if (runMs > bestMs) { best = run; bestMs = runMs; } run = []; runMs = 0; }
+        else { run.push(id); runMs += (profile.timeDeltas[i + 1] ?? 0) / 1000; }
       });
-      if (run.length > best.length) best = run;
+      if (runMs > bestMs) { best = run; bestMs = runMs; }
       const counts = new Map();
       for (const id of best) {
         const frames = [];
@@ -88,7 +89,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
         counts.set(k, (counts.get(k) ?? 0) + 1);
       }
       const top = [...counts].sort((a, b) => b[1] - a[1])[0];
-      return top ? "busiest run about " + (best.length / 4).toFixed(1) + " ms, mostly " + top[0] : "no busy run";
+      return top ? "busiest run about " + bestMs.toFixed(1) + " ms, mostly " + top[0] : "no busy run";
     };
     procSeams.psAsync = async (args, o) => {
       // The profiler starts before the marker, so its own start-up is not inside the measured window.
@@ -98,8 +99,9 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       writeFileSync(${JSON.stringify(marker)}, "1");
       await new Promise((r) => setTimeout(r, 350));
       if (first) {
-        const { profile } = await post("Profiler.stop");
-        appendFileSync(${JSON.stringify(lags)}, gap.toFixed(2) + "\\t" + gc.toFixed(2) + "\\t" + (gap > 10 ? held(profile) : "") + "\\n");
+        // The window's gap is taken before Profiler.stop: serializing the profile blocks the loop itself (33 ms on macos-15 CI).
+        const windowGap = gap, windowGc = gc, { profile } = await post("Profiler.stop");
+        appendFileSync(${JSON.stringify(lags)}, windowGap.toFixed(2) + "\\t" + windowGc.toFixed(2) + "\\t" + (windowGap > 10 ? held(profile) : "") + "\\n");
       }
       if (isMainThread) active--;
       return psAsync(args, o);
@@ -115,7 +117,10 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     ["mbx_thread", { id: incoming.id }], ["mbx_project", {}], ["mbx_project", { view: "office" }], ["mbx_project", { view: "context" }],
   ];
   const pings: string[] = [];
-  let seen = 0;
+  let seen = 0, clientTick = performance.now(), clientGap = 0;
+  // An independent sentinel: this test process's own loop gap over each ping. A host stall shows on both sides; a server stall only there.
+  const sentinel = setInterval(() => { const now = performance.now(); clientGap = Math.max(clientGap, now - clientTick); clientTick = now; }, 2);
+  t.after(() => clearInterval(sentinel));
   try {
     for (const [name, args] of calls) {
       if (existsSync(marker)) unlinkSync(marker);
@@ -123,15 +128,16 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       const answer = client.callTool({ name, arguments: args }).finally(() => { finished = true; });
       const until = Date.now() + 8000;
       while (!finished && !existsSync(marker) && Date.now() < until) await delay(2);
+      clientTick = performance.now(); clientGap = 0;
       const start = performance.now();
       await client.ping();
-      const elapsed = performance.now() - start, during = !finished;
+      const elapsed = performance.now() - start, during = !finished, clientLoop = Math.max(clientGap, performance.now() - clientTick);
       const result = await answer;
       assert.notEqual(result.isError, true, `${name} ${JSON.stringify(args)}: ${text(result)}`);
       const lines = existsSync(lags) ? readFileSync(lags, "utf8").trim().split("\n").map((l) => l.split("\t")) : [];
       const window = lines.slice(seen).sort((a, b) => Number(b[0]) - Number(a[0]))[0] ?? ["0", "0", ""];
       seen = lines.length;
-      const server = `server loop gap ${window[0]} ms, longest GC ${window[1]} ms${window[2] ? `, ${window[2]}` : ""}`;
+      const server = `server loop gap ${window[0]} ms, longest GC ${window[1]} ms${window[2] ? `, ${window[2]}` : ""}; client loop gap ${clientLoop.toFixed(2)} ms`;
       pings.push(`${name}${args.view ? `:${args.view}` : ""} ${elapsed.toFixed(2)} ms (${server})`);
       assert.ok(during && elapsed < 20, `${name}: the ping must finish during the 350 ms read in under 20 ms (${elapsed.toFixed(2)} ms, during=${during}; ${server})`);
     }

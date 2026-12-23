@@ -40,8 +40,9 @@ export declare const _resetConnectionConfirmationsForTests: () => void;
  * claims its own address-qualified key, and unreadable addresses keep serving (unknown) rather than exit.
  */
 export declare function claimMcpConnection(home: string): ConnectionClaim;
-/** The original proxy follows the newest generation, including its birth rather than PID alone. */
-export declare function recordMcpGeneration(home: string, originalPid: number, next: Client): void;
+/** The original proxy follows the newest generation, including its birth rather than PID alone. With `over`, the write happens only
+ *  while the record is absent or names one of those pids (T1000: a late write never replaces a newer generation's record). */
+export declare function recordMcpGeneration(home: string, originalPid: number, next: Client, over?: number[]): void;
 /** No process inspection or filesystem work until the first poll; initialize stays independent of mailbox readiness. */
 export declare function startMcpLifecycle(home: string): {
     home: string;

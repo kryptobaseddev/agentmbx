@@ -239,8 +239,9 @@ function handOverToFreshProcess(pauseStdin, parentAgent, providerPid, detached, 
         // T1000: record the new generation at once, birthless; it records its own birth on its first lifecycle poll. Reading the birth
         // here (a ps read, seconds on a slow runner) let the new generation hand over and record its own successor first, so this
         // late write pointed the original proxy at an exited process, and the proxy closed the transport.
+        // Only over this generation's own record (or the original's): a delayed spawn event never points the proxy back past a newer one.
         if (child.pid)
-            recordMcpGeneration(lifecycle.home, originalPid, { pid: child.pid, start: null });
+            recordMcpGeneration(lifecycle.home, originalPid, { pid: child.pid, start: null }, [process.pid, originalPid]);
         if (!process.env[REEXEC_ENV])
             lifecycle.retireToProxy();
         try {
