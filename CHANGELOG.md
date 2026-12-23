@@ -2,7 +2,10 @@
 
 ## 0.5.108
 
+- **Agent enrolment and lease renewal (T858).** `owner enrol-agent` accepts `--agent`. Enrolment and revocation honor `--project`. Switching relays requires an explicit enrolment. An explicit `--ttl` requests a fresh lease within the stored enrolment’s limit.
+
 - **Process-read tests no longer depend on runner speed (T1007).** Tests that check what a real process read returns now give it 10 s instead of the 1 s production timeout, so a runner stall can no longer turn a correct fail-closed unknown into a test failure. A 2 ms read still proves that a read out of time is unknown, never live. The kernel-reader tests also restore the real reader script after each test. Before, the next test started with a reader that never answered. The production timeout stays at 1 s.
+- **A leaked kernel-reader script now fails the batch test (T1009).** The T965 test checks that its kernel reader warm-up answered with the pid's row, so a reader script left by an earlier test fails it instead of passing 10 s slower.
 
 - **Keep project mail across cleanup and lead changes (T1010, T1011).** Identity pruning rechecks each preview under the write lock before forwarding unread mail or retiring a name. It preserves lead mailboxes, including a lead appointed after the preview. Repeating cleanup leaves handled mail and other projects alone.
 
