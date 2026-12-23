@@ -342,8 +342,8 @@ const HOLDER_OPS = new Set(["release", "progress", "block", "unblock", "decompos
  *  1. Admit: invalid metadata, an unparseable ts and (by default) unverified senders are ignored BEFORE dedupe, so an
  *     invalid or unverified copy never hides the genuine one; duplicates are keyed on (envelope id, signing host key).
  *  2. A sender reusing a seq with a different payload is a conflict and the later copy is ignored.
- *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Only these
- *     set the holder and advance the epoch (an older epoch is stale; two holders at one epoch are a conflict).
+ *  3. Pass 1, generations: the authority's applied claims and releases, in each authority sender's seq order. Claims set
+ *     the holder and epoch; an applied decompose may advance it once in pass 2. Older epochs are stale.
  *  4. Pass 2, everything else: per sender in seq order, senders interleaved by envelope ts. Holder-side events (progress,
  *     block, unblock, release, decompose, handoff, review_request, done) count only from the authority or the confirmed
  *     holder, under the current epoch, sent before the holder's lease lapsed. An older epoch is stale; a newer one is
@@ -522,7 +522,8 @@ export function reduceTaskEvents(task, observations, o = {}) {
             ignore(x, "stale epoch " + t.epoch + " < " + v.epoch);
             continue;
         }
-        if (t.epoch !== undefined && (v.epoch === null || t.epoch > v.epoch)) {
+        const epochAdvance = auth && t.op === "decompose" && v.epoch !== null && t.epoch === v.epoch + 1;
+        if (t.epoch !== undefined && (v.epoch === null || (t.epoch > v.epoch && !epochAdvance))) {
             v.conflicts.push(sender + " acted under epoch " + t.epoch + " ahead of the confirmed claim epoch " + v.epoch + " (" + x.id + ")");
             ignore(x, "epoch ahead of the confirmed claim (parked)");
             continue;
@@ -556,6 +557,8 @@ export function reduceTaskEvents(task, observations, o = {}) {
                 v.blocked = null;
                 break;
             case "decompose":
+                if (epochAdvance)
+                    v.epoch = t.epoch;
                 for (const c of t.child_ids ?? [])
                     if (!v.child_ids.includes(c))
                         v.child_ids.push(c);

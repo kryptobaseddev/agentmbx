@@ -273,6 +273,23 @@ test("reduce: fencing drops a previous holder's events after a take-over", () =>
   assert.ok(v.ignored.every((i) => /stale epoch 1 < 2|not from the holder/.test(i.reason)), JSON.stringify(v.ignored));
 });
 
+test("reduce: an applied decompose advances the epoch for the next holder operation", () => {
+  const worker = actor("worker-a@linux-box");
+  const events = [
+    obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 1, epoch: 1, holder: { agent: worker.address } }, 0),
+    obs(AUTH, { op: "decompose", stage: "applied", task: "T1", seq: 2, epoch: 2, child_ids: ["T5"] }, 1),
+    obs(worker, { op: "progress", stage: "applied", task: "T1", seq: 2, epoch: 2, state: "testing", pct: 75 }, 2),
+  ];
+  const v = reduceTaskEvents("T1", events, { isAuthority });
+  assert.equal(v.epoch, 2);
+  assert.equal(v.holder?.agent, worker.address);
+  assert.equal(v.pct, 75);
+  assert.equal(v.state, "testing");
+  assert.deepEqual(v.child_ids, ["T5"]);
+  assert.deepEqual(v.conflicts, []);
+  assert.deepEqual(v.ignored, []);
+});
+
 test("claim mode force: accepted, needs an epoch when applied, and a stale-epoch force is fenced like take-over", () => {
   const live = actor("worker-a@linux-box"), forcer = actor("worker-b@mac-mini");
   assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "intent", task: "T1", seq: 1, mode: "force", expires_at: "2026-12-13T20:00:00.000Z" }), null);
