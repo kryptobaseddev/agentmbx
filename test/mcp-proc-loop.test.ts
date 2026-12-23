@@ -47,7 +47,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
     import { rename, writeFile } from "node:fs/promises";
     import { Session } from "node:inspector";
     import { PerformanceObserver } from "node:perf_hooks";
-    import { isMainThread } from "node:worker_threads";
+    import { isMainThread, threadId } from "node:worker_threads";
     procSeams.platform = "darwin";
     loopSeams.fresh = true;
     loopSeams.guard = true;
@@ -96,11 +96,12 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
       // The profiler starts before the marker, so its own start-up is not inside the measured window.
       const first = isMainThread && active++ === 0;
       if (first) started = post("Profiler.start").then(() => { tick = performance.now(); gap = 0; gc = 0; });
+      try {
       if (isMainThread) await started;
       // The marker is written off the loop and appears only when complete (rename): a synchronous write here stalls the very loop
       // this window measures (writeFileSync held it about 22 ms on macos-15 CI), and the client could ping while it was still open.
-      // Concurrent reads each write their own temporary name, so no rename can lose its source to another read.
-      const tmp = ${JSON.stringify(marker)} + "." + process.pid + "." + (++marks);
+      // Concurrent reads (on any thread) each write their own temporary name, so no rename can lose its source to another read.
+      const tmp = ${JSON.stringify(marker)} + "." + process.pid + "." + threadId + "." + (++marks);
       await writeFile(tmp, "1"); await rename(tmp, ${JSON.stringify(marker)});
       await new Promise((r) => setTimeout(r, 350));
       if (first) {
@@ -108,7 +109,7 @@ test("T997: a cold process read never stalls an unrelated ping, and no handler r
         const windowGap = gap, windowGc = gc, { profile } = await post("Profiler.stop");
         appendFileSync(${JSON.stringify(lags)}, windowGap.toFixed(2) + "\\t" + windowGc.toFixed(2) + "\\t" + (windowGap > 10 ? held(profile) : "") + "\\n");
       }
-      if (isMainThread) active--;
+      } finally { if (isMainThread) active--; }
       return psAsync(args, o);
     };
     process.on("exit", () => { if (isMainThread && loopSeams.violations.length) appendFileSync(${JSON.stringify(violations)}, loopSeams.violations.join("\\n---\\n")); });
