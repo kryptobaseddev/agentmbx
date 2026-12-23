@@ -110,7 +110,9 @@ TaskMeta (src/task-coord.ts:49-87, strict: unknown keys refused, src/task-coord.
 - common: v "task/v1", op, stage ("intent" | "applied" | "refused"), task (T id), seq (sender counter per task), project?
   (relay slug), epoch? (claim generation; required on an applied claim), expires_at (intents only, required, at most 24h after the envelope ts), code? (refused only), holder? {agent name@host,
   session?} (applied/refused claim), lease_expires_at? (applied claim).
-- per op: claim mode? acquire|renew|take-over; progress state? active|testing|in_review|paused, pct? 0-100; block
+- per op: claim mode? acquire|renew|take-over|force (take-over overrides an expired lease, force a live one; both
+  are applied with the new epoch the authority issues and are fenced by the same epoch-monotonic rule; receivers before
+  T986 refuse force as "bad task.mode"); progress state? active|testing|in_review|paused, pct? 0-100; block
   blocked_by? T ids, needs? owner|agent|external; decompose children (intent count) / child_ids (applied); handoff to
   (name@host or role:); review_request pr, head sha, acs [ACn], reviewer?; verdict pr, head, ac, met|unmet, packet_sha256;
   done pr?, commit?. release and unblock carry nothing extra.

@@ -2,7 +2,8 @@ export const TASK_V1 = "task/v1";
 export const TASK_BODY_V1 = "task-body/v1";
 export const TASK_OPS = ["claim", "release", "progress", "block", "unblock", "decompose", "handoff", "review_request", "verdict", "done"];
 export const TASK_STAGES = ["intent", "applied", "refused"];
-export const CLAIM_MODES = ["acquire", "renew", "take-over"];
+/** take-over overrides an expired lease; force overrides a live one (owner-approved). Both carry the new epoch. */
+export const CLAIM_MODES = ["acquire", "renew", "take-over", "force"];
 export const PROGRESS_STATES = ["active", "testing", "in_review", "paused"];
 export const BLOCK_NEEDS = ["owner", "agent", "external"];
 export const VERDICTS = ["met", "unmet"];
