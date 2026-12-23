@@ -19,7 +19,9 @@ const countLiveMcpProcesses = (install: string) => {
   return lines.filter(l => l.includes(join(install, "bin/agentmbx.js")) && l.includes(" mcp")).length;
 };
 
-for (const forceLegacy of [false, true]) test(`after ${RELOADS} reloads ${forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`, async t => {
+// T1000: slowPs puts a ps on PATH that sleeps 0.8 s first (a slow runner, no host load). The spawning generation's birth read for its
+// successor then outlived that successor's own handover, and the late record pointed the proxy at an exited generation.
+for (const [forceLegacy, slowPs] of [[false, false], [true, false], [true, true]]) test(`after ${RELOADS} reloads ${slowPs ? "unsupported exec survives a slow ps in every generation" : forceLegacy ? "unsupported exec retains only proxy and server" : "exec leaves one MCP"}`, async t => {
   const execSupported = !forceLegacy && typeof process.execve === "function";
   const root = mkdtempSync(join(tmpdir(), "mbx-lifecycle-")), install = join(root, "install"), home = join(root, "mail");
   mkdirSync(install);
@@ -41,6 +43,11 @@ for (const forceLegacy of [false, true]) test(`after ${RELOADS} reloads ${forceL
   delete env.MBX_MCP_REEXEC_BUILD;
   delete env.MBX_MCP_DETACHED;
   delete env.MBX_MCP_PROVIDER_PID;
+  if (slowPs) {
+    mkdirSync(join(root, "slow-ps"));
+    writeFileSync(join(root, "slow-ps/ps"), "#!/bin/sh\nsleep 0.8\nexec /bin/ps \"$@\"\n", { mode: 0o755 });
+    env.PATH = `${join(root, "slow-ps")}:${env.PATH ?? ""}`;
+  }
   if (forceLegacy) {
     const preload = join(root, "unsupported-exec.mjs"); writeFileSync(preload, "process.execve = undefined;");
     env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --import=${preload}`;

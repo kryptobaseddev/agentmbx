@@ -225,7 +225,10 @@ export function startMcpLifecycle(home: string) {
       const first = generation.pid !== seenGeneration;
       seenGeneration = generation.pid;
       // A new birthless link gets one poll for cached negative process evidence to expire.
-      if ((generation.start !== null || !first) && processGone(generation.start, evidence.get(generation.pid) ?? unknown)) { shutdown(); return; }
+      // T1000: the evidence read can take seconds; a generation that handed over and exited meanwhile has already recorded its
+      // successor, so a gone generation closes the transport only while it is still the recorded one.
+      if ((generation.start !== null || !first) && processGone(generation.start, evidence.get(generation.pid) ?? unknown)
+        && readGeneration(home, process.pid)?.pid === generation.pid) { shutdown(); return; }
     }
     if (role === "generation" && generation?.pid === process.pid && !generation.start && start)
       recordMcpGeneration(home, originalPid, { pid: process.pid, start });
