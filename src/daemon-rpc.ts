@@ -39,6 +39,8 @@ export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
 const RPC_ANSWER_MARGIN_MS = 20, RPC_BUSY_MARGIN_MS = 250;
 /** T935: requests one connection runs at once (reading pauses at the cap), and how long an MBXRPC1 connection may sit idle. */
 export const RPC_INFLIGHT_MAX = 16, RPC_IDLE_MS = 5 * 60_000;
+/** T1003: how long a backlog call waits for the RPC worker to start (module load and store open) before its own deadline begins. */
+export const RPC_WORKER_START_MS = 10_000;
 export type RpcOutcome = "none" | "unknown" | "committed";
 export type RpcId = string | number | null;
 export type RpcError = { code: string; message: string; outcome: RpcOutcome; fix?: string };
@@ -232,8 +234,12 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
   if (!embedded) try { statSync(file); } catch { hasWorker = false; }
   type Pending = { resolve: (r: RpcAnswer) => void; req: WorkerJob; flag: Int32Array; peer?: PeerBinding };
   let worker: Worker | null = null, seq = 0;
+  /** T1003: settles when the current worker has started (resolved) or stopped before that (rejected with E_RPC_WORKER). */
+  let started: { ready: Promise<void>; resolve: () => void; reject: (e: Error) => void } | null = null;
   const pending = new Map<number, Pending>();
   const lost = (why: string) => {
+    started?.reject(Object.assign(new Error(`the RPC worker stopped: ${why}`), { code: "E_RPC_WORKER" }));
+    started = null;
     for (const [k, p] of pending) {
       pending.delete(k);
       const started = Atomics.load(p.flag, 0) === 1;
@@ -252,12 +258,31 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     const w = new Worker(embedded ? getAsset("daemon-rpc-worker.cjs", "utf8") : file,
       { eval: embedded, workerData: { home: node.home, host: node.host } });
     w.unref();
-    w.on("message", (m: { seq: number; res: RpcAnswer; peer: PeerBinding; ps?: { pids: number[]; ms: number; sab: SharedArrayBuffer } }) => {
+    let resolve!: () => void, reject!: (e: Error) => void;
+    const ready = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+    ready.catch(() => {}); // a stop before anyone waits is not an unhandled rejection
+    started = { ready, resolve, reject };
+    const mine = started;
+    w.on("message", (m: { seq: number; res: RpcAnswer; peer: PeerBinding; ps?: { pids: number[]; ms: number; sab: SharedArrayBuffer }; ready?: true }) => {
+      if (m.ready) { if (started === mine) mine.resolve(); return; }
       if (m.ps) { answerReads(m.ps); return; } const p = pending.get(m.seq); if (p) { pending.delete(m.seq); if (p.peer && m.peer) Object.assign(p.peer, m.peer); p.resolve(m.res); } });
     w.on("error", (e) => { if (worker === w) lost(e.message); });
     w.on("exit", (code) => { if (worker === w) lost(`exit ${code}`); });
     return w;
   };
+  /** T1003: wait for the worker's start, bounded by RPC_WORKER_START_MS, so a call's deadline covers only its job. */
+  const warm = async (): Promise<void> => {
+    if (!hasWorker) return;
+    worker ??= spawn();
+    const ready = started?.ready;
+    if (!ready) return;
+    let timer: NodeJS.Timeout | undefined;
+    const slow = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(Object.assign(
+      new Error(`the RPC worker did not start within ${RPC_WORKER_START_MS} ms`), { code: "E_RPC_WORKER" })), RPC_WORKER_START_MS); });
+    try { await Promise.race([ready, slow]); } finally { clearTimeout(timer); }
+  };
+  // T1003: one worker per host, started now in the background, so the first call usually finds it ready.
+  if (hasWorker) worker = spawn();
   const run = (req: WorkerJob, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcAnswer> => {
     const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
     if (hasWorker) worker ??= spawn();
@@ -370,6 +395,9 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     },
     /** Local MCP sessions share the RPC worker. No lease token or mailbox selector comes from MCP arguments. */
     async backlog(agent: string, token: string, project: string): Promise<ProjectBacklog> {
+      if (pending.size >= RPC_INFLIGHT_MAX) throw Object.assign(new Error("project backlog worker busy"), { code: "E_BUSY" });
+      // T1003: the worker's start has its own bound; the 3000 ms deadline starts once it is ready.
+      await warm();
       if (pending.size >= RPC_INFLIGHT_MAX) throw Object.assign(new Error("project backlog worker busy"), { code: "E_BUSY" });
       const res = await run({ id: null, verb: "mcp.backlog", agent, token, project, deadline_ms: RPC_DEADLINE_DEFAULT_MS },
         process.pid, Date.now() + RPC_DEADLINE_DEFAULT_MS);

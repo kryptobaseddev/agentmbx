@@ -6,6 +6,8 @@ export type RpcVerb = typeof RPC_VERBS[number];
 export declare const RPC_DEADLINE_MAX_MS = 8000, RPC_DEADLINE_DEFAULT_MS = 3000;
 /** T935: requests one connection runs at once (reading pauses at the cap), and how long an MBXRPC1 connection may sit idle. */
 export declare const RPC_INFLIGHT_MAX = 16, RPC_IDLE_MS: number;
+/** T1003: how long a backlog call waits for the RPC worker to start (module load and store open) before its own deadline begins. */
+export declare const RPC_WORKER_START_MS = 10000;
 export type RpcOutcome = "none" | "unknown" | "committed";
 export type RpcId = string | number | null;
 export type RpcError = {

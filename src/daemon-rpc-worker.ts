@@ -47,3 +47,6 @@ parentPort!.on("message", (m: { seq: number; req: WorkerJob; pid: number; deadli
     parentPort!.postMessage({ seq: m.seq, res: out, peer: m.peer });
   })();
 });
+// T1003: the store opens now, before any job's deadline; a failed open is retried, and reported, by the first job.
+try { node = new MbxNode(home, { host }); } catch { /* the first job opens it again */ }
+parentPort!.postMessage({ ready: true });

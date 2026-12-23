@@ -298,8 +298,9 @@ test("max_tx_ms covers the whole write transaction, including COMMIT and the ind
   assert.equal(hasIndex(f.db, VISIBILITY_INDEX), false);
   const holds = trackTx(f.store);
   // A fake transaction clock that jumps 1000 ms on every read: each outside measurement (two reads) is exactly 1000 ms.
+  // T1003: the pass budget runs on a clock that never moves, so a host burst cannot end the pass early (36 !== 100).
   let tick = 0;
-  const r = pruneBatched(f.store, 30, { pauseMs: 0, txClock: () => (tick += 1000) });
+  const r = pruneBatched(f.store, 30, { pauseMs: 0, clock: () => 0, txClock: () => (tick += 1000) });
   assert.equal(r.messages, 100);
   assert.ok(holds.length >= 2, "the index build and at least one delete are write transactions");
   assert.equal(r.max_tx_ms, 1000, JSON.stringify(r));

@@ -3,6 +3,7 @@
 ## 0.5.108
 
 - **Unread work after a wake (T1004).** The CLI, daemon and MCP roster now show the same count of work messages a live or idle agent has yet to read after a wake. Reading the message clears its warning. Sender delivery summaries flag these messages with `wake: "untaken"` and skip the per-recipient process lookups used for detailed receipts.
+- **The first backlog call no longer pays for the RPC worker start (T1003).** The daemon starts its one RPC worker in the background when it starts, and the worker opens its store before taking jobs. A project backlog call waits up to 10 s for that start, then gets its full 3000 ms deadline for the read itself. A worker that stops or never starts still answers `E_RPC_WORKER`.
 
 - **Hooks give up fast on a write-locked store (T1001).** Every hook child takes the store's write lock while it opens the store, so under a held lock it could only fail, and SQLite's 150 ms busy wait counts the sleeps it asks for, not the clock: on the macOS-Intel runner it ran 1-3.5 s per hook. The supervisor now checks the lock itself with no SQLite wait, on the clock, for the same 150 ms (cut to the deadline), and skips the hook without starting a child. The skip is logged in `hook-skips.log`, and the next hook redoes the bind, marks and notice it would have written.
 

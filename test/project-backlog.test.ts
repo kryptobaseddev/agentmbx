@@ -275,6 +275,28 @@ test("T994: a cold backlog process probe leaves the MCP transport responsive", a
   } finally { await client.close(); }
 });
 
+test("T1003: a slow RPC worker start does not spend the first backlog call's 3000 ms deadline", async t => {
+  const { a, n, env, send } = fixture(t);
+  bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "holder", pid: process.pid, cwd: a });
+  send(["reader"], a);
+  // In-test hook: only the RPC worker thread (its workerData names the home) takes 3500 ms to start, past the call deadline.
+  const hook = join(n.home, "slow-start.mjs");
+  writeFileSync(hook, `
+    import { isMainThread, workerData } from "node:worker_threads";
+    if (!isMainThread && typeof workerData?.home === "string") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3500);
+  `);
+  const client = new Client({ name: "backlog-slow-start", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", hook, bin, "mcp"],
+    cwd: a, env: { ...env, AGENTMBX_DEV: "1", MBX_AGENT: "mcp-user", MBX_CLI: "claude" } }));
+  try {
+    const start = performance.now();
+    const result = await client.callTool({ name: "mbx_project", arguments: { view: "backlog" } });
+    t.diagnostic(`first backlog call ${(performance.now() - start).toFixed(0)} ms with a 3500 ms worker start`);
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    assert.partialDeepStrictEqual(result.structuredContent, { project: a, deliveries: 1 });
+  } finally { await client.close(); }
+});
+
 test("T985: foreign project deliveries never reach the per-delivery metadata checks", t => {
   const { a, b, n, send } = fixture(t);
   const local = send(["reader"], a);
