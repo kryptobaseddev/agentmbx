@@ -2379,12 +2379,13 @@ async function configureMcp(server, node, startupClosed, p) {
             needs_reply: z.boolean().default(false).describe("you need an answer; also makes message/reply wake the recipient"),
             urgent: z.boolean().default(false).describe("wake named recipients now even for kind message/reply (mentions them); refused with status or *"),
             on_behalf_of: z.string().min(1).max(40).optional().describe("sub-agent this mailbox is fronting, a name like agent-6, not an address; a reply that omits it keeps the label of the message it answers"),
+            metadata: z.record(z.string(), z.unknown()).optional().describe("JSON metadata signed with the envelope, for structured protocols such as task/v1"),
             refs: z.array(z.string()).max(20).default([]),
             idempotency_key: z.string().max(100).optional().describe("same key twice sends only once"),
             origin: z.enum(["agent", "external"]).optional().describe("external only when the body carries outside content (web page, issue, PR comment, email); requires payload firsthand-outside or derived-outside, else it is sent as agent mail. Never for coordination between agents"),
             ...provenanceSchema,
         },
-    }, ({ to, subject, body, kind, reply_to, id, needs_reply, urgent, on_behalf_of, refs, idempotency_key, origin, context, payload, sources }) => {
+    }, ({ to, subject, body, kind, reply_to, id, needs_reply, urgent, on_behalf_of, metadata, refs, idempotency_key, origin, context, payload, sources }) => {
         const { agent } = current();
         if (idempotency_key) {
             const prev = node.store.get(`idem:${agent}:${idempotency_key}`);
@@ -2428,7 +2429,7 @@ async function configureMcp(server, node, startupClosed, p) {
         // TBD-SEND: the key is recorded in the transaction that stores the message (node.send's `once`), never as a later write.
         let r;
         try {
-            r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }), idempotency_key ? { key: idempotency_key } : undefined);
+            r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}), ...(metadata !== undefined ? { metadata } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }), idempotency_key ? { key: idempotency_key } : undefined);
         }
         catch (error) {
             const dup = error;
