@@ -14,6 +14,8 @@ import { activityKey, identityAvailability, parseActivity } from "./identity-ava
 import { identityLeaseStatus, inspectLeaseProcesses } from "./identity-leases.js";
 import { sessionRowLive } from "./node.js";
 import { wakeBindingsByAgent } from "./opencode-poller.js";
+import { notSlot } from "./project-slot.js";
+import { LIVE_DELIVERY_SQL } from "./store.js";
 const iso = (ms) => new Date(ms).toISOString();
 const sameTarget = (b, s) => !!s && s.cli === b.cli && s.session_id === b.session_id && s.pid === b.pid;
 /**
@@ -150,6 +152,17 @@ export function agentLivenessBatch(node, names, o = {}) {
 export function agentLiveness(node, name, o = {}) {
     return agentLivenessBatch(node, [name], o).get(name) ?? { state: "offline", reason: "no session has held it under a lease", claimable: true };
 }
+/** T1004: the CLI and MCP append the same warning to a held row. The explicit
+ * unacked predicate permits the deliveries_pending partial index on large stores. */
+export function untakenWakeWarnings(node) {
+    const warnings = new Map();
+    const rows = node.store.db.prepare(`SELECT d.agent, COUNT(*) AS n FROM deliveries d
+    WHERE d.state <> 'acked' AND d.state='notified' AND d.note='untaken'
+    AND ${notSlot("d.agent")} AND ${LIVE_DELIVERY_SQL} GROUP BY d.agent`).all();
+    for (const { agent, n } of rows)
+        warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: the session may be stuck`);
+    return warnings;
+}
 /**
  * The `agentmbx agents` display for this host's directory: local names carry the shared liveness token and reason.
  * A shell participant (`agentmbx send --as`) has no session and no lease; it stays visible as live for two hours
@@ -160,6 +173,7 @@ export function agentDirectoryStates(node, o = {}) {
     const records = node.agents();
     const local = records.filter((a) => a.host === node.host);
     const answers = agentLivenessBatch(node, local.map((a) => a.name), o);
+    const warnings = untakenWakeWarnings(node);
     const since = new Date(now - 2 * 3_600_000).toISOString();
     const bound = new Set(node.store.db.prepare("SELECT DISTINCT agent FROM sessions").all().map((r) => r.agent));
     const out = new Map();
@@ -170,8 +184,10 @@ export function agentDirectoryStates(node, o = {}) {
             const mins = Math.max(0, Math.round((now - Date.parse(a.last_seen)) / 60_000));
             out.set(a.name, { state: "live", reason: `shell sender, last seen ${mins} min ago` });
         }
-        else if (l)
-            out.set(a.name, { state: l.state, reason: l.reason });
+        else if (l) {
+            const warning = l.state === "live" || l.state === "idle" ? warnings.get(a.name) : undefined;
+            out.set(a.name, { state: l.state, reason: l.reason + (warning ?? "") });
+        }
     }
     return out;
 }
