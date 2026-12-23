@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -8,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { parseRpcLine, startRpcHost } from "../src/daemon-rpc.ts";
 import { IdentityLeases } from "../src/identity-leases.ts";
 import { canonical, signData } from "../src/crypto.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
@@ -207,6 +209,69 @@ test("T982: CLI and MCP return the same read-only counts and refuse other projec
     assert.deepEqual(replacement.structuredContent, lead);
     assert.doesNotMatch(JSON.stringify(replacement), /private-test-subject|reader|shared|sender@alpha/);
     assert.deepEqual(state(), after);
+  } finally { await client.close(); }
+});
+
+test("T994: backlog is private to MCP and the worker rejects a stale lease", async t => {
+  const { a, n, send } = fixture(t);
+  const held = bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "holder", pid: process.pid, cwd: a });
+  const args = { agent: "reader", token: held.token, project: a };
+  const line = Buffer.from(JSON.stringify({ v: 1, id: 1, verb: "mcp.backlog", args })).toString("base64");
+  assert.throws(() => parseRpcLine("MBXRPC1 " + line), /unknown verb/);
+  const host = startRpcHost(n, async () => null);
+  t.after(() => host.stop());
+  send(["reader"], a);
+  assert.deepEqual(await host.backlog("reader", held.token, a), projectBacklog(n, "reader", a));
+  held.release();
+  await assert.rejects(host.backlog("reader", held.token, a), { code: "IDENTITY_LEASE_LOST" });
+});
+
+test("T994: a cold backlog process probe leaves the MCP transport responsive", async t => {
+  const { a, n, env, send } = fixture(t);
+  bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "stopped", pid: process.pid, cwd: a });
+  const owner = unlockOwnerKey(n.home, "test-only-passphrase");
+  const record = makeLead({ project: a, agent: "mcp-user", host: n.host, ownerPub: owner.publicKey });
+  storeLead(n, record, signData(owner.privateKey, canonical(record)));
+  send(["reader"], a);
+  // A missing holder with no resumable binding. Only that lookup is slow.
+  n.store.db.prepare("UPDATE identity_leases SET holder_pid=2147483647 WHERE name='reader'").run();
+  n.store.db.prepare("DELETE FROM sessions WHERE agent='reader'").run();
+  const marker = join(n.home, "probing"), hook = join(n.home, "probe.mjs");
+  // The stdio process and its worker both inherit --import. Exercise the same cold BSD path on Linux.
+  writeFileSync(hook, `
+    import { procReadSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
+    import { writeFileSync } from "node:fs";
+    import { threadId } from "node:worker_threads";
+    procSeams.platform = "darwin";
+    const read = procReadSeams.readSync;
+    procReadSeams.readSync = (pids, ms) => {
+      if (!pids.includes(2147483647)) return read(pids, ms);
+      writeFileSync(${JSON.stringify(marker)}, String(threadId));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 350);
+      return new Map([[2147483647, "gone"]]);
+    };
+  `);
+  const client = new Client({ name: "backlog-ping", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", hook, bin, "mcp"],
+    cwd: a, env: { ...env, AGENTMBX_DEV: "1", MBX_AGENT: "mcp-user", MBX_CLI: "claude" } }));
+  try {
+    await client.callTool({ name: "mbx_whoami", arguments: {} });
+    let finished = false;
+    const answer = client.callTool({ name: "mbx_project", arguments: { view: "backlog" } }).finally(() => { finished = true; });
+    const until = Date.now() + 8000;
+    while (!finished && !existsSync(marker) && Date.now() < until) await delay(2);
+    const start = performance.now();
+    await client.ping();
+    const elapsed = performance.now() - start, stillRunning = !finished;
+    const result = await answer;
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    assert.deepEqual(result.structuredContent, { project: a, deliveries: 1, messages: 1, urgent: 0, unknownScope: 0, digestCovered: 0,
+      lead: { officeUnread: 0, forwardedUnread: 0, stranded: 1, strandedUrgent: 0, unknownHolder: 0 } });
+    assert.ok(existsSync(marker), "cold probe did not run");
+    const thread = Number(readFileSync(marker, "utf8"));
+    t.diagnostic(`ping ${elapsed.toFixed(2)} ms during 350 ms process read on thread ${thread}`);
+    assert.ok(stillRunning && elapsed < 20, "ping must finish during the probe in under 20 ms");
+    assert.ok(thread > 0, "process lookup must run on the RPC worker");
   } finally { await client.close(); }
 });
 

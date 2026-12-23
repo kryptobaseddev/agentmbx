@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Responsive MCP backlog reads (T994, T995, T996).** An MCP ping can complete while a project backlog read checks holder processes. The RPC worker checks the caller's lease and counts mail in one read snapshot. Relay sessions share the worker. The single-file build includes it too.
+
 - **Missed polling (T990, T991).** Project backlog and doctor now use the receipt deadline of three missed heartbeats for delivery. A live process can stop polling before its identity lease expires. Doctor warns separately about conflicting or uncertain holders. Only the held lead on the office home host sees private counts and digest coverage. Succession rules are unchanged.
 
 - **Lead recovery counts (T987, T989).** A held local lead gets a private `lead` summary from `mbx_project {"view":"backlog"}` and `agentmbx inbox --backlog --json`. `officeUnread` counts unopened originals and `forwardedUnread` counts unopened imports. `stranded` and `strandedUrgent` count unresolved member deliveries to confirmed offline mailboxes, even if opened. The read checks up to 256 recipients in one batch. `unknownHolder` counts deliveries with uncertain, conflicting or unchecked holders. Treat stranded counts as lower bounds while any are unknown. Other callers and older versions omit `lead`. Absence does not mean zero.

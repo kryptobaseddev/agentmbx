@@ -2,6 +2,9 @@
 // caller pid the daemon read from the socket. Requests interleave only at awaits (an identity claim waiting for its holder). A request the daemon already cancelled (flag 2), or one past its deadline, never runs.
 import { parentPort, workerData } from "node:worker_threads";
 import { encodeOnWorker, runRpcVerb, WRITE_VERBS } from "./daemon-rpc.js";
+import { IdentityLeases } from "./identity-leases.js";
+import { projectBacklog } from "./project-backlog.js";
+import { version } from "./version.js";
 import { MbxNode } from "./node.js";
 import { procParallel } from "./proc.js";
 const { home, host } = workerData;
@@ -21,6 +24,22 @@ parentPort.on("message", (m) => {
         if (Date.now() >= m.deadlineAt - 20 || Atomics.compareExchange(flag, 0, 0, 1) !== 0)
             return; // the daemon answers E_BUSY for it
         let res;
+        if (m.req.verb === "mcp.backlog") {
+            // Keep lease validation, lead authority and every count in the same synchronous read snapshot.
+            const { agent, token, project } = m.req;
+            try {
+                const n = node ??= new MbxNode(home, { host });
+                n.store.assertCurrent(version());
+                const data = new IdentityLeases(n.store).withHeldRead(agent, token, () => projectBacklog(n, agent, project));
+                res = { v: 1, id: null, ok: true, data };
+            }
+            catch (e) {
+                const error = e;
+                res = { v: 1, id: null, ok: false, error: { code: error.code ?? "E_RPC_WORKER", message: error.message, outcome: "none" } };
+            }
+            parentPort.postMessage({ seq: m.seq, res });
+            return;
+        }
         try {
             node ??= new MbxNode(home, { host });
             res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt, m.peer);

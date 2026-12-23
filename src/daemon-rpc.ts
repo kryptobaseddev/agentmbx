@@ -13,6 +13,7 @@
 import { statSync } from "node:fs";
 import { dirname, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getAsset, isSea } from "node:sea";
 import { Worker } from "node:worker_threads";
 import { agentsLines, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.ts";
 import { withCliIdentity } from "./cli-identity.ts";
@@ -23,6 +24,7 @@ import { listIdentityStatus } from "./identity-status.ts";
 import { idempotencyKvKey, type MbxNode } from "./node.ts";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
+import type { ProjectBacklog } from "./project-backlog.ts";
 import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stages.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
@@ -44,6 +46,9 @@ export type RpcError = { code: string; message: string; outcome: RpcOutcome; fix
  *  (rpc-stages.ts monoMs), only when the daemon runs with MBX_RPC_STAGES=1 (rpc-stages.ts). */
 export type RpcResponse = ({ v: 1; id: RpcId; ok: true; data: unknown } | { v: 1; id: RpcId; ok: false; error: RpcError }) & { stages?: Record<string, number>; mono?: { in: number; out: number } };
 export interface RpcRequest { v: 1; id: RpcId; verb: RpcVerb; args: Record<string, unknown>; deadline_ms: number }
+// T994: only an in-process MCP session can submit its lease. Never add this job to the socket verbs.
+export type WorkerJob = RpcRequest | { id: null; verb: "mcp.backlog"; deadline_ms: number; agent: string; token: string; project: string };
+const writes = (req: WorkerJob) => req.verb !== "mcp.backlog" && WRITE_VERBS.has(req.verb);
 
 type ArgType = "string" | "boolean" | "int" | "list";
 const SELECT = { as: "string", cli: "string", session: "string" } as const;
@@ -222,17 +227,17 @@ function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, R
 export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").Socket, timeoutMs: number) => Promise<number | null>,
   opts: { inline?: boolean; kernelPeer?: (sock: import("node:net").Socket) => Promise<{ pid: number; bornUs: number } | null> } = {}) {
   const self = fileURLToPath(import.meta.url), file = join(dirname(self), `daemon-rpc-worker${extname(self)}`);
-  let hasFile = true;
-  try { statSync(file); } catch { hasFile = false; } // a single-file executable ships no worker module: run inline
-  if (opts.inline) hasFile = false;
-  type Pending = { resolve: (r: RpcAnswer) => void; req: RpcRequest; flag: Int32Array; peer?: PeerBinding };
+  const embedded = isSea();
+  let hasWorker = !opts.inline;
+  if (!embedded) try { statSync(file); } catch { hasWorker = false; }
+  type Pending = { resolve: (r: RpcAnswer) => void; req: WorkerJob; flag: Int32Array; peer?: PeerBinding };
   let worker: Worker | null = null, seq = 0;
   const pending = new Map<number, Pending>();
   const lost = (why: string) => {
     for (const [k, p] of pending) {
       pending.delete(k);
       const started = Atomics.load(p.flag, 0) === 1;
-      p.resolve(failure(p.req.id, "E_RPC_WORKER", `the RPC worker stopped: ${why}`, started && WRITE_VERBS.has(p.req.verb) ? "unknown" : "none"));
+      p.resolve(failure(p.req.id, "E_RPC_WORKER", `the RPC worker stopped: ${why}`, started && writes(p.req) ? "unknown" : "none"));
     }
     worker = null;
   };
@@ -244,7 +249,8 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     Atomics.notify(head, 0);
   });
   const spawn = () => {
-    const w = new Worker(file, { workerData: { home: node.home, host: node.host } });
+    const w = new Worker(embedded ? getAsset("daemon-rpc-worker.cjs", "utf8") : file,
+      { eval: embedded, workerData: { home: node.home, host: node.host } });
     w.unref();
     w.on("message", (m: { seq: number; res: RpcAnswer; peer: PeerBinding; ps?: { pids: number[]; ms: number; sab: SharedArrayBuffer } }) => {
       if (m.ps) { answerReads(m.ps); return; } const p = pending.get(m.seq); if (p) { pending.delete(m.seq); if (p.peer && m.peer) Object.assign(p.peer, m.peer); p.resolve(m.res); } });
@@ -252,20 +258,25 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     w.on("exit", (code) => { if (worker === w) lost(`exit ${code}`); });
     return w;
   };
-  const run = (req: RpcRequest, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcAnswer> => {
+  const run = (req: WorkerJob, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcAnswer> => {
     const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
-    if (hasFile) worker ??= spawn();
+    if (hasWorker) worker ??= spawn();
     return new Promise((resolve) => {
       // flag: 0 queued, 1 started (the worker won), 2 cancelled here (the worker will skip it). Whoever moves it first decides.
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return;
         if (Atomics.compareExchange(flag, 0, 0, 2) === 0) resolve(failure(req.id, "E_BUSY", `the daemon's RPC worker stayed busy past the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry later"));
-        else resolve(failure(req.id, "E_DEADLINE", `the ${req.verb} did not finish within ${req.deadline_ms} ms`, WRITE_VERBS.has(req.verb) ? "unknown" : "none",
+        else resolve(failure(req.id, "E_DEADLINE", `the ${req.verb} did not finish within ${req.deadline_ms} ms`, writes(req) ? "unknown" : "none",
           req.verb === "send" ? "retry with the same idempotency_key: a committed send answers with its original id" : undefined));
       }, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
       timer.unref();
       pending.set(id, { req, flag, peer, resolve: (r) => { clearTimeout(timer); resolve(r); } });
       if (worker) { worker.postMessage({ seq: id, req, pid, deadlineAt, flag: flag.buffer, peer }); return; }
+      if (req.verb === "mcp.backlog") {
+        pending.delete(id);
+        clearTimeout(timer);
+        return resolve(failure(null, "E_RPC_WORKER", "project backlog worker unavailable"));
+      }
       // Inline (no worker module): the verb starts now, under the same deadline answer.
       Atomics.store(flag, 0, 1);
       void runRpcVerb(node, req, pid, deadlineAt, peer).then((r) => { const p = pending.get(id); if (p) { pending.delete(id); p.resolve(r); } });
@@ -357,6 +368,15 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       try { return answer(await run(req, pid, deadlineAt)); }
       catch (e) { return answer(failure(req.id, "E_RPC_WORKER", (e as Error).message, "none")); }
     },
+    /** Local MCP sessions share the RPC worker. No lease token or mailbox selector comes from MCP arguments. */
+    async backlog(agent: string, token: string, project: string): Promise<ProjectBacklog> {
+      if (pending.size >= RPC_INFLIGHT_MAX) throw Object.assign(new Error("project backlog worker busy"), { code: "E_BUSY" });
+      const res = await run({ id: null, verb: "mcp.backlog", agent, token, project, deadline_ms: RPC_DEADLINE_DEFAULT_MS },
+        process.pid, Date.now() + RPC_DEADLINE_DEFAULT_MS);
+      if (isEncoded(res)) throw new Error("unexpected encoded backlog response");
+      if (!res.ok) throw Object.assign(new Error(res.error.message), { code: res.error.code });
+      return res.data as ProjectBacklog;
+    },
     /** Serve the MBXRPC1 connection `c`, whose first bytes (`buf`, holding at least one full line) were already read. Each line is
      *  answered as it finishes, at most RPC_INFLIGHT_MAX at once (reading pauses at the cap and while writes back up); once the
      *  caller has ended its side, or a line was too large, and every answer is written, the connection ends. An MBXRPC1 connection
@@ -374,7 +394,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       }
       serveLines(c, buf, lineMax, conn);
     },
-    stop() { const w = worker; worker = null; void w?.terminate(); },
+    stop() { const w = worker; lost("shutdown"); void w?.terminate(); },
   };
   /** The lines of one MBXRPC1 connection (see serve). */
   function serveLines(c: import("node:net").Socket, buf: string, lineMax: number, conn: Conn): void {

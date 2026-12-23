@@ -3,6 +3,7 @@ import { type Envelope, type ExternalExposure } from "./envelope.ts";
 import { MCP_HEARTBEAT_MS } from "./identity-availability.ts";
 import { MbxNode, type RouteTarget } from "./node.ts";
 import { type RecipientReceipt } from "./receipts.ts";
+import { type ProjectBacklog } from "./project-backlog.ts";
 /** The session process an MCP server answers for (T836). In-process it is this process; under the daemon's relay it
  *  is the session's shim, whose pid, parent, environment, folder and byte streams the relay carries. */
 export interface McpProc {
@@ -21,6 +22,7 @@ export interface McpProc {
     relay?: {
         onClose(cb: () => void): void;
         close(): void;
+        backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog>;
     };
 }
 export declare const selfProc: () => McpProc;
