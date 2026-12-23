@@ -8,7 +8,7 @@ import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availabil
 import { inspectLeaseProcess, type IdentityLease, type IdentityLeases } from "./identity-leases.ts";
 import { opencodeProviderPid } from "./opencode-provider.ts";
 import type { MbxNode } from "./node.ts";
-import { procTable } from "./proc.ts";
+import { loopArgv0, onProcLoop, procTable } from "./proc.ts";
 
 const label = z.string().min(1).max(300).regex(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u), fp = z.string().regex(/^[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/), hash = z.string().regex(/^[a-f0-9]{64}$/);
 const previousSchema = z.object({ generation: hash, cli: label, session_id: label, key_fp: fp,
@@ -38,6 +38,8 @@ const lease = (node: MbxNode, name: string) => node.store.db.prepare("SELECT * F
  */
 export function sameLiveProvider(holderPid: number, claimant: Pick<IdentityControlDescriptor, "mcp_pid" | "parent_pid">, table = procTable()): boolean {
   if (holderPid === claimant.mcp_pid) return true;
+  // T997: on the MCP loop the walk reads only this call's prefetched argv0; without it the walk is unknown, so stay locked.
+  if (onProcLoop() && !loopArgv0()) return true;
   const holder = opencodeProviderPid(holderPid, table);
   const mine = opencodeProviderPid(claimant.mcp_pid, table);
   if (holder !== null && mine !== null) return holder === mine;

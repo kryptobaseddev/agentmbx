@@ -13,7 +13,9 @@ import { canonical, signData } from "../src/crypto.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { noteProject } from "../src/registry.ts";
-import { inspectLeaseProcess, _resetEvidenceCacheForTests } from "../src/identity-leases.ts";
+import { inspectLeaseProcess, _resetEvidenceCacheForTests, type IdentityLease } from "../src/identity-leases.ts";
+import { refuseSelfTakeover } from "../src/identity-takeover.ts";
+import type { IdentityControlDescriptor } from "../src/identity-control.ts";
 import { _resetProcCache, loopSeams, onEventLoop, prefetchProcEvidence, procSeams, procTable } from "../src/proc.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 
@@ -117,15 +119,54 @@ test("T997: a holder born after the cached evidence table makes the prefetch rea
   assert.equal(evidenceReads, 2, "a live unsettled pid missing from the table reads it again");
 });
 
-test("T997: only proc.ts and opencode-provider.ts spawn ps behind the loop guard", () => {
-  // Every other synchronous ps spawn in src runs outside MCP tool handlers (CLI, doctor, startup); a new one must justify itself here.
-  const allowed = new Set(["proc.ts", "opencode-provider.ts", "mcp-lifecycle.ts", "doctor.ts", "cli.ts", "mcp.ts"]);
-  const src = join(import.meta.dirname, "../src"), offenders: string[] = [];
+test("T997: a takeover self-check on the loop still refuses the caller's own OpenCode MCP", async t => {
+  const prior = { ...procSeams };
+  t.after(() => { Object.assign(procSeams, prior); _resetProcCache(); _resetEvidenceCacheForTests(); });
+  // One opencode serve, two node runtimes under it, one MCP under each; a second serve owns an unrelated MCP.
+  const tree: [number, number, string][] = [[90000, 1, "/opt/oc/opencode"], [90001, 90000, "/opt/node/bin/node"], [90002, 90000, "/opt/node/bin/node"],
+    [90011, 90001, "/opt/node/bin/node"], [90012, 90002, "/opt/node/bin/node"], [90100, 1, "/opt/oc/opencode"], [90101, 90100, "/opt/node/bin/node"],
+    [90111, 90101, "/opt/node/bin/node"]];
+  let argvFails = false, syncReads = 0;
+  procSeams.platform = "darwin";
+  procSeams.ps = () => { syncReads += 1; return ""; };
+  procSeams.psAsync = async (args) => {
+    const o = args.join(" ");
+    if (o.includes("args=")) { if (argvFails) throw new Error("timed out"); return tree.map(([pid, , exe]) => `${pid} ${exe} serve`).join("\n"); }
+    if (o.includes("ppid=")) return tree.map(([pid, ppid]) => `${pid} ${ppid} Tue Dec 22 17:41:37 2026`).join("\n");
+    return "";
+  };
+  const claimant = { cli: "opencode", lease_session_id: "ses", mcp_pid: 90012, parent_pid: 90002 } as IdentityControlDescriptor;
+  const check = async (holder: number) => {
+    _resetProcCache();
+    const row = { released_at: null, cli: "opencode", session_id: "ses", holder_pid: holder, holder_start: "born" } as IdentityLease;
+    const since = await prefetchProcEvidence(() => [], () => true, { argv: true });
+    return onEventLoop(since, () => { try { refuseSelfTakeover(row, claimant, { alive: true, start: "born" }, Date.now()); return "allowed"; } catch (e) { return (e as { code?: string }).code; } });
+  };
+  assert.equal(await check(90011), "IDENTITY_TAKEOVER_REFUSED", "a sibling MCP under the same serve is the caller's own");
+  assert.equal(await check(90111), "allowed", "an MCP under another serve may be taken over");
+  argvFails = true;
+  assert.equal(await check(90111), "IDENTITY_TAKEOVER_REFUSED", "an unknown argv read stays locked");
+  assert.equal(syncReads, 0, "nothing reads synchronously on the loop");
+});
+
+test("T997: a synchronous ps or lsof spawn lives only in these non-handler functions", () => {
+  // Each entry is a reviewed, non-handler site (CLI, doctor, startup) or a reader behind the loop guard. A new site, even in an
+  // allowed file, fails here until it is reviewed.
+  const allowed = ["cli.ts:run", "doctor.ts:listenerPid", "doctor.ts:storeBusyChecks", "mcp-lifecycle.ts:lsofStdioAddresses",
+    "mcp-lifecycle.ts:mbxProcessInventory", "mcp.ts:detectHost", "opencode-provider.ts:darwinArgv0", "opencode-provider.ts:processArgsTable",
+    "proc.ts:procSeams", "proc.ts:psEvidenceTable", "proc.ts:readProcTable", "proc.ts:readProcsFresh", "proc.ts:readSyncImpl"];
+  const call = /(?:execFileSync|spawnSync)\(\s*(?:"(?:\/bin\/)?(?:ps|lsof)"|LSOF)|sh\("\/bin\/ps"|procSeams\.ps\(|procReadSeams\.readSync\(/;
+  const decl = /^(?:export\s+)?(?:async\s+)?(?:function\s+(\w+)|(?:const|let)\s+(\w+)\s*[:=])/;
+  const src = join(import.meta.dirname, "../src"), sites = new Set<string>();
   for (const file of readdirSync(src).filter((f) => f.endsWith(".ts"))) {
-    const body = readFileSync(join(src, file), "utf8");
-    if (/(?:execFileSync|spawnSync)\(\s*"(?:\/bin\/)?ps"|procSeams\.ps\(|procReadSeams\.readSync\(/.test(body) && !allowed.has(file)) offenders.push(file);
+    const lines = readFileSync(join(src, file), "utf8").split("\n");
+    lines.forEach((line, i) => {
+      if (!call.test(line)) return;
+      let j = i;
+      while (j >= 0 && !decl.test(lines[j])) j--;
+      const m = j >= 0 ? decl.exec(lines[j]) : null;
+      sites.add(`${file}:${m ? m[1] ?? m[2] : "<module>"}`);
+    });
   }
-  assert.deepEqual(offenders, []);
-  // mcp.ts spawns ps only to name its client at startup (sh), never from a handler.
-  assert.deepEqual([...readFileSync(join(src, "mcp.ts"), "utf8").matchAll(/sh\("\/bin\/ps"/g)].length, 2);
+  assert.deepEqual([...sites].sort(), allowed);
 });

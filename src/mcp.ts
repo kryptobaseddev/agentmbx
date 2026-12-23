@@ -1483,7 +1483,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
     // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
     return register(name, config, (...a: unknown[]) => {
-      const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled)).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+      const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled,
+        { argv: name === "mbx_identity" && (a[0] as { action?: string } | undefined)?.action === "takeover" })).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
       calls = turn.then(() => {}, () => {});
       return turn.then((x) => x.r);
     });
@@ -2564,7 +2565,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // Keep a live connector referenced independently of inherited stdin. A re-exec generation's
   // input can be unref'd by its provider; without this handle it exits immediately after its
   // catalog notification and retires the lease. EOF/close/handover retire() clears this timer.
-  timers.push(setInterval(() => {
+  // T997: like a tool call, each beat reads its process evidence off the loop first, in turn with the calls.
+  const beat = () => {
+    if (closed) return;
     publishConnector();
     for (const state of [base, ...states.values()]) {
       if (state.released) continue;
@@ -2581,6 +2584,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         process.stderr.write(`[mbx] heartbeat for ${state.agent} failed: ${(e as Error).message}\n`);
       }
     }
+  };
+  timers.push(setInterval(() => {
+    const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled)).then((since) => onEventLoop(since, beat));
+    calls = turn.then(() => {}, () => {});
+    turn.catch((e: unknown) => process.nextTick(() => { throw e; })); // stays an uncaught failure, as it was from the timer
   }, MCP_HEARTBEAT_MS));
   if (!p.relay) watchRelayHandover();
 

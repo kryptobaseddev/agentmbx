@@ -94,12 +94,18 @@ export declare const _resetPsEvidenceCache: () => void;
  * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
  * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
  * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
- * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
+ * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
+ * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
-export declare function prefetchProcEvidence(pids?: () => number[], settled?: (pid: number) => boolean): Promise<{
+export declare function prefetchProcEvidence(pids?: () => number[], settled?: (pid: number) => boolean, opts?: {
+    argv?: boolean;
+}): Promise<{
     wall: number;
     mono: number;
 }>;
+/** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
+ *  read none or the read failed, which callers treat as unknown. */
+export declare const loopArgv0: () => Map<number, string> | null;
 /** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
 export declare function onEventLoop<T>(since: {
     wall: number;

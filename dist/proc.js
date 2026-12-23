@@ -303,15 +303,16 @@ let tableRead = null, evidenceRead = null;
  * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
  * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
  * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
- * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
+ * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
+ * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
-export async function prefetchProcEvidence(pids = () => [], settled = () => false) {
+export async function prefetchProcEvidence(pids = () => [], settled = () => false, opts = {}) {
     const fresh = loopSeams.fresh, since = { wall: Date.now(), mono: performance.now() };
     if (procSeams.platform === "linux")
         return since;
     const live = validPids([process.pid, process.ppid, ...pids()]).filter((pid) => !probeGone(pid));
     const reads = [];
-    if (fresh || (live.some((pid) => residentStartOf(pid) === null) && (!cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS))) {
+    if (fresh || ((opts.argv || live.some((pid) => residentStartOf(pid) === null)) && (!cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS))) {
         reads.push(tableRead ??= (async () => {
             processEvidenceSpawns.count += 1;
             const out = await procSeams.psAsync(PROC_TABLE_ARGS, { env: { ...process.env, LC_ALL: "C" }, timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
@@ -328,9 +329,29 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
                 keepPsEvidence(at, out);
         })().finally(() => { evidenceRead = null; }));
     }
+    if (opts.argv) {
+        argv0 = null; // an earlier call's read never answers for this one
+        reads.push((async () => {
+            const at = Date.now();
+            const out = await procSeams.psAsync(["-A", "-ww", "-o", "pid=,args="], { env: { ...process.env, LC_ALL: "C" }, timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
+            if (out === null)
+                return;
+            const map = new Map();
+            for (const line of out.split("\n")) {
+                const m = /^\s*(\d+)\s*(.*)$/.exec(line);
+                if (m)
+                    map.set(Number(m[1]), (m[2] ?? "").trim().split(/\s+/, 1)[0] ?? "");
+            }
+            argv0 = { at, map };
+        })());
+    }
     await Promise.all(reads);
     return since;
 }
+let argv0 = null;
+/** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
+ *  read none or the read failed, which callers treat as unknown. */
+export const loopArgv0 = () => argv0 && argv0.at >= loopSeams.sinceWall ? argv0.map : null;
 /** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
 export function onEventLoop(since, fn) {
     const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono };
