@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Lead recovery counts (T987, T989).** A held local lead gets a private `lead` summary from `mbx_project {"view":"backlog"}` and `agentmbx inbox --backlog --json`. `officeUnread` counts unopened originals and `forwardedUnread` counts unopened imports. `stranded` and `strandedUrgent` count unresolved member deliveries to confirmed offline mailboxes, even if opened. The read checks up to 256 recipients in one batch. `unknownHolder` counts deliveries with uncertain, conflicting or unchecked holders. Treat stranded counts as lower bounds while any are unknown. Other callers and older versions omit `lead`. Absence does not mean zero.
+
 ## 0.5.107
 
 - **Project counts skip unrelated delivery checks (T985).** The backlog still visits pending mail across the host. It now checks project scope first, so pending mail from another project avoids extra lookups for copies, archives, office recipients and replies.

@@ -3279,7 +3279,7 @@
   "module:src/project-backlog.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Single read-only count of outstanding project deliveries for CLI inbox --backlog and MCP mbx_project. Identifies ambiguous scope without disclosing messages or walking ledger history.",
+   "reason": "CLI inbox --backlog and MCP mbx_project share one read-only project aggregate. Only the held local lead sees unopened office originals and imports and confirmed offline delivery counts. Ambiguous scope and unknown holders remain explicit. One batch checks up to 256 recipients. No message bodies or ledger walk.",
    "tests": [
     "project-backlog.test.ts"
    ]
