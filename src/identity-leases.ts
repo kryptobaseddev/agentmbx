@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.ts";
 import { noteLockedMiss, underWriteLock } from "./write-lock.ts";
-import { _resetPsEvidenceCache, currentProcView, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.ts";
+import { _resetPsEvidenceCache, currentProcView, onProcLoop, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.ts";
 import type { Store } from "./store.ts";
 
 /** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
@@ -61,7 +61,7 @@ const error = (code: string, message: string) => Object.assign(new Error(message
 export function retryUnknown<T>(store: Store, attempt: () => T, unknown: (answer: T) => boolean): T {
   for (let i = 0; ; i++) {
     const answer = attempt();
-    if (!unknown(answer) || i >= UNKNOWN_RETRY_DELAYS_MS.length || store.db.isTransaction) return answer;
+    if (!unknown(answer) || i >= UNKNOWN_RETRY_DELAYS_MS.length || store.db.isTransaction || onProcLoop()) return answer;
     sleepSync(UNKNOWN_RETRY_DELAYS_MS[i]);
   }
 }
@@ -426,8 +426,8 @@ export class IdentityLeases {
         if (!result.row) throw error("IDENTITY_LEASE_LOST", `identity ${name} lease is no longer usable; explicitly reclaim it`);
         return result.row;
       }
-      // Never inspect or sleep while an outer transaction holds the write lock: fail fast there, as before.
-      if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction) throw error("IDENTITY_STATUS_UNKNOWN", `identity ${name} process status is unknown; retry this lease token after inspection recovers`);
+      // Never inspect or sleep while an outer transaction holds the write lock, nor on the MCP loop (T997): fail fast there.
+      if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction || onProcLoop()) throw error("IDENTITY_STATUS_UNKNOWN", `identity ${name} process status is unknown; retry this lease token after inspection recovers`);
       sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt]);
     }
   }
@@ -480,7 +480,7 @@ export class IdentityLeases {
         return this.withObservedOnce(name, token, attempt === 0 ? observed : this.freshObservation(name), operation, readOnly);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "IDENTITY_STATUS_UNKNOWN") throw e;
-        if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction) throw e; // no sleeping under an outer write lock
+        if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction || onProcLoop()) throw e; // no sleeping under an outer write lock, nor on the MCP loop (T997: a retry there reads nothing new)
         sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt]);
       }
     }

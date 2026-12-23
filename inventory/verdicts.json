@@ -3231,7 +3231,7 @@
   "module:src/proc.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by 22 src modules; process identity (pid plus start time), the proc table and session-id trackers.",
+   "reason": "Imported by 22 src modules; process identity (pid plus start time), the proc table and session-id trackers. T997: MCP tool calls read process evidence off the event loop before their synchronous handler.",
    "tests": [
     "control-republish.test.ts",
     "handover-lease-session.test.ts",
@@ -3247,6 +3247,7 @@
     "mcp-connection-endpoint.test.ts",
     "mcp-connection.test.ts",
     "mcp-lifecycle.test.ts",
+    "mcp-proc-loop.test.ts",
     "mcp-startup-fastpath.test.ts",
     "opencode-serve-ancestor.test.ts",
     "policy-followup-regressions.test.ts",

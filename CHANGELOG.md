@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.108
+
+- **No process reads on the MCP event loop (T997).** Every MCP tool call reads the process tables in the background before its handler runs, so a slow cold read no longer stalls other calls in the same MCP process. The handler answers from those tables. A read that fails or times out leaves the process unknown, never live, and lease checks still refuse.
 
 - **Responsive MCP backlog reads (T994, T995, T996).** An MCP ping can complete while a project backlog read checks holder processes. The RPC worker checks the caller's lease and counts mail in one read snapshot. Relay sessions share the worker. The single-file build includes it too.
 

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { basename, dirname } from "node:path";
 import { readFileSync, readlinkSync } from "node:fs";
-import { procSeams, procTable } from "./proc.js";
+import { noteLoopMiss, onProcLoop, procSeams, procTable } from "./proc.js";
 import { noteLockedMiss, noteProcRead, underWriteLock } from "./write-lock.js";
 const RUNTIME = /^(?:node|bun)(?:\.exe)?$/;
 /** One argv0 for a pid. Linux uses the procfs exe path. A bare name has no known directory. */
@@ -34,6 +34,12 @@ function darwinArgv0(pids) {
             out.set(pid, "");
         return out;
     } // T968: unknown, fails closed
+    if (onProcLoop()) {
+        noteLoopMiss("a ps argv read");
+        for (const pid of pids)
+            out.set(pid, "");
+        return out;
+    } // T997: never on the MCP loop; unknown
     noteProcRead("a ps argv read");
     const result = spawnSync("ps", ["-ww", "-o", "pid=,args=", "-p", pids.join(",")], { encoding: "utf8", timeout: 1000 });
     for (const line of (result.stdout ?? "").split("\n")) {
@@ -127,6 +133,10 @@ export function processArgsTable(pids) {
         noteLockedMiss("a process argv table read");
         return out;
     } // T968: an empty map is a failed read: callers fail closed
+    if (onProcLoop()) {
+        noteLoopMiss("a process argv table read");
+        return out;
+    } // T997: never a ps spawn on the MCP loop
     noteProcRead("a process argv table read");
     try {
         if (procSeams.platform === "linux") {

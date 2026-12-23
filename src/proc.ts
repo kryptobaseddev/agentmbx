@@ -34,11 +34,27 @@ const residentStart = new Map<number, string>();
 export const processEvidenceSpawns = { count: 0 };
 
 type PsOptions = { env: NodeJS.ProcessEnv; timeout?: number; stdio?: StdioOptions };
-/** Test seam (T332): the platform branch and the ps runner. Production code never reassigns either. */
-export const procSeams: { platform: NodeJS.Platform; ps: (args: string[], options: PsOptions) => string } = {
+/** Test seam (T332): the platform branch and the ps runners. Production code never reassigns them. */
+export const procSeams: { platform: NodeJS.Platform; ps: (args: string[], options: PsOptions) => string; psAsync: (args: string[], options: PsOptions) => Promise<string> } = {
   platform: process.platform,
   ps: (args, options) => execFileSync("ps", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...options }),
+  psAsync: (args, options) => new Promise((resolve, reject) => execFile("ps", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: options.env, timeout: options.timeout },
+    (e, out) => (e ? reject(e) : resolve(out)))),
 };
+
+/**
+ * T997: an MCP tool call runs its synchronous handler on the event loop, where a cold ps read stalls every other call of the
+ * process. prefetchProcEvidence reads the tables off the loop first; inside onEventLoop, process reads answer from them (or from
+ * a cache still fresh) and a miss is unknown, never a synchronous read. Linux reads /proc files, no spawn, so it is exempt.
+ * `guard` (MBX_TEST_PROC_LOOP=1, or set in a test) records each miss in `violations`; `fresh` (tests) makes every prefetch read.
+ */
+export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
+/** True while an MCP tool handler runs on the event loop (see loopSeams). */
+export const onProcLoop = (): boolean => loopSeams.depth > 0 && procSeams.platform !== "linux";
+/** Called where a read on the loop answers unknown because the call's prefetch left nothing fresh. */
+export function noteLoopMiss(what: string): void {
+  if (loopSeams.guard) loopSeams.violations.push(`${what} on the MCP event loop\n${new Error().stack?.split("\n").slice(2, 10).join("\n") ?? ""}`);
+}
 
 /** Synchronous sleep for retry backoff; evidence paths must stay synchronous. */
 export const sleepSync = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
@@ -81,25 +97,35 @@ export function readLinuxProcess(pid: number, bootId?: string): (Proc & { dead: 
 function readProcTable(maxAgeMs: number): Map<number, Proc> {
   if (cache && Date.now() - cache.at < maxAgeMs) return cache.table;
   noteProcRead("a process table read");
-  const table = new Map<number, Proc>();
-  try {
-    if (procSeams.platform === "linux") {
+  if (procSeams.platform === "linux") {
+    const table = new Map<number, Proc>();
+    try {
       const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
       for (const entry of readdirSync("/proc")) {
         if (!/^\d+$/.test(entry)) continue;
         const p = readLinuxProcess(Number(entry), boot);
         if (p && !p.dead) table.set(Number(entry), { ppid: p.ppid, start: p.start });
       }
-    } else {
-      processEvidenceSpawns.count += 1;
-      const out = procSeams.ps(["-A", "-o", "pid=,ppid=,lstart="], { env: { ...process.env, LC_ALL: "C" } });
-      for (const line of out.split("\n")) {
-        const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
-        if (m) table.set(Number(m[1]), { ppid: Number(m[2]), start: m[3] });
-      }
-    }
-  } catch { /* unavailable process inventory: proof-required callers fail closed */ }
-  cache = { at: Date.now(), table };
+    } catch { /* unavailable process inventory: proof-required callers fail closed */ }
+    return keepProcTable(Date.now(), table);
+  }
+  processEvidenceSpawns.count += 1;
+  let out: string | null = null;
+  try { out = procSeams.ps(PROC_TABLE_ARGS, { env: { ...process.env, LC_ALL: "C" } }); } catch { /* unavailable: fail closed */ }
+  return keepProcTable(Date.now(), parseProcTable(out));
+}
+const PROC_TABLE_ARGS = ["-A", "-o", "pid=,ppid=,lstart="];
+function parseProcTable(out: string | null): Map<number, Proc> {
+  const table = new Map<number, Proc>();
+  for (const line of (out ?? "").split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (m) table.set(Number(m[1]), { ppid: Number(m[2]), start: m[3] });
+  }
+  return table;
+}
+/** Cache a table (an empty one too: a failed read answers unknown for the cache window) and remember this process's birth. */
+function keepProcTable(at: number, table: Map<number, Proc>): Map<number, Proc> {
+  cache = { at, table };
   for (const pid of [process.pid, process.ppid]) {
     if (residentStart.has(pid)) continue;
     const start = table.get(pid)?.start;
@@ -120,8 +146,14 @@ export function procTable(maxAgeMs = 2_000): Map<number, Proc> {
     noteLockedMiss("a process table read");
     return new Map();
   }
-  if (!snapshot) return readProcTable(maxAgeMs);
-  return snapshot.table = readProcTable(maxAgeMs);
+  const table = onProcLoop() ? loopProcTable(maxAgeMs) : readProcTable(maxAgeMs);
+  return snapshot ? snapshot.table = table : table;
+}
+/** T997: on the MCP loop, the table this call's prefetch read, or one still fresh; else empty (unknown). Never reads. */
+function loopProcTable(maxAgeMs: number): Map<number, Proc> {
+  if (cache && (cache.at >= loopSeams.sinceWall || Date.now() - cache.at < maxAgeMs)) return cache.table;
+  noteLoopMiss("a process table read");
+  return new Map();
 }
 
 /** T969: under the store write lock, true when no process table read before the lock answers (procTable() would be empty and
@@ -192,16 +224,20 @@ let psEvidence: { at: number; table: Map<number, PsEvidence> } | null = null;
 export function psEvidenceTable(maxAgeMs = PS_EVIDENCE_MAX_AGE_MS, timeoutMs = PS_EVIDENCE_TIMEOUT_MS): { at: number; table: Map<number, PsEvidence> } | null {
   if (psEvidence && performance.now() - psEvidence.at <= maxAgeMs) return psEvidence;
   if (underWriteLock()) { noteLockedMiss("a ps evidence table read"); return null; } // T968: no read under the lock; null is unknown
+  if (onProcLoop()) { // T997: this call's prefetch answers, else unknown
+    if (psEvidence && psEvidence.at >= loopSeams.sinceMono) return psEvidence;
+    noteLoopMiss("a ps evidence table read");
+    return null;
+  }
   noteProcRead("a ps evidence table read");
   const at = performance.now(); // taken before the spawn: a slow read does not extend its own freshness
   processEvidenceSpawns.count += 1;
   let out: string;
-  try {
-    out = procSeams.ps(["-A", "-o", "pid=,stat=,lstart="], {
-      timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" },
-    });
-  } catch { return null; }
+  try { out = procSeams.ps(PS_EVIDENCE_ARGS, { timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"], env: PS_UTC_ENV() }); } catch { return null; }
+  return keepPsEvidence(at, out);
+}
+const PS_EVIDENCE_ARGS = ["-A", "-o", "pid=,stat=,lstart="];
+function keepPsEvidence(at: number, out: string): { at: number; table: Map<number, PsEvidence> } | null {
   const table = new Map<number, PsEvidence>();
   for (const line of out.split("\n")) {
     const m = /^\s*(\d+)\s+(\S+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4})\s*$/.exec(line);
@@ -216,6 +252,45 @@ export const warmPsEvidenceTable = (): { at: number; table: Map<number, PsEviden
   psEvidence && performance.now() - psEvidence.at <= PS_EVIDENCE_MAX_AGE_MS ? psEvidence : null;
 
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
+
+/** A prefetch re-reads a table this close to the end of its cache window, so it cannot expire while the handler runs. */
+const LOOP_REFRESH_MARGIN_MS = 500;
+/** Each prefetch read gets this long; past it the read answers nothing and the handler's lookups are unknown. */
+const LOOP_READ_TIMEOUT_MS = 1000;
+let tableRead: Promise<void> | null = null, evidenceRead: Promise<void> | null = null;
+/**
+ * T997: read the process table and the ps evidence table off the event loop, for an MCP tool call about to run its synchronous
+ * handler under onEventLoop. A table still fresh enough is kept; concurrent calls share one read. Returns the call's start, from
+ * which reads answer on the loop. Never rejects: a failed or timed-out read is unknown.
+ */
+export async function prefetchProcEvidence(): Promise<{ wall: number; mono: number }> {
+  const fresh = loopSeams.fresh, since = { wall: Date.now(), mono: performance.now() };
+  if (procSeams.platform === "linux") return since;
+  const reads: Promise<void>[] = [];
+  if (fresh || !cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS) {
+    reads.push(tableRead ??= (async () => {
+      processEvidenceSpawns.count += 1;
+      const out = await procSeams.psAsync(PROC_TABLE_ARGS, { env: { ...process.env, LC_ALL: "C" }, timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
+      keepProcTable(Date.now(), parseProcTable(out));
+    })().finally(() => { tableRead = null; }));
+  }
+  if (fresh || !psEvidence || performance.now() - psEvidence.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS) {
+    reads.push(evidenceRead ??= (async () => {
+      const at = performance.now();
+      processEvidenceSpawns.count += 1;
+      const out = await procSeams.psAsync(PS_EVIDENCE_ARGS, { env: PS_UTC_ENV(), timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
+      if (out !== null) keepPsEvidence(at, out);
+    })().finally(() => { evidenceRead = null; }));
+  }
+  await Promise.all(reads);
+  return since;
+}
+/** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
+export function onEventLoop<T>(since: { wall: number; mono: number }, fn: () => T): T {
+  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono };
+  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono });
+  try { return fn(); } finally { Object.assign(loopSeams, prior); }
+}
 
 // ---- T935: targeted, fresh process reads for one MBXRPC1 request -------------------------------------------------------
 
@@ -260,6 +335,10 @@ export const readProcsFresh = (pids: Iterable<number>, timeoutMs = 1000): Map<nu
   // T968: under the store write lock nothing is read: every pid is unknown (null), so the check refuses or retries after it.
   if (underWriteLock()) {
     if (want.length) noteLockedMiss("a fresh process read");
+    return new Map(want.map((pid) => [pid, null]));
+  }
+  if (want.length && onProcLoop()) { // T997: never a synchronous read on the MCP loop; unknown
+    noteLoopMiss("a fresh process read");
     return new Map(want.map((pid) => [pid, null]));
   }
   if (want.length) noteProcRead("a fresh process read");

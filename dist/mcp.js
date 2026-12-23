@@ -39,7 +39,7 @@ import { leadProbe, leadStateBrief } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
-import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
+import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { installKind, version } from "./version.js";
 import { connectorKey } from "./diagnostics.js";
@@ -1728,6 +1728,7 @@ async function configureMcp(server, node, startupClosed, p) {
         catch { /* best effort: diagnostics then reports no observation */ }
     };
     const register = server.registerTool.bind(server);
+    let calls = Promise.resolve();
     let whoamiLeadProbe = {};
     // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
     // Keep message storage/idempotency fenced; this callback only formats the committed result.
@@ -1737,7 +1738,14 @@ async function configureMcp(server, node, startupClosed, p) {
         tools.push(name);
         if (cb.constructor.name === "AsyncFunction")
             throw new Error(`MCP handler ${name} must be synchronous to preserve its lease fence`);
+        // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
+        // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
         return register(name, config, (...a) => {
+            const turn = calls.then(prefetchProcEvidence).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+            calls = turn.then(() => { }, () => { });
+            return turn.then((x) => x.r);
+        });
+        function call(...a) {
             try {
                 node.store.assertCurrent(version());
             }
@@ -1878,7 +1886,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 Object.assign(state, before);
                 throw e;
             }
-        });
+        }
     };
     const handoff = (agent) => ({ agent, address: `${agent}@${node.host}`, role: registeredIdentity(node.store, agent)?.role ?? null, unread: node.unreadCount(agent),
         missed: missedCount(node.store, agent).missed,
