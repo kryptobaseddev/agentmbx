@@ -115,6 +115,20 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
   assert.doesNotMatch(inst, /call mbx_whoami, then mbx_inbox/);
 });
 
+test("T1016: an id-only mbx_send reply preserves signed metadata", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-mcp-metadata-reply-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  const original = sendLeased(n, { from: "boss", to: ["planner"], subject: "claim", body: "continue", kind: "request" }).envelope;
+  const { c } = await client(home, "planner");
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const task = buildTaskMetadata({ op: "claim", stage: "applied", task: "T42", seq: 1, epoch: 1, holder: { agent: "planner@alpha", session: "session_t42" } }).task;
+  const result = await c.callTool({ name: "mbx_send", arguments: { id: original.id, body: "applied", metadata: { task } } });
+  assert.notEqual(result.isError, true, textOf(result));
+  const id = (result.structuredContent as { id: string }).id;
+  const stored = JSON.parse(n.read(id, "planner").envelope) as Parameters<typeof readTaskMeta>[0];
+  assert.deepEqual(readTaskMeta(stored), { ok: true, task });
+});
+
 test("channel mode: a new request pushes a notifications/claude/channel wake without the message body", async () => {
   const home = mkdtempSync(join(tmpdir(), "mbx-mcp-"));
   new MbxNode(home, { host: "alpha" }).close();
