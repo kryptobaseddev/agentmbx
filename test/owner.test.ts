@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { tmpdir } from "node:os";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../src/cli.ts";
@@ -93,19 +93,37 @@ test("T854: real lead set, grant, context and revoke use a signed project record
   await createKeychainOwner(home, fake.path);
   n.registerAgent("member");
   noteProject(n.store, "member", project, true);
+  // T1021: the MCP server and the lead CLI run the committed dist (CI's check-dist keeps it identical to src), not src through
+  // AGENTMBX_DEV: with HOME a fresh temp dir every start compiles cold, and src's type stripping made the first lead call time
+  // out on macOS Intel runners. HOME is a temp dir, so dev mode's guards on the developer's real home are not needed here.
   const env = { HOME: base, PATH: base + ":" + process.env.PATH, MBX_HOME: home, MBX_AUTH_HELPER: fake.path,
-    MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1", AGENTMBX_DEV: "1" };
+    MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1" };
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], cwd: project,
     env: { ...env, MBX_AGENT: "boss", MBX_CLI: "claude" } }));
   const me = (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string };
   assert.equal(me.agent, "boss");
   const sid = n.store.db.prepare("SELECT session_id FROM sessions WHERE agent=? AND session_key IS NOT NULL").get(me.agent)!.session_id as string;
+  // T1021: each lead call runs under a phase tracer (stderr only, never printed on a pass). A failed spawn's message carries the
+  // elapsed time and the partial stderr; a timeout also carries the host's load, CPU count and live node processes.
+  const trace = `--import=${fileURLToPath(new URL("./fixtures/spawn-trace.mjs", import.meta.url))}`;
+  const diagnose = (r: ReturnType<typeof spawnSync>, ms: number): string => {
+    let context = "";
+    if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+      let nodes = "unknown";
+      try { nodes = String(execFileSync("/bin/ps", ["-A", "-o", "comm"], { encoding: "utf8" }).split("\n").filter((c) => /(^|\/)node$/.test(c.trim())).length); }
+      catch { /* ps unavailable */ }
+      context = `\nloadavg ${loadavg().map((l) => l.toFixed(2)).join(" ")}, availableParallelism ${availableParallelism()}, live node processes ${nodes}`;
+    }
+    return `lead spawn failed after ${ms} ms${context}\nstderr so far:\n${String(r.stderr ?? "")}`;
+  };
   const lead = (args: string[], cancel = false) => {
+    const started = Date.now();
     const r = spawnSync(process.execPath, [bin, "lead", ...args, "--project", project], { cwd: project, encoding: "utf8", timeout: 15_000,
-      env: { ...env, ...(cancel ? { FAKE_AUTH_MODE: "cancel" } : {}) } });
+      env: { ...env, NODE_OPTIONS: trace, ...(cancel ? { FAKE_AUTH_MODE: "cancel" } : {}) } });
+    if (r.error) r.error.message += `\n${diagnose(r, Date.now() - started)}`;
     assert.ifError(r.error);
     if (cancel) { assert.notEqual(r.status, 0); assert.match(r.stderr, /cancel/i); }
-    else assert.equal(r.status, 0, r.stderr);
+    else assert.equal(r.status, 0, r.status === 0 ? undefined : diagnose(r, Date.now() - started));
     return r.stdout;
   };
   const granted = () => leadGrantFor(n, "member", { cwd: project, class: "outward-reversible" }).ok;
