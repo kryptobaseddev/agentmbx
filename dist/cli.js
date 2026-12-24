@@ -40,7 +40,7 @@ import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRe
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
-import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
+import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, relayUrlKey, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
 import { installKind, version } from "./version.js";
@@ -1298,7 +1298,7 @@ async function run(argv) {
             if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 60 || ttl > 3600))
                 die("--ttl must be 60-3600 seconds");
             const enrolmentId = str("enrolment");
-            const sameRelay = prev && relay.replace(/\/+$/, "") === prev.relay.replace(/\/+$/, "");
+            const sameRelay = prev && relayUrlKey(relay) === relayUrlKey(prev.relay);
             if (prev && !enrolmentId) {
                 // A cached enrolment belongs to its relay, even on an explicit or due renewal.
                 if (!sameRelay)
@@ -1309,7 +1309,7 @@ async function run(argv) {
             }
             const ttlS = ttl !== undefined && prev && sameRelay && (!enrolmentId || enrolmentId === prev.enrolment.rec.id)
                 ? Math.min(ttl, prev.enrolment.rec.max_lease_s) : ttl;
-            const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS, pinnedRelayPub: node.store.get(`relay-key:${relay}`) ?? null });
+            const s = await renewLease(node.home, name, { relay, enrolmentId, ttlS, pinnedRelayPub: pinnedRelayKey(relayPins(node), relay) });
             node.store.audit("relay_lease.renewed", { agent: name, enrolment_id: s.lease.enrolment_id, exp: s.lease.exp });
             return show(s);
         }
@@ -1671,7 +1671,7 @@ If the codes differ, do not approve: someone is in the middle.`);
                         process.stderr.write(`[mbx] relay move pass failed: ${e.message}\n`);
                     }
                     // H2: keep relay-issued identity leases of agents sending from this host fresh (renew at 2/3 of the lifetime)
-                    const leases = await renewDueLeases(node.home, (r) => node.store.get(`relay-key:${r}`) ?? null);
+                    const leases = await renewDueLeases(node.home, (r) => pinnedRelayKey(relayPins(node), r));
                     for (const x of leases.failed)
                         process.stderr.write(`[mbx] relay lease for ${x.agent}: ${x.error}\n`);
                 }
@@ -1964,6 +1964,7 @@ async function identityBackup(action, file, force) {
     console.log("If this machine's address changed, peers still dial the old one: re-pair or update the peer address there. Then: agentmbx daemon install; agentmbx doctor");
 }
 // ---- token pairing ---------------------------------------------------------------------------
+const relayPins = (node) => node.store.db.prepare("SELECT k, v FROM kv WHERE k LIKE 'relay-key%'").all();
 const stuckHosts = (node) => node.store.db.prepare("SELECT DISTINCT host FROM outbox WHERE attempts>=2").all().map((r) => r.host);
 const withPort = (a) => (/:\d+$/.test(a) ? a : `${a}:${DEFAULT_PORT}`);
 async function pairToken(node, ttl = "10m") {
