@@ -126,13 +126,16 @@ test("T718: a Kimi reply survives the prompt hook's alias-to-session rebind", as
   assert.notEqual(reply.isError, true, JSON.stringify(reply.content));
 });
 
-async function assertT718ConnectorRefused(t: TestContext, cli: "kimi" | "claude", tamper: (n: MbxNode, key: string) => void) {
+async function assertT718ConnectorRefused(t: TestContext, cli: "kimi" | "claude", tamper: (n: MbxNode, key: string) => void, assertNoFollow = false) {
   const { spawnSync } = await import("node:child_process");
   const home = mkdtempSync(join(tmpdir(), "mbx-t718-refused-"));
   const n = new MbxNode(home, { host: "alpha" }), c = new Client({ name: "kimi-rebind-refused", version: "1" });
   t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_CLI: cli, MBX_AGENT: "worker", MBX_NO_DESKTOP: "1", MBX_DEBUG: "" } as Record<string, string>;
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], env }));
+  const transport = new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], env, stderr: "pipe" });
+  let stderr = "";
+  transport.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+  await c.connect(transport);
   assert.equal(((await c.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string }).agent, "worker");
   const connectorKey = (n.store.db.prepare("SELECT session_key FROM sessions WHERE agent='worker' AND session_key IS NOT NULL LIMIT 1").get() as { session_key: string } | undefined)?.session_key;
   assert.ok(connectorKey);
@@ -148,6 +151,7 @@ async function assertT718ConnectorRefused(t: TestContext, cli: "kimi" | "claude"
   assert.equal(reply.isError, true, JSON.stringify(reply.content));
   assert.equal(JSON.stringify(n.sessionsFor("worker")), bindings, "the refused lookup never rebinds the connector");
   assert.equal(n.store.db.prepare("SELECT count(*) n FROM messages WHERE from_addr='worker@alpha'").get()?.n, 0, "the fenced send writes nothing");
+  if (assertNoFollow) assert.doesNotMatch(stderr, /could not follow the provider session/, "the lookup itself refuses before followSession can renew a replaced token");
 }
 
 test("T718: a different connector key cannot follow the Kimi lease", async (t) => {
@@ -159,7 +163,7 @@ test("T718: a different connector key cannot follow the Kimi lease", async (t) =
 test("T718: a replaced lease token cannot follow the Kimi lease", async (t) => {
   await assertT718ConnectorRefused(t, "kimi", (n) => {
     n.store.db.prepare("UPDATE identity_leases SET token='t718-replaced-token' WHERE name='worker'").run();
-  });
+  }, true);
 });
 
 test("T718: the connector-side rebind lookup is Kimi-only", async (t) => {
