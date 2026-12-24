@@ -53,7 +53,7 @@ import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText
 import { onWakeBump, rewatchWakeBump } from "./wake-bump.ts";
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
-import { GENERATION_SEQ_ENV, generationSeq, recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
+import { clearMcpGenerations, GENERATION_SEQ_ENV, generationSeq, recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
 import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
@@ -230,6 +230,7 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
     return true;
   }
   process.stderr.write("[mbx] exec replacement unavailable; using legacy spawn handover (up to two MCP processes).\n");
+  if (!process.env[REEXEC_ENV]) clearMcpGenerations(lifecycle.home, originalPid); // T1014: never a stale record under a reused pid
   let child: ReturnType<typeof spawn>;
   try {
     child = handoverSpawn(parentAgent, providerPid, detached, originalPid);
