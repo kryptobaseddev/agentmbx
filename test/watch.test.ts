@@ -1,6 +1,6 @@
 // T033: a session with no external wake API (Kimi Code terminal) wakes itself with a background `agentmbx watch`,
 // which exits with a no-body hint when mail that wants it arrives. While it runs the daemon defers to it.
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -124,6 +124,49 @@ test("T718: a Kimi reply survives the prompt hook's alias-to-session rebind", as
   assert.equal(n.store.db.prepare("SELECT session_id FROM identity_leases WHERE name='worker'").get()?.session_id, "session_t718");
   const reply = await c.callTool({ name: "mbx_reply", arguments: { id: request.id, body: "reply after the hook rebind" } });
   assert.notEqual(reply.isError, true, JSON.stringify(reply.content));
+});
+
+async function assertT718ConnectorRefused(t: TestContext, cli: "kimi" | "claude", tamper: (n: MbxNode, key: string) => void) {
+  const { spawnSync } = await import("node:child_process");
+  const home = mkdtempSync(join(tmpdir(), "mbx-t718-refused-"));
+  const n = new MbxNode(home, { host: "alpha" }), c = new Client({ name: "kimi-rebind-refused", version: "1" });
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_CLI: cli, MBX_AGENT: "worker", MBX_NO_DESKTOP: "1", MBX_DEBUG: "" } as Record<string, string>;
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], env }));
+  assert.equal(((await c.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string }).agent, "worker");
+  const connectorKey = (n.store.db.prepare("SELECT session_key FROM sessions WHERE agent='worker' AND session_key IS NOT NULL LIMIT 1").get() as { session_key: string } | undefined)?.session_key;
+  assert.ok(connectorKey);
+  const request = sendLeased(n, { from: "boss", to: ["worker"], subject: "reply after rebind", body: "continue", kind: "request" }).envelope;
+  if (cli === "kimi") {
+    const prompt = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "hook", "prompt", "--cli", "kimi"],
+      { input: JSON.stringify({ session_id: "session_t718", cwd: process.cwd(), prompt: "continue" }), encoding: "utf8", env });
+    assert.equal(prompt.status, 0, prompt.stderr);
+  }
+  tamper(n, connectorKey);
+  const bindings = JSON.stringify(n.sessionsFor("worker"));
+  const reply = await c.callTool({ name: "mbx_reply", arguments: { id: request.id, body: "must stay refused" } });
+  assert.equal(reply.isError, true, JSON.stringify(reply.content));
+  assert.equal(JSON.stringify(n.sessionsFor("worker")), bindings, "the refused lookup never rebinds the connector");
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM messages WHERE from_addr='worker@alpha'").get()?.n, 0, "the fenced send writes nothing");
+}
+
+test("T718: a different connector key cannot follow the Kimi lease", async (t) => {
+  await assertT718ConnectorRefused(t, "kimi", (n) => {
+    n.store.db.prepare("UPDATE sessions SET session_key='t718-different-connector' WHERE agent='worker'").run();
+  });
+});
+
+test("T718: a replaced lease token cannot follow the Kimi lease", async (t) => {
+  await assertT718ConnectorRefused(t, "kimi", (n) => {
+    n.store.db.prepare("UPDATE identity_leases SET token='t718-replaced-token' WHERE name='worker'").run();
+  });
+});
+
+test("T718: the connector-side rebind lookup is Kimi-only", async (t) => {
+  await assertT718ConnectorRefused(t, "claude", (n) => {
+    n.store.db.prepare("UPDATE sessions SET session_id='session_t718' WHERE agent='worker'").run();
+    n.store.db.prepare("UPDATE identity_leases SET session_id='session_t718' WHERE name='worker'").run();
+  });
 });
 
 test("T435: agentmbx watch exits for unread desktop-notified mail and ignores read mail", async (t) => {

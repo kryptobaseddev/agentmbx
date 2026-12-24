@@ -2,6 +2,8 @@
 
 ## 0.5.108
 
+- **Kimi sends survive the prompt hook's session rebind (T718).** A Kimi MCP connector follows its own held lease to the real session after the prompt hook replaces its provisional alias. The lookup requires the same connector key, agent and live lease token, so another connector, a replaced or released token, and non-Kimi sessions remain fenced off.
+
 - **Agent enrolment and lease renewal (T858).** `owner enrol-agent` accepts `--agent`. Enrolment and revocation honor `--project`. Switching relays requires an explicit enrolment. An explicit `--ttl` requests a fresh lease within the stored enrolment’s limit.
 - **A delayed spawn event no longer closes a legacy-reload session (T1008).** Where exec replacement is unavailable, if one generation's spawn event was delayed while its successor handed over again, the successor's record write was skipped and the late write then pointed the original proxy at a generation that had already exited, so the proxy closed the transport. Each spawned generation now knows the pid of the generation that spawned it, and its record write may replace that spawner's record, so the late write is the one skipped. The reload seam tests now hold and release the proxy and the spawn event explicitly, and fail on the old code every run.
 
