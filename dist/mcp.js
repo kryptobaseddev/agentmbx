@@ -2341,7 +2341,7 @@ async function configureMcp(server, node, startupClosed, p) {
      *  owner's own agents coordinating, in any project), so it starts no fence; only a declared outside source does. */
     const evidencedOrigin = (origin, payload) => origin === "external" && payload !== "firsthand-outside" && payload !== "derived-outside"
         ? { origin: "agent", warnings: [UNEVIDENCED_EXTERNAL] } : { origin, warnings: [] };
-    const sendReply = (id, body, kind, needs_reply, origin, provenance, note, urgent = false, onBehalfOf, once) => {
+    const sendReply = (id, body, kind, needs_reply, origin, provenance, note, urgent = false, onBehalfOf, once, metadata) => {
         const { agent } = current();
         const m = node.read(id, agent);
         // T780: following up on a message you sent goes to its recipients, not back to yourself. A note you
@@ -2355,7 +2355,7 @@ async function configureMcp(server, node, startupClosed, p) {
         const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
         const ev = evidencedOrigin(origin, provenance.payload);
         const rel = relay(ev.origin, to);
-        const r = node.send({ from: agent, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
+        const r = node.send({ from: agent, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}), ...(metadata !== undefined ? { metadata } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
         return afterLease(() => {
             const recipients = recipientReceipts(node, r.envelope.id, r.targets);
             const notes = [ownNote, note].filter(Boolean).join("; ");
@@ -2381,13 +2381,14 @@ async function configureMcp(server, node, startupClosed, p) {
             id: z.string().min(6).optional().describe("alias of reply_to. With no `to`, the call is sent exactly as mbx_reply {id, body}"),
             needs_reply: z.boolean().default(false).describe("you need an answer; also makes message/reply wake the recipient"),
             urgent: z.boolean().default(false).describe("wake named recipients now even for kind message/reply (mentions them); refused with status or *"),
-            on_behalf_of: z.string().min(1).max(40).optional().describe("sub-agent this mailbox is fronting, a name like agent-6, not an address; a reply that omits it keeps the label of the message it answers"),
+            on_behalf_of: z.string().min(1).max(40).optional().describe("sub-agent name, not an address"),
+            metadata: z.record(z.string(), z.unknown()).optional().describe("signed, unencrypted JSON metadata; relays can read it; no secrets"),
             refs: z.array(z.string()).max(20).default([]),
             idempotency_key: z.string().max(100).optional().describe("same key twice sends only once"),
             origin: z.enum(["agent", "external"]).optional().describe("external only when the body carries outside content (web page, issue, PR comment, email); requires payload firsthand-outside or derived-outside, else it is sent as agent mail. Never for coordination between agents"),
             ...provenanceSchema,
         },
-    }, ({ to, subject, body, kind, reply_to, id, needs_reply, urgent, on_behalf_of, refs, idempotency_key, origin, context, payload, sources }) => {
+    }, ({ to, subject, body, kind, reply_to, id, needs_reply, urgent, on_behalf_of, metadata, refs, idempotency_key, origin, context, payload, sources }) => {
         const { agent } = current();
         if (idempotency_key) {
             const prev = node.store.get(`idem:${agent}:${idempotency_key}`);
@@ -2404,7 +2405,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 throw new Error("mbx_send needs a body; to answer a message use mbx_reply {id, body}");
             // TBD-SEND: the key commits with the reply itself (node.send's `once`).
             try {
-                return sendReply(target, body, kind ?? "reply", needs_reply, origin, { context, payload, sources }, `treated as a reply to ${target}; mbx_reply is the reply tool`, urgent, on_behalf_of, idempotency_key ? { key: idempotency_key } : undefined);
+                return sendReply(target, body, kind ?? "reply", needs_reply, origin, { context, payload, sources }, `treated as a reply to ${target}; mbx_reply is the reply tool`, urgent, on_behalf_of, idempotency_key ? { key: idempotency_key } : undefined, metadata);
             }
             catch (error) {
                 const dup = error;
@@ -2431,7 +2432,7 @@ async function configureMcp(server, node, startupClosed, p) {
         // TBD-SEND: the key is recorded in the transaction that stores the message (node.send's `once`), never as a later write.
         let r;
         try {
-            r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }), idempotency_key ? { key: idempotency_key } : undefined);
+            r = node.send({ from: agent, to, subject: fit.subject, body, kind: kind ?? "message", reply_to, thread, needs_reply, refs, urgent, ...rel.draft, ...(on_behalf_of ? { onBehalfOf: on_behalf_of } : {}), ...(metadata !== undefined ? { metadata } : {}) }, session(), undefined, undefined, sendScope({ context, payload, sources }), idempotency_key ? { key: idempotency_key } : undefined);
         }
         catch (error) {
             const dup = error;
