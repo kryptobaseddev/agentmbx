@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.108
 
 - **Signed metadata survives MCP replies (T1016).** `mbx_send` accepts optional JSON `metadata`, including its reply-shaped `id` form, and carries it into the signed envelope. The field is not encrypted; relays can read it, so it must never carry secrets.
 
@@ -9,8 +9,6 @@
 - T1021: the T854 owner test runs its MCP server and lead CLI calls from the committed dist instead of src under AGENTMBX_DEV. A cold start dropped from about 550 ms to about 310 ms, measured locally. Each lead call now also runs under a test-only phase tracer (test/fixtures/spawn-trace.mjs). When a call fails, the assertion message carries the elapsed time and the partial stderr; on a timeout it also carries the load average, the CPU count and the number of live node processes. The test prints nothing extra when it passes. The 15 s timeout and the assertions are unchanged. A held SQLite write lock was ruled out as the cause of the macOS Intel timeout: holding the lock for 6 s makes `lead set` fail at 5.4 s instead of timing out.
 - T1020: the T866 cross-device test waits for the daemon to record the wake (state notified) instead of reading it once right after the stub Codex binary logs the wake, which raced the daemon's own write (seen on CI shard 3/4).
 - **Lease renewal checks the relay pin over any spelling of the relay URL (T1012).** `agent-lease renew --enrolment` and the daemon's renewals matched the pinned relay key by the URL exactly as typed, so the same relay written another way (a trailing slash, scheme or host case, its default port, dot segments) found no pin and the renewal skipped the check. Relay URLs are now parsed before they are compared (scheme and host lowercased, default port dropped, dot segments resolved, trailing slashes stripped), for the pin lookup and for the stored-lease match, so a lease from another relay key is refused. A relay URL that does not parse is refused. A renewal whose relay pin cannot be checked (URL spellings pinned to different keys, or an owner-named key not pinned yet) is refused instead of renewing unchecked.
-
-## 0.5.108
 
 - **Agent enrolment and lease renewal (T858).** `owner enrol-agent` accepts `--agent`. Enrolment and revocation honor `--project`. Switching relays requires an explicit enrolment. An explicit `--ttl` requests a fresh lease within the stored enrolment’s limit.
 - **A delayed spawn event no longer closes a legacy-reload session (T1008).** Where exec replacement is unavailable, if one generation's spawn event was delayed while its successor handed over again, the successor's record write was skipped and the late write then pointed the original proxy at a generation that had already exited, so the proxy closed the transport. Each spawned generation now knows the pid of the generation that spawned it, and its record write may replace that spawner's record, so the late write is the one skipped. The reload seam tests now hold and release the proxy and the spawn event explicitly, and fail on the old code every run.
