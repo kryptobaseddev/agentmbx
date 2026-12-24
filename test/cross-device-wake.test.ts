@@ -134,7 +134,8 @@ async function wakeReadAck(t: TestContext, path: "lan" | "relay") {
   assert.deepEqual([arrived?.from_addr, arrived?.origin, arrived?.trust], ["lead@alpha", "alpha", "verified"]);
   const sent = open(alpha.mail, n => n.store.db.prepare("SELECT state FROM relay_sent WHERE msg_id=?").get(id) as { state: string } | undefined);
   if (path === "relay") assert.ok(sent, "the relay carried it"); else assert.equal(sent, undefined, "the LAN hop carried it, not a relay");
-  assert.equal(delivery(beta.mail, id)?.state, "notified");
+  // The adapter writes its wake log before the daemon records the wake (src/wake.ts finish), so wait for the record.
+  await t.waitFor(() => assert.equal(delivery(beta.mail, id)?.state, "notified"), { timeout: 15000, interval: 200 });
   const woken = await receipt("--wait", "delivered", "--wait-ms", "15000");
   assert.notEqual(woken.state, "read"); assert.notEqual(woken.state, "acked");
 
