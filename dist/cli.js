@@ -40,7 +40,7 @@ import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRe
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
 import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
-import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
+import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, relayUrlKey, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
 import { installKind, version } from "./version.js";
@@ -1298,7 +1298,7 @@ async function run(argv) {
             if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 60 || ttl > 3600))
                 die("--ttl must be 60-3600 seconds");
             const enrolmentId = str("enrolment");
-            const sameRelay = prev && relay.replace(/\/+$/, "") === prev.relay.replace(/\/+$/, "");
+            const sameRelay = prev && relayUrlKey(relay) === relayUrlKey(prev.relay);
             if (prev && !enrolmentId) {
                 // A cached enrolment belongs to its relay, even on an explicit or due renewal.
                 if (!sameRelay)

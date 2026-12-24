@@ -141,9 +141,12 @@ export declare function checkRelayLease(e: Envelope, pins: {
 /** The project a relay base URL names (https://<host>/p/<project>), or null. */
 export declare function projectOf(relay: string): string | null;
 export declare function postOwnerRecord(relay: string, path: "/v2/agents/enrol" | "/v2/agents/revoke", rec: object, sig: string, f?: typeof fetch): Promise<Record<string, unknown>>;
-/** T1012: the relay key this host pinned for a relay URL. `relay set` stores the URL as typed, so pins match with trailing slashes
- *  stripped, the same way the stored-lease match does. A pin that cannot be checked (spellings of the URL pinned to different
- *  keys, or an owner-named key not pinned yet) throws, so the renewal is refused instead of skipping the check. */
+/** T1012: one spelling for a relay URL: parsed (scheme and host lowercased, default port dropped, dot segments resolved), then
+ *  trailing slashes stripped. A URL that does not parse is refused, never compared raw. */
+export declare function relayUrlKey(u: string): string;
+/** T1012: the relay key this host pinned for a relay URL. `relay set` stores the URL as typed, so pins match on relayUrlKey. A pin
+ *  that cannot be checked (spellings of the URL pinned to different keys, or an owner-named key not pinned yet) throws, so the
+ *  renewal is refused instead of skipping the check. A stored key whose URL does not parse cannot name this relay. */
 export declare function pinnedRelayKey(kv: {
     k: string;
     v: string;

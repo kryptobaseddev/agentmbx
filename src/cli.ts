@@ -43,7 +43,7 @@ import { sessionStartLeadAudit } from "./lead-grants.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
 import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary,
   makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
-import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
+import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, relayUrlKey, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
@@ -1079,7 +1079,7 @@ async function run(argv: string[]) {
       const ttl = str("ttl") === undefined ? undefined : Number(str("ttl"));
       if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 60 || ttl > 3600)) die("--ttl must be 60-3600 seconds");
       const enrolmentId = str("enrolment");
-      const sameRelay = prev && relay.replace(/\/+$/, "") === prev.relay.replace(/\/+$/, "");
+      const sameRelay = prev && relayUrlKey(relay) === relayUrlKey(prev.relay);
       if (prev && !enrolmentId) {
         // A cached enrolment belongs to its relay, even on an explicit or due renewal.
         if (!sameRelay) die("changing relay requires --enrolment <id>");

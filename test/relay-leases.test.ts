@@ -299,14 +299,19 @@ test("T1012 CLI: renew --enrolment with a trailing-slash relay URL checks the pi
   t.after(() => new Promise<void>(ok => { server.closeAllConnections(); server.close(() => ok()); }));
   const relay = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/p/vida";
   assert.match(await cli("relay", "set", relay), /pinned/); // the pin is stored under the URL as typed, with no trailing slash
-  const renew = (...args: string[]) => cli("agent-lease", "renew", "--as", agent, "--json", "--force", "--relay", relay + "/", "--enrolment", rec.id, ...args);
+  const renew = (url = relay + "/") => cli("agent-lease", "renew", "--as", agent, "--json", "--force", "--relay", url, "--enrolment", rec.id);
   assert.equal(JSON.parse(await renew()).current, true, "a lease signed by the pinned key renews over the slashed URL");
   signer = wrong;
   await assert.rejects(renew(), /not signed by the pinned relay key/);
+  // Other spellings of the same relay (scheme case, dot segments) find the pin too.
+  await assert.rejects(renew(relay.replace("http:", "HTTP:").replace("/p/vida", "/p/./vida")), /not signed by the pinned relay key/);
   // A pin that cannot be checked refuses the renewal instead of skipping the check.
   assert.throws(() => pinnedRelayKey([{ k: `relay-key:${relay}`, v: pinned.publicKey }, { k: `relay-key:${relay}/`, v: wrong.publicKey }], relay + "/"), /more than one pinned key/);
   assert.throws(() => pinnedRelayKey([{ k: `relay-key-expect:${relay}/`, v: "1a2b-3c4d-5e6f-7a8b" }], relay), /not pinned yet/);
   assert.equal(pinnedRelayKey([{ k: `relay-key:${relay}//`, v: pinned.publicKey }], relay), pinned.publicKey);
+  const pin = [{ k: "relay-key:https://relay.example/p/vida", v: pinned.publicKey }];
+  for (const url of ["HTTPS://Relay.Example/p/vida", "https://relay.example:443/p/vida", "https://relay.example/p/./vida/"]) assert.equal(pinnedRelayKey(pin, url), pinned.publicKey, url);
+  assert.throws(() => pinnedRelayKey(pin, "relay.example/p/vida"), /not a valid relay URL/);
 });
 
 test("H2 AC6 the daemon hook renews a stored lease at 2/3 of its lifetime, once a minute at most, and never a stopped one", async (t) => {

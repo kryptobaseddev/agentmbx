@@ -194,11 +194,19 @@ export async function postOwnerRecord(relay: string, path: "/v2/agents/enrol" | 
   return j;
 }
 
-/** T1012: the relay key this host pinned for a relay URL. `relay set` stores the URL as typed, so pins match with trailing slashes
- *  stripped, the same way the stored-lease match does. A pin that cannot be checked (spellings of the URL pinned to different
- *  keys, or an owner-named key not pinned yet) throws, so the renewal is refused instead of skipping the check. */
+/** T1012: one spelling for a relay URL: parsed (scheme and host lowercased, default port dropped, dot segments resolved), then
+ *  trailing slashes stripped. A URL that does not parse is refused, never compared raw. */
+export function relayUrlKey(u: string): string {
+  try { return new URL(u).href.replace(/\/+$/, ""); }
+  catch { throw Object.assign(new Error(`${u}: not a valid relay URL`), { code: "USAGE_ERROR" }); }
+}
+
+/** T1012: the relay key this host pinned for a relay URL. `relay set` stores the URL as typed, so pins match on relayUrlKey. A pin
+ *  that cannot be checked (spellings of the URL pinned to different keys, or an owner-named key not pinned yet) throws, so the
+ *  renewal is refused instead of skipping the check. A stored key whose URL does not parse cannot name this relay. */
 export function pinnedRelayKey(kv: { k: string; v: string }[], relay: string): string | null {
-  const norm = (u: string) => u.replace(/\/+$/, ""), want = norm(relay), pins = new Set<string>();
+  const want = relayUrlKey(relay), pins = new Set<string>();
+  const norm = (u: string) => { try { return relayUrlKey(u); } catch { return null; } };
   let expected = false;
   for (const { k, v } of kv) {
     if (k.startsWith("relay-key:") && norm(k.slice(10)) === want) pins.add(v);
