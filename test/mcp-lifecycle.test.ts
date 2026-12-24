@@ -12,6 +12,7 @@ import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { psEvidenceTable } from "../src/proc.ts";
 import { recordMcpGeneration } from "../src/mcp-lifecycle.ts";
 import { execFileSync } from "node:child_process";
+import { z } from "zod";
 
 const RELOADS = 3;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -301,15 +302,30 @@ test("a crashed current generation closes the provider transport", async t => {
   assert.equal(live, 0, `expected zero live MCP processes after current-generation crash, found ${live} (pids=${holderPids.join(",")}; stderr: ${stderrLines.join(" | ")})`);
 });
 
-// T1000: a spawn handler's write is a compare-and-set: it never replaces a record that already names a newer generation.
+// T1000, T1014: a spawn handler's write is a compare-and-set on the generation sequence: it never replaces a newer generation's record.
+// The record an older build's proxy follows stays plain {pid,start}; `recorded` parses it as that build (16e99218) did, strictly.
 test("a late generation record never replaces a newer generation's record", () => {
   const home = mkdtempSync(join(tmpdir(), "mbx-generation-cas-")), original = 4_000_001, older = 4_000_002, newer = 4_000_003;
+  const dir = join(home, "mcp-generation"), legacy = join(dir, String(original));
+  const birth = z.string().min(1).max(300).nullable(), pid = z.number().int().min(2).max(2 ** 31 - 1);
+  const recorded = () => z.object({ pid, start: birth }).strict().parse(JSON.parse(readFileSync(legacy, "utf8")));
   try {
-    recordMcpGeneration(home, original, { pid: newer, start: null });
-    recordMcpGeneration(home, original, { pid: 4_000_004, start: null }, [older, original]);
-    assert.equal(JSON.parse(readFileSync(join(home, "mcp-generation", String(original)), "utf8")).pid, newer, "a write over another generation's record is skipped");
-    recordMcpGeneration(home, original, { pid: 4_000_005, start: null }, [newer, original]);
-    assert.equal(JSON.parse(readFileSync(join(home, "mcp-generation", String(original)), "utf8")).pid, 4_000_005, "the named generation's successor is recorded");
+    mkdirSync(dir);
+    writeFileSync(legacy, JSON.stringify({ pid: older, start: null }));
+    recordMcpGeneration(home, original, { pid: newer, start: null, seq: 3 });
+    assert.equal(recorded().pid, newer, "an older build's record, without a number, never blocks the write");
+    recordMcpGeneration(home, original, { pid: 4_000_004, start: null, seq: 2 });
+    assert.equal(recorded().pid, newer, "a write with a lower number is skipped");
+    recordMcpGeneration(home, original, { pid: 4_000_004, start: null, seq: 3 });
+    assert.equal(recorded().pid, newer, "another generation's write with the same number is skipped");
+    recordMcpGeneration(home, original, { pid: newer, start: "ps-utc:Mon Oct 12 11:00:00 2026", seq: 3 });
+    assert.deepEqual(recorded(), { pid: newer, start: "ps-utc:Mon Oct 12 11:00:00 2026" }, "a generation records its own birth");
+    assert.deepEqual(JSON.parse(readFileSync(`${legacy}.v2`, "utf8")), { pid: newer, start: "ps-utc:Mon Oct 12 11:00:00 2026", seq: 3 }, "the number lives in the sibling");
+    writeFileSync(legacy, JSON.stringify({ pid: 4_000_006, start: null })); // An older build's generation records its successor.
+    recordMcpGeneration(home, original, { pid: 4_000_007, start: null, seq: 2 });
+    assert.equal(recorded().pid, 4_000_007, "a number that no longer names the recorded generation never blocks the write");
+    recordMcpGeneration(home, original, { pid: 4_000_005, start: null, seq: 4 });
+    assert.equal(recorded().pid, 4_000_005, "a higher number is recorded");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -390,5 +406,152 @@ test("a held spawn event of one generation never points the proxy at an exited l
   assert.ok(alive(proxy), `the proxy must keep the transport open (followed ${followed()}, N ${n}, N+1 ${n1}; stderr: ${stderrLines.join(" | ")})`);
   const n2 = followed()!;
   assert.ok(n2 !== n && n2 !== n1 && alive(n2), "the proxy follows the live N+2");
+  assert.ok((await client.listTools()).tools.length > 0, "the session stays connected");
+});
+
+// T1014: the spawn events of two consecutive generations, N and N+1, are held (a seam in this test's preload, no host load) while
+// N+2 hands over to N+3. N+2's write must land over N's record, and the two late writes, N+1's (naming the exited N+2) then N's
+// (naming the exited N+1), must both be skipped, so the original proxy follows N+3. Under T1008's pid allow-list N+2's write was
+// skipped and N+1's late write pointed the proxy at the exited N+2, which closed the transport.
+test("two held spawn events of consecutive generations never point the proxy at an exited generation", async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-held-spawns-")), install = join(root, "install"), home = join(root, "mail");
+  mkdirSync(install);
+  for (const path of ["bin", "dist", "package.json"]) cpSync(resolve(path), join(install, path), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(install, "node_modules"), "dir");
+  const node = new MbxNode(home, { host: "alpha" }), client = new Client({ name: "held-spawns-test", version: "1" });
+  t.after(async () => { await client.close().catch(() => {}); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const slot = (k: number) => join(root, `held-${k}`), release = (k: number) => join(root, `release-${k}`), polls = join(root, "proxy-polls");
+  const preload = join(root, "preload.mjs");
+  writeFileSync(preload, `
+    import cp from "node:child_process";
+    import { existsSync, writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    process.execve = undefined;
+    const { connectionSeams } = await import(${JSON.stringify(new URL(`file://${join(install, "dist/mcp-lifecycle.js")}`).href)});
+    connectionSeams.endpoint = () => null;
+    if (!process.env.MBX_MCP_REEXEC) {
+      // Count the lifecycle polls the proxy completes; a poll that closes the transport exits before it is counted.
+      const every = globalThis.setInterval; let completed = 0;
+      globalThis.setInterval = function (fn, ms, ...rest) {
+        if (ms !== 2000 || !String(fn).includes("MBX_MCP_ORIGINAL_PID")) return every.call(this, fn, ms, ...rest);
+        return every.call(this, (...args) => { fn(...args); writeFileSync(${JSON.stringify(polls)}, String(++completed)); }, ms, ...rest);
+      };
+    } else {
+      // The first two generations to spawn a replacement (N, then N+1) each claim a hold slot; their replacement's spawn event reaches
+      // the handler only once the test releases that slot. Later generations spawn unheld.
+      const spawn = cp.spawn;
+      cp.spawn = function (command, args, options) {
+        const child = spawn.call(this, command, args, options);
+        if (!options?.env?.MBX_MCP_REEXEC) return child;
+        const k = [1, 2].find(k => { try { writeFileSync(${JSON.stringify(root)} + "/claim-" + k, "", { flag: "wx" }); return true; } catch { return false; } });
+        if (!k) return child;
+        const once = child.once.bind(child);
+        child.once = (event, fn) => event !== "spawn" ? once(event, fn) : once(event, (...a) => {
+          writeFileSync(${JSON.stringify(root)} + "/held-" + k, String(child.pid));
+          const wait = setInterval(() => { if (existsSync(${JSON.stringify(root)} + "/release-" + k)) { clearInterval(wait); fn(...a); } }, 25);
+        });
+        return child;
+      };
+      syncBuiltinESMExports();
+    }`);
+  const env: NodeJS.ProcessEnv = { ...process.env, MBX_HOME: home, MBX_AGENT: "held-spawns-reader", MBX_CLI: "claude", MBX_NO_DESKTOP: "1" };
+  for (const key of ["AGENTMBX_DEV", "MBX_MCP_REEXEC", "MBX_MCP_REEXEC_BUILD", "MBX_MCP_DETACHED", "MBX_MCP_PROVIDER_PID", "MBX_MCP_GENERATION"]) delete env[key];
+  env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --import=${preload}`;
+  const transport = new StdioClientTransport({ command: process.execPath, args: [join(install, "bin/agentmbx.js"), "mcp"], env: env as Record<string, string>, stderr: "pipe" });
+  const stderrLines: string[] = [];
+  (transport as unknown as { stderr: { on: (ev: string, cb: (d: unknown) => void) => void } }).stderr.on("data", d => stderrLines.push(String(d)));
+  await client.connect(transport);
+  const proxy = transport.pid!, record = join(home, "mcp-generation", String(proxy));
+  const followed = () => { try { return JSON.parse(readFileSync(record, "utf8")).pid as number; } catch { return null; } };
+  const until = async (label: string, done: () => boolean) => {
+    for (let t = Date.now(); Date.now() - t < 20_000 && !done();) await new Promise(r => setTimeout(r, 25));
+    assert.ok(done(), `${label} (stderr: ${stderrLines.join(" | ")})`);
+  };
+  const deploy = async (build: number) => {
+    appendFileSync(join(install, "dist/cli.js"), `\n// deployed build ${build}\n`);
+    await client.callTool({ name: "mbx_whoami", arguments: {} }); // Served on the old build; the handover follows it.
+  };
+  assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: { name: "held-spawns-reader", role: "builder" } })).isError, true);
+
+  await deploy(1); // The proxy hands over to N.
+  await until("the proxy must record generation N", () => followed() !== null && followed() !== proxy);
+  const n = followed()!;
+  await client.listTools(); // N serves.
+  await deploy(2); // N spawns N+1; N's spawn event is held.
+  await until("N's spawn event must be held", () => existsSync(slot(1)));
+  const n1 = Number(readFileSync(slot(1), "utf8"));
+  await client.listTools(); // N paused its input, so N+1 answers.
+  await deploy(3); // N+1 spawns N+2; N+1's spawn event is held too.
+  await until("N+1's spawn event must be held", () => existsSync(slot(2)));
+  const n2 = Number(readFileSync(slot(2), "utf8"));
+  await client.listTools(); // N+2 answers.
+  await deploy(4); // N+2 hands over to N+3 and exits.
+  await until("N+2 must exit after handing over", () => !alive(n2)); // It exits from its spawn handler, after its record write.
+  writeFileSync(release(2), ""); // N+1's late spawn event: its write must not point the proxy at the exited N+2.
+  await until("N+1 must exit once its spawn event is handled", () => !alive(n1));
+  writeFileSync(release(1), ""); // N's late spawn event: its write must not point the proxy at the exited N+1.
+  await until("N must exit once its spawn event is handled", () => !alive(n));
+  const completed = () => existsSync(polls) ? Number(readFileSync(polls, "utf8")) : 0, before = completed();
+  // Three polls: the proxy's first sighting of a birthless generation gets one poll of grace before a gone one closes it.
+  await until("the proxy must complete three polls or close", () => completed() >= before + 3 || !alive(proxy));
+  assert.ok(alive(proxy), `the proxy must keep the transport open (followed ${followed()}, N ${n}, N+1 ${n1}, N+2 ${n2}; stderr: ${stderrLines.join(" | ")})`);
+  const n3 = followed()!;
+  assert.ok(![n, n1, n2].includes(n3) && alive(n3), "the proxy follows the live N+3");
+  assert.ok((await client.listTools()).tools.length > 0, "the session stays connected");
+});
+
+// T1014: a proxy killed before its dispose leaves its generation records behind; a later original reusing that pid must clear them
+// before its first spawn. The preload seeds such a stale pair (a numbered record of a dead generation) under the original's own pid.
+// Kept, it would skip the first generation's seq-1 write, and the proxy would follow the dead generation and close on its first reload.
+test("a stale generation record under a reused original pid never closes the session on its first reload", async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-stale-generation-")), install = join(root, "install"), home = join(root, "mail");
+  mkdirSync(install);
+  for (const path of ["bin", "dist", "package.json"]) cpSync(resolve(path), join(install, path), { recursive: true });
+  symlinkSync(resolve("node_modules"), join(install, "node_modules"), "dir");
+  const node = new MbxNode(home, { host: "alpha" }), client = new Client({ name: "stale-generation-test", version: "1" });
+  t.after(async () => { await client.close().catch(() => {}); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const polls = join(root, "proxy-polls"), preload = join(root, "preload.mjs"), dead = 2 ** 31 - 2, start = "ps-utc:Mon Oct 12 11:00:00 2026";
+  assert.equal(alive(dead), false);
+  writeFileSync(preload, `
+    import { mkdirSync, writeFileSync } from "node:fs";
+    process.execve = undefined;
+    const { connectionSeams } = await import(${JSON.stringify(new URL(`file://${join(install, "dist/mcp-lifecycle.js")}`).href)});
+    connectionSeams.endpoint = () => null;
+    if (!process.env.MBX_MCP_REEXEC) {
+      const dir = ${JSON.stringify(join(home, "mcp-generation"))}, stale = { pid: ${dead}, start: ${JSON.stringify(start)} };
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(dir + "/" + process.pid, JSON.stringify(stale));
+      writeFileSync(dir + "/" + process.pid + ".v2", JSON.stringify({ ...stale, seq: 99 }));
+      // Count the lifecycle polls the proxy completes; a poll that closes the transport exits before it is counted.
+      const every = globalThis.setInterval; let completed = 0;
+      globalThis.setInterval = function (fn, ms, ...rest) {
+        if (ms !== 2000 || !String(fn).includes("MBX_MCP_ORIGINAL_PID")) return every.call(this, fn, ms, ...rest);
+        return every.call(this, (...args) => { fn(...args); writeFileSync(${JSON.stringify(polls)}, String(++completed)); }, ms, ...rest);
+      };
+    }`);
+  const env: NodeJS.ProcessEnv = { ...process.env, MBX_HOME: home, MBX_AGENT: "stale-generation-reader", MBX_CLI: "claude", MBX_NO_DESKTOP: "1" };
+  for (const key of ["AGENTMBX_DEV", "MBX_MCP_REEXEC", "MBX_MCP_REEXEC_BUILD", "MBX_MCP_DETACHED", "MBX_MCP_PROVIDER_PID", "MBX_MCP_GENERATION"]) delete env[key];
+  env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --import=${preload}`;
+  const transport = new StdioClientTransport({ command: process.execPath, args: [join(install, "bin/agentmbx.js"), "mcp"], env: env as Record<string, string>, stderr: "pipe" });
+  const stderrLines: string[] = [];
+  (transport as unknown as { stderr: { on: (ev: string, cb: (d: unknown) => void) => void } }).stderr.on("data", d => stderrLines.push(String(d)));
+  await client.connect(transport);
+  const proxy = transport.pid!, record = join(home, "mcp-generation", String(proxy));
+  const followed = () => { try { return JSON.parse(readFileSync(record, "utf8")).pid as number; } catch { return null; } };
+  const completed = () => existsSync(polls) ? Number(readFileSync(polls, "utf8")) : 0;
+  const until = async (label: string, done: () => boolean) => {
+    for (let t = Date.now(); Date.now() - t < 20_000 && !done();) await new Promise(r => setTimeout(r, 25));
+    assert.ok(done(), `${label} (stderr: ${stderrLines.join(" | ")})`);
+  };
+  assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: { name: "stale-generation-reader", role: "builder" } })).isError, true);
+  assert.equal(followed(), dead, "the preload seeded the stale record");
+  appendFileSync(join(install, "dist/cli.js"), "\n// deployed build 1\n");
+  await client.callTool({ name: "mbx_whoami", arguments: {} }); // The proxy hands over to N.
+  await until("the proxy must spawn N", () => existsSync(`${record}.v2`) && JSON.parse(readFileSync(`${record}.v2`, "utf8")).seq === 1 || !alive(proxy));
+  const before = completed();
+  await until("the proxy must complete three polls or close", () => completed() >= before + 3 || !alive(proxy));
+  assert.ok(alive(proxy), `the proxy must keep the transport open (followed ${followed()}; stderr: ${stderrLines.join(" | ")})`);
+  const n = followed()!;
+  assert.ok(n !== dead && n !== proxy && alive(n), "the proxy follows the live N");
   assert.ok((await client.listTools()).tools.length > 0, "the session stays connected");
 });
