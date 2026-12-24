@@ -53,7 +53,7 @@ import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText
 import { onWakeBump, rewatchWakeBump } from "./wake-bump.ts";
 import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
-import { recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
+import { clearMcpGenerations, GENERATION_SEQ_ENV, generationSeq, recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
 import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
@@ -179,8 +179,6 @@ export const reexecEnv = (parentAgent: string | undefined, providerPid?: number,
     ...(providerPid ? { MBX_MCP_PROVIDER_PID: String(providerPid), MBX_MCP_PROVIDER_START: inspectLeaseProcess(providerPid).start ?? "" } : {}),
     ...(originalPid ? { MBX_MCP_ORIGINAL_PID: String(originalPid) } : {}) });
 const REEXEC_PARENT_AGENT = "MBX_MCP_PARENT_AGENT";
-/** T1008: the pid of the generation that spawned this one (legacy spawn handover only). */
-const SPAWNER_ENV = "MBX_MCP_SPAWNER_PID";
 
 /**
  * T317: the provider to hand to a re-exec child must be the *original* CLI provider process, not this MCP
@@ -232,6 +230,7 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
     return true;
   }
   process.stderr.write("[mbx] exec replacement unavailable; using legacy spawn handover (up to two MCP processes).\n");
+  if (!process.env[REEXEC_ENV]) clearMcpGenerations(lifecycle.home, originalPid); // T1014: never a stale record under a reused pid
   let child: ReturnType<typeof spawn>;
   try {
     child = handoverSpawn(parentAgent, providerPid, detached, originalPid);
@@ -245,10 +244,9 @@ function handOverToFreshProcess(pauseStdin: boolean, parentAgent?: string, provi
     // T1000: record the new generation at once, birthless; it records its own birth on its first lifecycle poll. Reading the birth
     // here (a ps read, seconds on a slow runner) let the new generation hand over and record its own successor first, so this
     // late write pointed the original proxy at an exited process, and the proxy closed the transport.
-    // Only over this generation's own record, the original's or its spawner's: a delayed spawn event never points the proxy back past a
-    // newer one. T1008: the spawner's record is allowed so this write lands even when the spawner's own spawn event is still pending.
-    const spawner = Number(process.env[SPAWNER_ENV]);
-    if (child.pid) recordMcpGeneration(lifecycle!.home, originalPid, { pid: child.pid, start: null }, [process.pid, originalPid, ...(spawner > 1 ? [spawner] : [])]);
+    // T1014: the write carries the child's sequence number and lands only over a lower one, so a delayed spawn event, at any depth,
+    // never points the proxy back past a newer generation (this replaces T1000's and T1008's pid allow-list).
+    if (child.pid) recordMcpGeneration(lifecycle!.home, originalPid, { pid: child.pid, start: null, seq: generationSeq() + 1 });
     if (!process.env[REEXEC_ENV]) lifecycle!.retireToProxy();
     try {
       retired?.();
@@ -317,7 +315,7 @@ function handOverToRelay(launcher: string, idle: () => boolean, input: McpProc["
 function handoverSpawn(parentAgent: string | undefined, providerPid: number | undefined, detached: DetachedReload | undefined, originalPid?: number): ReturnType<typeof spawn> {
   const mode = process.env.AGENTMBX_DEV ? process.env.MBX_TEST_SPAWN_FAIL : undefined;
   if (!mode) return spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)],
-    { stdio: "inherit", env: { ...reexecEnv(parentAgent, providerPid, detached, originalPid), [SPAWNER_ENV]: String(process.pid) } });
+    { stdio: "inherit", env: { ...reexecEnv(parentAgent, providerPid, detached, originalPid), [GENERATION_SEQ_ENV]: String(generationSeq() + 1) } });
   if (mode === "throw") throw new Error("injected synchronous spawn failure");
   const fake = new EventEmitter() as unknown as ReturnType<typeof spawn>;
   setImmediate(() => {
