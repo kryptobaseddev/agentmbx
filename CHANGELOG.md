@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Kimi sends survive the prompt hook's session rebind (T718).** A Kimi MCP connector follows its own held lease to the real session after the prompt hook replaces its provisional alias. The lookup requires the same connector key, agent and live lease token, so another connector, a replaced or released token, and non-Kimi sessions remain fenced off.
+- **Lease renewal checks the relay pin over any spelling of the relay URL (T1012).** `agent-lease renew --enrolment` and the daemon's renewals matched the pinned relay key by the URL exactly as typed, so the same relay written another way (a trailing slash, scheme or host case, its default port, dot segments) found no pin and the renewal skipped the check. Relay URLs are now parsed before they are compared (scheme and host lowercased, default port dropped, dot segments resolved, trailing slashes stripped), for the pin lookup and for the stored-lease match, so a lease from another relay key is refused. A relay URL that does not parse is refused. A renewal whose relay pin cannot be checked (URL spellings pinned to different keys, or an owner-named key not pinned yet) is refused instead of renewing unchecked.
 
 ## 0.5.108
 
