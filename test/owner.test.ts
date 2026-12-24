@@ -93,8 +93,11 @@ test("T854: real lead set, grant, context and revoke use a signed project record
   await createKeychainOwner(home, fake.path);
   n.registerAgent("member");
   noteProject(n.store, "member", project, true);
+  // T1021: the MCP server and the lead CLI run the committed dist (CI's check-dist keeps it identical to src), not src through
+  // AGENTMBX_DEV: with HOME a fresh temp dir every start compiles cold, and src's type stripping made the first lead call time
+  // out on macOS Intel runners. HOME is a temp dir, so dev mode's guards on the developer's real home are not needed here.
   const env = { HOME: base, PATH: base + ":" + process.env.PATH, MBX_HOME: home, MBX_AUTH_HELPER: fake.path,
-    MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1", AGENTMBX_DEV: "1" };
+    MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1" };
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], cwd: project,
     env: { ...env, MBX_AGENT: "boss", MBX_CLI: "claude" } }));
   const me = (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string };
