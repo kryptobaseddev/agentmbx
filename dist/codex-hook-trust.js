@@ -12,8 +12,9 @@ import { version } from "./version.js";
  *  normalized declaration (0.178.0's new onFailure/includeWorkspaceRoots fields are omitted at their defaults), and
  *  config/batchWrite splits composite plugin `declaration/content` hashes. 0.179.0 (T920) leaves hook_key, declarations,
  *  plugin trust/fingerprint and the config write service unchanged; discovery only adds a managed-only mode and file-error
- *  warnings. Any other version is refused, never trusted. */
-export const CODEX_VERSIONS = ["0.172.0", "0.178.0", "0.179.0"];
+ *  warnings. 0.180.0 (T1028) also leaves them unchanged; config/batchWrite only adds a host feature-policy filter on
+ *  `features.*` keys, and hooks gain slow/failed timing logs. Any other version is refused, never trusted. */
+export const CODEX_VERSIONS = ["0.172.0", "0.178.0", "0.179.0", "0.180.0"];
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_MANIFEST = 64 * 1024;
 const MAX_AGE = 30 * 60 * 1000;
