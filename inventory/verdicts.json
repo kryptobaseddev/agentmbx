@@ -87,8 +87,10 @@
   "cli:daemon install": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1303 calls installService (launchd/systemd user service); also reached from setup (cli.ts:2844). setup-daemon.test.ts asserts install is NOT run (canary); doctor-json.test.ts only names the fix command. No test installs a service.",
-   "tests": []
+   "reason": "CLI install and uninstall write the launchd or systemd user definition and call the service manager. The disposable SEA fixture uses recording managers and checks the binary and mailbox paths.",
+   "tests": [
+    "update.test.ts"
+   ]
   },
   "cli:diagnostics": {
    "verdict": "keep",
@@ -875,8 +877,10 @@
   "cli:update": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:480 updateCommand: verify signed manifest and replace the binary. update.test.ts tests checkForUpdate/verify functions; no CLI test.",
-   "tests": []
+   "reason": "CLI update --check leaves the executable alone. A disposable SEA and signed local release exercise update --yes, refusal on a checksum mismatch and successful replacement.",
+   "tests": [
+    "update.test.ts"
+   ]
   },
   "cli:version": {
    "verdict": "keep",
@@ -3782,7 +3786,8 @@
    "reason": "launchd/systemd service install, app bundle install/refresh (installService, refreshAppBundle, serviceLabel); imported by cli.ts, doctor.ts, owner.ts.",
    "tests": [
     "app-refresh.test.ts",
-    "desktop.test.ts"
+    "desktop.test.ts",
+    "update.test.ts"
    ]
   },
   "module:src/session-taint.ts": {
@@ -4352,14 +4357,6 @@
   {
    "id": "provider-native-multi-device-wake",
    "detail": "T851 in cross-device-wake.test.ts verifies OpenCode to Codex MCP delivery across paired daemon processes, a single wake and signed ACK recovery by a fresh Codex sender. Both devices use loopback with test clients and a recording Codex queue. Wake and resumption with installed provider applications on separate physical devices remain unverified."
-  },
-  {
-   "id": "daemon-install-service",
-   "detail": "daemon install and uninstall (launchd/systemd) are never exercised; setup-daemon.test.ts asserts the install does NOT run."
-  },
-  {
-   "id": "update-binary-replace",
-   "detail": "update --yes replacing the SEA binary, and update --check through the CLI, are untested; update.test.ts covers manifest and verify functions only."
   },
   {
    "id": "claude-channel-idle-wake",
