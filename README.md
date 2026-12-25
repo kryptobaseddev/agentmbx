@@ -258,7 +258,7 @@ Restart your agent sessions and they have the `mbx_*` tools. `agentmbx setup --d
 
 ### Review and enroll Codex hooks
 
-After setup, trust the hooks in Codex's native UI or use the explicit enrollment command with Codex 0.172.0, 0.178.0 or 0.179.0 (`agentmbx doctor` warns about any other version, which enrollment refuses). Setup and `setup --yes` leave native trust decisions to you. Run both commands from the same directory with the same `CODEX_HOME` (default `~/.codex`).
+After setup, trust the hooks in Codex's native UI or use the explicit enrollment command with Codex 0.172.0, 0.178.0, 0.179.0 or 0.180.0 (`agentmbx doctor` warns about any other version, which enrollment refuses). Setup and `setup --yes` leave native trust decisions to you. Run both commands from the same directory with the same `CODEX_HOME` (default `~/.codex`).
 
 ```sh
 (umask 077; agentmbx codex-hooks inspect > codex-hooks.review.json)
