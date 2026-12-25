@@ -327,7 +327,7 @@ export interface LeadLiveness {
   session_running?: boolean;
   /** T976: a transient unknown verdict with a fresh heartbeat (under 600 s): unverified, not stale. reconnecting: a live or
    *  unreadable holder whose lease still carries the provisional mcp-<pid> session id within LEAD_RECONNECT_MS of its claim (an
-   *  MCP (re)connect before its harness session binds). process-unverified: the holder process could not be read right now.
+   *  MCP (re)connect before its harness session binds), or a fresh native binding retained on disconnect. process-unverified: the holder process could not be read right now.
    *  last_confirmed is that fresh heartbeat. A quiet shared conversation (connector health only) is never labeled: it stays stale. */
   unverified?: { reason: "reconnecting" | "process-unverified"; last_confirmed: string };
   cadence_s: number; stale_after_s: number;
@@ -361,6 +361,11 @@ export function leadLiveness(node: MbxNode, o: { agent: string; host: string; ke
     if (why === "dead") return at("dead", `the process of ${holder} exited (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning() });
     if (why === "pid-reused") return at("pid-reused", `the pid of ${holder} now belongs to another process (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning() });
     if (why === "idle") return at("stale", `${holder} stopped heartbeating; its lease expired ${new Date(row.released_at).toISOString()}`);
+    // Transport shutdown retains the native binding. Explicit release and takeover remove it.
+    if (row.release_reason === "released" && age >= 0 && age < LEAD_STALE_MS && row.released_at <= o.now
+      && !row.session_id.startsWith("mcp-") && node.store.get(`name:${row.cli}:${row.session_id}`) === o.agent
+      && node.store.get(`identity-conflict:${o.agent}`) === undefined)
+      return unverified("reconnecting", `${holder} retained its mailbox binding after disconnect. Await a fresh heartbeat before assuming it is available.`);
     // T699: a released lease whose exact session still runs is idle, not gone (an evicted MCP); the lead is not proven absent.
     const running = sessionRunning();
     return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : `${holder} released its lease and is no longer running`, { session_running: running });

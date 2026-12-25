@@ -11,7 +11,7 @@ import { identityGeneration } from "../src/identity-control.ts";
 import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import {
-  GLOBAL_SCOPE, LEAD_HEARTBEAT_MS, LEAD_STALE_MS, appointLead, leadSeatLabel, leadState, leadStateBrief, localLeadSeat, makeLeadMode, storeLeadMode,
+  GLOBAL_SCOPE, LEAD_HEARTBEAT_MS, LEAD_STALE_MS, appointLead, leadSeatLabel, leadState, leadStateBrief, localLeadSeat, makeLeadMode, provenDead, storeLeadMode,
 } from "../src/lead-seat.ts";
 import { MCP_HEARTBEAT_MS } from "../src/mcp.ts";
 import { MbxNode } from "../src/node.ts";
@@ -151,6 +151,27 @@ test("T593 AC2: a harness without a native session id is unknown", t => {
   w.lead();
   w.claim("first-lead", LEAD_PID, "claude", `mcp-${LEAD_PID}`);
   assert.deepEqual(verdict(w.state(w.T0 + 10 * S)), ["stale", "unknown", "unknown"]);
+});
+
+test("T1036: a retained native binding protects a reconnecting lead only until its last heartbeat goes stale", t => {
+  const w = world(t);
+  w.lead();
+  const { token } = w.claim("first-lead", LEAD_PID);
+  const key = "name:claude:s-first-lead";
+  w.n.store.set(key, "first-lead");
+  w.set(w.T0 + 20 * S);
+  assert.ok(w.leases().release("first-lead", token));
+  const now = w.T0 + LEAD_STALE_MS - 1;
+  const reconnecting = w.state(now, w.reopen());
+  assert.deepEqual([...verdict(reconnecting), leadSeatLabel(reconnecting), provenDead(reconnecting.liveness!)],
+    ["stale", "unknown", "unknown", "unverified", false]);
+  assert.deepEqual(reconnecting.liveness?.unverified, { reason: "reconnecting", last_confirmed: new Date(w.T0).toISOString() });
+  assert.deepEqual(verdict(w.state(now + 1)), ["stale", "lease-lost", "released"]);
+  w.n.store.set(key, "candidate");
+  assert.deepEqual(verdict(w.state(now)), ["stale", "lease-lost", "released"]);
+  w.n.store.set(key, "first-lead");
+  w.n.store.set("identity-conflict:first-lead", "1");
+  assert.deepEqual(verdict(w.state(now)), ["stale", "lease-lost", "released"]);
 });
 
 test("T593 AC4: an MCP restart in the same session is a new holder generation; a daemon restart reads the same answer", t => {
