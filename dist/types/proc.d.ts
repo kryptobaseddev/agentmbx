@@ -84,7 +84,7 @@ export declare function psEvidenceTable(maxAgeMs?: number, timeoutMs?: number): 
     at: number;
     table: Map<number, PsEvidence>;
 } | null;
-/** The evidence table while it is still fresh, else null. Never reads ps. */
+/** The evidence table while it is still fresh (on the MCP loop, also the one this call's prefetch relied on), else null. Never reads ps. */
 export declare const warmPsEvidenceTable: () => {
     at: number;
     table: Map<number, PsEvidence>;
@@ -96,7 +96,9 @@ export declare const _resetPsEvidenceCache: () => void;
  * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
  * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
  * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
- * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
+ * the call's start, from which reads answer on the loop; T1030: its `mono` is no later than the start of the evidence read the call
+ * awaited (its own or a shared one) or of the table it judged fresh, so that table answers on the loop however slow the read was.
+ * A process born since is absent from it and so stays unknown (probed alive, no start), never dead. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
 export declare function prefetchProcEvidence(pids?: () => number[], settled?: (pid: number) => boolean, opts?: {
