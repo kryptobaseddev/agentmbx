@@ -205,7 +205,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   const selected = identities[0];
   return { host: config.host as string, schema_version: schema, observed_at: new Date(now).toISOString(), advisory: true,
     ...(options.project ? { project: options.project } : {}),
-    ...(releaseFor && { release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
+    ...(releaseFor && { release_request_id: true, release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
     identities };
 }
 

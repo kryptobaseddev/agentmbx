@@ -3,7 +3,7 @@
 import type { SendResult } from "./core.ts";
 import { taskHintFields, type Envelope } from "./envelope.ts";
 import { hudStatus, type HudStatus } from "./hud.ts";
-import { findIdentityControl, identityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
+import { findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { currentCaller } from "./identity-leases.ts";
 import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.ts";
 import type { IdentityTakeoverApproval } from "./identity-takeover.ts";
@@ -55,7 +55,7 @@ export function agentsLines(node: MbxNode): string[] {
 
 /** `identity claim|release|takeover --json`: submit to the session's MCP holder and wait up to waitMs for its receipt. exit 75 = pending. */
 export async function identityRequest(node: MbxNode, action: "claim" | "release" | "takeover", cli: string, session: string, name: string | undefined, waitMs: number,
-  o: { approve?: (target: ReturnType<typeof findIdentityControl>) => Promise<IdentityTakeoverApproval>; note?: (line: string) => void; role?: string; expectedEpoch?: number; expectedGeneration?: string } = {}): Promise<{ json: Record<string, unknown>; exitCode: number; receipt: IdentityControlReceipt }> {
+  o: { approve?: (target: ReturnType<typeof findIdentityControl>) => Promise<IdentityTakeoverApproval>; note?: (line: string) => void; role?: string; expectedEpoch?: number; expectedGeneration?: string; requestId?: string } = {}): Promise<{ json: Record<string, unknown>; exitCode: number; receipt: IdentityControlReceipt }> {
   if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 10_000) usage("--wait-ms must be an integer from 0 to 10000");
   const note = o.note ?? (() => {});
   if (o.role && (action !== "claim" || !name)) usage("--role is only valid with identity claim <name>");
@@ -63,10 +63,31 @@ export async function identityRequest(node: MbxNode, action: "claim" | "release"
   if (o.expectedGeneration !== undefined && (action !== "release" || o.expectedEpoch === undefined || !/^[a-f0-9]{64}$/.test(o.expectedGeneration)))
     usage("--expected-generation requires release and --expected-epoch from a project release proof");
   assertOwnAgyConversation(cli, session);
-  if (cli === "agy") await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
-  const target = findIdentityControl(node.store, cli, session);
-  const approval = o.approve ? await o.approve(target) : undefined;
-  const request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch, o.expectedGeneration);
+  if (o.requestId !== undefined && (action !== "release" || !o.expectedGeneration || name !== undefined ||
+    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(o.requestId)))
+    usage("--request-id requires a lowercase UUID v4 and a release guarded by generation and epoch");
+  // After a successful release the original endpoint can be gone. Recover its
+  // receipt before resolving a live target and again if a concurrent submit won.
+  const replay = () => {
+    if (!o.requestId) return null;
+    const prior = resolveIdentityControlReceipt(node.home, o.requestId);
+    if (prior && (prior.id !== o.requestId || prior.action !== "release" || prior.target.cli !== cli || prior.target.session_id !== session ||
+      prior.target.generation !== o.expectedGeneration || prior.expected_generation !== o.expectedGeneration || prior.expected_epoch !== o.expectedEpoch))
+      usage("request id already belongs to a different identity operation");
+    return prior;
+  };
+  let request = replay();
+  if (!request) {
+    try {
+      if (cli === "agy") await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
+      const target = findIdentityControl(node.store, cli, session);
+      const approval = o.approve ? await o.approve(target) : undefined;
+      request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch, o.expectedGeneration, o.requestId);
+    } catch (error) {
+      request = replay();
+      if (!request) throw error;
+    }
+  }
   note(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}`);
   const deadline = Date.now() + waitMs;
   let receipt: IdentityControlReceipt = request;
