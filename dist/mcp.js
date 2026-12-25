@@ -554,6 +554,8 @@ export function reservedNewName(name, cwd) {
         return true;
     return CLIS.some((cli) => name.endsWith(`-${cli}`));
 }
+/** T1026: an unbound result's `next`. The step itself is the result's text, said once where every client sees it. */
+const NEXT_IN_TEXT = "see text";
 const text = (s, structured) => ({ content: [{ type: "text", text: s }], ...(structured ? { structuredContent: structured } : {}) });
 /** A refused history page: no messages and no cursor. Lease errors stay thrown. */
 const historyError = (e) => {
@@ -1702,9 +1704,9 @@ async function configureMcp(server, node, startupClosed, p) {
         const next = unboundMessage(state);
         if (name !== "mbx_inbox" || state.lostTo || state.released)
             return { ...text(next), isError: true };
-        const out = { agent: null, unbound: true, messages: [], pending: state.pending ?? null, next };
-        // T1026: the full step travels once, in the structured next field; the text keeps only its first sentence.
-        return text(`No inbox yet: ${next.split(/(?<=\.)\s/)[0]} The next field has the exact step.`, out);
+        // T1026: the step is said once, in the text every client sees; next only points there.
+        const out = { agent: null, unbound: true, messages: [], pending: state.pending ?? null, next: NEXT_IN_TEXT };
+        return text(`No inbox yet: ${next}`, out);
     };
     const session = () => {
         const { key } = current();
@@ -2131,13 +2133,12 @@ async function configureMcp(server, node, startupClosed, p) {
             const leadView = projectLeadView(node, project);
             const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
                 lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), pending: state.pending ?? null,
-                // T1026: next names no rows here; project_identities carries at most five, claimable first, and next points at mbx_identity list.
-                reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state, 0),
+                // T1026: the step is the text (no rows: project_identities carries at most five, claimable first); next only points there.
+                reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: NEXT_IN_TEXT,
                 project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5).map(i => ({ name: i.name, claimable: i.claimable })),
                 identity_counts: { total: list.identities.length, claimable: list.identities.filter(i => i.claimable).length },
                 version: version(), connector_pid: p.pid, ...staleTools() };
-            // Text-only clients parse this JSON (agent, unbound); the full result, with next said once, is the structured content.
-            return text(JSON.stringify({ agent: null, unbound: true }), out);
+            return text(unboundMessage(state, 0), out);
         }
         let { agent } = state;
         const { key } = state;

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Unbound startup output says the next step once (T1026).** With no identity claimed and 49 project identities, `mbx_whoami`, `mbx_inbox` and `mbx_handoff` each stay at most 1,200 bytes (text plus structured content; whoami was 22,550). The claim or register step is carried once: in the structured `next` field (handoff: its error text). Whoami's text is a short JSON (`agent: null`, `unbound: true`); its structured content keeps every field, lists at most five `project_identities` (name and claimable, claimable first) and adds `identity_counts`. The claimable list in the guidance and the session-start hook shows at most five names, then `+N more: mbx_identity list`.
+- **Unbound startup output says the next step once (T1026).** With no identity claimed, 49 project identities and a live lead, `mbx_whoami`, `mbx_inbox` and `mbx_handoff` each stay at most 1,200 bytes (text plus structured content; whoami was 22,550). The claim or register step is said once, in the text every client sees; the structured `next` field is now the pointer `"see text"`. Whoami's structured content keeps its fields, lists at most five `project_identities` (name and claimable, claimable first) and adds `identity_counts`. The claimable list in the guidance and the session-start hook shows at most five names, then `+N more: mbx_identity list`.
 
 ## 0.5.108
 

@@ -144,9 +144,10 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI owne
   assert.equal(restored.token, old); assert.equal(restored.released_at, null);
   assert.equal(node.store.get(`identity-takeover-used:${receipt.approval.payload.id}`), undefined);
   // Failed takeover restores the destination's detached in-memory state: still released, holding nothing.
-  const detached = (await call("mbx_whoami")).structuredContent as { agent: string | null; next: string };
+  const detachedResult = await call("mbx_whoami");
+  const detached = detachedResult.structuredContent as { agent: string | null };
   assert.equal(detached.agent, null, "failed takeover restores the destination's detached in-memory state");
-  assert.match(detached.next, /released its identity/);
+  assert.match((detachedResult.content as { text: string }[])[0].text, /released its identity/);
   assert.equal((await call("mbx_inbox")).isError, true, "a released destination still has no mailbox tools");
   assert.equal((await call("mbx_identity", { action: "claim", name: "occupied" })).isError, true);
   assert.deepEqual(node.store.db.prepare("SELECT * FROM messages").all(), messages);

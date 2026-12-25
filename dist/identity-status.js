@@ -269,7 +269,7 @@ export function formatUnboundStart(home, project, rows = 5) {
     if (!claimable.length)
         return `${head} No claimable mailboxes for this directory. ${actions}`;
     if (!rows)
-        return `${head} ${claimable.length} claimable: mbx_identity list. ${claim} ${register}. Never invent a random name.`;
+        return `${head} ${claimable.length} claimable: mbx_identity list. Claim: mbx_identity {"action":"claim","name":"<name>"}; register: mbx_identity {"action":"register","name":"${suggest}","role":"<role>"}. Never invent a random name.`;
     const shown = claimable.slice(0, rows);
     const lines = shown.map(i => `${i.name} role=${i.role ?? "unregistered"} last=${i.last_activity ?? "none"} unread=${i.unread}`);
     const more = claimable.length > shown.length ? `\n+${claimable.length - shown.length} more: mbx_identity list` : "";
