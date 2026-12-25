@@ -127,7 +127,7 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   // version
   const v = data(await rpc("version")) as { agentmbx: string; rpc: number[]; verbs: string[] };
   assert.deepEqual(v.rpc, [1]);
-  assert.ok(v.verbs.includes("search.tasks") && v.verbs.length === 9);
+  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 10);
   assert.match((await cli("--version")).stdout, new RegExp(`agentmbx ${v.agentmbx.replace(/\./g, "\\.")} `));
 
   // send: the RPC and the CLI answer the same shape; a retry with the same key answers the original id, identically both ways.
@@ -160,6 +160,9 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   const receipt = (o: unknown) => { const r = o as Record<string, unknown>; return JSON.stringify({ action: r.action, name: r.name, status: r.status, outcome: r.outcome, keys: Object.keys(r).sort() }); };
   const sel = { cli: "claude", session: lease.session_id };
   const relRpc = data(await rpc("identity.release", sel));
+  const request_id = (relRpc as { id: string }).id;
+  assert.deepEqual(data(await rpc("identity.result", { request_id })), relRpc);
+  assert.deepEqual(data(await rpc("identity.result", { request_id: "35c96ac0-eecd-43ef-b55c-d8f1c2a7c584" })), { status: "missing", id: "35c96ac0-eecd-43ef-b55c-d8f1c2a7c584" });
   const claimCli = await cliJson("identity", "claim", "relayed", "--cli", "claude", "--session", lease.session_id, "--json");
   const relCli = await cliJson("identity", "release", "--cli", "claude", "--session", lease.session_id, "--json");
   const claimRpc = data(await rpc("identity.claim", { ...sel, name: "relayed" }));

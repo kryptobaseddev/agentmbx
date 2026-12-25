@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.111
+
+- **Project mail receipts (T868).** Receipts show whether the designated project lead can be woken. Reads, replies and completion stay associated with the addressed project mailbox.
+
+- **Recover a lost release response (T1034).** A guarded identity release accepts a caller-saved UUID. Exact repeats return the same receipt. A new daemon RPC verb `identity.result` reads the outcome after a restart.
 
 - **Original mailbox claim on restart (T1033).** A project identity list can return one named holder and its original release proof through the CLI, daemon RPC and MCP. Passing both the lease generation and original project seat epoch on release protects against a later seat election and a second claim in the same provider session. Old leases without a proven original claim return a null proof. Ordinary listings keep their existing shape.
 

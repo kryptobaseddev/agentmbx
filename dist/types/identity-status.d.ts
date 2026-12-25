@@ -48,6 +48,7 @@ export declare function listIdentityStatus(home: string, options?: {
     observed_at: string;
     advisory: boolean;
     project?: string | undefined;
+    release_request_id?: boolean | undefined;
     release_proof?: {
         generation: string;
         seat_epoch: number;

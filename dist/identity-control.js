@@ -170,7 +170,9 @@ function inspectCaller(target, requesterPid, requesterStart, reuseTable, chain) 
     const at = performance.now();
     return { at, valid: state === "valid", state };
 }
-export function submitIdentityControl(store, target, action, name, approval, role, expectedEpoch, expectedGeneration) {
+export function submitIdentityControl(store, target, action, name, approval, role, expectedEpoch, expectedGeneration, requestId) {
+    if (requestId !== undefined && (action !== "release" || expectedGeneration === undefined || expectedEpoch === undefined))
+        throw fail("a request id requires a guarded release");
     if (expectedGeneration !== undefined && (action !== "release" || expectedEpoch === undefined || target.generation !== expectedGeneration))
         throw fail("release needs the original lease generation and seat epoch");
     if (action === "release" && name)
@@ -184,7 +186,7 @@ export function submitIdentityControl(store, target, action, name, approval, rol
     if (!proof || !requester.start)
         throw fail("cannot verify requester process identity");
     const now = Date.now();
-    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(expectedEpoch !== undefined ? { expected_epoch: expectedEpoch } : {}),
+    const request = requestSchema.parse({ v: 1, id: requestId ?? randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(expectedEpoch !== undefined ? { expected_epoch: expectedEpoch } : {}),
         ...(expectedGeneration !== undefined ? { expected_generation: expectedGeneration } : {}), ...(approval ? { approval } : {}), target,
         requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
     return store.tx(() => {
@@ -192,6 +194,9 @@ export function submitIdentityControl(store, target, action, name, approval, rol
             throw fail("run this command inside the selected provider session; its process ancestry could not be verified");
         if (canonical(findIdentityControl(store, target.cli, target.session_id)) !== canonical(target))
             throw fail("control endpoint changed; inspect the session again");
+        // Concurrent retries must never replace an in-flight request or a terminal receipt.
+        if (store.get(identityRequestKey(request.id)) != null)
+            throw fail("identity request id already in use");
         store.set(identityRequestKey(request.id), JSON.stringify(request));
         return request;
     });
