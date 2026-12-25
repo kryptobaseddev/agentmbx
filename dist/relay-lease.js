@@ -80,7 +80,9 @@ export function verifyLeaseChain(x, pins, now = Date.now()) {
 // ---- builders (the owner signs; nothing here holds the owner key) ------------------------------------------------------
 export function makeEnrolment(o) {
     const now = o.now ?? Date.now();
-    const rec = { v: 1, type: "agent-enrolment", id: randomBytes(12).toString("base64url"), project: o.project, iss: fingerprint(o.ownerPub),
+    // T1044: a leading '-' would read as an option on the owner revoke-agent command line.
+    const id = (o.random ?? randomBytes)(12).toString("base64url").replace(/^-/, "A");
+    const rec = { v: 1, type: "agent-enrolment", id, project: o.project, iss: fingerprint(o.ownerPub),
         agent: o.agent, host: o.host, agent_pub: o.agentPub, caps: [...new Set(o.caps)].sort(), max_lease_s: o.maxLeaseS,
         iat: new Date(now).toISOString(), exp: new Date(now + o.days * 86_400_000).toISOString() };
     const bad = checkEnrolment(rec, "x", o.project, [o.ownerPub], now);

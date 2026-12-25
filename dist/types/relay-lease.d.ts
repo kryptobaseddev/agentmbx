@@ -75,6 +75,7 @@ export declare function makeEnrolment(o: {
     days: number;
     maxLeaseS: number;
     now?: number;
+    random?: (n: number) => Buffer;
 }): AgentEnrolment;
 export declare const makeRevocation: (o: {
     project: string;
