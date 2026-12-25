@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A resumed Claude session reads bound, not unbound (T1045).** `claude --resume <id>` continues under a new session id, while the mbx server kept the old one, so the band, `agentmbx statusline` and the hooks said unbound. Claude's session file is now read from `CLAUDE_CONFIG_DIR` when set (Orca profiles set it), and with no readable file the server follows the id its own hooks reported (the birth-verified session hint). It moves the same lease, with no second lease or rename, so `name:<cli>:<new id>` resolves. `/v1/status` and statusline resolve an id with no binding row through the one live hint that names it, when that pid's birth matches the hint: a dead or reborn pid, an expired hint, or two live bindings stay unbound or ambiguous. The daemon reads that birth asynchronously, never with a synchronous ps. `npm test` unsets `CLAUDE_CONFIG_DIR` so fixtures' fake homes apply.
+
 - **Enrolment ids never start with '-', and owner revoke-agent takes any id (T1044).** About 1 in 64 relay enrolment ids began with '-', so `agentmbx owner revoke-agent --relay <url> <id>` failed with "Unknown option". New ids replace a leading '-' with 'A' (same length and alphabet). An existing id that starts with '-' is revoked with `--` before it: `owner revoke-agent --relay <url> -- <id>`, now named in the usage and help text.
 
 ## 0.5.112

@@ -182,8 +182,10 @@ export declare const cachedProcTable: (maxAgeMs: number) => Map<number, Proc> | 
 export declare const expireProcTables: () => void;
 export declare const _resetProcCache: () => void;
 /**
- * The session id Claude Code currently records for its process `pid` (~/.claude/sessions/<pid>.json). /clear, /resume
+ * The session id Claude Code currently records for its process `pid` (<config dir>/sessions/<pid>.json). /clear, /resume
  * and compaction rewrite it while the same process (and its mbx MCP server) lives on, so it is read fresh each time.
+ * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
+ * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
 export declare function claudeSessionId(pid: number): string | null;
 /** Epoch ms for any recorded start format: `linux:boot:ticks`, `ps-utc:` (UTC lstart), or procTable's

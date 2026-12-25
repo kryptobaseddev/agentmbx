@@ -1206,7 +1206,10 @@ async function configureMcp(server, node, startupClosed, p) {
     // Claude replaces the session id of a running process: a resumed start reports a temporary id first (T326), and /clear,
     // /resume and compaction start new ones. Its own ~/.claude/sessions/<pid>.json names the current id, so this server
     // follows that file rather than the id it started with. Only this process's own binding moves, and only to that id.
-    const providerSession = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid)
+    // T1045: with no readable file, the id this Claude process's own hooks reported (its session hint, birth-verified) is
+    // the current one: `--resume <id>` continues under a new id, and the hooks see that id while this server held the old one.
+    const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid) : null;
+    const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
         : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
     /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */
     const heldElsewhere = (id, controlKey) => {

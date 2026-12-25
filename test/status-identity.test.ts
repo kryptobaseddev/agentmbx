@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
 import { IdentityLeases } from "../src/identity-leases.ts";
-import { resolveStatusIdentity } from "../src/status-identity.ts";
+import { resolveStatusIdentity, type StatusBirth } from "../src/status-identity.ts";
+import { recordSessionHint, sessionHintKey } from "../src/registry.ts";
 
 test("status identity: session id, then the provider pid's live holder, else unbound or ambiguous", (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-status-id-"));
@@ -32,4 +33,54 @@ test("status identity: session id, then the provider pid's live holder, else unb
   const lease = n.store.db.prepare("SELECT token FROM identity_leases WHERE name='app-review'").get() as { token: string };
   leases.release("app-review", lease.token);
   assert.equal(resolveStatusIdentity(n, "claude", { pid: 111 }).name, "app-dev", "a released holder no longer counts");
+});
+
+// T1045: `claude --resume <old>` continues under a new id. The MCP server's binding row still names <old>; the hooks
+// recorded the new id as a session hint under the Claude pid. Births are injected: no real process is read.
+function resumedFixture(t: import("node:test").TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-status-hint-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true }); });
+  const leases = new IdentityLeases(n.store, { inspect: () => ({ alive: true, start: "fixture" }) });
+  let k = 0;
+  const hold = (name: string, sid: string, pid: number) => {
+    leases.claim(name, { pid: process.pid, start: "fixture", keyFp: `aaaa-bbbb-cccc-100${++k}`, cli: "claude", sessionId: sid });
+    n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,cwd,pid,session_key,channel,updated_at) VALUES (?,?,?,?,?,NULL,0,?)")
+      .run(name, "claude", sid, "/p", pid, new Date().toISOString());
+  };
+  const births = new Map<number, string | null>([[72410, "ps-utc:Fri Dec 25 16:23:03 2026"]]);
+  const birth: StatusBirth = (pid) => ({ start: births.get(pid) ?? null });
+  hold("agentmbx-lead", "68c3e237-old", 72410);
+  recordSessionHint(n.store, "claude", 72410, "ps-utc:Fri Dec 25 16:23:03 2026", "2406427c-new");
+  return { n, leases, hold, births, birth };
+}
+
+test("T1045 AC1: a live session hint naming the reported id resolves through that pid's binding", (t) => {
+  const { n, birth } = resumedFixture(t);
+  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "2406427c-new", birth }), { name: "agentmbx-lead", state: "bound", resolved_by: "pid" });
+  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "68c3e237-old", birth }), { name: "agentmbx-lead", state: "bound", resolved_by: "session_id" });
+  assert.equal(resolveStatusIdentity(n, "codex", { sessionId: "2406427c-new", birth }).state, "unbound", "a claude hint never answers another provider");
+  assert.equal(resolveStatusIdentity(n, "claude", { sessionId: "someone-else", birth }).state, "unbound", "an id no hint names stays unbound");
+});
+
+test("T1045 AC3: a dead or reborn pid, an expired hint, or two live bindings never resolve a name", (t) => {
+  const { n, hold, births, birth } = resumedFixture(t);
+  const q = () => resolveStatusIdentity(n, "claude", { sessionId: "2406427c-new", birth });
+  births.set(72410, null); // dead
+  assert.deepEqual(q(), { name: null, state: "unbound", resolved_by: null });
+  births.set(72410, "ps-utc:Fri Dec 25 18:00:00 2026"); // reborn: same pid, another process
+  assert.deepEqual(q(), { name: null, state: "unbound", resolved_by: null });
+  births.set(72410, "ps-utc:Fri Dec 25 16:23:03 2026");
+  assert.equal(q().state, "bound");
+  const key = sessionHintKey("claude", 72410), hint = JSON.parse(n.store.get(key)!);
+  n.store.set(key, JSON.stringify({ ...hint, at: Date.now() - 25 * 3_600_000 })); // expired
+  assert.deepEqual(q(), { name: null, state: "unbound", resolved_by: null });
+  n.store.set(key, JSON.stringify(hint));
+  hold("agentmbx-review", "other-sid", 72410); // two live bindings under that pid
+  assert.deepEqual(q(), { name: null, state: "ambiguous", resolved_by: null, candidates: ["agentmbx-lead", "agentmbx-review"] });
+  // Two live provider processes whose hooks both name the id: no single process, so nothing resolves.
+  hold("app-dev", "x-sid", 555);
+  births.set(555, "ps-utc:Fri Dec 25 17:00:00 2026");
+  recordSessionHint(n.store, "claude", 555, "ps-utc:Fri Dec 25 17:00:00 2026", "2406427c-new");
+  assert.deepEqual(q(), { name: null, state: "unbound", resolved_by: null });
 });

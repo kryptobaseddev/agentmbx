@@ -138,3 +138,56 @@ test("a crashed session's remembered name comes back once the server follows the
   const s = status("resumed"); assert.equal(s.status, 0, s.stderr);
   assert.equal(JSON.parse(s.stdout).agent, "orbit-dev");
 });
+
+// T1045: `claude --resume <old>` continues under a new id while its MCP server holds <old>. The server follows the id
+// Claude reports (its session file under CLAUDE_CONFIG_DIR, else its hooks' session hint) with the same lease: no second
+// lease, no rename. Then name:claude:<new> resolves, so SessionStart, mbx_whoami and status all name the held identity.
+async function resumedUnderNewId(t: TestContext, o: { configDir: boolean }) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-resume-new-")), fakeHome = mkdtempSync(join(tmpdir(), "mbx-resume-new-home-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  const client = new Client({ name: "resume-new-id", version: "1" });
+  t.after(async () => { await client.close(); n.close(); for (const d of [home, fakeHome]) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const configDir = join(fakeHome, "profile"); mkdirSync(join(configDir, "sessions"), { recursive: true });
+  const write = (sid: string) => writeFileSync(join(configDir, "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: sid }));
+  const env: Record<string, string> = { ...process.env, HOME: fakeHome, MBX_HOME: home, MBX_CLI: "claude", AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1", MBX_SESSION_SOCKET: "0" } as Record<string, string>;
+  delete env.MBX_AGENT; delete env.MBX_ROLE; delete env.CLAUDE_CONFIG_DIR;
+  if (o.configDir) env.CLAUDE_CONFIG_DIR = configDir;
+  const cli = (args: string[], input?: unknown) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args],
+    { input: input === undefined ? "" : JSON.stringify(input), encoding: "utf8", timeout: 10_000, env });
+  const hook = (event: string, sid: string) => cli(["hook", event, "--cli", "claude"], { session_id: sid, cwd: process.cwd(), source: "resume" });
+  // Before: this conversation held orbit-dev under the id Orca resumes; that Claude process is gone.
+  const dead = 2 ** 22 + 4243;
+  registerIdentity(n.store, { name: "orbit-dev", role: "developer" });
+  n.keepName("claude", "old-id", "orbit-dev");
+  n.bindSession({ agent: "orbit-dev", cli: "claude", session_id: "old-id", pid: dead, cwd: process.cwd() });
+  n.store.db.prepare(`INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl,released_at,release_reason)
+    VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL)`).run("orbit-dev", "crashed", dead, "ps-utc:Thu Jan 1 00:00:00 2026", "0000-0000-0000-0000", "claude", "old-id", Date.now(), Date.now(), 1_800_000);
+  // The resumed process starts on <old>: its file (or, with no readable file, its first hook) names it, and the server binds there.
+  if (o.configDir) write("old-id"); else hook("session-start", "old-id");
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], env }));
+  const whoami = async () => ((await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string | null }).agent;
+  assert.equal(await whoami(), "orbit-dev");
+  assert.deepEqual(n.sessionsFor("orbit-dev").map(s => s.session_id), ["old-id"]);
+  const lease = () => n.store.db.prepare("SELECT token,session_id FROM identity_leases WHERE name='orbit-dev' AND released_at IS NULL").get() as { token: string; session_id: string };
+  const token = lease().token;
+  // Claude continues under a new id: its file says so (when readable) and its unbound hook records the hint.
+  if (o.configDir) write("new-id");
+  assert.equal(hook("session-start", "new-id").status, 0);
+  assert.equal(await whoami(), "orbit-dev");
+  assert.deepEqual(n.sessionsFor("orbit-dev").map(s => s.session_id), ["new-id"]);
+  assert.equal(n.store.get("name:claude:new-id"), "orbit-dev");
+  assert.deepEqual({ ...lease() }, { token, session_id: "new-id" }, "the same lease moved: no second lease");
+  assert.equal((n.store.db.prepare("SELECT COUNT(*) AS c FROM identity_leases WHERE released_at IS NULL").get() as { c: number }).c, 1);
+  assert.match(hook("session-start", "new-id").stdout, /orbit-dev/);
+  assert.doesNotMatch(hook("session-start", "new-id").stdout, /no mailbox identity yet/);
+  const s = cli(["status", "--cli", "claude", "--session", "new-id", "--json"]); assert.equal(s.status, 0, s.stderr);
+  assert.equal(JSON.parse(s.stdout).agent, "orbit-dev");
+}
+
+test("T1045 AC2: a resumed Claude under CLAUDE_CONFIG_DIR follows its new id with the same lease", async t => {
+  await resumedUnderNewId(t, { configDir: true });
+});
+
+test("T1045 AC2: with no readable session file the server follows the hooks' hinted id with the same lease", async t => {
+  await resumedUnderNewId(t, { configDir: false });
+});

@@ -12,7 +12,8 @@ import {
 import { NAME_RE, sealEnvelope, type Envelope } from "./envelope.ts";
 import { MbxNode, RETRY_HOURS } from "./node.ts";
 import { noteDirectory } from "./peer-directory.ts";
-import { resolveStatusIdentity } from "./status-identity.ts";
+import { resolveStatusIdentity, statusHintPids } from "./status-identity.ts";
+import { readProcsFreshAsync } from "./proc.ts";
 import { hudStatus, hudStatusV2 } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import { notifyDesktop } from "./wake.ts";
@@ -407,7 +408,12 @@ export function startServer(node: MbxNode, port = node.config.port, bind = node.
         if (cli && session) {
           if (!isLoopbackRemote(req.socket.remoteAddress ?? ""))
             return send(403, { error: "session-scoped status is loopback only" });
-          const resolved = resolveStatusIdentity(node, cli, { sessionId: session });
+          // T1045: a provider that continued under a new id answers through its hinted pid; that pid's birth is read here,
+          // off the loop, never by a synchronous ps on the daemon thread.
+          const hinted = statusHintPids(node, cli, session);
+          const births = hinted.length ? await readProcsFreshAsync(hinted) : null;
+          const resolved = resolveStatusIdentity(node, cli, { sessionId: session,
+            birth: (pid) => { const p = births?.get(pid); return { start: p && p !== "gone" ? p.start : null }; } });
           res.setHeader("cache-control", "no-store");
           if (url.searchParams.get("schema") === STATUS_V2_SCHEMA)
             return send(200, hudStatusV2(node, {

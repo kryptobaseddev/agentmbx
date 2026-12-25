@@ -589,8 +589,10 @@ export const cachedProcTable = (maxAgeMs) => cache && cache.table.size && Date.n
 export const expireProcTables = () => { cache = null; psEvidence = null; };
 export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };
 /**
- * The session id Claude Code currently records for its process `pid` (~/.claude/sessions/<pid>.json). /clear, /resume
+ * The session id Claude Code currently records for its process `pid` (<config dir>/sessions/<pid>.json). /clear, /resume
  * and compaction rewrite it while the same process (and its mbx MCP server) lives on, so it is read fresh each time.
+ * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
+ * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
 export function claudeSessionId(pid) {
     try {
@@ -601,7 +603,7 @@ export function claudeSessionId(pid) {
         return null;
     }
 }
-const claudeSessionFile = (pid) => join(homedir(), ".claude/sessions", `${pid}.json`);
+const claudeSessionFile = (pid) => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions", `${pid}.json`);
 const PS_LSTART_RE = /^[A-Z][a-z]{2} ([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 const PS_MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
 /** Epoch ms for any recorded start format: `linux:boot:ticks`, `ps-utc:` (UTC lstart), or procTable's
