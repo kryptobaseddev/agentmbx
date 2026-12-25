@@ -2250,11 +2250,6 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     if (receipt.status !== "completed") process.stderr.write(`[mbx] session-end release ${receipt.id}: ${receipt.status}; inspect with agentmbx identity result ${receipt.id} --json.\n`);
     return;
   }
-  // Chosen identities (T204): a session either holds the identity it chose, or is told how to resume or register one.
-  // Every line starts with [mbx] so OpenCode's plugin keeps the whole list (it drops a run at the first other line).
-  const unbound = `${formatUnboundStart(node.home, projectOf(cwd) ?? undefined).split("\n").map(line => `[mbx] ${line}`).join("\n")}\n[mbx] When the owner ends this session or hands it off, call mbx_identity release after your final mailbox work.`;
-  const grokUnbound = (cli === "grok" ? grokReleasedInvite(node, sid) : null) ?? unbound;
-  const agyUnbound = `${unbound}\n${AGY_CLI_FALLBACK}`;
   // Lean: the release rule stays as one short clause because /clear and /compact do not re-send the MCP instructions.
   const held = (agent: string) => `[mbx] You are ${agent}@${node.host}${((r) => r ? ` (role: ${r.role})` : "")(registeredIdentity(node.store, agent))}; call mbx_identity release only when the session ends, not per turn.`;
   // T187: only native session.created establishes an entry. Ordinary shared-serve activity is NOT resume.
@@ -2580,10 +2575,20 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     // Kimi and Hermes drop SessionStart output, so their first prompt carries the guidance (Hermes: pre_llm_call context).
     // T967: an agy conversation opened before this guidance existed (or whose SessionStart named no conversation) gets it once too.
     const guided = `guided:${cli}:${sid}`, first = (cli === "kimi" || cli === "hermes" || cli === "agy") && !node.store.get(guided);
-    const unboundFor = cli === "grok" ? grokUnbound : cli === "agy" ? agyUnbound : unbound;
-    if (event === "session-start") { if (cli !== "hermes") { node.store.set(guided, new Date().toISOString()); emit(cli, "SessionStart", [disconnected, unboundFor, link].filter(Boolean).join("\n")); } }
-    else if (grokUnboundPost) emit(cli, "PostToolUse", link ? `${grokUnbound}\n${link}` : grokUnbound);
-    else if (disconnected || link || first) { node.store.set(guided, new Date().toISOString()); emit(cli, "UserPromptSubmit", [disconnected, first ? unboundFor : null, link].filter(Boolean).join("\n")); }
+    // T1035: a resume can beat both the MCP startup marker and identity lookup.
+    // Only scan the directory for an actual invitation, never on a bound hook.
+    const guidance = () => {
+      if (event === "session-start" && input.source === "resume" && (cli === "claude" || cli === "codex"))
+        return "[mbx] Resume identity unconfirmed. Call mbx_whoami first. If bound, call mbx_catchup. Only follow claim or registration guidance if mbx_whoami confirms no identity.";
+      const released = cli === "grok" && grokReleasedInvite(node, sid);
+      if (released) return released;
+      // OpenCode drops context at the first line without the [mbx] prefix.
+      const unbound = `${formatUnboundStart(node.home, projectOf(cwd) ?? undefined).split("\n").map(line => `[mbx] ${line}`).join("\n")}\n[mbx] When the owner ends this session or hands it off, call mbx_identity release after your final mailbox work.`;
+      return cli === "agy" ? `${unbound}\n${AGY_CLI_FALLBACK}` : unbound;
+    };
+    if (event === "session-start") { if (cli !== "hermes") { node.store.set(guided, new Date().toISOString()); emit(cli, "SessionStart", [disconnected, guidance(), link].filter(Boolean).join("\n")); } }
+    else if (grokUnboundPost) emit(cli, "PostToolUse", [guidance(), link].filter(Boolean).join("\n"));
+    else if (disconnected || link || first) { node.store.set(guided, new Date().toISOString()); emit(cli, "UserPromptSubmit", [disconnected, first ? guidance() : null, link].filter(Boolean).join("\n")); }
   }
 }
 
