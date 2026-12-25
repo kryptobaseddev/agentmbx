@@ -181,7 +181,7 @@ export interface LeadLiveness {
     session_running?: boolean;
     /** T976: a transient unknown verdict with a fresh heartbeat (under 600 s): unverified, not stale. reconnecting: a live or
      *  unreadable holder whose lease still carries the provisional mcp-<pid> session id within LEAD_RECONNECT_MS of its claim (an
-     *  MCP (re)connect before its harness session binds). process-unverified: the holder process could not be read right now.
+     *  MCP (re)connect before its harness session binds), or a fresh native binding retained on disconnect. process-unverified: the holder process could not be read right now.
      *  last_confirmed is that fresh heartbeat. A quiet shared conversation (connector health only) is never labeled: it stays stale. */
     unverified?: {
         reason: "reconnecting" | "process-unverified";

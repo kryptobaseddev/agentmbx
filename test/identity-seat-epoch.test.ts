@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -55,6 +55,40 @@ const out = (r: unknown) => (r as R).structuredContent ?? {};
 const errCode = (r: unknown) => (r as R).isError ? /^([A-Z_]+):/.exec((r as R).content[0]!.text)?.[1] ?? (r as R).content[0]!.text : null;
 
 const lease = (f: { node: MbxNode }, name: string) => ({ ...f.node.store.db.prepare("SELECT session_id, released_at FROM identity_leases WHERE name=?").get(name) }) as { session_id: string; released_at: number | null };
+
+test("T1036: a hook before the replacement MCP and the first whoami recover a Codex lead without another claim", async t => {
+  const f = fixture(t, "codex");
+  const owner = (createOwnerKey(f.home, "test-only-passphrase"), unlockOwnerKey(f.home, "test-only-passphrase"));
+  registerIdentity(f.node.store, { name: "seat-lead", role: "lead" });
+  f.node.registerAgent("seat-lead", { role: "lead" });
+  const rec = makeLead({ project: f.project, agent: "seat-lead", host: "alpha", ownerPub: owner.publicKey });
+  storeLead(f.node, rec, signData(owner.privateKey, canonical(rec)));
+  const old = await f.connect();
+  const held = out(await f.call(old, "mbx_identity", { action: "claim", name: "seat-lead" }));
+  assert.deepEqual([held.agent, held.seat_epoch], ["seat-lead", 1]);
+  const sid = lease(f, "seat-lead").session_id;
+  const generation = leadState(f.node, f.project).liveness?.generation;
+  await old.close();
+  // The previous provider is gone and no replacement mailbox server is running yet.
+  f.node.store.db.prepare("UPDATE sessions SET pid=? WHERE agent='seat-lead'").run(DEAD);
+  const hook = execFileSync(process.execPath, [bin, "hook", "session-start", "--cli", "codex"], {
+    cwd: f.project, input: JSON.stringify({ session_id: sid, cwd: f.project, source: "resume" }), encoding: "utf8", timeout: 10_000,
+    env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" },
+  });
+  assert.match(hook, /Resuming seat-lead@alpha.*mbx_whoami/);
+  assert.doesNotMatch(hook, /no mailbox identity yet|mbx_identity/);
+  assert.notEqual(lease(f, "seat-lead").released_at, null);
+  const gap = leadState(f.node, f.project);
+  const next = await f.connect();
+  const who = out(await f.call(next, "mbx_whoami"));
+  assert.deepEqual([who.agent, who.seat_epoch, lease(f, "seat-lead").session_id], ["seat-lead", 1, sid]);
+  const live = leadState(f.node, f.project);
+  assert.equal(live.state, "live");
+  assert.notEqual(live.liveness?.generation, generation);
+  assert.deepEqual([gap.evidence, gap.liveness?.unverified?.reason], ["unknown", "reconnecting"]);
+  await f.call(next, "mbx_identity", { action: "release", expected_epoch: 1 });
+  assert.equal(leadState(f.node, f.project).liveness?.state, "released", "an explicit release still takes effect immediately");
+});
 
 test("T1024 AC2/AC3/N1 + T1025: a successor takes a proven-gone holder's office at epoch+1; the old holder's late release is refused", async t => {
   const f = fixture(t, "codex");
