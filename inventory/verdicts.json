@@ -1329,6 +1329,78 @@
     "update.test.ts"
    ]
   },
+  "daemon-rpc:agents": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Lists agents using the same rendering as the CLI so a caller can discover recipients over the local socket.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:identity.claim": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Binds a mailbox to a provider session and returns the broker receipt needed to establish ownership.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:identity.list": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Shows the project mailbox holders and retired identities without changing a lease.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:identity.release": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Returns a release receipt or a pending request ID so the caller can reconcile an interrupted session end.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Reads the caller's mailbox with the CLI filters, including messages awaiting a reply.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:search.tasks": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Finds messages for specific tasks within a project without fetching an entire mailbox.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:send": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Submits messages with an idempotency key so clients can reconcile retries after losing a reply.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:status": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Exposes the CLI status view for a provider session so callers can check its current mailbox.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
+  "daemon-rpc:version": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Advertises protocol versions and supported verbs before a client chooses an operation.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
   "mcp-prompt:mbx_guide": {
    "verdict": "keep",
    "review": "source-reviewed",
