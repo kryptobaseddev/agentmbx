@@ -30,17 +30,19 @@ test("unbound whoami, inbox and handoff are each at most 1,200 bytes and say the
     env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, HOME: user, MBX_CLI: "claude", MBX_AGENT: "", MBX_NO_DESKTOP: "1", CLAUDE_CODE_MESSAGING_SOCKET: "" } as Record<string, string> }));
 
   const who = await c.callTool({ name: "mbx_whoami", arguments: {} });
-  const next = String((who.structuredContent as { next: string }).next);
-  assert.match(next, /no mailbox identity yet/);
+  let next = "";
   for (const name of ["mbx_whoami", "mbx_inbox", "mbx_handoff"]) {
     const r = name === "mbx_whoami" ? who : await c.callTool({ name, arguments: {} });
+    // whoami and inbox carry their step in next; handoff refuses with the inbox's step as its text
+    if (r.structuredContent) next = String((r.structuredContent as { next: string }).next);
+    assert.match(next, /no mailbox identity yet/);
     const body = (r.content as { text: string }[]).map(x => x.text).join("\n");
     const structured = r.structuredContent ? JSON.stringify(r.structuredContent) : "";
     const bytes = Buffer.byteLength(body) + Buffer.byteLength(structured);
     console.log(`${name}: ${bytes} bytes`);
     assert.ok(bytes <= 1200, `${name} is ${bytes} bytes`);
     assert.equal(count(body, next) + count(structured, JSON.stringify(next).slice(1, -1)), 1, `${name} carries the recovery string once`);
-    assert.equal(count(body + structured, "more: mbx_identity list"), 1, `${name} points once at mbx_identity list for the rest`);
+    assert.equal(count(body + structured, "mbx_identity list"), 1, `${name} points once at mbx_identity list for the rest`);
     const names = new Set((body + structured).match(/crowded-role-\d\d/g));
     assert.ok(names.size <= 5, `${name} names at most five identities (${names.size})`);
     if (r.structuredContent) assert.deepEqual([(r.structuredContent as { agent: unknown }).agent, (r.structuredContent as { unbound: unknown }).unbound], [null, true]);

@@ -204,8 +204,8 @@ export function suggestedIdentityName(project: string | null | undefined, names:
   return base ? `${base}-<role>` : "<project>-<role>";
 }
 
-/** Unbound session-start text (T328). Claimable rows for this directory only, at most five (T1026): name, role, last activity, unread. */
-export function formatUnboundStart(home: string, project: string | null | undefined): string {
+/** Unbound session-start text (T328). Claimable rows for this directory only, at most `rows` (five, T1026): name, role, last activity, unread. */
+export function formatUnboundStart(home: string, project: string | null | undefined, rows = 5): string {
   const head = "This session has no mailbox identity yet.";
   const stay = "The session stays unbound until you claim or register. Never invent a random name.";
   let identities: IdentityStatus[] = [], listed = true;
@@ -219,7 +219,8 @@ export function formatUnboundStart(home: string, project: string | null | undefi
   const claimable = identities.filter(i => i.claimable);
   if (!identities.length) return `${head} No mailboxes for this directory. ${actions}`;
   if (!claimable.length) return `${head} No claimable mailboxes for this directory. ${actions}`;
-  const shown = claimable.slice(0, 5);
+  if (!rows) return `${head} ${claimable.length} claimable: mbx_identity list. ${claim} ${register}. Never invent a random name.`;
+  const shown = claimable.slice(0, rows);
   const lines = shown.map(i => `${i.name} role=${i.role ?? "unregistered"} last=${i.last_activity ?? "none"} unread=${i.unread}`);
   const more = claimable.length > shown.length ? `\n+${claimable.length - shown.length} more: mbx_identity list` : "";
   return `${head}\n${lines.join("\n")}${more}\n${actions}`;

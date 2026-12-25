@@ -1432,15 +1432,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
 
   /** Why an ordinary mailbox tool can't run yet, and the exact next step (R1.4). */
-  const unboundMessage = (state: State): string => {
+  const unboundMessage = (state: State, rows?: number): string => {
     if (state.lostTo) return `This session lost its identity lease for ${state.pending}: ${state.lostTo} claimed it. It is not taken back automatically: call mbx_identity {"action":"list"} and claim another identity, or ask your user.`;
     if (state.released) return `This session released its identity${state.agent ? ` ${state.agent}` : ""}. Claim one with mbx_identity {"action":"claim","name":"<name>"} (see {"action":"list"}).`;
     if (state.pending) return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends. Check with mbx_identity {"action":"list"}.`;
-    return formatUnboundStart(node.home, project);
+    return formatUnboundStart(node.home, project, rows);
   };
 
-  /** T1026: the visible line of an unbound result. The full step travels once, in the structured `next` field. */
-  const unboundBrief = (next: string): string => `${next.split(/(?<=\.)\s/)[0]} The next field has the exact step.`;
   /** What an ordinary mailbox tool returns while this session holds no identity (T464). Every tool but one still needs the lease and
    *  throws the guidance above as an error. mbx_inbox is the exception for the two states the startup guide walks a session into
    *  ("call mbx_whoami, then mbx_inbox"): never bound, and pending on an identity another session still holds. "Nothing to show yet"
@@ -1450,7 +1448,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const next = unboundMessage(state);
     if (name !== "mbx_inbox" || state.lostTo || state.released) return { ...text(next), isError: true };
     const out = { agent: null, unbound: true, messages: [] as never[], pending: state.pending ?? null, next };
-    return text(`No inbox yet: ${unboundBrief(next)}`, out);
+    // T1026: the full step travels once, in the structured next field; the text keeps only its first sentence.
+    return text(`No inbox yet: ${next.split(/(?<=\.)\s/)[0]} The next field has the exact step.`, out);
   };
 
   const session = (): Session => {
@@ -1815,13 +1814,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), pending: state.pending ?? null,
-        reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
-        // T1026: at most five rows, claimable first; the rest are counted and listed by mbx_identity list (named in next).
-        project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5)
-          .map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
+        // T1026: next names no rows here; project_identities carries at most five, claimable first, and next points at mbx_identity list.
+        reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state, 0),
+        project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5).map(i => ({ name: i.name, claimable: i.claimable })),
         identity_counts: { total: list.identities.length, claimable: list.identities.filter(i => i.claimable).length },
         version: version(), connector_pid: p.pid, ...staleTools() };
-      return text(`${unboundBrief(out.next)} Project identities: ${out.identity_counts.claimable} of ${out.identity_counts.total} claimable; lead ${out.lead?.address ?? "none"}.`, out);
+      // Text-only clients parse this JSON (agent, unbound); the full result, with next said once, is the structured content.
+      return text(JSON.stringify({ agent: null, unbound: true }), out);
     }
     let { agent } = state;
     const { key } = state;
