@@ -24,7 +24,7 @@ async function fixture(t: TestContext, n: number, slow: { evidence?: number; tab
   });
   _resetProcCache(); _resetEvidenceCacheForTests();
   const pids = kids.map((k) => k.pid!);
-  let syncReads = 0, evidenceReads = 0, delays = { ...slow };
+  let syncReads = 0, evidenceReads = 0, delays: typeof slow = {}; // setup reads fast; the turns under test use `slow`
   procSeams.platform = "darwin";
   procSeams.ps = () => { syncReads += 1; throw new Error("no synchronous ps"); };
   procSeams.psAsync = async (args) => {
@@ -66,7 +66,8 @@ test("T1030: a heartbeat that judged the table fresh renews after waiting past i
   const f = await fixture(t, 2, {});
   assert.equal(await f.beat(0), "live");
   await f.beat(0); // a fresh table holding both holders, then
-  _resetProcCache(); // a process table read that is due and slow: the evidence table is not re-read, only waited past
+  const wall = Date.now(); // the process table's 2 s window passes (wall clock only): its read is due and slow; the evidence
+  t.mock.method(Date, "now", () => wall + 2_000); // table (monotonic) is still fresh, so it is not re-read, only waited past
   const prior = procSeams.psAsync;
   procSeams.psAsync = async (args, o) => { if (!args.join(" ").includes("stat=")) await delay(1_100); return prior(args, o); };
   const before = f.evidenceReads();
