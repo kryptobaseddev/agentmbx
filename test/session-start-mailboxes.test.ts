@@ -100,7 +100,7 @@ test("T328 an empty directory says so and suggests the folder name", () => {
   }
 });
 
-test("T328 caps the claimable list at ten and points at mbx_identity list", () => {
+test("T328 caps the claimable list at five (T1026) and points at mbx_identity list", () => {
   const root = mkdtempSync(join(tmpdir(), "mbx-t328-cap-"));
   const dir = join(root, "crowded");
   mkdirSync(dir);
@@ -116,9 +116,9 @@ test("T328 caps the claimable list at ten and points at mbx_identity list", () =
     const result = start(home, "opencode", dir, "start-cap");
     assert.equal(result.status, 0, result.stderr);
     const context = contextOf("opencode", result.stdout);
-    for (let n = 1; n <= 10; n++) assert.match(context, new RegExp(`box-${String(n).padStart(2, "0")} role=grok`));
-    assert.doesNotMatch(context, /box-11/);
-    assert.match(context, /\[mbx\] \+1 more: mbx_identity list/);
+    for (let n = 1; n <= 5; n++) assert.match(context, new RegExp(`box-${String(n).padStart(2, "0")} role=grok`));
+    assert.doesNotMatch(context, /box-06/);
+    assert.match(context, /\[mbx\] \+6 more: mbx_identity list/);
   } finally {
     node.close();
     rmSync(root, { recursive: true, force: true });

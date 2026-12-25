@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Unbound startup output says the next step once (T1026).** With no identity claimed, `mbx_whoami`, `mbx_inbox` and `mbx_handoff` each stay at most 1,200 bytes (text plus structured content) with 49 project identities: the claim or register step is carried once, in the structured `next` field (handoff: its error text), the visible text is one line, whoami lists at most five `project_identities` (claimable first) plus `identity_counts`, and the claimable list in the guidance and the session-start hook shows at most five names, then `+N more: mbx_identity list`.
+
 ## 0.5.108
 
 - **Signed metadata survives MCP replies (T1016).** `mbx_send` accepts optional JSON `metadata`, including its reply-shaped `id` form, and carries it into the signed envelope. The field is not encrypted; relays can read it, so it must never carry secrets.

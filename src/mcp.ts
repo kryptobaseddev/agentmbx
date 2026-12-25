@@ -1439,6 +1439,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return formatUnboundStart(node.home, project);
   };
 
+  /** T1026: the visible line of an unbound result. The full step travels once, in the structured `next` field. */
+  const unboundBrief = (next: string): string => `${next.split(/(?<=\.)\s/)[0]} The next field has the exact step.`;
   /** What an ordinary mailbox tool returns while this session holds no identity (T464). Every tool but one still needs the lease and
    *  throws the guidance above as an error. mbx_inbox is the exception for the two states the startup guide walks a session into
    *  ("call mbx_whoami, then mbx_inbox"): never bound, and pending on an identity another session still holds. "Nothing to show yet"
@@ -1448,7 +1450,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const next = unboundMessage(state);
     if (name !== "mbx_inbox" || state.lostTo || state.released) return { ...text(next), isError: true };
     const out = { agent: null, unbound: true, messages: [] as never[], pending: state.pending ?? null, next };
-    return text(`No inbox yet: ${next}`, out);
+    return text(`No inbox yet: ${unboundBrief(next)}`, out);
   };
 
   const session = (): Session => {
@@ -1814,9 +1816,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), pending: state.pending ?? null,
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
-        project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
+        // T1026: at most five rows, claimable first; the rest are counted and listed by mbx_identity list (named in next).
+        project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5)
+          .map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
+        identity_counts: { total: list.identities.length, claimable: list.identities.filter(i => i.claimable).length },
         version: version(), connector_pid: p.pid, ...staleTools() };
-      return text(JSON.stringify(out, null, 2), out);
+      return text(`${unboundBrief(out.next)} Project identities: ${out.identity_counts.claimable} of ${out.identity_counts.total} claimable; lead ${out.lead?.address ?? "none"}.`, out);
     }
     let { agent } = state;
     const { key } = state;
