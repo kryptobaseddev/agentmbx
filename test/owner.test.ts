@@ -11,6 +11,8 @@ import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../src/cli.ts";
+import { pairWith, startServer } from "../src/http.ts";
+import { activePolicies, certifiedDevice } from "../src/policy.ts";
 import { canonical, fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { buildEnvelope, buildGrant, checkAuthority, grantPayload, ownerSignRequest, type Envelope, type Grant } from "../src/envelope.ts";
 import { MbxNode, formatFor } from "../src/node.ts";
@@ -248,6 +250,42 @@ test("ownerSignCanonical (keychain): the helper signs the exact bytes; cancel an
     delete process.env.FAKE_AUTH_MODE; process.env.MBX_AUTH_HELPER = join(fake.dir, "missing");
     await assert.rejects(ownerSignCanonical(h, payload, "x"), /helper was not found/);
   } finally { restore(); }
+});
+
+test("T852: owner add-device pushes a renewable certificate and revoke-device ends same-owner recognition", async t => {
+  const base = realpathSync(tmp()), fake = fakeHelper(base);
+  const a = new MbxNode(join(base, "alpha"), { host: "alpha" });
+  const b = new MbxNode(join(base, "beta"), { host: "beta" });
+  t.after(() => { a.close(); b.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  const { publicKey: pub } = await createKeychainOwner(a.home, fake.path);
+  const server = await startServer(b, 0, "127.0.0.1");
+  t.after(() => { server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const { code } = await pairWith(a, `127.0.0.1:${address.port}`);
+  a.approvePeer("beta", code); b.approvePeer("alpha", code);
+  const run = async (...args: string[]) => {
+    const r = await cli({ HOME: base, MBX_HOME: a.home, MBX_AUTH_HELPER: fake.path, MBX_NO_UPDATE_CHECK: "1", MBX_NO_DESKTOP: "1" }, args);
+    assert.equal(r.code, 0, r.err);
+    return r.out;
+  };
+  const certificate = () => certifiedDevice(b.store.db, "beta", b.key.publicKey, [pub]);
+  const policies = () => activePolicies(b.store.db, "worker", "beta").map(p => p.level);
+  assert.equal(certificate(), null);
+  assert.equal(a.sameOwner("beta").ok, false);
+  assert.match(await run("owner", "add-device", "beta"), /certificate 1.*Applied there/);
+  const first = certificate();
+  assert.equal(first?.owner_fp, fingerprint(pub));
+  assert.equal(a.sameOwner("beta").ok, true);
+  assert.match(await run("policy", "set", "worker", "collaborate", "--host", "beta"), /beta: applied/);
+  assert.deepEqual(policies(), ["collaborate"]);
+  assert.match(await run("owner", "add-device", "beta"), /certificate 2.*Applied there/);
+  const renewed = certificate();
+  assert.ok(renewed && renewed.id !== first?.id);
+  assert.deepEqual(policies(), ["collaborate"]);
+  assert.match(await run("owner", "revoke-device", "beta"), /Pushed to 1 of 1/);
+  assert.equal(certificate(), null);
+  assert.equal(a.sameOwner("beta").ok, false);
 });
 
 /** alpha (keychain owner via the fake helper) and beta, paired both ways. */
