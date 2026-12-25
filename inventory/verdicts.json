@@ -3493,7 +3493,7 @@
   "module:src/receipts.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts.",
+   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts. Direct and project requests share the designated reader’s wake checks while delivery stays on the addressed mailbox (src/receipts.ts:120,276).",
    "tests": [
     "delivery-guidance.test.ts",
     "grok-wake.test.ts",
@@ -3509,6 +3509,7 @@
     "project-mailbox-paired.test.ts",
     "project-mailbox.test.ts",
     "receipts-watcher.test.ts",
+    "receipts.test.ts",
     "recipient-truth.test.ts",
     "remote-receipts.test.ts",
     "send-urgent.test.ts",
@@ -4077,7 +4078,7 @@
   "module:src/wake.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Wake adapters and dispatcher (dispatchWakes, wakeCodex/Opencode/Kimi, notifyDesktop, mute/stall/untaken logic); imported by cli.ts, mcp.ts, http.ts, doctor.ts, receipts.ts, loop-detector.ts.",
+   "reason": "Wake adapters and dispatcher (dispatchWakes, wakeCodex/Opencode/Kimi, notifyDesktop, mute/stall/untaken logic); imported by cli.ts, mcp.ts, http.ts, doctor.ts, receipts.ts, loop-detector.ts. The direct and project receipt tests exercise dispatchWakes (src/wake.ts:633) through provider queue admission before a separate read and ACK.",
    "tests": [
     "authority-lifetime.test.ts",
     "codex-queue.test.ts",
@@ -4110,6 +4111,7 @@
     "project-mailbox.test.ts",
     "prompt-hook.test.ts",
     "receipts-watcher.test.ts",
+    "receipts.test.ts",
     "sender-receipts.test.ts",
     "session-socket.test.ts",
     "spawn-budget.test.ts",
@@ -4350,10 +4352,6 @@
    "detail": "Receipts expose delivered/notified/read/acked plus wake outcomes (admitted/not_submitted), and mbx_delivery reports task_completion: not-reported, so completed work is never recorded or distinguished from an ack for any provider. No test walks each of claude, codex, kimi, opencode, hermes and grok through notified -> read -> acked and asserts the states stay distinct; hermes has wake-outcome tests (hermes-hooks.test.ts) but no sender-receipt state test, and grok/kimi only appear in HUD/watch read tests."
   },
   {
-   "id": "office-wake-receipt-mismatch",
-   "detail": "recipientReceipts (src/receipts.ts:114) reports a project-office recipient with a live lead as live-next-prompt regardless of kind or needs_reply, and wakeWarnings (src/mcp.ts:432) then tells a needs_reply sender the office 'will not be woken'; yet the T557 dispatcher does wake the lead for office mail (wake-project-mail.test.ts AC1). Direct-address mail to the same lead reports live-wake. No test sends the same needs_reply request both direct and to the office and checks the receipt and warning against the actual wake."
-  },
-  {
    "id": "mcp-relay-non-macos",
    "detail": "The daemon starts startMcpRelay only on darwin (src/cli.ts:1332) and the launcher defaults MBX_MCP_RELAY to 1 only on darwin (src/launcher.ts:41). The only relay round-trip test is skipped off macOS (test/mcp-relay-daemon.test.ts:29), so required CI (ubuntu-24.04) never runs it. Untested off macOS: MBX_MCP_RELAY=1 forced on Linux (no mcp.sock, shim must fall back; only the no-daemon fallback test runs there), the lsof unix-socket peer check (mcp-relay.ts:51) on Linux lsof, and nc -U variants (OpenBSD, GNU, busybox). (The macOS shards of the release workflow do run test/mcp-relay-daemon.test.ts; only PR CI, which is Ubuntu, never does.)"
   },
@@ -4412,10 +4410,6 @@
   {
    "id": "update-restart-custom-service-label",
    "detail": "update.ts restartDaemon uses the hardcoded SERVICE_LABEL com.agentmbx.daemon while service.ts installs under serviceLabel() (MBX_SERVICE_LABEL). No test covers restart after self-update for a non-default label, so an update could restart nothing or the wrong job."
-  },
-  {
-   "id": "direct-lead-admission-pending",
-   "detail": "Reported by axiom-recovery-verifier (mbx 01MA58KJV9M53VR2F42MTRD0HG): direct requests to cleocode-lead@macbook returned wake/dispatcher admission pending and stayed read 0, while the cleocode project office answered live-next-prompt with no wake even with needs_reply. No test sends the same request both ways and checks wake, read and completion."
   }
  ]
 }

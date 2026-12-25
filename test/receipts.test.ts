@@ -1,12 +1,87 @@
 // T980: audit history must not cost a scan per message on a ledger or sent page.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
-import { deliveryReceipts } from "../src/receipts.ts";
+import { deliveryReceipts, recipientReceipts } from "../src/receipts.ts";
 import { signReceipt } from "../src/remote-receipts.ts";
+import { canonical, signData } from "../src/crypto.ts";
+import { IdentityLeases } from "../src/identity-leases.ts";
+import { makeLead, storeLead } from "../src/lead-record.ts";
+import { wakeWarnings } from "../src/mcp.ts";
+import { unlockOwnerKey } from "../src/owner.ts";
+import { slotFor } from "../src/project-slot.ts";
+import { dispatchWakes } from "../src/wake.ts";
+import { writeCodexQueueStub } from "./helpers/codex-queue.ts";
+import { sendLeased } from "./helpers/leased-send.ts";
+import { bindWakeLease } from "./helpers/wake-lease.ts";
+
+// Only the provider queue is a stub. Each route gets its own dispatcher pass
+// so a personal wake cannot conceal a missing project wake (or vice versa).
+for (const route of ["orbit-lead@alpha", "orbit"] as const) {
+  test(`T868/T884: a request to ${route} reports eligibility, admission, read and ACK separately`, async (t) => {
+    const home = mkdtempSync(join(tmpdir(), "mbx-office-receipts-"));
+    const n = new MbxNode(home, { host: "alpha" });
+    const bin = join(home, "codex"), prior = process.env.MBX_CODEX_BIN;
+    t.after(() => {
+      if (prior === undefined) delete process.env.MBX_CODEX_BIN; else process.env.MBX_CODEX_BIN = prior;
+      n.close();
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+    writeCodexQueueStub(bin);
+    process.env.MBX_CODEX_BIN = bin;
+    const project = join(realpathSync(home), "orbit"), id = "54d274cc-faaa-4efe-82c2-d621fc6d80d2";
+    mkdirSync(join(project, ".cleo"), { recursive: true });
+    writeFileSync(join(project, ".cleo", "project-id"), id + "\n");
+    const lead = "orbit-lead", session = "exact-thread";
+    n.registerAgent(lead);
+    n.registerAgent("sender");
+    const held = bindWakeLease(n, { agent: lead, cli: "codex", session_id: session, pid: process.pid });
+    const owner = unlockOwnerKey(home, "test-only-passphrase");
+    const rec = makeLead({ project, agent: lead, host: n.host, ownerPub: owner.publicKey });
+    storeLead(n, rec, signData(owner.privateKey, canonical(rec)));
+    const request = { from: "sender", to: [route], project, subject: "review", body: "private brief", needs_reply: true };
+    const address = (route === "orbit" ? slotFor(id) : lead) + "@alpha";
+    const quiet = sendLeased(n, { ...request, kind: "status" });
+    assert.equal(recipientReceipts(n, quiet.envelope.id, quiet.targets)[0]!.state, "live-next-prompt");
+    assert.deepEqual(await dispatchWakes(n), []);
+    const sent = sendLeased(n, { ...request, kind: "request" });
+    const msg = sent.envelope.id;
+    const receipts = recipientReceipts(n, msg, sent.targets);
+    const progress = () => deliveryReceipts(n, n.message(msg)!).map(r => [r.address, r.state, r.did]);
+    assert.deepEqual(progress(), [[address, "delivered", null]]);
+    assert.deepEqual(receipts.map(r => [r.address, r.state]), [[address, "live-wake"]]);
+    assert.match(receipts[0]!.detail, /dispatcher admission pending/);
+    assert.deepEqual(wakeWarnings(receipts, sent.envelope), []);
+
+    const wakes = await dispatchWakes(n);
+    assert.deepEqual(wakes.map(w => [w.agent, w.result.ok]), [[lead, true]]);
+    const queue = JSON.parse(readFileSync(bin + ".queue.json", "utf8"));
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0].threadId, session);
+    const hint = queue[0].input[0].text;
+    assert.ok(hint.includes(msg));
+    assert.equal(hint.includes("(project orbit)"), route === "orbit");
+    assert.ok(!hint.includes("private brief"));
+    assert.deepEqual(progress(), [[address, "notified", null]]);
+
+    new IdentityLeases(n.store).withHeld(lead, held.token, () => {
+      assert.equal(n.read(msg, lead).id, msg);
+      n.markRead([{ id: msg }], lead);
+      assert.deepEqual(progress(), [[address, "read", null]]);
+      const reply = n.send({ from: lead, to: ["sender"], kind: "reply", subject: "done", body: "reviewed", reply_to: msg, thread: sent.envelope.thread });
+      assert.equal(n.read(reply.envelope.id, "sender").reply_to, msg);
+      n.ack(msg, lead, null, "reviewed");
+    });
+    assert.deepEqual(progress(), [[address, "acked", "reviewed"]]);
+    const self = new IdentityLeases(n.store).withHeld(lead, held.token, () => n.send({ ...request, from: lead, kind: "request" }));
+    const selfReceipts = recipientReceipts(n, self.envelope.id, self.targets);
+    assert.equal(selfReceipts[0]!.state, "live-next-prompt");
+    assert.match(wakeWarnings(selfReceipts, self.envelope)[0]!, /self-sent mail/);
+  });
+}
 
 test("local and signed receipts seek by message after reopening an existing store", (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-receipts-"));
