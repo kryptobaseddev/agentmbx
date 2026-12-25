@@ -8,6 +8,8 @@
 // connection dropped while the file is still there knows the daemon restarted, and registers again.
 import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { readdir, readlink } from "node:fs/promises";
+import { endianness } from "node:os";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { MbxNode } from "./node.ts";
@@ -197,7 +199,7 @@ export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean>
   const under = (c: number) => { for (let x = c, i = 0; x > 1 && i < 4; x = t.get(x)?.ppid ?? 0, i++) if (x === pid) return true; return false; };
   const candidates = [...t.keys()].filter(under);
   if (!candidates.length) return Promise.resolve(false);
-  return new Promise((resolve) => execFile(LSOF, ["-n", "-U", "-F", "pfdn", "-a", "-p", [process.pid, ...candidates].join(",")],
+  return new Promise((resolve) => execFile(peerSeams.lsof, ["-n", "-U", "-F", "pfdn", "-a", "-p", [process.pid, ...candidates].join(",")],
     { timeout: 3_000, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
       // lsof exits 1 when some pid has no unix socket; its output still lists the rest.
       let p = 0, f = "", own = "";
@@ -216,8 +218,9 @@ export function peerUnder(sock: Socket, pid: number, t: Table): Promise<boolean>
 /** T950: what macOS's kernel says about the peer of an accepted unix socket: a pid that holds the peer end now, and its birth in
  *  microseconds, which is before the moment it was seen holding it. */
 export interface KernelPeer { pid: number; bornUs: number }
-/** Test seam: the perl that reads it (null: no kernel read, lsof answers). Production code never reassigns it. */
-export const peerSeams: { perl: string | null } = { perl: process.platform === "darwin" && existsSync("/usr/bin/perl") ? "/usr/bin/perl" : null };
+/** Test seams: the perl that reads it (null: no kernel read; on macOS lsof answers), and the lsof. Production never reassigns them. */
+export const peerSeams: { perl: string | null; lsof: string } = {
+  perl: (process.platform === "darwin" || process.platform === "linux") && existsSync("/usr/bin/perl") ? "/usr/bin/perl" : null, lsof: LSOF };
 /** Cap on the candidate's fds scanned; a longer table is read only this far, and a miss falls back to lsof. */
 export const KERNEL_PEER_FDS = 4096;
 // The perl, on stdin (a duplicate of the daemon's accepted socket). syscall 336 is proc_info: call 2 PIDINFO (flavor 1 LISTFDS,
@@ -249,6 +252,7 @@ const KERNEL_PEER_PL = [
 export function kernelPeer(sock: Socket, timeoutMs = 500): Promise<KernelPeer | null> {
   const handle = (sock as unknown as { _handle?: { fd?: number; setBlocking?: (b: boolean) => number } })._handle, fd = handle?.fd;
   const perl = peerSeams.perl;
+  if (process.platform === "linux") return perl && typeof fd === "number" && fd >= 0 ? linuxKernelPeer(perl, fd, timeoutMs) : Promise.resolve(null);
   if (!perl || typeof fd !== "number" || fd < 0 || typeof handle?.setBlocking !== "function") return Promise.resolve(null);
   return new Promise<KernelPeer | null>((resolve) => {
     let out = "", settled = false;
@@ -263,6 +267,65 @@ export function kernelPeer(sock: Socket, timeoutMs = 500): Promise<KernelPeer | 
       });
     } catch { done(null); }
   });
+}
+
+// T1038: Linux, the same proof with no lsof. /proc/net/unix names no peer, so the kernel is asked. The perl gets the accepted
+// socket as fd 3 (the child's stdio setup clears O_NONBLOCK on fds 0-2 only, so the daemon's socket is never made blocking):
+//  1. getsockopt(SOL_SOCKET 1, SO_PEERCRED 17): struct ucred, the pid that connected (set by the kernel, not the client): the candidate.
+//  2. fstat: our socket's inode. 3. NETLINK_SOCK_DIAG (16, SOCK_DGRAM 2, protocol 4): SOCK_DIAG_BY_FAMILY (20), NLM_F_REQUEST, for
+//     that inode (unix_diag_req: AF_UNIX, states ~0, ino, UDIAG_SHOW_PEER 4, cookie ~0 ~0). It prints the pid, inode and raw reply;
+//     unixDiagPeer reads the peer inode from it, and the candidate must hold that inode now (procHoldsSocket), then its birth is read.
+const LINUX_PEER_PL = [
+  'open(my $s, "+<&=", 3) or exit 2; my $c = getsockopt($s, 1, 17); defined $c && length($c) >= 12 or exit 2;',
+  'my ($p) = unpack("i", $c); $p > 0 or exit 2; my $ino = (stat $s)[1] or exit 4;',
+  'socket(my $nl, 16, 2, 4) or exit 4; my $q = pack("C C S L L L L L", 1, 0, 0, 0xffffffff, $ino, 4, 0xffffffff, 0xffffffff);',
+  'send($nl, pack("L S S L L", 16 + length $q, 20, 1, 1, 0) . $q, 0) or exit 4; defined recv($nl, my $r, 8192, 0) or exit 4;',
+  'print "$p $ino ", unpack("H*", $r);',
+].join(" ");
+const LE = endianness() === "LE";
+/** T1038: the peer inode in a NETLINK_SOCK_DIAG reply about unix socket `ino` (nlmsghdr, unix_diag_msg, then rtattrs; UNIX_DIAG_PEER
+ *  is type 2). Anything else (an NLMSG_ERROR, another inode, no peer attribute, a short or malformed reply): null. */
+export function unixDiagPeer(r: Buffer, ino: number): number | null {
+  const u16 = (o: number) => LE ? r.readUInt16LE(o) : r.readUInt16BE(o), u32 = (o: number) => LE ? r.readUInt32LE(o) : r.readUInt32BE(o);
+  if (r.length < 32 || u16(4) !== 20) return null;
+  const len = Math.min(u32(0), r.length);
+  if (len < 32 || r[16] !== 1 || u32(20) !== ino) return null;
+  for (let o = 32; o + 4 <= len; o += (u16(o) + 3) & ~3) {
+    const al = u16(o);
+    if (al < 4 || o + al > len) return null;
+    if (u16(o + 2) === 2 && al >= 8) return u32(o + 4) || null;
+  }
+  return null;
+}
+/** T1038: does `pid` hold socket inode `peer` now? Its /proc fd links, at most `cap` of them. Unreadable, or not among them: false. */
+export async function procHoldsSocket(pid: number, peer: number, cap = KERNEL_PEER_FDS, root = "/proc"): Promise<boolean> {
+  const dir = join(root, String(pid), "fd"), want = `socket:[${peer}]`;
+  let fds: string[];
+  try { fds = await readdir(dir); } catch { return false; }
+  if (fds.length > cap) return false;
+  for (const f of fds) if (await readlink(join(dir, f)).catch(() => "") === want) return true;
+  return false;
+}
+/** T1038: kernelPeer on Linux: SO_PEERCRED's pid, accepted only when it holds the peer end now (sock_diag's peer inode among its
+ *  fds) and was born before that check began, as on macOS. The birth is the /proc read the RPC host uses. Any failure, or past
+ *  `timeoutMs`: null. */
+async function linuxKernelPeer(perl: string, fd: number, timeoutMs: number): Promise<KernelPeer | null> {
+  const until = Date.now() + Math.max(1, timeoutMs);
+  const out = await new Promise<string | null>((resolve) => {
+    try {
+      let o = "";
+      const c = spawn(perl, ["-e", LINUX_PEER_PL], { stdio: ["ignore", "pipe", "ignore", fd], env: { LC_ALL: "C" }, timeout: Math.max(1, timeoutMs), killSignal: "SIGKILL" });
+      c.stdout?.on("data", (d: Buffer) => { o += d; });
+      c.on("error", () => resolve(null));
+      c.on("close", (code) => resolve(code === 0 ? o : null));
+    } catch { resolve(null); }
+  });
+  const [p, i, hex] = (out ?? "").trim().split(" "), pid = Number(p), ino = Number(i);
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(ino) || !hex || !/^(?:[0-9a-f]{2})+$/.test(hex)) return null;
+  const peer = unixDiagPeer(Buffer.from(hex, "hex"), ino), t0 = Date.now();
+  if (!peer || !(await procHoldsSocket(pid, peer)) || Date.now() >= until) return null;
+  const r = (await readProcsFreshAsync([pid], Math.max(1, until - Date.now()))).get(pid), born = r && r !== "gone" ? recordedStartEpochMs(r.start) : null;
+  return born !== null && born < t0 && Date.now() < until ? { pid, bornUs: born * 1000 } : null;
 }
 
 /** T974: one perl per daemon reads shim pids on stdin and prints a pid when the kernel reports that process's exit: kqueue (syscall
@@ -284,7 +347,9 @@ const EXIT_WATCH_PL = [
 export function peerPid(sock: Socket, timeoutMs = 3_000): Promise<number | null> {
   const fd = (sock as unknown as { _handle?: { fd?: number } })._handle?.fd;
   if (typeof fd !== "number" || fd < 0) return Promise.resolve(null);
-  return new Promise((resolve) => execFile(LSOF, ["-n", "-b", "-w", "-U", "-F", "pfdn"], { timeout: Math.max(1, Math.min(timeoutMs, 3_000)), maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
+  // T1038: Linux asks the kernel only (SO_PEERCRED and sock_diag through perl, /proc for the holder); lsof is never run.
+  if (process.platform === "linux") return kernelPeer(sock, Math.min(timeoutMs, 3_000)).then((k) => k?.pid ?? null);
+  return new Promise((resolve) => execFile(peerSeams.lsof, ["-n", "-b", "-w", "-U", "-F", "pfdn"], { timeout: Math.max(1, Math.min(timeoutMs, 3_000)), maxBuffer: 64 << 20, env: { ...process.env, LC_ALL: "C" } }, (_err, out) => {
     let p = 0, f = "", own = "";
     const peers: { p: number; n: string }[] = [];
     for (const line of String(out ?? "").split("\n")) {
@@ -311,7 +376,7 @@ export async function shimPeer(sock: Socket, pid: number, table: () => Table = (
     if (x === pid) return true;
     if (i === 3 || x <= 1) return false;
     const r = (await readProcsFreshAsync([x], 1000)).get(x);
-    if (!r || r === "gone" || (i === 0 && recordedStartEpochMs(r.start) !== Math.floor(k.bornUs / 1e6) * 1000)) return false;
+    if (!r || r === "gone" || (i === 0 && Math.floor((recordedStartEpochMs(r.start) ?? NaN) / 1000) !== Math.floor(k.bornUs / 1e6))) return false;
     x = r.ppid;
   }
 }

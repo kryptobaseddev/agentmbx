@@ -13,7 +13,10 @@ you ── Claude Code (planner) ──┐                         ┌── Cod
 
 ## Install the current npm release
 
-Install [Node.js 24 or newer](https://nodejs.org/en/download), then run:
+Install [Node.js 24 or newer](https://nodejs.org/en/download). On Linux the
+daemon identifies a daemon RPC (MBXRPC1) caller from the kernel through
+`/usr/bin/perl`, which every Debian and Ubuntu base system includes; it doesn't
+need `lsof`. Then run:
 
 ```sh
 npm install --global agentmbx@latest
