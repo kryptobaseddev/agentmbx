@@ -55,5 +55,5 @@ export declare function listIdentityStatus(home: string, options?: {
  * prefix wins over the directory name (axiom-app); otherwise the directory name, else the bare placeholder.
  */
 export declare function suggestedIdentityName(project: string | null | undefined, names?: readonly string[]): string;
-/** Unbound session-start text (T328). Claimable rows for this directory only: name, role, last activity, unread. */
-export declare function formatUnboundStart(home: string, project: string | null | undefined): string;
+/** Unbound session-start text (T328). Claimable rows for this directory only, at most `rows` (five, T1026): name, role, last activity, unread. */
+export declare function formatUnboundStart(home: string, project: string | null | undefined, rows?: number): string;

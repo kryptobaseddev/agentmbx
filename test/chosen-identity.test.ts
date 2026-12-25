@@ -44,7 +44,8 @@ const textOf = (r: unknown) => (r as { content: { text: string }[] }).content.ma
 test("a fresh session is unbound until it registers a chosen name and role; mailbox tools say exactly what to do", async (t) => {
   const { node, project, connect } = fixture(t);
   const c = await connect("sess-a");
-  const who = json(await c.callTool({ name: "mbx_whoami", arguments: {} }));
+  const whoResult = await c.callTool({ name: "mbx_whoami", arguments: {} });
+  const who = json(whoResult);
   assert.equal(who.agent, null);
   assert.equal(who.unbound, true);
   assert.equal(node.store.db.prepare("SELECT COUNT(*) n FROM identity_leases").get()!.n, 0, "no name was invented");
@@ -54,9 +55,10 @@ test("a fresh session is unbound until it registers a chosen name and role; mail
   assert.notEqual(inbox.isError, true, textOf(inbox));
   const empty = json(inbox);
   assert.deepEqual([empty.agent, empty.unbound, empty.messages, empty.pending], [null, true, [], null]);
-  assert.match(String(empty.next), /no mailbox identity yet.*No mailboxes for this directory.*\"action\":\"claim\".*\"action\":\"register\"/s);
-  assert.equal(empty.next, who.next, "the same next step mbx_whoami gives");
-  assert.match(textOf(inbox), /^No inbox yet: This session has no mailbox identity yet\./);
+  // T1026: the step is said once, in the text; next only points there.
+  assert.equal(empty.next, "see text");
+  assert.match(textOf(inbox), /^No inbox yet: This session has no mailbox identity yet\..*No mailboxes for this directory.*\"action\":\"claim\".*\"action\":\"register\"/s);
+  assert.equal(textOf(inbox), `No inbox yet: ${textOf(whoResult)}`, "the same next step mbx_whoami gives");
   for (const [name, args] of [["mbx_read", { ids: ["000000"] }], ["mbx_ack", { ids: ["000000"] }], ["mbx_send", { to: ["x"], subject: "s", body: "b" }], ["mbx_replay", {}]] as const) {
     const refused = await c.callTool({ name, arguments: args });
     assert.equal(refused.isError, true, `${name} still needs an identity`);
@@ -200,7 +202,7 @@ test("a remembered identity held by another live session leaves this one unbound
   const waiting = await b.callTool({ name: "mbx_inbox", arguments: {} });
   assert.notEqual(waiting.isError, true, "T464: a session waiting on a held identity is still starting up");
   assert.deepEqual([json(waiting).agent, json(waiting).unbound, json(waiting).messages, json(waiting).pending], [null, true, [], "orbit-lead"]);
-  assert.match(String(json(waiting).next), /orbit-lead is not available yet.*resumes automatically/s);
+  assert.match(textOf(waiting), /orbit-lead is not available yet.*resumes automatically/s);
   assert.equal(node.store.get("name:claude:sess-b"), "orbit-lead", "a failed resume never overwrites the remembered name");
   assert.equal(node.store.db.prepare("SELECT COUNT(*) n FROM identity_leases").get()!.n, 1, "and never mints a substitute");
   await a.close();

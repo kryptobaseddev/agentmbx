@@ -501,6 +501,8 @@ export function reservedNewName(name: string, cwd: string): boolean {
   return CLIS.some((cli) => name.endsWith(`-${cli}`));
 }
 
+/** T1026: an unbound result's `next`. The step itself is the result's text, said once where every client sees it. */
+const NEXT_IN_TEXT = "see text";
 const text = (s: string, structured?: Record<string, unknown>) => ({ content: [{ type: "text" as const, text: s }], ...(structured ? { structuredContent: structured } : {}) });
 /** A refused history page: no messages and no cursor. Lease errors stay thrown. */
 const historyError = (e: unknown) => {
@@ -1432,11 +1434,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
 
   /** Why an ordinary mailbox tool can't run yet, and the exact next step (R1.4). */
-  const unboundMessage = (state: State): string => {
+  const unboundMessage = (state: State, rows?: number): string => {
     if (state.lostTo) return `This session lost its identity lease for ${state.pending}: ${state.lostTo} claimed it. It is not taken back automatically: call mbx_identity {"action":"list"} and claim another identity, or ask your user.`;
     if (state.released) return `This session released its identity${state.agent ? ` ${state.agent}` : ""}. Claim one with mbx_identity {"action":"claim","name":"<name>"} (see {"action":"list"}).`;
     if (state.pending) return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends. Check with mbx_identity {"action":"list"}.`;
-    return formatUnboundStart(node.home, project);
+    return formatUnboundStart(node.home, project, rows);
   };
 
   /** What an ordinary mailbox tool returns while this session holds no identity (T464). Every tool but one still needs the lease and
@@ -1447,7 +1449,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const unboundResult = (name: string, state: State): ReturnType<typeof text> & { isError?: true } => {
     const next = unboundMessage(state);
     if (name !== "mbx_inbox" || state.lostTo || state.released) return { ...text(next), isError: true };
-    const out = { agent: null, unbound: true, messages: [] as never[], pending: state.pending ?? null, next };
+    // T1026: the step is said once, in the text every client sees; next only points there.
+    const out = { agent: null, unbound: true, messages: [] as never[], pending: state.pending ?? null, next: NEXT_IN_TEXT };
     return text(`No inbox yet: ${next}`, out);
   };
 
@@ -1813,10 +1816,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), pending: state.pending ?? null,
-        reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
-        project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
+        // T1026: the step is the text (no rows: project_identities carries at most five, claimable first); next only points there.
+        reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: NEXT_IN_TEXT,
+        project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5).map(i => ({ name: i.name, claimable: i.claimable })),
+        identity_counts: { total: list.identities.length, claimable: list.identities.filter(i => i.claimable).length },
         version: version(), connector_pid: p.pid, ...staleTools() };
-      return text(JSON.stringify(out, null, 2), out);
+      return text(unboundMessage(state, 0), out);
     }
     let { agent } = state;
     const { key } = state;
