@@ -87,7 +87,13 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else execFile(process.execPath, [bin, ...m.cli], { env: process.env, maxBuffer: 16 << 20 }, (e, stdout, stderr) => reply({ code: e ? e.code : 0, stdout, stderr }));
 }`;
 
-test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own lease", { skip: process.platform !== "darwin" }, async (t) => {
+// T1038: on Linux too, with no lsof anywhere in the daemon (the seam points at nothing, so any lsof call would refuse the caller).
+test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own lease", { skip: process.platform !== "darwin" && process.platform !== "linux" }, async (t) => {
+  if (process.platform === "linux") {
+    const { peerSeams } = await import("../src/mcp-relay.ts"), saved = peerSeams.lsof;
+    peerSeams.lsof = "/nonexistent/lsof";
+    t.after(() => { peerSeams.lsof = saved; });
+  }
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-")), home = join(root, "mail"), launcher = join(root, "agentmbx"), project = join(root, "proj");
   mkdirSync(project);
   writeFileSync(launcher, launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
@@ -712,4 +718,71 @@ test("review 7: a persistent MBXRPC1 connection outlives the control socket's 10
   await sleep(200);
   assert.equal(out.trim().split("\n").length, 2);
   c.destroy();
+});
+
+// T1038: Linux's kernel peer evidence, parsed from fixtures (any platform).
+test("T1038: unixDiagPeer reads the peer inode of a sock_diag reply for our inode only; anything else is null", async () => {
+  const { unixDiagPeer } = await import("../src/mcp-relay.ts");
+  const le = (await import("node:os")).endianness() === "LE";
+  const reply = (o: { type?: number; family?: number; ino?: number; attrs?: [number, number][] }) => {
+    const attrs = o.attrs ?? [[2, 4242]];
+    const b = Buffer.alloc(32 + attrs.length * 8);
+    const w16 = (v: number, at: number) => le ? b.writeUInt16LE(v, at) : b.writeUInt16BE(v, at), w32 = (v: number, at: number) => le ? b.writeUInt32LE(v, at) : b.writeUInt32BE(v, at);
+    w32(b.length, 0); w16(o.type ?? 20, 4);
+    b[16] = o.family ?? 1; w32(o.ino ?? 77, 20);
+    attrs.forEach(([type, v], i) => { w16(8, 32 + i * 8); w16(type, 34 + i * 8); w32(v, 36 + i * 8); });
+    return b;
+  };
+  assert.equal(unixDiagPeer(reply({}), 77), 4242);
+  assert.equal(unixDiagPeer(reply({ attrs: [[0, 1], [2, 4242]] }), 77), 4242, "the peer after another attribute");
+  assert.equal(unixDiagPeer(reply({}), 78), null, "a reply about another socket");
+  assert.equal(unixDiagPeer(reply({ type: 2 }), 77), null, "NLMSG_ERROR");
+  assert.equal(unixDiagPeer(reply({ family: 2 }), 77), null, "not AF_UNIX");
+  assert.equal(unixDiagPeer(reply({ attrs: [[1, 9]] }), 77), null, "no peer attribute: unconnected");
+  assert.equal(unixDiagPeer(reply({ attrs: [[2, 0]] }), 77), null);
+  assert.equal(unixDiagPeer(reply({}).subarray(0, 20), 77), null, "short");
+  const bad = reply({}); bad.writeUInt16LE(2, 32); bad.writeUInt16BE(2, 32);
+  assert.equal(unixDiagPeer(bad, 77), null, "a malformed attribute length");
+});
+
+test("T1038: procHoldsSocket names a pid only when its fd table holds the peer inode, within the cap; else false", async (t) => {
+  const { procHoldsSocket } = await import("../src/mcp-relay.ts");
+  const { symlinkSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "mbx-proc-fd-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fds = (pid: number, links: string[]) => { mkdirSync(join(root, String(pid), "fd"), { recursive: true }); links.forEach((l, i) => symlinkSync(l, join(root, String(pid), "fd", String(i)))); };
+  fds(10, ["/dev/null", "pipe:[5]", "socket:[4242]"]);
+  fds(11, ["socket:[4243]", "socket:[42420]", "anon_inode:[eventfd]"]);
+  fds(12, Array.from({ length: 5 }, (_, i) => i === 4 ? "socket:[4242]" : `socket:[${i}]`));
+  assert.equal(await procHoldsSocket(10, 4242, 4096, root), true);
+  assert.equal(await procHoldsSocket(11, 4242, 4096, root), false, "no holder: refused (no prefix match)");
+  assert.equal(await procHoldsSocket(13, 4242, 4096, root), false, "an unreadable or gone pid: refused");
+  assert.equal(await procHoldsSocket(12, 4242, 5, root), true);
+  assert.equal(await procHoldsSocket(12, 4242, 4, root), false, "past the cap: refused, never a guess");
+});
+
+test("T1038: on Linux the kernel names the connecting pid with no lsof; a forked child that holds the fd after the connector closed it is refused", { skip: process.platform !== "linux" }, async (t) => {
+  const { kernelPeer, peerPid, peerSeams } = await import("../src/mcp-relay.ts");
+  const saved = peerSeams.lsof;
+  peerSeams.lsof = "/nonexistent/lsof";
+  t.after(() => { peerSeams.lsof = saved; });
+  const one = async (body: string) => {
+    let seen!: (k: { k: Awaited<ReturnType<typeof kernelPeer>>; p: number | null }) => void;
+    const got = new Promise<{ k: Awaited<ReturnType<typeof kernelPeer>>; p: number | null }>((r) => { seen = r; });
+    const path = await unixServer(t, (c) => setTimeout(async () => { const k = await kernelPeer(c); seen({ k, p: await peerPid(c) }); c.destroy(); }, 300));
+    const p = spawn("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", `$| = 1; my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1); ${body}`, path], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = ""; p.stdout.on("data", (d) => { out += d; });
+    const r = await got;
+    p.kill();
+    return { ...r, pids: out.trim().split(/\s+/).map(Number) };
+  };
+  const direct = await one(`print "$$\n"; print $s "x\n"; sleep 3;`);
+  assert.equal(direct.k?.pid, direct.pids[0]);
+  assert.equal(direct.p, direct.pids[0], "peerPid asks the kernel too");
+  assert.ok(direct.k!.bornUs <= Date.now() * 1000 && direct.k!.bornUs > (Date.now() - 60_000) * 1000);
+  // SO_PEERCRED names the connector, which closed its copy; only its child holds the peer end. Refused.
+  const stale = await one(`print $s "x\n"; my $k = fork(); if (!$k) { sleep 3; exit 0 } close($s); print "$$ $k\n"; sleep 3;`);
+  assert.equal(stale.pids.length, 2);
+  assert.equal(stale.k, null);
+  assert.equal(stale.p, null);
 });

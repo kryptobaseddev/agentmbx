@@ -166,6 +166,23 @@ test("H2 AC5 CLI: agent-key init prints only the public key; agent-lease show re
   const multiple = cli("owner", "revoke-agent", "example", "--relay", RELAY, "--project", "vida", "--project", "other");
   assert.equal(multiple.status, 2, multiple.stderr);
   assert.match(multiple.stderr, /single --project/);
+  // T1044 AC2: an existing id that starts with '-' is passed after --; without it parseArgs reads it as an option.
+  const dashed = cli("owner", "revoke-agent", "--relay", RELAY, "-TLzh0123abcd");
+  assert.equal(dashed.status, 2, dashed.stderr);
+  assert.match(dashed.stderr, /Unknown option '-T'/);
+  const ended = cli("owner", "revoke-agent", "--relay", RELAY, "--", "-TLzh0123abcd");
+  assert.equal(ended.status, 2, ended.stderr);
+  assert.match(ended.stderr, /no owner key on this machine/, "the id reached revoke-agent as a positional");
+  assert.match(cli("help").stdout, /owner revoke-agent --relay <url> \[--project <id>\] \[--\] <enrolment id>.*put -- before an id that starts with '-'/);
+});
+
+test("T1044 AC1: makeEnrolment never mints an id that starts with '-'", () => {
+  const owner = generateKeyPair(), agentPub = generateKeyPair().publicKey;
+  const random = (n: number) => Buffer.alloc(n, 0xf8); // base64url "-Pj4-Pj4..." (a leading '-')
+  assert.equal(random(12).toString("base64url")[0], "-");
+  const rec = makeEnrolment({ project: "vida", ownerPub: owner.publicKey, agent: "vida-dev", host: "box", agentPub, caps: ["wake.request"], days: 30, maxLeaseS: 900, random });
+  assert.equal(rec.id, "APj4-Pj4-Pj4-Pj4");
+  assert.equal(rec.id.length, 16);
 });
 
 test("T858 CLI: a fresh host enrols, reuses and renews a lease, then retains the relay's revocation", async (t) => {
@@ -267,7 +284,7 @@ test("T858 CLI: a fresh host enrols, reuses and renews a lease, then retains the
   assert.equal(enrolled.rec.max_lease_s, 900);
   assert.equal(Date.parse(capped.exp) - Date.parse(capped.iat), 900_000);
   assert.equal(sessions.length, 4);
-  assert.deepEqual(await sign("revoke-agent", result.enrolment_id), { revoked: result.enrolment_id });
+  assert.deepEqual(await sign("revoke-agent", "--", result.enrolment_id), { revoked: result.enrolment_id });
   assert.equal(revoked, true);
   await assert.rejects(renew("--force"), /revoked/i);
   const stopped = JSON.parse(await cli("agent-lease", "show", "--as", agent, "--json"));
