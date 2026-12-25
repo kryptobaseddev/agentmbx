@@ -1500,6 +1500,18 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const holderPids = () => [p.pid, env.ppid, ...(node.store.db.prepare(`SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL
     UNION SELECT pid FROM sessions WHERE pid IS NOT NULL UNION SELECT json_extract(v,'$.pid') FROM kv WHERE k GLOB 'mcp-process:*'`)
     .all() as { pid: unknown }[]).map((r) => Number(r.pid))];
+  /** T1062: the processes this server's own leases are proven by: itself, its provider and each held lease's holder (a co-used one's too). */
+  const ownHolderPids = () => {
+    const names = [...new Set([base, ...states.values()].map((s) => s.agent).filter(Boolean))];
+    return [p.pid, env.ppid, ...(names.length ? node.store.db.prepare(`SELECT holder_pid AS pid FROM identity_leases WHERE released_at IS NULL AND name IN (${names.map(() => "?").join(",")})`)
+      .all(...names) as { pid: unknown }[] : []).map((r) => Number(r.pid))];
+  };
+  /** Recently live sessions with a recorded birth: the ones whose liveness a handler judges from the process table. */
+  const recentSessionPids = (agent?: string) => {
+    const liveSince = new Date(Date.now() - LIVE_AGENT_MS).toISOString();
+    return (node.store.db.prepare(`SELECT pid FROM sessions WHERE pid IS NOT NULL AND pid_start<>'' AND updated_at>=?${agent ? " AND agent=?" : ""}`)
+      .all(...(agent ? [liveSince, agent] : [liveSince])) as { pid: number }[]).map((r) => r.pid);
+  };
   let whoamiLeadProbe: LivenessProbe = {};
   // Send receipts inspect recipient process/lease evidence after the sender's write lock is released.
   // Keep message storage/idempotency fenced; this callback only formats the committed result.
@@ -1511,8 +1523,18 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     // T997: process evidence is read off the loop first; the synchronous handler then answers from it (unknown when it is missing).
     // Calls keep their arrival order; a result that is itself a promise (the backlog worker read) does not hold the next call.
     return register(name, config, (...a: unknown[]) => {
-      const turn = calls.then(() => prefetchProcEvidence(holderPids, evidenceSettled,
-        { argv: name === "mbx_identity" && (a[0] as { action?: string } | undefined)?.action === "takeover" })).then((since) => ({ r: onEventLoop(since, () => call(...a)) }));
+      // T1062: a send or reply commits (and bumps the recipient's wake) on its own lease's evidence and, for the sessions it judges
+      // live, the process table; the other holders' evidence (and their table rows) only its recipient receipts read, so those reads
+      // wait until after the commit, never in front of the wake.
+      const sends = name === "mbx_send" || name === "mbx_reply";
+      const turn = calls.then(() => {
+        const own = sends ? new Set(ownHolderPids()) : null;
+        return prefetchProcEvidence(own ? () => [...own, ...recentSessionPids()] : holderPids, own ? (pid) => !own.has(pid) || evidenceSettled(pid) : evidenceSettled,
+          { argv: name === "mbx_identity" && (a[0] as { action?: string } | undefined)?.action === "takeover" });
+      }).then((since) => ({ r: onEventLoop(since, () => call(...a)) }))
+        .then((x) => x.r && typeof x.r === "object" && receiptResult in x.r
+          ? prefetchProcEvidence(holderPids, evidenceSettled).then((since) => ({ r: onEventLoop(since, () => withProcSnapshot((x.r as ReturnType<typeof afterLease>)[receiptResult])) }))
+          : x);
       calls = turn.then(() => {}, () => {});
       return turn.then((x) => x.r);
     });
@@ -1600,10 +1622,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // These handlers ask inside the lease write. Fill the snapshot first when that ask still needs a
         // table. This process and its parent answer from the birth time remembered on the first read, so a
         // steady whoami or send does not spawn (T591 AC3). A call that does not ask stays at zero.
-        const liveSince = new Date(Date.now() - LIVE_AGENT_MS).toISOString();
-        const needsProcTable = (agent?: string) => (node.store.db.prepare(
-          `SELECT pid FROM sessions WHERE pid IS NOT NULL AND pid_start<>'' AND updated_at>=?${agent ? " AND agent=?" : ""}`,
-        ).all(...(agent ? [liveSince, agent] : [liveSince])) as { pid: number }[]).some((r) => residentStartOf(r.pid) == null);
+        const needsProcTable = (agent?: string) => recentSessionPids(agent).some((pid) => residentStartOf(pid) == null);
         const readsProcInWrite = () => {
           const args = a[0] as { name?: string; role?: string; description?: string; id?: string } | undefined;
           if (name === "mbx_whoami" && bound(state))
@@ -1623,8 +1642,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           // T969: a send's `*` and `role:` audience is worked out here, from this snapshot, before the lease transaction.
           return name === "mbx_send" || name === "mbx_reply" || name === "mbx_project" ? node.withAudience(invoke) : invoke();
         });
-        if (result && typeof result === "object" && receiptResult in result)
-          return withProcSnapshot((result as ReturnType<typeof afterLease>)[receiptResult]);
+        if (result && typeof result === "object" && receiptResult in result) return result; // T1062: its receipts are read after a second prefetch
         if ((name === "mbx_whoami" || name === "mbx_inbox") && result && typeof result === "object") {
           const notes = sessionNotes(state, name);
           if (notes) (result as ReturnType<typeof text>).content.push({ type: "text", text: notes });
