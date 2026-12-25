@@ -6,6 +6,8 @@
 
 - **Recover a lost release response (T1034).** A guarded identity release accepts a caller-saved UUID. Exact repeats return the same receipt. A new daemon RPC verb `identity.result` reads the outcome after a restart.
 
+- **Heartbeats no longer fail as "session process <pid> birth is unknown" under load (T1037).** A beat's prefetch could judge the process table fresh, then wait on a slow ps evidence read past the table's 2 s window, so `bindSession` on the loop found no table for the session process and refused the beat. The table the call judged fresh now answers its lookups, as the evidence table already did (T1030). A session the table lacks stays unknown, never stored without a birth, and nothing reads ps synchronously on the loop.
+
 - **Original mailbox claim on restart (T1033).** A project identity list can return one named holder and its original release proof through the CLI, daemon RPC and MCP. Passing both the lease generation and original project seat epoch on release protects against a later seat election and a second claim in the same provider session. Old leases without a proven original claim return a null proof. Ordinary listings keep their existing shape.
 
 ## 0.5.110
