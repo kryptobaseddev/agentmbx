@@ -41,7 +41,7 @@ async function fixture(t: TestContext, n: number, slow: { evidence?: number; tab
   const held = pids.map((pid, i) => leases.claim(`s${i}`, { pid, start: `ps-utc:${BORN}`, keyFp: "aaaa-bbbb-cccc-dddd", cli: "claude", sessionId: `ses-${i}` }));
   _resetProcCache(); _resetEvidenceCacheForTests();
   loopSeams.guard = true; loopSeams.violations.length = 0;
-  delays = slow;
+  delays = slow; evidenceReads = 0;
   /** One session's heartbeat turn, as mcp.ts runs it: prefetch off the loop, then renew on it. */
   const beat = (i: number) => prefetchProcEvidence(() => [pids[i]], evidenceSettled).then((since) => onEventLoop(since, () => {
     try { leases.renew(held[i].name, held[i].token); return "live"; } catch (e) { return (e as { code?: string }).code ?? String(e); }
