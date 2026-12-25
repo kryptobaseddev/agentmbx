@@ -5,7 +5,7 @@
 //
 // Runs on Node 20 and later: this module imports node: builtins only (never node:sqlite) and no other agentmbx module,
 // and bin/agentmbx.js loads it before the rest of the CLI. test/remote.test.ts pins both.
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,12 +69,63 @@ export function writeRemoteFile(path, file) {
     renameSync(tmp, path);
     chmodSync(path, 0o600);
 }
-/** How long to wait for another process's lock, and when a lock left behind counts as stale (refresh times out at 60 s). */
-const LOCK_WAIT_MS = 75_000;
+/** A lock older than LOCK_STALE_MS (refresh times out at 60 s) is stale; a waiter gives up only after that. */
 const LOCK_STALE_MS = 90_000;
+const LOCK_WAIT_MS = 100_000;
+/** True when the lock names a pid that is not running (its holder crashed or was stopped mid-refresh). */
+function lockHolderGone(lock) {
+    let pid;
+    try {
+        pid = Number(readFileSync(lock, "utf8").trim());
+    }
+    catch {
+        return false;
+    }
+    if (!Number.isInteger(pid) || pid <= 0)
+        return false; // not written yet: the age rule decides
+    try {
+        process.kill(pid, 0);
+        return false;
+    }
+    catch (e) {
+        return e.code === "ESRCH";
+    }
+}
 /**
- * Runs `fn` holding `<path>.lock`, created with O_EXCL. Waits up to LOCK_WAIT_MS for another holder; a lock older
- * than LOCK_STALE_MS (its holder crashed) is removed. Real timers on purpose: the lock is shared across processes.
+ * Removes the stale lock `seen` described, atomically: it is renamed aside first, so of several waiters only the one
+ * whose rename succeeds removes it. If the file renamed is no longer the stale one (another waiter already broke it
+ * and a new holder took the lock), it is put back with link(), which never overwrites, and nothing is removed.
+ */
+export function breakStaleLock(lock, seen) {
+    const aside = `${lock}.${process.pid}.${Math.random().toString(36).slice(2)}.stale`;
+    try {
+        renameSync(lock, aside);
+    }
+    catch {
+        return false;
+    } // another waiter got there first
+    let same = false;
+    try {
+        const st = statSync(aside);
+        same = st.ino === seen.ino && st.mtimeMs === seen.mtimeMs;
+    }
+    catch { /* gone */ }
+    if (!same) {
+        try {
+            linkSync(aside, lock);
+        }
+        catch { /* a newer lock exists: it wins */ }
+    }
+    try {
+        unlinkSync(aside);
+    }
+    catch { /* already gone */ }
+    return same;
+}
+/**
+ * Runs `fn` holding `<path>.lock`, created with O_EXCL and holding the holder's pid. A lock whose pid is not running,
+ * or older than LOCK_STALE_MS, is broken (breakStaleLock); otherwise this waits up to LOCK_WAIT_MS. Real timers on
+ * purpose: the lock is shared across processes.
  */
 export async function withFileLock(path, fn) {
     const lock = `${path}.lock`;
@@ -88,18 +139,15 @@ export async function withFileLock(path, fn) {
         catch (e) {
             if (e.code !== "EEXIST")
                 throw e;
-            let age = 0;
+            let st;
             try {
-                age = Date.now() - statSync(lock).mtimeMs;
+                st = statSync(lock);
             }
             catch {
                 continue;
             } // released meanwhile: try again
-            if (age > LOCK_STALE_MS) {
-                try {
-                    unlinkSync(lock);
-                }
-                catch { /* another waiter removed it */ }
+            if (Date.now() - st.mtimeMs > LOCK_STALE_MS || lockHolderGone(lock)) {
+                breakStaleLock(lock, st);
                 continue;
             }
             if (Date.now() - start > LOCK_WAIT_MS)
@@ -108,12 +156,12 @@ export async function withFileLock(path, fn) {
             continue;
         }
         try {
-            writeSync(fd, String(process.pid));
-        }
-        finally {
-            closeSync(fd);
-        }
-        try {
+            try {
+                writeSync(fd, String(process.pid));
+            }
+            finally {
+                closeSync(fd);
+            }
             return await fn();
         }
         finally {

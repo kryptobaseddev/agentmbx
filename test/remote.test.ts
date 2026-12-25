@@ -9,7 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_HUB, DEVICE_GRANT, HubSession, REMOTE_EXIT, remoteMain, rpcResponseOf, type RemoteDeps, type RemoteFile } from "../src/remote.ts";
+import { breakStaleLock, DEFAULT_HUB, DEVICE_GRANT, HubSession, REMOTE_EXIT, remoteMain, rpcResponseOf, type RemoteDeps, type RemoteFile } from "../src/remote.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const ORIGIN = "https://api.cleocode.dev";
@@ -534,4 +534,34 @@ test("remote: a corrupt token file's error never echoes its text; a looser confi
     assert.equal(await remoteMain(["login"], h.deps), 0, h.err.join("\n"));
     assert.equal(statSync(join(path, "..")).mode & 0o777, 0o700);
   } finally { h.cleanup(); }
+});
+
+test("remote: a lock whose holder pid is gone is broken at once, not after the stale timeout", async () => {
+  const h = harness({ token: () => json({ access_token: "cnx_oauth_access_SECRET_2", token_type: "Bearer", expires_in: 3600, refresh_token: "cnx_rt_refresh_SECRET_2" }) });
+  try {
+    h.seed({ expires_at: h.getNow() - 1 });
+    const path = h.deps.env.MBX_REMOTE_CONFIG!;
+    const dead = spawnSync(process.execPath, ["-e", "0"]).pid!; // exited: its pid is not running
+    writeFileSync(`${path}.lock`, String(dead)); // fresh mtime: only the pid says it is stale
+    const t0 = Date.now();
+    assert.equal(await new HubSession(h.deps, DEFAULT_HUB, path).accessToken(), "cnx_oauth_access_SECRET_2");
+    assert.ok(Date.now() - t0 < 5_000, "did not wait for the stale timeout");
+    assert.ok(!existsSync(`${path}.lock`));
+  } finally { h.cleanup(); }
+});
+
+test("remote: of two waiters breaking the same stale lock, the late one never removes the new holder's lock", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mbx-lock-"));
+  try {
+    const lock = join(dir, "remote.json.lock");
+    writeFileSync(lock, "1");
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, old, old);
+    const seen = statSync(lock); // both waiters saw this stale lock
+    assert.equal(breakStaleLock(lock, seen), true); // waiter A breaks it
+    writeFileSync(lock, String(process.pid), { flag: "wx" }); // and takes the lock
+    assert.equal(breakStaleLock(lock, seen), false); // waiter B acts on its old observation
+    assert.equal(readFileSync(lock, "utf8"), String(process.pid), "A's lock is intact");
+    assert.equal(breakStaleLock(lock, seen), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
