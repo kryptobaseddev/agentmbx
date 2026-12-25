@@ -5,11 +5,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as nodeModule from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_HUB, DEVICE_GRANT, REMOTE_EXIT, remoteMain, rpcResponseOf, type RemoteDeps, type RemoteFile } from "../src/remote.ts";
+import { DEFAULT_HUB, DEVICE_GRANT, HubSession, REMOTE_EXIT, remoteMain, rpcResponseOf, type RemoteDeps, type RemoteFile } from "../src/remote.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const ORIGIN = "https://api.cleocode.dev";
@@ -24,7 +24,7 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 const oauthErr = (error: string, extra: Record<string, unknown> = {}) => json({ error, error_description: `${error} (test)`, ...extra }, 400);
 
 /** A mocked hub: discovery and registration answer as api.cleocode.dev does; the rest is up to each test. */
-function harness(routes: { token?: Handler; device?: Handler; register?: Handler; mcp?: Handler } = {}) {
+function harness(routes: { token?: Handler; device?: Handler; register?: Handler; mcp?: Handler; as?: Handler } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "mbx-remote-"));
   const calls: Call[] = [];
   const out: string[] = [];
@@ -39,6 +39,7 @@ function harness(routes: { token?: Handler; device?: Handler; register?: Handler
     calls.push(call);
     const path = new URL(url).pathname;
     if (path === "/.well-known/oauth-protected-resource/mcp") return json({ resource: `${ORIGIN}/mcp`, authorization_servers: [ORIGIN], scopes_supported: ["nexus:read", "mbx:read", "mbx:send"] });
+    if (path === "/.well-known/oauth-authorization-server" && routes.as) return routes.as(call);
     if (path === "/.well-known/oauth-authorization-server") return json({ issuer: ORIGIN, token_endpoint: `${ORIGIN}/oauth2/token`, registration_endpoint: `${ORIGIN}/oauth2/register`, device_authorization_endpoint: `${ORIGIN}/oauth2/device_authorization`, grant_types_supported: ["authorization_code", "refresh_token", DEVICE_GRANT] });
     if (path === "/oauth2/register") return routes.register ? routes.register(call) : json({ client_id: "nxc_test_client", grant_types: [DEVICE_GRANT, "refresh_token"], token_endpoint_auth_method: "none" }, 201);
     if (path === "/oauth2/device_authorization") return routes.device ? routes.device(call) : json({ device_code: "cnx_dc_" + "a".repeat(43), user_code: "ABC-DEF-GHJ", verification_uri: "https://cleocode.dev/connect", verification_uri_complete: "https://cleocode.dev/connect?user_code=ABC-DEF-GHJ", expires_in: 900, interval: 5 });
@@ -446,5 +447,91 @@ test("remote tools and call: list the hub's tools and call any tool, answered ov
     assert.deepEqual(seen, [{ name: "agents_search", args: { query: "lead" } }]);
     assert.match(h.out.join("\n"), /lead@acme/);
     assert.equal(await remoteMain(["call", "agents_search", "[1]"], h.deps), REMOTE_EXIT.USAGE);
+  } finally { h.cleanup(); }
+});
+
+test("remote: two commands refreshing at once send the refresh token once; the loser uses the winner's pair", async () => {
+  const sent: string[] = [];
+  let firstArrived!: () => void;
+  const arrived = new Promise<void>((r) => { firstArrived = r; });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const h = harness({ token: async (c) => {
+    const rt = form(c.body).refresh_token!;
+    sent.push(rt);
+    if (sent.length > 1) return json({ error: "invalid_grant", error_description: "refresh token reuse detected" }, 400); // the hub's breach rule
+    firstArrived();
+    await gate;
+    return json({ access_token: "cnx_oauth_access_SECRET_2", token_type: "Bearer", expires_in: 3600, refresh_token: "cnx_rt_refresh_SECRET_2" });
+  } });
+  try {
+    h.seed({ expires_at: h.getNow() + 30_000 });
+    const path = h.deps.env.MBX_REMOTE_CONFIG!;
+    const p1 = new HubSession(h.deps, DEFAULT_HUB, path).accessToken();
+    await arrived;
+    const p2 = new HubSession(h.deps, DEFAULT_HUB, path).accessToken().catch((e: Error) => e);
+    for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r)); // the unlocked code sends its reuse here
+    release();
+    assert.equal(await p1, "cnx_oauth_access_SECRET_2");
+    assert.equal(await p2, "cnx_oauth_access_SECRET_2");
+    assert.deepEqual(sent, [REFRESH]);
+    assert.equal(h.file().hubs[DEFAULT_HUB]!.tokens!.refresh_token, "cnx_rt_refresh_SECRET_2");
+    assert.ok(!existsSync(`${path}.lock`));
+  } finally { h.cleanup(); }
+});
+
+test("remote: a stale lock left by a crashed command is broken; a dead grant never deletes a newer pair", async () => {
+  const h = harness({ token: () => json({ error: "invalid_grant" }, 400) });
+  try {
+    h.seed({ expires_at: h.getNow() - 1 });
+    const path = h.deps.env.MBX_REMOTE_CONFIG!;
+    writeFileSync(`${path}.lock`, "12345");
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(`${path}.lock`, old, old);
+    const s = new HubSession(h.deps, DEFAULT_HUB, path);
+    await assert.rejects(s.accessToken(), (e: { exitCode: number }) => e.exitCode === REMOTE_EXIT.AUTH);
+    assert.equal(h.file().hubs[DEFAULT_HUB]!.tokens, undefined, "the pair that failed is forgotten");
+  } finally { h.cleanup(); }
+});
+
+test("remote login: a metadata endpoint that is not https (or localhost http) fails the sign-in with exit 3", async () => {
+  for (const bad of ["token_endpoint", "device_authorization_endpoint", "registration_endpoint"]) {
+    const h = harness({ as: () => json({ issuer: ORIGIN, token_endpoint: `${ORIGIN}/oauth2/token`, registration_endpoint: `${ORIGIN}/oauth2/register`, device_authorization_endpoint: `${ORIGIN}/oauth2/device_authorization`, [bad]: "http://evil.example/steal" }) });
+    try {
+      assert.equal(await remoteMain(["login"], h.deps), REMOTE_EXIT.AUTH, bad);
+      assert.match(h.err.at(-1)!, new RegExp(`${bad} must be https://`));
+      assert.ok(!h.calls.some((c) => c.url.startsWith("http://evil.example")), bad);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("remote login: discovery, registration and device authorization failures exit 3", async () => {
+  const cases: Array<[string, Parameters<typeof harness>[0], RegExp]> = [
+    ["discovery", { as: () => json({ error: "nope" }, 500) }, /did not return authorization server metadata/],
+    ["registration", { register: () => oauthErr("invalid_client_metadata") }, /client registration failed/],
+    ["device", { device: () => oauthErr("invalid_scope") }, /device authorization failed/],
+  ];
+  for (const [name, routes, pattern] of cases) {
+    const h = harness(routes);
+    try {
+      assert.equal(await remoteMain(["login"], h.deps), REMOTE_EXIT.AUTH, name);
+      assert.match(h.err.at(-1)!, pattern);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("remote: a corrupt token file's error never echoes its text; a looser config dir is tightened to 0700", async () => {
+  const h = harness({ token: () => json({ access_token: ACCESS, token_type: "Bearer", expires_in: 60, refresh_token: REFRESH }) });
+  try {
+    const path = h.deps.env.MBX_REMOTE_CONFIG!;
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, `{"tokens": "${ACCESS}`);
+    assert.equal(await remoteMain(["whoami"], h.deps), REMOTE_EXIT.ERROR);
+    assert.match(h.err.at(-1)!, /is not valid JSON; remove it/);
+    assert.ok(!leaks(h));
+    rmSync(path);
+    chmodSync(join(path, ".."), 0o755);
+    assert.equal(await remoteMain(["login"], h.deps), 0, h.err.join("\n"));
+    assert.equal(statSync(join(path, "..")).mode & 0o777, 0o700);
   } finally { h.cleanup(); }
 });

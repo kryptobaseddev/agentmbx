@@ -5,7 +5,7 @@
 //
 // Runs on Node 20 and later: this module imports node: builtins only (never node:sqlite) and no other agentmbx module,
 // and bin/agentmbx.js loads it before the rest of the CLI. test/remote.test.ts pins both.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,8 +50,9 @@ export function readRemoteFile(path) {
     try {
         data = JSON.parse(readFileSync(path, "utf8"));
     }
-    catch (e) {
-        throw new RemoteError(`${path} is not valid JSON (${e.message}); remove it and run agentmbx remote login`);
+    // The parser's message can quote file text, a token included, so it is never shown.
+    catch {
+        throw new RemoteError(`${path} is not valid JSON; remove it and run agentmbx remote login`);
     }
     const f = data;
     if (!f || typeof f !== "object" || typeof f.hubs !== "object" || f.hubs === null)
@@ -61,11 +62,82 @@ export function readRemoteFile(path) {
 /** Atomic write, owner-only: the directory is 0700, the file 0600 (re-applied, so a looser existing file is fixed). */
 export function writeRemoteFile(path, file) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(path), 0o700);
     const tmp = `${path}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode: 0o600 });
     chmodSync(tmp, 0o600);
     renameSync(tmp, path);
     chmodSync(path, 0o600);
+}
+/** How long to wait for another process's lock, and when a lock left behind counts as stale (refresh times out at 60 s). */
+const LOCK_WAIT_MS = 75_000;
+const LOCK_STALE_MS = 90_000;
+/**
+ * Runs `fn` holding `<path>.lock`, created with O_EXCL. Waits up to LOCK_WAIT_MS for another holder; a lock older
+ * than LOCK_STALE_MS (its holder crashed) is removed. Real timers on purpose: the lock is shared across processes.
+ */
+export async function withFileLock(path, fn) {
+    const lock = `${path}.lock`;
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const start = Date.now();
+    for (;;) {
+        let fd;
+        try {
+            fd = openSync(lock, "wx", 0o600);
+        }
+        catch (e) {
+            if (e.code !== "EEXIST")
+                throw e;
+            let age = 0;
+            try {
+                age = Date.now() - statSync(lock).mtimeMs;
+            }
+            catch {
+                continue;
+            } // released meanwhile: try again
+            if (age > LOCK_STALE_MS) {
+                try {
+                    unlinkSync(lock);
+                }
+                catch { /* another waiter removed it */ }
+                continue;
+            }
+            if (Date.now() - start > LOCK_WAIT_MS)
+                throw new RemoteError(`${lock} is held by another agentmbx remote command; try again`, "locked");
+            await new Promise((r) => setTimeout(r, 25));
+            continue;
+        }
+        try {
+            writeSync(fd, String(process.pid));
+        }
+        finally {
+            closeSync(fd);
+        }
+        try {
+            return await fn();
+        }
+        finally {
+            try {
+                unlinkSync(lock);
+            }
+            catch { /* already gone */ }
+        }
+    }
+}
+/** https://, or http:// on localhost only: the rule for the hub and for every endpoint its metadata names. */
+const secureUrl = (u) => u.protocol === "https:" || (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]"));
+/** An endpoint taken from discovery metadata, held to the same rule as --hub; a bad one fails the sign-in (exit 3). */
+function metadataUrl(raw, what) {
+    let u;
+    try {
+        u = new URL(raw);
+    }
+    catch {
+        throw authError(`the hub's ${what} is not a URL`, "discovery");
+    }
+    if (!secureUrl(u))
+        throw authError(`the hub's ${what} must be https:// (http:// only for localhost): ${u.origin}`, "discovery");
+    return raw;
 }
 /** The MCP endpoint a --hub value names: a bare origin means its /mcp. */
 export function normalizeHub(raw) {
@@ -76,8 +148,7 @@ export function normalizeHub(raw) {
     catch {
         return usage(`--hub must be a URL, e.g. ${DEFAULT_HUB}`);
     }
-    const local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
-    if (u.protocol !== "https:" && !(u.protocol === "http:" && local))
+    if (!secureUrl(u))
         usage("--hub must be an https:// URL (http:// only for localhost)");
     if (u.pathname === "" || u.pathname === "/")
         u.pathname = "/mcp";
@@ -160,17 +231,17 @@ export async function discover(deps, hub) {
     }
     const resource = typeof prm?.resource === "string" ? prm.resource : hub;
     const servers = Array.isArray(prm?.authorization_servers) ? prm.authorization_servers.filter((s) => typeof s === "string") : [];
-    const issuer = (servers[0] ?? u.origin).replace(/\/+$/, "");
+    const issuer = metadataUrl(servers[0] ?? u.origin, "authorization server").replace(/\/+$/, "");
     const iu = new URL(issuer);
     const asUrl = `${iu.origin}/.well-known/oauth-authorization-server${iu.pathname === "/" ? "" : iu.pathname}`;
     const res = await request(deps, asUrl, { headers: { accept: "application/json" } }, "authorization server metadata");
     const as = res.ok ? await readJson(res) : (await res.body?.cancel(), null);
     if (!as || typeof as.token_endpoint !== "string")
-        throw new RemoteError(`${asUrl} did not return authorization server metadata (HTTP ${res.status})`, "discovery");
-    const str = (k) => typeof as[k] === "string" ? as[k] : undefined;
+        throw authError(`${asUrl} did not return authorization server metadata (HTTP ${res.status})`, "discovery");
+    const str = (k) => typeof as[k] === "string" ? metadataUrl(as[k], k) : undefined;
     const scopes = Array.isArray(as.scopes_supported) ? as.scopes_supported.filter((s) => typeof s === "string") : undefined;
     return {
-        resource, issuer, token_endpoint: as.token_endpoint,
+        resource, issuer, token_endpoint: metadataUrl(as.token_endpoint, "token_endpoint"),
         ...(str("device_authorization_endpoint") ? { device_authorization_endpoint: str("device_authorization_endpoint") } : {}),
         ...(str("registration_endpoint") ? { registration_endpoint: str("registration_endpoint") } : {}),
         ...(scopes ? { scopes_supported: scopes } : {}),
@@ -179,7 +250,7 @@ export async function discover(deps, hub) {
 /** RFC 7591: a public client for the device grant and refresh tokens; no redirect URIs (it never redirects a browser). */
 export async function registerClient(deps, md) {
     if (!md.registration_endpoint)
-        throw new RemoteError(`${md.issuer} offers no dynamic client registration`, "discovery");
+        throw authError(`${md.issuer} offers no dynamic client registration`, "discovery");
     const res = await request(deps, md.registration_endpoint, {
         method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify({ client_name: CLIENT_NAME, grant_types: [DEVICE_GRANT, "refresh_token"], token_endpoint_auth_method: "none", software_id: "agentmbx-remote", software_version: clientVersion() }),
@@ -187,13 +258,13 @@ export async function registerClient(deps, md) {
     const body = await readJson(res);
     if (!res.ok || typeof body?.client_id !== "string") {
         const e = oauthErrorOf(body);
-        throw new RemoteError(`client registration failed (HTTP ${res.status}${e.error ? `: ${e.error}` : ""}${e.description ? ` ${e.description}` : ""})`, "registration");
+        throw authError(`client registration failed (HTTP ${res.status}${e.error ? `: ${e.error}` : ""}${e.description ? ` ${e.description}` : ""})`, "registration");
     }
     return { client_id: body.client_id, registration_endpoint: md.registration_endpoint, registered_at: new Date(deps.now()).toISOString() };
 }
 export async function startDeviceAuthorization(deps, md, clientId, scope) {
     if (!md.device_authorization_endpoint)
-        throw new RemoteError(`${md.issuer} offers no device authorization endpoint`, "discovery");
+        throw authError(`${md.issuer} offers no device authorization endpoint`, "discovery");
     const res = await request(deps, md.device_authorization_endpoint, { method: "POST", headers: FORM_HEADERS, body: form({ client_id: clientId, scope, resource: md.resource, device_name: CLIENT_NAME }) }, "device authorization");
     const body = await readJson(res);
     if (!res.ok || typeof body?.device_code !== "string" || typeof body.user_code !== "string" || typeof body.verification_uri !== "string") {
@@ -280,8 +351,12 @@ export class HubSession {
     deps;
     constructor(deps, hub, path) { this.deps = deps; this.hub = hub; this.path = path; }
     state() { return readRemoteFile(this.path).hubs[this.hub] ?? {}; }
-    /** Read-modify-write of this hub's entry only. */
+    /** Read-modify-write of this hub's entry only, under the file lock. */
     update(fn, makeDefault = false) {
+        return withFileLock(this.path, () => this.write(fn, makeDefault));
+    }
+    /** The unlocked write; callers hold the lock. */
+    write(fn, makeDefault = false) {
         const file = readRemoteFile(this.path);
         file.hubs[this.hub] = fn(file.hubs[this.hub] ?? {});
         if (makeDefault)
@@ -290,24 +365,24 @@ export class HubSession {
     }
     async login(scope) {
         const md = await discover(this.deps, this.hub);
-        this.update((s) => ({ ...s, metadata: md }));
+        await this.update((s) => ({ ...s, metadata: md }));
         let client = this.state().client;
         let fresh = false;
         if (!client || client.registration_endpoint !== md.registration_endpoint) {
             client = await registerClient(this.deps, md);
             fresh = true;
             const c = client;
-            this.update((s) => ({ ...s, client: c }));
+            await this.update((s) => ({ ...s, client: c }));
         }
         let auth = await startDeviceAuthorization(this.deps, md, client.client_id, scope);
         if ("error" in auth && auth.error === "invalid_client" && !fresh) { // the hub forgot the cached client: register once more
             client = await registerClient(this.deps, md);
             const c = client;
-            this.update((s) => ({ ...s, client: c }));
+            await this.update((s) => ({ ...s, client: c }));
             auth = await startDeviceAuthorization(this.deps, md, client.client_id, scope);
         }
         if ("error" in auth)
-            throw new RemoteError(`device authorization failed (HTTP ${auth.status}${auth.error ? `: ${auth.error}` : ""}${auth.description ? ` ${auth.description}` : ""})`, auth.error || "device-authorization");
+            throw authError(`device authorization failed (HTTP ${auth.status}${auth.error ? `: ${auth.error}` : ""}${auth.description ? ` ${auth.description}` : ""})`, auth.error || "device-authorization");
         const minutes = Math.round(auth.expires_in / 60);
         this.deps.err("");
         this.deps.err(`To connect this agent to ${this.hub}, open this link on any device and approve:`);
@@ -320,7 +395,7 @@ export class HubSession {
             this.deps.err(`Or open ${auth.verification_uri} and enter the code.`);
         this.deps.err(`The code expires in ${minutes} minute${minutes === 1 ? "" : "s"}. Waiting for approval…`);
         const tokens = await pollDeviceToken(this.deps, md, client.client_id, auth);
-        this.update((s) => ({ ...s, tokens }), true);
+        await this.update((s) => ({ ...s, tokens }), true);
         return { hub: this.hub, client_id: client.client_id, ...(tokens.scope ? { scope: tokens.scope } : {}), ...(tokens.expires_at ? { expires_at: new Date(tokens.expires_at).toISOString() } : {}) };
     }
     /** A usable access token, refreshed first when it is about to expire (or when `force` says the hub refused it). */
@@ -331,24 +406,41 @@ export class HubSession {
         const due = s.tokens.expires_at !== undefined && s.tokens.expires_at - REFRESH_SKEW_MS <= this.deps.now();
         if (!force && !due)
             return s.tokens.access_token;
-        if (!s.client || !s.metadata)
-            throw authError("the stored sign-in is incomplete; run agentmbx remote login", "not-signed-in");
-        let next;
-        try {
-            next = await refreshTokens(this.deps, s.metadata, s.client.client_id, s.tokens);
-        }
-        catch (e) {
-            if (e.exitCode === REMOTE_EXIT.AUTH)
-                this.update(({ tokens: _t, ...rest }) => rest); // a dead grant is forgotten
-            throw e;
-        }
-        this.update((st) => ({ ...st, tokens: next }));
-        return next.access_token;
+        const seen = s.tokens;
+        // The hub treats a reused refresh token as a breach, so refresh-and-save runs under the file lock, and a pair
+        // another process rotated meanwhile is used as it is.
+        return withFileLock(this.path, async () => {
+            const cur = this.state();
+            if (!cur.tokens)
+                throw authError(`not signed in to ${this.hub}; run agentmbx remote login`, "not-signed-in");
+            if (cur.tokens.access_token !== seen.access_token || cur.tokens.refresh_token !== seen.refresh_token)
+                return cur.tokens.access_token;
+            if (!cur.client || !cur.metadata)
+                throw authError("the stored sign-in is incomplete; run agentmbx remote login", "not-signed-in");
+            const failed = cur.tokens;
+            let next;
+            try {
+                next = await refreshTokens(this.deps, cur.metadata, cur.client.client_id, failed);
+            }
+            catch (e) {
+                // A dead grant is forgotten, but only if the file still holds the pair that failed.
+                if (e.exitCode === REMOTE_EXIT.AUTH)
+                    this.write((st) => {
+                        if (st.tokens?.refresh_token !== failed.refresh_token || st.tokens?.access_token !== failed.access_token)
+                            return st;
+                        const { tokens: _t, ...rest } = st;
+                        return rest;
+                    });
+                throw e;
+            }
+            this.write((st) => ({ ...st, tokens: next }));
+            return next.access_token;
+        });
     }
-    logout() {
+    async logout() {
         const had = !!this.state().tokens;
         if (had)
-            this.update(({ tokens: _t, ...rest }) => rest);
+            await this.update(({ tokens: _t, ...rest }) => rest);
         return had;
     }
 }
@@ -541,7 +633,7 @@ async function runRemote(argv, deps) {
     }
     if (sub === "logout") {
         noArgs();
-        const had = session.logout();
+        const had = await session.logout();
         return print({ signed_out: had, hub }, () => deps.out(had ? `Signed out of ${hub} (the tokens were removed from ${path}).` : `Not signed in to ${hub}.`));
     }
     const mcp = new McpClient(session);
