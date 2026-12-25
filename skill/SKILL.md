@@ -146,16 +146,20 @@ holds references only: take every task's status from `cleo show <id>`, never fro
 release merely because a turn finishes or the agent is waiting for more work. Release preserves
 messages, acknowledgements and notes, and stops this session's heartbeat and ordinary mailbox tools.
 Recovery controls remain available: `mbx_identity list` and an explicit `mbx_identity claim`.
-The release result says whether the release is complete. `released: true`: the lease ended and the release is complete;
-a successor may claim the name now. `released: false` with `co_use: true`: only this sibling server stopped co-using the
-identity; the session's live server still holds it and no successor may claim it. `released: false` without `co_use`:
-this session held no lease, so nothing changed. `detached` is always true: this server no longer acts as the identity.
-A successor claims only a name `mbx_identity list` shows `claimable`.
+The release result says whether the release is complete. Every release deletes this session's name bindings and stops
+this server acting as the identity (`detached` is always true); mail is kept. `released: true`: the lease ended and the
+release is complete; a successor may claim the name now. `released: false` with `co_use: true`: only this sibling server
+stopped co-using the identity; the session's live server still holds it and no successor may claim it. `released: false`
+without `co_use`: this session held no lease, so no lease changed. A successor claims only a name `mbx_identity list`
+shows `claimable`.
 Claim, release and `mbx_whoami` also return `seat_epoch`, the project's lead seat epoch. Pass it back as
-`"expected_epoch"`: if the seat has moved (a re-election), the call is refused with `LEAD_EPOCH_STALE` and changes nothing,
-so a delayed release cannot free a new holder's name. A claim with `expected_epoch` also takes the lead office at
-epoch+1 when the holder is proven dead (its process is gone and its heartbeat is 600 s old), in any owner-signed mode,
-strict included; the holder's later writes at the old epoch are refused.
+`"expected_epoch"` (CLI `--expected-epoch`, daemon RPC `expected_epoch`): if the seat has moved (a re-election), the claim
+or release is refused with `LEAD_EPOCH_STALE` and changes nothing, so a delayed release cannot free a new holder's name.
+The fence covers the lead seat and fenced claims and releases only; it does not refuse a stale holder's `mbx_send`.
+Under a signed balanced or yolo mode a claim with `expected_epoch` also takes the lead office at epoch+1: a vacant seat, or
+a stale holder proven gone (its MCP process is gone with a heartbeat 600 s old, or it released, and no live session of its
+harness remains). Strict mode leaves both to the owner. The result's `succeeded_to` says whether the claim took the office;
+`false` means it did not, for example because this session already held the name.
 Claude setup also installs a SessionEnd hook that requests an exact-session release on terminal exit.
 It preserves the MCP binding during `/clear` and interactive `/resume`, where the connection may
 continue. A crash can skip shutdown hooks, so recovery still needs the checks below.

@@ -15,7 +15,7 @@ import { dirname, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAsset, isSea } from "node:sea";
 import { Worker } from "node:worker_threads";
-import { agentsLines, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
+import { agentsLines, identityRequest, inboxJson, leadRefusalCode, sendJson, statusHudJson } from "./cli-ops.js";
 import { withCliIdentity } from "./cli-identity.js";
 import { sendMessage } from "./core.js";
 import { withCaller } from "./identity-leases.js";
@@ -46,8 +46,8 @@ const ARGS = {
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     status: { cli: "string", session: "string" },
     "identity.list": { project: "string", all: "boolean" },
-    "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int" },
-    "identity.release": { cli: "string", session: "string", wait_ms: "int" },
+    "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
+    "identity.release": { cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
     agents: {},
     "search.tasks": { ...SELECT, tasks: "list", project: "string" },
 };
@@ -172,11 +172,12 @@ async function runVerb(node, req, pid, deadlineAt) {
                 case "identity.release": {
                     const cli = s("cli") ?? usage("identity commands require --cli and --session"), session = s("session") ?? usage("identity commands require --cli and --session");
                     const wait = Math.min(a.wait_ms === undefined ? 5000 : a.wait_ms, Math.max(0, left() - 50));
-                    const r = await identityRequest(node, req.verb === "identity.claim" ? "claim" : "release", cli, session, s("name"), wait);
+                    const r = await identityRequest(node, req.verb === "identity.claim" ? "claim" : "release", cli, session, s("name"), wait, a.expected_epoch === undefined ? {} : { expectedEpoch: a.expected_epoch });
                     if (r.exitCode === 75)
                         throw Object.assign(new Error(`identity request ${r.receipt.id} is still pending; do not resubmit`), { code: "IDENTITY_PENDING", outcome: "unknown", fix: `agentmbx identity result ${r.receipt.id} --json` });
+                    // T1024: a seat refusal (LEAD_EPOCH_STALE, ...) keeps its own code, as over MCP and in the CLI receipt's error_code.
                     if (r.exitCode)
-                        throw Object.assign(new Error(r.receipt.error ?? "identity request failed"), { code: "IDENTITY_REQUEST_FAILED", outcome: "none", fix: `agentmbx identity result ${r.receipt.id} --json` });
+                        throw Object.assign(new Error(r.receipt.error ?? "identity request failed"), { code: leadRefusalCode(r.receipt.error) ?? "IDENTITY_REQUEST_FAILED", outcome: "none", fix: `agentmbx identity result ${r.receipt.id} --json` });
                     return r.json;
                 }
                 case "agents": return agentsLines(node).map((l) => `${l}\n`).join("");

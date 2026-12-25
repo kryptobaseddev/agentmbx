@@ -1722,13 +1722,14 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           if (role || description) registerIdentity(node.store, { name: target, role: role ?? registration?.role ?? UNSPECIFIED_ROLE, description, by: `${env.cli}:${state.sessionId}` });
           if (task || lane) setSessionPresence(node, { cli: env.cli, sessionId: state.sessionId, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
           publishControl(state);
-          const result = { ...handoff(state.agent), seat_epoch: seatEpoch() }; return text(JSON.stringify(result, null, 2), result);
+          // N2: the holder already holds the name, so no succession happened.
+          const result = { ...handoff(state.agent), seat_epoch: seatEpoch(), ...(expected_epoch !== undefined ? { succeeded_to: false } : {}) }; return text(JSON.stringify(result, null, 2), result);
         });
       } catch (error) { if ((error as { code?: string }).code !== "IDENTITY_LEASE_LOST") throw error; }
     }
     subagentMayNotClaim(state, target, true);
     const next: State = { ...state, agent: target, leaseToken: undefined, coUse: undefined, released: false, pending: undefined, pendingReason: undefined, lostTo: undefined, parent: null };
-    let result: ReturnType<typeof handoff> & { seat_epoch: number | null };
+    let result: ReturnType<typeof handoff> & { seat_epoch: number | null; succeeded_to?: boolean };
     // T1024: a successor claim takes the office at expected_epoch+1 in the claim's own transaction. The previous holder's
     // process evidence is read here, before the write; its liveness is judged before this claim's lease replaces it.
     const succession = expected_epoch === undefined ? null : project ? { inspect: () => UNKNOWN_PROCESS, ...leadProbe(node, project) }
@@ -1747,7 +1748,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         if (role || description || inheritedRole) registerIdentity(node.store, { name: target, role: role ?? registration?.role ?? inheritedRole ?? UNSPECIFIED_ROLE, description, by: `${env.cli}:${next.sessionId}` });
         node.registerAgent(target, { cli: env.cli, ...(role ? { role } : {}), ...(description ? { description } : {}) });
         if (task || lane) setSessionPresence(node, { cli: env.cli, sessionId: next.sessionId, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
-        return { ...handoff(next.agent), seat_epoch: seatEpoch() };
+        return { ...handoff(next.agent), seat_epoch: seatEpoch(), ...(succession ? { succeeded_to: true } : {}) };
       });
       });
     } catch (error) {
@@ -1755,7 +1756,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const co = coUseError(error);
       if (!co) throw error;
       adoptCoUse(state, co);
-      const out = { ...leases.withHeldRead(co.agent, co.token, () => handoff(co.agent)), co_use: CO_USE_NOTE, seat_epoch: seatEpoch() };
+      const out = { ...leases.withHeldRead(co.agent, co.token, () => handoff(co.agent)), co_use: CO_USE_NOTE, seat_epoch: seatEpoch(), ...(expected_epoch !== undefined ? { succeeded_to: false } : {}) };
       return text(JSON.stringify(out, null, 2), out);
     }
     Object.assign(state, next);
@@ -1764,8 +1765,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return text(JSON.stringify(result, null, 2), result);
   };
   server.registerTool("mbx_identity", {
-    title: "List, claim, register or release an mbx identity",
-    description: "list: this project's identities with role, state, claimable, unread and holder. claim: resume an identity whose holder is gone (role: an unregistered one). register: a new <prefix>-<role> identity (project's shared prefix, else its name); generated or reserved names are refused. release: only at session end or handoff (mail is kept), with an optional note of at most 4000 characters. released true: done, a successor may claim it; co_use true: this session's live server holds it; else nothing was held. seat_epoch (claim, release, whoami) goes back as expected_epoch: a moved seat refuses LEAD_EPOCH_STALE; claim then takes the lead office at epoch+1 from a proven-dead holder. One identity per session. Next: mbx_inbox after a claim.",
+    title: "List, claim, register or release an identity",
+    description: "list: this project's identities (role, state, claimable, unread, holder). claim: resume an identity whose holder is gone (role: unregistered). register: a new <prefix>-<role> identity (the project's shared prefix or name); no generated or reserved names. release: only at session end or handoff, with an optional note of at most 4000 characters; mail is kept, this session's bindings go. released true: done, a successor may claim it; co_use true: this session's live server holds it; else nothing was held. expected_epoch (a seat_epoch from claim, release or whoami) fences both: a moved seat refuses LEAD_EPOCH_STALE. In balanced or yolo, a fenced claim takes the vacant office, or a proven-gone holder's, at epoch+1; succeeded_to tells. One identity per session. Next: mbx_inbox after a claim.",
     inputSchema: { action: z.enum(["list", "claim", "register", "release"]),
       name: z.string().regex(NAME_RE).optional().describe("identity to claim or register"),
       role: z.string().regex(ROLE_RE).optional().describe("role, e.g. lead (required to register)"),
@@ -1773,9 +1774,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       task: z.string().regex(/^T\d+$/).optional().describe("CLEO task of this session"),
       lane: z.string().regex(ROLE_RE).optional().describe("swim lane, e.g. the CLEO phase"),
       all: z.boolean().optional().describe("list: every identity on this host"),
-      note: z.string().max(HANDOFF_NOTE_INPUT_MAX).optional().describe("release: handoff note for the next holder, at most 4000 characters (never truncated)"),
-      task_refs: z.array(z.string().max(16)).max(100).optional().describe("release: CLEO task ids for the note"),
-      msg_refs: z.array(z.string().max(64)).max(100).optional().describe("release: message ids for the note"),
+      note: z.string().max(HANDOFF_NOTE_INPUT_MAX).optional().describe("release: note for the next holder, at most 4000 characters"),
+      task_refs: z.array(z.string().max(16)).max(100).optional().describe("release: CLEO task ids"),
+      msg_refs: z.array(z.string().max(64)).max(100).optional().describe("release: message ids"),
       expected_epoch: z.number().int().min(0).max(2 ** 31).optional().describe("claim/release: the seat_epoch last read") },
     annotations: { destructiveHint: false },
   }, identityOperation);

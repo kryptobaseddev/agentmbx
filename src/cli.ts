@@ -683,7 +683,8 @@ async function run(argv: string[]) {
         };
         const { receipt } = await identityRequest(node, pos[0], cli, sid, pos[1], wait,
           { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`), role: str("role"),
-            ...(str("expected-epoch") !== undefined ? { expectedEpoch: Number(str("expected-epoch")) } : {}) });
+            // Number("") is 0: anything but digits is a usage error, never an epoch.
+            ...((e) => e === undefined ? {} : /^\d+$/.test(e) ? { expectedEpoch: Number(e) } : die("--expected-epoch must be a non-negative integer"))(str("expected-epoch")) });
         return outputReceipt(receipt);
       } finally { node.close(); }
     }

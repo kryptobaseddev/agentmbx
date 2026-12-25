@@ -30,7 +30,10 @@ export declare function identityRequest(node: MbxNode, action: "claim" | "releas
     exitCode: number;
     receipt: IdentityControlReceipt;
 }>;
-/** The JSON and exit code the CLI prints for an identity request receipt. */
+/** T1024: the lead seat refusal code a failed identity request's message leads with (LEAD_EPOCH_STALE, LEAD_SEAT_HELD, ...). */
+export declare const leadRefusalCode: (error: string | undefined) => string | undefined;
+/** The JSON and exit code the CLI prints for an identity request receipt. T1024: a completed one also carries its result as
+ *  `identity` and its `seat_epoch` at the top level; a failed one its seat refusal code as `error_code`. */
 export declare function identityReceiptJson(receipt: IdentityControlReceipt): {
     json: Record<string, unknown>;
     exitCode: number;

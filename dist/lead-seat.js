@@ -170,7 +170,7 @@ export function seatOf(store, project, key) {
 const LeadAppointmentSchema = z.object({
     v: z.literal(2), type: z.literal("lead-appointment"), id: ULID, project: z.string().min(1).max(1024), key: z.string().min(1).max(1024),
     agent: AGENT, host: z.string().min(1).max(40), epoch: z.number().int().min(1), prev: z.number().int().min(0),
-    mode: z.object({ id: ULID, gen: z.number().int().min(1), mode: z.enum(LEAD_MODES), scope: z.string().min(1).max(1024) }).strict(),
+    mode: z.object({ id: ULID, gen: z.number().int().min(1), mode: z.enum(["balanced", "yolo"]), scope: z.string().min(1).max(1024) }).strict(),
     control: z.enum(["lead.fill-vacancy", "lead.replace-stale"]),
     iat: z.string().datetime(), exp: z.string().datetime(), attester_fp: z.string().min(4).max(64),
 }).strict();
@@ -185,8 +185,6 @@ function verifiedAppointment(node, e) {
         const a = p.data;
         if (a.id !== e.ref || a.key !== e.key || a.epoch !== e.epoch || a.prev !== e.epoch - 1)
             return null;
-        if (a.mode.mode === "strict" && a.control !== "lead.replace-stale")
-            return null; // T1024: strict appoints only over a proven-dead holder
         const pub = node.hostKeys(a.host).find((k) => fingerprint(k) === a.attester_fp);
         if (!pub || !verifyData(pub, canonical(a), e.sig))
             return null;
@@ -274,16 +272,18 @@ export function leadLiveness(node, o) {
     const at = (state, reason, extra = {}) => ({ ...base, ...ev, state, reason, ...extra });
     const unverified = (why, reason) => at("unknown", reason, age >= 0 && age < LEAD_STALE_MS ? { unverified: { reason: why, last_confirmed: ev.heartbeat_at } } : {});
     const holder = `${row.cli} session ${row.session_id}`;
+    // T699: whether the holder's exact harness session still runs (its MCP server may be gone while the conversation is not).
+    const sessionRunning = () => node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND session_id=?").all(o.agent, row.cli, row.session_id).some((r) => sessionRowLive(r, o.now));
     if (row.released_at !== null) {
         const why = row.release_reason ?? "released";
         if (why === "dead")
-            return at("dead", `the process of ${holder} exited (lease expired ${new Date(row.released_at).toISOString()})`);
+            return at("dead", `the process of ${holder} exited (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning() });
         if (why === "pid-reused")
-            return at("pid-reused", `the pid of ${holder} now belongs to another process (lease expired ${new Date(row.released_at).toISOString()})`);
+            return at("pid-reused", `the pid of ${holder} now belongs to another process (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning() });
         if (why === "idle")
             return at("stale", `${holder} stopped heartbeating; its lease expired ${new Date(row.released_at).toISOString()}`);
         // T699: a released lease whose exact session still runs is idle, not gone (an evicted MCP); the lead is not proven absent.
-        const running = node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND session_id=?").all(o.agent, row.cli, row.session_id).some((r) => sessionRowLive(r, o.now));
+        const running = sessionRunning();
         return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : `${holder} released its lease and is no longer running`, { session_running: running });
     }
     let p;
@@ -294,9 +294,9 @@ export function leadLiveness(node, o) {
         p = UNKNOWN_PROCESS;
     }
     if (p.alive === false)
-        return at("dead", `the holder process of ${holder} (pid ${row.holder_pid}) has exited`);
+        return at("dead", `the holder process of ${holder} (pid ${row.holder_pid}) has exited`, { session_running: sessionRunning() });
     if (p.alive === true && p.start && p.start !== row.holder_start)
-        return at("pid-reused", `pid ${row.holder_pid} of ${holder} is now another process`);
+        return at("pid-reused", `pid ${row.holder_pid} of ${holder} is now another process`, { session_running: sessionRunning() });
     if (row.session_id.startsWith("mcp-")) {
         const since = o.now - row.claimed_at;
         return since >= 0 && since < LEAD_RECONNECT_MS
@@ -325,8 +325,10 @@ export function leadLiveness(node, o) {
 /** Positive evidence the lead is gone; everything else that is not active/idle stays unknown (T593 AC2/AC3). */
 const livenessEvidence = (l) => l.state === "active" || l.state === "idle" ? null
     : l.state === "stale" || l.state === "dead" || l.state === "pid-reused" || (l.state === "released" && !l.session_running) ? "lease-lost" : "unknown";
-/** T1024: the holder is proven dead: its process is gone (dead or reused pid) and its heartbeat is LEAD_STALE_MS old or more. */
-export const provenDead = (l) => !!l && (l.state === "dead" || l.state === "pid-reused") && l.heartbeat_age_s !== null && l.heartbeat_age_s * 1000 >= LEAD_STALE_MS;
+/** T1024: the holder is proven gone, as a successor claim requires: its MCP process is gone (dead or reused pid) with a heartbeat
+ *  LEAD_STALE_MS old or more, or it released; and in every case no live session row of its harness remains (T699). */
+export const provenDead = (l) => !!l && l.session_running === false
+    && (l.state === "released" || ((l.state === "dead" || l.state === "pid-reused") && l.heartbeat_age_s !== null && l.heartbeat_age_s * 1000 >= LEAD_STALE_MS));
 /** The queryable lead state of one project. Metadata only: no keys, lease tokens, signatures or mail. */
 export function leadState(node, project, now = new Date(), probe = {}) {
     const key = resolveProject(project).key;
@@ -392,16 +394,16 @@ export function leadStateBrief(node, project, probe = {}) {
  * the seat must be at `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence
  * (lead.replace-stale; a head whose liveness is unknown or that failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
- * record that allowed it; it never carries or imitates an owner signature. Unsigned or invalid modes refuse; strict refuses
- * unless the stale holder is proven dead (T1024: dead or reused process and a heartbeat 600 s old), which any signed mode allows.
- * claiming: the caller binds `agent`'s lease in its own enclosing transaction (mbx_identity claim with expected_epoch), so the
- * candidate liveness check is that bind; a failed bind rolls this appointment back.
+ * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
+ * claiming (T1024, mbx_identity claim with expected_epoch): the caller binds `agent`'s lease in its own enclosing transaction, so
+ * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there), and a stale
+ * holder is replaced only when provenDead.
  */
 export function appointLead(node, o) {
     const now = o.now ?? new Date(), ttl = o.ttlMs ?? LEAD_DEFAULT_TTL_MS;
     if (!(ttl > 0) || ttl > LEAD_MAX_TTL_MS)
         fail("LEAD_TTL", "lead TTL must be between 1 s and 180 days");
-    if (!AGENT.safeParse(o.agent).success || !node.knownLocalName(o.agent))
+    if (!AGENT.safeParse(o.agent).success || (!o.claiming && !node.knownLocalName(o.agent)))
         fail("LEAD_CANDIDATE", `"${o.agent}" is not an agent on ${node.host}`);
     const key = resolveProject(o.project).key;
     // T593: read process evidence once, before the write lock; a holder that changes meanwhile is unknown (fails closed).
@@ -427,10 +429,9 @@ export function appointLead(node, o) {
         if (state.evidence === "unverified")
             fail("LEAD_SEAT_FAULT", `${state.reason}; only the owner (lead set) can replace it`);
         const control = state.state === "stale" ? "lead.replace-stale" : "lead.fill-vacancy";
-        const dead = control === "lead.replace-stale" && state.mode.authorized && provenDead(state.liveness);
-        const decision = dead && state.mode.mode === "strict"
-            ? { approval: "mode", notify: "digest", reason: `the holder is proven dead (${state.liveness.reason}); strict (${state.mode.source} mode ${state.mode.id}, generation ${state.mode.gen})` }
-            : modeDecision(state.mode, control);
+        if (o.claiming && control === "lead.replace-stale" && !provenDead(state.liveness))
+            fail("LEAD_HOLDER_NOT_DEAD", `a successor claim replaces only a holder proven gone (MCP process gone and its harness session ended): ${state.liveness?.reason ?? state.reason}`);
+        const decision = modeDecision(state.mode, control);
         if (decision.approval !== "mode")
             fail("LEAD_MODE_DENIED", `${control} needs the owner's approval: ${decision.reason}`);
         const m = state.mode;

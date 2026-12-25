@@ -50,6 +50,8 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
     const note = o.note ?? (() => { });
     if (o.role && (action !== "claim" || !name))
         usage("--role is only valid with identity claim <name>");
+    if (o.expectedEpoch !== undefined && !(Number.isSafeInteger(o.expectedEpoch) && o.expectedEpoch >= 0))
+        usage("--expected-epoch must be a non-negative integer");
     assertOwnAgyConversation(cli, session);
     if (cli === "agy")
         await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
@@ -70,9 +72,16 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
     }
     return { ...identityReceiptJson(receipt), receipt };
 }
-/** The JSON and exit code the CLI prints for an identity request receipt. */
+/** T1024: the lead seat refusal code a failed identity request's message leads with (LEAD_EPOCH_STALE, LEAD_SEAT_HELD, ...). */
+export const leadRefusalCode = (error) => error ? /^(LEAD_[A-Z_]+): /.exec(error)?.[1] : undefined;
+/** The JSON and exit code the CLI prints for an identity request receipt. T1024: a completed one also carries its result as
+ *  `identity` and its `seat_epoch` at the top level; a failed one its seat refusal code as `error_code`. */
 export function identityReceiptJson(receipt) {
     const pending = receipt.status === "pending";
+    const result = receipt.status === "completed" && receipt.result && typeof receipt.result === "object" ? receipt.result : undefined;
+    const code = receipt.status === "failed" ? leadRefusalCode(receipt.error) : undefined;
     return { exitCode: pending ? 75 : receipt.status === "failed" ? 1 : 0, json: { ...receipt, outcome: pending ? "unknown" : receipt.status,
+            ...(result ? { identity: result, ...(result.seat_epoch !== undefined ? { seat_epoch: result.seat_epoch } : {}) } : {}),
+            ...(code ? { error_code: code } : {}),
             ...(pending ? { check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) } };
 }
