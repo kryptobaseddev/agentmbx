@@ -174,8 +174,10 @@
   "cli:host rotate": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1163-1171 node.rotateKeys then announceRotations to peers. key-rotation.test.ts covers rotateKeys/announceRotations as functions; no test runs the CLI.",
-   "tests": []
+   "reason": "src/cli.ts:1221-1230 rotates the host and encryption keys. T855 checks the peer announcement and persisted pins before daemon retry, then verifies message delivery and the acknowledgement.",
+   "tests": [
+    "pair-cli.test.ts"
+   ]
   },
   "cli:identity bindings": {
    "verdict": "keep",
@@ -1095,7 +1097,8 @@
    "review": "source-reviewed",
    "reason": "Self-authenticating key-rotation announcement (src/http.ts:515) sent by announceRotations (http.ts:673) every tick.",
    "tests": [
-    "key-rotation.test.ts"
+    "key-rotation.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "daemon-http:/v1/status": {
@@ -2513,7 +2516,8 @@
    "reason": "Host and enc key rotation with crash-safe staging and retired keys; imported by node.ts, http.ts, relay.ts, relay-v2.ts, identity-backup.ts and doctor.ts.",
    "tests": [
     "key-rotation.test.ts",
-    "relay-store.test.ts"
+    "relay-store.test.ts",
+    "pair-cli.test.ts"
    ]
   },
   "module:src/kimi-desktop.ts": {
@@ -3017,7 +3021,9 @@
    "verdict": "consolidate",
    "review": "source-reviewed",
    "reason": "21 lines with one function, opencodePermissionDecision, imported only by http.ts for /v1/opencode-permission. It already imports resolveAgent from permission.ts, which holds the other OpenCode permission path (opencodePermissionPass). Move the function into permission.ts.",
-   "tests": []
+   "tests": [
+    "opencode-permission-host.test.ts"
+   ]
   },
   "module:src/opencode-poller.ts": {
    "verdict": "keep",
@@ -4218,10 +4224,6 @@
   {
    "id": "owner-device-cert-push",
    "detail": "owner add-device and revoke-device claim that the certificate is pushed to peers and that the peer then takes your policies. Neither CLI path is tested; wake-policy.test.ts only issues makeDevice records locally."
-  },
-  {
-   "id": "host-rotate-cli",
-   "detail": "host rotate claims peers accept the rotation without re-pairing. Tested only as functions (key-rotation.test.ts); the command and its announce output are not."
   },
   {
    "id": "daemon-install-service",

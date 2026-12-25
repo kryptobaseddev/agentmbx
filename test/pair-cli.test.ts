@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { fingerprint } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
 import { relayDrainOutbox, relayEnrol, relayPull } from "../src/relay-client.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
@@ -88,6 +89,31 @@ async function pairedHosts(t: TestContext) {
   return { old, peer };
 }
 
+test("T855: host rotate announces the new keys to the paired host and mail still verifies", async t => {
+  const { old, peer } = await pairedHosts(t);
+  const before = new MbxNode(old.mail);
+  const previous = before.key.publicKey, enc = before.encKey.publicKey;
+  before.close();
+  assert.equal(await peer.cli("peers"), `alpha\tapproved\t${old.addr}\tkey ${old.fp}\towner -`);
+
+  const report = await old.cli("host", "rotate");
+  // Check what fresh processes see before a daemon can repair a missed announcement.
+  const rotated = new MbxNode(old.mail), recipient = new MbxNode(peer.mail);
+  try {
+    const next = fingerprint(rotated.key.publicKey);
+    assert.notEqual(next, old.fp);
+    assert.notEqual(rotated.encKey.publicKey, enc);
+    assert.ok(report.includes(`host key rotated: ${old.fp} -> ${next}`));
+    assert.match(report, /^  beta: accepted$/m);
+    const pin = recipient.approvedPeer("alpha");
+    assert.ok(pin);
+    assert.equal(pin.pubkey, rotated.key.publicKey);
+    assert.equal(pin.enc_pub, rotated.encKey.publicKey);
+    assert.deepEqual(JSON.parse(pin.prev_keys!), [previous]);
+  } finally { recipient.close(); rotated.close(); }
+  await verifyDelivery(t, old, peer);
+});
+
 test("T856: an existing peer accepts a replacement host restored by CLI without re-pairing", async t => {
   const { old, peer } = await pairedHosts(t);
   const bundle = join(old.mail, "transfer.json");
@@ -103,25 +129,29 @@ test("T856: an existing peer accepts a replacement host restored by CLI without 
   assert.match(await peer.cli("peers", "addr", "alpha", moved), /key verified/);
   assert.equal(await peer.cli("peers"), `alpha\tapproved\t${moved}\tkey ${old.fp}\towner -`);
   if (moved !== replacement.addr) await peer.cli("peers", "addr", "alpha", replacement.addr);
+  await verifyDelivery(t, replacement, peer);
+});
 
+type Host = Awaited<ReturnType<typeof host>>;
+async function verifyDelivery(t: TestContext, sender: Host, peer: Host) {
   await peer.startDaemon();
-  await replacement.startDaemon();
+  await sender.startDaemon();
   const reader = new MbxNode(peer.mail);
   try {
     reader.registerAgent("worker");
-    const { id, receipt_token } = JSON.parse(await replacement.cli("send", "--as", "lead", "--to", "worker@beta",
+    const { id, receipt_token } = JSON.parse(await sender.cli("send", "--as", "lead", "--to", "worker@beta",
       "--kind", "status", "--subject", "restored", "-m", "continue the review", "--json"));
     assert.ok(id && receipt_token);
     await t.waitFor(() => assert.ok(reader.message(id)), { timeout: 15000 });
     const rows = reader.inbox("worker").filter(row => row.id === id);
     assert.deepEqual(rows.map(r => [r.from_addr, r.body, r.trust]), [["lead@alpha", "continue the review", "verified"]]);
     reader.ack(id, "worker", null, "review resumed");
-    const receipt = JSON.parse(await replacement.cli("receipts", id, "--token", receipt_token, "--wait", "acked", "--wait-ms", "15000", "--json"));
+    const receipt = JSON.parse(await sender.cli("receipts", id, "--token", receipt_token, "--wait", "acked", "--wait-ms", "15000", "--json"));
     assert.equal(receipt.id, id);
     const [r] = receipt.recipients;
     assert.deepEqual([r.address, r.state, r.attestation?.verified, r.attestation?.signer], ["worker@beta", "acked", true, "host:beta"]);
   } finally { reader.close(); }
-});
+}
 
 test("T956: a CLI replacement reads encrypted return mail addressed to the original relay identity", async t => {
   const { old, peer } = await pairedHosts(t);
