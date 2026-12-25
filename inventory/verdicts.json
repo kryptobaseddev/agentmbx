@@ -4189,6 +4189,30 @@
     "inbox-archive.test.ts"
    ]
   },
+  "cli:remote": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "remote.ts remoteMain: the store-free hub client for sandboxes and other providers (Node 20+); bin/agentmbx.js and cli.ts hand `remote` to it before loading the store. Each subcommand is one MCP tools/call to the hub (Cleo Nexus by default).",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote login": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "remote.ts: OAuth discovery (RFC 9728/8414), cached public client registration (RFC 7591) and the device flow (RFC 8628, slow_down, expired_token/access_denied exit 3); tokens in a 0600 remote.json. No overlap with `login`, which enrols a local host.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote whoami": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "remote.ts: calls the hub's mbx_whoami and prints the cloud mailbox, address and hub; the remote counterpart of `whoami`, which reads the local store.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
   "module:src/cli-ops.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -4213,6 +4237,14 @@
    "tests": [
     "daemon-rpc.test.ts",
     "project-backlog.test.ts"
+   ]
+  },
+  "module:src/remote.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported lazily by cli.ts and bin/agentmbx.js; node: builtins only (pinned by remote.test.ts) so it runs without node:sqlite. Hub OAuth, token refresh with rotation, and the MCP client (session re-init on 404, JSON and SSE).",
+   "tests": [
+    "remote.test.ts"
    ]
   }
  },
