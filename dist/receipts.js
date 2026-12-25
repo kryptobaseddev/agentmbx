@@ -11,7 +11,7 @@ import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availabil
 import { connectorKey, retryErrorClass } from "./diagnostics.js";
 import { remoteReceipts } from "./remote-receipts.js";
 import { isSlotName } from "./project-slot.js";
-import { projectLabel, projectMailboxBySlot, projectReader } from "./project-mailbox.js";
+import { projectLabel, projectReader } from "./project-mailbox.js";
 import { peerProjectBySlot } from "./project-directory.js";
 import { leadAvailabilityNote, QUEUED_NOT_READ } from "./lead-seat.js";
 import { responsesNote } from "./lead-controls.js";
@@ -45,22 +45,23 @@ export function memberMailboxStates(node, names, now) {
         states.set(name, deliveryState(holder.state, beats.get(name), now));
     return states;
 }
+// A project slot has no lease. Use the same reader for both liveness and wake checks.
+function projectLiveness(node, reader, now, o = {}) {
+    if (!reader)
+        return { live: false, state: "offline", reason: "this project mailbox is not allocated on this host", detail: "this project mailbox is not allocated on this host" };
+    const label = `project mailbox ${projectLabel(reader.mailbox)}`;
+    if (!reader.lead) {
+        const reason = `${label}: no owner-designated lead on ${node.host} to read it`;
+        return { live: false, state: "offline", reason, detail: reason };
+    }
+    const lead = mailboxLiveness(node, reader.lead.agent, now, o);
+    return { ...lead, detail: `${label}, read by its lead ${reader.lead.agent}: ${lead.detail}` };
+}
 /** Is a session holding `name` right now — or still there with its lease released? One answer from liveness.ts
  *  (T699), so a receipt cannot call a wakeable session "offline" while the agent list calls it "live". */
 export function mailboxLiveness(node, name, now = Date.now(), o = {}) {
-    if (isSlotName(name)) {
-        // T493: a project mailbox has no holder of its own. Its reader is the project's current lead, so it is live exactly when that lead is.
-        const reader = projectReader(node, name, new Date(now));
-        if (!reader)
-            return { live: false, state: "offline", reason: "this project mailbox is not allocated on this host", detail: "this project mailbox is not allocated on this host" };
-        const label = `project mailbox ${projectLabel(reader.mailbox)}`;
-        if (!reader.lead) {
-            const reason = `${label}: no owner-designated lead on ${node.host} to read it`;
-            return { live: false, state: "offline", reason, detail: reason };
-        }
-        const lead = mailboxLiveness(node, reader.lead.agent, now, o);
-        return { ...lead, detail: `${label}, read by its lead ${reader.lead.agent}: ${lead.detail}` };
-    }
+    if (isSlotName(name))
+        return projectLiveness(node, projectReader(node, name, new Date(now)), now, o);
     const l = agentLiveness(node, name, { now, ...(o.inspect ? { inspect: o.inspect } : {}) });
     const row = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name);
     const state = deliveryState(l.state, row, now);
@@ -106,19 +107,23 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             out.push({ to: t.to, address: `${t.name ?? "*"}@${t.host}`, state: "remote", detail: `${projectBoxNote(node, t.name, t.host)}queued for paired host ${t.host}${p ? ` at ${p.addr}` : ""}; its daemon decides wake and liveness` });
             continue;
         }
-        const name = t.name;
-        const address = `${name}@${node.host}`;
-        if (name === "owner") {
+        const destination = t.name;
+        const address = `${destination}@${node.host}`;
+        if (destination === "owner") {
             out.push({ to: t.to, address, state: "live-next-prompt", detail: "the owner sees it in agentmbx inbox and as a desktop notification" });
             continue;
         }
-        const live = mailboxLiveness(node, name, now);
-        if (isSlotName(name)) {
-            // T493: the recipient is the project, not a session. With no live lead it is queued exactly like mail to `lead` with no holder
-            // (T491); with one, the lead sees it in its project inbox section on its next prompt (waking it is the wake path's, not claimed here).
-            const box = projectMailboxBySlot(node.store, name), label = box ? projectLabel(box) : name;
+        const office = isSlotName(destination);
+        const reader = office ? projectReader(node, destination, new Date(now)) : null;
+        const name = reader?.lead?.agent ?? destination;
+        const wakeAddress = `${name}@${node.host}`;
+        const live = office ? projectLiveness(node, reader, now) : mailboxLiveness(node, name, now);
+        let renamedTo = destination;
+        let seat = null;
+        if (office) {
+            const box = reader?.mailbox, label = box ? projectLabel(box) : destination;
+            renamedTo = `the project mailbox ${label}`;
             // T596 AC1: the seat's own availability (stale since, none, expired, revoked, unknown) goes to the sender at once.
-            let seat = null;
             try {
                 seat = box ? leadAvailabilityNote(node, box.folder ?? box.key, new Date(now)) : null;
             }
@@ -127,15 +132,15 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             const paused = box ? responsesNote(node, box.key) : null;
             if (paused)
                 seat = seat ? `${seat}; ${paused}` : paused;
-            const here = live.live
-                ? { state: "live-next-prompt", detail: `addressed to the project mailbox ${label}; ${live.detail}${seat ? `; ${seat}` : ""}; it sees this in its project inbox on its next prompt` }
-                : { state: "queued-no-holder", detail: `addressed to the project mailbox ${label}; queued durably: ${seat ?? live.detail}${seat ? ` (${live.detail})` : ""}; it waits here until the project's lead reconnects or a lead is appointed; ${QUEUED_NOT_READ}` };
-            // T495: a retired generated name whose unread mail went to the project mailbox still routes there; the sender is told.
-            out.push(t.renamed_from ? { to: t.to, address, state: "forwarded", detail: `${t.renamed_from} was renamed to the project mailbox ${label}; ${here.state}: ${here.detail}` } : { to: t.to, address, ...here });
-            continue;
+            if (live.live)
+                live.detail = `addressed to ${renamedTo}; ${live.detail}${seat ? `; ${seat}` : ""}; any unread mail appears in its project inbox on its next prompt`;
         }
         let state, detail;
-        if (t.lead && !live.live) {
+        if (office && !live.live) {
+            state = "queued-no-holder";
+            detail = `addressed to ${renamedTo}; queued durably: ${seat ?? live.detail}${seat ? ` (${live.detail})` : ""}; it waits here until the project's lead reconnects or a lead is appointed; ${QUEUED_NOT_READ}`;
+        }
+        else if (t.lead && !live.live) {
             // T491: `lead`/`role:lead` names the owner-designated lead. When its mailbox has no live holder the
             // send is queued, not just "offline": the sender must hear that the project's lead will not see this
             // until a session claims the mailbox or the owner acts, and urgent copies escalate to the owner.
@@ -150,7 +155,7 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             // T699: the lease was released (or expired) but the session still runs. That is idle, not offline: mail waits
             // for its next turn, and a proven wake path (a shared service, or a registered poller) can start that turn.
             const mode = node.deliveryMode(name);
-            const why = !m ? "message not found" : m.from_addr === address ? "self-sent mail does not wake its sender"
+            const why = !m ? "message not found" : m.from_addr === wakeAddress ? "self-sent mail does not wake its sender"
                 : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
                     : !live.wakeable ? "the session is running without a wake path proven from this process"
                         : wakeGap(node, name, m);
@@ -174,7 +179,7 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             const terminalKimi = !mode.startsWith("push") && verified.every((s) => s.cli === "kimi");
             const rearming = !watcher && verified.length > 0 && !verified.some((s) => s.cli === "grok")
                 && (node.store.get(watcherKey(name)) != null || terminalKimi);
-            const why = !m ? "message not found" : m.from_addr === address ? "self-sent mail does not wake its sender"
+            const why = !m ? "message not found" : m.from_addr === wakeAddress ? "self-sent mail does not wake its sender"
                 : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
                     : !watcher && sessions.length && !verified.length ? "the current lease or session binding could not be verified"
                         : !mode.startsWith("push") && !rearming ? (mode === GROK_NO_PUSH ? GROK_NO_PUSH : "the session has no push path")
@@ -185,7 +190,7 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
                     : `${live.detail}; eligible for wake (${mode}); dispatcher admission pending${verified.some((s) => s.cli === "opencode") ? `; ${OPENCODE_MIDTURN_NOTE}` : ""}`;
         }
         if (t.renamed_from) {
-            detail = `${t.renamed_from} was renamed to ${name}; ${state}: ${detail}`;
+            detail = `${t.renamed_from} was renamed to ${renamedTo}; ${state}: ${detail}`;
             state = "forwarded";
         }
         out.push({ to: t.to, address, state, detail });
