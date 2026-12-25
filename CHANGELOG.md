@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.111
+
+- **Project mail receipts (T868).** Receipts show whether the designated project lead can be woken. Reads, replies and completion stay associated with the addressed project mailbox.
 
 - **Recover a lost release response (T1034).** A guarded identity release accepts a caller-saved UUID. Exact repeats return the same receipt. A new daemon RPC verb `identity.result` reads the outcome after a restart.
 
