@@ -15,7 +15,7 @@ import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_
 import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
-import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
+import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS, type IdentityLease } from "./identity-leases.ts";
 import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.ts";
 import { CodexActivity } from "./codex-activity.ts";
 import { reviveMailbox } from "./identity-cleanup.ts";
@@ -37,7 +37,7 @@ import { forwardMessage, ledgerPage, officeLine, officeView, projectLeadView } f
 import { backlogLine, type ProjectBacklog } from "./project-backlog.ts";
 import type { startRpcHost } from "./daemon-rpc.ts";
 import { isLead } from "./lead-record.ts";
-import { leadProbe, leadStateBrief, type LivenessProbe } from "./lead-seat.ts";
+import { appointLead, leadProbe, leadStateBrief, seatOf, type LivenessProbe } from "./lead-seat.ts";
 import { projectLeadSignal } from "./lead-escalation.ts";
 
 import { buildRoster, rosterText } from "./roster.ts";
@@ -1631,17 +1631,26 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     ...((a) => a ? { handoff_note_missing: a } : {})(handoffAbsence(node.store, agent)) }); // T833: why it is null
 
   type IdentityRequest = { action: "list" | "claim" | "register" | "release" | "takeover"; name?: string; role?: string; description?: string; task?: string; lane?: string; all?: boolean;
-    approval?: IdentityTakeoverApproval; target?: IdentityControlDescriptor; note?: string; task_refs?: string[]; msg_refs?: string[] };
-  const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs }: IdentityRequest): ReturnType<typeof text> => {
+    approval?: IdentityTakeoverApproval; target?: IdentityControlDescriptor; note?: string; task_refs?: string[]; msg_refs?: string[]; expected_epoch?: number };
+  /** T1024: the lead seat epoch of this session's project (0: never written; null: no project). */
+  const seatEpoch = (): number | null => project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null;
+  /** T1024: refuse an action fenced on an epoch the seat has moved past (a delayed request arriving after a re-election). */
+  const fence = (expected: number | undefined) => {
+    const epoch = seatEpoch();
+    if (expected !== undefined && epoch !== expected)
+      throw Object.assign(new Error(`the lead seat${project ? ` of ${project}` : ""} is at epoch ${epoch ?? "none (no project)"}, not ${expected}; re-read it with mbx_whoami (a writer holding an older epoch is refused)`), { code: "LEAD_EPOCH_STALE" });
+  };
+  const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch }: IdentityRequest): ReturnType<typeof text> => {
     const state = current();
     if (action === "takeover") {
       if (!name || !approval || approval.payload.name !== name || !controlTarget) throw new Error("takeover requires exact owner approval");
       if (bound(state)) throw new Error("release the current identity before takeover");
       const descriptor = controlDescriptor({ ...state, agent: state.agent || name }, controlTarget.session_id);
       if (!descriptor) throw new Error("takeover destination process evidence is unavailable");
-      return applyIdentityTakeover(node, leases, approval, descriptor, () => identityOperation({ action: "claim", name }));
+      return applyIdentityTakeover(node, leases, approval, descriptor, () => identityOperation({ action: "claim", name, expected_epoch }));
     }
     if (action !== "claim" && action !== "register" && (name || role || description || task || lane)) throw new Error("name, role, description, task and lane are only valid for claim and register");
+    if (expected_epoch !== undefined && action !== "claim" && action !== "release") throw new Error("expected_epoch is only valid for claim and release");
     if (action === "list") {
       const result = listIdentityStatus(node.home, { project: all ? undefined : project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const out = { ...result, you: bound(state) ? { agent: state.agent, address: `${state.agent}@${node.host}`, ...(state.coUse ? { co_use: CO_USE_NOTE } : {}) }
@@ -1650,13 +1659,14 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           : `Claim one with claimable true ({"action":"claim","name":"<name>"}), or register a new identity ({"action":"register","name":"${suggestedIdentityName(all ? undefined : project, all ? [] : result.identities.map((i) => i.name))}","role":"<role>"}); the name shape is advice, not a rule.${!all ? " Pass all:true for every identity on this host." : ""}` };
       return text(JSON.stringify(out, null, 2), out);
     }
+    if (action === "release") fence(expected_epoch);
     if (action === "release" && state.coUse) {
       // T439: a co-using sibling only stops acting as the identity. The lease, the session's remembered name and its
       // binding belong to the session's live server and are left untouched.
       const agent = state.agent;
       Object.assign(state, { leaseToken: undefined, coUse: undefined, released: true, parent: null, pending: undefined, pendingReason: undefined, lostTo: undefined });
       restoreSessionTaint(state);
-      return text(`This server stopped co-using ${agent}; the live MCP server of this session still holds it. Mail is preserved.`, { agent, released: false, detached: true, co_use: true });
+      return text(`This server stopped co-using ${agent}; the live MCP server of this session still holds it. Mail is preserved.`, { agent, released: false, detached: true, co_use: true, seat_epoch: seatEpoch() });
     }
     if (action === "release") {
       // T159 (R4): a handoff note given with the release is validated first and saved in the same transaction, only when this
@@ -1665,6 +1675,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const draft = withNote && bound(state) ? validateHandoff(node, state.agent, { note, task_refs, msg_refs }) : null;
       let saved: ReturnType<typeof saveHandoff> | null = null;
       const released = node.store.tx(() => {
+        fence(expected_epoch); // again under the write lock: the seat cannot move between the check and the release
         const released = state.leaseToken ? leases.release(state.agent, state.leaseToken) : false;
         if (released && draft) saved = saveHandoff(node.store, state.agent, draft, state.sessionId);
         const bindings = node.store.db.prepare("SELECT session_id FROM sessions WHERE cli=? AND session_key=?").all(env.cli, state.key.publicKey);
@@ -1682,7 +1693,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const open = released && !withNote && state.agent && !handoffPointer(node.store, state.agent) ? openThreadCount(node.store, state.agent) : 0;
       const warning = open ? `No handoff note was saved and ${open} thread${open === 1 ? " is" : "s are"} open: the next holder gets them without triage. mbx_handoff read saves nothing; save one with ${HANDOFF_SAVE_HINT}.` : null;
       return text(`Identity detached. Mail is preserved; explicitly claim an identity to resume mailbox tools.${saved ? " Handoff note saved: the next holder reads it with mbx_handoff." : withNote ? " No handoff note was saved: this session did not hold the identity." : ""}${warning ? ` WARNING: ${warning}` : ""}`,
-        { agent: state.agent || null, released, detached: true, ...(handoffSaved !== undefined ? { handoff_note: handoffSaved } : {}), ...(warning ? { handoff_warning: { open_threads: open, save: HANDOFF_SAVE_HINT } } : {}) });
+        { agent: state.agent || null, released, detached: true, seat_epoch: seatEpoch(), ...(handoffSaved !== undefined ? { handoff_note: handoffSaved } : {}), ...(warning ? { handoff_warning: { open_threads: open, save: HANDOFF_SAVE_HINT } } : {}) });
     }
     const target = name ?? state.pending ?? (state.agent || undefined);
     if (!target) throw Object.assign(new Error(`name is required: see mbx_identity {"action":"list"}`), { code: "IDENTITY_NAME_REQUIRED" });
@@ -1707,28 +1718,34 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       try {
         return leases.withHeld(state.agent, state.leaseToken, () => {
           if (target !== state.agent) throw Object.assign(new Error("release your current identity before claiming another; use mbx_whoami to rename it"), { code: "IDENTITY_RELEASE_REQUIRED" });
+          fence(expected_epoch); // the holder already holds the name: expected_epoch only fences, it appoints nothing
           if (role || description) registerIdentity(node.store, { name: target, role: role ?? registration?.role ?? UNSPECIFIED_ROLE, description, by: `${env.cli}:${state.sessionId}` });
           if (task || lane) setSessionPresence(node, { cli: env.cli, sessionId: state.sessionId, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
           publishControl(state);
-          const result = handoff(state.agent); return text(JSON.stringify(result, null, 2), result);
+          const result = { ...handoff(state.agent), seat_epoch: seatEpoch() }; return text(JSON.stringify(result, null, 2), result);
         });
       } catch (error) { if ((error as { code?: string }).code !== "IDENTITY_LEASE_LOST") throw error; }
     }
     subagentMayNotClaim(state, target, true);
     const next: State = { ...state, agent: target, leaseToken: undefined, coUse: undefined, released: false, pending: undefined, pendingReason: undefined, lostTo: undefined, parent: null };
-    let result: ReturnType<typeof handoff>;
+    let result: ReturnType<typeof handoff> & { seat_epoch: number | null };
+    // T1024: a successor claim takes the office at expected_epoch+1 in the claim's own transaction. The previous holder's
+    // process evidence is read here, before the write; its liveness is judged before this claim's lease replaces it.
+    const succession = expected_epoch === undefined ? null : project ? { inspect: () => UNKNOWN_PROCESS, ...leadProbe(node, project) }
+      : (() => { throw Object.assign(new Error("expected_epoch needs a project: this session has none"), { code: "LEAD_NO_PROJECT" }); })();
     try {
       result = prepareState(next, target, () => {
         // This write is already open when bind() runs, so bind's own read is too late (T591).
         procTable();
         return node.store.tx(() => {
+        if (succession) appointLead(node, { project: project!, agent: target, expectedEpoch: expected_epoch!, claiming: true, ...succession });
         reviveMailbox(node, target);
         bind(next, true);
         node.keepName(env.cli, next.sessionId, next.agent);
         if (role || description || inheritedRole) registerIdentity(node.store, { name: target, role: role ?? registration?.role ?? inheritedRole ?? UNSPECIFIED_ROLE, description, by: `${env.cli}:${next.sessionId}` });
         node.registerAgent(target, { cli: env.cli, ...(role ? { role } : {}), ...(description ? { description } : {}) });
         if (task || lane) setSessionPresence(node, { cli: env.cli, sessionId: next.sessionId, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
-        return handoff(next.agent);
+        return { ...handoff(next.agent), seat_epoch: seatEpoch() };
       });
       });
     } catch (error) {
@@ -1736,7 +1753,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const co = coUseError(error);
       if (!co) throw error;
       adoptCoUse(state, co);
-      const out = { ...leases.withHeldRead(co.agent, co.token, () => handoff(co.agent)), co_use: CO_USE_NOTE };
+      const out = { ...leases.withHeldRead(co.agent, co.token, () => handoff(co.agent)), co_use: CO_USE_NOTE, seat_epoch: seatEpoch() };
       return text(JSON.stringify(out, null, 2), out);
     }
     Object.assign(state, next);
@@ -1746,7 +1763,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   server.registerTool("mbx_identity", {
     title: "List, claim, register or release an mbx identity",
-    description: "Every mailbox is a chosen identity with a role; AgentMBX never invents one. list: this project's identities (all:true for the host) with role, state, claimable, unread and holder. claim: resume an identity whose holder is gone (role claims a mailbox that has none). register: a new identity named <prefix>-<role>, using this project's shared prefix (else the project name); only generated and reserved names are refused. release: detach this session's identity only when the owner ends the session or hands it off (mail is kept), optionally with a handoff note of at most 4000 characters. One identity per session: release before claiming another. Next: mbx_inbox after claiming.",
+    description: "Every mailbox is a chosen identity with a role; AgentMBX never invents one. list: this project's identities (all:true for the host) with role, state, claimable, unread and holder. claim: resume an identity whose holder is gone (role claims a mailbox that has none). register: a new identity named <prefix>-<role>, using this project's shared prefix (else the project name); only generated and reserved names are refused. release: detach this session's identity only when the owner ends the session or hands it off (mail is kept), optionally with a handoff note of at most 4000 characters. Release results: released true = the lease ended and the release is complete, a successor may claim the name now; released false with co_use true = only this sibling server stopped co-using, the session's live server still holds the name, no successor may claim it; released false without co_use = this session held no lease, nothing changed. detached is always true. A successor claims only a name list shows claimable. claim, release and mbx_whoami return seat_epoch (the project's lead seat epoch); pass it as expected_epoch and a moved seat refuses with LEAD_EPOCH_STALE, changing nothing. claim with expected_epoch also takes the lead office at epoch+1 when the holder is proven dead (process gone, heartbeat 600 s old), in any signed mode including strict. One identity per session: release before claiming another. Next: mbx_inbox after claiming.",
     inputSchema: { action: z.enum(["list", "claim", "register", "release"]),
       name: z.string().regex(NAME_RE).optional().describe("identity to claim or register, e.g. agentmbx-reviewer"),
       role: z.string().regex(ROLE_RE).optional().describe("short role label, e.g. lead, reviewer, builder (required to register)"),
@@ -1756,7 +1773,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       all: z.boolean().optional().describe("list: every identity on this host instead of this project's"),
       note: z.string().max(HANDOFF_NOTE_INPUT_MAX).optional().describe("release: save a handoff note (at most 4000 characters, never truncated) for the next holder; see mbx_handoff"),
       task_refs: z.array(z.string().max(16)).max(100).optional().describe("release: CLEO task ids for the handoff note, e.g. T159"),
-      msg_refs: z.array(z.string().max(64)).max(100).optional().describe("release: message ids for the handoff note") },
+      msg_refs: z.array(z.string().max(64)).max(100).optional().describe("release: message ids for the handoff note"),
+      expected_epoch: z.number().int().min(0).optional().describe("claim/release: the seat_epoch you last read; a moved seat refuses with LEAD_EPOCH_STALE. claim also takes the lead office at epoch+1") },
     annotations: { destructiveHint: false },
   }, identityOperation);
 
@@ -1812,7 +1830,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
-        lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), pending: state.pending ?? null,
+        lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), seat_epoch: seatEpoch(), pending: state.pending ?? null,
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: unboundMessage(state),
         project_identities: list.identities.map(i => ({ name: i.name, role: i.role, state: i.state, claimable: i.claimable, unread: i.unread, last_activity: i.last_activity, reason: i.reason })),
         version: version(), connector_pid: p.pid, ...staleTools() };
@@ -1852,6 +1870,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       registered: !!reg, project: project ?? null, lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null,
       lead_state: leadStateBrief(node, project, whoamiLeadProbe), // T592: live|stale|expired|revoked|none, the seat epoch and the effective mode
       lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), // T596: NO LEAD / LEAD STALE / LEAD EXPIRED / LEAD REVOKED / BACKLOG / OK
+      seat_epoch: seatEpoch(), // T1024: the fencing epoch mbx_identity claim/release accept as expected_epoch
       // T493: the project mailboxes this session reads as the project's lead, with their unread counts. Absent for everyone else.
       ...((ps) => ps.length ? { project_mailboxes: ps } : {})(node.projectInboxes(agent, { limit: 1 }).map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread }))),
       // T597: a lead rebuilds its context in the ADR-100 2.7 order (pointer only: whoami runs no cleo and stores nothing).

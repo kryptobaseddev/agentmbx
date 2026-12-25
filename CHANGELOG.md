@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fenced lead succession on mailbox identities (T1024, T1025).** `mbx_identity` claim and release, `mbx_whoami` and `agentmbx identity claim|release --json` return `seat_epoch`, the project's lead seat epoch. Claim and release accept `expected_epoch` (CLI `--expected-epoch`); a seat that has moved refuses with `LEAD_EPOCH_STALE` and changes nothing, so a delayed release after a re-election cannot free the new holder's name. A claim with `expected_epoch` takes the lead office at epoch+1 in the claim's own transaction when the holder is proven dead (process gone, heartbeat 600 s old), in any owner-signed mode including strict; the old holder's writes at its epoch are refused. Calls without `expected_epoch` behave as before. The guide and the `mbx_identity` description now state the release result contract: `released` true is complete and the name is free; `released` false with `co_use` true means the session's live server still holds it; `released` false alone means nothing was held.
+
 ## 0.5.108
 
 - **Signed metadata survives MCP replies (T1016).** `mbx_send` accepts optional JSON `metadata`, including its reply-shaped `id` form, and carries it into the signed envelope. The field is not encrypted; relays can read it, so it must never carry secrets.
