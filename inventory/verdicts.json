@@ -461,8 +461,10 @@
   "cli:owner add-device": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1863-1878 makeDevice certificate (T790 v2 renew/rotation), issueSigned + pushPolicy to peers. wake-policy.test.ts only matches the hint text and uses makeDevice directly; no CLI test.",
-   "tests": []
+   "reason": "cli.ts owner add-device issues, renews and pushes a certificate to the paired host. T852 verifies first issue, policy adoption and renewal on the receiver.",
+   "tests": [
+    "owner.test.ts"
+   ]
   },
   "cli:owner attest": {
    "verdict": "remove",
@@ -555,8 +557,10 @@
   "cli:owner revoke-device": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1879-1893 makeDeviceRevocation + pushPolicy (T790). No CLI test.",
-   "tests": []
+   "reason": "cli.ts owner revoke-device pushes a revocation through the newest sequence. T852 checks the receiver's certificate and the issuer's sameOwner result. Policy revocation is separate (T1041).",
+   "tests": [
+    "owner.test.ts"
+   ]
   },
   "cli:owner send": {
    "verdict": "keep",
@@ -661,7 +665,8 @@
    "review": "source-reviewed",
    "reason": "cli.ts:1990-2003 makePolicy + publish (issueSigned, pushPolicy).",
    "tests": [
-    "policy-caps.test.ts"
+    "policy-caps.test.ts",
+    "owner.test.ts"
    ]
   },
   "cli:policy wake": {
@@ -1641,7 +1646,8 @@
    "review": "source-reviewed",
    "reason": "Per-message slice of the same receipts mbx_sent pages (messageReceipts, src/mcp.ts:2079) plus a host-signed attestation. Merge as mbx_sent {id} returning the attested single-message view.",
    "tests": [
-    "delivery-receipts.test.ts"
+    "delivery-receipts.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "mcp-tool:mbx_replay": {
@@ -1722,7 +1728,8 @@
     "sender-receipts.test.ts",
     "spawn-budget.test.ts",
     "subject-truncate.test.ts",
-    "tool-shape.test.ts"
+    "tool-shape.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "mcp-tool:mbx_sent": {
@@ -1731,7 +1738,8 @@
    "reason": "Paged sender receipts for everything this identity sent (sentPage, src/mcp.ts:2067); proposed merge target for mbx_delivery and mbx_receipts.",
    "tests": [
     "delivery-guidance.test.ts",
-    "sender-receipts.test.ts"
+    "sender-receipts.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "mcp-tool:mbx_thread": {
@@ -1826,7 +1834,8 @@
     "spawn-budget.test.ts",
     "store-version.test.ts",
     "wake-dispatch.test.ts",
-    "whoami-harness-session.test.ts"
+    "whoami-harness-session.test.ts",
+    "cross-device-wake.test.ts"
    ]
   },
   "module:src/action-context.ts": {
@@ -4333,12 +4342,8 @@
  },
  "gaps": [
   {
-   "id": "provider-to-provider-cross-host-wake",
-   "detail": "No test proves that mail from one provider's session (e.g. Claude) on host A wakes a different provider's session (Codex, Kimi, OpenCode, Grok) on paired host B. Wake tests are single-host or cover only the watcher on the home host (project-mailbox-paired.test.ts)."
-  },
-  {
-   "id": "owner-device-cert-push",
-   "detail": "owner add-device and revoke-device claim that the certificate is pushed to peers and that the peer then takes your policies. Neither CLI path is tested; wake-policy.test.ts only issues makeDevice records locally."
+   "id": "provider-native-multi-device-wake",
+   "detail": "T851 in cross-device-wake.test.ts verifies OpenCode to Codex MCP delivery across paired daemon processes, a single wake and signed ACK recovery by a fresh Codex sender. Both devices use loopback with test clients and a recording Codex queue. Wake and resumption with installed provider applications on separate physical devices remain unverified."
   },
   {
    "id": "daemon-install-service",

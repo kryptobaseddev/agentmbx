@@ -102,7 +102,7 @@ Messages
   agentmbx agent-lease renew|show --as <name> [--relay <project url>] [--enrolment <id>] [--ttl 60-3600] [--force]
            relay-issued identity lease (the daemon renews at 2/3 of its lifetime); sends from <name> on this host attach it
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
-  agentmbx owner revoke-agent --relay <url> <enrolment id> [--project <id>]     owner-signed (Touch ID / passphrase)
+  agentmbx owner revoke-agent --relay <url> [--project <id>] [--] <enrolment id>     owner-signed (Touch ID / passphrase); put -- before an id that starts with '-'
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
   agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
@@ -2329,7 +2329,7 @@ async function owner(node, pos, str, o) {
             die(`--project ${project} does not match the relay URL (/p/${relayProjectOf(relay)})`);
         const info = ownerInfo(node.home) ?? die("no owner key on this machine: run 'agentmbx owner init'");
         if (sub === "revoke-agent") {
-            const id = pos[1] ?? die("usage: agentmbx owner revoke-agent --relay <url> [--project <id>] <enrolment id>");
+            const id = pos[1] ?? die("usage: agentmbx owner revoke-agent --relay <url> [--project <id>] [--] <enrolment id> (-- before an id that starts with '-')");
             const rec = makeEnrolmentRevocation({ project, enrolmentId: id, ownerPub: info.public_key });
             const { sig } = await ownerSignCanonical(node.home, canonical(rec), `Revoke agent enrolment ${id} at ${relay}`);
             await postOwnerRecord(relay, "/v2/agents/revoke", rec, sig);

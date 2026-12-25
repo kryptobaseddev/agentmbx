@@ -14,6 +14,8 @@ import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { fingerprint } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
+import type { MessageReceipts } from "../src/receipt-query.ts";
+import type { SentPage } from "../src/receipts.ts";
 import { createOwnerKey } from "../src/owner.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import { writeCodexQueueStub } from "./helpers/codex-queue.ts";
@@ -73,9 +75,9 @@ async function host(t: TestContext, name: string, prepare: (mail: string) => voi
   }
   const restartDaemon = async () => { await stop(daemon); const port = Number(JSON.parse(readFileSync(join(mail, "config.json"), "utf8")).port); await startDaemon(port); };
   let session: ChildProcess | undefined, seq = 0;
-  /** A Codex session on this host: its own process, the real MCP server, one thread id that survives a restart. */
-  async function startSession() {
-    const s = session = fork(join(import.meta.dirname, "fixtures/codex-session.ts"), [THREAD], { cwd: home, env, execArgv: [] });
+  /** A separate MCP client and server, bound by the provider's per-call conversation metadata. */
+  async function startSession(provider: "codex" | "opencode" = "codex", id = THREAD) {
+    const s = session = fork(join(import.meta.dirname, "fixtures/paired-session.ts"), [provider, id], { cwd: home, env, execArgv: [] });
     children.add(s);
     await new Promise((resolve, reject) => { s.once("message", resolve); s.once("exit", code => reject(new Error(`session exited (${code})`))); });
   }
@@ -160,6 +162,51 @@ async function wakeReadAck(t: TestContext, path: "lan" | "relay") {
   assert.deepEqual([final.address, final.state, final.did, final.attestation?.verified, final.attestation?.signer], ["worker@beta", "acked", did, true, "host:beta"]);
   assert.equal(beta.wakeLog(), `${THREAD}\n`, "one wake");
 }
+
+test("T851: OpenCode wakes a paired Codex worker and a fresh Codex sender recovers the signed ack", async t => {
+  const { alpha, beta } = await pairedHosts(t);
+  await alpha.startDaemon();
+  await beta.startDaemon();
+  const bind = async (h: typeof alpha, cli: "opencode" | "codex", sid: string, name: string, action: "register" | "claim") => {
+    await h.startSession(cli, sid);
+    const result = await h.tool("mbx_identity", { action, name, role: name });
+    assert.notEqual(result.isError, true, result.content[0]?.text);
+    const who = (await h.tool("mbx_whoami")).structuredContent;
+    assert.deepEqual([who?.cli, who?.harness_session, who?.agent], [cli, sid, name]);
+  };
+  await bind(alpha, "opencode", "ses_lead851", "lead", "register");
+  await bind(beta, "codex", THREAD, "worker", "register");
+  assert.equal(beta.wakeLog(), "");
+  const sent = await alpha.tool("mbx_send", { to: ["worker@beta"], kind: "request", subject: "Review", body: "Check the handoff" });
+  assert.notEqual(sent.isError, true, sent.content[0]?.text);
+  const id = sent.structuredContent?.id;
+  assert.ok(typeof id === "string" && id);
+  await t.waitFor(() => assert.equal(beta.wakeLog(), `${THREAD}\n`), { timeout: 15000, interval: 200 });
+  await t.waitFor(() => assert.equal(delivery(beta.mail, id)?.state, "notified"), { timeout: 15000, interval: 200 });
+  await alpha.stopSession();
+  const read = await beta.tool("mbx_read", { ids: [id] });
+  assert.notEqual(read.isError, true, read.content[0]?.text);
+  assert.match(JSON.stringify(read.content), /Check the handoff/);
+  const did = "Checked the handoff";
+  const ack = await beta.tool("mbx_ack", { ids: [id], did });
+  assert.notEqual(ack.isError, true, ack.content[0]?.text);
+
+  // No prior message ID, receipt token or OpenCode session is supplied to the new client.
+  await alpha.restartDaemon();
+  await bind(alpha, "codex", "85185185-1851-4851-8851-851851851851", "lead", "claim");
+  const page = await alpha.tool("mbx_sent");
+  assert.notEqual(page.isError, true, page.content[0]?.text);
+  const messages = (page.structuredContent as unknown as SentPage).messages;
+  assert.deepEqual(messages.map(m => m.id), [id]);
+  await t.waitFor(async () => {
+    const result = await alpha.tool("mbx_receipts", { id: messages[0].id });
+    assert.notEqual(result.isError, true, result.content[0]?.text);
+    const [receipt] = (result.structuredContent as unknown as MessageReceipts).recipients;
+    assert.deepEqual([receipt.address, receipt.state, receipt.did, receipt.attestation?.verified, receipt.attestation?.signer],
+      ["worker@beta", "acked", did, true, "host:beta"]);
+  }, { timeout: 20000, interval: 250 });
+  assert.equal(beta.wakeLog(), `${THREAD}\n`, "one wake across sender restart");
+});
 
 test("T866: mail over the real LAN hop wakes an idle Codex session; after restarts it is read and acked, and the sender sees both", t => wakeReadAck(t, "lan"));
 test("T866: mail over a loopback relay wakes an idle Codex session; after restarts it is read and acked, and the sender sees both", t => wakeReadAck(t, "relay"));
