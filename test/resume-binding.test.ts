@@ -172,7 +172,13 @@ async function resumedUnderNewId(t: TestContext, o: { configDir: boolean }) {
   const token = lease().token;
   // Claude continues under a new id: its file says so (when readable) and its unbound hook records the hint.
   if (o.configDir) write("new-id");
-  assert.equal(hook("session-start", "new-id").status, 0);
+  // T1043 + T1045: before the server follows, SessionStart under the new id already names the held identity (its hint).
+  const first = hook("session-start", "new-id");
+  assert.equal(first.status, 0, first.stderr);
+  // With a readable file the hook already sees the rotated binding; with none, T1043's lookup answers through the hint.
+  assert.match(first.stdout, o.configDir ? /orbit-dev@alpha/ : /This session holds orbit-dev@alpha \(lead seat epoch \d+\): call mbx_whoami, then mbx_catchup\./);
+  assert.doesNotMatch(first.stdout, /no mailbox identity yet|Resume identity unconfirmed|"action":"claim"|"action":"register"/);
+  if (!o.configDir) assert.equal(n.store.get("name:claude:new-id"), undefined, "the hook only reads: the server has not followed yet");
   assert.equal(await whoami(), "orbit-dev");
   assert.deepEqual(n.sessionsFor("orbit-dev").map(s => s.session_id), ["new-id"]);
   assert.equal(n.store.get("name:claude:new-id"), "orbit-dev");

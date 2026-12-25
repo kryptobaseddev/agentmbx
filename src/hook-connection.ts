@@ -9,6 +9,7 @@ import { seatOf } from "./lead-seat.ts";
 import type { MbxNode } from "./node.ts";
 import { procStart } from "./proc.ts";
 import { resolveProject } from "./project-key.ts";
+import { resolveStatusIdentity } from "./status-identity.ts";
 
 const invalidSession = (session: string) =>
   session.length > 300 || session !== session.trim() || !session || /[\u0000-\u001f\u007f-\u009f]/u.test(session) || session.startsWith("mcp-");
@@ -52,18 +53,23 @@ export function hookResumingNote(node: MbxNode, cli: string, session: string, pr
  * T1043: before the unbound invitation, resolve this provider session's identity the way mbx_whoami resumes it
  * (mcp.ts rememberedName: the name:<cli>:<sid> binding and its lease) and report the project's lead-seat epoch as
  * whoami's seat_epoch does. "none" is a confirmed absence: no binding, or the binding's lease is held by another session.
- * A throw, a binding with no lease or a conflict, or a lookup past `boundMs` is "unknown". Read-only; spawns nothing.
+ * A throw, a binding with no lease or a conflict, or a lookup past `boundMs` is "unknown". Read-only; a session hint's
+ * pid birth comes from the lease evidence cache the hook's own hint write just filled (T1045).
  */
 export function hookSessionIdentity(node: MbxNode, cli: string, session: string, project: string | null,
   boundMs = 250, clock: () => number = Date.now): { name: string; epoch: number | null } | "none" | "unknown" {
   const started = clock();
   try {
-    const name = node.store.get(`name:${cli}:${session}`);
+    let name = node.store.get(`name:${cli}:${session}`);
+    // T1045: a provider that continued under a new id (`claude --resume`) before its server followed: the one live,
+    // birth-verified session hint naming this id resolves through that provider's own binding, as status does.
+    const hinted = !name && (() => { const r = resolveStatusIdentity(node, cli, { sessionId: session }); return r.resolved_by === "pid" ? r.name : null; })();
+    if (hinted) name = hinted;
     let result: { name: string; epoch: number | null } | "none" | "unknown" = "none";
     if (name) {
       const lease = node.store.db.prepare("SELECT cli,session_id,released_at FROM identity_leases WHERE name=?").get(name);
       if (!NAME_RE.test(name) || !lease || node.store.get(`identity-conflict:${name}`) !== undefined) result = "unknown";
-      else if (lease.released_at === null && (lease.cli !== cli || lease.session_id !== session)) result = "none";
+      else if (!hinted && lease.released_at === null && (lease.cli !== cli || lease.session_id !== session)) result = "none";
       else result = { name, epoch: project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null };
     }
     return clock() - started > boundMs ? "unknown" : result;
