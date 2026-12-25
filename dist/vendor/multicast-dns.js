@@ -4,9 +4,9 @@ import {
   __require
 } from "./chunk-LCL2XTRQ.js";
 
-// ../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/types.js
+// node_modules/dns-packet/types.js
 var require_types = __commonJS({
-  "../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/types.js"(exports) {
+  "node_modules/dns-packet/types.js"(exports) {
     "use strict";
     exports.toString = function(type) {
       switch (type) {
@@ -200,9 +200,9 @@ var require_types = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/rcodes.js
+// node_modules/dns-packet/rcodes.js
 var require_rcodes = __commonJS({
-  "../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/rcodes.js"(exports) {
+  "node_modules/dns-packet/rcodes.js"(exports) {
     "use strict";
     exports.toString = function(rcode) {
       switch (rcode) {
@@ -281,9 +281,9 @@ var require_rcodes = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/opcodes.js
+// node_modules/dns-packet/opcodes.js
 var require_opcodes = __commonJS({
-  "../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/opcodes.js"(exports) {
+  "node_modules/dns-packet/opcodes.js"(exports) {
     "use strict";
     exports.toString = function(opcode) {
       switch (opcode) {
@@ -362,9 +362,9 @@ var require_opcodes = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/classes.js
+// node_modules/dns-packet/classes.js
 var require_classes = __commonJS({
-  "../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/classes.js"(exports) {
+  "node_modules/dns-packet/classes.js"(exports) {
     "use strict";
     exports.toString = function(klass) {
       switch (klass) {
@@ -399,9 +399,9 @@ var require_classes = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/optioncodes.js
+// node_modules/dns-packet/optioncodes.js
 var require_optioncodes = __commonJS({
-  "../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/optioncodes.js"(exports) {
+  "node_modules/dns-packet/optioncodes.js"(exports) {
     "use strict";
     exports.toString = function(type) {
       switch (type) {
@@ -493,9 +493,9 @@ var require_optioncodes = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/@leichtgewicht+ip-codec@2.0.5/node_modules/@leichtgewicht/ip-codec/index.cjs
+// node_modules/@leichtgewicht/ip-codec/index.cjs
 var require_ip_codec = __commonJS({
-  "../../../node_modules/.pnpm/@leichtgewicht+ip-codec@2.0.5/node_modules/@leichtgewicht/ip-codec/index.cjs"(exports, module) {
+  "node_modules/@leichtgewicht/ip-codec/index.cjs"(exports, module) {
     var ipCodec = (function(exports2) {
       "use strict";
       Object.defineProperty(exports2, "__esModule", {
@@ -686,9 +686,9 @@ var require_ip_codec = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/index.js
+// node_modules/dns-packet/index.js
 var require_dns_packet = __commonJS({
-  "../../../node_modules/.pnpm/dns-packet@5.6.1/node_modules/dns-packet/index.js"(exports) {
+  "node_modules/dns-packet/index.js"(exports) {
     "use strict";
     var Buffer = __require("buffer").Buffer;
     var types = require_types();
@@ -2114,9 +2114,9 @@ var require_dns_packet = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/thunky@1.1.0/node_modules/thunky/index.js
+// node_modules/thunky/index.js
 var require_thunky = __commonJS({
-  "../../../node_modules/.pnpm/thunky@1.1.0/node_modules/thunky/index.js"(exports, module) {
+  "node_modules/thunky/index.js"(exports, module) {
     "use strict";
     var nextTick = nextTickArgs;
     process.nextTick(upgrade, 42);
@@ -2163,9 +2163,9 @@ var require_thunky = __commonJS({
   }
 });
 
-// ../../../node_modules/.pnpm/multicast-dns@7.2.5/node_modules/multicast-dns/index.js
+// node_modules/multicast-dns/index.js
 var require_multicast_dns = __commonJS({
-  "../../../node_modules/.pnpm/multicast-dns@7.2.5/node_modules/multicast-dns/index.js"(exports, module) {
+  "node_modules/multicast-dns/index.js"(exports, module) {
     var packet = require_dns_packet();
     var dgram = __require("dgram");
     var thunky = require_thunky();
