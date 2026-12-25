@@ -18,7 +18,7 @@ const pid = z.number().int().positive(), label = z.string().min(1).max(300);
 // T813: plain TypeScript public types, so the published .d.ts never imports zod.
 export type IdentityControlDescriptor = { v: 1; cli: string; session_id: string; lease_session_id: string; control_key: string;
   mcp_pid: number; mcp_start: string; parent_pid: number; parent_start: string; agent: string; generation: string | null };
-export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined; role?: string | undefined; expected_epoch?: number | undefined;
+export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined; role?: string | undefined; expected_epoch?: number | undefined; expected_generation?: string | undefined;
   approval?: IdentityTakeoverApproval | undefined; target: IdentityControlDescriptor; requester_pid: number; requester_start: string;
   created_at: number; expires_at: number; status: "pending" };
 const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
@@ -26,7 +26,8 @@ const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.l
   mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
   generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema: z.ZodType<IdentityControlRequest> = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-  name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), expected_epoch: z.number().int().min(0).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+  name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), expected_epoch: z.number().int().min(0).optional(),
+  expected_generation: z.string().regex(/^[a-f0-9]{64}$/).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
   created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
   .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
@@ -36,6 +37,23 @@ const fail = (message: string) => Object.assign(new Error(message), { code: "IDE
 export const identityControlKey = (cli: string, sessionId: string) => `identity-control:${sha256(canonical([cli, sessionId]))}`;
 export const identityRequestKey = (id: string) => `identity-request:${z.string().uuid().parse(id)}`;
 export const identityGeneration = (token?: string) => token ? sha256(token) : null;
+
+/** T1033. One local record per name, written only when a new lease is minted. */
+export function rememberIdentityClaim(store: Store, name: string, token: string, cli: string, session: string, project: string, epoch: number): void {
+  store.set(`identity-claim:${name}`, JSON.stringify({ name, cli, session, project, generation: identityGeneration(token), seat_epoch: epoch }));
+}
+
+/** Read the original issue, never today's seat. A missing or displaced binding has no release proof. */
+export function identityClaim(db: DatabaseSync, name: string, token: string, cli: string, session: string, project: string): { generation: string; seat_epoch: number } | null {
+  const raw = db.prepare("SELECT v FROM kv WHERE k=?").get(`identity-claim:${name}`)?.v;
+  if (typeof raw !== "string") return null;
+  let proof: Record<string, unknown> | null;
+  try { proof = JSON.parse(raw); } catch { return null; }
+  if (proof?.name !== name || proof.cli !== cli || proof.session !== session || proof.project !== project
+    || typeof proof.generation !== "string" || proof.generation !== identityGeneration(token)
+    || typeof proof.seat_epoch !== "number" || !Number.isSafeInteger(proof.seat_epoch) || proof.seat_epoch < 0) return null;
+  return { generation: proof.generation, seat_epoch: proof.seat_epoch };
+}
 
 export function publishIdentityControl(store: Store, descriptor: IdentityControlDescriptor) {
   const valid = descriptorSchema.parse(descriptor);
@@ -151,7 +169,11 @@ function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, 
   return { at, valid: state === "valid", state };
 }
 
-export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string, expectedEpoch?: number): IdentityControlRequest {
+export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string, expectedEpoch?: number, expectedGeneration?: string, requestId?: string): IdentityControlRequest {
+  if (requestId !== undefined && (action !== "release" || expectedGeneration === undefined || expectedEpoch === undefined))
+    throw fail("a request id requires a guarded release");
+  if (expectedGeneration !== undefined && (action !== "release" || expectedEpoch === undefined || target.generation !== expectedGeneration))
+    throw fail("release needs the original lease generation and seat epoch");
   if (action === "release" && name) throw fail("release does not accept a target name");
   const caller = currentCaller();
   // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
@@ -161,11 +183,15 @@ export function submitIdentityControl(store: Store, target: IdentityControlDescr
   }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
   if (!proof || !requester.start) throw fail("cannot verify requester process identity");
   const now = Date.now();
-  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(expectedEpoch !== undefined ? { expected_epoch: expectedEpoch } : {}), ...(approval ? { approval } : {}), target,
+  const request = requestSchema.parse({ v: 1, id: requestId ?? randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(expectedEpoch !== undefined ? { expected_epoch: expectedEpoch } : {}),
+    ...(expectedGeneration !== undefined ? { expected_generation: expectedGeneration } : {}), ...(approval ? { approval } : {}), target,
     requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
   return store.tx(() => {
     if (!proof.valid || performance.now() - proof.at > 5000) throw fail("run this command inside the selected provider session; its process ancestry could not be verified");
     if (canonical(findIdentityControl(store, target.cli, target.session_id)) !== canonical(target)) throw fail("control endpoint changed; inspect the session again");
+    // Concurrent retries must never replace an in-flight request or a terminal receipt.
+    if (store.get(identityRequestKey(request.id)) != null)
+      throw fail("identity request id already in use");
     store.set(identityRequestKey(request.id), JSON.stringify(request));
     return request;
   });

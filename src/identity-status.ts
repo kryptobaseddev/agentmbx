@@ -10,6 +10,8 @@ import { notSlot } from "./project-slot.ts";
 import { resolveProject } from "./project-key.ts";
 import { repoAssociation, repoIdentity, storedRepoAssociations, type RepoAssociation } from "./repo-association.ts";
 import { SCHEMA_VERSION } from "./store.ts";
+import { NAME_RE } from "./envelope.ts";
+import { identityClaim } from "./identity-control.ts";
 
 export interface IdentityStatus {
   name: string;
@@ -35,8 +37,17 @@ export interface IdentityStatus {
 }
 
 export function listIdentityStatus(home: string, options: { now?: number; inspect?: (pid: number) => ProcessEvidence;
-  project?: string; caller?: { cli: string; sessionId: string; pid?: number; providerPid?: number; canonicalHarness?: boolean }; includeRetired?: boolean;
+  project?: string; releaseFor?: string; caller?: { cli: string; sessionId: string; pid?: number; providerPid?: number; canonicalHarness?: boolean }; includeRetired?: boolean;
   processTable?: () => Map<number, { ppid: number }> } = {}) {
+  const { releaseFor } = options;
+  if (releaseFor !== undefined && (!options.project || !NAME_RE.test(releaseFor) || options.includeRetired))
+    throw Object.assign(new Error("release_for requires one mailbox name and a project without --all"), { code: "USAGE_ERROR" });
+  // Filter before grouping deliveries, walking session keys and inspecting
+  // processes. A release only needs one mailbox, even on a large shared host.
+  const args = releaseFor ? [releaseFor] : [];
+  const byName = releaseFor ? " WHERE name=?" : "";
+  const byAgent = releaseFor ? " WHERE agent=?" : "";
+  let proof: ReturnType<typeof identityClaim> = null;
   const path = join(home, "mbx.db"), now = options.now ?? Date.now();
   if (!Number.isSafeInteger(now) || now < 0 || now > 8.64e15) throw new Error("invalid identity observation time");
   if (!existsSync(path)) throw Object.assign(new Error("mailbox is not initialized; run agentmbx setup"), { code: "NOT_FOUND" });
@@ -65,21 +76,21 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
     db.exec("PRAGMA busy_timeout=5000; PRAGMA query_only=ON; BEGIN");
     schema = db.prepare("PRAGMA user_version").get()!.user_version as number;
     if (schema > SCHEMA_VERSION) throw Object.assign(new Error(`mailbox schema ${schema} is newer than this runtime; update AgentMBX`), { code: "STALE_SERVER" });
-    for (const r of db.prepare("SELECT name,last_seen FROM agents WHERE host=?").all(config.host)) activity(row(r.name as string), r.last_seen);
-    for (const r of db.prepare(`SELECT agent,COUNT(*) total,SUM(state<>'acked') unread,MAX(updated_at) activity FROM deliveries WHERE ${notSlot("agent")} GROUP BY agent`).all()) {
+    for (const r of db.prepare(`SELECT name,last_seen FROM agents WHERE host=?${releaseFor ? " AND name=?" : ""}`).all(config.host, ...args)) activity(row(r.name as string), r.last_seen);
+    for (const r of db.prepare(`SELECT agent,COUNT(*) total,SUM(state<>'acked') unread,MAX(updated_at) activity FROM deliveries WHERE ${notSlot("agent")}${releaseFor ? " AND agent=?" : ""} GROUP BY agent`).all(...args)) {
       const item = row(r.agent as string); item.messages = Number(r.total); item.unread = Number(r.unread); activity(item, r.activity);
     }
-    for (const r of db.prepare("SELECT agent,MAX(updated_at) activity FROM sessions GROUP BY agent").all()) activity(row(r.agent as string), r.activity);
-    for (const r of db.prepare("SELECT k FROM kv WHERE k LIKE 'retired:%'").all()) {
+    for (const r of db.prepare(`SELECT agent,MAX(updated_at) activity FROM sessions${byAgent} GROUP BY agent`).all(...args)) activity(row(r.agent as string), r.activity);
+    for (const r of db.prepare("SELECT k FROM kv WHERE " + (releaseFor ? "k=?" : "k LIKE 'retired:%'")).all(...(releaseFor ? ["retired:" + releaseFor] : []))) {
       const name = (r.k as string).slice("retired:".length); retired.add(name);
       if (options.includeRetired) { const item = row(name); item.reason = "retired by identity prune; claiming it brings it back"; }
     }
-    for (const r of db.prepare("SELECT k FROM kv WHERE k LIKE 'identity-conflict:%'").all()) { const name = (r.k as string).slice("identity-conflict:".length); conflicts.add(name); row(name); }
-    for (const r of db.prepare("SELECT k,v FROM kv WHERE k LIKE 'lease-activity:%'").all()) {
+    for (const r of db.prepare("SELECT k FROM kv WHERE " + (releaseFor ? "k=?" : "k LIKE 'identity-conflict:%'")).all(...(releaseFor ? ["identity-conflict:" + releaseFor] : []))) { const name = (r.k as string).slice("identity-conflict:".length); conflicts.add(name); row(name); }
+    for (const r of db.prepare("SELECT k,v FROM kv WHERE " + (releaseFor ? "k=?" : "k LIKE 'lease-activity:%'")).all(...(releaseFor ? ["lease-activity:" + releaseFor] : []))) {
       const a = parseActivity(r.v as string); if (a) activityByName.set((r.k as string).slice(activityKey("").length), a);
     }
     // Read before the connection closes: sameSessionProvider runs after this transaction (T440).
-    for (const r of db.prepare("SELECT k,v FROM kv WHERE k LIKE 'mcp-provider:%'").all()) {
+    if (options.caller) for (const r of db.prepare("SELECT k,v FROM kv WHERE k LIKE 'mcp-provider:%'").all()) {
       const suffix = (r.k as string).slice("mcp-provider:".length);
       const mcpPid = Number(suffix);
       const recorded = parseProviderRecord(r.v as string);
@@ -88,7 +99,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
     // T656: read before the connection closes. A provisional mcp-<pid> caller (the MCP server's own in-memory id)
     // still names its identity when the lease row already carries the hook-bound real session: the binding's server
     // record (mcp-process:<key>) must name the lease holder for that exact (cli, session) row.
-    for (const r of db.prepare("SELECT cli,session_id,session_key FROM sessions WHERE session_key IS NOT NULL AND session_id NOT GLOB 'mcp-*'").all() as { cli: string; session_id: string; session_key: string }[]) {
+    if (options.caller?.sessionId.startsWith("mcp-")) for (const r of db.prepare(`SELECT cli,session_id,session_key FROM sessions WHERE session_key IS NOT NULL AND session_id NOT GLOB 'mcp-*'${releaseFor ? " AND agent=?" : ""}`).all(...args) as { cli: string; session_id: string; session_key: string }[]) {
       const kvRow = db.prepare("SELECT v FROM kv WHERE k=?").get(`mcp-process:${r.session_key}`) as { v: string } | undefined;
       let owner: { pid?: unknown; start?: unknown } | null = null;
       try { owner = kvRow ? JSON.parse(kvRow.v) : null; } catch { owner = null; }
@@ -99,9 +110,9 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
       set.add(owner.pid as number);
       sessionServer.set(pair, set);
     }
-    for (const r of db.prepare("SELECT name,role FROM agents WHERE host=? AND role IS NOT NULL").all(config.host)) row(r.name as string).role = r.role as string;
+    for (const r of db.prepare(`SELECT name,role FROM agents WHERE host=? AND role IS NOT NULL${releaseFor ? " AND name=?" : ""}`).all(config.host, ...args)) row(r.name as string).role = r.role as string;
     const has = (table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
-    if (has("identities")) for (const r of db.prepare("SELECT name,role,description FROM identities").all()) {
+    if (has("identities")) for (const r of db.prepare(`SELECT name,role,description FROM identities${byName}`).all(...args)) {
       const item = row(r.name as string); item.registered = true; item.role = r.role as string; item.description = (r.description as string | null) ?? item.description;
     }
     if (has("identity_projects")) {
@@ -112,7 +123,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
       const keyed = db.prepare("PRAGMA table_info(identity_projects)").all().some((c) => c.name === "project_key");
       const caller = options.project ? resolveProject(options.project) : null;
       const callerRepo = options.project ? repoIdentity(repoOf(options.project)) : null;
-      for (const r of db.prepare(`SELECT name,project${keyed ? ",project_key" : ""} FROM identity_projects ORDER BY last_seen DESC`).all()) {
+      for (const r of db.prepare(`SELECT name,project${keyed ? ",project_key" : ""} FROM identity_projects${byName} ORDER BY last_seen DESC`).all(...args)) {
         const item = row(r.name as string), folder = r.project as string;
         if (!item.projects.length) {
           const a = repoOf(folder);
@@ -123,8 +134,12 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
           || (callerRepo !== null && repoIdentity(repoOf(folder)) === callerRepo))) inProject.add(r.name as string);
       }
     }
-    if (schema >= 2) leases.push(...db.prepare("SELECT * FROM identity_leases").all() as unknown as IdentityLease[]);
-    for (const r of db.prepare("SELECT agent,cli,session_id,pid,pid_start,updated_at FROM sessions ORDER BY updated_at DESC").all() as unknown as SessionRow[])
+    if (schema >= 2) leases.push(...db.prepare(`SELECT * FROM identity_leases${byName}`).all(...args) as unknown as IdentityLease[]);
+    if (releaseFor && options.project && inProject.has(releaseFor)) {
+      const lease = leases.find(l => l.name === releaseFor && l.released_at === null);
+      if (lease) proof = identityClaim(db, releaseFor, lease.token, lease.cli, lease.session_id, resolveProject(options.project).key);
+    }
+    for (const r of db.prepare(`SELECT agent,cli,session_id,pid,pid_start,updated_at FROM sessions${byAgent} ORDER BY updated_at DESC`).all(...args) as unknown as SessionRow[])
       sessionRows.push(r);
     db.exec("COMMIT");
   } finally { db.close(); }
@@ -186,9 +201,12 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   for (const item of rows.values()) item.retired = retired.has(item.name);
   // Retired mailboxes (identity prune, T209) leave listings unless asked for; their history is still in the store.
   const all = [...rows.values()].filter(i => options.includeRetired || !retired.has(i.name) || i.state === "held").sort((a, b) => a.name.localeCompare(b.name));
+  const identities = all.filter(i => (!options.project || inProject.has(i.name)) && (!releaseFor || i.name === releaseFor));
+  const selected = identities[0];
   return { host: config.host as string, schema_version: schema, observed_at: new Date(now).toISOString(), advisory: true,
     ...(options.project ? { project: options.project } : {}),
-    identities: options.project ? all.filter(i => inProject.has(i.name)) : all };
+    ...(releaseFor && { release_request_id: true, release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
+    identities };
 }
 
 /**

@@ -1,6 +1,6 @@
 import { taskHintFields } from "./envelope.js";
 import { hudStatus } from "./hud.js";
-import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
+import { findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { currentCaller } from "./identity-leases.js";
 import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.js";
 import { agentDirectoryStates } from "./liveness.js";
@@ -52,12 +52,38 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
         usage("--role is only valid with identity claim <name>");
     if (o.expectedEpoch !== undefined && !(Number.isSafeInteger(o.expectedEpoch) && o.expectedEpoch >= 0))
         usage("--expected-epoch must be a non-negative integer");
+    if (o.expectedGeneration !== undefined && (action !== "release" || o.expectedEpoch === undefined || !/^[a-f0-9]{64}$/.test(o.expectedGeneration)))
+        usage("--expected-generation requires release and --expected-epoch from a project release proof");
     assertOwnAgyConversation(cli, session);
-    if (cli === "agy")
-        await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
-    const target = findIdentityControl(node.store, cli, session);
-    const approval = o.approve ? await o.approve(target) : undefined;
-    const request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch);
+    if (o.requestId !== undefined && (action !== "release" || !o.expectedGeneration || name !== undefined ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(o.requestId)))
+        usage("--request-id requires a lowercase UUID v4 and a release guarded by generation and epoch");
+    // After a successful release the original endpoint can be gone. Recover its
+    // receipt before resolving a live target and again if a concurrent submit won.
+    const replay = () => {
+        if (!o.requestId)
+            return null;
+        const prior = resolveIdentityControlReceipt(node.home, o.requestId);
+        if (prior && (prior.id !== o.requestId || prior.action !== "release" || prior.target.cli !== cli || prior.target.session_id !== session ||
+            prior.target.generation !== o.expectedGeneration || prior.expected_generation !== o.expectedGeneration || prior.expected_epoch !== o.expectedEpoch))
+            usage("request id already belongs to a different identity operation");
+        return prior;
+    };
+    let request = replay();
+    if (!request) {
+        try {
+            if (cli === "agy")
+                await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
+            const target = findIdentityControl(node.store, cli, session);
+            const approval = o.approve ? await o.approve(target) : undefined;
+            request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch, o.expectedGeneration, o.requestId);
+        }
+        catch (error) {
+            request = replay();
+            if (!request)
+                throw error;
+        }
+    }
     note(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}`);
     const deadline = Date.now() + waitMs;
     let receipt = request;

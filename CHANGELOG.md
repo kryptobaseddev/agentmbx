@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.111
+
+- **Project mail receipts (T868).** Receipts show whether the designated project lead can be woken. Reads, replies and completion stay associated with the addressed project mailbox.
+
+- **Recover a lost release response (T1034).** A guarded identity release accepts a caller-saved UUID. Exact repeats return the same receipt. A new daemon RPC verb `identity.result` reads the outcome after a restart.
+
+- **Original mailbox claim on restart (T1033).** A project identity list can return one named holder and its original release proof through the CLI, daemon RPC and MCP. Passing both the lease generation and original project seat epoch on release protects against a later seat election and a second claim in the same provider session. Old leases without a proven original claim return a null proof. Ordinary listings keep their existing shape.
+
 ## 0.5.110
 
 - **Fenced lead succession on mailbox identities (T1024, T1025).** `mbx_identity` claim and release, `mbx_whoami`, `agentmbx identity claim|release --json` and daemon RPC `identity.claim`/`identity.release` return `seat_epoch`, the project's lead seat epoch (a CLI or RPC receipt also carries its result as `identity`, with `name` and `state` beside `agent`, and `seat_epoch`, `unread` and `succeeded_to` at the top level; a still-pending request names its receipt as `receipt_id`, in the CLI JSON and in the RPC `IDENTITY_PENDING` error's `details`). Claim and release accept `expected_epoch` on all three paths (CLI `--expected-epoch`); a seat that has moved refuses with `LEAD_EPOCH_STALE` (the receipt's `error_code`, the RPC error code) and changes nothing, so a delayed release after a re-election cannot free the new holder's name. Under a signed balanced or yolo mode a claim with `expected_epoch` takes the lead office at epoch+1 in the claim's own transaction: a vacant seat, or a stale holder proven gone (MCP process gone with a heartbeat 600 s old, or released, and no live session row of its harness); a holder whose harness still runs is refused with `LEAD_HOLDER_NOT_DEAD`. Strict mode still leaves succession to the owner. `succeeded_to` says whether the claim took the office. Calls without `expected_epoch` behave as before. The guide and the `mbx_identity` description state the release result contract: `released` true is complete and the name is free; `released` false with `co_use` true means the session's live server still holds it; `released` false alone means no lease was held. Every release deletes this session's bindings.

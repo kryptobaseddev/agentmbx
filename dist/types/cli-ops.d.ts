@@ -25,6 +25,8 @@ export declare function identityRequest(node: MbxNode, action: "claim" | "releas
     note?: (line: string) => void;
     role?: string;
     expectedEpoch?: number;
+    expectedGeneration?: string;
+    requestId?: string;
 }): Promise<{
     json: Record<string, unknown>;
     exitCode: number;
