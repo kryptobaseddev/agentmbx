@@ -32,6 +32,7 @@ export declare const loopSeams: {
     depth: number;
     sinceWall: number;
     sinceMono: number;
+    sinceTable: number;
     fresh: boolean;
     guard: boolean;
     violations: string[];
@@ -98,6 +99,8 @@ export declare const _resetPsEvidenceCache: () => void;
  * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
  * the call's start, from which reads answer on the loop; T1030: its `mono` is no later than the start of the evidence read the call
  * awaited (its own or a shared one) or of the table it judged fresh, so that table answers on the loop however slow the read was.
+ * T1037: likewise its `table` is no later than the process table it judged fresh, so a session's birth answers from that table
+ * when the call waits past the table's 2 s window (a slow evidence read under load); `wall` stays the call's start (loopArgv0).
  * A process born since is absent from it and so stays unknown (probed alive, no start), never dead. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
@@ -106,6 +109,7 @@ export declare function prefetchProcEvidence(pids?: () => number[], settled?: (p
 }): Promise<{
     wall: number;
     mono: number;
+    table: number;
 }>;
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
  *  read none or the read failed, which callers treat as unknown. */
@@ -114,6 +118,7 @@ export declare const loopArgv0: () => Map<number, string> | null;
 export declare function onEventLoop<T>(since: {
     wall: number;
     mono: number;
+    table?: number;
 }, fn: () => T): T;
 /** One process from a targeted read: its parent, and its birth in lease format (`ps-utc:` lstart, or Linux `linux:` ticks). */
 export type FreshProc = {
