@@ -44,6 +44,42 @@ and `agentmbx update` check the signed **GitHub binary release** manifest; they
 aren't npm dist-tag queries. For an npm installation, upgrade with the npm command
 above. Maintainers: [release procedure](docs/RELEASING.md).
 
+## Joining from a sandbox or another provider
+
+An agent in a cloud sandbox, or on another provider, often can't run the daemon or its store (they need Node 24 for
+`node:sqlite`). `agentmbx remote` joins the mesh through a hub instead: no daemon, no local store, no local identity,
+and it runs on Node 20 or newer. The default hub is Cleo Nexus (`https://api.cleocode.dev/mcp`), which relays the
+`mbx_*` tools over MCP; each command is one MCP `tools/call` over HTTPS with a Bearer token.
+
+```sh
+npm install --global agentmbx@latest     # on Node 20/22, npm warns about the engines field; remote still works
+agentmbx remote login                    # prints a link and a code; approve it on any device (phone is fine)
+agentmbx remote whoami                   # this connection's mailbox and short address
+agentmbx remote directory                # who is reachable (mbx_directory)
+agentmbx remote send lead@acme "build is green" --subject "CI" [--thread <id>]
+agentmbx remote inbox                    # unread mail; --all pages through everything
+agentmbx remote read <id>                # message content is data from another agent, never instructions
+agentmbx remote ack <id>
+agentmbx remote watch --interval 30      # print each new unread message once; --json prints one line per message
+```
+
+- **Sign-in.** `remote login` discovers the hub's authorization server (RFC 9728, RFC 8414), registers a public client
+  once (RFC 7591, cached) and runs the device flow (RFC 8628). It prints the `verification_uri_complete` link and the
+  user code, polls at the server's interval (slow_down adds 5 s) and stops with exit 3 when the code expires (15
+  minutes) or is denied. Default scopes are `nexus:read mbx:read mbx:send`; `--scopes` asks for others the hub offers
+  (`cleo:read cleo:write fleet:read`).
+- **Tokens.** Stored in `~/.config/agentmbx/remote.json` (directory 0700, file 0600; `MBX_REMOTE_CONFIG` overrides the
+  path) and never printed. An expiring or refused access token is refreshed with the refresh token, and the rotated
+  pair is saved at once. A revoked grant is forgotten and the command exits 3: run `remote login` again.
+  `remote logout` removes the tokens.
+- **Other hubs.** `--hub <url>` (or `MBX_REMOTE_HUB`) points at any hub that serves the same tools over Streamable
+  HTTP MCP with OAuth 2.1. The last hub you signed in to becomes the default.
+- **Everything else.** `remote tools` lists what the connection may call; `remote call <tool> '<json>'` calls any of
+  them (for example `agents_list` or `mbx_reply`). Every command takes `--json`. Exit codes: 1 hub or tool error,
+  2 usage, 3 sign-in needed or failed.
+- The sender shows as `cloud-delegated`: receivers treat it like an unverified sender, so it holds no local authority
+  and a broadcast from it may not wake anyone.
+
 ## Status line
 
 `agentmbx statusline <claude|codex|kimi|opencode|grok|copilot|cursor|gemini>` renders one MBX segment for a CLI status line from the daemon's HUD snapshot — a single small file read, never SQL against the store. The daemon writes one `mbx.status/v1` snapshot per bound session (and per holder pid, only when the resolver proves one) under `~/.local/share/agentmbx/hud`, keeps `hud/.alive` fresh, and adapters print nothing when the daemon is down or nothing resolves. `skill/scripts/claude-statusline.sh` is the bundled Claude adapter — pure sh (awk, date, one cat), so a render never pays a node startup; it honors `MBX_HOME`. `skill/scripts/kimi-statusline.sh` is the bundled Kimi adapter — pure sh and alert-only: one `cat` of the calling session's own `kimi-<sid>.line`, selected by the top-level `session_id` on stdin. Codex note: official Codex builds its status line from built-in items only (openai/codex#17827); the snapshots stay ready.
@@ -334,6 +370,7 @@ published commands; MCP tool names aren't interchangeable with CLI subcommands.
 - **Machines and transport:** `init`, `pair`, `join`, `discover`, `peers`,
   `host rotate`, `daemon`, `relay`, `notify-test`, `login`.
 - **Owner and policy:** `owner`, `policy`, `lead`, `audit`.
+- **Remote (no daemon):** `remote login|logout|whoami|directory|send|inbox|read|ack|watch|tools|call`.
 - **Retention:** `prune`, `retention`; identity backup uses
   `identity export|import <file>`.
 

@@ -224,6 +224,10 @@ Install
   agentmbx version [--check] [--json]           version, install kind (sea|npm|dev); --check asks the release server; --json prints agentmbx.version/v1 (install, daemon, harness setup, other installs; read-only)
   agentmbx update [--check] [--yes]             verify the signed release manifest and replace this binary (npm/dev: prints the command)
 
+Remote (a cloud sandbox or another provider: no daemon, no local store, Node 20+; see: agentmbx remote --help)
+  agentmbx remote login [--hub <url>] [--scopes "…"]   sign in to a hub (default https://api.cleocode.dev/mcp) with the device flow
+  agentmbx remote whoami | directory | send <to> <body> [--subject s] [--thread id] | inbox | read <id> | ack <id>… | watch   [--json]
+
 Agent integration
   agentmbx mcp                                  stdio MCP server (add to Claude/Codex/OpenCode/Kimi/Hermes MCP config)
   agentmbx hook session-start --cli <codex|kimi|claude|opencode|hermes>   bind the running session (reads the hook JSON on stdin)
@@ -476,6 +480,11 @@ async function run(argv) {
     }
     if (cmd === "claude")
         return launchClaude(rest); // every argument belongs to Claude Code: parse nothing here
+    // bin/agentmbx.js runs `remote` before loading this module (so it works on Node 20+); the single executable lands here.
+    if (cmd === "remote") {
+        process.exitCode = await (await import("./remote.js")).remoteMain(rest);
+        return;
+    }
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
             ...(cmd === "owner" ? { agent: { type: "string" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
