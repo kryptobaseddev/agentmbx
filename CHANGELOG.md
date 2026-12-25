@@ -4,6 +4,8 @@
 
 - **SessionStart never invites a claim for a session that already holds its identity (T1043).** Before the unbound guidance, the hook resolves the provider session's identity the way `mbx_whoami` resumes it: the `name:<cli>:<sid>` binding, its lease and the project's lead-seat epoch. A session whose seat is held prints that identity and epoch with "call mbx_whoami, then mbx_catchup". A lookup that throws or exceeds its bound prints "Identity unknown: call mbx_whoami first" instead. Only a confirmed absence keeps the unbound text. The lookup is read-only and spawns nothing.
 
+- **Sealed bodies open and seal about 7x faster in node:crypto (T1057).** Body seal/open now runs X25519, HKDF-SHA256 and ChaCha20-Poly1305 in node:crypto; a small HChaCha20 derives the XChaCha20 subkey, so the wire is byte-identical and mail sealed by either version opens with the other (fixtures captured from the former @noble code, plus the draft-irtf-cfrg-xchacha HChaCha20 and AEAD vectors). On a 1 KiB body sealEnvelope p50 went from 1.12 to 0.16 ms, B.receive(sealed) from 1.32 to 0.49 ms, and the loopback relay hop from 6.62 to 4.26 ms. A runtime whose node:crypto lacks chacha20-poly1305 or X25519 keeps the @noble path. No native addon.
+
 - **Enrolment ids never start with '-', and owner revoke-agent takes any id (T1044).** About 1 in 64 relay enrolment ids began with '-', so `agentmbx owner revoke-agent --relay <url> <id>` failed with "Unknown option". New ids replace a leading '-' with 'A' (same length and alphabet). An existing id that starts with '-' is revoked with `--` before it: `owner revoke-agent --relay <url> -- <id>`, now named in the usage and help text.
 
 ## 0.5.112
