@@ -12,9 +12,8 @@
 //   pull ?after&limit&epoch -> { epoch, head_seq, items: [{ seq, kind, item_id, sender_pubkey, wire_b64 }], last_seq, more };
 //   ack { epoch, through }. An envelope wire is the UTF-8 JSON of a SEALED, host-signed v3 envelope whose id is the item_id.
 import { createPrivateKey, createPublicKey, createHash, randomBytes } from "node:crypto";
-import { x25519 } from "./vendor/noble-curves-ed25519.js";
 import { canonical, fingerprint, keyPairFromPrivate, signData, verifyData } from "./crypto.js";
-import { openBody, sealBody } from "./body-encryption.js";
+import { encPublicKeyOf, openBody, sealBody } from "./body-encryption.js";
 import { checkEncAd, ENC_AD_TTL_MS } from "./enc-ad.js";
 import { checkMetadata, checkShape, envelopeSigningPayload, fitSubject, KINDS, MAX_BODY, MAX_RECIPIENTS, MAX_REFS, NAME_RE, parseMeta, SENDER_VERIFICATIONS, verifyEnvelope, withHostSig, } from "./envelope.js";
 export { checkMetadata, checkShape, KINDS, SENDER_VERIFICATIONS, verifyEnvelope, envelopeSigningPayload };
@@ -67,7 +66,7 @@ export function ed25519KeyPair(k) {
 /** Normalize an X25519 key pair to base64 raw 32-byte keys (public derived from private, checked when given). */
 export function x25519KeyPair(k) {
     const priv = raw32(k.privateKey, "private", "X25519");
-    const publicKey = Buffer.from(x25519.getPublicKey(Buffer.from(priv, "base64"))).toString("base64");
+    const publicKey = encPublicKeyOf(priv);
     if (k.publicKey !== undefined && raw32(k.publicKey, "public", "X25519") !== publicKey)
         throw new Error("the X25519 public key does not match the private key");
     return { publicKey, privateKey: priv };

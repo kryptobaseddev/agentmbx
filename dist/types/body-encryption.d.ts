@@ -13,6 +13,14 @@ export interface EncBody {
 export declare const encBody: (epk: Uint8Array, nonce: Uint8Array, ciphertext: Uint8Array) => EncBody;
 /** Structural validation for `enc` v1; anything else is refused before any decryption is attempted. */
 export declare function checkEnc(x: unknown): string | null;
+/** HChaCha20(key, nonce16): the ChaCha20 block function's 20 rounds without the final addition, words 0-3 and 12-15 out. */
+export declare function hchacha20(key: Uint8Array, nonce16: Uint8Array): Buffer;
+/** XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03): node's chacha20-poly1305 under the HChaCha20 subkey; out = ciphertext || 16-byte tag. */
+export declare function xchachaSeal(key: Uint8Array, nonce24: Uint8Array, plain: Uint8Array, aad?: Uint8Array): Buffer;
+/** Opens xchachaSeal output; throws "invalid tag" on any authentication failure. */
+export declare function xchachaOpen(key: Uint8Array, nonce24: Uint8Array, sealed: Uint8Array, aad?: Uint8Array): Buffer;
+/** X25519 public key (base64) of a raw private key (base64), as x25519.getPublicKey computes it. */
+export declare const encPublicKeyOf: (privateKey: string) => string;
 /** One ephemeral X25519 keypair per sealed envelope: forward secrecy for every body independently. */
 export declare const generateEncKeyPair: () => {
     publicKey: string;
