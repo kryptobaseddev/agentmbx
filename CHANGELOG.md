@@ -1,12 +1,20 @@
 # Changelog
 
+## 0.5.112
+
+- **Linux daemon RPC callers proven without lsof (T1038).** On Linux an MBXRPC1 caller's pid now comes from the kernel: `SO_PEERCRED` names the connecting process, which must hold the socket's peer end now (the peer inode from `NETLINK_SOCK_DIAG`, found among its `/proc/<pid>/fd` links, at most 4096) and must have been born before that check. The birth check and the refusal of reused pids are unchanged. `lsof` is never run for it, so minimal images and CI guests without `lsof` no longer fail every first `identity.claim` with `E_RPC_PEER`. The reader is `/usr/bin/perl`, as on macOS. The end-to-end MBXRPC1 test now runs on Linux with `lsof` unavailable.
+
+- **Heartbeats no longer fail as "session process <pid> birth is unknown" under load (T1037).** A beat's prefetch could judge the process table fresh, then wait on a slow ps evidence read past the table's 2 s window, so `bindSession` on the loop found no table for the session process and refused the beat. The table the call judged fresh now answers its lookups, as the evidence table already did (T1030). A session the table lacks stays unknown, never stored without a birth, and nothing reads ps synchronously on the loop.
+
+- **Resumed sessions keep their mailbox (T1035).** On a Claude or Codex resume, the session-start hook says to call `mbx_whoami` first, then `mbx_catchup` if bound, instead of inviting a claim or register. The directory scan runs only where the list is printed.
+
+- **A reconnecting lead is never taken over (T1036).** A lead whose MCP disconnected but whose native binding is retained reads as unverified (reconnecting) while its heartbeat is under 600 s. It is never proven dead, so no takeover. Together with T1035, a reopened conversation keeps its name and epoch after a reboot.
+
 ## 0.5.111
 
 - **Project mail receipts (T868).** Receipts show whether the designated project lead can be woken. Reads, replies and completion stay associated with the addressed project mailbox.
 
 - **Recover a lost release response (T1034).** A guarded identity release accepts a caller-saved UUID. Exact repeats return the same receipt. A new daemon RPC verb `identity.result` reads the outcome after a restart.
-
-- **Heartbeats no longer fail as "session process <pid> birth is unknown" under load (T1037).** A beat's prefetch could judge the process table fresh, then wait on a slow ps evidence read past the table's 2 s window, so `bindSession` on the loop found no table for the session process and refused the beat. The table the call judged fresh now answers its lookups, as the evidence table already did (T1030). A session the table lacks stays unknown, never stored without a birth, and nothing reads ps synchronously on the loop.
 
 - **Original mailbox claim on restart (T1033).** A project identity list can return one named holder and its original release proof through the CLI, daemon RPC and MCP. Passing both the lease generation and original project seat epoch on release protects against a later seat election and a second claim in the same provider session. Old leases without a proven original claim return a null proof. Ordinary listings keep their existing shape.
 

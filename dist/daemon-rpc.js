@@ -369,8 +369,8 @@ export function startRpcHost(node, peerPid, opts = {}) {
         if (!pid)
             return null;
         const r = (await readProcsFreshAsync([pid], 1000)).get(pid), born = r && r !== "gone" ? recordedStartEpochMs(r.start) : null;
-        if (k && born !== Math.floor(k.bornUs / 1e6) * 1000)
-            return null;
+        if (k && (born === null || Math.floor(born / 1000) !== Math.floor(k.bornUs / 1e6)))
+            return null; // the same birth second
         return r && r !== "gone" && born !== null && born <= began ? { pid, start: r.start } : null;
     };
     /** Wait for `p` within the request's budget: "late" past it. */

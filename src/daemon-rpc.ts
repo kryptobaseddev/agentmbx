@@ -340,7 +340,9 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
    *  perl, or off macOS: lsof answers as before, and refuses an fd several processes hold. The ps read below must show the same
    *  birth second, else the pid was reborn in between: refused. The kernel read runs once, before any I/O on the connection
    *  (the socket stays paused; the fd duplicate briefly makes it blocking, restored before serving), and only the first proof
-   *  uses it: a re-proof asks lsof. Linux keeps lsof for the pid; its birth comes from /proc. */
+   *  uses it: a re-proof asks lsof. T1038: Linux asks its kernel the same way and never runs lsof: SO_PEERCRED (the connecting pid)
+   *  is taken only when sock_diag's peer inode is among that pid's /proc fds now and its /proc birth is before that check began
+   *  (mcp-relay.ts linuxKernelPeer); a re-proof asks the kernel again. */
   type Proof = { pid: number; start: string };
   type Conn = { proof: Promise<Proof | null> | null; wanted: number[]; kernel?: { pid: number; bornUs: number } | null };
   const newConn = (): Conn => ({ proof: null, wanted: [] });
@@ -350,7 +352,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
     const began = Date.now(), pid = k ? k.pid : await peerPid(sock, budget).catch(() => null);
     if (!pid) return null;
     const r = (await readProcsFreshAsync([pid], 1000)).get(pid), born = r && r !== "gone" ? recordedStartEpochMs(r.start) : null;
-    if (k && born !== Math.floor(k.bornUs / 1e6) * 1000) return null;
+    if (k && (born === null || Math.floor(born / 1000) !== Math.floor(k.bornUs / 1e6))) return null; // the same birth second
     return r && r !== "gone" && born !== null && born <= began ? { pid, start: r.start } : null;
   };
   /** Wait for `p` within the request's budget: "late" past it. */
