@@ -246,7 +246,7 @@ test("T858 CLI: a fresh host enrols, reuses and renews a lease, then retains the
   assert.ok(enrolled);
   assert.equal(result.enrolment_id, enrolled.rec.id);
   const renew = (...args: string[]) => cli("agent-lease", "renew", "--as", agent, "--json", ...args);
-  const first = JSON.parse(await renew("--relay", relay, "--enrolment", result.enrolment_id));
+  const first = JSON.parse(await renew("--relay", relay, `--enrolment=${result.enrolment_id}`));
   assert.equal(first.current, true);
   assert.equal(first.project, "vida");
   assert.deepEqual(first.caps, ["wake.request"]);
@@ -285,6 +285,8 @@ test("T1012 CLI: renew --enrolment with a trailing-slash relay URL checks the pi
   const agent = "vida-dev", pub = await cli("agent-key", "init", "--as", agent);
   const owner = generateKeyPair(), pinned = generateKeyPair(), wrong = generateKeyPair();
   const rec = makeEnrolment({ project: "vida", ownerPub: owner.publicKey, agent, host: "box", agentPub: pub, caps: ["wake.request"], days: 30, maxLeaseS: 900 });
+  // A base64url enrolment id may begin with a dash. Exercise it on every run before signing.
+  rec.id = "-123456789abcdef";
   const enr = { rec, sig: signData(owner.privateKey, canonical(rec)) };
   let signer = pinned;
   const server = createServer(async (req, res) => {
@@ -299,7 +301,7 @@ test("T1012 CLI: renew --enrolment with a trailing-slash relay URL checks the pi
   t.after(() => new Promise<void>(ok => { server.closeAllConnections(); server.close(() => ok()); }));
   const relay = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/p/vida";
   assert.match(await cli("relay", "set", relay), /pinned/); // the pin is stored under the URL as typed, with no trailing slash
-  const renew = (url = relay + "/") => cli("agent-lease", "renew", "--as", agent, "--json", "--force", "--relay", url, "--enrolment", rec.id);
+  const renew = (url = relay + "/") => cli("agent-lease", "renew", "--as", agent, "--json", "--force", "--relay", url, `--enrolment=${rec.id}`);
   assert.equal(JSON.parse(await renew()).current, true, "a lease signed by the pinned key renews over the slashed URL");
   signer = wrong;
   await assert.rejects(renew(), /not signed by the pinned relay key/);
