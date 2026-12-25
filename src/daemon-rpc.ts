@@ -15,7 +15,8 @@ import { dirname, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAsset, isSea } from "node:sea";
 import { Worker } from "node:worker_threads";
-import { agentsLines, identityRequest, inboxJson, leadRefusalCode, sendJson, statusHudJson } from "./cli-ops.ts";
+import { agentsLines, identityRequest, identityReceiptJson, inboxJson, leadRefusalCode, sendJson, statusHudJson } from "./cli-ops.ts";
+import { resolveIdentityControlReceipt } from "./identity-control.ts";
 import { withCliIdentity } from "./cli-identity.ts";
 import { sendMessage } from "./core.ts";
 import type { Envelope } from "./envelope.ts";
@@ -29,7 +30,7 @@ import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stage
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
-export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "agents", "search.tasks"] as const;
+export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks"] as const;
 export type RpcVerb = typeof RPC_VERBS[number];
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
@@ -63,7 +64,8 @@ const ARGS: Record<RpcVerb, Record<string, ArgType>> = {
   status: { cli: "string", session: "string" },
   "identity.list": { project: "string", all: "boolean", release_for: "string" },
   "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
-  "identity.release": { cli: "string", session: "string", wait_ms: "int", expected_epoch: "int", expected_generation: "string" },
+  "identity.release": { cli: "string", session: "string", wait_ms: "int", expected_epoch: "int", expected_generation: "string", request_id: "string" },
+  "identity.result": { request_id: "string" },
   agents: {},
   "search.tasks": { ...SELECT, tasks: "list", project: "string" },
 };
@@ -177,11 +179,16 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
           if (project !== undefined && !isAbsolute(project)) usage("--project must be an absolute folder over RPC (the daemon's folder is not the caller's)");
           return listIdentityStatus(node.home, { project: project ? projectOf(project) : undefined, includeRetired: !!a.all, releaseFor: s("release_for") });
         }
+        case "identity.result": {
+          const id = s("request_id") ?? usage("identity.result requires request_id");
+          const receipt = resolveIdentityControlReceipt(node.home, id);
+          return receipt ? identityReceiptJson(receipt).json : { id, status: "missing" };
+        }
         case "identity.claim": case "identity.release": {
           const cli = s("cli") ?? usage("identity commands require --cli and --session"), session = s("session") ?? usage("identity commands require --cli and --session");
           const wait = Math.min(a.wait_ms === undefined ? 5000 : a.wait_ms as number, Math.max(0, left() - 50));
           const r = await identityRequest(node, req.verb === "identity.claim" ? "claim" : "release", cli, session, s("name"), wait,
-            { expectedEpoch: a.expected_epoch as number | undefined, expectedGeneration: s("expected_generation") });
+            { expectedEpoch: a.expected_epoch as number | undefined, expectedGeneration: s("expected_generation"), requestId: s("request_id") });
           if (r.exitCode === 75) throw Object.assign(new Error(`identity request ${r.receipt.id} is still pending; do not resubmit`), { code: "IDENTITY_PENDING", outcome: "unknown", fix: `agentmbx identity result ${r.receipt.id} --json`, details: { receipt_id: r.receipt.id } });
           // T1024: a seat refusal (LEAD_EPOCH_STALE, ...) keeps its own code, as over MCP and in the CLI receipt's error_code.
           if (r.exitCode) throw Object.assign(new Error(r.receipt.error ?? "identity request failed"), { code: leadRefusalCode(r.receipt.error) ?? "IDENTITY_REQUEST_FAILED", outcome: "none", fix: `agentmbx identity result ${r.receipt.id} --json` });

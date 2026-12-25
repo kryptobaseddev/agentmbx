@@ -155,6 +155,10 @@ shows `claimable`.
 Claim, release and `mbx_whoami` also return `seat_epoch`, the project's lead seat epoch. Pass it back as
 `"expected_epoch"` (CLI `--expected-epoch`, daemon RPC `expected_epoch`): if the seat has moved (a re-election), the claim
 or release is refused with `LEAD_EPOCH_STALE` and changes nothing, so a delayed release cannot free a new holder's name.
+When a targeted list advertises `release_request_id: true`, save a new lowercase UUID v4 before sending a guarded
+release. Supply `--request-id <uuid>` (daemon RPC `request_id`). On interruption, look up `identity result <uuid> --json`
+or RPC `identity.result` with that ID. A pending result needs a later read. A missing result permits retry of that
+same guarded request with the same ID. Never reuse it for a different lease.
 For automated shutdown after a restart, use `agentmbx identity list --project <dir> --release-for <name> --json`
 or the project identity list with `release_for` over RPC or MCP. Check the exact name, provider and session.
 Save `release_proof` with the pending operation. Supply its original `seat_epoch` and `generation` as

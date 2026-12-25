@@ -140,7 +140,7 @@ Messages
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
   agentmbx identity migrate-basename --project <dir> [--apply] [--json]   preview legacy unread copies; --apply requires this session's current project-lead write lease
   agentmbx identity claim [name] [--role <role>] [--expected-epoch <n>] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (--role registers a new name; --expected-epoch takes the lead office at n+1)
-  agentmbx identity release [--expected-epoch <n> [--expected-generation <generation>]] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (a seat past epoch n refuses: LEAD_EPOCH_STALE)
+  agentmbx identity release [--expected-epoch <n> [--expected-generation <generation> [--request-id <uuid>]]] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (a seat past epoch n refuses: LEAD_EPOCH_STALE)
   agentmbx diagnostics --mailbox <name> [--cli <provider> --session <id>] [--limit 20] [--json]
                   read-only local diagnostics; connector version stays unknown without runtime evidence
   agentmbx identity takeover <name> --force --cli <provider> --session <id>   replace a holder after owner signature
@@ -497,7 +497,7 @@ async function run(argv) {
             cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
             backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" }, order: { type: "string" }, ladder: { type: "string" },
-            project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "expected-generation": { type: "string" }, "release-for": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
+            project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "expected-generation": { type: "string" }, "request-id": { type: "string" }, "release-for": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
             "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
@@ -659,6 +659,8 @@ async function run(argv) {
     if (cmd === "identity") {
         if (str("release-for") !== undefined && (pos[0] !== "list" || o.project?.length !== 1))
             die("--release-for requires identity list and one --project");
+        if (str("request-id") !== undefined && pos[0] !== "release")
+            die("--request-id requires identity release");
         if (str("expected-generation") !== undefined && pos[0] !== "release")
             die("--expected-generation requires identity release");
         if (pos[0] === "migrate-basename" && pos.length === 1) {
@@ -809,7 +811,7 @@ async function run(argv) {
                     return { payload, sig: (await ownerSignCanonical(node.home, canonical(payload), summary)).sig };
                 };
                 const { receipt } = await identityRequest(node, pos[0], cli, sid, pos[1], wait, { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`), role: str("role"),
-                    expectedGeneration: str("expected-generation"),
+                    expectedGeneration: str("expected-generation"), requestId: str("request-id"),
                     // Number("") is 0: anything but digits is a usage error, never an epoch.
                     ...((e) => e === undefined ? {} : /^\d+$/.test(e) ? { expectedEpoch: Number(e) } : die("--expected-epoch must be a non-negative integer"))(str("expected-epoch")) });
                 return outputReceipt(receipt);
@@ -2797,11 +2799,6 @@ async function hook(node, event, cli) {
             process.stderr.write(`[mbx] session-end release ${receipt.id}: ${receipt.status}; inspect with agentmbx identity result ${receipt.id} --json.\n`);
         return;
     }
-    // Chosen identities (T204): a session either holds the identity it chose, or is told how to resume or register one.
-    // Every line starts with [mbx] so OpenCode's plugin keeps the whole list (it drops a run at the first other line).
-    const unbound = `${formatUnboundStart(node.home, projectOf(cwd) ?? undefined).split("\n").map(line => `[mbx] ${line}`).join("\n")}\n[mbx] When the owner ends this session or hands it off, call mbx_identity release after your final mailbox work.`;
-    const grokUnbound = (cli === "grok" ? grokReleasedInvite(node, sid) : null) ?? unbound;
-    const agyUnbound = `${unbound}\n${AGY_CLI_FALLBACK}`;
     // Lean: the release rule stays as one short clause because /clear and /compact do not re-send the MCP instructions.
     const held = (agent) => `[mbx] You are ${agent}@${node.host}${((r) => r ? ` (role: ${r.role})` : "")(registeredIdentity(node.store, agent))}; call mbx_identity release only when the session ends, not per turn.`;
     // T187: only native session.created establishes an entry. Ordinary shared-serve activity is NOT resume.
@@ -3201,18 +3198,29 @@ async function hook(node, event, cli) {
         // Kimi and Hermes drop SessionStart output, so their first prompt carries the guidance (Hermes: pre_llm_call context).
         // T967: an agy conversation opened before this guidance existed (or whose SessionStart named no conversation) gets it once too.
         const guided = `guided:${cli}:${sid}`, first = (cli === "kimi" || cli === "hermes" || cli === "agy") && !node.store.get(guided);
-        const unboundFor = cli === "grok" ? grokUnbound : cli === "agy" ? agyUnbound : unbound;
+        // T1035: a resume can beat both the MCP startup marker and identity lookup.
+        // Only scan the directory for an actual invitation, never on a bound hook.
+        const guidance = () => {
+            if (event === "session-start" && input.source === "resume" && (cli === "claude" || cli === "codex"))
+                return "[mbx] Resume identity unconfirmed. Call mbx_whoami first. If bound, call mbx_catchup. Only follow claim or registration guidance if mbx_whoami confirms no identity.";
+            const released = cli === "grok" && grokReleasedInvite(node, sid);
+            if (released)
+                return released;
+            // OpenCode drops context at the first line without the [mbx] prefix.
+            const unbound = `${formatUnboundStart(node.home, projectOf(cwd) ?? undefined).split("\n").map(line => `[mbx] ${line}`).join("\n")}\n[mbx] When the owner ends this session or hands it off, call mbx_identity release after your final mailbox work.`;
+            return cli === "agy" ? `${unbound}\n${AGY_CLI_FALLBACK}` : unbound;
+        };
         if (event === "session-start") {
             if (cli !== "hermes") {
                 node.store.set(guided, new Date().toISOString());
-                emit(cli, "SessionStart", [disconnected, unboundFor, link].filter(Boolean).join("\n"));
+                emit(cli, "SessionStart", [disconnected, guidance(), link].filter(Boolean).join("\n"));
             }
         }
         else if (grokUnboundPost)
-            emit(cli, "PostToolUse", link ? `${grokUnbound}\n${link}` : grokUnbound);
+            emit(cli, "PostToolUse", [guidance(), link].filter(Boolean).join("\n"));
         else if (disconnected || link || first) {
             node.store.set(guided, new Date().toISOString());
-            emit(cli, "UserPromptSubmit", [disconnected, first ? unboundFor : null, link].filter(Boolean).join("\n"));
+            emit(cli, "UserPromptSubmit", [disconnected, first ? guidance() : null, link].filter(Boolean).join("\n"));
         }
     }
 }

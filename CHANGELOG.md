@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.111
+
+- **Project mail receipts (T868).** Receipts show whether the designated project lead can be woken. Reads, replies and completion stay associated with the addressed project mailbox.
+
+- **Recover a lost release response (T1034).** A guarded identity release accepts a caller-saved UUID. Exact repeats return the same receipt. A new daemon RPC verb `identity.result` reads the outcome after a restart.
 
 - **Heartbeats no longer fail as "session process <pid> birth is unknown" under load (T1037).** A beat's prefetch could judge the process table fresh, then wait on a slow ps evidence read past the table's 2 s window, so `bindSession` on the loop found no table for the session process and refused the beat. The table the call judged fresh now answers its lookups, as the evidence table already did (T1030). A session the table lacks stays unknown, never stored without a birth, and nothing reads ps synchronously on the loop.
 
