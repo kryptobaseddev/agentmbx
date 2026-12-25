@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **MBXRPC1 lists its methods with their versions (T1068).** A new `rpc.methods` call answers `{agentmbx, rpc: 1, rpc_revision: 2, methods: [{name, version}]}`, so a client such as `cleo mail` can refuse cleanly on an older daemon. Like `version`, it needs no peer proof or lease and reads nothing. An unknown method now answers `E_RPC_METHOD` (was `E_RPC_VERB`), outcome none, with the daemon's agentmbx version and protocol revision in the message. Peer proof and authorization for every other method are unchanged.
+
 - **SessionStart never invites a claim for a session that already holds its identity (T1043).** Before the unbound guidance, the hook resolves the provider session's identity the way `mbx_whoami` resumes it: the `name:<cli>:<sid>` binding, its lease and the project's lead-seat epoch. A session whose seat is held prints that identity and epoch with "call mbx_whoami, then mbx_catchup". A lookup that throws or exceeds its bound prints "Identity unknown: call mbx_whoami first" instead. Only a confirmed absence keeps the unbound text. The lookup is read-only and spawns nothing.
 
 - **Enrolment ids never start with '-', and owner revoke-agent takes any id (T1044).** About 1 in 64 relay enrolment ids began with '-', so `agentmbx owner revoke-agent --relay <url> <id>` failed with "Unknown option". New ids replace a leading '-' with 'A' (same length and alphabet). An existing id that starts with '-' is revoked with `--` before it: `owner revoke-agent --relay <url> -- <id>`, now named in the usage and help text.

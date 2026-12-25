@@ -12,7 +12,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
-import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
+import { version } from "../src/version.ts";
+import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, RPC_VERBS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
 import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
 import { kernelReaderSeams, kernelReaderStats, _stopKernelReader } from "../src/proc-reader.ts";
@@ -57,13 +58,35 @@ test("T966: an answer the worker serialized is the same line, byte for byte, as 
   }
 });
 
+test("T1068: rpc.methods lists the protocol and each method's version with no peer lookup; an unknown method is E_RPC_METHOD naming the daemon version", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-methods-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  let lookups = 0;
+  const host = startRpcHost(node, async () => { lookups++; return null; }, { inline: true });
+  t.after(() => host.stop());
+  const call = async (verb: string) => JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: verb, verb }), {} as Socket), "base64").toString("utf8")) as
+    { id: string; ok: boolean; data?: { agentmbx: string; rpc: number; rpc_revision: number; methods: { name: string; version: number }[] }; error?: { code: string; message: string; outcome: string; fix?: string } };
+  const m = await call("rpc.methods");
+  assert.equal(m.ok, true, JSON.stringify(m.error));
+  assert.equal(m.id, "rpc.methods");
+  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 2]);
+  assert.deepEqual(m.data!.methods.map((x) => x.name), [...RPC_VERBS]);
+  assert.ok(m.data!.methods.every((x) => Number.isSafeInteger(x.version) && x.version >= 1));
+  assert.ok(m.data!.methods.some((x) => x.name === "rpc.methods"));
+  const u = await call("mail.send");
+  assert.deepEqual([u.id, u.ok, u.error!.code, u.error!.outcome], ["mail.send", false, "E_RPC_METHOD", "none"]);
+  assert.ok(u.error!.message.includes(`agentmbx ${version()}`), u.error!.message);
+  assert.match(u.error!.fix ?? "", /rpc\.methods/);
+  assert.equal(lookups, 0, "neither needs the caller's peer proof or a lease");
+});
+
 test("parseRpcLine refuses bad input with outcome none before anything runs", () => {
   const code = (line: string) => { try { parseRpcLine(line); return "parsed"; } catch (e) { return (e as { rpc: { error: { code: string; outcome: string } } }).rpc.error.code; } };
   assert.equal(code("MBXRPC1 !!!"), "E_RPC_MALFORMED");
   assert.equal(code(`MBXRPC1 ${Buffer.from("[1]").toString("base64")}`), "E_RPC_MALFORMED");
   assert.equal(code(`MBXRPC1 ${Buffer.from("{nope").toString("base64")}`), "E_RPC_MALFORMED");
   assert.equal(code(enc({ v: 2, id: 1, verb: "version" })), "E_RPC_VERSION");
-  assert.equal(code(enc({ v: 1, id: 1, verb: "rm -rf" })), "E_RPC_VERB");
+  assert.equal(code(enc({ v: 1, id: 1, verb: "rm -rf" })), "E_RPC_METHOD");
   assert.equal(code(enc({ v: 1, id: 1, verb: "inbox", args: { pid: 1 } })), "E_RPC_ARGS", "the caller pid is never an argument");
   assert.equal(code(enc({ v: 1, id: 1, verb: "send", args: { tasks: "T1" } })), "E_RPC_ARGS");
   assert.equal(code(enc({ v: 1, id: 1, verb: "inbox", args: { limit: "5" } })), "E_RPC_ARGS");
@@ -133,7 +156,9 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   // version
   const v = data(await rpc("version")) as { agentmbx: string; rpc: number[]; verbs: string[] };
   assert.deepEqual(v.rpc, [1]);
-  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 10);
+  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 11);
+  const m = data(await rpc("rpc.methods")) as { agentmbx: string; methods: { name: string }[] };
+  assert.deepEqual([m.agentmbx, m.methods.map((x) => x.name)], [v.agentmbx, v.verbs]);
   assert.match((await cli("--version")).stdout, new RegExp(`agentmbx ${v.agentmbx.replace(/\./g, "\\.")} `));
 
   // send: the RPC and the CLI answer the same shape; a retry with the same key answers the original id, identically both ways.
@@ -191,7 +216,7 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
 
   // Bad input never runs anything.
   for (const [line, want] of [["MBXRPC1 %%%\n", "E_RPC_MALFORMED"], [enc({ v: 9, id: 1, verb: "send", args: sendArgs }), "E_RPC_VERSION"],
-    [enc({ v: 1, id: 1, verb: "send.all", args: sendArgs }), "E_RPC_VERB"], [enc({ v: 1, id: 1, verb: "send", args: { ...sendArgs, pid: 1 } }), "E_RPC_ARGS"],
+    [enc({ v: 1, id: 1, verb: "send.all", args: sendArgs }), "E_RPC_METHOD"], [enc({ v: 1, id: 1, verb: "send", args: { ...sendArgs, pid: 1 } }), "E_RPC_ARGS"],
     [`MBXRPC1 ${"A".repeat((1 << 20) + 8)}\n`, "E_RPC_TOO_LARGE"]] as const) {
     const r = JSON.parse(Buffer.from((await ask({ rpc: line })).out as string, "base64").toString("utf8")) as Res;
     assert.equal(r.ok, false);
