@@ -193,6 +193,74 @@ const cleoParseIdentity = (stdout: string) => {
   return { name: s("name") || null, state: s("state") || "unknown", role: s("role") || null, unread: typeof root?.unread === "number" ? root.unread : 0 };
 };
 
+
+// These calls cross an actual CLI process boundary. Only the opaque generation
+// and the original epoch are needed by a fresh caller, never the lease token.
+test("T1033: the issuing lease keeps its original epoch across a seat change, repeated claim and fresh CLI", async t => {
+  const f = fixture(t, "claude"), c = await f.connect(), name = "seat-proof";
+  assert.equal(out(await f.call(c, "mbx_identity", { action: "register", name, role: "lead" })).seat_epoch, 0);
+  const { token, session_id: session } = f.node.store.db.prepare("SELECT token,session_id FROM identity_leases WHERE name=?").get(name) as { token: string; session_id: string };
+  const cli = (...args: string[]) => new Promise<{ code: number; json: Record<string, unknown>; stderr: string }>(resolve =>
+    execFile(process.execPath, [bin, "identity", ...args, "--json"], { cwd: f.project, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } },
+      (e, stdout, stderr) => { let json = {}; try { json = JSON.parse(stdout); } catch { /* refusal */ } resolve({ code: e ? Number(e.code) : 0, json, stderr }); }));
+  const rpc = (verb: "identity.list" | "identity.release", args: Record<string, unknown>) =>
+    runRpcVerb(f.node, { v: 1, id: verb, verb, args, deadline_ms: 8000 }, process.pid, Date.now() + 8000, { start: inspectLeaseProcess(process.pid).start!, wanted: [] });
+  const read = () => cli("list", "--project", f.project, "--release-for", name);
+  assert.notEqual((await cli("release", "--cli", "claude", "--session", session, "--release-for", name)).code, 0);
+  assert.notEqual((await cli("list", "--release-for", name, "--project", f.project, "--project", f.project)).code, 0);
+  const first = (await read()).json;
+  const proof = first.release_proof as { generation: string; seat_epoch: number };
+  const full = (await cli("list", "--project", f.project)).json;
+  assert.deepEqual(first.identities, (full.identities as {name:string}[]).filter(r => r.name === name));
+  assert.equal(proof?.seat_epoch, 0);
+  assert.match(proof.generation, /^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(await read()).includes(token), false);
+  assert.equal("release_proof" in full, false);
+  const wrong = join(f.project, "other");
+  mkdirSync(wrong);
+  assert.equal((await cli("list", "--project", wrong, "--release-for", name)).json.release_proof, null);
+  assert.notEqual((await cli("list", "--release-for", name)).code, 0);
+  const key = resolveProject(f.project).key;
+  localLeadSeat(f.node.store).compareAndSwap(key, 0, { kind: "owner", ref: ulid() });
+  assert.equal(out(await f.call(c, "mbx_identity", { action: "claim", name })).seat_epoch, 1);
+  assert.deepEqual((await read()).json.release_proof, proof);
+  const listed = await rpc("identity.list", { project: f.project, release_for: name });
+  assert.deepEqual(listed.ok && (listed.data as Record<string, unknown>).release_proof, proof);
+  assert.deepEqual(out(await f.call(c, "mbx_identity", { action: "list", release_for: name })).release_proof, proof);
+  const release = (epoch: string, gen: string) => cli("release", "--cli", "claude", "--session", session, "--expected-epoch", epoch, "--expected-generation", gen);
+  assert.equal((await release("0", proof.generation)).json.error_code, "LEAD_EPOCH_STALE");
+  assert.notEqual((await release("1", proof.generation)).code, 0, "a live head cannot replace the issuing epoch");
+  assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
+  // A deliberate manual release and a new lease in the SAME provider session.
+  assert.equal(out(await f.call(c, "mbx_identity", { action: "release" })).released, true);
+  assert.equal((await read()).json.release_proof, null);
+  assert.equal(out(await f.call(c, "mbx_identity", { action: "claim", name })).seat_epoch, 1);
+  const fresh = (await read()).json.release_proof as typeof proof;
+  assert.notEqual(fresh.generation, proof.generation);
+  assert.equal(fresh.seat_epoch, 1);
+  assert.notEqual((await release("1", proof.generation)).code, 0);
+  const args = { cli: "claude", session, expected_epoch: 1 };
+  assert.equal((await rpc("identity.release", { ...args, expected_generation: proof.generation })).ok, false);
+  assert.equal((await f.call(c, "mbx_identity", { action: "release", expected_epoch: 1, expected_generation: proof.generation })).isError, true);
+  assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
+  const done = await rpc("identity.release", { ...args, expected_generation: fresh.generation });
+  assert.equal(done.ok && (done.data as {result: {released: boolean}}).result.released, true);
+  assert.equal(out(await f.call(c, "mbx_whoami")).agent, null);
+});
+
+test("T1033: missing original proof stays missing and never backfills from the current head", async t => {
+  const f = fixture(t, "codex"), c = await f.connect(), name = "seat-legacy";
+  await f.call(c, "mbx_identity", { action: "register", name, role: "lead" });
+  const lookup = async () => out(await f.call(c, "mbx_identity", { action: "list", release_for: name })).release_proof;
+  const original = await lookup() as { generation: string; seat_epoch:number };
+  assert.equal(original?.seat_epoch, 0);
+  f.node.store.db.prepare("DELETE FROM kv WHERE k=?").run("identity-claim:" + name);
+  await f.call(c, "mbx_identity", { action: "claim", name });
+  assert.equal(await lookup(), null);
+  assert.equal((await f.call(c, "mbx_identity", { action: "release", expected_epoch: 0, expected_generation: original.generation })).isError, true);
+  assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
+});
+
 test("T1024: CLI and RPC identity receipts carry what CLEO's parseIdentity reads, with seat_epoch, expected_epoch and succeeded_to", () => {
   const base = { v: 1, id: "00000000-0000-4000-8000-000000000000", target: {} as IdentityControlReceipt["target"], requester_pid: 1, requester_start: "x",
     created_at: 0, expires_at: 1, completed_at: 1, status: "completed" as const };

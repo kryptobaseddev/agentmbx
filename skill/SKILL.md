@@ -155,7 +155,13 @@ shows `claimable`.
 Claim, release and `mbx_whoami` also return `seat_epoch`, the project's lead seat epoch. Pass it back as
 `"expected_epoch"` (CLI `--expected-epoch`, daemon RPC `expected_epoch`): if the seat has moved (a re-election), the claim
 or release is refused with `LEAD_EPOCH_STALE` and changes nothing, so a delayed release cannot free a new holder's name.
-The fence covers the lead seat and fenced claims and releases only; it does not refuse a stale holder's `mbx_send`.
+For automated shutdown after a restart, use `agentmbx identity list --project <dir> --release-for <name> --json`
+or the project identity list with `release_for` over RPC or MCP. Check the exact name, provider and session.
+Save `release_proof` with the pending operation. Supply its original `seat_epoch` and `generation` as
+`expected_epoch` and `expected_generation` on release (CLI `--expected-epoch` and `--expected-generation`).
+A missing or null proof, changed generation or stale epoch means stop. Never substitute the current head,
+reclaim to obtain a different proof, or drop either guard on retry. Resolve pending requests by receipt ID.
+These checks cover the lead seat and fenced identity changes. Sending mail remains independent.
 Under a signed balanced or yolo mode a claim with `expected_epoch` also takes the lead office at epoch+1: a vacant seat, or
 a stale holder proven gone (its MCP process is gone with a heartbeat 600 s old, or it released, and no live session of its
 harness remains). Strict mode leaves both to the owner. The result's `succeeded_to` says whether the claim took the office;

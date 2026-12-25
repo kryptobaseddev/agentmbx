@@ -158,6 +158,10 @@ export declare function identityList(home?: string, opts?: {
     observed_at: string;
     advisory: boolean;
     project?: string | undefined;
+    release_proof?: {
+        generation: string;
+        seat_epoch: number;
+    } | null | undefined;
     identities: import("./identity-status.ts").IdentityStatus[];
 };
 /** Ask the session's MCP holder to claim (name) or release its identity and wait up to waitMs (0-10000) for the receipt. */
@@ -266,6 +270,10 @@ export declare class Mailbox {
         observed_at: string;
         advisory: boolean;
         project?: string | undefined;
+        release_proof?: {
+            generation: string;
+            seat_epoch: number;
+        } | null | undefined;
         identities: import("./identity-status.ts").IdentityStatus[];
     };
     claim(name?: string, waitMs?: number): Promise<IdentityControlReceipt>;
