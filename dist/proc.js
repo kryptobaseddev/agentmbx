@@ -291,8 +291,8 @@ function keepPsEvidence(at, out) {
         return null; // a table with no rows (not even ps itself) is not evidence that anything died
     return psEvidence = { at, table };
 }
-/** The evidence table while it is still fresh, else null. Never reads ps. */
-export const warmPsEvidenceTable = () => psEvidence && performance.now() - psEvidence.at <= PS_EVIDENCE_MAX_AGE_MS ? psEvidence : null;
+/** The evidence table while it is still fresh (on the MCP loop, also the one this call's prefetch relied on), else null. Never reads ps. */
+export const warmPsEvidenceTable = () => psEvidence && (performance.now() - psEvidence.at <= PS_EVIDENCE_MAX_AGE_MS || (onProcLoop() && psEvidence.at >= loopSeams.sinceMono)) ? psEvidence : null;
 export const _resetPsEvidenceCache = () => { psEvidence = null; };
 /** A prefetch re-reads a table this close to the end of its cache window, so it cannot expire while the handler runs. */
 const LOOP_REFRESH_MARGIN_MS = 500;
@@ -305,7 +305,9 @@ let tableRead = null, evidenceRead = null;
  * that pid's lease evidence is already cached. A pid that is gone, or that this process answers from memory, needs no read, so a
  * steady call spawns nothing (T591 AC3). Otherwise a table near the end of its cache window is read again, and the evidence table
  * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
- * the call's start, from which reads answer on the loop. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
+ * the call's start, from which reads answer on the loop; T1030: its `mono` is no later than the start of the evidence read the call
+ * awaited (its own or a shared one) or of the table it judged fresh, so that table answers on the loop however slow the read was.
+ * A process born since is absent from it and so stays unknown (probed alive, no start), never dead. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
 export async function prefetchProcEvidence(pids = () => [], settled = () => false, opts = {}) {
@@ -321,16 +323,18 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
             keepProcTable(Date.now(), parseProcTable(out));
         })().finally(() => { tableRead = null; }));
     }
-    const open = live.filter((pid) => !settled(pid)), table = psEvidence?.table;
-    if (fresh || (open.length && (!table || performance.now() - psEvidence.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
-        reads.push(evidenceRead ??= (async () => {
+    const open = live.filter((pid) => !settled(pid)), kept = psEvidence, table = kept?.table;
+    let evidenceAt = null;
+    if (fresh || (open.length && (!table || performance.now() - kept.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
+        reads.push(evidenceAt = evidenceRead ??= (async () => {
             const at = performance.now();
             processEvidenceSpawns.count += 1;
             const out = await procSeams.psAsync(PS_EVIDENCE_ARGS, { env: PS_UTC_ENV(), timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
-            if (out !== null)
-                keepPsEvidence(at, out);
+            return out !== null && keepPsEvidence(at, out) ? at : null;
         })().finally(() => { evidenceRead = null; }));
     }
+    else if (open.length)
+        evidenceAt = kept.at; // judged fresh: it answers even if the handler runs past its window
     if (opts.argv) {
         argv0 = null; // an earlier call's read never answers for this one
         reads.push((async () => {
@@ -348,6 +352,9 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
         })());
     }
     await Promise.all(reads);
+    const at = await evidenceAt;
+    if (at !== null)
+        since.mono = Math.min(since.mono, at);
     return since;
 }
 let argv0 = null;
