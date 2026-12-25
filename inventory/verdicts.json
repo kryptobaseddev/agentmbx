@@ -1383,6 +1383,14 @@
     "daemon-rpc.test.ts"
    ]
   },
+  "daemon-rpc:rpc.methods": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Lists the protocol and each method's version so a client refuses cleanly on an older daemon.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
   "daemon-rpc:search.tasks": {
    "verdict": "keep",
    "review": "source-reviewed",

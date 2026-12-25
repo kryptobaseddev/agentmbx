@@ -217,7 +217,7 @@ test("T994: backlog is private to MCP and the worker rejects a stale lease", asy
   const held = bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "holder", pid: process.pid, cwd: a });
   const args = { agent: "reader", token: held.token, project: a };
   const line = Buffer.from(JSON.stringify({ v: 1, id: 1, verb: "mcp.backlog", args })).toString("base64");
-  assert.throws(() => parseRpcLine("MBXRPC1 " + line), /unknown verb/);
+  assert.throws(() => parseRpcLine("MBXRPC1 " + line), /unknown method/);
   const host = startRpcHost(n, async () => null);
   t.after(() => host.stop());
   send(["reader"], a);

@@ -46,7 +46,7 @@ test("T1032: the public RPC verbs have individual verdicts and reviewed test lin
   const rows: { kind: string; name: string; module: string; tests: string[]; coverage: string }[] = run(script, "--json").surfaces;
   const rpc = rows.filter(row => row.kind === "daemon-rpc");
   assert.deepEqual(rpc.map(row => row.name).sort(), [
-    "agents", "identity.claim", "identity.list", "identity.release", "identity.result", "inbox", "search.tasks", "send", "status", "version",
+    "agents", "identity.claim", "identity.list", "identity.release", "identity.result", "inbox", "rpc.methods", "search.tasks", "send", "status", "version",
   ]);
   for (const row of rpc) {
     assert.equal(row.module, "src/daemon-rpc.ts");
@@ -55,7 +55,7 @@ test("T1032: the public RPC verbs have individual verdicts and reviewed test lin
   for (const row of rows) assert.equal(row.coverage, row.tests.length ? "historical-test-only" : "untested", row.name);
   const report = spawnSync(process.execPath, [script], { encoding: "utf8" });
   assert.equal(report.status, 0, report.stderr);
-  assert.match(report.stdout, /\| daemon-rpc \| 10 \| 10 \| 0 \|/);
+  assert.match(report.stdout, /\| daemon-rpc \| 11 \| 11 \| 0 \|/);
   assert.match(report.stdout, /historical-test-only/);
   assert.doesNotMatch(report.stdout, /runtime-tested/);
 });

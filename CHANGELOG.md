@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **MBXRPC1 lists its methods with their versions (T1068).** A new `rpc.methods` call answers `{agentmbx, rpc: 1, rpc_revision: 2, methods: [{name, version}]}`, so a client such as `cleo mail` can refuse cleanly on an older daemon. Like `version`, it needs no peer proof or lease and reads nothing. An unknown method now answers `E_RPC_METHOD` (was `E_RPC_VERB`), outcome none, with the daemon's agentmbx version and protocol revision in the message. Peer proof and authorization for every other method are unchanged.
+
 - **SessionStart never invites a claim for a session that already holds its identity (T1043).** Before the unbound guidance, the hook resolves the provider session's identity the way `mbx_whoami` resumes it: the `name:<cli>:<sid>` binding, its lease and the project's lead-seat epoch. A session whose seat is held prints that identity and epoch with "call mbx_whoami, then mbx_catchup". A lookup that throws or exceeds its bound prints "Identity unknown: call mbx_whoami first" instead. Only a confirmed absence keeps the unbound text. The lookup is read-only and spawns nothing.
 
 - **Sealed bodies open and seal about 7x faster in node:crypto (T1057).** Body seal/open now runs X25519, HKDF-SHA256 and ChaCha20-Poly1305 in node:crypto; a small HChaCha20 derives the XChaCha20 subkey, so the wire is byte-identical and mail sealed by either version opens with the other (fixtures captured from the former @noble code, plus the draft-irtf-cfrg-xchacha HChaCha20 and AEAD vectors). On a 1 KiB body sealEnvelope p50 went from 1.12 to 0.16 ms, B.receive(sealed) from 1.32 to 0.49 ms, and the loopback relay hop from 6.62 to 4.26 ms. A runtime whose node:crypto lacks chacha20-poly1305 or X25519 keeps the @noble path. No native addon.
