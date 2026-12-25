@@ -30,8 +30,14 @@ import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stage
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
-export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks"] as const;
+export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods"] as const;
 export type RpcVerb = typeof RPC_VERBS[number];
+/** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
+ *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly. */
+export const RPC_PROTOCOL = 1, RPC_REVISION = 2;
+export const RPC_METHOD_VERSIONS: Record<RpcVerb, number> = {
+  version: 1, send: 1, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1,
+};
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
 /** Every answer leaves the daemon RPC_ANSWER_MARGIN_MS before the caller's deadline, so a client timing out at deadline_ms has it.
@@ -59,6 +65,7 @@ const SELECT = { as: "string", cli: "string", session: "string" } as const;
 /** Each verb's flags by snake_case name. Anything else is refused before anything runs. */
 const ARGS: Record<RpcVerb, Record<string, ArgType>> = {
   version: {},
+  "rpc.methods": {},
   send: { ...SELECT, to: "list", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
   inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
   status: { cli: "string", session: "string" },
@@ -104,7 +111,10 @@ export function parseRpcLine(line: string): RpcRequest {
   if (!(id === null || (typeof id === "string" && id.length <= 128) || (typeof id === "number" && Number.isFinite(id)))) throw bad("E_RPC_MALFORMED", "id must be a string of at most 128 characters, a number or null");
   const rid = id as RpcId;
   if (r.v !== 1) throw bad("E_RPC_VERSION", `unsupported request version ${JSON.stringify(r.v)}; this daemon speaks rpc [1]`, rid);
-  if (typeof r.verb !== "string" || !(RPC_VERBS as readonly string[]).includes(r.verb)) throw bad("E_RPC_VERB", `unknown verb ${JSON.stringify(r.verb)}; verbs: ${RPC_VERBS.join(", ")}`, rid);
+  if (typeof r.verb !== "string" || !(RPC_VERBS as readonly string[]).includes(r.verb)) {
+    const msg = `unknown method ${JSON.stringify(r.verb)}; this daemon is agentmbx ${version()} (rpc ${RPC_PROTOCOL} revision ${RPC_REVISION}) and serves: ${RPC_VERBS.join(", ")}`;
+    throw Object.assign(new Error(msg), { rpc: failure(rid, "E_RPC_METHOD", msg, "none", "upgrade agentmbx, or call rpc.methods for what this daemon serves") });
+  }
   const verb = r.verb as RpcVerb, args = r.args === undefined ? {} : r.args;
   if (!args || typeof args !== "object" || Array.isArray(args)) throw bad("E_RPC_ARGS", "args must be a JSON object", rid);
   for (const [k, v] of Object.entries(args)) {
@@ -166,6 +176,7 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
     const data = await withCaller({ pid, invoker: pid, env: {} }, async (): Promise<unknown> => {
       switch (req.verb) {
         case "version": return versionData();
+        case "rpc.methods": return methodsData();
         case "send": return sendJson(sendMessage(node, { to: list(a.to) ?? "", subject: s("subject"), body: s("body") ?? "", kind: s("kind") as Envelope["kind"] | undefined,
           replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), as: s("as"), cli: s("cli"), session: s("session"),
           // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
@@ -211,8 +222,10 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
   }
 }
 
-/** rpc_revision (T935, additive): 1 = a connection carries many requests. Version 1 requests and answers are unchanged. */
-const versionData = () => ({ agentmbx: version(), rpc: [1], rpc_revision: 1, verbs: [...RPC_VERBS] });
+/** rpc_revision (additive, see RPC_REVISION). Version 1 requests and answers are unchanged. */
+const versionData = () => ({ agentmbx: version(), rpc: [RPC_PROTOCOL], rpc_revision: RPC_REVISION, verbs: [...RPC_VERBS] });
+/** T1068: the method list. Static, like version: no caller, lease or store read. */
+const methodsData = () => ({ agentmbx: version(), rpc: RPC_PROTOCOL, rpc_revision: RPC_REVISION, methods: RPC_VERBS.map((name) => ({ name, version: RPC_METHOD_VERSIONS[name] })) });
 
 /** code, message, outcome, fix for a failed verb. A refusal or a busy store wrote nothing; any other failure of a write is unknown,
  *  unless the send's idempotency key shows the message committed. */
@@ -380,6 +393,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       stagesStart();
       try { req = parseRpcLine(line); stage("daemon: parse"); } catch (e) { return answer((e as { rpc?: RpcResponse }).rpc ?? failure(null, "E_RPC_MALFORMED", String(e))); }
       if (req.verb === "version") return answer({ v: 1, id: req.id, ok: true, data: versionData() });
+      if (req.verb === "rpc.methods") return answer({ v: 1, id: req.id, ok: true, data: methodsData() });
       const deadlineAt = at + req.deadline_ms;
       let pid = 0, peer: PeerBinding | undefined;
       if (CALLER_VERBS.has(req.verb)) {
