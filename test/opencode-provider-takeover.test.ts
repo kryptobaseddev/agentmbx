@@ -1,4 +1,5 @@
 // T481: one OpenCode session id, two serve processes. Force takeover recovers the other serve and still refuses the same one.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";

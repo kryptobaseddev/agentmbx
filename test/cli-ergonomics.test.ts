@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { wakeMutedUntil } from "../src/wake.ts";
 
 async function fixture(t: { after: (fn: () => void | Promise<void>) => void }, leased = true) {
   const home = mkdtempSync(join(tmpdir(), "mbx-cli-"));
@@ -15,12 +16,72 @@ async function fixture(t: { after: (fn: () => void | Promise<void>) => void }, l
   t.after(async () => { if (leased) await client.close(); n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   if (leased) await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"],
     env: { ...process.env, MBX_HOME: home, MBX_AGENT: "reader", MBX_CLI: "claude", AGENTMBX_DEV: "1" } as Record<string, string> }));
+  // connect() returns at initialize; the server claims its lease afterwards (runMcp -> configureMcp after `initialized`). A tool
+  // call waits for that, so the CLI below never races the claim ("no current identity lease belongs to this caller", T957 CI).
+  if (leased) await client.callTool({ name: "mbx_whoami", arguments: {} });
   const cli = (...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], {
     encoding: "utf8", input: "", env: { ...process.env, MBX_HOME: home, MBX_AGENT: "", MBX_DEBUG: "", AGENTMBX_DEV: "1" }, timeout: 20_000,
   });
   const send = (subject: string, from = "sender", thread?: string) => n.send({ from, to: ["reader"], subject, body: "body", thread, needs_reply: true, refs: ["src/cli.ts"] }).envelope;
   return { n, cli, send };
 }
+
+test("T863 agents reports an unbound mailbox as offline with a reason", async (t) => {
+  const { n, cli } = await fixture(t, false);
+  n.registerAgent("reader", { role: "reviewer", cli: "codex" });
+  const result = cli("agents");
+  assert.equal(result.status, 0, result.stderr);
+  const fields = result.stdout.trim().split("\t");
+  assert.deepEqual(fields.slice(0, 4), ["reader@test-host", "offline", "reviewer", "codex"]);
+  assert.ok(fields[6]?.trim(), "give the caller a reason to check before restarting");
+});
+
+test("T863 audit distinguishes owner events from wake events, with structured details", async (t) => {
+  const { n, cli } = await fixture(t, false);
+  n.store.db.prepare("INSERT INTO audit (at,event) VALUES (?,?)").run(new Date(Date.now() - 7_200_000).toISOString(), "owner.old");
+  n.store.audit("owner.grant", { agent: "reader" });
+  n.store.audit("wake.muted", { agent: "unrelated" });
+  const result = cli("audit", "--since", "1h", "--json");
+  assert.equal(result.status, 0, result.stderr);
+  const rows = JSON.parse(result.stdout);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].event, "owner.grant");
+  assert.deepEqual(rows[0].detail, { agent: "reader" });
+});
+
+test("T863 wake mute and unmute preserve the same unread delivery", async (t) => {
+  const { n, cli, send } = await fixture(t, false);
+  n.registerAgent("reader");
+  const before = Date.now();
+  const muted = cli("wake", "mute", "reader", "--minutes", "15");
+  assert.equal(muted.status, 0, muted.stderr);
+  const until = wakeMutedUntil(n, "reader");
+  assert.ok(until && muted.stdout.includes(until));
+  assert.ok(Date.parse(until) >= before + 900_000 && Date.parse(until) <= Date.now() + 900_000);
+  const message = send("keep unread");
+  assert.deepEqual(n.inbox("reader").map(m => m.id), [message.id]);
+  const resumed = cli("wake", "unmute", "reader");
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(wakeMutedUntil(n, "reader"), null);
+  assert.deepEqual(n.inbox("reader").map(m => m.id), [message.id]);
+});
+
+test("T863 notify-test targets the selected mailbox through the desktop adapter", { skip: process.platform === "win32" }, async (t) => {
+  const { n } = await fixture(t, false);
+  const notifier = join(n.home, "notify-send");
+  writeFileSync(notifier, '#!/bin/sh\nprintf "%s\\n" "$@" > "$MBX_HOME/notice"\n', { mode: 0o700 });
+  const notify = (disabled: string) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "notify-test", "--as", "reader"], {
+    encoding: "utf8", timeout: 20_000,
+    env: { PATH: n.home, HOME: n.home, MBX_HOME: n.home, MBX_NOTIFIER: notifier, MBX_NO_DESKTOP: disabled, AGENTMBX_DEV: "1" },
+  });
+  const disabled = notify("1");
+  assert.notEqual(disabled.status, 0);
+  assert.match(disabled.stderr, /desktop: disabled/);
+  const result = notify("");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /sent via desktop/);
+  assert.match(readFileSync(join(n.home, "notice"), "utf8"), /Test notification for reader\./);
+});
 
 test("CLI usage errors are one line, with help hints and exit 2", async (t) => {
   const { cli } = await fixture(t);
@@ -43,6 +104,17 @@ test("CLI command help retains send options and respects option terminators", as
   const literal = cli("read", "--as", "reader", "--", "--help");
   assert.equal(literal.status, 3);
   assert.match(literal.stderr, /no message --help/);
+});
+
+test("T959 after the fixture's tool-call wait, the first CLI call right after connect always holds the lease", async (t) => {
+  // Without the wait the first call races the server's claim and may exit 1 "no current identity lease belongs to this caller"
+  // (CI shard 2/4 on 037edea); that refusal depends on scheduling and is not reproducible on demand, so only the wait is pinned.
+  for (let i = 0; i < 3; i++) {
+    const { cli } = await fixture(t);
+    const first = cli("inbox", "--as", "reader", "--json");
+    assert.equal(first.status, 0, `round ${i}: ${first.stderr}`);
+    assert.doesNotMatch(first.stderr, /no current identity lease/);
+  }
 });
 
 test("CLI read and ack preserve missing and ambiguous exit codes", async (t) => {

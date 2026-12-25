@@ -16,6 +16,11 @@ declare const recordSchema: z.ZodObject<{
 }, z.core.$strict>;
 export type McpLifecycleRecord = z.infer<typeof recordSchema>;
 type Client = NonNullable<McpLifecycleRecord["client"]>;
+type Generation = Client & {
+    seq?: number;
+};
+export declare const GENERATION_SEQ_ENV = "MBX_MCP_GENERATION";
+export declare const generationSeq: () => number;
 type ConnectionClaim = {
     state: "held";
     release(): void;
@@ -40,8 +45,14 @@ export declare const _resetConnectionConfirmationsForTests: () => void;
  * claims its own address-qualified key, and unreadable addresses keep serving (unknown) rather than exit.
  */
 export declare function claimMcpConnection(home: string): ConnectionClaim;
-/** The original proxy follows the newest generation, including its birth rather than PID alone. */
-export declare function recordMcpGeneration(home: string, originalPid: number, next: Client): void;
+/** The original proxy follows the newest generation, including its birth rather than PID alone. T1014: a write carrying `seq` is a
+ *  compare-and-set on the sequence: it lands only over no numbered record, a lower number, or the same generation's own record (its
+ *  birth), so a late spawn event at any depth never replaces a newer generation's record. The `.v2` number counts only while it names
+ *  the generation the plain record names: a plain record written later by an older build never stays blocked by a stale number. */
+export declare function recordMcpGeneration(home: string, originalPid: number, next: Generation): void;
+/** T1014: the original clears its own generation records before its first spawn, so one a killed proxy left under a reused pid never
+ *  blocks (or is followed in place of) this session's first generation. */
+export declare function clearMcpGenerations(home: string, originalPid: number): void;
 /** No process inspection or filesystem work until the first poll; initialize stays independent of mailbox readiness. */
 export declare function startMcpLifecycle(home: string): {
     home: string;
@@ -82,6 +93,17 @@ export declare function mbxProcessInventory(home: string, inspect?: typeof inspe
 export declare function mcpOrphanCensus(home: string, inspect?: typeof inspectLeaseProcesses): McpOrphanCensus;
 export declare function mcpOrphanCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
     id: "mcp-orphans";
+    level: "ok" | "warn";
+    label: string;
+    fix?: string;
+};
+/** T836: where the daemon keeps one socket per relayed session (`<pid>.sock`); a file means that session is live. */
+export declare const relaySessionDir: (home: string) => string;
+/** T937: the relay shim's wake socket (`<pid>.w.sock`): the daemon sends it a count and the shim posts the notice to Claude. */
+export declare const relayWakePath: (home: string, pid: number) => string;
+/** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
+export declare function mcpRelayCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
+    id: "mcp-relay";
     level: "ok" | "warn";
     label: string;
     fix?: string;

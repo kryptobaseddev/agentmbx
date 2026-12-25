@@ -30,7 +30,7 @@ interface OutRow { seq: number; msg_id: string; agent: string; host: string; sta
 
 /** The did line the recipient recorded when it acked (audit peer_action), if any. */
 function didFor(node: MbxNode, msg: string, agent: string): string | undefined {
-  const r = node.store.db.prepare(`SELECT json_extract(detail,'$.did') d FROM audit WHERE event='peer_action'
+  const r = node.store.db.prepare(`SELECT json_extract(detail,'$.did') d FROM audit WHERE event='peer_action' AND json_valid(detail)
     AND json_extract(detail,'$.msg')=? AND json_extract(detail,'$.recipient')=? ORDER BY at DESC LIMIT 1`).get(msg, agent) as { d: string | null } | undefined;
   return r?.d ? r.d.slice(0, DID_MAX) : undefined;
 }

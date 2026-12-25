@@ -108,7 +108,7 @@ export function replayQuery(store, mailbox, options, visible, projectHost, proje
                 frame.position = seq;
                 continue;
             }
-            const item = project(message);
+            const { envelope: _envelope, ...item } = project(message);
             messages.push(item);
             if (budgetBytes() > maxBytes) {
                 messages.pop();

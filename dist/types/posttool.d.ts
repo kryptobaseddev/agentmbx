@@ -7,7 +7,8 @@ export declare function bumpPostToolMarker(home: string, cli: string, sessionId:
 /** The CLIs whose post-tool hook has a marker fast path: Claude's sh wrapper (T342) and the OpenCode plugin (T341). */
 export declare const POSTTOOL_FAST_CLIS: readonly string[];
 /** Bump markers for every fast-path session bound to `agent` (a delivery can arrive while the agent
- *  holds several sessions; each session's hook must notice). */
+ *  holds several sessions; each session's hook must notice). T949: every delivery path calls this, so it also signals the
+ *  MCP servers that push wakes for `agent` once the delivering transaction commits (wake-bump.ts). */
 export declare function bumpPostToolMarkersForAgent(db: DatabaseSync, home: string, agent: string): void;
 /** The marker value the full hook path last processed; the wrapper compares this against the marker. */
 export declare function readPostToolMarker(home: string, cli: string, sessionId: string): string | null;

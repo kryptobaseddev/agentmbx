@@ -1,4 +1,5 @@
 import { type ProcessEvidence } from "./identity-leases.ts";
+import { type LivenessState } from "./liveness.ts";
 import { type MbxNode, type RouteTarget } from "./node.ts";
 import { type MessageRow, type Store } from "./store.ts";
 export type RecipientState = "live-wake" | "live-next-prompt" | "offline" | "queued-no-holder" | "forwarded" | "remote";
@@ -21,6 +22,9 @@ export interface MailboxLiveness {
     /** A proven wake path exists for that binding (T688 shared service, or a registered T659 poller). */
     wakeable?: boolean;
 }
+/** Delivery liveness for a bounded set of member mailboxes (never project slots).
+ * Keep the receipt polling deadline even when the process and lease are still live. */
+export declare function memberMailboxStates(node: MbxNode, names: readonly string[], now: number): Map<string, LivenessState>;
 /** Is a session holding `name` right now — or still there with its lease released? One answer from liveness.ts
  *  (T699), so a receipt cannot call a wakeable session "offline" while the agent list calls it "live". */
 export declare function mailboxLiveness(node: MbxNode, name: string, now?: number, o?: {
@@ -56,11 +60,14 @@ export interface DeliveryReceipt {
 export declare function deliveryReceipts(node: MbxNode, m: MessageRow, now?: number): DeliveryReceipt[];
 /** One line per recipient, for thread views. */
 export declare const receiptLine: (r: DeliveryReceipt) => string;
+export declare const OWN_DELIVERY_LIMIT = 100;
 export declare const DELIVERY_GUIDANCE: string[];
 export interface OwnDeliveryItem {
     id: string;
     peer: string;
     state: "accepted" | "queued" | "delivered" | "notified" | "read" | "acked";
+    /** Receipt evidence only. Never copy arbitrary recipient notes into the summary. */
+    wake?: "untaken";
     failure: {
         code: string | null;
         attempts: number;
@@ -75,7 +82,7 @@ export interface OwnDelivery {
     task_completion: "not-reported";
 }
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export declare function ownDelivery(node: MbxNode, agent: string, now?: number): OwnDelivery;
+export declare function ownDelivery(node: MbxNode, agent: string, _now?: number, limit?: number): OwnDelivery;
 /** Reconnect text when this identity's own connector report is missing or stale. Reads the lease; writes nothing. */
 export declare function connectorGuidance(store: Store, agent: string, now?: number): string[];
 export interface SentItem {

@@ -87,7 +87,7 @@ test("T821: doctor reports a Codex version native enrollment has not reviewed, w
   writeFileSync(join(ctx.home, ".codex", "config.toml"), "");
   const bin = join(ctx.home, "codex-bin");
   const before = snapshot(ctx.home);
-  for (const [reported, warns] of [["0.172.0", false], ["0.178.0", false], ["0.180.0", true]] as const) {
+  for (const [reported, warns] of [["0.172.0", false], ["0.178.0", false], ["0.179.0", false], ["0.180.0", true]] as const) {
     writeFileSync(bin, `#!/bin/sh\necho "codex-cli ${reported}"\n`, { mode: 0o700 });
     const checks = codexHooksChecks({ ...ctx, which: (b) => b === "codex" ? bin : null });
     const row = checks.find((c) => c.id === "codex-hooks-version");
@@ -100,4 +100,27 @@ test("T821: doctor reports a Codex version native enrollment has not reviewed, w
   }
   rmSync(bin);
   assert.deepEqual(snapshot(ctx.home), before, "doctor never writes Codex trust state");
+});
+
+test("T921: with CODEX_HOME, doctor reads and names that config, not a conflicting ~/.codex one", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-doctor-codex-home-")), custom = join(home, "custom-codex");
+  const saved = { HOME: process.env.HOME, CODEX_HOME: process.env.CODEX_HOME };
+  t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    rmSync(home, { recursive: true, force: true }); });
+  process.env.HOME = home; process.env.CODEX_HOME = custom;
+  const ctx: SetupCtx = { home, cmd: ["agentmbx"], which: (bin) => bin === "codex" ? process.execPath : null, useClis: false };
+  for (const edit of edits(ctx, "codex")) {
+    assert.ok(edit.path.startsWith(custom + "/"), `${edit.path} is under CODEX_HOME`);
+    mkdirSync(dirname(edit.path), { recursive: true });
+    writeFileSync(edit.path, edit.install(null)!);
+  }
+  mkdirSync(join(home, ".codex"));
+  writeFileSync(join(home, ".codex", "config.toml"), "[features]\nhooks = true\n");
+  writeFileSync(join(custom, "config.toml"), readFileSync(join(custom, "config.toml"), "utf8") + "\n[features]\nhooks = false\n");
+  const [disabled] = codexHooksChecks(ctx);
+  assert.equal(disabled.level, "warn");
+  assert.ok(disabled.label.includes(`disabled in ${join(custom, "config.toml")}`), disabled.label);
+  rmSync(join(custom, "config.toml"));
+  const [missing] = codexHooksChecks(ctx);
+  assert.ok(missing.label.includes(`${join(custom, "config.toml")} is unreadable`), missing.label);
 });

@@ -10,7 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
-import { catchupHint, commitCatchup, ensureCatchup, initCatchup, missedCount, moveCatchup, readCatchup, restartCatchup } from "../src/catchup.ts";
+import { catchupHint, commitCatchup, ensureCatchup, initCatchup, missedCount, moveCatchup, readCatchup, restartCatchup, RESYNC_HORIZON_MS } from "../src/catchup.ts";
 import { encodeReplayFrame, resetReplayEpoch, replayMaximum } from "../src/replay.ts";
 import type { IdentityLease } from "../src/identity-leases.ts";
 
@@ -82,6 +82,11 @@ test("CU-02 + CU-06: fetching pages does not advance the checkpoint and mutates 
   const page = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[]; catchup: { position: number; missed: number } };
   assert.deepEqual(page.messages.map((m) => m.id), [m1.id, m2.id]);
   assert.equal(page.catchup.missed, 2);
+  // T962/T963: compact rows, same as replay: no envelope string and no hash of it; the body stays.
+  for (const m of page.messages as Record<string, unknown>[]) {
+    const stored = n.store.db.prepare("SELECT body FROM messages WHERE id=?").get(m.id as string)!.body as string;
+    assert.equal(m.envelope, undefined); assert.equal(m.envelope_sha256, undefined); assert.equal(m.body, stored);
+  }
   const record = readCatchup(n.store, "worker")!;
   assert.ok(record.position < Number(n.store.db.prepare("SELECT MAX(seq) seq FROM mailbox_visibility WHERE mailbox='worker'").get()!.seq));
   const again = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[]; next_cursor: string; catchup: { unchanged: boolean; hint: string; position: number } };
@@ -236,4 +241,31 @@ test("CU-10: an injected write failure during commit keeps the prior checkpoint"
   try { assert.throws(() => commitCatchup(n.store, "worker", cursor, "t"), /injected write failure/); }
   finally { n.store.db.exec("DROP TRIGGER catchup_fail"); }
   assert.equal(readCatchup(n.store, "worker")!.position, prior.position, "the checkpoint is unchanged");
+});
+
+test("T943: mbx_catchup answers a typed RESYNC_REQUIRED at the shared horizon, and restart now returns the open mail and a fresh cursor", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-t943-")), n = new MbxNode(home, { host: "alpha" });
+  const c = await connect(home);
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true }); });
+  await c.callTool({ name: "mbx_whoami", arguments: {} });
+  const m1 = n.send({ from: "boss", to: ["worker"], subject: "one", body: "b" }).envelope;
+  const fresh = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[] };
+  assert.deepEqual(fresh.messages.map((m) => m.id), [m1.id]);
+  // Move the checkpoint's last advance and m1's arrival back by a fixed offset of the horizon plus one day, so the
+  // server's real clock sees the consumer away by more than the horizon however slowly the test runs.
+  const record = readCatchup(n.store, "worker")!, back = RESYNC_HORIZON_MS + 86_400_000;
+  n.store.set("catchup:worker", JSON.stringify({ ...record, updated_at: record.updated_at - back }));
+  n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(Date.parse(m1.ts) - back).toISOString(), m1.id);
+  const stale = await c.callTool({ name: "mbx_catchup", arguments: {} });
+  assert.equal(stale.isError, true);
+  const body = JSON.parse((stale.content as { text: string }[])[0]!.text) as { error: { code: string; resync_required: { horizon_ms: number; position: number; missed: number } } };
+  assert.equal(body.error.code, "RESYNC_REQUIRED");
+  assert.deepEqual({ ...body.error.resync_required, away_ms: undefined, last_captured_at: undefined },
+    { reason: "away_past_horizon", away_ms: undefined, last_captured_at: undefined, horizon_ms: RESYNC_HORIZON_MS, position: record.position, missed: 1 });
+  const restarted = (await c.callTool({ name: "mbx_catchup", arguments: { restart: "now" } })).structuredContent as { restarted: string; skipped: { visible: number }; open: { total: number; ids: string[] } };
+  assert.equal(restarted.restarted, "now");
+  assert.deepEqual(restarted.skipped, { visible: 1, pruned: 0 });
+  assert.deepEqual(restarted.open, { total: 1, ids: [m1.id] });
+  const after = (await c.callTool({ name: "mbx_catchup", arguments: {} })).structuredContent as { messages: { id: string }[] };
+  assert.deepEqual(after.messages, [], "the fresh cursor re-delivers nothing as new");
 });

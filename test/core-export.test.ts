@@ -35,6 +35,31 @@ test("package.json exports agentmbx and agentmbx/core with types", () => {
   assert.equal(pkg.bin.agentmbx, "bin/agentmbx.js", "the CLI entry is unchanged");
 });
 
+test("built core and CLI work without loading the MCP server SDK (T919)", () => {
+  // Observe the actual vendored modules, not the import syntax in the source.
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const loaded = new Set();
+    registerHooks({ load(url, context, next) {
+      if (url.includes("/vendor/modelcontextprotocol-sdk-server-")) loaded.add(url);
+      return next(url, context);
+    } });
+    const core = await import("./dist/core.js");
+    assert.equal(core.exitCodeFor({ code: "NOT_FOUND" }), 3);
+    assert.deepEqual([...loaded], []);
+    const cli = await import("./dist/cli.js");
+    await cli.main(["--version"]);
+    assert.deepEqual([...loaded], []);
+    // A missing vendor build or a broken probe must not give us a free pass.
+    await import("./dist/vendor/modelcontextprotocol-sdk-server-mcp.js");
+    await import("./dist/vendor/modelcontextprotocol-sdk-server-stdio.js");
+    assert.equal(loaded.size, 2);
+  `], { encoding: "utf8", timeout: 20_000, env: { ...process.env, MBX_NO_UPDATE_CHECK: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /agentmbx \d+\./);
+});
+
 test("dist/core.js: send (lease-free and idempotent), inbox, read and ack under a real MCP lease", async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-core-export-")), node = new MbxNode(home, { host: "alpha" });
   const client = new Client({ name: "claude", version: "test" });
@@ -45,7 +70,7 @@ test("dist/core.js: send (lease-free and idempotent), inbox, read and ack under 
   assert.equal(st.host, "alpha"); assert.match(st.version, /^\d+\.\d+\.\d+/);
 
   // a lease-free sender: unverified, gets a receipt token, and the same idempotency key sends once
-  const send = "const m = core.openMailbox({ as: 'cleo-worker' }); try { return m.send({ to: arg.to, subject: 'core export', body: 'hello from dist/core.js', kind: 'request', needsReply: true, idempotencyKey: 'k-1' }); } finally { m.close(); }";
+  const send = "const m = core.openMailbox({ as: 'cleo-worker' }); try { return m.send({ to: arg.to, subject: 'core export', body: 'hello from dist/core.js T951', kind: 'request', needsReply: true, idempotencyKey: 'k-1' }); } finally { m.close(); }";
   const first = run(home, send, { to: 'reader' });
   assert.equal(first.error, undefined, JSON.stringify(first.error));
   assert.equal(first.duplicate, false); assert.equal(first.unverified, true);
@@ -65,6 +90,7 @@ test("dist/core.js: send (lease-free and idempotent), inbox, read and ack under 
   // the recipient reads through its lease: inbox, read (marks read), ack
   const inbox = run(home, "const m = core.openMailbox(arg); try { return m.inbox(); } finally { m.close(); }", sel);
   assert.deepEqual(inbox.map((x: { id: string }) => x.id), [first.id]);
+  assert.deepEqual(inbox[0].task_refs, ["T951"]);
   assert.equal(inbox[0].from, "cleo-worker@alpha"); assert.equal(inbox[0].kind, "request"); assert.equal(inbox[0].needs_reply, true);
   const read = run(home, "const m = core.openMailbox(arg); try { return m.read(arg.id); } finally { m.close(); }", { ...sel, id: first.id });
   assert.equal(read.id, first.id); assert.match(read.text, /hello from dist\/core\.js/);

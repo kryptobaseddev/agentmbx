@@ -4,7 +4,7 @@ import { MbxNode } from "./node.ts";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { type OpencodeHost } from "./opencode-provider.ts";
 import type { WakeOutcome } from "./wake-contract.ts";
-import type { MessageRow, Store } from "./store.ts";
+import { type MessageRow, type Store } from "./store.ts";
 import { type CodexQueueContext } from "./codex-queue.ts";
 /** `ok` is true only for an admitted wake or a shown notice. Provider adapters also report the typed `outcome` (T178,
  *  docs/spec/provider-wake-contract.md); the dispatcher decides from the outcome, never from error text. */
@@ -37,7 +37,7 @@ export declare const isHumanPrompt: (prompt: unknown) => boolean;
 export type WakeTextOptions = {
     owner?: (m: MessageRow) => string | null;
 };
-/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+/** The wake line: `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?] [T123,T456]; ...`, at most 5 entries then "+k".
  *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
  *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
 export declare function wakeText(agent: string, msgs: MessageRow[], project?: string, o?: WakeTextOptions): string;
@@ -185,6 +185,8 @@ export declare function flagUntakenWakes(node: MbxNode, now?: number): {
 export declare const watcherKey: (agent: string) => string;
 export declare const WATCHER_FRESH_MS = 15000;
 export declare function liveWatcher(node: MbxNode, agent: string, now?: number): boolean;
+/** T966: delivered rows marked notified per transaction by a wake pass. */
+export declare const MARK_BATCH = 500;
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export declare function dispatchWakes(node: MbxNode, now?: number): Promise<{
     agent: string;

@@ -47,11 +47,25 @@ export declare function canPrompt(helper: string): Promise<{
 export declare function keychainOwnerStatus(home: string, helper?: string | null): Promise<{
     ok: boolean;
     detail: string;
+    trusted?: boolean | null;
 }>;
 /** T760: the Keychain helper's owner session. start prompts once; end and status never prompt. Keychain backend only. */
 export declare function ownerSession(action: "start" | "end" | "status"): Promise<{
     until: string | null;
 }>;
+/** T831: owner autonomy. on prompts once; then every recognised owner request signs with no prompt until off. Never prompts for off or status. */
+export declare function ownerAutonomy(action: "on" | "off" | "status"): Promise<{
+    on: boolean;
+    trusted?: boolean | null;
+}>;
+/**
+ * T903: does the owner key's Keychain item let agentmbx-auth read it with no macOS dialog ("check", no prompt)?
+ * "set" (T908) shows the macOS dialog once per item that still asks; true only when a no-dialog read then succeeds,
+ * which needs "Always Allow". null when the helper predates these commands or has no key.
+ */
+export declare function ownerKeyTrust(action: "check" | "set", helper?: string | null): Promise<boolean | null>;
+/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. */
+export declare function signRequester(): string;
 export declare function createOwnerKey(home: string, passphrase: string): string;
 export declare function unlockOwnerKey(home: string, passphrase: string): KeyPair;
 /** Read a passphrase from the controlling terminal with echo off. Throws when there is no terminal

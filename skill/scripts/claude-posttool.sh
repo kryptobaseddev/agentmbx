@@ -56,4 +56,14 @@ esac
 m=$(cat "$dir/claude-$sid.marker" 2>/dev/null) || run_full "$@"
 l=$(cat "$dir/claude-$sid.last" 2>/dev/null) || run_full "$@"
 [ -n "$m" ] && [ "$m" = "$l" ] && exit 0
+# T899: the marker moved (new mail, a bind). Ask the running daemon first (sh and nc, no node start): it runs the same decision on
+# its own store connection. "full", no daemon or no answer within 2 s runs the full node hook below with the same input.
+sock="${MBX_HOME:-$HOME/.local/share/agentmbx}/mcp.sock"
+if [ "${MBX_HOOK_RELAY:-1}" = 1 ] && [ -S "$sock" ] && command -v nc >/dev/null 2>&1; then
+  r=$(printf 'MBXPOST1 %s %s\n' "$PPID" "$(printf '%s' "$json" | base64 | tr -d '\n')" | nc -w 2 -U "$sock" 2>/dev/null)
+  case "$r" in
+    ok) exit 0 ;;
+    "ok "*) printf '%s' "${r#ok }" | base64 -d 2>/dev/null; exit 0 ;;
+  esac
+fi
 run_full "$@"

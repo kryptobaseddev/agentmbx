@@ -1,4 +1,15 @@
 import type { Store } from "./store.ts";
+/** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
+ *  pid comes from peer credentials. pid is the requester whose ancestry and birth prove a lease (the CLI's process.pid); invoker is
+ *  the process that asked (the CLI's process.ppid); env is the requester's environment (the daemon cannot read a peer's: empty). */
+export interface Caller {
+    pid: number;
+    invoker: number;
+    env: NodeJS.ProcessEnv;
+}
+export declare const currentCaller: () => Caller;
+/** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
+export declare const withCaller: <T>(caller: Caller, fn: () => T) => T;
 export declare function hasHeldIdentity(store: Store, name: string): boolean;
 /**
  * Is the current synchronous operation running inside `name`'s own held lease (read or write), with that lease still the current,
@@ -49,7 +60,9 @@ export declare function identityLeaseStatus(row: IdentityLease, now: number, p: 
 };
 /** Missing ps data is unknown, not evidence that a process died. */
 export declare function inspectLeaseProcess(pid: number): ProcessEvidence;
-/** Batched, cached process evidence for other pids: one inventory read per cache-miss set, never one per pid. */
+/** T997: true when `pid`'s lease evidence answers from a cache now, with no read (this process, its parent, or a fresh entry). */
+export declare function evidenceSettled(pid: number): boolean;
+/** Batched, cached process evidence for other pids: one inventory read per cache-miss set (T954: or one `ps -p` per pid for one or two). */
 export declare function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEvidence>;
 export declare const _resetEvidenceCacheForTests: () => void;
 /** Positive-death verdict shared by the stale-row sweeps: ESRCH, or a live pid whose birth time

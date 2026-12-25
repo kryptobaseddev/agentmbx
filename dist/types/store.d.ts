@@ -1,6 +1,27 @@
 import { DatabaseSync } from "node:sqlite";
 import type { Envelope } from "./envelope.ts";
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
+/** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
+export type DeliverySource = "direct" | "routed" | "forwarded" | "owner-transferred" | "unknown";
+export declare const isImportedSource: (s: string | null | undefined) => boolean;
+/**
+ * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
+ * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
+ * searchable and readable, but never wakes and is counted apart.
+ */
+export declare const IMPORTED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** T927: the delivery aliased `d` was archived by its holder (delivery_archive). Archived mail is still listed with --all, searchable
+ *  and readable, but never live: no wake, no notice, no unread, needs-reply or untaken count. Its ack state is untouched. */
+export declare const ARCHIVED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)";
+export declare const LIVE_DELIVERY_SQL = "(NOT EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred')) AND NOT EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent))";
+/** T927: a needs-reply message `m` is resolved once the reader (bound address `?`) replied later in its thread, and expired once
+ *  past its reply_by (bound now `?`): the optional UTC time a sender puts in the envelope's signed metadata. Neither is pending. */
+export declare const REPLY_RESOLVED_SQL = "EXISTS (SELECT 1 FROM messages r WHERE r.thread=m.thread AND r.from_addr=? AND r.ts >= m.ts AND r.id <> m.id)";
+export declare const REPLY_EXPIRED_SQL = "coalesce(julianday(json_extract(m.envelope,'$.metadata.reply_by')) < julianday(?), 0)";
+/** The same predicate for an UPDATE or DELETE on deliveries itself (no `d` alias). */
+export declare const LIVE_DELIVERY_ROW_SQL: string;
+/** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
+export declare const unreadPhrase: (live: number, forwarded: number) => string;
 /**
  * Store layout version (PRAGMA user_version). Bump it with every schema change. A process that finds a newer version
  * (an old MCP server still running after an upgrade) refuses to write instead of failing with raw SQL errors.
@@ -34,6 +55,9 @@ export interface BusyRetryOptions {
     maxDelayMs?: number;
     /** When given, each attempt's SQLite busy_timeout is cut to the time left, so the deadline also bounds SQLite's own wait. */
     store?: Store;
+    /** T938: the most one attempt's SQLite busy_timeout may be. SQLite counts its busy wait by the sleeps it asked for, not by the
+     *  clock, so on a loaded host one long wait runs well past its timeout; short attempts keep a tight deadline on the clock. */
+    sliceMs?: number;
     now?: () => number;
     sleep?: (ms: number) => void;
     random?: () => number;
@@ -46,6 +70,12 @@ export interface BusyRetryOptions {
  * the daemon or the MCP server.
  */
 export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetryOptions): T;
+/** T949: run `fn` once `db`'s outermost Store transaction commits, or now outside one. If the outermost transaction rolls
+ *  back, `fn` is dropped. A rolled-back inner savepoint does not drop what it queued: `fn` still runs when the outer
+ *  transaction commits, which costs only one needless push pass. */
+export declare function afterCommit(db: DatabaseSync, fn: () => void): void;
+/** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
+export declare const STATEMENT_CACHE_MAX = 256;
 export declare class Store {
     #private;
     db: DatabaseSync;
@@ -58,6 +88,7 @@ export declare class Store {
     });
     close(): void;
     /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+    busyTimeout(): number;
     setBusyTimeout(ms: number): void;
     schemaVersion(): number;
     /** The agentmbx version that migrated this store to its current schema, when it recorded one. */
@@ -80,7 +111,35 @@ export declare class Store {
     wasPruned(id: string): boolean;
     /** Insert once (id dedupe). Returns false when the id was already stored. */
     insertMessage(e: Envelope, origin: string, trust: string, authority: unknown | null): boolean;
-    addDelivery(msgId: string, agent: string, state?: DeliveryState): void;
+    /** Deliver once. T913: a new delivery records its source (default direct); null leaves it unknown (a legacy import). An
+     *  existing delivery keeps its state and its source. */
+    addDelivery(msgId: string, agent: string, state?: DeliveryState, source?: {
+        source: Exclude<DeliverySource, "unknown">;
+        origin?: string | null;
+    } | null): void;
+    setDeliverySource(msgId: string, agent: string, source: Exclude<DeliverySource, "unknown">, origin: string | null, at?: string): void;
+    /** T913: `agent`'s copy of `msgId` and where it came from; null when `agent` has no copy. */
+    deliverySource(msgId: string, agent: string): {
+        source: DeliverySource;
+        origin: string | null;
+    } | null;
+    /** T927: `agent`'s own unacked, unarchived copies of mail both sent and received before `before` (a UTC ISO time). */
+    private archivable;
+    /** T927: what archive would take, changing nothing: counts and up to `sample` ids, oldest first. */
+    archivePreview(agent: string, before: string, sample?: number): {
+        total: number;
+        unread: number;
+        read: number;
+        needs_reply: number;
+        sample: string[];
+    };
+    /** T927: archive those copies as one batch. Only `agent`'s own deliveries; mail arriving after this call is never in it. */
+    archive(agent: string, before: string): {
+        batch: string;
+        count: number;
+    };
+    /** T927: restore exactly one of `agent`'s archive batches; returns how many copies came back (0: no such batch for `agent`). */
+    unarchive(agent: string, batch: string): number;
     setDelivery(msgId: string, agent: string, state: DeliveryState, note?: string | null): boolean;
 }
 export interface MessageRow {
@@ -98,4 +157,7 @@ export interface MessageRow {
     authority: string | null;
     received_at: string;
     state?: string;
+    /** T913: the reader's copy's source (inbox, search and read fill it in); absent when not looked up. */
+    source?: DeliverySource;
+    source_origin?: string | null;
 }

@@ -53,6 +53,8 @@ function world(t: TestContext) {
     const c = new Client({ name: "t495", version: "1" });
     await c.connect(new StdioClientTransport({ command: process.execPath, args: [BIN, "mcp"], cwd, env: env({ MBX_AGENT: agent }) }));
     clients.push(c);
+    // connect() returns at initialize, before the server claims its lease (T959); a tool call waits for the claim the CLI relies on.
+    await c.callTool({ name: "mbx_whoami", arguments: {} });
   };
   const cli = (...args: string[]) => { const r = spawnSync(process.execPath, [BIN, ...args], { env: env(), encoding: "utf8", cwd: projA, timeout: 60_000 }); return { status: r.status, out: r.stdout, err: r.stderr }; };
   const db = () => new DatabaseSync(join(home, "mbx.db"), { readOnly: true });

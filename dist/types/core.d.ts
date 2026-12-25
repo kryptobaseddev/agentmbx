@@ -1,13 +1,15 @@
 import { type Envelope } from "./envelope.ts";
-import { DEFAULT_PORT, defaultHome, MbxNode, type SendProvenanceScope } from "./node.ts";
+import { DEFAULT_PORT, defaultHome, MbxNode, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { type RecipientReceipt } from "./receipts.ts";
 import { type IdentityControlReceipt } from "./identity-control.ts";
 import { type RelayState } from "./relay-v2.ts";
 import { FLEET_SOURCE, type FleetRead, type FleetReadAgent, type FleetReadHost } from "./fleet.ts";
+import { nexusStatus as nexusStatusImpl } from "./nexus-presence.ts";
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
+export { RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "./catchup.ts";
 export * from "./task-coord.ts";
 export type Kind = Envelope["kind"];
 export declare const KINDS: readonly Kind[];
@@ -65,6 +67,9 @@ export interface SendInput extends Selection {
     receiptToken?: boolean;
     /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
     newMailbox?: boolean;
+    /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
+     *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
+    busyDeadlineMs?: number;
     /** Lease-free fallback sender when the caller holds no lease (the CLI passes its --as / session-name resolver). Defaults to input.as. */
     fallbackSender?: () => string;
 }
@@ -107,6 +112,8 @@ export interface InboxItem {
     kind: string;
     thread: string;
     reply_to: string | null;
+    /** Up to three task references from this message. Read the full message for project scope. */
+    task_refs?: string[];
     needs_reply: boolean;
     refs: string[];
     state: string;
@@ -114,12 +121,7 @@ export interface InboxItem {
 }
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
 /** The caller's inbox (see inboxImpl). Throws only MbxError. */
-export declare function inbox(node: MbxNode, sel?: Selection & {
-    all?: boolean;
-    needsReply?: boolean;
-    from?: string;
-    limit?: number;
-}): InboxItem[];
+export declare function inbox(node: MbxNode, sel?: Selection & InboxOptions): InboxItem[];
 export type ReadMode = "full" | "metadata" | "quarantine";
 /** Read one message as the CLI read does: records the read and marks it read (T765). text is the framed full view; view is set for metadata/quarantine. */
 /** Read one message (see readMessageImpl). Throws only MbxError. */
@@ -186,6 +188,15 @@ export declare function status(node: MbxNode, sel?: Selection): CoreStatus;
  * `age_seconds` says how old the copy is; null until this host has synced at contract 4. A view, never authority.
  */
 export declare function fleet(node: MbxNode, now?: number): FleetRead | null;
+/**
+ * T827: link this host to a Cleo Nexus host enrolment (what `agentmbx nexus link` does; CLEO calls either after it enrols
+ * this host's Ed25519 key). Only the public enrolment id and the API origin are stored. nexusStatus also returns the
+ * host name and public keys CLEO enrols (ed25519_pub, x25519_pub, base64url).
+ */
+export declare function nexusLink(node: MbxNode, enrolmentId: string, apiUrl: string): NexusStatus;
+export declare function nexusUnlink(node: MbxNode): boolean;
+export declare function nexusStatus(node: MbxNode): NexusStatus;
+export type NexusStatus = ReturnType<typeof nexusStatusImpl>;
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export declare function openNode(opts?: {
@@ -197,12 +208,34 @@ export declare class Mailbox {
     readonly selection: Selection;
     constructor(node: MbxNode, selection?: Selection);
     send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult;
-    inbox(opts?: {
-        all?: boolean;
-        needsReply?: boolean;
-        from?: string;
-        limit?: number;
-    }): InboxItem[];
+    inbox(opts?: InboxOptions): InboxItem[];
+    /** Search visible subjects and bodies without reading or acknowledging messages. */
+    search(query: string): {
+        id: string;
+        ts: string;
+        from: string;
+        subject: string;
+        source?: string;
+        source_origin?: string | null;
+    }[];
+    /** Newest visible metadata per task, scoped to a project key or folder. */
+    searchTasks(tasks: readonly string[], project: string): {
+        schema: "mbx.task-search/v1";
+        results: ({
+            task: any;
+            message: {
+                id: string;
+                ts: string;
+                from: string;
+                subject: string;
+                source?: string;
+                source_origin?: string | null;
+            };
+        } | {
+            task: any;
+            message: null;
+        })[];
+    };
     read(id: string, opts?: {
         mode?: ReadMode;
     }): {

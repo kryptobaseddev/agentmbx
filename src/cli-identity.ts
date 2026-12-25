@@ -1,8 +1,8 @@
 // CLI ownership comes from the provider's exact current MCP lease, never from --as alone.
 import { canonical } from "./crypto.ts";
-import { findIdentityControl, identityControlKey, identityGeneration, inspectIdentityControlCaller, listIdentityControls, publishIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
-import { IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS, type IdentityLease } from "./identity-leases.ts";
-import { claudeSessionId, sleepSync } from "./proc.ts";
+import { findIdentityControl, identityControlKey, identityGeneration, inspectIdentityControlCaller, listIdentityControls, publishIdentityControl, requestAgyAdoption, type IdentityControlDescriptor } from "./identity-control.ts";
+import { currentCaller, IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS, type IdentityLease } from "./identity-leases.ts";
+import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.ts";
 import { kimiInstances } from "./kimi-web.ts";
 import type { MbxNode } from "./node.ts";
 
@@ -20,8 +20,16 @@ export interface CliIdentitySelection { as?: string; cli?: string; session?: str
 export function withCliIdentity<T>(node: MbxNode, selection: CliIdentitySelection, operation: (agent: string, descriptor: IdentityControlDescriptor) => T): T {
   if (operation.constructor.name === "AsyncFunction") throw refused("mailbox operations must be synchronous");
   if (!!selection.cli !== !!selection.session) throw refused("select both --cli and --session, or neither");
+  if (selection.cli && selection.session) assertOwnAgyConversation(selection.cli, selection.session);
   const descriptors = selection.cli && selection.session ? [findIdentityControl(node.store, selection.cli, selection.session)] : listIdentityControls(node.store);
   return withIdentity(node, selection, descriptors, operation);
+}
+
+/** T967: one agy process runs many conversations under one process tree, so ancestry cannot tell them apart; a shell of one
+ *  conversation (ANTIGRAVITY_CONVERSATION_ID) never acts for another. */
+export function assertOwnAgyConversation(cli: string, session: string): void {
+  const own = currentCaller().env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  if (cli === "agy" && own && own !== session) throw Object.assign(refused("this shell belongs to another agy conversation: use --session \"$ANTIGRAVITY_CONVERSATION_ID\""), { code: "IDENTITY_NO_CALLER_LEASE" });
 }
 
 /** CLIs whose one provider process holds one conversation at a time: /clear, /new and /resume replace the session id
@@ -71,6 +79,34 @@ function restoreSharedConversation(node: MbxNode, cli: string, session: string):
   const alias: IdentityControlDescriptor = { ...holder, session_id: session };
   publishIdentityControl(node.store, alias);
   return alias;
+}
+
+const AGY_SID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+/**
+ * T967: only a tool call with Antigravity's conversation metadata gives an agy conversation its own State and control endpoint. A
+ * conversation whose tool list never had mbx (agy restarted the MCP instance after it opened, or dropped its tools) had none, so
+ * no claim, hook binding or CLI lease could reach it. From a shell of that conversation (a proven descendant of the agy process,
+ * the MCP lease's own trust boundary, naming its own ANTIGRAVITY_CONVERSATION_ID), ask that process's one MCP transport to create
+ * the conversation's own State, as such a tool call would: its own key and lease, never the transport's or another conversation's.
+ * Waits up to waitMs for its endpoint; null when nothing was asked or it did not appear.
+ */
+export async function adoptAgyConversation(node: MbxNode, session: string, waitMs = 3000): Promise<IdentityControlDescriptor | null> {
+  if (!AGY_SID.test(session) || node.store.get(identityControlKey("agy", session)) !== undefined) return null;
+  const caller = currentCaller();
+  if (caller.env.ANTIGRAVITY_CONVERSATION_ID?.trim() !== session) return null;
+  const requester = inspectLeaseProcess(caller.pid);
+  if (requester.alive !== true || !requester.start) return null;
+  const transports = listIdentityControls(node.store).filter(d => d.cli === "agy" && d.session_id.startsWith("mcp-") && d.session_id === d.lease_session_id
+    && inspectIdentityControlCaller(d, caller.pid, requester.start!).state === "valid");
+  if (transports.length !== 1) return null;
+  requestAgyAdoption(node.store, { v: 1, session_id: session, control_key: transports[0]!.control_key, requester_pid: caller.pid,
+    requester_start: requester.start, expires_at: Date.now() + waitMs });
+  for (const deadline = Date.now() + waitMs; Date.now() < deadline; await new Promise(r => setTimeout(r, 50))) {
+    const raw = node.store.get(identityControlKey("agy", session));
+    if (raw !== undefined) return findIdentityControl(node.store, "agy", session);
+  }
+  return null;
 }
 
 /** A live OpenCode control under this serve whose lease still matches. Deprecated: use sharedHolderLive. */
@@ -149,9 +185,10 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
   operation: (agent: string, descriptor: IdentityControlDescriptor) => T): T {
   if (operation.constructor.name === "AsyncFunction") throw refused("mailbox operations must be synchronous");
   const leases = new IdentityLeases(node.store);
+  const caller = currentCaller();
   const authorize = (): { descriptor: IdentityControlDescriptor; token: string; start: string } => {
     // Inspected on every attempt: a ps timeout leaves this process's birth time unknown, and a retry can read it (T340).
-    const requester = inspectLeaseProcess(process.pid);
+    const requester = inspectLeaseProcess(caller.pid);
     if (requester.alive === false) throw refused("cannot verify the calling process");
     if (requester.alive !== true || !requester.start) throw unknownEvidence("cannot verify the calling process: its process evidence is unavailable; retry after inspection recovers");
     const candidates = new Map<string, { descriptor: IdentityControlDescriptor; token: string }>();
@@ -159,13 +196,13 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
     for (const descriptor of descriptors) {
       const row = rowFor(node, descriptor.agent);
       if (!matches(descriptor, row)) continue;
-      const proof = inspectIdentityControlCaller(descriptor, process.pid, requester.start);
+      const proof = inspectIdentityControlCaller(descriptor, caller.pid, requester.start, true);
       if (proof.state === "valid") candidates.set(descriptor.control_key, { descriptor, token: row.token });
       else if (proof.state === "unknown") unknown++;
     }
     // --as must not pick a different hosted session merely because it shares a provider parent.
     // Disambiguate agy callers when ANTIGRAVITY_CONVERSATION_ID is set in the verified caller environment.
-    const envAgySid = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+    const envAgySid = caller.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
     if (!selection.session && candidates.size > 1 && envAgySid) {
       const agyMatch = [...candidates.entries()].filter(([, c]) =>
         c.descriptor.cli === "agy" && c.descriptor.session_id === envAgySid && c.descriptor.lease_session_id === envAgySid);
@@ -198,14 +235,19 @@ function withIdentity<T>(node: MbxNode, selection: CliIdentitySelection, descrip
   for (let attempt = 0; ; attempt++) {
     if (attempt) sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt - 1]);
     try {
-      const { descriptor, token, start } = authorize();
+      // T915: candidate ancestry is one synchronous selection. End the snapshot
+      // before the winning lease is checked again. Each retry obtains a new table.
+      const { descriptor, token, start } = withProcSnapshot(authorize);
       return leases.prepare([descriptor.agent], [descriptor.mcp_pid], () => {
+        // Re-collect the caller proof fresh for this attempt, before the lease transaction takes the write lock (T968: a process
+        // read under the lock stalls every other writer for up to its 1 s budget). The transaction re-validates the lease row and
+        // the binding against this proof, and refuses if either changed; the freshness window still runs to the operation.
+        const proof = inspectIdentityControlCaller(descriptor, caller.pid, start);
+        if (proof.state === "invalid") throw refused("the calling process no longer matches this session's identity holder");
+        // An unknown proof never takes the write lock: it is refused (and retried) before the transaction.
+        if (!proof.valid) throw refused("caller process evidence became stale; retry after inspection");
         const guarded = () => {
-          // Re-collect the caller proof immediately before the operation: the freshness window then
-          // measures from evidence-taken to operation-run, excluding collection time.
-          const proof = inspectIdentityControlCaller(descriptor, process.pid, start);
-          if (proof.state === "invalid") throw refused("the calling process no longer matches this session's identity holder");
-          if (!proof.valid || performance.now() - proof.at > 5000) throw refused("caller process evidence became stale; retry after inspection");
+          if (performance.now() - proof.at > 5000) throw refused("caller process evidence became stale; retry after inspection");
           if (canonical(findIdentityControl(node.store, descriptor.cli, descriptor.session_id)) !== canonical(descriptor)
             || !matches(descriptor, rowFor(node, descriptor.agent))) throw refused("identity binding changed before the operation");
           return operation(descriptor.agent, descriptor);

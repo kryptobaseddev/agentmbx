@@ -40,6 +40,20 @@ test("finite replay snapshots, identical retries and late visibility do not skip
   assert.deepEqual(ids(poll), [newer.id, old.id]);
 });
 
+test("T962/T963: compact rows keep ids and bodies, carry no envelope or envelope hash, and page across a boundary", t => {
+  const f = fixture(t), sent = [f.send("alpha body"), f.send("beta body"), f.send("gamma body")];
+  const first = f.node.replay("reader", f.token, { limit: 2 }), second = f.node.replay("reader", f.token, { cursor: first.next_cursor, limit: 2 });
+  assert.deepEqual([...ids(first), ...ids(second)], sent.map(m => m.id)); assert.equal(first.has_more, true); assert.equal(second.has_more, false);
+  for (const row of [...first.messages, ...second.messages] as Record<string, unknown>[]) {
+    const full = f.node.read(row.id as string, "reader");
+    assert.equal(row.envelope, undefined, "no envelope string duplicates the body");
+    assert.equal(row.body, full.body);
+    assert.equal(row.envelope_sha256, undefined, "T963: no per-row envelope hash");
+    assert.equal(JSON.parse(full.envelope).body, full.body, "read by id still returns the full signed envelope");
+    assert.equal(row.authority, f.node.currentAuthority(full).authority, "current authority stays on the row");
+  }
+});
+
 test("bounded filtered and no-longer-visible ranges progress without exposing hidden IDs", t => {
   const f = fixture(t), messages = Array.from({ length: 7 }, () => f.send());
   for (const m of messages.slice(0, 6)) f.node.store.db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent='reader'").run(m.id);
@@ -160,7 +174,8 @@ test("highwater and row selection share one read snapshot across an interleaved 
 });
 
 test("returned byte-limited continuation defers a visible item instead of advancing past it", t => {
-  const f = fixture(t), a = f.send("first"), b = f.send("second");
+  // Compact rows (T962) put two short bodies in 2048 bytes: 800-byte bodies keep one per page.
+  const f = fixture(t), a = f.send("first".padEnd(800, "x")), b = f.send("second".padEnd(800, "x"));
   const page = f.node.replay("reader", f.token, { maxBytes: 2048 });
   assert.deepEqual(ids(page), [a.id]); assert.equal(page.has_more, true);
   const again = f.node.replay("reader", f.token, { cursor: page.next_cursor, maxBytes: 2048 });

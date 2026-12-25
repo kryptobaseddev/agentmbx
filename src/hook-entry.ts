@@ -10,7 +10,8 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readStdin, stdinIsTTY } from "./stdin.ts";
 
 /** Hard deadline for the whole hook, per event, in ms. MBX_HOOK_DEADLINE_MS overrides it. The provider's own limit is 10 s. */
@@ -37,6 +38,33 @@ export function logHookSkip(home: string, line: string): void {
     try { if (statSync(file).size > LOG_MAX_BYTES) renameSync(file, `${file}.1`); } catch { /* no log yet */ }
     appendFileSync(file, `${new Date().toISOString()} ${line.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`, { mode: 0o600 });
   } catch { /* advisory */ }
+}
+
+/**
+ * T1001: is another process holding the store's write lock, for `budgetMs` by the wall clock? Every hook child takes the write lock
+ * while it opens the store, so under a held lock it can only fail. SQLite's busy_timeout counts the sleeps it asked for, not the
+ * clock: on a loaded macOS-Intel runner the 150 ms wait ran 1-3.5 s before the child gave up. This probe uses no SQLite wait
+ * (timeout 0) and short sleeps checked against the clock, so a held lock costs `budgetMs` plus one sleep and no child process.
+ * A missing store, or any error but a busy one, is "not locked": the child decides as before.
+ */
+export function storeWriteLocked(home: string, budgetMs: number): boolean {
+  const file = join(home, "mbx.db");
+  try { statSync(file); } catch { return false; }
+  const started = performance.now();
+  let db: import("node:sqlite").DatabaseSync | undefined;
+  try {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+    db = new DatabaseSync(file, { timeout: 0 });
+    for (;;) {
+      try { db.exec("BEGIN IMMEDIATE"); db.exec("ROLLBACK"); return false; }
+      catch (error) {
+        if (!BUSY.test(String((error as Error)?.message))) return false;
+        const left = budgetMs - (performance.now() - started);
+        if (left <= 0) return true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, Math.ceil(left)));
+      }
+    }
+  } catch { return false; } finally { try { db?.close(); } catch { /* advisory */ } }
 }
 
 const isSea = (): boolean => { try { return !!(process.getBuiltinModule("node:sea") as { isSea?: () => boolean } | undefined)?.isSea?.(); } catch { return false; } };
@@ -84,13 +112,61 @@ export function completeHookOutput(stdout: Buffer | string | null | undefined): 
   return lines ? text : undefined;
 }
 
+/**
+ * T896: the Claude prompt fast path (read-only, bounded store waits) on a worker thread, so an ordinary prompt costs one node start
+ * instead of two (about 0.2 s less per prompt), while this thread still enforces the deadline. "done" = answered, skipped or cut off
+ * (this process exits); "child" = run the supervised child as before; "undecided" = the worker ran and left it to the full hook.
+ */
+async function promptFastPath(home: string, deadline: number, started: number, input: Buffer): Promise<"child" | "undecided"> {
+  if (isSea()) return "child"; // a single-file executable has no separate worker module
+  let payload: unknown;
+  try { payload = JSON.parse(input.toString("utf8") || "{}"); } catch { return "child"; }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "child";
+  const self = fileURLToPath(import.meta.url), worker = join(dirname(self), `prompt-hook-worker${extname(self)}`);
+  try { statSync(worker); } catch { return "child"; }
+  const { Worker } = await import("node:worker_threads");
+  const flag = new Int32Array(new SharedArrayBuffer(8));
+  new Worker(worker, { workerData: { home, deadlineMs: deadline, input: payload, ppid: process.ppid, flag: flag.buffer } }).unref();
+  const remaining = Math.max(1, Math.floor(deadline - (performance.now() - started)));
+  const waited = Atomics.wait(flag, 0, 0, remaining);
+  const code = Atomics.load(flag, 0), ms = Math.round(performance.now() - started);
+  const file = process.env.MBX_HOOK_TIMING_LOG; // same evidence line as the supervised child writes
+  if (file && code !== 2) try { appendFileSync(file, JSON.stringify({ event: "prompt", cli: "claude", ms, total_ms: Math.round(performance.now()), deadline, outcome: `worker ${waited === "timed-out" ? "deadline" : code === 3 ? "busy" : "pass"}`, status: 0 }) + "\n"); } catch { /* advisory */ }
+  if (waited === "timed-out" || code === 0) {
+    logHookSkip(home, Atomics.load(flag, 1)
+      ? `hook prompt --cli claude: answered, then deadline after ${ms} ms; its output was forwarded (deadline ${deadline} ms, pid ${process.pid})`
+      : `skipped hook prompt --cli claude: deadline after ${ms} ms (deadline ${deadline} ms, pid ${process.pid})`);
+    process.exit(0);
+  }
+  if (code === 3) { logHookSkip(home, `skipped hook prompt --cli claude: store busy after ${ms} ms (pid ${process.pid})`); process.exit(0); }
+  if (code === 1) process.exit(0);
+  return "undecided";
+}
+
 /** Run as the supervisor. Exits the process itself when it supervised the hook; returns "full" when it could not. */
-function supervise(args: string[]): "full" {
+async function supervise(args: string[]): Promise<"full"> {
   const event = args[1], cliIdx = args.indexOf("--cli"), cli = cliIdx > 0 ? args[cliIdx + 1] : "unknown";
   const home = hookHome(), deadline = deadlineFor(event), started = performance.now();
   const tty = stdinIsTTY();
   // The deadline covers the stdin read too: a provider that is slow to close the pipe uses up its own budget, not extra time.
   const input = tty ? undefined : Buffer.from(readStdin(0, deadline), "utf8");
+  // T896: the Claude prompt fast path runs on a worker thread here (one node start, deadline still enforced); undecided falls through.
+  const claudeFast = event === "prompt" && cli === "claude" && process.env.MBX_HOOK_FASTPATH !== "0";
+  const fast = claudeFast && input ? await promptFastPath(home, deadline, started, input) : undefined;
+  // T1001: a store write-locked past the hook's store wait is skipped here, before a child is started (the child would only fail there).
+  // Nothing is lost: hooks refresh state, and the next hook redoes the bind, marks and notice this one would have written.
+  // A Claude prompt the worker did not decide (a single-file build, no worker module, an unparseable payload) still goes to the
+  // child, whose own read-only fast path answers from WAL reads under the lock; only the worker's "undecided" is probed.
+  // The wait is the child's own store wait (MBX_BUSY_TIMEOUT_MS, else 150 ms), cut to the time left before the deadline.
+  const storeWait = Number(process.env.MBX_BUSY_TIMEOUT_MS ?? HOOK_BUSY_TIMEOUT_MS), left = deadline - (performance.now() - started);
+  const budget = Number.isFinite(storeWait) && storeWait >= 0 ? Math.min(storeWait, left) : Math.min(HOOK_BUSY_TIMEOUT_MS, left);
+  if ((!claudeFast || fast === "undecided") && storeWriteLocked(home, budget)) {
+    const ms = Math.round(performance.now() - started), reason = budget < storeWait ? "deadline" : "store busy";
+    logHookSkip(home, `skipped hook ${event ?? "?"} --cli ${cli}: ${reason} after ${ms} ms, store write-locked, no child started; the next hook redoes its writes (deadline ${deadline} ms, pid ${process.pid})`);
+    const file = process.env.MBX_HOOK_TIMING_LOG;
+    if (file) try { appendFileSync(file, JSON.stringify({ event: event ?? "?", cli, ms, total_ms: Math.round(performance.now()), deadline, outcome: `skipped: ${reason} (store write-locked)`, status: null }) + "\n"); } catch { /* advisory */ }
+    process.exit(0);
+  }
   const remaining = Math.max(1, Math.floor(deadline - (performance.now() - started)));
   const childArgs = isSea() ? process.argv.slice(2) : [...process.execArgv, ...process.argv.slice(1)];
   const r = spawnSync(process.execPath, childArgs, {
@@ -129,7 +205,7 @@ function supervise(args: string[]): "full" {
 /** Entry for `agentmbx hook …`. "done" = handled, the caller exits; "full" = continue into the normal hook code. */
 export async function hookEntry(args: string[]): Promise<"done" | "full"> {
   if (args.includes("--help") || args.includes("-h")) return "full";
-  if (!process.env.MBX_HOOK_CHILD) return supervise(args);
+  if (!process.env.MBX_HOOK_CHILD) return await supervise(args);
   const forced = Number(process.env.MBX_HOOK_PPID);
   // The provider is the parent the identity checks look for, not the supervisor between it and this process.
   if (Number.isInteger(forced) && forced > 0) try { Object.defineProperty(process, "ppid", { value: forced, configurable: true }); } catch { /* keep the real parent */ }

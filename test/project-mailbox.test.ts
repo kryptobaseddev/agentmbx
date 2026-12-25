@@ -11,10 +11,11 @@ import { strandedMail } from "../src/doctor.ts";
 import { checkAuthority, verifyEnvelope, type Envelope } from "../src/envelope.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { randomUUID } from "node:crypto";
-import { applyForward, buildForward, pruneCandidates } from "../src/identity-cleanup.ts";
+import { applyForward, buildForward, moveUnread, pruneCandidates } from "../src/identity-cleanup.ts";
 import { listIdentityStatus } from "../src/identity-status.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
+import { officeLine, officeView } from "../src/project-ledger.ts";
 import { allocateProjectMailbox, aliasFor, projectMailboxByAlias, projectMailboxBySlot, projectReader, reservedByProjectMailbox, rewriteProjectAliases } from "../src/project-mailbox.ts";
 import { SLOT_GLOB, isSlotName, notSlot, slotFor } from "../src/project-slot.ts";
 import { mailboxLiveness, recipientReceipts } from "../src/receipts.ts";
@@ -358,8 +359,12 @@ test("T493: reading and acknowledging a project copy takes the lead's lease scop
 
   // A message that never reached the project mailbox has no project copy to acknowledge, however the lead names it.
   const personalOnly = w.n.send(w.draft(["agentmbx-lead"]));
-  assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), /was not delivered to agentmbx-lead/);
+  assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), /has no copy in project agentmbx's mailbox; nothing was acknowledged\. Your own copy is unacked: ack it without project/);
   assert.equal(state(personalOnly.envelope.id, "agentmbx-lead"), "delivered");
+  // T912: once the personal copy is acked, the refusal no longer suggests acking it.
+  asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead"));
+  assert.throws(() => asLead(() => w.n.ack(personalOnly.envelope.id, "agentmbx-lead", null, undefined, { project: "agentmbx" })), (e: Error) =>
+    /nothing was acknowledged$/.test(e.message));
 
   // A message that reached both: reading marks the personal copy first and leaves the project copy alone; ack likewise.
   const both = w.n.send({ ...w.draft(["agentmbx", "agentmbx-lead"]), kind: "request" }); // T765: a work kind stays read until acked
@@ -454,35 +459,85 @@ test("T493 enumeration contract: no place that lists mailbox names out of delive
   assert.equal((w.n.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(calm.envelope.id, slot) as { state: string }).state, "delivered");
 });
 
+test("T913: a lead sees the same project-mailbox copy source in its project inbox, mbx_read and search", (t) => {
+  const w = world(t);
+  const { mailbox } = allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const direct = w.n.send(w.draft(["agentmbx"], { subject: "office direct" })).envelope.id;
+  const moved = w.n.send(w.draft(["agentmbx-builder"], { subject: "office moved" })).envelope.id;
+  w.n.store.tx(() => moveUnread(w.n, "agentmbx-builder", mailbox.slot, { authority: "lead", project: CLEO_ID, route: false }));
+  const leadLease = w.hold("agentmbx-lead", "lead-s", process.ppid), ls = new IdentityLeases(w.n.store);
+  ls.withHeldRead("agentmbx-lead", leadLease.token, () => {
+    const listed = new Map(w.n.projectInboxes("agentmbx-lead")[0].messages.map((m) => [m.id, m.source]));
+    assert.deepEqual([listed.get(direct), listed.get(moved)], ["direct", "forwarded"]);
+    for (const id of [direct, moved]) {
+      assert.equal(w.n.read(id, "agentmbx-lead").source, listed.get(id), "mbx_read agrees with the project inbox");
+      assert.equal(w.n.search("office", 20, "agentmbx-lead").find((m) => m.id === id)?.source, listed.get(id), "and so does search");
+    }
+    assert.equal(w.n.read(moved, "agentmbx-lead").source_origin, "agentmbx-builder");
+  });
+});
+
+test("T970 AC1: the lead lists its office newest first, bounded, metadata only, and nothing is marked read or acked", (t) => {
+  const w = world(t);
+  const { mailbox } = allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const old = w.n.send(w.draft(["agentmbx"], { subject: "old original" })).envelope.id;
+  const moved = w.n.send(w.draft(["agentmbx-builder"], { subject: "forwarded copy", kind: "request", needs_reply: true })).envelope.id;
+  w.n.store.tx(() => moveUnread(w.n, "agentmbx-builder", mailbox.slot, { authority: "lead", project: CLEO_ID, route: false }));
+  const fresh = w.n.send(w.draft(["agentmbx"], { subject: "newest original", kind: "request", needs_reply: true })).envelope.id;
+  const ts = (id: string, at: string) => w.n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(at, id);
+  ts(old, "2026-10-01T00:00:00.000Z"); ts(moved, "2026-11-01T00:00:00.000Z"); ts(fresh, "2026-12-21T00:00:00.000Z");
+  const states = () => w.deliveriesOf(old).concat(w.deliveriesOf(moved), w.deliveriesOf(fresh));
+  const before = states();
+  const notLead = (e: Error & { code?: string }) => e.code === "NOT_LEAD";
+  assert.throws(() => officeView(w.n, "agentmbx-lead", w.folder), notLead, "outside its own lease it lists nothing");
+  const ls = new IdentityLeases(w.n.store);
+  const member = w.hold("agentmbx-builder", "member-s");
+  assert.throws(() => ls.withHeldRead("agentmbx-builder", member.token, () => officeView(w.n, "agentmbx-builder", w.folder)), notLead, "a member is not the lead");
+  const lease = w.hold("agentmbx-lead", "lead-s", process.ppid);
+  const v = ls.withHeldRead("agentmbx-lead", lease.token, () => officeView(w.n, "agentmbx-lead", w.folder, 2));
+  assert.deepEqual(v.messages.map((m) => m.id), [fresh, moved], "newest first, bounded by limit");
+  assert.deepEqual(Object.keys(v.messages[0]!).sort(), ["copy", "from", "id", "kind", "needs_reply", "source", "ts"], "metadata only: no subject or body");
+  assert.deepEqual(v.messages.map((m) => [m.kind, m.needs_reply, m.source, m.copy]), [["request", true, "direct", false], ["request", true, "forwarded", true]]);
+  assert.match(officeLine(v.messages[1]!), /\[request\] needs-reply {2}\(forwarded copy\)$/);
+  assert.deepEqual(states(), before, "no read mark and no ack");
+  assert.throws(() => ls.withHeldRead("agentmbx-lead", lease.token, () => officeView(w.n, "agentmbx-lead", w.folder, 101)), /limit/);
+});
+
 // ── ratchet: every deliveries query is classified, so a new one cannot silently list project slots ──────────
 
 type Category = "enumerator (excludes project slots, asserted in the enumeration contract)" | "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)" | "by name (the caller's own mailbox)" | "per message" | "owner-level aggregate" | "writer" | "schema";
 const RATCHET: Record<string, { max: number; category: Category; why: string }> = {
-  "src/cli.ts": { max: 7, category: "by name (the caller's own mailbox)", why: "inbox/read/status/watch/hook paths all take an agent; the whole-store counter in `status` is an owner-level aggregate" },
+  "src/project-backlog.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T982 counts only non-slot deliveries and withholds office-linked mail. Pending digest coverage requires the current held lead of that office." },
+  "src/catchup.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T943: a catch-up restart counts and lists the open copies of ONE mailbox (d.agent=?): the held identity, or a project slot only after projectSlotFor checked the lead inside its own lease; lists no mailbox names" },
+  "src/cli.ts": { max: 6, category: "by name (the caller's own mailbox)", why: "inbox/read/status/watch/hook paths all take an agent; the whole-store counter in `status` is an owner-level aggregate" },
   "src/diagnostics.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "scoped to one mailbox argument" },
-  "src/lead-escalation.ts": { max: 1, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "officeBacklog counts one office's unacked copies (metadata only); it lists no mailbox names (d.agent = one office slot; test/lead-escalation.test.ts)" },
+  "src/lead-escalation.ts": { max: 2, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "officeBacklog counts one office's unacked copies (metadata only); it lists no mailbox names (d.agent = one office slot; test/lead-escalation.test.ts); T972: an EXISTS per office copy over that one message's other deliveries (is another live copy held), naming no mailbox" },
   "src/lead-controls.ts": { max: 1, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "T597 runAutoResponse reads one office's unread copies (d.agent = one office slot) for their senders; it lists no mailbox names (test/lead-controls.test.ts)" },
   "src/doctor.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "strandedMail recognises slots and shows the lead's remedy instead of 'claim'" },
-  "src/handoff.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T159: mbx_handoff's open-thread context for the held identity (d.agent=?); lists threads, never mailbox names" },
+  "src/handoff.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "T159: mbx_handoff's open-thread context for the held identity (d.agent=?); T833: openThreadCount for one named identity (moved from mcp.ts); lists threads, never mailbox names" },
   "src/hud.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "counts for the session's own agent" },
-  "src/identity-cleanup.ts": { max: 9, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "prune names exclude slots; forwarding uses moveUnread (T495); T494 adds only a canonical-source delivery-state scan and a per-message exact-target dedup lookup, neither enumerates names; migration tests assert project/lease boundaries and preserved history; owner forward still refuses slots" },
+  "src/identity-cleanup.ts": { max: 8, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "prune names exclude slots; forwarding uses moveUnread (T495); T494 adds only a canonical-source delivery-state scan and a per-message exact-target dedup lookup, neither enumerates names; migration tests assert project/lease boundaries and preserved history; owner forward still refuses slots" },
   "src/identity-status.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "identity listing" },
   "src/loop-detector.ts": { max: 1, category: "per message", why: "the recipient list of one message" },
-  "src/mcp.ts": { max: 4, category: "by name (the caller's own mailbox)", why: "handoff counts and the channel loop for the caller's agent; the idle-tick pre-check reads only the caller's own names and the slots readableSlots() returned inside its own read lease" },
-  "src/node.ts": { max: 15, category: "by name (the caller's own mailbox)", why: "inbox/ack/canSee/search and the writers; TBD-WAKE's per-sender wake rate counts one sender's deliveries to the named recipient; the project sections, mark-read and ack read only slots readableSlots() returns inside the holder's own lease" },
+  "src/mcp.ts": { max: 3, category: "by name (the caller's own mailbox)", why: "handoff counts and the channel loop for the caller's agent; the idle-tick pre-check reads only the caller's own names and the slots readableSlots() returned inside its own read lease" },
+  "src/hook-lines.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T973: the bound agent's own unacked live deliveries (d.agent=?) for the hook notices, shared by cli.ts hook() and the daemon; lists no mailbox names" },
+  "src/node.ts": { max: 18, category: "by name (the caller's own mailbox)", why: "inbox/ack/canSee/search and the writers; T927 ageSplit/needsReplySplit count the named agent's own copies (d.agent=?); TBD-WAKE's per-sender wake rate counts one sender's deliveries to the named recipient; the project sections, mark-read, ack and ackCopies (T897: one named copy's state per name) read only slots readableSlots() returns inside the holder's own lease" },
   "src/prompt-hook.ts": { max: 2, category: "by name (the caller's own mailbox)", why: "the Claude prompt fast path: the bound agent's own unacked deliveries and read-for-30-min check (d.agent=?); counts and ids only" },
   "src/probe.ts": { max: 1, category: "per message", why: "one message and one target" },
   "src/relay-move.ts": { max: 1, category: "per message", why: "0.5.64 relay move: EXISTS over one message's deliveries (was it delivered here at all); lists no mailbox names" },
   "src/project-inbox.ts": { max: 3, category: "by name (the caller's own mailbox)", why: "T595: unread/settled counts and the existing mail of ONE named source mailbox (agent=?); never lists mailbox names; a slot source is refused" },
-  "src/project-ledger.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "members' deliveries, plus the caller-aware exclusion of project-mailbox mail before LIMIT (asserted over MCP in project-mailbox-mcp.test.ts)" },
+  "src/project-ledger.ts": { max: 4, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "Members' deliveries and caller-aware exclusion of project mailbox mail before LIMIT (project-mailbox-mcp.test.ts). T1010 moves the prune check here from identity-cleanup. It counts copies outside the ledger for one pending.agent=? and returns no names or message IDs (identity-forward-project.test.ts)." },
   "src/project-mailbox.ts": { max: 1, category: "writer", why: "allocation checks that a slot name has no deliveries" },
   "src/receipts.ts": { max: 1, category: "per message", why: "the recipients of one message; a slot shows as a project mailbox" },
   "src/relay-v2.ts": { max: 1, category: "per message", why: "re-queues receipts for one message" },
-  "src/roster.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T801: untaken counts per mailbox for live roster rows, with notSlot(); matched only against identity names" },
+  "src/liveness.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T1004: one shared untaken count query for CLI and MCP roster rows, with notSlot(); matched only against local identity names" },
   "src/resume-notice.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T189: the resume notice's open-thread count for the bound agent (d.agent=?); counts only, lists no names" },
   "src/retention.ts": { max: 7, category: "per message", why: "an unacked slot delivery keeps its message from being pruned; the 7th is pruneBatched's DELETE FROM deliveries for the ids in temp.prune_ids, the same per-message delete as prune() (PR #409)" },
-  "src/store.ts": { max: 3, category: "schema", why: "triggers and the legacy visibility backfill" },
-  "src/stranded.ts": { max: 3, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "established-name gated; a slot is recognised, not claimed" },
+  "src/store.ts": { max: 5, category: "schema", why: "triggers and the legacy visibility backfill; T913 deliverySource reads one (message, named mailbox) copy's source; T927 archivable selects only the named holder's own copies (d.agent=?)" },
+  "src/persona-gc.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T841: newest unacked id of one member persona already filtered as not a slot; enumerates nothing" },
+  "src/stranded.ts": { max: 5, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "established-name gated; a slot is recognised, not claimed. T835: surfaceStrandedToLead excludes slots in SQL (NOT GLOB SLOT_GLOB) and its subquery only names the slots a copy went to, to withhold other offices' subjects" },
   "src/sync-daemon.ts": { max: 2, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "cloud read model" },
   "src/unanswered.ts": { max: 4, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T765: the 2 h sweep lists agents with notSlot(); the auto-ack writer, the per-agent unanswered query and the alert note update work on one named mailbox or one message" },
   "src/wake-explain.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "TBD-WAKE: doctor wake lists recent mail for the one named recipient (d.agent=?); lists no mailbox names" },

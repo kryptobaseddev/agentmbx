@@ -1,6 +1,7 @@
 // T622: an in-place handover child is started with the released name and detectHost's
 // provisional mcp-<pid>. When this provider has exactly one hook-bound harness session,
 // the reclaimed lease and the identity.claim audit must carry that id.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";

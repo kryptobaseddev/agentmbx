@@ -1,4 +1,5 @@
 // T665: an exec handover must retain the held Codex thread without another hook bind.
+import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, cpSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";

@@ -6,9 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { canonical, sha256 } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
-import { inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
+import { ROLE_RE } from "./registry.ts";
+import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
 import { opencodeServeRoot } from "./opencode-provider.ts";
-import { procTable, recordedStartMatches } from "./proc.ts";
+import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
 import type { Store } from "./store.ts";
 import { identityTakeoverApprovalSchema, type IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { SCHEMA_VERSION } from "./store.ts";
@@ -17,7 +18,7 @@ const pid = z.number().int().positive(), label = z.string().min(1).max(300);
 // T813: plain TypeScript public types, so the published .d.ts never imports zod.
 export type IdentityControlDescriptor = { v: 1; cli: string; session_id: string; lease_session_id: string; control_key: string;
   mcp_pid: number; mcp_start: string; parent_pid: number; parent_start: string; agent: string; generation: string | null };
-export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined;
+export type IdentityControlRequest = { v: 1; id: string; action: "claim" | "release" | "takeover"; name?: string | undefined; role?: string | undefined;
   approval?: IdentityTakeoverApproval | undefined; target: IdentityControlDescriptor; requester_pid: number; requester_start: string;
   created_at: number; expires_at: number; status: "pending" };
 const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
@@ -25,8 +26,9 @@ const descriptorSchema: z.ZodType<IdentityControlDescriptor> = z.object({ v: z.l
   mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
   generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema: z.ZodType<IdentityControlRequest> = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-  name: z.string().regex(NAME_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
-  created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval");
+  name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+  created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
+  .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
   status: "pending" | "completed" | "failed"; completed_at?: number; result?: unknown; error?: string;
 };
@@ -57,6 +59,24 @@ export function findIdentityControl(store: Store, cli: string, sessionId: string
   if (descriptor.cli !== cli || descriptor.session_id !== sessionId) throw fail("control endpoint identity mismatch");
   return descriptor;
 }
+/** T967: a shell of an agy conversation that no tool call named asks its process's MCP transport for the conversation's own
+ *  State (its own key and lease, as a tool call with its conversation id would create). The transport re-proves the requester. */
+export type AgyAdoption = { v: 1; session_id: string; control_key: string; requester_pid: number; requester_start: string; expires_at: number };
+const agyAdoptionSchema: z.ZodType<AgyAdoption> = z.object({ v: z.literal(1), session_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i),
+  control_key: label, requester_pid: pid, requester_start: label, expires_at: z.number().int().nonnegative() }).strict();
+export const agyAdoptionKey = (sessionId: string) => `agy-adopt:${sessionId}`;
+/** This transport's requests. Expired or malformed rows of any transport (a dead transport never reads its own) are swept first,
+ *  and the limit applies after the transport filter, so leftovers can never hide a live request. */
+export function pendingAgyAdoptions(store: Store, controlKey: string, now = Date.now()): AgyAdoption[] {
+  store.db.prepare(`DELETE FROM kv WHERE k GLOB 'agy-adopt:*' AND CASE WHEN json_valid(v)
+    THEN coalesce(json_extract(v,'$.expires_at') <= ?, 1) ELSE 1 END`).run(now);
+  return store.db.prepare(`SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' AND json_extract(v,'$.control_key')=? LIMIT 20`).all(controlKey).flatMap(row => {
+    try { const parsed = agyAdoptionSchema.safeParse(JSON.parse(row.v as string)); return parsed.success && parsed.data.control_key === controlKey ? [parsed.data] : []; }
+    catch { return []; }
+  });
+}
+export const requestAgyAdoption = (store: Store, a: AgyAdoption) => store.set(agyAdoptionKey(a.session_id), JSON.stringify(agyAdoptionSchema.parse(a)));
+
 export function listIdentityControls(store: Store): IdentityControlDescriptor[] {
   return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'identity-control:*'").all().flatMap(row => {
     try { const parsed = descriptorSchema.safeParse(JSON.parse(row.v as string)); return parsed.success ? [parsed.data] : []; }
@@ -80,15 +100,31 @@ const sameBirth = (p: ProcessEvidence, start: string): CallerVerdict =>
   p.alive === false || (p.start !== null && p.start !== start) ? "invalid" : p.alive === true && p.start === start ? "valid" : "unknown";
 
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
-export function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string): CallerProof {
-  const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid]);
+/** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
+export function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable = false): CallerProof {
+  // T935: in an MBXRPC1 request, a re-check (no reuseTable) answers only from reads it takes itself.
+  const view = reuseTable ? null : currentProcView(), restore = view?.since() ?? null;
+  // T958: the parents this request's selection walked join the re-check's one fresh read (8 pids at most, proc.ts TARGETED_MAX,
+  // read in parallel), so its walk answers from that read instead of one ps per parent. Every answer is still read after since().
+  const chain = view ? view.readChain(requesterPid, target.parent_pid, 8 - new Set([requesterPid, target.parent_pid, target.mcp_pid]).size) : [];
+  try { return inspectCaller(target, requesterPid, requesterStart, reuseTable, chain); } finally { restore?.(); }
+}
+
+function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable: boolean, chain: number[]): CallerProof {
+  const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid, ...chain]);
   const requester = evidence.get(requesterPid) ?? UNKNOWN_PROCESS, parent = evidence.get(target.parent_pid) ?? UNKNOWN_PROCESS, mcp = evidence.get(target.mcp_pid) ?? UNKNOWN_PROCESS;
-  // The ancestry walk must see a requester that may have spawned after any cached process table was
-  // taken, so it bypasses the shared short cache; the three-pid evidence above stays batched and cached.
-  const freshTable = procTable(0);
+  // The ancestry walk must see a requester that may have spawned after any cached process table was taken. T929: a table at
+  // most 1 s old answers only when it already holds this requester at its proven birth (the same process, so the same chain);
+  // otherwise, and whenever either birth cannot be compared, a fresh table is read. Only a table that answered is cached, and only
+  // reuseTable callers read it. The three-pid evidence above stays cached.
+  // T935: inside an MBXRPC1 request the walk reads only the pids it visits, fresh for this request (proc.ts ProcView).
+  const view = currentProcView()?.table() ?? null;
+  const cached = !view && reuseTable ? cachedProcTable(1000) : null, seen = cached?.get(requesterPid)?.start;
+  const freshTable = view ?? (cached && seen && recordedStartEpochMs(seen) !== null && recordedStartEpochMs(requesterStart) !== null
+    && recordedStartMatches(seen, requesterStart) ? cached : procTable(0));
   // A table without the requester (ps failed, or it predates the requester) cannot answer; one with it can, either way.
-  let current = requesterPid, ancestry: CallerVerdict = freshTable.has(requesterPid) ? "invalid" : "unknown";
-  for (let depth = 0; depth < 64; depth++) {
+  let current = requesterPid, ancestry: CallerVerdict = requesterPid === target.parent_pid ? "valid" : freshTable.has(requesterPid) ? "invalid" : "unknown";
+  for (let depth = 0; ancestry !== "valid" && depth < 64; depth++) {
     const next = freshTable.get(current)?.ppid;
     if (!next || next === current) break;
     // PID 1 can be the provider in a container. Its recorded birth and liveness
@@ -105,6 +141,8 @@ export function inspectIdentityControlCaller(target: IdentityControlDescriptor, 
     const requesterRoot = opencodeServeRoot(requesterPid, freshTable), mcpRoot = opencodeServeRoot(target.mcp_pid, freshTable);
     if (requesterRoot !== null && requesterRoot === mcpRoot) ancestry = "valid";
   }
+  // A walk a failed targeted read broke proves nothing either way.
+  if (ancestry !== "valid" && view?.unknown) ancestry = "unknown";
   const verdicts = [ancestry, sameBirth(requester, requesterStart), sameBirth(parent, target.parent_start), sameBirth(mcp, target.mcp_start)];
   const state: CallerVerdict = verdicts.includes("invalid") ? "invalid" : verdicts.every(v => v === "valid") ? "valid" : "unknown";
   // Freshness is measured from when the evidence was taken, not from when collection began:
@@ -113,17 +151,18 @@ export function inspectIdentityControlCaller(target: IdentityControlDescriptor, 
   return { at, valid: state === "valid", state };
 }
 
-export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval): IdentityControlRequest {
+export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string): IdentityControlRequest {
   if (action === "release" && name) throw fail("release does not accept a target name");
+  const caller = currentCaller();
   // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
   const { requester, proof } = retryUnknown(store, () => {
-    const requester = inspectLeaseProcess(process.pid);
-    return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, process.pid, requester.start) : null };
+    const requester = inspectLeaseProcess(caller.pid);
+    return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, caller.pid, requester.start) : null };
   }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
   if (!proof || !requester.start) throw fail("cannot verify requester process identity");
   const now = Date.now();
-  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
-    requester_pid: process.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
+  const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(approval ? { approval } : {}), target,
+    requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
   return store.tx(() => {
     if (!proof.valid || performance.now() - proof.at > 5000) throw fail("run this command inside the selected provider session; its process ancestry could not be verified");
     if (canonical(findIdentityControl(store, target.cli, target.session_id)) !== canonical(target)) throw fail("control endpoint changed; inspect the session again");

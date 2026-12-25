@@ -1,14 +1,37 @@
 // SQLite store (node:sqlite, WAL). One per host; every mbx process on the host opens it.
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { Envelope } from "./envelope.ts";
 import { privatePath } from "./private-files.ts";
+import { stage } from "./rpc-stages.ts";
 import { version } from "./version.ts";
+import { writeLockSeams } from "./write-lock.ts";
 
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
+/** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
+export type DeliverySource = "direct" | "routed" | "forwarded" | "owner-transferred" | "unknown";
+export const isImportedSource = (s: string | null | undefined): boolean => s === "forwarded" || s === "owner-transferred";
+/**
+ * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
+ * work (direct, routed or unknown); false for imported backlog (forwarded or owner-transferred), which is still listed,
+ * searchable and readable, but never wakes and is counted apart.
+ */
+export const IMPORTED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))";
+/** T927: the delivery aliased `d` was archived by its holder (delivery_archive). Archived mail is still listed with --all, searchable
+ *  and readable, but never live: no wake, no notice, no unread, needs-reply or untaken count. Its ack state is untouched. */
+export const ARCHIVED_DELIVERY_SQL = "EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)";
+export const LIVE_DELIVERY_SQL = `(NOT ${IMPORTED_DELIVERY_SQL} AND NOT ${ARCHIVED_DELIVERY_SQL})`;
+/** T927: a needs-reply message `m` is resolved once the reader (bound address `?`) replied later in its thread, and expired once
+ *  past its reply_by (bound now `?`): the optional UTC time a sender puts in the envelope's signed metadata. Neither is pending. */
+export const REPLY_RESOLVED_SQL = "EXISTS (SELECT 1 FROM messages r WHERE r.thread=m.thread AND r.from_addr=? AND r.ts >= m.ts AND r.id <> m.id)";
+export const REPLY_EXPIRED_SQL = "coalesce(julianday(json_extract(m.envelope,'$.metadata.reply_by')) < julianday(?), 0)";
+/** The same predicate for an UPDATE or DELETE on deliveries itself (no `d` alias). */
+export const LIVE_DELIVERY_ROW_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "deliveries.");
+/** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
+export const unreadPhrase = (live: number, forwarded: number): string => forwarded ? `${live} live / ${forwarded} forwarded unread` : `${live} unread`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
@@ -21,6 +44,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread, ts);
 CREATE INDEX IF NOT EXISTS messages_received ON messages(received_at);
 CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr, id);
+-- T961: the inbox pages by (ts, id) over a mailbox's deliveries; this covers that sort and the --from and --since filters, so the
+-- page is chosen without reading each message's row. Additive: an older reader ignores it (no version change).
+CREATE INDEX IF NOT EXISTS messages_page ON messages(id, ts, from_addr);
 CREATE TRIGGER IF NOT EXISTS messages_writer_version BEFORE INSERT ON messages BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, body, content='messages', content_rowid='rowid');
@@ -30,6 +56,8 @@ CREATE TABLE IF NOT EXISTS deliveries (   -- one row per (message, recipient age
   msg_id TEXT NOT NULL REFERENCES messages(id), agent TEXT NOT NULL, state TEXT NOT NULL,
   updated_at TEXT NOT NULL, note TEXT, PRIMARY KEY (msg_id, agent));
 CREATE INDEX IF NOT EXISTS deliveries_agent ON deliveries(agent, state);
+-- T983: the project backlog seeks only pending delivery states, independently of settled history.
+CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(state, msg_id, agent) WHERE state <> 'acked';
 CREATE TRIGGER IF NOT EXISTS deliveries_writer_version BEFORE INSERT ON deliveries BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 -- First visibility ordering only: retained events never authorize current mailbox reads.
@@ -44,6 +72,16 @@ CREATE TABLE IF NOT EXISTS mailbox_pruned (
 -- Ids of pruned messages (T167): receive() treats them as duplicates, so a relay restore or a late LAN retry never
 -- delivers acked, pruned mail again as new. Kept PRUNED_ID_KEEP_DAYS (src/retention.ts). Additive: no version change.
 CREATE TABLE IF NOT EXISTS pruned_ids (id TEXT PRIMARY KEY, pruned_at TEXT NOT NULL) WITHOUT ROWID;
+-- T913: where each delivery came from: direct, routed (through an alias), forwarded or owner-transferred (moved by moveUnread,
+-- with the mailbox it came from in origin). Additive, no version change: a delivery with no row here is 'unknown' (written
+-- before T913 or by an older process) and counts as live work, exactly as before. Never inferred from aliases or recipients.
+CREATE TABLE IF NOT EXISTS delivery_sources (
+  msg_id TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL, origin TEXT, at TEXT NOT NULL, PRIMARY KEY (msg_id, agent)) WITHOUT ROWID;
+-- T927: deliveries their holder archived (agentmbx archive --before), by batch so one undo restores exactly that batch. Additive, no
+-- version change: archiving changes no delivery state (never an ack) and deletes nothing (never retention).
+CREATE TABLE IF NOT EXISTS delivery_archive (
+  msg_id TEXT NOT NULL, agent TEXT NOT NULL, batch TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (msg_id, agent)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS delivery_archive_batch ON delivery_archive(agent, batch);
 CREATE TRIGGER IF NOT EXISTS deliveries_visibility AFTER INSERT ON deliveries BEGIN
   INSERT OR IGNORE INTO mailbox_visibility (mailbox,message_id) VALUES (new.agent,new.msg_id); END;
 CREATE TABLE IF NOT EXISTS outbox (       -- envelopes waiting to reach a paired host
@@ -151,6 +189,10 @@ CREATE TABLE IF NOT EXISTS peers (
 CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, sub TEXT NOT NULL, grant TEXT NOT NULL, exp TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS wakes (agent TEXT NOT NULL, thread TEXT, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (at TEXT NOT NULL, event TEXT NOT NULL, detail TEXT);
+-- T980: local and remote receipts look up actions for one message. Only index usable actions,
+-- so an unrelated malformed historical detail cannot prevent opening the store.
+CREATE INDEX IF NOT EXISTS audit_peer_message ON audit(json_extract(detail,'$.msg'))
+  WHERE event='peer_action' AND json_valid(detail);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Observation-only provenance history, independent of mailbox personas and the expiring v1 taint key.
 -- Additive: old runtimes ignore it and keep their existing policy/approval semantics.
@@ -250,6 +292,9 @@ export interface BusyRetryOptions {
   maxDelayMs?: number;
   /** When given, each attempt's SQLite busy_timeout is cut to the time left, so the deadline also bounds SQLite's own wait. */
   store?: Store;
+  /** T938: the most one attempt's SQLite busy_timeout may be. SQLite counts its busy wait by the sleeps it asked for, not by the
+   *  clock, so on a loaded host one long wait runs well past its timeout; short attempts keep a tight deadline on the clock. */
+  sliceMs?: number;
   now?: () => number;
   sleep?: (ms: number) => void;
   random?: () => number;
@@ -266,18 +311,34 @@ export function withBusyRetry<T>(fn: (leftMs: number) => T, o: BusyRetryOptions 
   const now = o.now ?? Date.now, sleep = o.sleep ?? sleepSync, random = o.random ?? Math.random;
   const deadline = o.deadlineMs ?? busyDeadlineMs(), base = Math.max(1, o.baseDelayMs ?? 50), max = Math.max(base, o.maxDelayMs ?? 2000);
   const started = now(), normal = busyTimeoutMs();
+  // T939: restore the busy_timeout in effect before the call (a daemon RPC sets one from its caller's deadline), not the default.
+  const prior = o.store ? o.store.busyTimeout() : normal;
   for (let attempt = 1, ceiling = base; ; attempt++, ceiling = Math.min(max, ceiling * 2)) {
     const left = deadline - (now() - started);
-    if (o.store) o.store.setBusyTimeout(Math.max(1, Math.min(normal, left)));
+    if (o.store) o.store.setBusyTimeout(Math.max(1, Math.min(normal, o.sliceMs ?? normal, left)));
     try { return fn(Math.max(1, left)); }
     catch (error) {
       if (!isStoreBusy(error)) throw error;
       const wait = Math.round(ceiling / 2 + random() * (ceiling / 2));
       if (now() - started + wait >= deadline) throw new StoreBusyError(attempt, now() - started, error);
       sleep(wait);
-    } finally { if (o.store) try { o.store.setBusyTimeout(normal); } catch { /* a closed store keeps its error */ } }
+    } finally { if (o.store) try { o.store.setBusyTimeout(prior); } catch { /* a closed store keeps its error */ } }
   }
 }
+
+const afterCommits = new WeakMap<object, (() => void)[]>();
+/** T949: run `fn` once `db`'s outermost Store transaction commits, or now outside one. If the outermost transaction rolls
+ *  back, `fn` is dropped. A rolled-back inner savepoint does not drop what it queued: `fn` still runs when the outer
+ *  transaction commits, which costs only one needless push pass. */
+export function afterCommit(db: DatabaseSync, fn: () => void): void {
+  if (!db.isTransaction) { fn(); return; }
+  let queued = afterCommits.get(db);
+  if (!queued) afterCommits.set(db, queued = []);
+  queued.push(fn);
+}
+
+/** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
+export const STATEMENT_CACHE_MAX = 256;
 
 export class Store {
   db: DatabaseSync;
@@ -287,6 +348,10 @@ export class Store {
   readonly #home: string;
   private txDepth = 0;
   private txFailure: { error: unknown } | null = null;
+  /** T966: this connection's prepared statements by SQL text, most recently used last (see STATEMENT_CACHE_MAX). Only this Store's
+   *  own handle fills it and close() empties it, so a statement never outlives or crosses its connection. A statement whose
+   *  iterate() ran leaves it (its lazy cursor stays its caller's); every other run resets the statement and clears its bindings. */
+  readonly #statements = new Map<string, { raw: StatementSync; guarded: StatementSync }>();
   constructor(home: string, options: { allowIdentityMigration?: boolean; host?: string } = {}) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     this.#home = home;
@@ -311,6 +376,8 @@ export class Store {
             this.txFailure = { error }; throw error;
           }
           try {
+            if (property === "prepare" && object === this.#rawDb && args.length === 1 && typeof args[0] === "string") return this.#prepared(args[0], () => Reflect.apply(value, object, args) as StatementSync, guarded);
+            if (property === "iterate" && object instanceof StatementSync && this.#statements.get(object.sourceSQL)?.raw === object) this.#statements.delete(object.sourceSQL);
             const result = Reflect.apply(value, object, args);
             return property === "prepare" || property === "iterate" || property === Symbol.iterator ? guarded(result) : result;
           } catch (error) {
@@ -335,6 +402,8 @@ export class Store {
       assertMigrationAllowed();
       privatePath(home, 0o700);
       privatePath(join(home, "mbx.db"), 0o600, false, existed);
+      // T837: a new store returns freed pages (housekeeping.ts compactStore); the mode only takes effect before the first table.
+      if (!existed) this.db.exec("PRAGMA auto_vacuum=INCREMENTAL");
       if (this.db.prepare("PRAGMA journal_mode").get()!.journal_mode !== "wal") this.db.exec("PRAGMA journal_mode=WAL");
       this.db.exec("PRAGMA foreign_keys=ON");
       const configPath = join(home, "config.json");
@@ -391,8 +460,19 @@ export class Store {
     } catch (e) { this.db.close(); throw e; }
     opening.getStore()?.stores.push(this);
   }
-  close() { this.db.close(); }
+  close() { this.#statements.clear(); this.db.close(); }
+  /** T966: the cached statement for `sql` on this connection, else `make()`'s, kept (compiling one is 10-20 us; a send prepares
+   *  about 25). A failed prepare throws and keeps nothing. */
+  #prepared(sql: string, compile: () => StatementSync, guard: (s: StatementSync) => StatementSync): StatementSync {
+    const hit = this.#statements.get(sql);
+    if (hit) { this.#statements.delete(sql); this.#statements.set(sql, hit); return hit.guarded; }
+    const raw = compile(), guarded = guard(raw);
+    this.#statements.set(sql, { raw, guarded });
+    if (this.#statements.size > STATEMENT_CACHE_MAX) this.#statements.delete(this.#statements.keys().next().value!);
+    return guarded;
+  }
   /** This connection's SQLite wait for a lock, in ms (PRAGMA busy_timeout). */
+  busyTimeout(): number { return Number((this.#rawDb.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout); }
   setBusyTimeout(ms: number) { this.#rawDb.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(ms))}`); }
 
   schemaVersion(): number { return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version; }
@@ -440,7 +520,9 @@ export class Store {
     const asked = depth || readOnly ? 0 : performance.now();
     this.db.exec(depth ? `SAVEPOINT ${savepoint}` : readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
     const locked = depth || readOnly ? 0 : performance.now();
+    if (locked) { stage("store: begin (write lock)"); writeLockSeams.open++; }
     this.txDepth++;
+    let committed = false;
     try {
       const r = fn();
       if (r && typeof (r as { then?: unknown }).then === "function") {
@@ -451,7 +533,10 @@ export class Store {
       const failure = this.txFailure as { error: unknown } | null;
       if (failure) throw failure.error;
       if (!this.#rawDb.isTransaction) throw new Error("SQLite transaction ended before its callback returned");
+      if (locked) stage("store: rest of the transaction");
       this.db.exec(depth ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+      if (locked) stage("store: commit (WAL write)");
+      committed = !depth;
       return r;
     } catch (e) {
       if (!this.#rawDb.isTransaction) this.txFailure ??= { error: e };
@@ -465,7 +550,14 @@ export class Store {
       throw original;
     } finally {
       this.txDepth = depth; if (!depth) this.txFailure = null;
+      if (locked) writeLockSeams.open--;
       if (locked) this.noteSlowTransaction(locked - asked, performance.now() - locked);
+      const queued = depth ? undefined : afterCommits.get(this.db);
+      if (queued) {
+        afterCommits.delete(this.db);
+        if (committed) for (const fn of queued) try { fn(); } catch { /* advisory work after the commit never fails it */ }
+        if (committed) stage("store: after-commit hooks (wake bump touch)");
+      }
     }
   }
 
@@ -515,8 +607,56 @@ export class Store {
     });
   }
 
-  addDelivery(msgId: string, agent: string, state: DeliveryState = "delivered") {
-    this.db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,NULL)").run(msgId, agent, state, new Date().toISOString());
+  /** Deliver once. T913: a new delivery records its source (default direct); null leaves it unknown (a legacy import). An
+   *  existing delivery keeps its state and its source. */
+  addDelivery(msgId: string, agent: string, state: DeliveryState = "delivered", source: { source: Exclude<DeliverySource, "unknown">; origin?: string | null } | null = { source: "direct" }) {
+    const at = new Date().toISOString();
+    const r = this.db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,NULL)").run(msgId, agent, state, at);
+    if (r.changes > 0 && source) this.setDeliverySource(msgId, agent, source.source, source.origin ?? null, at);
+  }
+
+  setDeliverySource(msgId: string, agent: string, source: Exclude<DeliverySource, "unknown">, origin: string | null, at = new Date().toISOString()) {
+    this.db.prepare("INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(msgId, agent, source, origin, at);
+  }
+
+  /** T913: `agent`'s copy of `msgId` and where it came from; null when `agent` has no copy. */
+  deliverySource(msgId: string, agent: string): { source: DeliverySource; origin: string | null } | null {
+    const row = this.db.prepare(`SELECT ds.source, ds.origin FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
+      WHERE d.msg_id=? AND d.agent=?`).get(msgId, agent) as { source: DeliverySource | null; origin: string | null } | undefined;
+    return row ? { source: row.source ?? "unknown", origin: row.origin } : null;
+  }
+
+  /** T927: `agent`'s own unacked, unarchived copies of mail both sent and received before `before` (a UTC ISO time). */
+  private archivable(agent: string, before: string) {
+    return { sql: `FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state <> 'acked' AND m.ts < ? AND m.received_at < ? AND NOT ${ARCHIVED_DELIVERY_SQL}`, args: [agent, before, before] };
+  }
+
+  /** T927: what archive would take, changing nothing: counts and up to `sample` ids, oldest first. */
+  archivePreview(agent: string, before: string, sample = 10): { total: number; unread: number; read: number; needs_reply: number; sample: string[] } {
+    const q = this.archivable(agent, before);
+    const c = this.db.prepare(`SELECT count(*) total, coalesce(sum(d.state <> 'read'), 0) unread, coalesce(sum(d.state = 'read'), 0) read,
+      coalesce(sum(json_extract(m.envelope,'$.needs_reply') = 1), 0) needs_reply ${q.sql}`).get(...q.args) as { total: number; unread: number; read: number; needs_reply: number };
+    const ids = (this.db.prepare(`SELECT m.id ${q.sql} ORDER BY m.ts, m.id LIMIT ?`).all(...q.args, sample) as { id: string }[]).map((r) => r.id);
+    return { ...c, sample: ids };
+  }
+
+  /** T927: archive those copies as one batch. Only `agent`'s own deliveries; mail arriving after this call is never in it. */
+  archive(agent: string, before: string): { batch: string; count: number } {
+    const q = this.archivable(agent, before), batch = `arc_${randomUUID().replace(/-/g, "").slice(0, 16)}`, at = new Date().toISOString();
+    return this.tx(() => {
+      const count = Number(this.db.prepare(`INSERT INTO delivery_archive (msg_id,agent,batch,at) SELECT d.msg_id, d.agent, ?, ? ${q.sql}`).run(batch, at, ...q.args).changes);
+      this.audit("mailbox.archived", { agent, batch, before, count });
+      return { batch, count };
+    });
+  }
+
+  /** T927: restore exactly one of `agent`'s archive batches; returns how many copies came back (0: no such batch for `agent`). */
+  unarchive(agent: string, batch: string): number {
+    return this.tx(() => {
+      const count = Number(this.db.prepare("DELETE FROM delivery_archive WHERE agent=? AND batch=?").run(agent, batch).changes);
+      if (count) this.audit("mailbox.unarchived", { agent, batch, count });
+      return count;
+    });
   }
 
   setDelivery(msgId: string, agent: string, state: DeliveryState, note: string | null = null) {
@@ -539,4 +679,6 @@ export interface MessageRow {
   id: string; ts: string; from_addr: string; thread: string; reply_to: string | null; kind: string; subject: string;
   body: string; envelope: string; origin: string; trust: string; authority: string | null; received_at: string;
   state?: string;
+  /** T913: the reader's copy's source (inbox, search and read fill it in); absent when not looked up. */
+  source?: DeliverySource; source_origin?: string | null;
 }

@@ -1,6 +1,6 @@
 // `agentmbx doctor`: one checklist that says what works, what doesn't, and the one command that fixes it.
 import { rotationLog } from "./key-rotation.ts";
-import { procStartEpochMs } from "./proc.ts";
+import { LSOF, procStartEpochMs, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { escalatedCount, phantomMailboxes, returnDays } from "./stranded.ts";
@@ -20,30 +20,34 @@ import { kimiDesktop, readDesktopPlugin } from "./kimi-desktop.ts";
 import { entryPath, installKind, version } from "./version.ts";
 import { activeLauncher, launcherPath, readLauncherTarget } from "./launcher.ts";
 import { GROK_NO_PUSH, MbxNode, RETRY_HOURS, staleMcpKvCensus } from "./node.ts";
-import { isStoreBusy, withStoreBusyTimeout } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, isStoreBusy, withStoreBusyTimeout } from "./store.ts";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { ENVELOPE_VERSION } from "./envelope.ts";
 import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.ts";
+import { appVersionWarning } from "./service.ts";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.ts";
-import { currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired, type CliId, type SetupCtx } from "./setup.ts";
+import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired, type CliId, type SetupCtx } from "./setup.ts";
 import { mailboxLiveness } from "./receipts.ts";
 import { CODEX_VERSIONS } from "./codex-hook-trust.ts";
 import { liveWatcher } from "./wake.ts";
 import { findIdentityControl, listIdentityControls } from "./identity-control.ts";
 import { pruneCandidates } from "./identity-cleanup.ts";
+import { COMPACT_DEFAULTS, storeSpace } from "./housekeeping.ts";
 import { projectOf, staleProjectBindings } from "./registry.ts";
 import { resolveProject } from "./project-key.ts";
 import { deadHolderLeases, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
 import { providerLabel, sameLiveProvider } from "./identity-takeover.ts";
 import { conversationLoopLabel, detectConversationLoops } from "./loop-detector.ts";
 import { opencodeDuplicateLoopChecks } from "./opencode-duplicate-loop.ts";
-import { mbxProcessInventory, mcpOrphanCheck } from "./mcp-lifecycle.ts";
+import { connectorKey } from "./diagnostics.ts";
+import { mbxProcessInventory, mcpOrphanCheck, mcpRelayCheck, type MbxProcess } from "./mcp-lifecycle.ts";
 import { HUD_ALIVE_MAX_MS, hudAlivePath, hudSessionV2Path } from "./hud.ts";
 import { recentMcpStartupErrors } from "./logs.ts";
 import { connectorSkewChecks } from "./connector-skew.ts";
 import { peerDirectory } from "./peer-directory.ts";
+import { nexusPresenceCheck } from "./nexus-presence.ts";
 
 export type Level = "ok" | "fail" | "warn" | "info";
 /** `id` names the check family and never changes when the label wording does (doctor --json, agentmbx.doctor/v1).
@@ -82,7 +86,7 @@ export function storeBusyChecks(home: string, error?: unknown): Check[] {
     if (hooks > 2) out.push({ id: "store-busy-hooks", level: "warn", label: `${hooks} hook processes are running right now (oldest ${oldest.get("hook")}): hooks pile up when the store is held` });
   } catch { out.push({ id: "store-busy-processes", level: "info", label: "process listing unavailable" }); }
   try {
-    const l = spawnSync("lsof", ["-t", join(home, "mbx.db")], { encoding: "utf8", timeout: 2000 });
+    const l = spawnSync(LSOF, ["-t", join(home, "mbx.db")], { encoding: "utf8", timeout: 2000 });
     const pids = (l.stdout ?? "").split("\n").filter(Boolean);
     if (!l.error && l.status !== null) out.push({ id: "store-busy-open-files", level: "info", label: `${pids.length} process(es) have mbx.db open${pids.length ? ` (pids ${pids.slice(0, 12).join(", ")}${pids.length > 12 ? ", …" : ""})` : ""}` });
   } catch { /* no lsof */ }
@@ -113,6 +117,25 @@ export function processChecks(home: string): Check[] {
   return [{ id: "process-inventory", level: "info", label: `${inventory.processes.length} agentmbx MCP/watch process(es); read-only` },
     ...inventory.processes.map(p => ({ id: "process", subject: String(p.pid), level: "info" as const,
       label: `${p.kind} pid=${p.pid} ppid=${p.ppid} start=${p.start ?? "unknown"} client=${p.client}${p.clientPid ? ` (pid=${p.clientPid})` : ""} RSS=${p.rssBytes === null ? "unknown" : `${(p.rssBytes / 1024 ** 2).toFixed(1)} MiB`}` }))];
+}
+
+/** T933: an in-process MCP server is 60-150 MiB; one past this has grown (a leak, or an old build's whole-rollout reads). */
+export const MCP_RSS_WARN_BYTES = 500 * 1024 ** 2;
+const ageText = (ms: number) => { const m = Math.floor(ms / 60_000), d = Math.floor(m / 1440), h = Math.floor(m / 60) % 24;
+  return d ? `${d}d${h}h` : h ? `${h}h${m % 60}m` : `${m}m`; };
+/** T933: warn per MCP process above MCP_RSS_WARN_BYTES with its pid, age and the build it reported (connector:<pid>, same birth only). */
+export function oversizedMcpChecks(node: MbxNode | null, processes: MbxProcess[], now = Date.now()): Check[] {
+  return processes.filter(p => p.kind === "mcp" && p.alive !== false && (p.rssBytes ?? 0) > MCP_RSS_WARN_BYTES).map((p) => {
+    const born = p.start ? recordedStartEpochMs(p.start) : null;
+    let build = "unknown";
+    try {
+      const r = JSON.parse(node?.store.get(connectorKey(p.pid)) ?? "null") as { pid?: unknown; start?: unknown; version?: unknown } | null;
+      if (r?.pid === p.pid && typeof r.version === "string" && typeof r.start === "string" && p.start && recordedStartMatches(r.start, p.start)) build = r.version;
+    } catch { /* an unreadable report leaves the build unknown */ }
+    return { id: "mcp-oversized", subject: String(p.pid), level: "warn" as Level,
+      label: `MCP server pid ${p.pid} uses ${(p.rssBytes! / 1024 ** 2).toFixed(0)} MiB RSS (over ${MCP_RSS_WARN_BYTES / 1024 ** 2} MiB): age ${born === null ? "unknown" : ageText(now - born)}, build ${build}`,
+      fix: "restart the session that runs it (or let it move onto the daemon relay at an idle point); doctor never signals it" };
+  });
 }
 
 /** Observational only: doctor must never notify, mark deliveries or consume wake reservations. */
@@ -314,14 +337,17 @@ const STRANDED_MAX = 10;
  *  Phantom mailboxes (S2) get their own line and the `doctor --fix` hint. */
 export function strandedMail(node: MbxNode): Check[] {
   const phantoms = new Map(phantomMailboxes(node).map((p) => [p.name, p]));
-  const rows = node.store.db.prepare("SELECT agent name, COUNT(*) unread FROM deliveries WHERE state <> 'acked' GROUP BY agent HAVING unread > 0")
+  // T927: archived copies are retired by their holder, so they strand nothing.
+  const rows = node.store.db.prepare(`SELECT d.agent name, COUNT(*) unread FROM deliveries d WHERE d.state <> 'acked' AND NOT ${ARCHIVED_DELIVERY_SQL} GROUP BY d.agent HAVING unread > 0`)
     .all() as { name: string; unread: number }[];
   const stranded = rows.filter((r) => r.name !== "owner").map((r) => ({ ...r, liveness: mailboxLiveness(node, r.name) }))
-    .filter((r) => !r.liveness.live)
-    .map((r) => ({ name: r.name, unread: r.unread, detail: r.liveness.detail }))
+    .filter((r) => ["offline", "conflict", "unknown"].includes(r.liveness.state))
+    .map((r) => ({ name: r.name, unread: r.unread, detail: r.liveness.detail, uncertain: r.liveness.state !== "offline" }))
     .sort((a, b) => b.unread - a.unread || a.name.localeCompare(b.name));
   const days = returnDays(node);
   const out: Check[] = stranded.slice(0, STRANDED_MAX).map((s) => { const p = phantoms.get(s.name);
+    if (s.uncertain) return { id: "mail-holder-unknown", subject: s.name, level: "warn" as Level,
+      label: `${s.name}: holder unverified for ${s.unread} unacked message(s) — ${s.detail}` };
     const esc = escalatedCount(node, s.name);
     const escLabel = esc ? `; ${esc} urgent message(s) (alert/needs-reply) escalated to the owner with a desktop notice` : "";
     // T493: a project mailbox waits for its lead, not for a session to claim it.
@@ -335,7 +361,12 @@ export function strandedMail(node: MbxNode): Check[] {
     label: `${s.name}: ${s.unread} unread message(s) stranded — ${s.detail}${escLabel}`,
     fix: `the owning agent resumes it with mbx_identity {"action":"claim","name":"${s.name}"}, or the owner forwards the mail: agentmbx identity forward ${s.name} <to>`
       + (days && !node.establishedLocalName(s.name) ? `; ${s.name} is not an agent here, so new mail to it goes back to its sender after ${days} days` : "") }; });
-  if (stranded.length > STRANDED_MAX) out.push({ id: "stranded-mail-more", level: "warn" as Level, label: `… ${stranded.length - STRANDED_MAX} more mailbox(es) with stranded unread mail` });
+  if (stranded.length > STRANDED_MAX) {
+    const rest = stranded.slice(STRANDED_MAX);
+    const uncertain = rest.filter(s => s.uncertain).length;
+    out.push({ id: "stranded-mail-more", level: "warn" as Level,
+      label: `… ${rest.length - uncertain} more mailbox(es) with stranded unread mail` + (uncertain ? `, ${uncertain} with unverified holders` : "") });
+  }
   return out;
 }
 
@@ -358,6 +389,26 @@ export function projectLeadChecks(node: MbxNode, now = new Date()): Check[] {
   return out;
 }
 
+/** Antigravity keeps a conversation's tool list when it restarts an MCP instance (T967), so a conversation opened before the
+ *  restart may show no mbx tools. agy names no conversation's start: an mbx instance born after its agy process is the evidence
+ *  (conversations open since before the instance started), and unreadable births say so. Read-only. */
+export function agyMcpRestarts(node: MbxNode, graceMs = 30_000): Check[] {
+  const out: Check[] = [];
+  for (const d of listIdentityControls(node.store)) {
+    if (d.cli !== "agy" || !d.session_id.startsWith("mcp-") || d.session_id !== d.lease_session_id) continue; // one per instance
+    const mcp = inspectLeaseProcess(d.mcp_pid), agy = inspectLeaseProcess(d.parent_pid);
+    if (mcp.alive !== true || agy.alive !== true || mcp.start !== d.mcp_start || agy.start !== d.parent_start) continue; // not live now
+    const born = recordedStartEpochMs(d.mcp_start), agyBorn = recordedStartEpochMs(d.parent_start);
+    const subject = `agy pid ${d.parent_pid}`;
+    if (born === null || agyBorn === null) { out.push({ id: "agy-mcp-restart", subject, level: "info", label: `${subject}: cannot tell whether its mbx MCP instance (pid ${d.mcp_pid}) restarted after its conversations started` }); continue; }
+    if (born - agyBorn <= graceMs) continue;
+    out.push({ id: "agy-mcp-restart", subject, level: "warn",
+      label: `${subject}: its mbx MCP instance (pid ${d.mcp_pid}) restarted ${new Date(born).toISOString()}, ${Math.round((born - agyBorn) / 60_000)} min after agy started; a conversation open since before then keeps its old tool list and may show no mbx tools`,
+      fix: `reconnect: start a new agy conversation, or quit agy and resume it with agy --conversation <id>; until then, in that conversation's shell: agentmbx identity claim <name> --cli agy --session "$ANTIGRAVITY_CONVERSATION_ID"` });
+  }
+  return out;
+}
+
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
 export function pendingIdentities(node: MbxNode): Check[] {
   const out: Check[] = [];
@@ -375,6 +426,15 @@ export function pendingIdentities(node: MbxNode): Check[] {
       fix: `the holder finishes and releases (mbx_identity action=release), or the owner replaces it: agentmbx identity takeover ${remembered} --force --cli <provider> --session <id>` });
   }
   return out;
+}
+
+/** T837: store size and how much of it is free pages; the daemon returns them once the store is INCREMENTAL. Read-only. */
+export function storeSpaceCheck(node: MbxNode): Check {
+  const s = storeSpace(node.store), pct = Math.round(s.free_fraction * 100);
+  const label = `store ${Math.round(s.bytes / 1_048_576)} MB, ${pct}% free pages, auto_vacuum ${s.auto_vacuum}`;
+  return s.auto_vacuum !== "incremental" && s.free_fraction > COMPACT_DEFAULTS.minFreeFraction
+    ? { id: "store-space", level: "warn", label: `${label}: the daemon compacts it once on its next maintenance pass (one VACUUM, about a second)`, fix: "nothing to do: keep the daemon running (agentmbx daemon install)" }
+    : { id: "store-space", level: "info", label };
 }
 
 /** One line on how much `agentmbx identity prune` would retire (T211). Read-only. */
@@ -651,12 +711,13 @@ export function codexHooksChecks(ctx: SetupCtx): Check[] {
   if (!hooks || !wired(hooks)) return [];
   const fix = "Run agentmbx codex-hooks inspect or review Codex’s normal trust prompts. If hooks are unavailable, use MCP mbx_whoami then mbx_catchup";
   let features: unknown;
-  try { features = parseToml(readFileSync(join(ctx.home, ".codex", "config.toml"), "utf8")).features; }
+  const dir = codexDir(ctx.home), config = dir === join(ctx.home, ".codex") ? "~/.codex/config.toml" : join(dir, "config.toml");
+  try { features = parseToml(readFileSync(join(dir, "config.toml"), "utf8")).features; }
   catch {
-    return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but ~/.codex/config.toml is unreadable or invalid; native hook support and consent are unverified", fix }];
+    return [{ id: "codex-hooks", level: "warn", label: `codex: hooks are wired but ${config} is unreadable or invalid; native hook support and consent are unverified`, fix }];
   }
   if (features && typeof features === "object" && "hooks" in features && features.hooks === false)
-    return [{ id: "codex-hooks", level: "warn", label: "codex: hooks are wired but disabled in ~/.codex/config.toml (features.hooks=false); runtime overrides and consent are unverified", fix }];
+    return [{ id: "codex-hooks", level: "warn", label: `codex: hooks are wired but disabled in ${config} (features.hooks=false); runtime overrides and consent are unverified`, fix }];
   const checks: Check[] = [{ id: "codex-hooks", level: "info", label: "codex: hooks are wired; native hook support and consent are unverified from configuration alone", fix }];
   // T821: native enrollment trusts only reviewed Codex releases; a self-updated Codex is reported, never trusted blindly.
   const bin = ctx.which("codex");
@@ -881,6 +942,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}), ...(fix && fixArgv ? { fixArgv } : {}) });
   add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
   out.push(mcpOrphanCheck(mbxHome));
+  out.push(mcpRelayCheck(mbxHome));
   try {
     const errors = recentMcpStartupErrors(mbxHome);
     add("mcp-startup-errors", errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);
@@ -911,6 +973,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       out.push(await daemonReadiness(node));
     }
   }
+  { const inv = mbxProcessInventory(mbxHome); if (!inv.unavailable) out.push(...oversizedMcpChecks(node, inv.processes)); }
 
   for (const d of detect(ctx)) {
     if (!d.found) { if (d.why !== "not found") add({ id: "harness-detect", subject: d.cli }, "info", `${d.cli}: ${d.why}`); continue; }
@@ -965,7 +1028,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
   }
 
   if (node) {
-    for (const d of detect(ctx).filter((d) => d.found)) out.push(sessionReadiness(node, d.cli));
+    for (const d of detect(ctx).filter((d) => d.found)) out.push(sessionReadiness(node, d.cli), ...(d.cli === "agy" ? agyMcpRestarts(node) : []));
     for (const c of kimiServerHooks(ctx.home)) out.push(c);
     for (const c of kimiHookEvidence(node)) out.push(c);
     for (const c of nonExpiringYoloPolicies(node)) out.push(c);
@@ -988,7 +1051,12 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       const st = await keychainOwnerStatus(node.home);
       add("owner-key", st.ok ? "ok" : "fail", `owner key ${fingerprint(owner.public_key)} (macOS Keychain, Touch ID)${st.ok ? "" : `: ${st.detail}`}`,
         st.ok ? undefined : "reinstall AgentMBX.app (agentmbx daemon install); if the Keychain key is gone, move owner.json aside and run agentmbx owner init");
+      // T903: each owner signature reads the key; without trust macOS asks "agentmbx-auth wants to access key" every time.
+      if (st.ok && st.trusted === false) add("owner-key-trust", "warn", "macOS asks for your password each time AgentMBX signs as you: the owner key does not trust agentmbx-auth",
+        "agentmbx owner trust (macOS asks once, then never again for releases signed with the same certificate)", ["agentmbx", "owner", "trust"]);
     }
+    const stale = appVersionWarning();
+    if (stale) add("app-version", "warn", stale, "agentmbx setup", ["agentmbx", "setup"]);
     // T104: mail that relay depth kept from waking its mailbox
     for (const a of node.agents().filter((x) => x.host === node!.host)) {
       try {
@@ -1009,6 +1077,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     for (const c of identityClaimChurn(node)) out.push(c);
     for (const c of foreignSessionProvider(node)) out.push(c);
     out.push(pruneSummary(node));
+    out.push(storeSpaceCheck(node));
     out.push(staleBindingSummary(node));
     for (const c of projectKeyChecks(node)) out.push(c);
     const peers = node.peers();
@@ -1045,6 +1114,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       add({ id: "codex-notice-withdrawal", subject: String(pending.thread ?? pending.agent ?? "unknown") }, "warn", `codex: notice withdrawal unresolved (${retry.reason ?? "unknown"}) for ${pending.agent} thread ${pending.thread}, after ${retry.n ?? 0} attempt(s); automatic Codex wakes for it are held until it clears`,
         "the daemon retries with backoff; thread-missing usually means the thread's CODEX_HOME is not known to this host (T722)");
     }
+    { const c = nexusPresenceCheck(node); add(c.id, c.level, c.label, c.fix); } // T827
     const relay = process.env.MBX_RELAY_URL ?? (node.config as { relay?: string }).relay ?? null;
     if (relay) {
       // G13, T168: the client keys its enrolment by host key (v1) or by host key, relay key and epoch (v2). Only the flag
@@ -1207,7 +1277,7 @@ export function storeVersion(mbxHome: string): { path: string; schema_version: n
 /** The pid listening on the daemon port (lsof, bounded). Null when it cannot be told. */
 export function listenerPid(port: number): number | null {
   try {
-    const r = spawnSync("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8", timeout: 1500 });
+    const r = spawnSync(LSOF, ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8", timeout: 1500 });
     const pid = Number((r.stdout ?? "").split("\n")[0]);
     return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
   } catch { return null; }

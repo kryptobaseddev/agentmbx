@@ -5,7 +5,8 @@ export declare const TASK_OPS: readonly ["claim", "release", "progress", "block"
 export type TaskOp = (typeof TASK_OPS)[number];
 export declare const TASK_STAGES: readonly ["intent", "applied", "refused"];
 export type TaskStage = (typeof TASK_STAGES)[number];
-export declare const CLAIM_MODES: readonly ["acquire", "renew", "take-over"];
+/** take-over overrides an expired lease; force overrides a live one (owner-approved). Both carry the new epoch. */
+export declare const CLAIM_MODES: readonly ["acquire", "renew", "take-over", "force"];
 export declare const PROGRESS_STATES: readonly ["active", "testing", "in_review", "paused"];
 export declare const BLOCK_NEEDS: readonly ["owner", "agent", "external"];
 export declare const VERDICTS: readonly ["met", "unmet"];
@@ -27,6 +28,7 @@ export declare const TASK_LIMITS: {
     readonly maxNote: 4000;
     readonly maxReason: 2000;
     readonly maxBodyBytes: number;
+    readonly maxGrantBytes: 8192;
     readonly maxIntentHorizonMs: number;
 };
 export interface TaskHolder {
@@ -135,11 +137,15 @@ export interface TaskChildSpec {
     title: string;
     acceptance: string[];
 }
-/** Prose that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
+/** Content that belongs to a task message. It rides in the sealed body, never in relay-readable metadata. */
 export interface TaskBodyContent {
     note?: string;
     reason?: string;
     children?: TaskChildSpec[];
+    /** A CLEO Nexus mutation grant: a compact JWS exactly as Nexus issued it. Sealed content, never meta. AgentMBX treats it
+     *  as opaque: checkTaskBody checks its form only (three base64url segments, at most TASK_LIMITS.maxGrantBytes) and never
+     *  decodes or verifies it; CLEO does. */
+    mutation_grant?: string;
 }
 /** Null when x is valid task body content. */
 export declare function checkTaskBody(x: unknown): string | null;

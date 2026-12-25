@@ -4,9 +4,10 @@
 // unverified-sender fallback. Every function is synchronous except identity claim/release, which wait for the holder.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fitSubject, MAX_SUBJECT_INPUT, type Envelope } from "./envelope.ts";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, trustLabel, type SendProvenanceScope } from "./node.ts";
+import { fitSubject, MAX_SUBJECT_INPUT, taskHintFields, type Envelope } from "./envelope.ts";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
+import { stage } from "./rpc-stages.ts";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { withCliIdentity } from "./cli-identity.ts";
 import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWarning, UNEVIDENCED_EXTERNAL, type SessionTaint } from "./session-taint.ts";
@@ -21,10 +22,13 @@ import { relayState, type RelayState } from "./relay-v2.ts";
 import { FLEET_SOURCE, fleetRead, type FleetRead, type FleetReadAgent, type FleetReadHost } from "./fleet.ts";
 import { fingerprint } from "./crypto.ts";
 import { version } from "./version.ts";
+import { nexusStatus as nexusStatusImpl, removeNexusLink, writeNexusLink } from "./nexus-presence.ts";
 
 export { MbxNode, defaultHome, DEFAULT_PORT };
 export type { Envelope, MessageRow, RecipientReceipt, IdentityControlReceipt, RelayState, FleetRead, FleetReadHost, FleetReadAgent };
 export { FLEET_SOURCE };
+// T943: the offline retry horizon shared with cleo sync (one value; a return at or beyond it must resync).
+export { RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "./catchup.ts";
 // task/v1 task-coordination helpers (pure; also exported from agentmbx/relay).
 export * from "./task-coord.ts";
 
@@ -74,7 +78,7 @@ export function toMbxError(error: unknown): MbxError {
   const code = busy ? "STORE_BUSY" : typeof e?.code === "string" ? e.code : "ERROR";
   const out = new MbxError(e instanceof Error ? e.message : String(error), code, exitCodeFor(busy ? { code: "STORE_BUSY" } : error), error);
   if (e instanceof Error) {
-    for (const k of ["id", "attempts", "waitedMs"] as const) { const v = (e as unknown as Record<string, unknown>)[k]; if (v !== undefined) (out as unknown as Record<string, unknown>)[k] = v; }
+    for (const k of ["id", "attempts", "waitedMs", "outcome"] as const) { const v = (e as unknown as Record<string, unknown>)[k]; if (v !== undefined) (out as unknown as Record<string, unknown>)[k] = v; }
   }
   return out;
 }
@@ -108,6 +112,9 @@ export interface SendInput extends Selection {
   receiptToken?: boolean;
   /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
   newMailbox?: boolean;
+  /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
+   *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
+  busyDeadlineMs?: number;
   /** Lease-free fallback sender when the caller holds no lease (the CLI passes its --as / session-name resolver). Defaults to input.as. */
   fallbackSender?: () => string;
 }
@@ -117,6 +124,8 @@ export type SendResult =
       envelope: Envelope; provenance?: unknown; receipt_token?: string; unverified: boolean }
   | { duplicate: true; id: string; thread: string | null; ref: string; recipients: []; warnings: string[]; receipt_token?: string; receipt_token_reissued?: boolean };
 
+/** T938: one SQLite busy wait under a caller's deadline (see SendInput.busyDeadlineMs). */
+const BUSY_SLICE_MS = 50;
 const splitTo = (to: string | string[]) => (Array.isArray(to) ? to : [to]).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
 
 /**
@@ -179,18 +188,23 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
     return dup?.code === "IDEMPOTENT_DUPLICATE" && dup.id ? dup.id : null;
   };
   let receiptToken: string | undefined, unverified = false;
+  stage("send: validate");
+  // T969: a `*` or `role:` audience is worked out before the send's write transaction (withAudience), never under its lock.
+  const held = <T>(fn: () => T): T => toList.some((t) => t === "*" || t.startsWith("role:")) ? node.withAudience(fn) : fn();
   const attempt = (): { duplicate: string } | { sent: ReturnType<MbxNode["send"]> } => {
     let entered = false;
     try {
-      return { sent: withCliIdentity(node, { as: input.as, cli: input.cli, session: input.session }, (me, descriptor) => {
+      return { sent: held(() => withCliIdentity(node, { as: input.as, cli: input.cli, session: input.session }, (me, descriptor) => {
         entered = true;
+        stage("send: caller identity and lease checks");
         duplicateOf(me);
         const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
+        stage("send: idempotency key and taint");
         const sent = noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
           context: input.context, payload, sources }), taint);
         if (input.receiptToken) receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
         return sent;
-      }) };
+      })) };
     } catch (error) {
       const dup = duplicateId(error);
       if (dup) return { duplicate: dup };
@@ -201,7 +215,7 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
       const prior = idemKey ? node.store.get(idemOf(sender)) : undefined;
       if (prior) return { duplicate: prior };
       try {
-        const sent = node.store.tx(() => {
+        const sent = held(() => node.store.tx(() => {
           const name = sender.split("@")[0];
           if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND released_at IS NULL").get(name))
             throw Object.assign(new Error("this sender name is leased; use its owning session or explicitly recover the identity"), { code: "IDENTITY_LEASE_REQUIRED" });
@@ -211,7 +225,7 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
           // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
           receiptToken = issueReceiptToken(node, sent.envelope.id);
           return sent;
-        });
+        }));
         sent.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
         unverified = true;
         return { sent };
@@ -222,39 +236,54 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
       }
     }
   };
-  const outcome = withBusyRetry(attempt, { store: node.store });
+  // T939: the work after the send's retry shares its budget and its BUSY_SLICE_MS waits, so a caller's deadline bounds it too.
+  const started = Date.now(), budget = input.busyDeadlineMs;
+  const busyRetry = <T>(fn: () => T): T => withBusyRetry(fn, { store: node.store,
+    ...(budget === undefined ? {} : { deadlineMs: Math.max(1, budget - (Date.now() - started)), sliceMs: BUSY_SLICE_MS, maxDelayMs: BUSY_SLICE_MS }) });
+  const outcome = busyRetry(attempt);
   if ("duplicate" in outcome) {
     const id = outcome.duplicate;
-    const row = node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id) as { thread: string } | undefined;
     // TBD-RCPT: only the token's hash is stored, so the first call's token cannot be shown again. When the original send had a
     // token, rotate it and return the new one, so a retry after a timeout still gets a usable token (the earlier token stops working).
-    const reissued = hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined;
+    // A busy store rolls the rotation back: this call then commits nothing and answers STORE_BUSY.
+    const { row, reissued } = busyRetry(() => ({
+      row: node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id) as { thread: string } | undefined,
+      reissued: hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined }));
     return { duplicate: true, id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, recipients: [], warnings: ["duplicate: same idempotency key"],
       ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) };
   }
   const r = outcome.sent;
-  const recipients = recipientReceipts(node, r.envelope.id, r.targets);
+  stage("send: lease release");
+  let recipients: RecipientReceipt[];
+  try { recipients = busyRetry(() => recipientReceipts(node, r.envelope.id, r.targets)); }
+  catch (error) {
+    if (!isStoreBusy(error) && (error as { code?: string }).code !== "STORE_BUSY") throw error;
+    throw Object.assign(new Error(`message ${r.envelope.id} was committed, but the store stayed locked while its delivery receipts were read; do not resend it`, { cause: error }),
+      { code: "STORE_BUSY", id: r.envelope.id, outcome: "committed" });
+  }
+  stage("send: delivery receipts");
   r.warnings.push(...offlineWarnings(recipients), ...(input.replyTo ? [] : rosterWarnings(node, recipients)), ...wakeWarnings(recipients, r.envelope, !!input.urgent), ...urgentWarnings(r.targets, !!input.urgent));
+  stage("send: warnings");
   return { duplicate: false, id: r.envelope.id, thread: r.envelope.thread, ref: `mbx:${r.envelope.id}@${node.host}`, recipients, local: r.local, remote: r.remote,
     warnings: r.warnings, envelope: r.envelope, unverified, ...(r.provenance ? { provenance: r.provenance } : {}), ...(receiptToken ? { receipt_token: receiptToken } : {}) };
 }
 
 /** One inbox entry: the same fields as agentmbx inbox --json. */
 export interface InboxItem { id: string; ts: string; from: string; to: string[]; subject: string; kind: string; thread: string; reply_to: string | null;
+  /** Up to three task references from this message. Read the full message for project scope. */
+  task_refs?: string[];
   needs_reply: boolean; refs: string[]; state: string; trust: string }
 
 /** The caller's inbox (read-only; needs the caller's current lease, like agentmbx inbox). */
 /** The caller's inbox (see inboxImpl). Throws only MbxError. */
-export function inbox(node: MbxNode, sel: Selection & { all?: boolean; needsReply?: boolean; from?: string; limit?: number } = {}): InboxItem[] { return guard(() => inboxImpl(node, sel)); }
+export function inbox(node: MbxNode, sel: Selection & InboxOptions = {}): InboxItem[] { return guard(() => inboxImpl(node, sel)); }
 
-function inboxImpl(node: MbxNode, sel: Selection & { all?: boolean; needsReply?: boolean; from?: string; limit?: number } = {}): InboxItem[] {
+function inboxImpl(node: MbxNode, sel: Selection & InboxOptions = {}): InboxItem[] {
   return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => {
-    let rows = node.inbox(me, { all: !!sel.all, limit: sel.limit ?? 500 });
-    if (sel.needsReply) rows = rows.filter((m) => (JSON.parse(m.envelope) as Envelope).needs_reply);
-    if (sel.from) rows = rows.filter((m) => m.from_addr === sel.from || m.from_addr.split("@")[0] === sel.from);
+    const rows = node.inbox(me, { ...sel, limit: sel.limit ?? 500 });
     return rows.map((m) => { const e = JSON.parse(m.envelope) as Envelope;
       return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
-        needs_reply: !!e.needs_reply, refs: e.refs, state: (m as MessageRow & { state?: string }).state ?? "", trust: trustLabel(m) }; });
+        needs_reply: !!e.needs_reply, refs: e.refs, state: (m as MessageRow & { state?: string }).state ?? "", trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs) }; });
   });
 }
 
@@ -343,6 +372,16 @@ function statusImpl(node: MbxNode, sel?: Selection): CoreStatus {
  */
 export function fleet(node: MbxNode, now = Date.now()): FleetRead | null { return guard(() => fleetRead((k) => node.store.get(k), now)); }
 
+/**
+ * T827: link this host to a Cleo Nexus host enrolment (what `agentmbx nexus link` does; CLEO calls either after it enrols
+ * this host's Ed25519 key). Only the public enrolment id and the API origin are stored. nexusStatus also returns the
+ * host name and public keys CLEO enrols (ed25519_pub, x25519_pub, base64url).
+ */
+export function nexusLink(node: MbxNode, enrolmentId: string, apiUrl: string): NexusStatus { return guard(() => { writeNexusLink(node.home, enrolmentId, apiUrl); return nexusStatusImpl(node); }); }
+export function nexusUnlink(node: MbxNode): boolean { return guard(() => removeNexusLink(node)); }
+export function nexusStatus(node: MbxNode): NexusStatus { return guard(() => nexusStatusImpl(node)); }
+export type NexusStatus = ReturnType<typeof nexusStatusImpl>;
+
 /** Open the mailbox store with the CLI's busy retry (MBX_BUSY_DEADLINE_MS). home defaults to MBX_HOME or ~/.local/share/agentmbx. */
 /** Open the mailbox store (see openNodeImpl). Throws only MbxError. */
 export function openNode(opts: { home?: string } = {}): MbxNode { return guard(() => openNodeImpl(opts)); }
@@ -361,7 +400,17 @@ export class Mailbox {
   readonly node: MbxNode; readonly selection: Selection;
   constructor(node: MbxNode, selection: Selection = {}) { this.node = node; this.selection = selection; }
   send(input: Omit<SendInput, keyof Selection> & Partial<Selection>): SendResult { return sendMessage(this.node, { ...this.selection, ...input }); }
-  inbox(opts: { all?: boolean; needsReply?: boolean; from?: string; limit?: number } = {}): InboxItem[] { return inbox(this.node, { ...this.selection, ...opts }); }
+  inbox(opts: InboxOptions = {}): InboxItem[] { return inbox(this.node, { ...this.selection, ...opts }); }
+  /** Search visible subjects and bodies without reading or acknowledging messages. */
+  search(query: string) {
+    return guard(() => withCliIdentity(this.node, { ...this.selection, readOnly: true },
+      me => this.node.search(query, 20, me).map(searchHit)));
+  }
+  /** Newest visible metadata per task, scoped to a project key or folder. */
+  searchTasks(tasks: readonly string[], project: string) {
+    return guard(() => withCliIdentity(this.node, { ...this.selection, readOnly: true },
+      me => this.node.searchTasks(tasks, me, project)));
+  }
   read(id: string, opts: { mode?: ReadMode } = {}) { return readMessage(this.node, id, { ...this.selection, ...opts }); }
   ack(ids: string | string[], opts: { note?: string; did?: string } = {}) { return ackMessages(this.node, Array.isArray(ids) ? ids : [ids], { ...this.selection, ...opts }); }
   status(): CoreStatus { return status(this.node, this.selection); }

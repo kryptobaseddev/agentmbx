@@ -20,6 +20,31 @@ export declare function installAppBundle(opts?: {
     copy?: (src: string, dst: string) => void;
     signed?: (app: string) => boolean;
 }): string | null;
+export declare const RELEASE_DOWNLOAD = "https://github.com/kryptobaseddev/agentmbx/releases/download";
+/** CFBundleShortVersionString of an app bundle, or null when it is missing or unreadable. */
+export declare function appVersion(app: string): string | null;
+/** Doctor (T832): a warning when the installed app (and its Touch ID helper) is older than this CLI, else null. */
+export declare function appVersionWarning(home?: string, cur?: string): string | null;
+export type Run = (file: string, args: string[]) => string;
+/**
+ * T832: npm updates the CLI but not ~/Applications/AgentMBX.app. When the installed app is missing or older than
+ * this CLI, install the signed release's macos-app asset: the manifest signature, sha256 and size must verify,
+ * `codesign --verify --strict` must pass, and a stably signed installed app is only replaced by one with the same
+ * agentmbx-auth designated requirement (the Keychain trusts the owner-key helper by it). Never throws: any failure
+ * leaves the installed app untouched and comes back as ok=false.
+ */
+export declare function refreshAppBundle(opts?: {
+    home?: string;
+    current?: string;
+    base?: string;
+    publicKey?: string;
+    exec?: Run;
+}): Promise<{
+    ok: boolean;
+    line: string;
+}>;
+/** The account's real home from the user database (null when unknown). */
+export declare function accountHome(): string | null;
 export type LaunchdOpts = {
     label: string;
     nodeBin: string;

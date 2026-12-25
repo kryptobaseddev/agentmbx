@@ -52,6 +52,38 @@ jobs:
           node scripts/build-sea.mjs
           node scripts/smoke-sea.mjs "build/agentmbx-$(node -p 'process.platform + "-" + process.arch')"
 
+  # T960: wall-clock regressions in the RPC and process-evidence code showed only on macOS release runs. A PR touching that code
+  # (or those tests) also runs just those two tests on macos-15. Not required: no other job needs it.
+  macos-timing-paths:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      hit: ${{ steps.diff.outputs.hit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: diff
+        # The PR's merge commit against its base parent.
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -qxE 'src/(daemon-rpc|proc|proc-reader|identity-leases)\.ts|test/(daemon-rpc|proc-evidence)\.test\.ts'
+          then echo hit=true >> "$GITHUB_OUTPUT"; else echo hit=false >> "$GITHUB_OUTPUT"; fi
+  macos-timing:
+    name: macos-15 rpc and proc-evidence
+    needs: macos-timing-paths
+    if: needs.macos-timing-paths.outputs.hit == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --test --test-concurrency=1 --test-timeout=240000 --test-force-exit test/daemon-rpc.test.ts test/proc-evidence.test.ts
+
   # The required check (.cleo/project-context.json pins "test (ubuntu-24.04)"): green only when every shard passed.
   test:
     name: test (${{ matrix.os }})

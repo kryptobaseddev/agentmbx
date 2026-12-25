@@ -13,12 +13,23 @@
 //   agentmbx-auth session-end       end the owner session now (no prompt)
 //   agentmbx-auth session-status    print the session's expiry (epoch seconds) or "none" (no prompt)
 //   agentmbx-auth routine <file>    print "routine" or "prompt": whether a live session covers this payload (no prompt)
+//   agentmbx-auth autonomy-start    prompt once, then EVERY recognised request signs without a prompt until ended (T831)
+//   agentmbx-auth autonomy-end      end owner autonomy now (no prompt)
+//   agentmbx-auth autonomy-status   print "on" or "off" (no prompt)
+//   agentmbx-auth trusted           print "yes" or "no": do the owner key items let this helper read them without a dialog? (T903, no prompt)
+//   agentmbx-auth trust             make the owner key items trust this helper by its code signature: macOS asks once, then no
+//                                   more "wants to access key" dialogs, across releases signed with the same certificate (T903)
 //
 // Owner session (T760, owner decision 2026-10-28): after one approval, ROUTINE requests (identity forward, project lead
 // record or revocation, a read/edit policy, a session clearance) sign without a prompt until it expires. Everything else
 // (YOLO, permissions or outward policies, revocations, devices, members, takeovers, unknown types) always prompts. The
 // session record is a second Keychain item whose content is signed by the owner key itself, so a record another
 // process wrote cannot open a session: an unreadable, unsigned or expired record is simply no session.
+//
+// Owner autonomy (T831, owner decision 2026-12-17: "fully autonomous, no owner gate"): after one approval, every
+// payload summarize() accepts signs with no prompt, on headless sessions too, until autonomy-end. Like the session, the
+// record is a Keychain item signed by the owner key, so no other process can switch it on. Malformed or unknown payloads
+// are still refused, and delete still prompts.
 //
 // The Keychain item (generic password, service "com.agentmbx.owner", account "owner") is created by this binary, so its
 // access list trusts only this binary: any other process that asks for it gets a Keychain dialog. The public key is kept
@@ -36,6 +47,7 @@ let service = "com.agentmbx.owner"
 let account = "owner"
 let sessionService = "com.agentmbx.owner-session"
 let sessionSeconds: Double = 8 * 3600
+let autonomyService = "com.agentmbx.owner-autonomy"
 
 enum Code: Int32 { case ok = 0, error = 1, usage = 2, noKey = 3, exists = 4, refused = 5, cancelled = 6, keychain = 7, wrongKey = 8, noGUI = 9 }
 
@@ -108,6 +120,11 @@ func clean(_ s: String, _ max: Int = 80) -> String {
 }
 
 func str(_ v: Any?) -> String? { (v as? String).map { clean($0) } }
+/** An integer JSON number, never a boolean (canonical() has already refused fractions). */
+func int(_ v: Any?) -> Int? {
+  guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+  return n.intValue
+}
 /** Security-bearing values (names, hosts, paths) are never shortened: the human must see exactly what is granted. */
 func strs(_ v: Any?) -> [String] {
   if let s = v as? String { return [clean(s, Int.max)] }
@@ -276,6 +293,81 @@ func summarizeRaw(_ o: [String: Any]) throws -> String {
     let date = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: expiry / 1000))
     return "Forward \(unread) unread message(s) from \(from)@\(host) to \(to)@\(host) (host key \(hostKey)); \(from) routes to \(to) from now on. Approval expires \(date)."
   }
+  if type == "lead-mode" { // src/lead-seat.ts makeLeadMode, leadModeSummary (T594-T596)
+    let base: Set<String> = ["v", "type", "id", "mode", "scope", "gen", "iat", "owner_fp"], keys = Set(o.keys)
+    guard keys.isSuperset(of: base), keys.subtracting(base).isSubset(of: ["order", "ladder"]), int(o["v"]) == 1,
+      let id = o["id"] as? String, (10...40).contains(id.count), let mode = o["mode"] as? String, ["strict", "balanced", "yolo", "inherit"].contains(mode),
+      let scope = o["scope"] as? String, (1...1024).contains(scope.count), let gen = int(o["gen"]), gen >= 1,
+      parseDate(o["iat"] as? String) != nil, let owner = o["owner_fp"] as? String, (4...64).contains(owner.count)
+    else { throw Refusal(reason: "incomplete lead mode record") }
+    guard [id, scope, owner].allSatisfy({ clean($0, Int.max) == $0 }) else { throw Refusal(reason: "lead mode record contains ambiguous display text") }
+    let global = scope == "*"
+    if mode == "inherit" && (global || keys.count != base.count) { throw Refusal(reason: "only a project lead mode can inherit, and an inherit record carries no order or escalation list") }
+    var note = ""
+    if keys.contains("order") {
+      guard let order = o["order"] as? [String], (1...16).contains(order.count),
+        order.allSatisfy({ $0.range(of: "^(role:)?[a-z0-9][a-z0-9._-]{0,39}$", options: .regularExpression) != nil })
+      else { throw Refusal(reason: "invalid lead succession order") }
+      note += " Succession prefers \(order.joined(separator: ", ")), in that order."
+    }
+    if keys.contains("ladder") {
+      guard let l = o["ladder"] as? [String: Any], Set(l.keys) == Set(["notice_s", "reassign_s", "owner_s"]),
+        let notice = int(l["notice_s"]), let reassign = int(l["reassign_s"]), let ownerS = int(l["owner_s"]),
+        [notice, reassign, ownerS].allSatisfy({ (60...7 * 86_400).contains($0) }), notice < reassign, reassign < ownerS
+      else { throw Refusal(reason: "invalid lead escalation list") }
+      note += " Escalation: notice at \(notice) s, reassign at \(reassign) s, owner at \(ownerS) s."
+    }
+    let text = global ? "Set the AgentMBX lead autonomy mode to \(mode) for every project without its own setting (generation \(gen))."
+      : mode == "inherit" ? "Remove the lead autonomy override of project \(scope); it inherits the global mode again (generation \(gen))."
+      : "Set the lead autonomy mode of project \(scope) to \(mode) (generation \(gen))."
+    let warn = mode == "yolo" ? "!!! YOLO LEAD MODE !!! Project leads will be appointed, replaced and given mail without asking you; you only see the audit.\n" : ""
+    return warn + text + note
+  }
+  if type == "project-cutover" { // src/project-inbox.ts planCutover, cutoverSummary (T595-T597, T901)
+    guard Set(o.keys) == Set(["v", "type", "id", "project", "key", "op", "source", "dest", "control", "guards", "preview", "iat", "exp"]), int(o["v"]) == 1,
+      let id = o["id"] as? String, (10...40).contains(id.count), let project = o["project"] as? String, (1...1024).contains(project.count),
+      let key = o["key"] as? String, (1...1024).contains(key.count),
+      let op = o["op"] as? String, ["keep", "transfer", "forward-retire", "close", "reopen", "member-add", "member-remove"].contains(op),
+      let source = o["source"] as? String, (1...200).contains(source.count),
+      let control = o["control"] as? String, ["inbox.disposition", "project.membership"].contains(control),
+      let g = o["guards"] as? [String: Any], let epoch = int(g["epoch"]), epoch >= 0, let modeGen = int(g["mode_gen"]), modeGen >= 0,
+      let pv = o["preview"] as? [String: Any], let pending = int(pv["pending"]), pending >= 0, let settled = int(pv["settled"]), settled >= 0,
+      let issued = parseDate(o["iat"] as? String), let exp = o["exp"] as? String, let expires = parseDate(exp),
+      expires > issued, expires.timeIntervalSince(issued) <= 15 * 60
+    else { throw Refusal(reason: "incomplete project cutover plan") }
+    let dest = o["dest"] as? String
+    let moves = op == "transfer" || op == "forward-retire"
+    guard moves == (dest != nil), (dest == nil || o["dest"] is String) else { throw Refusal(reason: "project cutover destination does not match its operation") }
+    if let d = dest { guard (1...200).contains(d.count) else { throw Refusal(reason: "incomplete project cutover plan") } }
+    guard ([id, project, key, source, exp] + (dest.map { [$0] } ?? [])).allSatisfy({ clean($0, Int.max) == $0 })
+    else { throw Refusal(reason: "project cutover plan contains ambiguous display text") }
+    let d = dest ?? ""
+    let what = op == "keep" ? "keep \(source)'s inbox with \(source) (nothing moves)"
+      : op == "transfer" ? "move \(pending) unread message(s) of \(source) to \(d); \(source) stays a mailbox"
+      : op == "forward-retire" ? "move \(pending) unread message(s) of \(source) to \(d), route \(source) to \(d) and retire \(source)"
+      : op == "close" ? "close \(source) to new mail (its \(pending + settled) accepted message(s) stay)"
+      : op == "reopen" ? "reopen \(source) to new mail" : op == "member-add" ? "add \(source) as a member" : "remove \(source) from the members"
+    return "Project \(project): \(what). Lead seat epoch \(epoch), mode generation \(modeGen). Plan \(id), expires \(exp)."
+  }
+  if type == "lead-grants" { // src/lead-grants.ts makeLeadGrants, leadGrantsSummary (T597)
+    guard Set(o.keys) == Set(["v", "type", "id", "lead", "classes", "agents", "iat", "exp", "owner_fp"]), int(o["v"]) == 1,
+      let id = o["id"] as? String, (10...40).contains(id.count), let lead = o["lead"] as? String, (10...40).contains(lead.count),
+      let owner = o["owner_fp"] as? String, (4...64).contains(owner.count),
+      let classes = o["classes"] as? [String], (1...8).contains(classes.count),
+      let agents = o["agents"] as? [String], (1...50).contains(agents.count),
+      let issued = parseDate(o["iat"] as? String), let exp = o["exp"] as? String, let expires = parseDate(exp),
+      expires > issued, expires.timeIntervalSince(issued) <= 720 * 3600
+    else { throw Refusal(reason: "incomplete lead grants") }
+    guard [id, lead, owner].allSatisfy({ clean($0, Int.max) == $0 }) else { throw Refusal(reason: "lead grants contain ambiguous display text") }
+    let acts: [String: String] = ["outward-reversible": "push a non-default branch and open a draft PR", "read": "inspect, verify and test", "edit": "make reversible changes inside the project"]
+    guard classes.allSatisfy({ acts[$0] != nil }), Set(classes).count == classes.count else { throw Refusal(reason: "lead grants delegate only read, edit and outward-reversible, each once") }
+    guard Set(agents).count == agents.count, agents == ["*"] || agents.allSatisfy({ $0.range(of: "^[a-z0-9][a-z0-9-]{1,39}$", options: .regularExpression) != nil })
+    else { throw Refusal(reason: "lead grants name \"*\" alone or mailbox names, each once") }
+    let who = agents == ["*"] ? "ANY persona that is a member of the lead's project (a session becomes a member by registering itself with mbx_identity)"
+      : "\(agents.joined(separator: ", ")), as members of the lead's project"
+    let how = classes == ["outward-reversible"] ? "with automatic approval" : "on that lead's requests"
+    return "Let \(who) \(classes.map { acts[$0]! }.joined(separator: " and ")) \(how), while the lead of lead record \(lead) is live and not tainted by outside content, until \(exp). It ends with that record or with a policy kill switch."
+  }
   if type != nil { throw Refusal(reason: "unknown record type \(clean(type!, 40))") }
   // owner grant (src/envelope.ts Grant without sig)
   if o["v"] as? Int == 2, let sub = o["sub"] as? String, sub.hasPrefix("session:"), let agent = str(o["agent"]), let host = str(o["host"]) {
@@ -357,6 +449,49 @@ func privateKey() -> Curve25519.Signing.PrivateKey {
   return key
 }
 
+// ---- Keychain access list (T903) --------------------------------------------------------------------------------
+// The login Keychain trusts the application that created an item. An item created by an earlier, differently signed
+// helper does not trust this one, so macOS shows "agentmbx-auth wants to access key" on every read, and "Allow" covers
+// that one read. trust() rewrites the item's access list in place (the item and its key bytes are never deleted or
+// copied) to trust this helper's designated requirement, which every release signed with the same certificate meets.
+func itemRef(_ q: [String: Any]) -> SecKeychainItem? {
+  var query = q
+  query[kSecReturnRef as String] = true
+  query[kSecMatchLimit as String] = kSecMatchLimitOne
+  var out: CFTypeRef?
+  guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let ref = out else { return nil }
+  return (ref as! SecKeychainItem)
+}
+
+/** Can this helper read the item without a dialog? Reads with user interaction disabled: macOS then fails the read with
+ *  errSecInteractionNotAllowed instead of asking. nil when the item is missing. The bytes read are discarded. */
+func trustsSelf(_ q: [String: Any]) -> Bool? {
+  var query = q
+  query[kSecReturnData as String] = true
+  query[kSecMatchLimit as String] = kSecMatchLimitOne
+  query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+  SecKeychainSetUserInteractionAllowed(false)
+  defer { SecKeychainSetUserInteractionAllowed(true) }
+  var out: CFTypeRef?
+  let st = SecItemCopyMatching(query as CFDictionary, &out)
+  out = nil
+  if st == errSecItemNotFound { return nil }
+  return st == errSecSuccess
+}
+
+/** T908: read the item once with the macOS dialog allowed. Its "Always Allow" adds this exact build to the item's access
+ *  list and partition list; nothing else does that without the keychain password. (Rewriting only the access list, as
+ *  T903 did, leaves the partition list, so the dialogs continued.) The bytes read are discarded. */
+func askAlwaysAllow(_ q: [String: Any]) -> OSStatus {
+  var query = q
+  query[kSecReturnData as String] = true
+  query[kSecMatchLimit as String] = kSecMatchLimitOne
+  var out: CFTypeRef?
+  let st = SecItemCopyMatching(query as CFDictionary, &out)
+  out = nil
+  return st
+}
+
 // ---- owner session (T760) ---------------------------------------------------------------------------------------
 /** Routine requests may sign under a live owner session; anything not listed here always prompts. */
 func isRoutine(_ o: [String: Any]) -> Bool {
@@ -400,6 +535,25 @@ func startSession(_ key: Curve25519.Signing.PrivateKey) -> Int? {
   add[kSecAttrLabel as String] = "AgentMBX owner session"
   add[kSecAttrComment as String] = "Routine AgentMBX owner requests sign without a prompt until this expires. Delete it to end the session."
   return SecItemAdd(add as CFDictionary, nil) == errSecSuccess ? exp : nil
+}
+
+// ---- owner autonomy (T831) --------------------------------------------------------------------------------------
+func autonomyQuery() -> [String: Any] {
+  [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: autonomyService, kSecAttrAccount as String: account]
+}
+func autonomyMessage(_ pub: Data) -> Data { "agentmbx-owner-autonomy/v1:\(pub.base64EncodedString())".data(using: .utf8)! }
+
+/** True only for an autonomy record signed by this owner key: missing, unreadable or unsigned is off. */
+func autonomyOn(_ pub: Data) -> Bool {
+  var q = autonomyQuery()
+  q[kSecReturnData as String] = true
+  q[kSecMatchLimit as String] = kSecMatchLimitOne
+  var out: CFTypeRef?
+  guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let raw = out as? Data,
+    let o = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+    let sigB64 = o["sig"] as? String, let sig = Data(base64Encoded: sigB64),
+    let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pub) else { return false }
+  return key.isValidSignature(sig, for: autonomyMessage(pub))
 }
 
 func isoSeconds(_ t: Int) -> String { ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double(t))) }
@@ -454,7 +608,9 @@ case "sign":
     die("refused: the payload names owner key \(clean(claimed, 40)), but this Keychain holds \(fingerprint(pub))", .wrongKey)
   }
   let routine = isRoutine(obj)
-  if routine, let exp = liveSession(pub) {
+  if autonomyOn(pub) {
+    FileHandle.standardError.write("agentmbx-auth: signed under owner autonomy (no prompt)\n".data(using: .utf8)!)
+  } else if routine, let exp = liveSession(pub) {
     // stderr line the CLI audits; stdout stays the bare signature
     FileHandle.standardError.write("agentmbx-auth: signed under the owner session (until \(isoSeconds(exp)))\n".data(using: .utf8)!)
   } else {
@@ -463,7 +619,7 @@ case "sign":
   let key = privateKey()
   guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
   guard let sig = try? key.signature(for: data) else { die("signing failed", .error) }
-  if routine, liveSession(pub) == nil, let exp = startSession(key) {
+  if routine, !autonomyOn(pub), liveSession(pub) == nil, let exp = startSession(key) {
     FileHandle.standardError.write("agentmbx-auth: owner session started (until \(isoSeconds(exp)))\n".data(using: .utf8)!)
   }
   print(sig.base64EncodedString())
@@ -493,6 +649,52 @@ case "session-status":
   guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
   print(liveSession(pub).map(String.init) ?? "none")
 
+case "autonomy-start":
+  guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-start", .usage) }
+  guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
+  approve("!!! FULL AUTONOMY !!! Agents on this Mac sign EVERY AgentMBX owner request (YOLO and outward policies, devices, members, revocations, takeovers, lead mode) with no further prompt, until you run: agentmbx owner autonomy off")
+  let key = privateKey()
+  guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
+  guard let sig = try? key.signature(for: autonomyMessage(pub)),
+    let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "sig": sig.base64EncodedString()]) else { die("signing failed", .error) }
+  SecItemDelete(autonomyQuery() as CFDictionary)
+  var add = autonomyQuery()
+  add[kSecValueData as String] = data
+  add[kSecAttrLabel as String] = "AgentMBX owner autonomy"
+  add[kSecAttrComment as String] = "Every AgentMBX owner request signs without a prompt while this exists. Delete it (agentmbx owner autonomy off) to end it."
+  let st = SecItemAdd(add as CFDictionary, nil)
+  guard st == errSecSuccess else { keychainDie(st) }
+  print("on")
+
+case "autonomy-end":
+  guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-end", .usage) }
+  let st = SecItemDelete(autonomyQuery() as CFDictionary)
+  guard st == errSecSuccess || st == errSecItemNotFound else { keychainDie(st) }
+  print("off")
+
+case "autonomy-status":
+  guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-status", .usage) }
+  guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
+  print(autonomyOn(pub) ? "on" : "off")
+
+case "trusted":
+  guard argv.count == 1 else { die("usage: agentmbx-auth trusted", .usage) }
+  guard storedPublicKey() != nil else { die("no owner key in the Keychain", .noKey) }
+  // The owner key, plus the session and autonomy records when they exist: each read is its own dialog.
+  let all = [baseQuery(), sessionQuery(), autonomyQuery()].compactMap { trustsSelf($0) }
+  print(!all.isEmpty && all.allSatisfy { $0 } ? "yes" : "no")
+
+case "trust":
+  guard argv.count == 1 else { die("usage: agentmbx-auth trust", .usage) }
+  guard storedPublicKey() != nil else { die("no owner key in the Keychain", .noKey) }
+  // T908: one dialog per item that still asks; the result is verified with a no-dialog read, never assumed.
+  for q in [baseQuery(), sessionQuery(), autonomyQuery()] where trustsSelf(q) == false {
+    let st = askAlwaysAllow(q)
+    guard st == errSecSuccess || st == errSecUserCanceled || st == errSecAuthFailed else { keychainDie(st) }
+  }
+  let all = [baseQuery(), sessionQuery(), autonomyQuery()].compactMap { trustsSelf($0) }
+  print(!all.isEmpty && all.allSatisfy { $0 } ? "trusted" : "untrusted")
+
 case "delete":
   guard argv.count == 1 else { die("usage: agentmbx-auth delete", .usage) }
   guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
@@ -508,5 +710,5 @@ case "selftest":
   print("{\"pub\":\"\(key.publicKey.rawRepresentation.base64EncodedString())\",\"sig\":\"\(sig.base64EncodedString())\"}")
 
 default:
-  die("usage: agentmbx-auth pubkey | init | sign <file> | summary <file> | check | delete | session-start | session-end | session-status", .usage)
+  die("usage: agentmbx-auth pubkey | init | sign <file> | summary <file> | check | delete | session-start | session-end | session-status | autonomy-start | autonomy-end | autonomy-status | trusted | trust", .usage)
 }

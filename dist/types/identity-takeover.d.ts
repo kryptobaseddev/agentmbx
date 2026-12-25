@@ -38,7 +38,7 @@ export declare function sameLiveProvider(holderPid: number, claimant: Pick<Ident
 /** The OpenCode serve that owns pid, or its parent when the serve walk cannot name one. */
 export declare function providerLabel(pid: number, table?: Map<number, import("./proc.ts").Proc>): string;
 /** T469: a live holder under this session's own provider is the caller's own MCP, and force is not consent to replace it. */
-export declare function refuseSelfTakeover(row: IdentityLease, claimant: IdentityControlDescriptor, evidence?: import("./identity-leases.ts").ProcessEvidence, lastActivity?: number): void;
+export declare function refuseSelfTakeover(row: IdentityLease, claimant: IdentityControlDescriptor, evidence?: import("./identity-leases.ts").ProcessEvidence, lastActivity?: number, ownProvider?: () => boolean): void;
 export declare function buildIdentityTakeover(node: MbxNode, claimant: IdentityControlDescriptor, name: string): IdentityTakeoverPayload;
 /** Caller prepares claimant process evidence first. Release, replacement, audit and nonce commit together. */
 export declare function applyIdentityTakeover<T>(node: MbxNode, leases: IdentityLeases, approval: IdentityTakeoverApproval, claimant: IdentityControlDescriptor, operation: () => T): T;

@@ -95,6 +95,10 @@ test("T493 AC2: the live lead sees the project mailbox as a labelled inbox secti
   const section = body.project_inboxes[0];
   assert.equal(section.project, "agentmbx"); assert.equal(section.key, CLEO_ID); assert.equal(section.unread, 2);
   assert.deepEqual((section.messages as Row[]).map((m) => m.id).sort(), [m1, m2].sort());
+  const recent = json(await call(lead, "mbx_inbox", { newest: true, limit: 1 }));
+  assert.deepEqual(recent.project_inboxes[0].messages.map((m: Row) => m.id), [section.messages[1].id]);
+  assert.equal(recent.project_inboxes[0].unread, 2, "the selected window does not change the office count");
+  assert.deepEqual(recent.messages.map((m: Row) => m.id), [personal]);
   assert.match(textOf(inbox), /Project mailbox agentmbx \(2 unread; stored once for the project, you read it as its lead\)/);
   assert.match(textOf(inbox), /→ project:agentmbx/, "the reserved slot name is not shown");
   assert.equal(textOf(inbox).includes(slot), false);
@@ -139,12 +143,15 @@ test("T493 AC2: a message that reached the lead personally and through the proje
   const lead = await w.connect(w.projA, { MBX_AGENT: "agentmbx-lead" });
   const before = json(await call(lead, "mbx_inbox"));
   assert.deepEqual([(before.messages as Row[]).length, before.project_inboxes[0].unread], [1, 1]);
-  await call(lead, "mbx_ack", { ids: [both] });
+  const first = textOf(await call(lead, "mbx_ack", { ids: [both] }));
+  // T897: the ack names the copy it drained and the office copy it left, with the exact call that drains it
+  assert.match(first, /\(your own copy\); still unacked: project agentmbx's copy \(ack again with project="agentmbx"\)/);
   let after = json(await call(lead, "mbx_inbox"));
   assert.deepEqual([(after.messages as Row[]).length, after.project_inboxes[0].unread], [0, 1], "the personal copy first; the project copy is not drained by accident");
   await call(lead, "mbx_ack", { ids: [both] });
   assert.equal(json(await call(lead, "mbx_inbox")).project_inboxes[0].unread, 1, "a repeat still leaves the project copy");
-  await call(lead, "mbx_ack", { ids: [both], project: "agentmbx" });
+  const last = textOf(await call(lead, "mbx_ack", { ids: [both], project: "agentmbx" }));
+  assert.match(last, /\(project agentmbx's copy\)/); assert.doesNotMatch(last, /still unacked/);
   after = json(await call(lead, "mbx_inbox"));
   assert.equal(after.project_inboxes[0].unread, 0);
   assert.ok(await refused(lead, "mbx_ack", { ids: [both], project: "no-such-project" }), "an unknown or unled project is refused");
@@ -267,4 +274,24 @@ test("T493 AC4: project mail is left out of the project ledger before the page l
   const mine = json(await call(author, "mbx_project", { limit: 100 })).messages as { id: string }[];
   assert.equal(privateIds.every((id) => mine.some((m) => m.id === id)), true);
   assert.match(textOf(await call(author, "mbx_read", { ids: [privateIds[0]!] })), /zebrafish secret body/);
+});
+
+test("T970 AC1: mbx_project view=office lists the lead's office newest first, metadata only, and marks nothing read; others are refused", async (t) => {
+  const w = world(t);
+  w.designate("agentmbx-lead");
+  const first = w.send(["agentmbx"]);
+  await new Promise((r) => setTimeout(r, 5));
+  const second = w.send(["agentmbx"], { kind: "request", needs_reply: true });
+  const lead = await w.connect(w.projA, { MBX_AGENT: "agentmbx-lead" });
+  const r = await call(lead, "mbx_project", { view: "office", limit: 1 });
+  const v = json(r);
+  assert.deepEqual(v.messages, [{ id: second, from: "agentmbx-builder@alpha", kind: "request", ts: v.messages[0].ts, needs_reply: true, source: "direct", copy: false }]);
+  assert.match(textOf(r), /newest first \(metadata only; nothing marked read\)/);
+  assert.equal(textOf(r).includes(SUBJECT) || textOf(r).includes("zebrafish"), false, "no subject or body");
+  const worker = await w.connect(w.projA, { MBX_AGENT: "worker" });
+  assert.match(await refused(worker, "mbx_project", { view: "office" }) ?? "", /only the lead/);
+  const d = w.db();
+  const states = d.prepare("SELECT state FROM deliveries WHERE msg_id IN (?,?)").all(first, second).map((x) => x.state);
+  d.close();
+  assert.deepEqual(states, ["delivered", "delivered"]);
 });

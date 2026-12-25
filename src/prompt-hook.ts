@@ -67,6 +67,22 @@ function writeState(file: string, state: State): void {
 
 export interface FastOptions { home: string; deadlineMs: number; input?: Record<string, unknown>; ppid?: number; now?: number; out?: (text: string) => void }
 
+/** The agent (and session row) a `cli` session is bound to, when the binding, its lease and its session row all agree and the session's provider
+ *  process is `ppid`; otherwise null (the full hook decides). Read-only. Shared by the prompt fast path and the daemon (T899, T973). */
+export function boundHookAgent(db: DatabaseSync, cli: string, sid: string, ppid: number): { agent: string; session: Row } | null {
+  const raw = (db.prepare("SELECT v FROM kv WHERE k=?").get(controlKey(cli, sid)) as { v: string } | undefined)?.v;
+  if (!raw) return null;
+  const d = JSON.parse(raw) as Descriptor;
+  if (d.cli !== cli || d.session_id !== sid || !d.agent || d.parent_pid !== ppid) return null;
+  const lease = db.prepare("SELECT token,key_fp,cli,session_id,holder_pid,holder_start,released_at FROM identity_leases WHERE name=?").get(d.agent) as Row | undefined;
+  if (!lease || lease.released_at !== null || lease.key_fp !== d.control_key || lease.cli !== d.cli || lease.session_id !== d.lease_session_id
+    || lease.holder_pid !== d.mcp_pid || lease.holder_start !== d.mcp_start || (d.generation !== sha(String(lease.token)))) return null;
+  const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli=? AND session_id=?").get(cli, sid) as Row | undefined;
+  if (!session || typeof session.session_key !== "string" || fingerprint(session.session_key) !== d.control_key || !session.pid) return null;
+  return { agent: d.agent, session };
+}
+export const claudeBoundAgent = (db: DatabaseSync, sid: string, ppid: number) => boundHookAgent(db, "claude", sid, ppid);
+
 /** Returns true when it handled the hook completely (printing nothing is also "handled"), false to run the full hook. Throws on a busy store. */
 export function runPromptFastPath(opts: FastOptions): boolean {
   const started = performance.now(), now = opts.now ?? Date.now(), ppid = opts.ppid ?? process.ppid;
@@ -86,22 +102,16 @@ export function runPromptFastPath(opts: FastOptions): boolean {
   let db: DatabaseSync;
   try { db = new DatabaseSync(dbFile, { readOnly: true }); } catch { return false; }
   let agent = "", brief = "", n = 0;
-  let unacked: { msg_id: string; state: string }[] = [];
+  let unacked: { msg_id: string; state: string; imported: number }[] = [], forwarded = 0;
   try {
     db.exec(`PRAGMA busy_timeout=${budget()}`);
     db.exec("PRAGMA query_only=ON");
     if ((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version !== FAST_SCHEMA_VERSION) return false;
     const kv = (k: string) => (db.prepare("SELECT v FROM kv WHERE k=?").get(k) as { v: string } | undefined)?.v;
-    const rawControl = kv(controlKey("claude", sid));
-    if (!rawControl) return false; // not bound (yet): the full hook binds it
-    const d = JSON.parse(rawControl) as Descriptor;
-    if (d.cli !== "claude" || d.session_id !== sid || !d.agent || d.parent_pid !== ppid) return false;
-    const lease = db.prepare("SELECT token,key_fp,cli,session_id,holder_pid,holder_start,released_at FROM identity_leases WHERE name=?").get(d.agent) as Row | undefined;
-    if (!lease || lease.released_at !== null || lease.key_fp !== d.control_key || lease.cli !== d.cli || lease.session_id !== d.lease_session_id
-      || lease.holder_pid !== d.mcp_pid || lease.holder_start !== d.mcp_start || (d.generation !== sha(String(lease.token)))) return false;
-    const session = db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE cli='claude' AND session_id=?").get(sid) as Row | undefined;
-    if (!session || typeof session.session_key !== "string" || fingerprint(session.session_key) !== d.control_key || !session.pid) return false;
-    agent = d.agent;
+    const bound = claudeBoundAgent(db, sid, ppid);
+    if (!bound) return false; // not bound (yet), or not this provider's binding: the full hook decides
+    agent = bound.agent;
+    const session = bound.session;
     const file = statePath(opts.home, sid), saved = readState(file);
     // The full hook keeps its dedupe markers in the store. A fresh session (no file yet), or one the full hook has run for since, starts from those,
     // so moving between the two paths neither repeats a notice nor swallows one.
@@ -116,7 +126,16 @@ export function runPromptFastPath(opts: FastOptions): boolean {
     const oldRead = db.prepare("SELECT 1 FROM deliveries WHERE agent=? AND state='read' AND updated_at<=? LIMIT 1").get(agent, new Date(now - REMIND_AFTER_MS).toISOString());
     if (oldRead && now - (state.fullAt ?? 0) > FULL_RECHECK_MS) { markFull(file, saved, now, true); return false; }
     db.exec(`PRAGMA busy_timeout=${budget()}`);
-    unacked = db.prepare("SELECT msg_id, state FROM deliveries WHERE agent=? AND state <> 'acked' ORDER BY msg_id").all(agent) as typeof unacked;
+    // T913 (mirrors LIVE_DELIVERY_SQL in src/store.ts): imported backlog never raises a notice and is counted apart. A store no
+    // process of this build has opened yet has no delivery_sources table, so every copy there is unknown, which is live.
+    const sources = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_sources'").get();
+    const imported = sources ? "EXISTS (SELECT 1 FROM delivery_sources ds WHERE ds.msg_id=d.msg_id AND ds.agent=d.agent AND ds.source IN ('forwarded','owner-transferred'))" : "0";
+    // T927 (mirrors ARCHIVED_DELIVERY_SQL): archived copies are neither live nor forwarded; a store without the table has none.
+    const archived = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_archive'").get()
+      ? "AND NOT EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)" : "";
+    unacked = db.prepare(`SELECT d.msg_id, d.state, ${imported} imported FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' ${archived} ORDER BY d.msg_id`).all(agent) as typeof unacked;
+    forwarded = unacked.filter(r => r.imported && r.state !== "read").length;
+    unacked = unacked.filter(r => !r.imported);
     brief = policyBrief(db, agent, host);
     n = unacked.filter(r => r.state !== "read").length;
     // ---- decide (mirrors cli.ts hook(): event "prompt", not a wake prompt) --------------------------------------------------
@@ -127,7 +146,7 @@ export function runPromptFastPath(opts: FastOptions): boolean {
     next.promptseen = ids;
     if (n && !wakePrompt && ids.some(id => !(state.promptseen ?? []).includes(id))) {
       const newBrief = brief && state.brief !== brief;
-      lines.push(`[mbx] ${n} unread${newBrief ? brief : ""}`);
+      lines.push(`[mbx] ${forwarded ? `${n} live / ${forwarded} forwarded unread` : `${n} unread`}${newBrief ? brief : ""}`);
       if (newBrief) next.brief = brief;
     }
     if (!wakePrompt) {

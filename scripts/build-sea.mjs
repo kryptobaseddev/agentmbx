@@ -27,7 +27,21 @@ mkdirSync(work, { recursive: true });
 
 // 1. bundle. The entry mirrors bin/agentmbx.js: hide ExperimentalWarning (node:sqlite), then run main().
 const bundle = join(work, "agentmbx.cjs");
+const worker = join(work, "daemon-rpc-worker.cjs");
+const options = {
+  bundle: true, platform: "node", target: "node24", format: "cjs", minify: false, legalComments: "inline",
+  // give import.meta.url a real value inside the CJS bundle (path lookups near the binary then fail softly, never crash)
+  banner: { js: 'const __agentmbx_import_meta_url = require("node:url").pathToFileURL(process.execPath).href;' },
+  define: {
+    "import.meta.url": "__agentmbx_import_meta_url",
+    __AGENTMBX_VERSION__: JSON.stringify(version),
+    __AGENTMBX_RELEASE_KEY__: JSON.stringify(process.env.AGENTMBX_RELEASE_PUBKEY || ""),
+  },
+  logOverride: { "empty-import-meta": "silent" },
+  logLevel: "warning",
+};
 await build({
+  ...options, outfile: bundle,
   stdin: {
     contents: `process.removeAllListeners("warning");
 process.on("warning", (w) => { if (w.name !== "ExperimentalWarning") console.warn(w); });
@@ -44,24 +58,14 @@ main().catch((e) => { process.stderr.write("agentmbx: " + (e && e.stack || e) + 
 }`,
     resolveDir: root, sourcefile: "sea-entry.cjs", loader: "js",
   },
-  bundle: true, platform: "node", target: "node24", format: "cjs", outfile: bundle, minify: false, legalComments: "inline",
-  // give import.meta.url a real value inside the CJS bundle (path lookups near the binary then fail softly, never crash)
-  banner: { js: 'const __agentmbx_import_meta_url = require("node:url").pathToFileURL(process.execPath).href;' },
-  define: {
-    "import.meta.url": "__agentmbx_import_meta_url",
-    __AGENTMBX_VERSION__: JSON.stringify(version),
-    __AGENTMBX_RELEASE_KEY__: JSON.stringify(process.env.AGENTMBX_RELEASE_PUBKEY || ""),
-  },
-  // import.meta.url is only used on the unbundled fallback paths, which the defines above short-circuit
-  logOverride: { "empty-import-meta": "silent" },
-  logLevel: "warning",
 });
+await build({ ...options, entryPoints: [join(root, "src/daemon-rpc-worker.ts")], outfile: worker });
 
 // 2. SEA preparation blob
 const blob = join(work, "sea-prep.blob");
 const seaConfig = join(work, "sea-config.json");
 writeFileSync(seaConfig, JSON.stringify({ main: bundle, output: blob, disableExperimentalSEAWarning: true, useSnapshot: false, useCodeCache: false,
-  assets: { "SKILL.md": join(root, "skill", "SKILL.md") } }, null, 2));
+  assets: { "SKILL.md": join(root, "skill", "SKILL.md"), "daemon-rpc-worker.cjs": worker } }, null, 2));
 run(process.execPath, ["--experimental-sea-config", seaConfig]);
 
 // 3. copy node, inject, sign

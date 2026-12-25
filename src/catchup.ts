@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { parseReplayFrame, replayMaximum } from "./replay.ts";
 import type { IdentityLease } from "./identity-leases.ts";
-import type { Store } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, type Store } from "./store.ts";
 
 export const catchupKey = (name: string) => `catchup:${name}`;
 /** The catch-up scope is the unfiltered replay scope; commits from filtered replay pages are refused. */
@@ -12,6 +12,14 @@ export const CATCHUP_FILTER = createHash("sha256").update(JSON.stringify([null, 
 /** Above this gap (or this age since the last captured page) the guided hint points at mbx_inbox first. */
 export const CATCHUP_HINT_MAX_MESSAGES = 500;
 export const CATCHUP_HINT_MAX_AGE_MS = 7 * 86_400_000;
+
+/**
+ * T943 (T928 design item 4): the one offline retry horizon AgentMBX and cleo sync share, the default relay retention
+ * (14 days) plus its dedup grace (7 days). Past it the relay may have dropped both the item and its dedup record, so a
+ * checkpoint last advanced at or beyond it answers RESYNC_REQUIRED instead of paging. cleo sync imports it from the package root.
+ */
+export const RESYNC_HORIZON_DAYS = 21;
+export const RESYNC_HORIZON_MS = RESYNC_HORIZON_DAYS * 86_400_000;
 
 export interface CatchupRecord { v: 1; epoch: string; position: number; filter: string; updated_at: number; by: string }
 
@@ -81,6 +89,33 @@ export function catchupHint(store: Store, name: string): string | null {
   return `[mbx] ${name} has ${missed} message(s) since ${new Date(record!.updated_at).toISOString().slice(0, 19)}Z not caught up on; call mbx_catchup to page through them, and commit each page (commit: <next_cursor>) after capturing it. mbx_inbox still shows what needs handling.`;
 }
 
+/** Visible and retention-pruned positions after `position`: what a checkpoint there has not captured. */
+function uncaptured(store: Store, mailbox: string, position: number): { visible: number; pruned: number } {
+  return { visible: Number(store.db.prepare("SELECT COUNT(*) n FROM mailbox_visibility WHERE mailbox=? AND seq>?").get(mailbox, position)!.n),
+    pruned: Number(store.db.prepare("SELECT COUNT(*) n FROM mailbox_pruned WHERE mailbox=? AND seq>?").get(mailbox, position)!.n) };
+}
+
+/**
+ * T943: a checkpoint last advanced at or beyond RESYNC_HORIZON_MS ago, with anything after it, refuses to page or
+ * commit with a typed RESYNC_REQUIRED, so a long absence is never paged over silently. Away counts from the last
+ * advance, never from a local arrival time: a host back from a partition inserts late mail with a fresh received_at,
+ * and mail the relay dropped meanwhile never arrives. A caught-up checkpoint (nothing after it) is never refused,
+ * however long the mailbox was quiet; quiet-then-new mail is refused too, conservatively. Recovery is explicit:
+ * restart "now" reports what it passes over and the open mail, then starts a fresh cursor at the end; restart "all"
+ * replays from the beginning.
+ */
+export function assertCatchupFresh(store: Store, mailbox: string, record: CatchupRecord, now = Date.now()): void {
+  const away = now - record.updated_at;
+  if (away < RESYNC_HORIZON_MS) return;
+  const left = uncaptured(store, mailbox, record.position);
+  if (!left.visible && !left.pruned) return;
+  throw Object.assign(new Error(`This checkpoint was last advanced ${Math.floor(away / 86_400_000)} day(s) ago, at or beyond the ${RESYNC_HORIZON_DAYS}-day retry horizon, and mail arrived after it: mail may have expired upstream. Call mbx_catchup with restart "now" for the open mail and a fresh cursor (restart "all" replays from the beginning); mbx_replay still reads the history.`), {
+    code: "RESYNC_REQUIRED",
+    resync_required: { reason: "away_past_horizon", away_ms: away, horizon_ms: RESYNC_HORIZON_MS, last_captured_at: new Date(record.updated_at).toISOString(),
+      position: record.position, missed: left.visible + left.pruned },
+  });
+}
+
 /**
  * Advance the checkpoint to a page the agent durably captured (spec R8). Monotonic only: rewinds fail,
  * identical re-commits are no-ops, and a rotated epoch refuses the commit until an explicit restart.
@@ -109,29 +144,48 @@ function parseCatchupCursor(cursor: string): ReturnType<typeof parseReplayFrame>
   }
 }
 
-export function commitCatchup(store: Store, name: string, cursor: string, by: string): { from: number; to: number; noop: boolean } {
+export function commitCatchup(store: Store, name: string, cursor: string, by: string, now = Date.now()): { from: number; to: number; noop: boolean } {
   const record = readCatchup(store, name) ?? fail("CURSOR_INVALID", "no catch-up checkpoint for this identity; call mbx_catchup without commit first");
   const epoch = store.get("replay:epoch") ?? fail("CURSOR_EXPIRED", "Replay generation is unavailable; initialize this store before catch-up");
   const frame = parseCatchupCursor(cursor);
   if (frame.mailbox !== name || frame.filter !== CATCHUP_FILTER) fail("CURSOR_SCOPE_MISMATCH", "catch-up commits must come from this identity's unfiltered catch-up pages");
   if (frame.epoch !== epoch) fail("CURSOR_EXPIRED", "the store was restored or reset; restart catch-up explicitly (restart: all | now)");
+  assertCatchupFresh(store, name, record, now);
   if (frame.end > replayMaximum(store, name)) fail("CURSOR_INVALID", "catch-up commit exceeds available history");
   if (frame.position < record.position) fail("CURSOR_INVALID", "catch-up commits never rewind; the stored checkpoint is ahead of this cursor");
   if (frame.position === record.position) return { from: record.position, to: frame.position, noop: true };
-  const next: CatchupRecord = { v: 1, epoch, position: frame.position, filter: CATCHUP_FILTER, updated_at: Date.now(), by };
+  const next: CatchupRecord = { v: 1, epoch, position: frame.position, filter: CATCHUP_FILTER, updated_at: now, by };
   store.set(catchupKey(name), JSON.stringify(next));
   store.audit("catchup.advance", { name, from: record.position, to: frame.position, by });
   return { from: record.position, to: frame.position, noop: false };
 }
 
 /** Explicit restart after epoch rotation or operator decision; audited, never silent. */
-export function restartCatchup(store: Store, name: string, mode: "all" | "now", by: string): CatchupRecord {
+export function restartCatchup(store: Store, name: string, mode: "all" | "now", by: string, now = Date.now()): RestartedCatchup {
+  return restartAt(store, catchupKey(name), readCatchup(store, name), name, mode, by, now);
+}
+
+/** Bound on the open-mail snapshot a restart returns; mbx_inbox lists the rest. */
+export const RESTART_OPEN_LIMIT = 50;
+export type RestartedCatchup = CatchupRecord & { skipped: { visible: number; pruned: number }; open: { total: number; ids: string[] } };
+
+/**
+ * T943: a restart says what it passes over (positions after the old checkpoint, none for "all") and returns the
+ * mailbox's open (unacked, unarchived) mail, oldest first and bounded, so a resync reconciles against what still needs
+ * handling. The fresh cursor starts at the end (or 0), never replays a captured page as new, and nothing is acked.
+ */
+function restartAt(store: Store, key: string, prior: CatchupRecord | null, mailbox: string, mode: "all" | "now", by: string, now: number): RestartedCatchup {
   const epoch = store.get("replay:epoch") ?? fail("CURSOR_EXPIRED", "Replay generation is unavailable; initialize this store before catch-up");
-  const position = mode === "now" ? replayMaximum(store, name) : 0;
-  const record: CatchupRecord = { v: 1, epoch, position, filter: CATCHUP_FILTER, updated_at: Date.now(), by };
-  store.set(catchupKey(name), JSON.stringify(record));
-  store.audit("catchup.restart", { name, mode, position, by });
-  return record;
+  const position = mode === "now" ? replayMaximum(store, mailbox) : 0;
+  const skipped = mode === "now" && prior && prior.epoch === epoch && prior.position < position
+    ? uncaptured(store, mailbox, prior.position) : { visible: 0, pruned: 0 };
+  const open = `FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}`;
+  const total = Number(store.db.prepare(`SELECT COUNT(*) n ${open}`).get(mailbox)!.n);
+  const ids = (store.db.prepare(`SELECT d.msg_id id ${open} ORDER BY d.rowid LIMIT ?`).all(mailbox, RESTART_OPEN_LIMIT) as { id: string }[]).map((r) => r.id);
+  const record: CatchupRecord = { v: 1, epoch, position, filter: CATCHUP_FILTER, updated_at: now, by };
+  store.set(key, JSON.stringify(record));
+  store.audit("catchup.restart", { name: mailbox, mode, position, skipped, by });
+  return { ...record, skipped, open: { total, ids } };
 }
 
 /** Rename carries the checkpoint with the identity (spec R4); release, retire and forward never touch it. */
@@ -175,26 +229,22 @@ export function ensureProjectCatchup(store: Store, slot: string, by: string, now
   return record;
 }
 
-export function commitProjectCatchup(store: Store, slot: string, cursor: string, by: string): { from: number; to: number; noop: boolean } {
+export function commitProjectCatchup(store: Store, slot: string, cursor: string, by: string, now = Date.now()): { from: number; to: number; noop: boolean } {
   const record = readProject(store, slot) ?? fail("CURSOR_INVALID", "no project catch-up checkpoint; call mbx_catchup without commit first");
   const epoch = store.get("replay:epoch") ?? fail("CURSOR_EXPIRED", "Replay generation is unavailable; initialize this store before catch-up");
   const frame = parseCatchupCursor(cursor);
   if (frame.mailbox !== slot || frame.filter !== CATCHUP_FILTER) fail("CURSOR_SCOPE_MISMATCH", "catch-up commits must come from this project mailbox's unfiltered catch-up pages");
   if (frame.epoch !== epoch) fail("CURSOR_EXPIRED", "the store was restored or reset; restart catch-up explicitly (restart: all | now)");
+  assertCatchupFresh(store, slot, record, now);
   if (frame.end > replayMaximum(store, slot)) fail("CURSOR_INVALID", "catch-up commit exceeds available history");
   if (frame.position < record.position) fail("CURSOR_INVALID", "catch-up commits never rewind; the stored checkpoint is ahead of this cursor");
   if (frame.position === record.position) return { from: record.position, to: frame.position, noop: true };
-  const next: CatchupRecord = { v: 1, epoch, position: frame.position, filter: CATCHUP_FILTER, updated_at: Date.now(), by };
+  const next: CatchupRecord = { v: 1, epoch, position: frame.position, filter: CATCHUP_FILTER, updated_at: now, by };
   store.set(projectCatchupKey(slot), JSON.stringify(next));
   store.audit("catchup.advance", { name: slot, from: record.position, to: frame.position, by });
   return { from: record.position, to: frame.position, noop: false };
 }
 
-export function restartProjectCatchup(store: Store, slot: string, mode: "all" | "now", by: string): CatchupRecord {
-  const epoch = store.get("replay:epoch") ?? fail("CURSOR_EXPIRED", "Replay generation is unavailable; initialize this store before catch-up");
-  const position = mode === "now" ? replayMaximum(store, slot) : 0;
-  const record: CatchupRecord = { v: 1, epoch, position, filter: CATCHUP_FILTER, updated_at: Date.now(), by };
-  store.set(projectCatchupKey(slot), JSON.stringify(record));
-  store.audit("catchup.restart", { name: slot, mode, position, by });
-  return record;
+export function restartProjectCatchup(store: Store, slot: string, mode: "all" | "now", by: string, now = Date.now()): RestartedCatchup {
+  return restartAt(store, projectCatchupKey(slot), readProject(store, slot), slot, mode, by, now);
 }

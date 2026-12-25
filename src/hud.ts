@@ -19,6 +19,8 @@ import { procStart } from "./proc.ts";
 import { updateAvailable } from "./update.ts";
 import { version } from "./version.ts";
 import type { MbxNode } from "./node.ts";
+import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
+import { readCloudEnrolment } from "./cloud-key.ts";
 
 export const HUD_SCHEMA = "mbx.status/v1" as const;
 export const HUD_ALIVE_MAX_MS = 10_000;
@@ -38,6 +40,8 @@ export interface HudStatus {
   read?: number;
   needs_reply: number;
   from_owner: number;
+  /** T913: imported backlog (forwarded or owner-transferred) not read yet. Counted apart from every field above; present only when non-zero. */
+  forwarded?: number;
   outbox_unsent: number;
   policy: string[];
   resolved_by: HudResolvedBy;
@@ -63,21 +67,54 @@ export const hudAlivePath = (home: string): string => join(hudDir(home), ".alive
 const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
-export function hudStatus(node: MbxNode, o: { agent: string | null; state: HudStatus["identity"]["state"]; resolvedBy: HudResolvedBy; candidates?: string[]; lostTo?: StatusLostTo }): HudStatus {
-  const name = o.agent;
-  const rows = name
-    ? node.store.db.prepare(`SELECT m.*, d.state AS delivery_state FROM deliveries d JOIN messages m ON m.id = d.msg_id
-        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string } & Parameters<MbxNode["authorityFor"]>[0])[]
-    : [];
-  let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0;
+type MailCounts = Required<Pick<HudStatus, "unread" | "new" | "read" | "needs_reply" | "from_owner">> & Pick<HudStatus, "forwarded">;
+const mailCounts = new WeakMap<MbxNode, { local: number; external: number; agents: Map<string, MailCounts> }>();
+
+// T918: a daemon tick used to materialize every unacked body and parse every envelope.
+// total_changes observes this connection, data_version observes commits by other connections.
+// Never read or populate the memo inside a transaction, which may roll back. Only counts
+// survive a tick. An authority-bearing mailbox always rechecks current grants and keys.
+function deliveryCounts(node: MbxNode, name: string | null): MailCounts {
+  if (!name) return { unread: 0, new: 0, read: 0, needs_reply: 0, from_owner: 0 };
+  const db = node.store.db;
+  let agents: Map<string, MailCounts> | undefined;
+  if (!db.isTransaction) {
+    const { local, external } = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get() as { local: number; external: number };
+    const prior = mailCounts.get(node);
+    if (prior && prior.local === local && prior.external === external) {
+      agents = prior.agents;
+      const hit = agents.get(name);
+      if (hit) return hit;
+    } else {
+      agents = new Map();
+      mailCounts.set(node, { local, external, agents });
+    }
+  }
+  // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
+  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d JOIN messages m ON m.id = d.msg_id
+        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number; archived: number } & Parameters<MbxNode["authorityFor"]>[0])[];
+  let hasAuthority = false;
+  let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
   for (const row of rows) {
+    if (!row.live) { if (!row.archived && row.delivery_state !== "read") forwarded += 1; continue; } // T927: archived counts nowhere
     unread += 1;
     if (row.delivery_state === "read") read += 1; else fresh += 1;
     const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown };
     if (e.needs_reply) needs_reply += 1;
-    if (e.authority != null && node.authorityFor(row)?.ok) from_owner += 1; // re-checked now, not just on arrival
+    if (e.authority != null) {
+      hasAuthority = true;
+      if (node.authorityFor(row)?.ok) from_owner += 1;
+    }
   }
+  const counts: MailCounts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
+  if (!hasAuthority && (unread || forwarded)) agents?.set(name, counts);
+  return counts;
+}
+
+/** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
+export function hudStatus(node: MbxNode, o: { agent: string | null; state: HudStatus["identity"]["state"]; resolvedBy: HudResolvedBy; candidates?: string[]; lostTo?: StatusLostTo }): HudStatus {
+  const name = o.agent;
+  const counts = deliveryCounts(node, name);
   const outbox = name
     ? node.store.db.prepare(`SELECT COUNT(DISTINCT o.msg_id) n FROM outbox o JOIN messages m ON m.id = o.msg_id
         WHERE substr(m.from_addr, 1, instr(m.from_addr, '@') - 1) = ?`).get(name) as { n: number }
@@ -88,7 +125,7 @@ export function hudStatus(node: MbxNode, o: { agent: string | null; state: HudSt
   return {
     schema: HUD_SCHEMA, mbx_version: version(), update_available: updateAvailable(node.store),
     identity: { name, role, state: o.state, ...(o.candidates ? { candidates: o.candidates } : {}), ...(o.lostTo ? { lost_to: o.lostTo } : {}) },
-    unread, new: fresh, read, needs_reply, from_owner,
+    ...counts,
     outbox_unsent: Number(outbox.n),
     policy: policies.map((p) => p.level),
     resolved_by: o.resolvedBy,
@@ -110,6 +147,7 @@ export function hudLine(snap: HudStatus): string {
   if (read) seg.push(`${read} read`);
   if (snap.needs_reply) seg.push(`${snap.needs_reply}↺`);
   if (snap.from_owner) seg.push(`owner:${snap.from_owner}`);
+  if (snap.forwarded) seg.push(`${snap.forwarded} fwd`);
   if (snap.outbox_unsent) seg.push(`${snap.outbox_unsent} unsent`);
   if (snap.update_available) seg.push(`*v${snap.update_available}`);
   return `mbx ${seg.join(" ")}`;
@@ -261,6 +299,11 @@ const WAKE_PATH: Record<string, string> = {
  * --schema mbx.status/v2` (T406); `sessionId` may be null for pid-resolved CLI calls, which skip the
  * lease/session-row lookups that need a session id.
  */
+/** T893: the account link is this host's cloud enrolment (`agentmbx login`, or `cleo login` via --from-cleo): its host id, else null. */
+function cloudAccount(home: string): string | null {
+  try { return readCloudEnrolment(home)?.host_id ?? null; } catch { return null; }
+}
+
 export function hudStatusV2(node: MbxNode, o: {
   cli: string;
   sessionId: string | null;
@@ -303,7 +346,7 @@ export function hudStatusV2(node: MbxNode, o: {
         ? (node.store.db.prepare(`SELECT m.id, m.from_addr AS sender, m.subject, m.kind, m.ts,
             json_extract(m.envelope, '$.needs_reply') AS needs_reply
             FROM deliveries d JOIN messages m ON m.id=d.msg_id
-            WHERE d.agent=? AND d.state<>'acked' ORDER BY m.ts DESC, m.id DESC LIMIT 3`)
+            WHERE d.agent=? AND d.state<>'acked' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 3`)
             .all(name) as unknown as { id: string; sender: string; subject: string; kind: string; ts: string; needs_reply: number | null }[])
             .map(m => ({ ...m, needs_reply: m.needs_reply === 1 }))
         : [] } : {}),
@@ -318,9 +361,9 @@ export function hudStatusV2(node: MbxNode, o: {
       ? {
           relay: { url: relayUrl, state: relay?.state ?? "unreachable", last_ack: relay?.at ?? null },
           key_ad_expiry: relay?.enc_ad_exp ?? null,
-          account: null, // no daemon-side account link until the cloud sync client (T402)
+          account: cloudAccount(node.home),
         }
-      : { relay: { url: null, state: "unset", last_ack: null }, key_ad_expiry: null, account: null },
+      : { relay: { url: null, state: "unset", last_ack: null }, key_ad_expiry: null, account: cloudAccount(node.home) },
     devices: node.peers().filter((p) => p.state === "approved").map((p) => ({
       host: p.host,
       address: p.addr,

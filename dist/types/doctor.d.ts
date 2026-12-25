@@ -2,6 +2,7 @@ import { type OpencodeHost } from "./opencode-provider.ts";
 import { readDesktopPlugin } from "./kimi-desktop.ts";
 import { MbxNode } from "./node.ts";
 import { type CliId, type SetupCtx } from "./setup.ts";
+import { type MbxProcess } from "./mcp-lifecycle.ts";
 export type Level = "ok" | "fail" | "warn" | "info";
 /** `id` names the check family and never changes when the label wording does (doctor --json, agentmbx.doctor/v1).
  *  A family that repeats per harness, session, mailbox or peer shares its id and names the instance in `subject`. */
@@ -25,6 +26,10 @@ export declare function storeBusyChecks(home: string, error?: unknown): Check[];
 export declare function kimiDesktopPluginChecks(desktop?: import("./kimi-desktop.ts").KimiDesktop | null, readPlugin?: typeof readDesktopPlugin): Promise<Check[]>;
 /** --processes observes only the process inventory; it never initializes or repairs the host. */
 export declare function processChecks(home: string): Check[];
+/** T933: an in-process MCP server is 60-150 MiB; one past this has grown (a leak, or an old build's whole-rollout reads). */
+export declare const MCP_RSS_WARN_BYTES: number;
+/** T933: warn per MCP process above MCP_RSS_WARN_BYTES with its pid, age and the build it reported (connector:<pid>, same birth only). */
+export declare function oversizedMcpChecks(node: MbxNode | null, processes: MbxProcess[], now?: number): Check[];
 /** Observational only: doctor must never notify, mark deliveries or consume wake reservations. */
 export declare function conversationLoopChecks(node: MbxNode, now?: number): Check[];
 export declare const CLAIM_CHURN_LIMIT = 5;
@@ -68,8 +73,14 @@ export declare function strandedMail(node: MbxNode): Check[];
  *  expired or revoked lead, no lead with office mail waiting, or office mail unread past the notice rung under a live lead;
  *  info: no lead and nothing waiting. Read-only: it never appoints, moves or notifies. */
 export declare function projectLeadChecks(node: MbxNode, now?: Date): Check[];
+/** Antigravity keeps a conversation's tool list when it restarts an MCP instance (T967), so a conversation opened before the
+ *  restart may show no mbx tools. agy names no conversation's start: an mbx instance born after its agy process is the evidence
+ *  (conversations open since before the instance started), and unreadable births say so. Read-only. */
+export declare function agyMcpRestarts(node: MbxNode, graceMs?: number): Check[];
 /** Live sessions waiting for the remembered identity another session currently holds (T211). Read-only. */
 export declare function pendingIdentities(node: MbxNode): Check[];
+/** T837: store size and how much of it is free pages; the daemon returns them once the store is INCREMENTAL. Read-only. */
+export declare function storeSpaceCheck(node: MbxNode): Check;
 /** One line on how much `agentmbx identity prune` would retire (T211). Read-only. */
 export declare function pruneSummary(node: MbxNode): Check;
 /** How many project bindings are older than another project for the same identity (T515). Read-only. */

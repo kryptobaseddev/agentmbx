@@ -26,7 +26,7 @@ for (const cli of ["codex", "opencode", "claude", "kimi"]) test(`${cli} initiali
   await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(import.meta.dirname, "../bin/agentmbx.js"), "mcp"],
     env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_CLI: cli, MBX_AGENT: "provisional", MBX_NO_DESKTOP: "1" } as Record<string, string> }));
   const shared = cli === "codex" || cli === "opencode", instructions = c.getInstructions()!;
-  assert.match(instructions, /call mbx_whoami first for your current mailbox identity and owner-signed policies/);
+  assert.match(instructions, /call mbx_whoami first for your current mailbox identity and owner-signed policies/i);
   assert.ok(!instructions.includes(basePolicy.slice(-6)), "base policy must not become transport-wide authority");
   assert.doesNotMatch(instructions, /owner-signed policy for provisional/);
   assert.match(instructions, /mbx_whoami/);

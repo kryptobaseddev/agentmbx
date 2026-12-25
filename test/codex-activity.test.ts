@@ -1,8 +1,9 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
 import { CodexActivity } from "../src/codex-activity.ts";
 import { activityKey, identityAvailability, parseActivity, SHARED_IDLE_MS } from "../src/identity-availability.ts";
 import { IdentityLeases, type IdentityLease, type ProcessEvidence } from "../src/identity-leases.ts";
@@ -95,6 +96,27 @@ for (const change of ["missing", "unreadable", "rotated", "truncated"])
     assert.equal(f.record(), false);
     assert.equal(identityAvailability({ lease: f.lease, activity: f.activity(), evidence: { alive: true, start: "birth" }, now: later }).claimable, true);
   });
+
+test("a growing rollout is read once, in bounded chunks, across heartbeats (T933)", t => {
+  const f = fixture(t), path = f.rollout(THREAD, f.claimed + 1000, "09", event("task_started", "a"));
+  const reads: number[] = [], readSync = fs.readSync;
+  let counting = false;
+  t.mock.method(fs, "readSync", (...a: Parameters<typeof readSync>) => { const n = readSync(...a); if (counting) reads.push(n); return n; });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const turns = (s: CodexActivity) => (s as unknown as { turns: Map<string, { open: boolean }> }).turns.get(THREAD)?.open;
+  const filler = `${JSON.stringify({ type: "response_item", payload: { output: "z".repeat(700_000) } })}\n`;
+  for (let i = 0; i < 40; i++) {
+    appendFileSync(path, filler + event(i % 2 ? "task_started" : "task_complete", "a"));
+    utimesSync(path, (f.claimed + 2000 + i * 1000) / 1000, (f.claimed + 2000 + i * 1000) / 1000);
+    counting = true; f.record(); counting = false;
+    assert.equal(turns(f.sampler), i % 2 === 1, `heartbeat ${i} tracks the open turn incrementally`);
+    const fresh = new CodexActivity(f.home); fresh.record(f.store, f.leases, f.holder);
+    assert.equal(turns(fresh), turns(f.sampler), "an incremental read agrees with a whole-file read");
+  }
+  assert.ok(Math.max(...reads) <= 1 << 20, "no single read exceeds one chunk");
+  assert.equal(reads.reduce((x, y) => x + y, 0), lstatSync(path).size, "40 heartbeats read the 28 MB rollout once in total, not once each");
+});
 
 test("non-event payloads and malformed rollouts cannot manufacture an open turn", t => {
   const f = fixture(t), path = f.rollout(THREAD, f.claimed - 1000, "09",

@@ -14,6 +14,7 @@
 // - Indexes are created here, not in SCHEMA: adding them to SCHEMA would change the schema definition hash and make
 //   the first opener after an upgrade (often a hook with a 150 ms budget) build an index over every audit row inside
 //   its migration transaction. They are built only once the table is small enough to index quickly.
+import { statSync } from "node:fs";
 import { budgetClock, noteHousekeepingBatch } from "./maintenance-clock.js";
 import { isStoreBusy } from "./store.js";
 export const HOUSEKEEPING_DEFAULTS = { auditDays: 30, wakesHours: 24, batchRows: 2000, budgetMs: 2000, indexMaxRows: 500_000, busyTimeoutMs: 150 };
@@ -153,4 +154,82 @@ export function storeFootprint(store) {
         const names = indexNames(store);
         return { bytes: p("page_count") * page_size, free_pages: p("freelist_count"), page_size, rows, indexes_missing: HOT_INDEXES.filter(ix => !names.has(ix.name)).map(ix => ix.name) };
     });
+}
+// ---- T837: give freed pages back to the filesystem ---------------------------------------------------------------------
+// Pruning frees pages but, with auto_vacuum off (every store before 0.5.76), never returns them: field data 2026-12-18 was a
+// 733 MB store with 380 MB on the freelist, paid for by every backup, copy and cold read. New stores are created INCREMENTAL
+// (store.ts). An existing store switches with ONE VACUUM, run here only when more than a quarter of it is free; measured on a
+// copy of that store it took 1.2 s (733 -> 331 MB), inside the 5 s busy timeout of every other writer, and it fails fast as
+// busy under this pass's short timeout when a writer holds the store, so the next pass retries. Once INCREMENTAL, each pass
+// returns free pages in small steps (PRAGMA incremental_vacuum), each its own short write.
+export const COMPACT_DEFAULTS = { minFreeFraction: 0.25, stepPages: 2048, budgetMs: 500 };
+/** The WAL size above which a pass tries a TRUNCATE checkpoint: a VACUUM writes the whole store through the WAL, and the
+ *  automatic (PASSIVE) checkpoint never shrinks the -wal file, so without this the space only moves from one file to the other. */
+export const WAL_TRUNCATE_BYTES = 64 * 1_048_576;
+const walBytes = (store) => {
+    const file = store.db.prepare("PRAGMA database_list").all().find((d) => d.name === "main")?.file;
+    try {
+        return file ? statSync(`${file}-wal`).size : 0;
+    }
+    catch {
+        return 0;
+    }
+};
+export function storeSpace(store) {
+    const p = (name) => Number(Object.values(store.db.prepare(`PRAGMA ${name}`).get())[0]);
+    const page_size = p("page_size"), pages = p("page_count"), free_pages = p("freelist_count"), av = p("auto_vacuum");
+    return { page_size, pages, free_pages, free_fraction: pages ? free_pages / pages : 0, bytes: page_size * pages, auto_vacuum: av === 2 ? "incremental" : av === 1 ? "full" : "none" };
+}
+/** One bounded compaction pass (daemon maintain timer). Never inside a transaction: VACUUM and incremental_vacuum need none. */
+export function compactStore(store, o = {}) {
+    const before = storeSpace(store), clock = o.clock ?? budgetClock, started = clock();
+    const r = { before, after: before, vacuumed: false, released_pages: 0, busy: false, wal_truncated: false };
+    try {
+        withBusyTimeout(store.db, o.busyTimeoutMs ?? HOUSEKEEPING_DEFAULTS.busyTimeoutMs, () => {
+            if (before.auto_vacuum !== "incremental") {
+                if (before.free_fraction <= (o.minFreeFraction ?? COMPACT_DEFAULTS.minFreeFraction))
+                    return;
+                store.db.exec("PRAGMA auto_vacuum=INCREMENTAL");
+                store.db.exec("VACUUM"); // the one rewrite that makes the mode stick; afterwards the freelist is empty
+                r.vacuumed = true;
+                return;
+            }
+            const step = Math.max(1, o.stepPages ?? COMPACT_DEFAULTS.stepPages), budget = o.budgetMs ?? COMPACT_DEFAULTS.budgetMs;
+            // T900: the first step always runs. The budget is measured from the start of the pass (space reads included), so on a slow
+            // machine it could expire before any step and a pass would never make progress.
+            for (let first = true; storeSpace(store).free_pages > 0 && (first || clock() - started < budget); first = false) {
+                const left = storeSpace(store).free_pages;
+                store.db.exec(`PRAGMA incremental_vacuum(${Math.min(step, left)})`);
+                r.released_pages += left - storeSpace(store).free_pages;
+                if (storeSpace(store).free_pages >= left)
+                    break; // nothing moved: stop rather than spin
+            }
+        });
+    }
+    catch (e) {
+        if (isStoreBusy(e))
+            r.busy = true;
+        else
+            throw e;
+    }
+    if (r.vacuumed)
+        try {
+            store.audit("store.vacuumed", { before_bytes: before.bytes, free_fraction: Number(before.free_fraction.toFixed(3)) });
+        }
+        catch { /* busy: the audit row is informational */ }
+    // Hand the space back for real: checkpoint every frame and truncate the WAL. Open readers make it report busy (row.busy=1)
+    // rather than wait long; a later pass, which sees the WAL still large, retries.
+    if (r.vacuumed || r.released_pages || walBytes(store) > WAL_TRUNCATE_BYTES)
+        try {
+            withBusyTimeout(store.db, o.busyTimeoutMs ?? HOUSEKEEPING_DEFAULTS.busyTimeoutMs, () => {
+                const row = store.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+                r.wal_truncated = row?.busy === 0;
+            });
+        }
+        catch (e) {
+            if (!isStoreBusy(e))
+                throw e;
+        }
+    r.after = storeSpace(store);
+    return r;
 }

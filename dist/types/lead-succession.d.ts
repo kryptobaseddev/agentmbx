@@ -46,7 +46,9 @@ export declare function rankCandidates(cands: readonly SuccessionCandidate[], or
 /**
  * Decide one project's succession step. Pure: everything it reads is passed in.
  * - live: hold. A name or a heartbeat is not a reason to replace anyone.
- * - expired, revoked, none: fill the vacancy now (lead.fill-vacancy). A revoked head's own agent is not re-appointed automatically:
+ * - expired: a lapse, not a vacancy (T892). The live holder of the lapsed designation keeps it; with the holder gone the owner is
+ *   asked under every mode, never a silent appointment of another agent.
+ * - revoked, none: fill the vacancy now (lead.fill-vacancy). A revoked head's own agent is not re-appointed automatically:
  *   undoing the owner's revocation is the owner's call.
  * - stale on lease-lost evidence: replace once the last usable heartbeat is replaceAfterMs old (lead.replace-stale), at epoch + 1,
  *   never by reviving an older record. Stale on unknown or unverified evidence: hold for the owner.

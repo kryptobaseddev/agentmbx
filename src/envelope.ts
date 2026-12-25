@@ -18,7 +18,10 @@ export const NAME_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
  *  On external mail (T344), `external_since` is the ROOT exposure time (ISO) and `external_source` says whether the sender
  *  declared the content external itself ("declared", root = its send time) or only inherited the taint of outside
  *  content it read earlier ("inherited", root = when that first-hand content was read). */
-export interface Meta { mentions: string[]; directives: string[]; tags: string[]; task_refs: string[]; origin?: "agent" | "external"; hop?: number; project?: string; project_key?: string; local_names?: string[]; sender_verification?: SenderVerification; external_since?: string; external_source?: "declared" | "inherited"; provenance?: ContentProvenance; on_behalf_of?: string }
+/** T894: the project a task ref belongs to. qualified = written project:T####; named = a known project name right before it;
+ *  sender = a bare T#### is scoped to the sender's project (project absent when the sender named none). */
+export interface TaskScope { ref: string; project?: string; via: "qualified" | "named" | "sender" }
+export interface Meta { mentions: string[]; directives: string[]; tags: string[]; task_refs: string[]; task_scopes?: TaskScope[]; origin?: "agent" | "external"; hop?: number; project?: string; project_key?: string; local_names?: string[]; sender_verification?: SenderVerification; external_since?: string; external_source?: "declared" | "inherited"; provenance?: ContentProvenance; on_behalf_of?: string }
 
 /** How the sending host vouches for the claimed sender (R9). "leased": a local identity lease held on the sending host.
  *  "unverified": no lease. "cloud-delegated": a Cleo Nexus cloud identity (<label>@nexus-<org>) sent through Nexus under a
@@ -105,14 +108,63 @@ export interface Envelope {
   metadata?: EnvelopeMetadata;
 }
 
-export function parseMeta(body: string): Meta {
+/** T894: the short project name of a project path or git origin key (`/x/agentmbx`, `github.com/o/agentmbx.git` → agentmbx). */
+export function projectSlug(project: string | undefined): string | undefined {
+  const last = project?.replace(/\.git$/i, "").split(/[\\/:]/).filter(Boolean).pop()?.toLowerCase();
+  return last && TASK_PROJECT.test(last) ? last : undefined;
+}
+const TASK_PROJECT = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+const TASK_SCOPES_MAX = 100;
+
+/** T894: scope every task ref in a body. `project:T####` is qualified; `<known project> T####` is named; any other T#### is the sender's. */
+export function taskScopes(body: string, ctx: { project?: string; known?: readonly string[]; searchTask?: string } = {}): TaskScope[] {
+  const sender = projectSlug(ctx.project), known = new Set((ctx.known ?? []).map((k) => k.toLowerCase()));
+  const out: TaskScope[] = [], seen = new Set<string>();
+  // A lookup can request a specific ID outside the signed envelope's 2-6 digit vocabulary.
+  // Leave the wire format and the 100-scope bound unchanged when constructing envelopes.
+  const pattern = ctx.searchTask ? /\b(T\d{1,10})\b/g : /\b(T\d{2,6})\b/g;
+  for (const m of body.matchAll(pattern)) {
+    if (ctx.searchTask && m[1] !== ctx.searchTask) continue;
+    const before = body.slice(Math.max(0, m.index - 64), m.index);
+    const q = /(?:^|[^\w./-])([a-z0-9][a-z0-9._-]{0,62}):$/i.exec(before)?.[1]?.toLowerCase();
+    const n = q ? undefined : /(?:^|[^\w./-])([a-z0-9][a-z0-9._-]{0,62})\s+$/i.exec(before)?.[1]?.toLowerCase();
+    const scope: TaskScope = q ? { ref: m[1], project: q, via: "qualified" } : n && known.has(n) ? { ref: m[1], project: n, via: "named" }
+      : { ref: m[1], ...(sender ? { project: sender } : {}), via: "sender" };
+    const key = `${scope.project ?? ""}:${scope.ref}`;
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(scope);
+    if (out.length >= TASK_SCOPES_MAX) break;
+  }
+  return out;
+}
+
+/** T951: a message's task hints, never thread state or authority. Older peers can sign
+ * arbitrary strings in task_refs. Only the bounded CLEO ID vocabulary may reach a wake. */
+export function taskHintFields(refs: unknown): { task_refs?: string[] } {
+  if (!Array.isArray(refs)) return {};
+  const ids: string[] = [];
+  for (const ref of refs.slice(0, 20)) {
+    if (typeof ref === "string" && /^T[0-9]{2,6}$/.test(ref) && !ids.includes(ref)) ids.push(ref);
+    if (ids.length === 3) break;
+  }
+  return ids.length ? { task_refs: ids } : {};
+}
+
+export function taskRefSuffix(refs: unknown): string {
+  const { task_refs } = taskHintFields(refs);
+  return task_refs ? ` [${task_refs.join(",")}]` : "";
+}
+
+export function parseMeta(body: string, ctx: { project?: string; known?: readonly string[] } = {}): Meta {
   const uniq = (xs: string[]) => [...new Set(xs)];
   const all = (re: RegExp) => uniq([...body.matchAll(re)].map((m) => m[1]));
+  const task_refs = all(/\b(T\d{2,6})\b/g);
   return {
     mentions: all(/(?:^|[\s(])@([a-z0-9][a-z0-9-]{1,39}(?:@[a-z0-9-]+)?)/gi).map((s) => s.toLowerCase()),
     directives: all(/(?:^|\s)\/(claim|done|blocked|approve|decision|checkin)\b/g),
     tags: all(/(?:^|\s)#([a-z][\w-]{1,40})/gi).map((s) => s.toLowerCase()),
-    task_refs: all(/\b(T\d{2,6})\b/g),
+    task_refs,
+    ...(task_refs.length ? { task_scopes: taskScopes(body, ctx) } : {}),
   };
 }
 
@@ -126,6 +178,8 @@ export interface Draft {
   /** the project's normalized git origin (registry.projectKey), so paired hosts match it to their own folder (T219) */
   project_key?: string;
   unverifiedSender?: boolean;
+  /** T894: project names this host knows, so `<name> T####` in the body scopes that ref to the named project */
+  known_projects?: readonly string[];
   /** T583: mention every resolved named recipient in the signed meta, so message and reply mail wakes them. */
   urgent?: boolean;
   /** T582: the sub-agent this mailbox is fronting. A name such as agent-6, not an address. */
@@ -150,7 +204,7 @@ export function buildEnvelope(d: Draft, now = new Date()): Envelope {
   return {
     v: ENVELOPE_VERSION, id, ts: now.toISOString(), from: d.from, to: d.to, thread: d.thread ?? id, reply_to: d.reply_to ?? null,
     kind: d.kind ?? "message", subject: fitSubject(d.subject).subject, body: d.body, needs_reply: d.needs_reply ?? false,
-    refs: d.refs ?? [], meta: { ...parseMeta(d.body), ...(d.unverifiedSender ? { sender_verification: "unverified" as const } : {}), ...(d.origin === "external" ? { origin: "external" as const, external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" as const : "declared" as const } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
+    refs: d.refs ?? [], meta: { ...parseMeta(d.body, { project: d.project_key ?? d.project, known: d.known_projects }), ...(d.unverifiedSender ? { sender_verification: "unverified" as const } : {}), ...(d.origin === "external" ? { origin: "external" as const, external_since: d.external_since ?? now.toISOString(), external_source: d.external_since ? "inherited" as const : "declared" as const } : {}), ...(d.hop ? { hop: d.hop } : {}), ...(d.project ? { project: d.project.slice(0, 300) } : {}), ...(d.project_key ? { project_key: d.project_key.slice(0, 300) } : {}), ...(d.onBehalfOf ? { on_behalf_of: onBehalfOfLabel(d.onBehalfOf) } : {}) },
     authority: null, enc: null, ...(d.metadata !== undefined ? { metadata: structuredClone(d.metadata) } : {}),
   };
 }
@@ -252,6 +306,11 @@ export function checkShape(x: unknown): string | null {
   for (const field of ["mentions", "directives", "tags", "task_refs"] as const) {
     if (!Array.isArray(m[field]) || m[field].some(value => typeof value !== "string")) return `bad meta.${field}`;
   }
+  if (m.task_scopes !== undefined && (!Array.isArray(m.task_scopes) || m.task_scopes.length > TASK_SCOPES_MAX || m.task_scopes.some((t: unknown) => {
+    const x = t as Partial<TaskScope> | null;
+    return !x || typeof x !== "object" || typeof x.ref !== "string" || !/^T\d{2,6}$/.test(x.ref) || !["qualified", "named", "sender"].includes(x.via as string)
+      || (x.project !== undefined && (typeof x.project !== "string" || !TASK_PROJECT.test(x.project)));
+  }))) return "bad meta.task_scopes";
   if (m?.sender_verification !== undefined && !(SENDER_VERIFICATIONS as readonly unknown[]).includes(m.sender_verification)) return "bad sender verification";
   if (m?.hop !== undefined && !(Number.isInteger(m.hop) && m.hop >= 0 && m.hop <= MAX_RELAY_DEPTH)) return "bad hop";
   if (m?.origin !== undefined && m.origin !== "agent" && m.origin !== "external") return "bad origin";

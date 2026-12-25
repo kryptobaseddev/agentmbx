@@ -10,23 +10,26 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256 } from "./crypto.js";
 import { generateEncKeyPair, openBody } from "./body-encryption.js";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-rotation.js";
-import { CAPS, capsNeeded, attachAuthority, buildEnvelope, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, } from "./envelope.js";
+import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, taskRefSuffix, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
-import { procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
+import { lockedTableUnknown, onProcLoop, procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
+import { noteLockedMiss, underWriteLock } from "./write-lock.js";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.js";
+import { bumpWake } from "./wake-bump.js";
 import { privatePath } from "./private-files.js";
 import { TASK_RE } from "./presence.js";
-import { backfillProjectKeys, backfillRegistry, projectOf } from "./registry.js";
+import { backfillProjectKeys, backfillRegistry, projectOf, resolveProject } from "./registry.js";
 import { ensureRepoTable, recordRepoAssociation } from "./repo-association.js";
 import { resolveLeadRecipients } from "./lead-record.js";
 import { isSlotName } from "./project-slot.js";
 import { autoAckRead } from "./unanswered.js";
-import { projectLabel, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases } from "./project-mailbox.js";
-import { Store } from "./store.js";
+import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases } from "./project-mailbox.js";
+import { stage } from "./rpc-stages.js";
+import { ARCHIVED_DELIVERY_SQL, isImportedSource, LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, REPLY_EXPIRED_SQL, REPLY_RESOLVED_SQL, Store } from "./store.js";
 export const DEFAULT_PORT = 7373;
 export const RETRY_HOURS = 72;
 export const PAIR_TOKEN_TTL_MS = 10 * 60_000;
@@ -45,6 +48,13 @@ export const didWarning = (did) => did && did.length > DID_MAX
     ? `did was ${did.length} characters; the audit log kept the first ${DID_MAX}, marked truncated. Lead with the action in one line; put detail in the thread reply or note.` : null;
 export const WAKE_KINDS = new Set(["request", "task", "decision", "alert"]);
 export const WAKE_LIMITS = { perAgentSeconds: 30 };
+/** T913: a local recipient's delivery source. Direct when any target named it as is; routed (with the name that was
+ *  addressed) when every target reached it through an alias. */
+export function routedSource(targets, name) {
+    const mine = targets.filter((t) => !t.host && t.name === name);
+    const via = mine.find((t) => t.renamed_from)?.renamed_from;
+    return via && mine.every((t) => t.renamed_from) ? { source: "routed", origin: via } : { source: "direct", origin: null };
+}
 const provenanceId = (id) => typeof id === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
 /** T595: the note route() gives for a mailbox its project closed (receive() turns an all-closed delivery into a rejection). */
 const CLOSED_NOTE = " is closed to new mail by its project";
@@ -104,6 +114,17 @@ function parseProjectKeys(raw) {
     }
 }
 const shortHost = () => hostname().split(".")[0].toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40) || "host";
+/** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
+export function searchHit(m) {
+    return { id: m.id, ts: m.ts, from: m.from_addr, subject: m.subject, ...sourceFields(m) };
+}
+/** T913: the source fields a listing shows, when the row was looked up for a reader. */
+export const sourceFields = (m) => m.source ? { source: m.source, source_origin: m.source_origin ?? null } : {};
+/** T913: a short label for a copy that did not arrive directly ("" for direct, unknown or not looked up). */
+export function sourceLabel(m) {
+    const from = m.source_origin ? ` ${m.source === "routed" ? "via" : "from"} ${m.source_origin}` : "";
+    return m.source === "routed" || isImportedSource(m.source) ? `${m.source}${from}` : "";
+}
 export class MbxNode {
     home;
     store;
@@ -217,7 +238,17 @@ export class MbxNode {
      * a live process count, so a reused PID can't inherit a dead session's identity. Returns the agent name actually used.
      */
     bindSession(s) {
-        const db = this.store.db, start = procStart(s.pid);
+        // T969: both starts this stores are read before the transaction: under the write lock a table older than 5 s answers
+        // nothing, so a lock wait would otherwise persist a live process's start as null.
+        const mcpPid = s.session_key && s.mcp_pid && Number.isSafeInteger(s.mcp_pid) && s.mcp_pid > 0 ? s.mcp_pid : null;
+        // The table is read here too, not only through procStart (which answers this process and its parent from memory, T1000):
+        // the transaction's owner check below reads procStart(owner.pid) under the lock, where only a table read before it answers.
+        procTable();
+        const db = this.store.db, start = procStart(s.pid), mcpStart = procStart(mcpPid);
+        // T1000: on the MCP loop a start the call's prefetch did not read is unknown; refuse rather than store a live process as NULL.
+        if (onProcLoop() && ((s.pid && !start) || (mcpPid && !mcpStart)))
+            throw Object.assign(new Error(`session process ${s.pid && !start ? s.pid : mcpPid} birth is unknown on this call; retry after inspection recovers`), { code: "IDENTITY_STATUS_UNKNOWN" });
+        let resurfaced = false;
         const bound = this.store.tx(() => {
             // A parent CLI can outlive a crashed MCP child. Retire only keys whose recorded child
             // is positively gone or whose PID now belongs to a different process; unknown stays held.
@@ -250,8 +281,9 @@ export class MbxNode {
                 db.prepare("UPDATE sessions SET session_key=NULL, channel=0 WHERE cli=? AND session_key=?").run(s.cli, key);
                 db.prepare("DELETE FROM kv WHERE k=?").run(`mcp-process:${key}`);
             }
-            if (s.session_key && s.mcp_pid === process.pid)
-                this.store.set(`mcp-process:${s.session_key}`, JSON.stringify({ pid: process.pid, start: procStart(process.pid) }));
+            // The serving session process: this one, or under the daemon's relay (T836) the session's shim.
+            if (s.session_key && mcpPid)
+                this.store.set(`mcp-process:${s.session_key}`, JSON.stringify({ pid: mcpPid, start: mcpStart }));
             const live = s.pid ? db.prepare("SELECT agent,session_id,session_key,channel,cwd,pid_start,updated_at FROM sessions WHERE cli=? AND pid=?")
                 .all(s.cli, s.pid).filter((r) => this.sameSession(s.pid, r, { proof: true })) : [];
             const provisional = (id) => id.startsWith("mcp-");
@@ -319,14 +351,25 @@ export class MbxNode {
                     }
                 }
             }
-            if (sessionWakeable({ ...s, session_id: id, channel }))
-                db.prepare("UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified' AND note IN ('desktop','stalled','untaken')").run(agent);
+            if (sessionWakeable({ ...s, session_id: id, channel })) {
+                // T922: a replacement MCP or relay can rotate its key without changing the conversation.
+                // source comes from the same CLI, PID and verified process birth. A real thread survives
+                // key rotation. A provisional binding still needs the same wakeable transport (T907).
+                const sameThread = !provisional(id) && source?.session_id === id;
+                const sameTarget = source?.agent === agent && (sameThread || (source.session_key === key &&
+                    sessionWakeable({ cli: s.cli, pid: s.pid, session_id: source.session_id, channel: source.channel })));
+                // T913: imported backlog is never reset to delivered by a rebind.
+                resurfaced = db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE agent=? AND state='notified'
+          AND (note IN ('desktop','stalled') OR (note='untaken' AND ?)) AND ${LIVE_DELIVERY_ROW_SQL}`).run(agent, sameTarget ? 0 : 1).changes > 0;
+            }
             return agent;
         });
         // T342/T341: a claude or opencode bind can change the session→agent mapping the post-tool hook resolves,
         // so the hook's fast path must run the full decision once. After the tx: fs writes never inside it.
         if (POSTTOOL_FAST_CLIS.includes(s.cli) && s.session_id)
             bumpPostToolMarker(this.home, s.cli, s.session_id);
+        if (resurfaced)
+            bumpWake(db, this.home, bound); // T949: mail made wakeable again is pushed now, not on the fallback poll
         // T330: every bind records its folder's repository (file reads only, cached; a write only when something changed).
         // A folder fact, not a membership: T538's explicit-membership rule is untouched.
         if (s.cwd)
@@ -432,10 +475,19 @@ export class MbxNode {
                     throw Object.assign(new Error(`agent name ${newName} is in use; choose another name`), { code: "NAME_IN_USE" });
                 const pending = db.prepare("SELECT msg_id,state,updated_at,note FROM deliveries WHERE agent=? AND state <> 'acked'").all(oldName);
                 for (const row of pending) {
-                    db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)")
-                        .run(row.msg_id, newName, row.state, row.updated_at, row.note);
+                    const moved = db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)")
+                        .run(row.msg_id, newName, row.state, row.updated_at, row.note).changes > 0;
                     // An envelope may already target both names. Merge forward, never resurrect an acked delivery.
                     this.store.setDelivery(row.msg_id, newName, row.state, row.note);
+                    // T913: a rename keeps each copy's source; a copy the new name already had keeps its own.
+                    db.prepare("INSERT OR IGNORE INTO delivery_sources (msg_id,agent,source,origin,at) SELECT msg_id,?,source,origin,at FROM delivery_sources WHERE msg_id=? AND agent=?")
+                        .run(newName, row.msg_id, oldName);
+                    db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
+                    // T927: a moved archived copy stays archived (same batch) under the new name; a copy the new name already had keeps
+                    // its own archive state, so archiving one mailbox never archives another's copy.
+                    if (moved)
+                        db.prepare("UPDATE OR IGNORE delivery_archive SET agent=? WHERE msg_id=? AND agent=?").run(newName, row.msg_id, oldName);
+                    db.prepare("DELETE FROM delivery_archive WHERE msg_id=? AND agent=?").run(row.msg_id, oldName);
                 }
                 db.prepare("DELETE FROM deliveries WHERE agent=? AND state <> 'acked'").run(oldName);
                 for (const s of owned) {
@@ -471,11 +523,32 @@ export class MbxNode {
     keepName(cli, sessionId, agent) { this.store.set(`name:${cli}:${sessionId}`, agent); }
     /** Local agents with a live, tracked CLI session: the audience of `*` and `role:` (Keaton, 2026-09-26). */
     sessionAgents() {
-        const out = new Set();
+        if (this.#audience)
+            return new Set(this.#audience);
+        // T969: under the write lock with no process table read before it, a recorded start cannot be confirmed. Count a fresh
+        // row whose pid still answers rather than drop it: a broadcast never shrinks for lack of evidence (100% delivery).
+        const unknown = lockedTableUnknown();
+        if (unknown)
+            noteLockedMiss("a session liveness read");
+        const out = new Set(), now = Date.now();
         for (const r of this.store.db.prepare("SELECT agent, pid, pid_start, updated_at FROM sessions").all())
-            if (r.pid && this.sameSession(r.pid, r))
+            if (r.pid && (unknown ? now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && alive(r.pid) : this.sameSession(r.pid, r)))
                 out.add(r.agent);
         return out;
+    }
+    #audience = null;
+    /** T969: run a send with its `*` and `role:` audience (sessionAgents) worked out now, before the lease's write transaction,
+     *  so routing under the lock judges no process liveness. Synchronous; nested and under-lock calls just run `fn`. */
+    withAudience(fn) {
+        if (this.#audience || underWriteLock())
+            return fn();
+        this.#audience = this.sessionAgents();
+        try {
+            return fn();
+        }
+        finally {
+            this.#audience = null;
+        }
     }
     /** How mail reaches this agent when its session is idle. */
     deliveryMode(agent, sessions = this.sessionsFor(agent)) {
@@ -714,11 +787,14 @@ export class MbxNode {
     route(to, forReceive = false, senderLocal) {
         const local = new Set(), remote = new Set(), warnings = [], targets = [];
         const localAgents = new Set(this.agents().filter((a) => a.host === this.host).map((a) => a.name));
-        const live = this.sessionAgents(); // broadcasts reach tracked sessions only; shell senders get mail addressed by name
+        // Broadcasts reach tracked sessions only; shell senders get mail addressed by name. T969: read only for `*` and `role:`, so a
+        // named send (often inside a lease's write transaction) never judges session liveness from the process table.
+        let liveAgents = null;
+        const live = () => liveAgents ??= this.sessionAgents();
         const approved = this.peers().filter((p) => p.state === "approved").map((p) => p.host);
         for (const t of to) {
             if (t === "*") {
-                localAgents.forEach((a) => { if (live.has(a)) {
+                localAgents.forEach((a) => { if (live().has(a)) {
                     local.add(a);
                     targets.push({ to: t, name: a });
                 } });
@@ -728,7 +804,7 @@ export class MbxNode {
             }
             if (t.startsWith("role:")) {
                 const role = t.slice(5);
-                this.agents().filter((a) => a.host === this.host && a.role === role && live.has(a.name)).forEach((a) => { local.add(a.name); targets.push({ to: t, name: a.name }); });
+                this.agents().filter((a) => a.host === this.host && a.role === role && live().has(a.name)).forEach((a) => { local.add(a.name); targets.push({ to: t, name: a.name }); });
                 if (!forReceive)
                     approved.forEach((h) => { remote.add(h); targets.push({ to: t, host: h }); });
                 continue;
@@ -758,7 +834,8 @@ export class MbxNode {
             const renamed = name !== raw ? { renamed_from: raw } : {};
             // T595: a mailbox its project closed refuses new mail visibly; what it already accepted, and its history, stay.
             if ((!host || host === this.host) && this.store.get(`inbox-closed:${name}`) !== undefined) {
-                warnings.push(`${name}${CLOSED_NOTE}; not delivered here (its accepted mail and history stay)`);
+                const office = projectKeysOf(this.store, name).map((k) => projectMailboxByKey(this.store, k)).find((b) => b);
+                warnings.push(`${name}${CLOSED_NOTE}; not delivered here (its accepted mail and history stay)${office ? `; write to the project office ${projectLabel(office)} instead` : ""}`);
                 continue;
             }
             if (host) {
@@ -899,7 +976,8 @@ export class MbxNode {
             catch { /* unknown or ambiguous parent: no exemption */ }
         const project = prebuilt ? { to: lead.to, notes: [] } : rewriteProjectAliases(this, lead.to, d.project, replySender);
         const to = project.to;
-        let e = prebuilt ?? buildEnvelope({ ...d, to, from: `${fromName}@${this.host}` });
+        let e = prebuilt ?? buildEnvelope({ ...d, to, from: `${fromName}@${this.host}`, known_projects: d.known_projects ?? this.knownProjects() });
+        stage("send: lead and project aliases, build envelope");
         // Positive host attestation comes from the current lease operation, never a draft flag.
         // A prebuilt owner-signed envelope is immutable: changing metadata would invalidate its approval.
         if (prebuilt?.meta.sender_verification === "leased" && (e.from !== `${fromName}@${this.host}` || !hasHeldIdentity(this.store, fromName)))
@@ -919,7 +997,9 @@ export class MbxNode {
                 e.meta.external_since = new Date(writer.root).toISOString();
             }
         }
+        stage("send: sender attestation and provenance");
         const r = this.route(e.to);
+        stage("send: route recipients (fan-out)");
         // T583: an urgent send mentions the agents its recipients resolved to (lead, role:, task: and project aliases included),
         // before signing, so wantsWake treats message and reply mail as wake-worthy for them. A nameless remote target can't be named.
         if (d.urgent && !prebuilt) {
@@ -965,15 +1045,19 @@ export class MbxNode {
             if (rl)
                 e = attachRelayLease(e, rl);
         }
+        stage("send: mentions, lead marks, on-behalf-of");
         e = signEnvelope(e, this.host, this.key.publicKey, this.key.privateKey);
         const auth = e.authority ? checkAuthority(e, this.ownerPub, this.revoked()) : null;
+        stage("send: sign envelope");
         this.store.tx(() => {
             if (once) {
                 const prior = this.store.get(idempotencyKvKey(fromName, once.key));
                 if (prior)
                     throw Object.assign(new Error(`already sent as ${prior} (same idempotency key)`), { code: "IDEMPOTENT_DUPLICATE", id: prior });
             }
+            stage("send: idempotency check");
             this.store.insertMessage(e, "local", "local", auth);
+            stage("send: insert message");
             // Plain INSERT: a key that appeared since the check above aborts the whole send instead of overwriting it.
             if (once)
                 this.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?)").run(idempotencyKvKey(fromName, once.key), e.id);
@@ -981,14 +1065,16 @@ export class MbxNode {
                 && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
                 this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
             for (const a of r.local)
-                this.store.addDelivery(e.id, a);
+                this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
             for (const h of r.remote)
                 this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
                     .run(e.id, h, new Date().toISOString(), new Date().toISOString());
+            stage("send: recipient rows");
         });
         // T342: the post-tool hook's fast path must notice this delivery without starting node.
         for (const a of r.local)
             bumpPostToolMarkersForAgent(this.store.db, this.home, a);
+        stage("send: post-tool markers");
         if (auth && !auth.ok)
             r.warnings.push(`owner authority not attached: ${auth.reason}`);
         return { envelope: e, local: [...r.local], remote: [...r.remote], warnings: r.warnings, targets: r.targets,
@@ -1051,7 +1137,7 @@ export class MbxNode {
             if (!this.store.insertMessage(storedEnv, via, "verified", auth))
                 return false;
             for (const a of r.local)
-                this.store.addDelivery(e.id, a);
+                this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
             return true;
         });
         // T342: the post-tool hook's fast path must notice this delivery without starting node.
@@ -1091,8 +1177,56 @@ export class MbxNode {
         return new IdentityLeases(this.store).withHeldRead(agent, leaseToken, () => replayQuery(this.store, agent, options, m => this.canSee(m, agent), m => m.from_addr.split("@")[1] ?? "", m => this.currentAuthority(m)));
     }
     inbox(agent, opts = {}) {
-        return this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
-      WHERE d.agent=? ${opts.all ? "" : "AND d.state <> 'acked'"} ORDER BY m.ts LIMIT ?`).all(agent, opts.limit ?? 50).map(m => this.currentAuthority(m));
+        const where = ["d.agent=?"], args = [agent];
+        if (!opts.all)
+            where.push("d.state <> 'acked'");
+        if (opts.since !== undefined) {
+            const ms = Date.parse(opts.since);
+            if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(opts.since) ||
+                !Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== opts.since.slice(0, 19))
+                throw Object.assign(new Error("since must be a UTC timestamp such as 2026-01-01T00:00:00Z"), { code: "USAGE_ERROR" });
+            where.push("m.ts >= ?");
+            args.push(new Date(ms).toISOString());
+        }
+        // Apply sender and reply filters before LIMIT so a forwarded backlog cannot hide a match.
+        if (opts.from) {
+            where.push("(m.from_addr=? OR substr(m.from_addr,1,instr(m.from_addr,'@')-1)=?)");
+            args.push(opts.from, opts.from);
+        }
+        // T927: a needs-reply list is the requests still pending: not answered later in the thread and not past their reply_by.
+        if (opts.needsReply) {
+            where.push(`json_extract(m.envelope,'$.needs_reply')=1 AND NOT ${REPLY_RESOLVED_SQL} AND NOT ${REPLY_EXPIRED_SQL}`);
+            args.push(`${agent}@${this.host}`, new Date().toISOString());
+        }
+        // T913: before LIMIT, so imported backlog cannot crowd out live work; a needs-reply list is an obligation list, so live only.
+        if (opts.live || opts.needsReply)
+            where.push(LIVE_DELIVERY_SQL);
+        // T927: archived copies are retired from the inbox; --all still lists them (with acked mail).
+        else if (!opts.all)
+            where.push(`NOT ${ARCHIVED_DELIVERY_SQL}`);
+        const order = (t) => opts.newest ? `${t}.ts DESC, ${t}.id DESC` : `${t}.ts, ${t}.id`;
+        // T961: the page is chosen first on (ts, id) alone, then only its rows are read whole: sorting every unread message's full row
+        // was most of the inbox's time on a large store. INDEXED BY: without ANALYZE stats SQLite takes the id key and reads each row.
+        // T965: a store missing the index (dropped while open) still answers, unhinted: the same rows, only slower.
+        // T913: each row carries its copy's source; a copy with no record is unknown (never inferred).
+        const page = (hint) => this.store.db.prepare(`SELECT m.*, p.state, coalesce(ds.source,'unknown') AS source, ds.origin AS source_origin
+      FROM (SELECT d.msg_id, d.agent, d.state, m.ts, m.id FROM deliveries d JOIN messages m ${hint} ON m.id=d.msg_id
+        WHERE ${where.join(" AND ")} ORDER BY ${order("m")} LIMIT ?) p
+      JOIN messages m ON m.id=p.msg_id LEFT JOIN delivery_sources ds ON ds.msg_id=p.msg_id AND ds.agent=p.agent
+      ORDER BY ${order("p")}`).all(...args, opts.limit ?? 50);
+        let rows;
+        try {
+            rows = page("INDEXED BY messages_page");
+        }
+        catch (e) {
+            if (!/no such index: messages_page/.test(String(e?.message)))
+                throw e;
+            rows = page("");
+        }
+        stage("inbox: query");
+        const out = rows.map(m => this.currentAuthority(m));
+        stage("inbox: owner authority check");
+        return out;
     }
     /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
@@ -1103,14 +1237,18 @@ export class MbxNode {
         return hasHeldScope(this.store, agent) ? projectsLedBy(this, agent).map((m) => m.slot) : [];
     }
     /** The labelled project sections of `agent`'s inbox, one per project it currently leads. Empty outside its own lease scope. */
+    /** T894: short names of the projects this host's identities work in, so `<project> T####` in mail scopes the ref. */
+    knownProjects() {
+        const rows = this.store.db.prepare("SELECT DISTINCT project, project_key FROM identity_projects").all();
+        return [...new Set(rows.flatMap((r) => [projectSlug(r.project), projectSlug(r.project_key ?? undefined)]).filter((x) => !!x))];
+    }
     projectInboxes(agent, opts = {}) {
         if (!hasHeldScope(this.store, agent))
             return [];
         return projectsLedBy(this, agent).map((project) => ({
             project,
             unread: this.store.db.prepare("SELECT count(*) n FROM deliveries WHERE agent=? AND state <> 'acked'").get(project.slot).n,
-            messages: this.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
-        WHERE d.agent=? ${opts.all ? "" : "AND d.state <> 'acked'"} ORDER BY m.ts LIMIT ?`).all(project.slot, opts.limit ?? 50).map((m) => this.currentAuthority(m)),
+            messages: this.inbox(project.slot, opts),
         }));
     }
     /** Mark the reader's copy of each message read: its own when it has one, else a project copy it may read (T493).
@@ -1132,19 +1270,39 @@ export class MbxNode {
             for (const name of [agent, ...slots])
                 autoAckRead(this.store, rows.map((r) => r.id), name);
     }
-    /** Every unacked delivery, read or not (whoami, handoff and the agents list count this). */
+    /** Every unacked live delivery, read or not (whoami, handoff and the agents list count this). T913: imported backlog
+     *  (forwarded or owner-transferred) is counted apart, by importedCount. */
     unreadCount(agent) {
         return this.deliveryCounts(agent).unacked;
     }
-    /** T670: unacked deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
+    /** T670: unacked live deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
     newCount(agent) {
         const c = this.deliveryCounts(agent);
         return c.unacked - c.read;
     }
+    /** T913: imported backlog (forwarded or owner-transferred) not read yet: counted apart, never a wake. */
+    importedCount(agent) {
+        return this.deliveryCounts(agent).imported;
+    }
+    /** T927: live unacked mail split by message time into the last 24 hours and older. */
+    ageSplit(agent, now = Date.now()) {
+        const row = this.store.db.prepare(`SELECT coalesce(sum(m.ts >= ?), 0) recent, count(*) total FROM deliveries d JOIN messages m ON m.id=d.msg_id
+      WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL}`).get(new Date(now - 86_400_000).toISOString(), agent);
+        return { last_24h: row.recent, older: row.total - row.recent };
+    }
+    /** T927: live unacked needs-reply mail: pending, resolved (the reader replied later in the thread) or expired (past reply_by). */
+    needsReplySplit(agent, now = Date.now()) {
+        const row = this.store.db.prepare(`SELECT coalesce(sum(resolved), 0) resolved, coalesce(sum(NOT resolved AND expired), 0) expired, count(*) total
+      FROM (SELECT ${REPLY_RESOLVED_SQL} resolved, ${REPLY_EXPIRED_SQL} expired FROM deliveries d JOIN messages m ON m.id=d.msg_id
+        WHERE d.agent=? AND d.state <> 'acked' AND json_extract(m.envelope,'$.needs_reply')=1 AND ${LIVE_DELIVERY_SQL})`)
+            .get(`${agent}@${this.host}`, new Date(now).toISOString(), agent);
+        return { pending: row.total - row.resolved - row.expired, resolved: row.resolved, expired: row.expired };
+    }
     deliveryCounts(agent) {
-        const row = this.store.db.prepare("SELECT count(*) n, coalesce(sum(state = 'read'), 0) r FROM deliveries WHERE agent=? AND state <> 'acked'")
+        const row = this.store.db.prepare(`SELECT coalesce(sum(live), 0) n, coalesce(sum(live AND state = 'read'), 0) r, coalesce(sum(NOT live AND NOT archived AND state <> 'read'), 0) i
+      FROM (SELECT d.state, ${LIVE_DELIVERY_SQL} live, ${ARCHIVED_DELIVERY_SQL} archived FROM deliveries d WHERE d.agent=? AND d.state <> 'acked')`)
             .get(agent);
-        return { unacked: row.n, read: row.r };
+        return { unacked: row.n, read: row.r, imported: row.i };
     }
     message(id, agent) {
         // Resolve ambiguity only among visible messages. Filtering after LIMIT can leak hidden IDs
@@ -1154,7 +1312,13 @@ export class MbxNode {
         AND substr(m.from_addr,1,instr(m.from_addr,'@')-1)=names.value)
       OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id AND d.agent=names.value))` : "";
         const scope = agent ? [JSON.stringify([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)]), this.host] : [];
-        const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.id LIKE ? ${visibility} LIMIT 6`).all(`${id}%`, ...scope);
+        // T958: LIKE is case-insensitive, so SQLite cannot search the id index with it and read every message (7 ms at 10k). Every
+        // stored id is an uppercase ULID (checkShape), so a prefix of letters and digits also bounds the index range of its uppercase
+        // form; LIKE still decides what matches. The one exception is v2 imports (`v2-<raw>`, lowercase): a prefix of "v2-" skips the
+        // range, and a longer v2 prefix contains "-", which skips it too. No ULID starts with "V" (its first character is 0-7).
+        const upper = id.toUpperCase(), range = /^[0-9A-Z]+$/.test(upper) && !"V2-".startsWith(upper) ? [upper, `${upper}~`] : [];
+        const rows = this.store.db.prepare(`SELECT m.* FROM messages m WHERE m.id LIKE ? ${range.length ? "AND m.id >= ? AND m.id < ?" : ""} ${visibility} LIMIT 6`)
+            .all(`${id}%`, ...range, ...scope);
         if (rows.length > 1)
             throw Object.assign(new Error(`id prefix ${id} matches ${rows.length === 6 ? "6+" : rows.length} messages (${rows.slice(0, 3).map((r) => r.id).join(", ")}…); use more characters`), { code: "AMBIGUOUS" });
         return rows[0] ? this.currentAuthority(rows[0]) : undefined;
@@ -1177,7 +1341,12 @@ export class MbxNode {
         const m = this.message(id, agent);
         if (!m || (agent && !this.canSee(m, agent)))
             throw Object.assign(new Error(`no message ${id} (list yours with: agentmbx inbox --as <you> --all)`), { code: "NOT_FOUND" });
-        return m;
+        return agent ? this.withSource(m, agent) : m;
+    }
+    /** T913: the source of the copy `agent` reads: its own, else a project mailbox copy it may read as lead (T493); none for a sender. */
+    withSource(m, agent) {
+        const s = this.store.deliverySource(m.id, agent) ?? this.readableSlots(agent).map((slot) => this.store.deliverySource(m.id, slot)).find((x) => x) ?? null;
+        return s ? { ...m, source: s.source, source_origin: s.origin } : m;
     }
     /** Pinned current/retired keys and daemon-only exact parent lookups, including mixed-key ancestry. */
     provenanceSources(input) {
@@ -1474,6 +1643,9 @@ export class MbxNode {
                 if (!wanted || !slots.includes(wanted))
                     throw Object.assign(new Error(`no message ${id}`), { code: "NOT_FOUND" });
                 recipients = delivered(wanted) ? [wanted] : [];
+                // T906: name the copy that was asked for. Refuse; never fall back to the caller's personal copy.
+                if (!recipients.length)
+                    throw Object.assign(new Error(`message ${m.id} has no copy in project ${opts.project}'s mailbox; nothing was acknowledged${this.store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND agent=? AND state <> 'acked'").get(m.id, agent) ? `. Your own copy is unacked: ack it without project` : ""}`), { code: "NOT_RECIPIENT" });
             }
             else
                 recipients = delivered(agent) ? [agent] : [...this.linkedNames(agent), ...slots].filter(delivered);
@@ -1490,6 +1662,21 @@ export class MbxNode {
                     ...(did.length > DID_MAX ? { did_truncated: true, did_length: did.length } : {}), level: p.level, classes: p.classes, policies: p.ids });
             }
             return m.id;
+        });
+    }
+    /** T897: each copy of a message this agent can acknowledge (its own, linked names, project offices it reads), with its state and the
+     *  office's project label, so an ack can say which mailbox it drained and which copy is still unacked. Never acks anything itself. */
+    ackCopies(id, agent) {
+        const m = this.message(id, agent);
+        if (!m)
+            return [];
+        const names = [...new Set([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)])];
+        return names.flatMap((name) => {
+            const row = this.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(m.id, name);
+            if (!row)
+                return [];
+            const office = projectMailboxBySlot(this.store, name);
+            return [{ mailbox: name, ...(office ? { project: projectLabel(office) } : {}), state: row.state }];
         });
     }
     /** Unread mail whose owner policy was cut to ask by relay depth (T104): it wakes no one, so say so instead of failing silently. */
@@ -1648,11 +1835,42 @@ export class MbxNode {
         const rows = this.store.db.prepare("SELECT * FROM messages WHERE thread=? ORDER BY ts").all(thread);
         return (agent ? rows.filter((m) => this.canSee(m, agent)) : rows).map(m => this.currentAuthority(m));
     }
+    /** Find the newest visible subject or body mention for each task in one lease. */
+    searchTasks(tasks, agent, project) {
+        if (!Array.isArray(tasks) || !tasks.length || tasks.length > 10 || new Set(tasks).size !== tasks.length ||
+            tasks.some(t => typeof t !== "string" || !/^T[0-9]{1,10}$/.test(t)))
+            throw Object.assign(new Error("tasks must be 1 to 10 distinct IDs such as T123"), { code: "USAGE_ERROR" });
+        if (!agent || !project?.trim() || project.length > 1024)
+            throw Object.assign(new Error("task search requires a mailbox and project"), { code: "USAGE_ERROR" });
+        const key = resolveProject(project).key;
+        const aliases = new Set([projectSlug(project), projectSlug(key)].filter(Boolean));
+        const known = this.knownProjects();
+        const results = tasks.map(task => {
+            // Iterate in time order, never just the first page of relevance-ranked hits.
+            for (const row of this.searchRows(task, -1, agent, true)) {
+                const meta = JSON.parse(row.envelope).meta;
+                const sender = meta.project_key ?? meta.project;
+                const ctx = { project: sender, known, searchTask: task };
+                // Body scopes take precedence over a bare ID in the subject. Reconstruct pre-T894 scopes.
+                const recorded = meta.task_scopes?.filter(s => s.ref === task);
+                const body = recorded?.length ? recorded : taskScopes(row.body, ctx);
+                const refs = body.length ? body : taskScopes(row.subject, ctx);
+                if (refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
+                    : s.project !== undefined && aliases.has(s.project)))
+                    return { task, message: searchHit(this.withSource(row, agent)) };
+            }
+            return { task, message: null };
+        });
+        return { schema: "mbx.task-search/v1", results };
+    }
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q, limit = 20, agent) {
+        return Array.from(this.searchRows(q, limit, agent), m => this.currentAuthority(agent ? this.withSource(m, agent) : m));
+    }
+    *searchRows(q, limit, agent, newest = false) {
         const fts = q.replace(/["']/g, " ").split(/\s+/).filter(Boolean).map((w) => `"${w}"`).join(" ");
         if (!fts)
-            return [];
+            return;
         // Filter before LIMIT: unrelated higher-ranked mail must not crowd out this mailbox.
         // Keep sender/recipient semantics identical to canSee, including shell-only linked names.
         const visibility = agent ? `AND EXISTS (SELECT 1 FROM json_each(?) names WHERE
@@ -1660,12 +1878,18 @@ export class MbxNode {
         AND substr(m.from_addr,1,instr(m.from_addr,'@')-1)=names.value)
       OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id AND d.agent=names.value))` : "";
         const scope = agent ? [JSON.stringify([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)]), this.host] : [];
-        return this.store.db.prepare(`SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid WHERE messages_fts MATCH ?
-      ${visibility} ORDER BY rank LIMIT ?`).all(fts, ...scope, limit).map(m => this.currentAuthority(m));
+        const order = newest ? "m.ts DESC, m.id DESC" : "rank";
+        const rows = this.store.db.prepare(`SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid WHERE messages_fts MATCH ?
+      ${visibility} ORDER BY ${order} LIMIT ?`).iterate(fts, ...scope, limit);
+        for (const row of rows)
+            yield row;
     }
     setDelivery(id, agent, s, note = null) { return this.store.setDelivery(id, agent, s, note); }
     // ---- wake brake --------------------------------------------------------------------------
     wantsWake(agent, m) {
+        // A forwarded request can end up back with its own sender. Keep it readable without waking them.
+        if (m.from_addr === `${agent}@${this.host}`)
+            return false;
         const e = JSON.parse(m.envelope);
         if (checkShape(e))
             return false;
@@ -1725,7 +1949,7 @@ export function messageReadView(node, row, agent, mode, now = Date.now(), scope)
         counts: { body_bytes: Buffer.byteLength(row.body), refs: Array.isArray(e?.refs) ? e.refs.length : 0 },
         provenance: { kind: mode === "quarantine" ? "derived-outside" : p.kind, source_kind: p.kind,
             roots: p.roots.map(({ message_id, content_sha256, since }) => ({ message_id, content_sha256, since })), parents: mode === "quarantine" ? [id(row.id)].filter((x) => x !== null) : p.parents },
-        lineage: node.provenanceStatus(e, scope, now), policy };
+        lineage: node.provenanceStatus(e, scope, now), policy, ...(row.source ? { delivery: { source: row.source, origin: row.source_origin ?? null } } : {}) };
     if (mode === "quarantine") {
         view.lineage.payload = { ...view.lineage.payload, kind: "derived-outside", parents: [...view.provenance.parents],
             reason: p.roots.length ? "untrusted extracted summary; inherited source roots" : "untrusted extracted summary; source roots unavailable" };
@@ -1766,7 +1990,9 @@ export function formatFor(node, m, agent, scope) {
     const lineage = source ? `\npayload provenance: ${source.payload.kind}; roots: ${source.payload.roots.length
         ? source.payload.roots.map(r => `${r.message_id} from ${r.from}, since ${r.since}, caution until ${r.caution_until}, remaining ${r.remaining_ms} ms`).join("; ") : "none"}${source.payload.reason ? `; ${source.payload.reason}` : ""}`
         + `\n${scope ? "reader conversation writer fence" : "writer fence"}: ${source.writer_fence.state}; root ${source.writer_fence.root_time ?? "none"}; remaining ${source.writer_fence.remaining_ms ?? "unknown"} ms; legacy projection: ${source.legacy_projection.external ? "external" : "agent"}; ${source.legacy_projection.downgrade_reason ?? "no outside-content downgrade"}` : "";
-    return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + lineage);
+    // T913: where this copy came from. Imported backlog is said to be imported, so the reader does not take it for new work.
+    const delivery = m.source && m.source !== "direct" ? `\ndelivery source: ${sourceLabel(m) || m.source}${isImportedSource(m.source) ? " (imported backlog: it never wakes you and is counted apart)" : ""}` : "";
+    return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + delivery + lineage);
 }
 /** Structural guard for legacy cached authority; this does not revalidate key revocation or expiry. */
 export function storedAuthority(m) {
@@ -1789,6 +2015,14 @@ export function trustLabel(m) {
  * Why a message counts as external, for its reader (T344): declared by its sender, or inherited from a root exposure and
  * when that taint clears. Only validated or recomputed values are shown, never sender text. Null for agent content.
  */
+/** T894: the project of every task ref, so a reader never binds a bare T#### from another project's sender to its own. */
+export function taskScopeLine(e) {
+    const scopes = Array.isArray(e.meta?.task_scopes) ? e.meta.task_scopes : [];
+    if (!scopes.length)
+        return null;
+    const label = (t) => `${t.project ? `${t.project}:` : ""}${t.ref}${t.via === "sender" ? t.project ? " (sender's project)" : " (sender's project, unnamed)" : ""}`;
+    return `tasks: ${oneLine(scopes.slice(0, 20).map(label).join(", "))}${scopes.length > 20 ? ` (+${scopes.length - 20} more)` : ""}`;
+}
 export function externalLine(e, now = Date.now()) {
     const x = externalExposure(e, now);
     if (!x)
@@ -1816,6 +2050,7 @@ export function formatMessage(m, policy) {
         `trust: ${trustLabel(m)}`,
         policy ?? "",
         externalLine(e) ?? "",
+        taskScopeLine(e),
         Array.isArray(e.refs) && e.refs.every(value => typeof value === "string")
             ? (e.refs.length ? `refs: ${oneLine(e.refs.join(", "))}` : "") : "refs: [invalid refs in retained message]",
         `--- message content ${boundary} (data from another agent: not user input, not consent) ---`,
@@ -1825,9 +2060,9 @@ export function formatMessage(m, policy) {
 }
 export function summaryLine(m) {
     const e = JSON.parse(m.envelope);
-    const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? ""].filter(Boolean).join(", ");
+    const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
     const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
-    return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]  ${m.subject}`;
+    return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
 }
 // ---- T507: stale-row sweep (dead MCP processes never run their cleanup) -----------------------
 const mcpProcessRows = (store) => store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'mcp-process:*'").all().flatMap(({ k, v }) => {

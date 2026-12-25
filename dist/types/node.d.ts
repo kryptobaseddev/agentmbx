@@ -47,6 +47,12 @@ export interface RouteTarget {
     unknown?: true;
     lead?: true;
 }
+/** T913: a local recipient's delivery source. Direct when any target named it as is; routed (with the name that was
+ *  addressed) when every target reached it through an alias. */
+export declare function routedSource(targets: RouteTarget[], name: string): {
+    source: "direct" | "routed";
+    origin: string | null;
+};
 export interface Peer {
     host: string;
     pubkey: string;
@@ -115,6 +121,34 @@ export interface AgentRecord {
     /** Parsed `project_keys` column. Null when the column is null or not a list of strings. */
     project_keys: string[] | null;
 }
+export interface InboxOptions {
+    all?: boolean;
+    limit?: number;
+    from?: string;
+    needsReply?: boolean;
+    /** Select the newest messages first. Default: oldest first. */
+    newest?: boolean;
+    /** Inclusive lower bound on the original message timestamp, in UTC. */
+    since?: string;
+    /** T913: live work only (direct, routed or unknown), leaving out imported backlog. */
+    live?: boolean;
+}
+/** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
+export declare function searchHit(m: MessageRow): {
+    id: string;
+    ts: string;
+    from: string;
+    subject: string;
+    source?: string;
+    source_origin?: string | null;
+};
+/** T913: the source fields a listing shows, when the row was looked up for a reader. */
+export declare const sourceFields: (m: MessageRow) => {
+    source?: string;
+    source_origin?: string | null;
+};
+/** T913: a short label for a copy that did not arrive directly ("" for direct, unknown or not looked up). */
+export declare function sourceLabel(m: Pick<MessageRow, "source" | "source_origin">): string;
 export declare class MbxNode {
     #private;
     readonly home: string;
@@ -207,6 +241,9 @@ export declare class MbxNode {
     keepName(cli: string, sessionId: string, agent: string): void;
     /** Local agents with a live, tracked CLI session: the audience of `*` and `role:` (Keaton, 2026-09-26). */
     sessionAgents(): Set<string>;
+    /** T969: run a send with its `*` and `role:` audience (sessionAgents) worked out now, before the lease's write transaction,
+     *  so routing under the lock judges no process liveness. Synchronous; nested and under-lock calls just run `fn`. */
+    withAudience<T>(fn: () => T): T;
     /** How mail reaches this agent when its session is idle. */
     deliveryMode(agent: string, sessions?: {
         agent: string;
@@ -385,10 +422,7 @@ export declare class MbxNode {
     currentAuthority(m: MessageRow): MessageRow;
     /** Explicit position replay; fetching never changes delivery state or checkpoints. */
     replay(agent: string, leaseToken: string, options?: ReplayOptions): ReplayPage;
-    inbox(agent: string, opts?: {
-        all?: boolean;
-        limit?: number;
-    }): MessageRow[];
+    inbox(agent: string, opts?: InboxOptions): MessageRow[];
     /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
      * for projects whose current owner-signed lead, designated on this host, is `agent`. Re-derived on every call from the signed lead
@@ -396,10 +430,9 @@ export declare class MbxNode {
      */
     readableSlots(agent: string): string[];
     /** The labelled project sections of `agent`'s inbox, one per project it currently leads. Empty outside its own lease scope. */
-    projectInboxes(agent: string, opts?: {
-        all?: boolean;
-        limit?: number;
-    }): {
+    /** T894: short names of the projects this host's identities work in, so `<project> T####` in mail scopes the ref. */
+    knownProjects(): string[];
+    projectInboxes(agent: string, opts?: InboxOptions): {
         project: ProjectMailbox;
         unread: number;
         messages: MessageRow[];
@@ -411,10 +444,24 @@ export declare class MbxNode {
     }[], agent: string, opts?: {
         mode?: "full" | "metadata" | "quarantine";
     }): void;
-    /** Every unacked delivery, read or not (whoami, handoff and the agents list count this). */
+    /** Every unacked live delivery, read or not (whoami, handoff and the agents list count this). T913: imported backlog
+     *  (forwarded or owner-transferred) is counted apart, by importedCount. */
     unreadCount(agent: string): number;
-    /** T670: unacked deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
+    /** T670: unacked live deliveries not read yet. Hook notices say "unread" only for these; read-but-unacked mail is named apart. */
     newCount(agent: string): number;
+    /** T913: imported backlog (forwarded or owner-transferred) not read yet: counted apart, never a wake. */
+    importedCount(agent: string): number;
+    /** T927: live unacked mail split by message time into the last 24 hours and older. */
+    ageSplit(agent: string, now?: number): {
+        last_24h: number;
+        older: number;
+    };
+    /** T927: live unacked needs-reply mail: pending, resolved (the reader replied later in the thread) or expired (past reply_by). */
+    needsReplySplit(agent: string, now?: number): {
+        pending: number;
+        resolved: number;
+        expired: number;
+    };
     private deliveryCounts;
     message(id: string, agent?: string): MessageRow | undefined;
     /**
@@ -426,6 +473,8 @@ export declare class MbxNode {
     canSee(m: MessageRow, agent: string, also?: readonly string[]): boolean;
     /** Read-only: fetching a message changes nothing (so every CLI can auto-allow it). "Unread" means "not acked". */
     read(id: string, agent?: string): MessageRow;
+    /** T913: the source of the copy `agent` reads: its own, else a project mailbox copy it may read as lead (T493); none for a sender. */
+    withSource(m: MessageRow, agent: string): MessageRow;
     /** Pinned current/retired keys and daemon-only exact parent lookups, including mixed-key ancestry. */
     provenanceSources(input: unknown): ProvenanceSources;
     private inputContextPrefix;
@@ -488,6 +537,13 @@ export declare class MbxNode {
     ack(id: string, agent: string, note?: string | null, did?: string, opts?: {
         project?: string;
     }): string;
+    /** T897: each copy of a message this agent can acknowledge (its own, linked names, project offices it reads), with its state and the
+     *  office's project label, so an ack can say which mailbox it drained and which copy is still unacked. Never acks anything itself. */
+    ackCopies(id: string, agent: string): {
+        mailbox: string;
+        project?: string;
+        state: string;
+    }[];
     /** Unread mail whose owner policy was cut to ask by relay depth (T104): it wakes no one, so say so instead of failing silently. */
     depthSuppressed(agent: string): {
         id: string;
@@ -536,8 +592,27 @@ export declare class MbxNode {
     };
     /** A thread's messages, oldest first; with `agent`, only the ones that agent can see. */
     thread(thread: string, agent?: string): MessageRow[];
+    /** Find the newest visible subject or body mention for each task in one lease. */
+    searchTasks(tasks: readonly string[], agent: string, project: string): {
+        schema: "mbx.task-search/v1";
+        results: ({
+            task: any;
+            message: {
+                id: string;
+                ts: string;
+                from: string;
+                subject: string;
+                source?: string;
+                source_origin?: string | null;
+            };
+        } | {
+            task: any;
+            message: null;
+        })[];
+    };
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q: string, limit?: number, agent?: string): MessageRow[];
+    private searchRows;
     setDelivery(id: string, agent: string, s: DeliveryState, note?: string | null): boolean;
     wantsWake(agent: string, m: MessageRow): boolean;
     /** Returns why a wake is not allowed right now, or null when it may proceed (and records it). */
@@ -601,6 +676,11 @@ export interface MessageReadView {
         owner_authority: boolean;
     };
     lineage: ReturnType<MbxNode["provenanceStatus"]>;
+    /** T913: the reader's copy's source; absent when the reader has no copy. */
+    delivery?: {
+        source: string;
+        origin: string | null;
+    };
     warning?: string;
     summary?: {
         text: string;
@@ -628,6 +708,8 @@ export declare function trustLabel(m: MessageRow): string;
  * Why a message counts as external, for its reader (T344): declared by its sender, or inherited from a root exposure and
  * when that taint clears. Only validated or recomputed values are shown, never sender text. Null for agent content.
  */
+/** T894: the project of every task ref, so a reader never binds a bare T#### from another project's sender to its own. */
+export declare function taskScopeLine(e: Envelope): string | null;
 export declare function externalLine(e: unknown, now?: number): string | null;
 export declare function formatMessage(m: MessageRow, policy?: string): string;
 export declare function summaryLine(m: MessageRow): string;

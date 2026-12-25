@@ -1,12 +1,13 @@
 // Process lifetime is independent of mailbox retirement: a reload proxy still owns the client transport.
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { z } from "zod";
 import { inspectLeaseProcess, inspectLeaseProcesses, processGone, type ProcessEvidence } from "./identity-leases.ts";
-import { procSeams, recordedStartMatches, stdioEndpoint } from "./proc.ts";
+import { LSOF, procSeams, recordedStartMatches, stdioEndpoint } from "./proc.ts";
+import { readHandoverNote } from "./mcp-handover.ts";
 
 const pid = z.number().int().min(2).max(2 ** 31 - 1);
 const birth = z.string().min(1).max(300).nullable();
@@ -21,6 +22,13 @@ const unknown: ProcessEvidence = { alive: null, start: null };
 const recordPath = (home: string, processPid: number) => join(home, "mcp-lifecycle", `${processPid}.json`);
 const clientSchema = recordSchema.shape.client.unwrap();
 const generationPath = (home: string, originalPid: number) => join(home, "mcp-generation", String(originalPid));
+/** T1014: the generation record stays the plain {pid,start} an older build's proxy parses strictly; its sequence number lives in a
+ *  `.v2` sibling holding {pid,start,seq}, which only the compare-and-set reads. */
+const generationSchema = z.object({ pid, start: birth, seq: z.number().int().min(1).max(2 ** 31 - 1) }).strict();
+type Generation = Client & { seq?: number };
+const sequencePath = (home: string, originalPid: number) => `${generationPath(home, originalPid)}.v2`;
+export const GENERATION_SEQ_ENV = "MBX_MCP_GENERATION";
+export const generationSeq = (): number => { const n = Number(process.env[GENERATION_SEQ_ENV]); return Number.isSafeInteger(n) && n > 0 ? n : 0; };
 
 type ConnectionClaim = { state: "held"; release(): void } | { state: "duplicate"; pid: number } | { state: "unknown" | "retry" };
 
@@ -28,7 +36,7 @@ type ConnectionClaim = { state: "held"; release(): void } | { state: "duplicate"
 export function lsofStdioAddresses(pids: number[]): Map<number, string> | null {
   let listing: string;
   try {
-    listing = execFileSync("lsof", ["-n", "-P", "-a", "-p", pids.join(","), "-d", "0,1", "-F", "pfd"], {
+    listing = execFileSync(LSOF, ["-n", "-P", "-a", "-p", pids.join(","), "-d", "0,1", "-F", "pfd"], {
       encoding: "utf8", timeout: 1000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, LC_ALL: "C", LANG: "C" },
     });
   } catch { return null; }
@@ -124,23 +132,43 @@ function claimEndpoint(home: string, endpoint: string, start: string): EndpointC
   }
 }
 
-function readGeneration(home: string, originalPid: number): Client | null {
+function readJson<T>(path: string, schema: z.ZodType<T>): T | null {
   try {
-    const path = generationPath(home, originalPid);
     if (statSync(path).size > 4096) return null;
-    const parsed = clientSchema.safeParse(JSON.parse(readFileSync(path, "utf8")));
+    const parsed = schema.safeParse(JSON.parse(readFileSync(path, "utf8")));
     return parsed.success ? parsed.data : null;
   } catch { return null; }
 }
+const readGeneration = (home: string, originalPid: number): Client | null => readJson(generationPath(home, originalPid), clientSchema);
 
-/** The original proxy follows the newest generation, including its birth rather than PID alone. */
-export function recordMcpGeneration(home: string, originalPid: number, next: Client): void {
+function writeJson(path: string, body: unknown): void {
+  writeFileSync(`${path}.tmp`, JSON.stringify(body), { mode: 0o600 });
+  renameSync(`${path}.tmp`, path);
+}
+
+/** The original proxy follows the newest generation, including its birth rather than PID alone. T1014: a write carrying `seq` is a
+ *  compare-and-set on the sequence: it lands only over no numbered record, a lower number, or the same generation's own record (its
+ *  birth), so a late spawn event at any depth never replaces a newer generation's record. The `.v2` number counts only while it names
+ *  the generation the plain record names: a plain record written later by an older build never stays blocked by a stale number. */
+export function recordMcpGeneration(home: string, originalPid: number, next: Generation): void {
   const path = generationPath(home, pid.parse(originalPid));
   try {
     mkdirSync(join(home, "mcp-generation"), { recursive: true, mode: 0o700 });
-    writeFileSync(`${path}.tmp`, JSON.stringify(clientSchema.parse(next)), { mode: 0o600 });
-    renameSync(`${path}.tmp`, path);
+    if (next.seq === undefined) { try { unlinkSync(sequencePath(home, originalPid)); } catch { /* None. */ } }
+    else {
+      const current = readJson(sequencePath(home, originalPid), generationSchema);
+      if (current && current.pid === readGeneration(home, originalPid)?.pid
+        && !(next.seq > current.seq || next.seq === current.seq && next.pid === current.pid)) return;
+      writeJson(sequencePath(home, originalPid), generationSchema.parse(next));
+    }
+    writeJson(path, clientSchema.parse({ pid: next.pid, start: next.start }));
   } catch { /* A missing generation record is unknown; client/pipe/signal shutdown remains independent. */ }
+}
+
+/** T1014: the original clears its own generation records before its first spawn, so one a killed proxy left under a reused pid never
+ *  blocks (or is followed in place of) this session's first generation. */
+export function clearMcpGenerations(home: string, originalPid: number): void {
+  for (const path of [generationPath(home, originalPid), sequencePath(home, originalPid)]) try { unlinkSync(path); } catch { /* Absent. */ }
 }
 
 function readRecord(home: string, processPid: number): McpLifecycleRecord | null {
@@ -188,7 +216,7 @@ export function startMcpLifecycle(home: string) {
     process.off("exit", dispose);
     try { unlinkSync(path); } catch { /* Already removed or never written. */ }
     try { unlinkSync(`${path}.tmp`); } catch { /* No pending write. */ }
-    if (role === "proxy") try { unlinkSync(generationPath(home, process.pid)); } catch { /* Already gone. */ }
+    if (role === "proxy") clearMcpGenerations(home, process.pid);
   };
   const shutdown = (code = 0) => {
     if (stopped) return;
@@ -224,10 +252,13 @@ export function startMcpLifecycle(home: string) {
       const first = generation.pid !== seenGeneration;
       seenGeneration = generation.pid;
       // A new birthless link gets one poll for cached negative process evidence to expire.
-      if ((generation.start !== null || !first) && processGone(generation.start, evidence.get(generation.pid) ?? unknown)) { shutdown(); return; }
+      // T1000: the evidence read can take seconds; a generation that handed over and exited meanwhile has already recorded its
+      // successor, so a gone generation closes the transport only while it is still the recorded one.
+      if ((generation.start !== null || !first) && processGone(generation.start, evidence.get(generation.pid) ?? unknown)
+        && readGeneration(home, process.pid)?.pid === generation.pid) { shutdown(); return; }
     }
     if (role === "generation" && generation?.pid === process.pid && !generation.start && start)
-      recordMcpGeneration(home, originalPid, { pid: process.pid, start });
+      recordMcpGeneration(home, originalPid, { pid: process.pid, start, seq: generationSeq() || undefined });
     save();
   }, 2_000);
   return {
@@ -316,4 +347,29 @@ export function mcpOrphanCheck(home: string, inspect = inspectLeaseProcesses): {
     label: `orphan MCP processes: ${c.orphans} (${(c.orphanRssBytes / 1024 ** 2).toFixed(1)} MiB RSS${c.unknownMemory ? ` + ${c.unknownMemory} unknown memory reading(s)` : ""}); ${c.unknown} unknown of ${c.total}; nothing killed`,
     ...(c.orphans || c.unknown ? { fix: "reconnect affected harness MCP connections; legacy or unreadable lifecycle records remain unknown" } : {}),
   };
+}
+
+/** T836: where the daemon keeps one socket per relayed session (`<pid>.sock`); a file means that session is live. */
+export const relaySessionDir = (home: string): string => join(home, "r");
+/** T937: the relay shim's wake socket (`<pid>.w.sock`): the daemon sends it a count and the shim posts the notice to Claude. */
+export const relayWakePath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.w.sock`);
+
+/** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
+export function mcpRelayCheck(home: string, inspect = inspectLeaseProcesses): { id: "mcp-relay"; level: "ok" | "warn"; label: string; fix?: string } {
+  let files: string[] = [];
+  try { files = readdirSync(relaySessionDir(home)).filter(f => /^\d+\.sock$/.test(f)); } catch { /* no relay yet */ }
+  const pids = files.map(f => Number(f.slice(0, -5))), live = inspect(pids);
+  const relayed = pids.filter(p => live.get(p)?.alive === true).length;
+  const inv = mbxProcessInventory(home, inspect), inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
+  const rss = inProcess.reduce((a, p) => a + (p.rssBytes ?? 0), 0);
+  // T930: why each in-process server has not moved onto the relay, as it last recorded (same pid and birth only).
+  const why = new Map<string, number>();
+  for (const p of inProcess) {
+    const n = readHandoverNote(home, p.pid);
+    if (n && (!n.start || !p.start || recordedStartMatches(n.start, p.start))) why.set(n.reason, (why.get(n.reason) ?? 0) + 1);
+  }
+  const reasons = [...why].map(([r, n]) => `${n} × ${r}`).join("; ");
+  return { id: "mcp-relay", level: "ok",
+    label: `MCP sessions: ${relayed} relayed through the daemon, ${inv.unavailable ? "unknown" : inProcess.length} in-process (${(rss / 1024 ** 2).toFixed(0)} MiB RSS)`,
+    ...(inProcess.length && !inv.unavailable ? { fix: `in-process servers move onto the relay at an idle point once the daemon relay answers (MBX_MCP_HANDOVER=0 opts out); one on an older build without this handover first reloads the installed build at its next tool call, and no session is ever exec'd from outside${reasons ? `; still in-process: ${reasons}` : ""}` } : {}) };
 }

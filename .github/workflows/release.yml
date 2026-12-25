@@ -12,12 +12,10 @@ jobs:
   # T767: the full suite on every release platform, split into 4 parallel shards per platform.
   test:
     name: test ${{ matrix.os }} ${{ matrix.shard }}/4
-    # T819: Intel test shards are advisory (owner decision 2026-12-16); restoring them to blocking is T820.
-    continue-on-error: ${{ matrix.os == 'macos-15-intel' }}
     strategy:
       fail-fast: true
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
         shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -31,6 +29,30 @@ jobs:
         run: |
           want="v$(node -p 'require("./package.json").version')"
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match package.json ($want)"; exit 1; }
+      - run: npm ci
+      - run: sh scripts/test-shard.sh
+        env:
+          SHARD: ${{ matrix.shard }}/4
+
+  # T819: Intel test shards are advisory (owner decision 2026-12-16); restoring them to blocking is T820.
+  # T904: they run after the release, so hours of Intel runner queue no longer hold the build and npm publish.
+  # A failure still shows on the release run; it does not unpublish.
+  test-intel:
+    needs: release
+    name: test macos-15-intel ${{ matrix.shard }}/4 (advisory, after release)
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
       - run: npm ci
       - run: sh scripts/test-shard.sh
         env:
@@ -54,7 +76,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # 24.24.0 writes a darwin-x64 SEA that dyld refuses ("unsupported thread-local, larger than 4GB")
+          node-version: 24.23.0
           cache: npm
       - name: Tag matches package.json version
         run: |
@@ -87,6 +110,22 @@ jobs:
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
           echo "MBX_CODESIGN_IDENTITY=${MBX_CODESIGN_IDENTITY_NAME:-AgentMBX Code Signing}" >> "$GITHUB_ENV"
           echo "MBX_CODESIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+      - name: Reuse the previous release's signed agentmbx-auth when unchanged (T908, keeps the owner key's Always Allow)
+        if: matrix.platform == 'darwin-arm64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          git fetch --quiet --tags --unshallow 2>/dev/null || git fetch --quiet --tags
+          prev="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          tag="$(bash scripts/reuse-auth-helper.sh "$prev")"
+          if [ -n "$tag" ] && gh release download "$tag" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then
+            ditto -x -k "$RUNNER_TEMP/prev/AgentMBX-macos.zip" "$RUNNER_TEMP/prev"
+            echo "MBX_REUSE_AUTH=$RUNNER_TEMP/prev/AgentMBX.app/Contents/MacOS/agentmbx-auth" >> "$GITHUB_ENV"
+            echo "reusing the agentmbx-auth of $tag"
+          else
+            echo "building agentmbx-auth fresh (previous release ${prev:-none}: helper changed or no app)"
+          fi
       - name: Build AgentMBX.app (branded macOS notifications + Touch ID owner-key helper; universal, built once)
         if: matrix.platform == 'darwin-arm64'
         run: bash scripts/build-macos-app.sh

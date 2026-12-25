@@ -34,7 +34,7 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} status a
   const status = run("status", ["--json"]);
   assert.equal(status.status, 0, status.stderr);
   assert.deepEqual(JSON.parse(status.stdout), { agent: "renamed", host: "alpha", address: "renamed@alpha", cli,
-    session_id: sid, mailboxes: ["renamed"], unread: 1, needs_reply: 1, owner_authority: 0, outbox: 0 });
+    session_id: sid, mailboxes: ["renamed"], unread: 1, unread_last_24h: 1, unread_older: 0, needs_reply: 1, needs_reply_resolved: 0, needs_reply_expired: 0, owner_authority: 0, outbox: 0 });
   assert.doesNotMatch(status.stdout, /PRIVATE|SECRET/);
   // Outgoing queue counts belong to the exact sender, not every agent on this host.
   const unrelated = send("unrelated");

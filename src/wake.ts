@@ -9,6 +9,7 @@ import { kimiHostedServer, type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, kimiDesktop, RpcError, type KimiDesktop } from "./kimi-desktop.ts";
 import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_LIMITS } from "./node.ts";
 import { captureWakeIdentity } from "./wake-identity.ts";
+import { taskRefSuffix } from "./envelope.ts";
 import { fingerprint } from "./crypto.ts";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { ulid } from "./crypto.ts";
@@ -16,13 +17,14 @@ import { opencodeHostOf, type OpencodeHost } from "./opencode-provider.ts";
 import { listOpencodeWakeWaiters, opencodeIdleAt, pushOpencodeWake } from "./opencode-wake-queue.ts";
 import { pollerWakeTargets } from "./opencode-poller.ts";
 import type { WakeOutcome, WakeReceipt } from "./wake-contract.ts";
-import type { MessageRow, Store } from "./store.ts";
+import { LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, type MessageRow, type Store } from "./store.ts";
 import { leadAgentOf, projectLabel, projectMailboxBySlot } from "./project-mailbox.ts";
 import { isSlotName } from "./project-slot.ts";
 import { markSkewNoted, wakeSkewNote } from "./connector-skew.ts";
 import { codexFailureClass, enqueueCodexQueue, reconcileCodexQueue, type CodexPending, type CodexQueueContext } from "./codex-queue.ts";
 import { identityGeneration } from "./identity-control.ts";
 import { leadToAlert } from "./unanswered.ts";
+import { bumpWake } from "./wake-bump.ts";
 
 const run = promisify(execFile);
 /** `ok` is true only for an admitted wake or a shown notice. Provider adapters also report the typed `outcome` (T178,
@@ -67,14 +69,14 @@ export const isHumanPrompt = (prompt: unknown): boolean => typeof prompt === "st
  *  subject: a wake is submitted as a prompt, and sender-written text there would be an injection path (THREAT-MODEL E2). */
 export type WakeTextOptions = { owner?: (m: MessageRow) => string | null };
 const wakeEntry = (m: MessageRow, o: WakeTextOptions): string => {
-  let e: { kind?: string; needs_reply?: boolean } = {};
+  let e: { needs_reply?: boolean; meta?: { task_refs?: unknown } } = {};
   try { e = JSON.parse(m.envelope) as typeof e; } catch { /* stored rows always parse; a damaged one still gets its id */ }
   const fp = o.owner?.(m) ?? null;
   const kind = /^[a-z][a-z0-9_-]{0,23}$/.test(m.kind) ? m.kind : "message";
-  return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}`;
+  return `${m.id} ${m.from_addr}${fp ? ` owner:${fp}` : ""} ${kind}${e.needs_reply ? "?" : ""}${taskRefSuffix(e.meta?.task_refs)}`;
 };
 
-/** The wake line (lean, 2026-12-11): `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?]; ...`, at most 5 entries then "+k".
+/** The wake line: `[mbx] N new: <id> <from> [owner:<fp>] <kind>[?] [T123,T456]; ...`, at most 5 entries then "+k".
  *  The trust and handling rules live in the MCP instructions, the session-start note and every mbx_read header.
  *  Hooks recognise this line with WAKE_PROMPT_RE (which also matches the legacy form during a rolling upgrade). */
 export function wakeText(agent: string, msgs: MessageRow[], project?: string, o: WakeTextOptions = {}): string {
@@ -148,7 +150,8 @@ const keepCodexNotice = (node: MbxNode, p: CodexPending): boolean => {
   if (!lease || lease.released_at !== null || lease.cli !== "codex" || lease.session_id !== p.thread
     || identityGeneration(String(lease.token)) !== p.generation || lease.holder_pid !== p.holder.pid || lease.holder_start !== p.holder.start) return false;
   return p.deliveries.every(pair => {
-    const row = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(pair.id, pair.agent), message = node.message(pair.id);
+    // T927: an archived (or imported) copy no longer keeps a Codex notice due.
+    const row = node.store.db.prepare(`SELECT d.state FROM deliveries d WHERE d.msg_id=? AND d.agent=? AND ${LIVE_DELIVERY_SQL}`).get(pair.id, pair.agent), message = node.message(pair.id);
     return (row?.state === "delivered" || row?.state === "notified") && !!message && hasWakeAuthority(node, p.agent, message)
       && (!isSlotName(pair.agent) || leadAgentOf(node, pair.agent) === p.agent);
   });
@@ -243,7 +246,10 @@ export function requeueWatchReported(node: MbxNode, now = Date.now()): void {
       if (Object.keys(map).length) node.store.set(k, JSON.stringify(map));
       else node.store.db.prepare("DELETE FROM kv WHERE k=?").run(k);
     });
-    if (requeued.length) node.store.audit("wake.reenqueue", { agent: mailbox, ids: requeued.join(","), count: requeued.length });
+    if (requeued.length) {
+      node.store.audit("wake.reenqueue", { agent: mailbox, ids: requeued.join(","), count: requeued.length });
+      bumpWake(node.store.db, node.home, mailbox); // T949: a pushing MCP server takes the requeued mail now
+    }
   }
 }
 
@@ -521,6 +527,7 @@ const muteKey = (agent: string) => `wake-mute:${agent}`, busyKey = (agent: strin
 export function muteWakes(node: MbxNode, agent: string, until: Date | null) {
   if (until) node.store.set(muteKey(agent), until.toISOString()); else node.store.db.prepare("DELETE FROM kv WHERE k=?").run(muteKey(agent));
   node.store.audit(until ? "wake.muted" : "wake.unmuted", { agent, ...(until ? { until: until.toISOString() } : {}) });
+  if (!until) bumpWake(node.store.db, node.home, agent); // T949: held mail is pushed now, not on the fallback poll
 }
 export const wakeMutedUntil = (node: MbxNode, agent: string, now = Date.now()): string | null => {
   const until = node.store.get(muteKey(agent));
@@ -546,15 +553,20 @@ function reconcileWakes(node: MbxNode, now: number) {
     node.store.audit("wake.unknown", { agent: a.agent, attempt: a.attemptId, reason: "killed", count: pairs.length });
   }
   // One statement for both restores (an optional mailbox filter), so mail held as unknown goes back to delivered:
-  const restore = node.store.db.prepare("UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?)");
-  restore.run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
+  // T913: imported backlog is never restored to delivered (it would re-arm a wake for history).
+  // T949: RETURNING names the mailboxes whose mail is wakeable again, so their pushing MCP servers are bumped.
+  const restore = node.store.db.prepare(`UPDATE deliveries SET state='delivered', note=NULL WHERE state='notified' AND note='unknown' AND updated_at<=? AND (? IS NULL OR agent=?) AND ${LIVE_DELIVERY_ROW_SQL} RETURNING agent`);
+  const restored = new Set<string>();
+  const run = (...args: (string | null)[]) => { for (const r of restore.all(...args) as { agent: string }[]) restored.add(r.agent); };
+  run(new Date(now - UNKNOWN_HOLD_MS).toISOString(), null, null); // everywhere, once its hold has passed
   // T681: an OpenCode session that reported its turn ended (T675 "idle") is past any wake a lost receipt may have hidden. Mail
   // held as unknown from before that report is wakeable again now, not after UNKNOWN_HOLD_MS: T675 skips the stop note for that
   // turn end, so otherwise nothing surfaces it. The next pass applies every usual check and only finds mail still unread.
   for (const s of node.store.db.prepare("SELECT DISTINCT agent, session_id FROM sessions WHERE cli='opencode'").all() as { agent: string; session_id: string }[]) {
     const idle = opencodeIdleAt(s.session_id);
-    if (idle !== undefined) restore.run(new Date(idle).toISOString(), s.agent, s.agent);
+    if (idle !== undefined) run(new Date(idle).toISOString(), s.agent, s.agent);
   }
+  for (const agent of restored) bumpWake(node.store.db, node.home, agent);
 }
 
 // ---- T801 (B6): a wake the transport accepted but the session never took up ----------------------------------
@@ -569,10 +581,13 @@ const WORK_KINDS = ["request", "task", "decision", "alert"];
 export function flagUntakenWakes(node: MbxNode, now = Date.now()): { agent: string; count: number }[] {
   const cutoff = new Date(now - UNTAKEN_AFTER_MS).toISOString();
   const rows = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id
-    WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")})`)
+    WHERE d.state='notified' AND d.note IS NULL AND d.updated_at<=? AND m.kind IN (${WORK_KINDS.map(() => "?").join(",")}) AND ${LIVE_DELIVERY_SQL}`)
     .all(cutoff, ...WORK_KINDS) as unknown as PendingRow[];
   const byAgent = new Map<string, PendingRow[]>();
-  for (const r of rows) byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+  for (const r of rows) {
+    // Self-mail was never eligible for a wake, so it cannot indicate a stuck session.
+    if (r.from_addr !== `${r.agent}@${node.host}`) byAgent.set(r.agent, [...(byAgent.get(r.agent) ?? []), r]);
+  }
   const out: { agent: string; count: number }[] = [];
   for (const [agent, list] of byAgent) {
     // setDelivery only advances state; this is a note on a delivery that stays notified (guarded, so a read in between wins).
@@ -611,6 +626,9 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
+/** T966: delivered rows marked notified per transaction by a wake pass. */
+export const MARK_BATCH = 500;
+
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[]> {
   const codexBlocked = await reconcileCodexQueue(node.store, CODEX(), p => keepCodexNotice(node, p));
@@ -620,12 +638,13 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   // T557: a project mailbox slot has no session of its own. Its mail is woken for the project's CURRENT lead on this host (the subject: whose
   // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
   // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
-  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' ORDER BY m.ts`).all() as unknown as PendingRow[];
+  // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
+  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as unknown as PendingRow[];
   const byAgent = new Map<string, PendingRow[]>(), leaders = new Map<string, string | null>();
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));
     const subject = isSlotName(r.agent) ? leaders.get(r.agent)! : r.agent;
-    if (subject !== null) byAgent.set(subject, [...(byAgent.get(subject) ?? []), r]);
+    if (subject !== null) { const xs = byAgent.get(subject); if (xs) xs.push(r); else byAgent.set(subject, [r]); } // T966: not a copy per row
   }
   const out: { agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[] = [];
   for (const [agent, rows] of byAgent) {
@@ -646,7 +665,9 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     if (held.some(g => g.session.channel)) continue;
     if (liveWatcher(node, agent, now)) continue; // its own watcher reports the mail and marks it notified
     const wanted = rows.filter((r) => node.wantsWake(agent, r));
-    const markAll = () => rows.forEach((r) => node.setDelivery(r.id, r.agent, "notified"));
+    // T966: one transaction per MARK_BATCH rows, not one commit per row: a backlog of 10k delivered rows held the daemon's
+    // event loop 1.4 s (every MBXRPC1 answer waited), and now takes one commit per batch, each a short hold of the write lock.
+    const markAll = () => { for (let i = 0; i < rows.length; i += MARK_BATCH) node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); }); };
     if (!wanted.length) { markAll(); continue; }
     if (wakeMutedUntil(node, agent, now)) continue; // muted: no hint and no notice; the mail stays delivered and unread
     const busy = JSON.parse(node.store.get(busyKey(agent)) ?? "null") as { n: number; next: number; at?: number } | null;
@@ -686,7 +707,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
       }
       const recheck = () => {
         try { return guard.run(() => automatic.every(r => {
-          const delivery = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(r.id, r.agent);
+          const delivery = node.store.db.prepare(`SELECT d.state FROM deliveries d WHERE d.msg_id=? AND d.agent=? AND ${LIVE_DELIVERY_SQL}`).get(r.id, r.agent); // T927: archived since selection: fenced
           // T557: a project row also needs the lead's read scope now, inside the lead's own lease: the predicate that gates reading it.
           return delivery?.state === "delivered" && (hasWakeAuthority(node, agent, r)) && (!isSlotName(r.agent) || node.readableSlots(agent).includes(r.agent));
         })); } catch { return false; }

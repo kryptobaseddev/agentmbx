@@ -4,8 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../src/cli.ts";
@@ -17,6 +19,10 @@ import {
   ownerPublicKey, ownerSignCanonical, runAuthHelper,
 } from "../src/owner.ts";
 import { ownerStep } from "../src/setup.ts";
+import { leadGrantFor, makeLeadGrants } from "../src/lead-grants.ts";
+import { activeLead, makeLead } from "../src/lead-record.ts";
+import { noteProject } from "../src/registry.ts";
+import { GLOBAL_SCOPE, leadModeSummary, makeLeadMode } from "../src/lead-seat.ts";
 
 const tmp = (p = "mbx-owner-") => mkdtempSync(join(tmpdir(), p));
 const CRYPTO = fileURLToPath(new URL("../src/crypto.ts", import.meta.url));
@@ -43,13 +49,24 @@ else if (cmd === "check") { if (process.env.FAKE_AUTH_MODE === "nogui") { consol
 else if (cmd === "init") { if (key) process.exit(4); const k = generateKeyPair(); writeFileSync(keyFile, JSON.stringify(k)); console.log(k.publicKey); }
 else if (cmd === "sign") {
   if (!key) process.exit(3);
-  if (process.env.FAKE_AUTH_MODE === "cancel") { console.error("agentmbx-auth: not approved (Canceled by user.)"); process.exit(6); }
+  if (existsSync(dir + "/autonomy") && readFileSync(dir + "/autonomy", "utf8") === "on") console.error("agentmbx-auth: signed under owner autonomy (no prompt)");
+  else if (process.env.FAKE_AUTH_MODE === "cancel") { console.error("agentmbx-auth: not approved (Canceled by user.)"); process.exit(6); }
   const priv = process.env.FAKE_AUTH_MODE === "wrongkey" ? generateKeyPair().privateKey : key.privateKey;
   console.log(signData(priv, readFileSync(file)));
 } else if (cmd === "session-status") console.log(existsSync(dir + "/session") ? readFileSync(dir + "/session", "utf8") : "none");
 else if (cmd === "session-start") { writeFileSync(dir + "/session", "1893456000"); console.log("1893456000"); }
 else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSync(dir + "/session", "none"); console.log("ended"); }
-else process.exit(2);
+else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
+else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
+else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
+else if (cmd === "trusted" && existsSync(dir + "/trusted")) console.log(readFileSync(dir + "/trusted", "utf8"));
+else if (cmd === "trust" && existsSync(dir + "/trusted")) { // T908: only "Always Allow" on the macOS dialog trusts the build
+  const choice = existsSync(dir + "/choice") ? readFileSync(dir + "/choice", "utf8") : "always";
+  if (choice === "always") writeFileSync(dir + "/trusted", "yes");
+  // "old": a 0.5.86/0.5.87 helper rewrote only the access list and printed "trusted" regardless
+  console.log(choice === "always" || choice === "old" ? "trusted" : "untrusted");
+}
+else { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
 `);
   chmodSync(path, 0o755);
   const calls = () => existsSync(join(dir, "calls.jsonl"))
@@ -67,6 +84,109 @@ async function cli(env: Record<string, string>, argv: string[]): Promise<{ code:
   try { process.exitCode = 0; await main(argv); return { code: Number(process.exitCode ?? 0), out, err }; }
   finally { console.log = log; process.stderr.write = write; for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); process.exitCode = 0; }
 }
+
+test("T854: real lead set, grant, context and revoke use a signed project record and a live MCP identity", async (t) => {
+  const base = realpathSync(tmp()), home = join(base, "mbx"), project = mkdtempSync(join(base, "project-"));
+  const fake = fakeHelper(base), bin = fileURLToPath(new URL("../bin/agentmbx.js", import.meta.url));
+  const n = new MbxNode(home, { host: "alpha" }), client = new Client({ name: "claude", version: "test" });
+  t.after(async () => { await client.close(); n.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  await createKeychainOwner(home, fake.path);
+  n.registerAgent("member");
+  noteProject(n.store, "member", project, true);
+  // T1021: the MCP server and the lead CLI run the committed dist (CI's check-dist keeps it identical to src), not src through
+  // AGENTMBX_DEV: with HOME a fresh temp dir every start compiles cold, and src's type stripping made the first lead call time
+  // out on macOS Intel runners. HOME is a temp dir, so dev mode's guards on the developer's real home are not needed here.
+  const env = { HOME: base, PATH: base + ":" + process.env.PATH, MBX_HOME: home, MBX_AUTH_HELPER: fake.path,
+    MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1" };
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], cwd: project,
+    env: { ...env, MBX_AGENT: "boss", MBX_CLI: "claude" } }));
+  const me = (await client.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { agent: string };
+  assert.equal(me.agent, "boss");
+  const sid = n.store.db.prepare("SELECT session_id FROM sessions WHERE agent=? AND session_key IS NOT NULL").get(me.agent)!.session_id as string;
+  // T1021: each lead call runs under a phase tracer (stderr only, never printed on a pass). A failed spawn's message carries the
+  // elapsed time and the partial stderr; a timeout also carries the host's load, CPU count and live node processes.
+  const trace = `--import=${fileURLToPath(new URL("./fixtures/spawn-trace.mjs", import.meta.url))}`;
+  const diagnose = (r: ReturnType<typeof spawnSync>, ms: number): string => {
+    let context = "";
+    if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+      let nodes = "unknown";
+      try { nodes = String(execFileSync("/bin/ps", ["-A", "-o", "comm"], { encoding: "utf8" }).split("\n").filter((c) => /(^|\/)node$/.test(c.trim())).length); }
+      catch { /* ps unavailable */ }
+      context = `\nloadavg ${loadavg().map((l) => l.toFixed(2)).join(" ")}, availableParallelism ${availableParallelism()}, live node processes ${nodes}`;
+    }
+    return `lead spawn failed after ${ms} ms${context}\nstderr so far:\n${String(r.stderr ?? "")}`;
+  };
+  const lead = (args: string[], cancel = false) => {
+    const started = Date.now();
+    const r = spawnSync(process.execPath, [bin, "lead", ...args, "--project", project], { cwd: project, encoding: "utf8", timeout: 15_000,
+      env: { ...env, NODE_OPTIONS: trace, ...(cancel ? { FAKE_AUTH_MODE: "cancel" } : {}) } });
+    if (r.error) r.error.message += `\n${diagnose(r, Date.now() - started)}`;
+    assert.ifError(r.error);
+    if (cancel) { assert.notEqual(r.status, 0); assert.match(r.stderr, /cancel/i); }
+    else assert.equal(r.status, 0, r.status === 0 ? undefined : diagnose(r, Date.now() - started));
+    return r.stdout;
+  };
+  const granted = () => leadGrantFor(n, "member", { cwd: project, class: "outward-reversible" }).ok;
+  lead(["set", "boss"]);
+  const first = activeLead(n, project);
+  assert.equal(first?.agent, "boss");
+  assert.equal(granted(), false);
+  lead(["grant", "member"]);
+  assert.equal(granted(), true);
+  assert.equal(leadGrantFor(n, "member", { cwd: project, class: "permissions" }).ok, false);
+  assert.equal(leadGrantFor(n, "member", { cwd: base, class: "outward-reversible" }).ok, false);
+  const context = ["context", "--as", me.agent, "--cli", "claude", "--session", sid, "--json"];
+  const cleo = join(base, "cleo");
+  // Model a live claim: any use of the recovering command would drop it, including on retry.
+  const claim = join(base, "claim");
+  writeFileSync(claim, "incumbent");
+  const content = JSON.stringify({ totals: { all: 1 }, open: { ready: 1 } });
+  writeFileSync(cleo, `#!/bin/sh
+echo "$@" >> "$HOME/commands"
+if [ "$1" = resume ]; then rm -f "$HOME/claim"; exit 1; fi
+if [ "$1" = briefing ]; then
+  echo '${JSON.stringify({ success: true, data: { section: "resume", truncated: false, content } })}'
+elif [ -f "$HOME/legacy" ]; then
+  echo '{"success":false,"error":{"codeName":"E_UNKNOWN_COMMAND"}}'
+  exit 1
+else
+  echo '{"success":true,"data":{"tasks":{"items":[{"id":"T42","title":"fixture","stateClass":"ready"}]}}}'
+fi
+`, { mode: 0o755 });
+  const offline = JSON.parse(lead([...context, "--no-cleo"]));
+  assert.equal(offline.identity.is_head, true);
+  assert.equal(offline.identity.seat.head.id, first!.id);
+  const briefing = "cleo briefing inject --section resume --full";
+  assert.equal(offline.cleo.resume.status, "not-run");
+  assert.equal(offline.cleo.resume.command, briefing);
+  assert.equal(offline.cleo.commands[0], briefing);
+  assert.ok(!offline.cleo.commands.some((cmd: string) => cmd.includes("session board")));
+  assert.equal(existsSync(join(base, "commands")), false);
+  const inspection = JSON.parse(lead(context));
+  assert.equal(inspection.cleo.resume.tasks[0].id, "T42");
+  assert.equal(inspection.cleo.commands[0], inspection.cleo.resume.command);
+  assert.match(inspection.cleo.resume.command, /^cleo session board /);
+  assert.equal(readFileSync(join(base, "commands"), "utf8").trim(), "session board --no-prs --no-mbx --no-git-page --limit 10");
+  writeFileSync(join(base, "legacy"), "1");
+  const fallback = JSON.parse(lead(context));
+  assert.equal(fallback.cleo.resume.status, "ok");
+  assert.equal(fallback.cleo.resume.summary.totals.all, 1);
+  assert.equal(fallback.cleo.resume.command, briefing);
+  assert.equal(fallback.cleo.commands[0], briefing);
+  assert.ok(!fallback.cleo.commands.some((cmd: string) => cmd.includes("session board")));
+  assert.equal(readFileSync(claim, "utf8"), "incumbent");
+  assert.equal(granted(), true);
+  lead(["revoke"], true);
+  assert.equal(granted(), true, "a cancelled signature leaves the record intact");
+  lead(["revoke"]);
+  assert.equal(activeLead(n, project), null);
+  assert.equal(granted(), false);
+  lead(["set", "boss", "--classes", "outward-reversible", "--to", "member"]);
+  assert.notEqual(activeLead(n, project)?.id, first!.id);
+  assert.equal(granted(), true);
+  lead(["revoke"]);
+  assert.equal(granted(), false);
+});
 
 // ---- file backend (unchanged) --------------------------------------------------------------------------------------
 test("file backend: owner.key records backend=file, ownerInfo/ownerPublicKey read it", () => {
@@ -356,6 +476,53 @@ test("real helper: lead, lead revocation and identity forward prompts (T208, T20
   assert.equal(summary(canonical({ ...forward, to: "x‮evil" })).code, 5);
 });
 
+test("T826 real helper: lead-mode and lead-grants records from makeLeadMode/makeLeadGrants have prompts, malformed ones are refused", { skip }, () => {
+  const ownerPub = generateKeyPair().publicKey, now = new Date(iat), project = "/Users/k/projects/agentmbx";
+  const mode = (o: Partial<Parameters<typeof makeLeadMode>[0]>) => makeLeadMode({ mode: "balanced", scope: GLOBAL_SCOPE, gen: 1, ownerPub, now, ...o });
+  assert.equal(ok(mode({})), "Set the AgentMBX lead autonomy mode to balanced for every project without its own setting (generation 1).");
+  assert.equal(ok(mode({ mode: "strict", scope: project, gen: 3 })), `Set the lead autonomy mode of project ${project} to strict (generation 3).`);
+  assert.equal(ok(mode({ mode: "inherit", scope: project, gen: 4 })), `Remove the lead autonomy override of project ${project}; it inherits the global mode again (generation 4).`);
+  const yolo = mode({ mode: "yolo", order: ["claude", "role:lead"], ladder: { notice_s: 600, reassign_s: 1800, owner_s: 3600 } });
+  assert.equal(ok(yolo), "!!! YOLO LEAD MODE !!! Project leads will be appointed, replaced and given mail without asking you; you only see the audit.\n"
+    + leadModeSummary(yolo));
+  assert.match(leadModeSummary(yolo), /Succession prefers claude, role:lead, in that order\. Escalation: notice at 600 s, reassign at 1800 s, owner at 3600 s\.$/);
+  for (const r of [mode({}), mode({ mode: "strict", scope: project }), mode({ mode: "inherit", scope: project })]) assert.equal(ok(r), leadModeSummary(r));
+  const m = mode({});
+  for (const bad of [{ ...m, mode: "inherit" }, { ...m, mode: "chaos" }, { ...m, gen: 0 }, { ...m, scope: "/a\nSet strict" }, { ...m, extra: 1 },
+    { ...m, ladder: { notice_s: 1800, reassign_s: 600, owner_s: 3600 } }, { ...m, order: ["Bad Name"] }, { ...mode({ mode: "inherit", scope: project }), order: ["claude"] }]) {
+    assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
+  }
+
+  const lead = makeLead({ project, agent: "agentmbx-lead", host: "macbook", ownerPub, now });
+  const grants = (classes: string[], agents: string[]) => makeLeadGrants({ lead, classes, agents, ownerPub, ttlMs: 24 * 3_600_000, now });
+  const named = grants(["read", "edit"], ["agentmbx-dev", "drum"]);
+  assert.equal(ok(named), `Let agentmbx-dev, drum, as members of the lead's project inspect, verify and test and make reversible changes inside the project on that lead's requests, while the lead of lead record ${lead.id} is live and not tainted by outside content, until ${hours(24)}. It ends with that record or with a policy kill switch.`);
+  assert.match(ok(grants(["outward-reversible"], ["*"])), /^Let ANY persona that is a member of the lead's project .* push a non-default branch and open a draft PR with automatic approval, /);
+  for (const bad of [{ ...named, classes: ["read", "outward"] }, { ...named, classes: ["permissions"] }, { ...named, agents: ["*", "drum"] }, { ...named, agents: ["drum", "drum"] },
+    { ...named, lead: "01J‮0000000000" }, { ...named, exp: hours(721) }, { ...named, exp: iat }, { ...named, owner_fp: undefined }]) {
+    assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
+  }
+});
+
+test("T901 real helper: a project cutover plan is described exactly as the CLI does, and malformed plans are refused", { skip }, async () => {
+  const { cutoverSummary } = await import("../src/project-inbox.ts");
+  const plan = (op: string, dest: string | null) => ({ v: 1 as const, type: "project-cutover" as const, id: "01MA8TDR3SS7TQRVQ91YS104AT", project: "/p/axiom-app", key: "db32a754",
+    op, source: "axiom-qa", dest, control: op.startsWith("member") ? "project.membership" as const : "inbox.disposition" as const,
+    guards: { epoch: 2, head: "01M6", mode_id: "01MA", mode_gen: 1, source_lease: null },
+    preview: { source_projects: ["db32a754"], dest_projects: dest ? ["db32a754"] : null, members: ["axiom-qa"], pending: 1484, settled: 619, outside_ledger: 0,
+      liveness: "released", liveness_reason: "gone", blocked: [] },
+    iat, exp: new Date(Date.parse(iat) + 5 * 60_000).toISOString() });
+  for (const [op, dest] of [["forward-retire", "axiom-lead"], ["transfer", "axiom-lead"], ["keep", null], ["close", null], ["reopen", null], ["member-add", null], ["member-remove", null]] as const) {
+    const p = plan(op, dest);
+    assert.equal(ok(p), cutoverSummary(p as Parameters<typeof cutoverSummary>[0]), op);
+  }
+  const good = plan("forward-retire", "axiom-lead");
+  for (const bad of [{ ...good, op: "delete" }, { ...good, dest: null }, { ...plan("keep", null), dest: "x" }, { ...good, exp: hours(1) }, { ...good, source: "axiom\u202eqa" },
+    { ...good, extra: 1 }, { ...good, preview: { ...good.preview, pending: -1 } }, { ...good, control: "other" }]) {
+    assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
+  }
+});
+
 // ---- T760 owner session ------------------------------------------------------------------------------------------
 test("T760 real helper: only routine payloads may sign under an owner session", { skip }, () => {
   const routine = (payload: unknown) => {
@@ -369,8 +536,72 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 1, type: "policy", level: "collaborate", classes: ["read", "outward"], iat, exp: hours(1) }), "prompt", "outward always asks");
   assert.equal(routine({ v: 1, type: "policy", level: "yolo", classes: ["read"], iat, exp: hours(1) }), "prompt", "YOLO always asks");
   assert.equal(routine({ v: 1, type: "policy", level: "collaborate", classes: ["permissions"], iat, exp: hours(1) }), "prompt");
-  for (const type of ["device", "member", "revocation", "identity-takeover"]) assert.equal(routine({ v: 1, type }), "prompt", type);
+  for (const type of ["device", "member", "revocation", "identity-takeover", "lead-mode", "lead-grants"]) assert.equal(routine({ v: 1, type }), "prompt", type);
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
+});
+
+test("T903: an untrusted owner key is named before the macOS dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
+  const fake = fakeHelper(), h = tmp();
+  await createKeychainOwner(h, fake.path);
+  const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path, MBX_NO_DESKTOP: "1" };
+  // A helper from before T903 (no trusted/trust): nothing changes, no notice.
+  const old = await cli(env, ["lead", "mode", "set", "balanced"]);
+  assert.equal(old.code, 0, old.err); assert.doesNotMatch(old.err, /Always Allow/);
+  writeFileSync(join(fake.dir, "trusted"), "no");
+  const signed = await cli(env, ["lead", "mode", "set", "yolo"]);
+  assert.equal(signed.code, 0, signed.err);
+  assert.match(signed.err, /macOS will ask to let agentmbx-auth read your owner key: .*Requested by agentmbx .*\(pid \d+, parent \d+\)\. Choose "Always Allow", or run: agentmbx owner trust/);
+  const on = await cli(env, ["owner", "autonomy", "on"]);
+  assert.equal(on.code, 0, on.err);
+  assert.equal(readFileSync(join(fake.dir, "trusted"), "utf8"), "yes", "autonomy on makes the key trust the helper");
+  assert.ok(fake.calls().some((c) => c.args[0] === "trust"));
+  const quiet = await cli(env, ["lead", "mode", "set", "balanced"]);
+  assert.doesNotMatch(quiet.err, /Always Allow/, "a trusted key signs with no notice");
+  writeFileSync(join(fake.dir, "trusted"), "no");
+  // T908: plain "Allow" on the dialog trusts nothing; owner trust says so instead of claiming success.
+  writeFileSync(join(fake.dir, "choice"), "allow");
+  const once = await cli(env, ["owner", "trust"]);
+  assert.notEqual(once.code, 0); assert.match(once.err, /still asks before each use: .*choose "Always Allow"/);
+  assert.match(once.err, /once for each owner key item that still asks\): .*choose "Always Allow" \(not "Allow"\)/);
+  // An older helper that claims "trusted" while a no-dialog read still fails is not believed.
+  writeFileSync(join(fake.dir, "choice"), "old");
+  const lied = await cli(env, ["owner", "trust"]);
+  assert.notEqual(lied.code, 0); assert.match(lied.err, /still asks before each use/);
+  assert.deepEqual(fake.calls().slice(-3).map((c) => c.args[0]), ["trusted", "trust", "trusted"], "a positive trust is rechecked");
+  writeFileSync(join(fake.dir, "choice"), "always");
+  const t = await cli(env, ["owner", "trust"]);
+  assert.equal(t.code, 0, t.err); assert.match(t.out, /now trusts this agentmbx-auth/);
+  assert.match((await cli(env, ["owner", "trust"])).out, /already trusts/);
+});
+
+test("T831: owner autonomy on/status/off go through the Keychain helper, signing reports it, and each action is audited", async () => {
+  const fake = fakeHelper(), h = tmp();
+  await createKeychainOwner(h, fake.path);
+  const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path };
+  assert.match((await cli(env, ["owner", "autonomy", "status"])).out, /owner autonomy off/);
+  assert.deepEqual(JSON.parse((await cli(env, ["owner", "autonomy", "on", "--json"])).out), { action: "on", on: true });
+  assert.match((await cli(env, ["owner", "autonomy", "status"])).out, /owner autonomy ON/);
+  const signed = await cli({ ...env, FAKE_AUTH_MODE: "cancel" }, ["lead", "mode", "set", "yolo"]);
+  assert.equal(signed.code, 0, signed.err);
+  assert.match(signed.err, /signed under owner autonomy/, "a signature made under autonomy is reported, and no approval was needed");
+  assert.match((await cli(env, ["owner", "autonomy", "off"])).out, /owner autonomy off/);
+  assert.notEqual((await cli({ ...env, FAKE_AUTH_MODE: "cancel" }, ["lead", "mode", "set", "strict"])).code, 0, "after off, a refused approval signs nothing");
+  assert.notEqual((await cli(env, ["owner", "autonomy", "maybe"])).code, 0);
+  const n = new MbxNode(h);
+  try {
+    const events = (n.store.db.prepare("SELECT event FROM audit WHERE event LIKE 'owner.autonomy_%' ORDER BY rowid").all() as { event: string }[]).map((r) => r.event);
+    assert.deepEqual(events, ["owner.autonomy_status", "owner.autonomy_on", "owner.autonomy_status", "owner.autonomy_off"]);
+  } finally { n.close(); }
+});
+
+test("T831 real helper: autonomy commands exist and take no arguments; still refuses unknown payloads", { skip }, () => {
+  for (const c of ["autonomy-start", "autonomy-end", "autonomy-status"]) {
+    const r = spawnSync(REAL!, [c, "extra"], { encoding: "utf8" });
+    assert.equal(r.status, 2, `${c}: ${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`usage: agentmbx-auth ${c}`));
+  }
+  assert.match(spawnSync(REAL!, ["bogus"], { encoding: "utf8" }).stderr, /autonomy-start \| autonomy-end \| autonomy-status/);
+  assert.equal(summary(canonical({ v: 1, type: "no-such-type" })).code, 5);
 });
 
 test("T760: owner session start/status/end go through the Keychain helper and are audited", async () => {

@@ -64,7 +64,8 @@ test("T661: doctor warns per live connector behind the installed build, naming t
     "grok: session 01a13139 (agentmbx-grok) runs connector 0.5.34; installed 0.5.38",
     "opencode: session ses_old (axiom-dev) runs connector 0.5.36; installed 0.5.38",
   ]);
-  for (const c of checks.filter(c => c.level === "warn" && !c.label.startsWith("connectors:"))) assert.match(c.fix!, /next mbx tool call switches it to the installed build in place/);
+  for (const [id, pid] of [["ses_old", 501], ["01a13139", 503]] as const)
+    assert.ok(checks.find(c => c.subject === id)?.fix?.includes(`holder pid ${pid}`));
   assert.equal(checks.some(c => c.label.includes("agentmbx-lead")), false, "an equal version is not reported");
 });
 
@@ -139,9 +140,10 @@ test("T661: the note rides the next admitted wake once, appended to the wake tex
   const first = await wakeOnce("first");
   assert.ok(first, "a real wake was offered");
   assert.match(first!, /\[mbx\] 1 new: /);
-  const line = skewNoteText("0.0.1", version(), null);
+  const line = skewNoteText("0.0.1", version(), null, process.pid);
   assert.ok(first!.endsWith(`\n${line}`), "the one-line note is appended to that wake");
-  assert.match(line, /^\[mbx\] AgentMBX .+ is installed; this session's mbx connector still runs 0\.0\.1\. Your next mbx tool call switches it to .+ in place, with no restart\.$/);
+  assert.ok(line.includes(`holder pid ${process.pid}`));
+  assert.match(line, /mbx_whoami.*co_use/);
   assert.match(n.store.get(skewNoteKey(SESSION, "0.0.1", version()))!, /"receipt":"msg_/);
   assert.equal(noted(n).c, 1);
   n.store.db.prepare("DELETE FROM wakes").run(); // the per-agent batching window has passed
@@ -208,13 +210,25 @@ test("T669: doctor names a stale plugin module even though no connector is behin
     "a current plugin file adds no row");
 });
 
+test("T941: doctor distinguishes the stale Claude holder from a current co-user", t => {
+  const { n, connector, inspect } = fixture(t);
+  connector(512, "0.5.93", { agent: "app-lead", cli: "claude", session: "thread-a" });
+  connector(513, "0.5.98");
+  const row = connectorSkewChecks(n, { installed: "0.5.98", inspect }).find(c => c.subject === "thread-a")!;
+  assert.match(row.fix!, /holder pid 512/);
+  assert.match(row.fix!, /mcp__agentmbx__mbx_whoami/);
+  assert.match(row.fix!, /mcp__mbx__mbx_whoami/);
+  assert.match(row.fix!, /co_use/);
+  assert.doesNotMatch(row.fix!, /513|restart that session/);
+});
+
 test("T669: a behind connector and a stale plugin make one row, not two", (t) => {
   const { n, connector, inspect } = fixture(t);
   connector(802, "0.5.36", { agent: "axiom-dev", cli: "opencode", session: "ses_tab", servePid: 9003, serveStart: "Thu Oct 15 12:00:00 2026" });
   const newerFile: OpencodePluginState = { headerVersion: "0.5.38", mtimeMs: new Date(2026, 9, 15, 12, 30, 0).getTime(), templateCurrent: true };
   const rows = connectorSkewChecks(n, { installed: "0.5.38", inspect, plugin: newerFile }).filter(c => c.label.includes("ses_tab"));
   assert.equal(rows.length, 1, "one row per session");
-  assert.match(rows[0]!.fix!, /next mbx tool call switches it to the installed build in place/);
+  assert.match(rows[0]!.fix!, /holder pid 802/);
   assert.match(rows[0]!.fix!, /for its OpenCode plugin, reopen the tab to load the plugin file written since it started$/);
 });
 

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ProcessEvidence } from "./identity-leases.ts";
+import { type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 import type { MbxNode } from "./node.ts";
 import { type Store } from "./store.ts";
 type CleanupReadContext = {
@@ -44,9 +44,21 @@ export interface PruneRow {
     last_activity: string | null;
     forward?: PruneForward;
 }
+/** A mailbox's delivery counts, lease and last activity (deliveries, mail it sent, agents.last_seen, lease heartbeat or release). */
+export declare function mailboxActivity(node: MbxNode, name: string): {
+    stats: {
+        total: number;
+        unread: number;
+        unacked: number;
+        at: string | null;
+    };
+    lease: IdentityLease | undefined;
+    last: number | null;
+};
+export declare function protectedLeadNames(node: MbxNode): Set<string | null>;
 /**
  * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
- * holds, with no unread mail and no traffic for `days`. Everything else is listed with the reason it is kept.
+ * holds, with no traffic for `days` and a safe destination for any unread mail. Everything else is listed with the reason it is kept.
  */
 export declare function pruneCandidates(node: MbxNode, o?: {
     days?: number;
@@ -111,10 +123,16 @@ export interface MoveOptions {
  * route `from` to `to` from then on. A project mailbox is never aliased to a persona: later project mail must keep going to the
  * project mailbox. The one place that moves unread mail, whoever authorised it; the caller proves the authority and runs this inside
  * its own transaction. Returns the moved ids so the caller can say what moved.
+ *
+ * T913: every moved copy is recorded as imported backlog (`owner-transferred` under the owner's authority, else `forwarded`) with
+ * the mailbox it originally came from, so it never wakes the target or counts as new work, and stays listed, searchable and
+ * readable in its own state. A copy the target already had keeps the target's state and source, and is counted as deduplicated.
+ * Nothing is acked and no state is reset. The audit row counts and hashes every id, so a backlog of any size is attributable.
  */
 export declare function moveUnread(node: MbxNode, from: string, to: string, o: MoveOptions): {
     moved: number;
     ids: string[];
+    deduplicated: number;
 };
 /** Apply an owner-signed forward: unread mail moves (acked history stays), and `from` routes to `to` from now on. */
 export declare function applyForward(node: MbxNode, approval: {

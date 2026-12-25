@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { MbxNode } from "../src/node.ts";
+import { MbxNode, summaryLine } from "../src/node.ts";
 import { canonical, signData } from "../src/crypto.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { applyForward, buildForward, retireMailbox } from "../src/identity-cleanup.ts";
@@ -16,6 +16,8 @@ import { handoffKey, readHandoff, saveHandoff, validateHandoff, HANDOFF_NOTE_MAX
 import { resumeNotice, RESUME_NOTICE_MAX_CHARS } from "../src/resume-notice.ts";
 import { catchupHint } from "../src/catchup.ts";
 import { sendLeased } from "./helpers/leased-send.ts";
+import { inboxJson } from "../src/cli-ops.ts";
+import { wakeTextFor } from "../src/wake.ts";
 
 type Out = { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, unknown> };
 
@@ -39,6 +41,31 @@ async function world(t: TestContext) {
 }
 const json = (o: Out) => JSON.parse(o.content[0].text) as Record<string, any>;
 const errorText = (o: Out) => (assert.equal(o.isError, true, JSON.stringify(o.content)), o.content.map((x) => x.text).join(" "));
+
+test("T951: the latest unacked message supplies the task across inbox, watch and handoff without changing thread subjects", async t => {
+  const { n, connect, send } = await world(t);
+  const { call } = await connect("worker");
+  const first = send("worker", "SECRET BODY T111");
+  const reply = send("worker", "SECRET BODY T222", { thread: first, reply_to: first, subject: "Re: PRIVATE SUBJECT" });
+  const row = n.message(reply)!;
+  const wake = wakeTextFor(n, "worker", [{ ...row, agent: "worker" }]);
+  assert.match(wake, /\[T222\]$/);
+  assert.doesNotMatch(wake, /SECRET|PRIVATE|T111/);
+  assert.match(summaryLine(row), /\[T222\]  Re: PRIVATE SUBJECT$/);
+  const cli = inboxJson(n, "worker", { newest: true });
+  const mcp = await call("mbx_inbox", { newest: true });
+  assert.match(mcp.content[0].text, /\[T222\]  Re: PRIVATE SUBJECT/);
+  for (const items of [cli, mcp.structuredContent!.messages as typeof cli]) {
+    assert.deepEqual(items.map(m => m.task_refs), [["T222"], ["T111"]]);
+    assert.deepEqual(items.map(m => m.subject), ["Re: PRIVATE SUBJECT", "PRIVATE SUBJECT"]);
+  }
+  const context = json(await call("mbx_handoff")).context;
+  assert.equal(context.open_threads, 1);
+  assert.deepEqual(context.threads[0].task_refs, ["T222"]);
+  assert.doesNotMatch(JSON.stringify([cli, mcp, context]), /SECRET BODY/);
+  assert.equal(n.message(first)!.subject, "PRIVATE SUBJECT");
+  assert.equal(n.message(reply)!.thread, first);
+});
 
 test("HC-01/HC-02: a saved note and the fresh context survive a crash and a provider switch; another identity reads none", async t => {
   const { n, connect, send } = await world(t);
@@ -171,4 +198,32 @@ test("HC-07: hooks and ack batches never write a note; the resume notice shows o
   const tight = resumeNotice(n.store, "worker", "x".repeat(RESUME_NOTICE_MAX_CHARS - hint.length - 21));
   assert.ok(tight.endsWith(hint), "the identity and catch-up hint still fit");
   assert.doesNotMatch(tight, /Saved handoff/, "the handoff line is the first one cut");
+});
+
+test("T833: read says it saves nothing; a release with open threads and no note warns; whoami and claim say why the note is null", async t => {
+  const { n, connect, send } = await world(t);
+  const a = await connect("worker");
+  send("worker", "open work one", { needs_reply: true });
+  send("worker", "open work two");
+  const read = json(await a.call("mbx_handoff"));
+  assert.match(read.stored, /^nothing: read computes this context now and saves nothing/, "read never looks like a save");
+  assert.match(read.stored, /action:"save"/);
+  assert.equal(readHandoff(n.store, "worker").note, null, "and it saved nothing");
+  const who = json(await a.call("mbx_whoami"));
+  assert.equal(who.handoff_note, null);
+  assert.equal(who.handoff_note_missing.reason, "none");
+  assert.equal(who.handoff_note_missing.open_threads, 2, "the successor learns the triage is missing, not that nothing is owed");
+  const rel = await a.call("mbx_identity", { action: "release" });
+  const relOut = rel.structuredContent as Record<string, any>;
+  assert.equal(relOut.released, true);
+  assert.equal(relOut.handoff_warning.open_threads, 2);
+  assert.match(rel.content[0].text, /WARNING: No handoff note was saved and 2 threads are open/);
+  const b = await connect("worker", "hermes");
+  const claimed = json(await b.call("mbx_whoami"));
+  assert.equal(claimed.handoff_note_missing.open_threads, 2);
+  await b.call("mbx_handoff", { action: "save", note: "triaged" });
+  const after = json(await b.call("mbx_whoami"));
+  assert.equal(after.handoff_note_missing, undefined, "absent once a note exists");
+  const quiet = (await b.call("mbx_identity", { action: "release" })).structuredContent as Record<string, any>;
+  assert.equal(quiet.handoff_warning, undefined, "no warning while a saved note stands");
 });

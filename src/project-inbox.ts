@@ -128,8 +128,8 @@ function boundaries(node: MbxNode, o: { project: string; key: string; box: Proje
     if (!srcKeys.includes(key)) blocked.push(`${source} is not a member of this project`);
     else if (srcKeys.length > 1 && op !== "member-remove") blocked.push(`${source} is a member of ${srcKeys.length} projects; mixed-project inboxes stay with the owner`);
   }
-  if (op === "member-remove") {
-    if (leadState(node, o.project, o.now, o.probe).head?.agent === source) blocked.push(`${source} is the project's lead; replace the lead before removing it`);
+  if (op === "member-remove" || op === "close") { // T841: closing the current lead's inbox would refuse its own mail
+    if (leadState(node, o.project, o.now, o.probe).head?.agent === source) blocked.push(`${source} is the project's lead; replace the lead before ${op === "close" ? "closing" : "removing"} it`);
   }
   if (MOVES.includes(op) || op === "close") {
     if (!gone) blocked.push(`${source} is ${live.state}: ${live.reason}; a live or unknown-held inbox never moves or closes`);
@@ -281,7 +281,7 @@ export function applyCutover(node: MbxNode, plan: CutoverPlan, auth: CutoverAuth
         const by = cur.authority.kind === "owner" ? "owner" : cur.authority.caller ? "lead" : "mode";
         if (p.op === "transfer" || p.op === "forward-retire")
           cur.moved = moveUnread(node, p.source, p.dest!, { authority: by, project: p.key, lead, route: p.op === "forward-retire", extra: { cutover: p.id } }).ids;
-        else if (p.op === "close") node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? "owner" }));
+        else if (p.op === "close") node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? by, caller: cur.authority.caller }));
         else if (p.op === "reopen") node.store.db.prepare("DELETE FROM kv WHERE k=?").run(closedKey(p.source));
         else if (p.op === "member-add") noteProject(node.store, p.source, projectMailboxByKey(node.store, p.key)!.folder ?? p.project, true, now);
         else if (p.op === "member-remove") node.store.db.prepare("DELETE FROM identity_projects WHERE name=? AND COALESCE(project_key, project)=?").run(p.source, p.key);

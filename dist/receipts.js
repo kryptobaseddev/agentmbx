@@ -2,9 +2,9 @@
 // "stored in a mailbox" for "an agent will see it". Liveness is one answer from liveness.ts (T699): the lease, the
 // session binding and the serve kind together. Native push eligibility uses the dispatcher's exact lease/binding guard.
 import { identityLeaseStatus, inspectLeaseProcess } from "./identity-leases.js";
-import { agentLiveness } from "./liveness.js";
+import { agentLiveness, agentLivenessBatch } from "./liveness.js";
 import { GROK_NO_PUSH } from "./node.js";
-import {} from "./store.js";
+import { LIVE_DELIVERY_SQL } from "./store.js";
 import { hasWakeAuthority, liveWatcher, queuedBehindTurnAt, watcherKey } from "./wake.js";
 import { captureWakeIdentity } from "./wake-identity.js";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
@@ -19,6 +19,32 @@ const iso = (ms) => new Date(ms).toISOString();
 /** A holder renews its lease every minute; three missed beats mean its session is suspended or gone. Receipts are
  *  stricter than the 30-minute lease idle TTL: mail nobody is polling should read as undelivered sooner (T204). */
 const STALE_HEARTBEAT_MS = 3 * 60_000;
+const missedPolls = (row, now) => row.released_at === null && now - row.heartbeat_at >= STALE_HEARTBEAT_MS;
+// A process can hold its lease but no longer be polling. Use the same delivery
+// state for individual receipts, doctor and the lead's batched read.
+function deliveryState(state, row, now) {
+    if (state === "conflict")
+        return state;
+    if (!row || missedPolls(row, now))
+        return "offline";
+    if (row.released_at === null && row.heartbeat_at > now)
+        return "unknown";
+    return state;
+}
+/** Delivery liveness for a bounded set of member mailboxes (never project slots).
+ * Keep the receipt polling deadline even when the process and lease are still live. */
+export function memberMailboxStates(node, names, now) {
+    const states = new Map();
+    if (!names.length)
+        return states;
+    const live = agentLivenessBatch(node, names, { now });
+    const rows = node.store.db.prepare(`SELECT name,heartbeat_at,released_at FROM identity_leases
+    WHERE name IN (${names.map(() => "?").join(",")})`).all(...names);
+    const beats = new Map(rows.map(row => [row.name, row]));
+    for (const [name, holder] of live)
+        states.set(name, deliveryState(holder.state, beats.get(name), now));
+    return states;
+}
 /** Is a session holding `name` right now — or still there with its lease released? One answer from liveness.ts
  *  (T699), so a receipt cannot call a wakeable session "offline" while the agent list calls it "live". */
 export function mailboxLiveness(node, name, now = Date.now(), o = {}) {
@@ -37,13 +63,16 @@ export function mailboxLiveness(node, name, now = Date.now(), o = {}) {
     }
     const l = agentLiveness(node, name, { now, ...(o.inspect ? { inspect: o.inspect } : {}) });
     const row = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name);
-    if (l.state === "conflict")
-        return { live: false, state: "conflict", reason: l.reason, detail: l.reason };
+    const state = deliveryState(l.state, row, now);
+    if (state === "conflict")
+        return { live: false, state, reason: l.reason, detail: l.reason };
     if (!row)
         return { live: false, state: "offline", reason: l.reason, detail: "no session has ever held this mailbox; it is read when an agent claims it" };
     const holder = `${row.cli} session ${row.session_id.slice(0, 12)}`;
-    const silent = row.released_at === null && now - row.heartbeat_at >= STALE_HEARTBEAT_MS;
-    if (l.state === "offline" || silent) {
+    if (state === "unknown" && row.heartbeat_at > now)
+        return { live: true, state, reason: "heartbeat ahead of this clock", detail: `heartbeat of ${holder} is ahead of this clock; polling is unverified` };
+    if (state === "offline") {
+        const silent = missedPolls(row, now);
         const status = row.released_at === null ? identityLeaseStatus(row, now, inspectLeaseProcess(row.holder_pid)) : null;
         const why = row.release_reason ?? (silent ? `no heartbeat for ${Math.round((now - row.heartbeat_at) / 60_000)} min` : status?.reason ?? "released");
         return { live: false, state: "offline", reason: l.reason,
@@ -57,7 +86,7 @@ export function mailboxLiveness(node, name, now = Date.now(), o = {}) {
         : l.state === "unknown" ? `held by ${holder} (process unconfirmed, heartbeat ${Math.round((now - row.heartbeat_at) / 1000)} s ago)${note}`
             : `held by ${holder}${note}`;
     return {
-        live: true, state: l.state, reason: l.reason, detail,
+        live: true, state, reason: l.reason, detail,
         ...(l.idleKind === "released" ? { released: true } : {}),
         ...(l.wakeable !== undefined ? { wakeable: l.wakeable } : {}),
     };
@@ -121,9 +150,10 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             // T699: the lease was released (or expired) but the session still runs. That is idle, not offline: mail waits
             // for its next turn, and a proven wake path (a shared service, or a registered poller) can start that turn.
             const mode = node.deliveryMode(name);
-            const why = !m ? "message not found" : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
-                : !live.wakeable ? "the session is running without a wake path proven from this process"
-                    : wakeGap(node, name, m);
+            const why = !m ? "message not found" : m.from_addr === address ? "self-sent mail does not wake its sender"
+                : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
+                    : !live.wakeable ? "the session is running without a wake path proven from this process"
+                        : wakeGap(node, name, m);
             state = why ? "live-next-prompt" : "live-wake";
             detail = why ? `${live.detail}; seen on its next prompt: ${why}`
                 : `${live.detail}; eligible for wake (${mode}); the turn re-claims the mailbox; dispatcher admission pending`;
@@ -144,10 +174,11 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
             const terminalKimi = !mode.startsWith("push") && verified.every((s) => s.cli === "kimi");
             const rearming = !watcher && verified.length > 0 && !verified.some((s) => s.cli === "grok")
                 && (node.store.get(watcherKey(name)) != null || terminalKimi);
-            const why = !m ? "message not found" : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
-                : !watcher && sessions.length && !verified.length ? "the current lease or session binding could not be verified"
-                    : !mode.startsWith("push") && !rearming ? (mode === GROK_NO_PUSH ? GROK_NO_PUSH : "the session has no push path")
-                        : wakeGap(node, name, m);
+            const why = !m ? "message not found" : m.from_addr === address ? "self-sent mail does not wake its sender"
+                : !node.wantsWake(name, m) ? "this kind does not wake (status, or no needs_reply/mention)"
+                    : !watcher && sessions.length && !verified.length ? "the current lease or session binding could not be verified"
+                        : !mode.startsWith("push") && !rearming ? (mode === GROK_NO_PUSH ? GROK_NO_PUSH : "the session has no push path")
+                            : wakeGap(node, name, m);
             state = why ? "live-next-prompt" : "live-wake";
             detail = why ? `${live.detail}; seen on its next prompt: ${why}`
                 : rearming && !watcher ? `${live.detail}; eligible for wake (mbx watcher: its exit starts your next turn); watcher re-arm pending, dispatcher admission pending`
@@ -207,16 +238,28 @@ export function assertKnownRecipients(node, to) {
     const lines = unknown.map((n) => { const s = suggestNames(node, n); return `"${n}" is not an agent on ${node.host}${s.length ? `; did you mean ${s.join(", ")}?` : ""}`; });
     throw Object.assign(new Error(`not sent: ${lines.join("; ")}. List agents with mbx_agents; a mailbox exists once an agent has held it.`), { code: "UNKNOWN_RECIPIENT" });
 }
+/** The sender summary needs the recorded delivery, never the holder's current process or audit history. */
+function localDeliveryRows(node, id, summary = false) {
+    const note = summary
+        ? `CASE WHEN d.state='notified' AND d.note='untaken' AND ${LIVE_DELIVERY_SQL} THEN 'untaken' END`
+        : "d.note";
+    return node.store.db.prepare(`SELECT d.agent,d.state,d.updated_at,${note} AS note
+    FROM deliveries d WHERE d.msg_id=? ORDER BY d.agent`).all(id);
+}
 export function deliveryReceipts(node, m, now = Date.now()) {
-    const dids = new Map(node.store.db.prepare("SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d FROM audit WHERE event='peer_action' AND json_extract(detail,'$.msg')=? ORDER BY at")
+    const dids = new Map(node.store.db.prepare(`SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d
+    FROM audit WHERE event='peer_action' AND json_valid(detail) AND json_extract(detail,'$.msg')=? ORDER BY at`)
         .all(m.id).map((x) => [x.r, x.d]));
-    const local = node.store.db.prepare("SELECT agent,state,updated_at,note FROM deliveries WHERE msg_id=? ORDER BY agent").all(m.id).map((d) => {
+    const local = localDeliveryRows(node, m.id).map((d) => {
         const live = d.agent === "owner" ? { live: true, state: "live", detail: "the owner" } : mailboxLiveness(node, d.agent, now);
         const behind = d.state === "delivered" || d.state === "notified" ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
         return { address: `${d.agent}@${node.host}`, state: d.state, updated_at: d.updated_at, note: d.note, did: dids.get(d.agent) ?? null,
             liveness: `${live.state}: ${live.detail}`,
             ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}) };
     });
+    return [...local, ...remoteDeliveryReceipts(node, m)];
+}
+function remoteDeliveryReceipts(node, m) {
     // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
     const e = JSON.parse(m.envelope);
     const outbox = new Map(node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id).map((o) => [o.host, o]));
@@ -224,7 +267,7 @@ export function deliveryReceipts(node, m, now = Date.now()) {
     const signed = remoteReceipts(node, m.id);
     const hosts = new Set([...e.to.filter((t) => t.includes("@") && !t.endsWith(`@${node.host}`)).map((t) => t.split("@")[1]), ...outbox.keys(),
         ...signed.map((r) => r.recipient.split("@")[1])]);
-    const remote = [...hosts].sort().flatMap((h) => {
+    return [...hosts].sort().flatMap((h) => {
         const o = outbox.get(h);
         const names = e.to.filter((t) => t.endsWith(`@${h}`));
         // A signed receipt proves delivery even while the outbox still retries (the peer's answer to the push was lost).
@@ -237,7 +280,6 @@ export function deliveryReceipts(node, m, now = Date.now()) {
                     ...(o ? { outbox: { attempts: o.attempts, last_error_code: retryErrorClass(o.last_error), next_at: o.next_at } } : {}) }]),
         ];
     });
-    return [...local, ...remote];
 }
 /** One line per recipient, for thread views. */
 // "notified" with note "desktop" means only the owner saw a desktop notice: no agent session was told.
@@ -247,7 +289,7 @@ export const receiptLine = (r) => `  → ${r.address}: ${r.state === "notified" 
     + `${r.wake ? ` · ${r.wake}` : ""}`
     + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 const DELIVERY_RANKS = new Set(["queued", "delivered", "notified", "read", "acked"]);
-const OWN_DELIVERY_LIMIT = 100;
+export const OWN_DELIVERY_LIMIT = 100;
 /** Same window as the owner diagnostic's connector report. A missing or older report is not a reason to release. */
 const CONNECTOR_FRESH_MS = 5 * 60_000;
 export const DELIVERY_GUIDANCE = [
@@ -256,24 +298,29 @@ export const DELIVERY_GUIDANCE = [
     "Ownership stays with this session. Reconnecting does not release it, and this view does not take it over.",
 ];
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export function ownDelivery(node, agent, now = Date.now()) {
+export function ownDelivery(node, agent, _now = Date.now(), limit = OWN_DELIVERY_LIMIT) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > OWN_DELIVERY_LIMIT)
+        fail("CURSOR_INVALID", "Delivery bounds are invalid");
     const sender = `${agent}@${node.host}`;
-    const rows = node.store.db.prepare("SELECT * FROM messages WHERE from_addr=? AND origin='local' ORDER BY id LIMIT ?")
-        .all(sender, OWN_DELIVERY_LIMIT + 1);
-    const page = rows.slice(0, OWN_DELIVERY_LIMIT);
+    // Limit the newest messages before expanding recipients. Preserve the sent page's display order.
+    const rows = node.store.db.prepare("SELECT id,envelope FROM messages WHERE from_addr=? AND origin='local' ORDER BY id DESC LIMIT ?")
+        .all(sender, limit + 1);
+    const page = rows.slice(0, limit).reverse();
     const items = [];
     for (const m of page) {
-        for (const r of deliveryReceipts(node, m, now)) {
+        const local = localDeliveryRows(node, m.id, true).map((d) => ({ address: `${d.agent}@${node.host}`, state: d.state, note: d.note, outbox: undefined }));
+        for (const r of [...local, ...remoteDeliveryReceipts(node, m)]) {
             const state = r.state === "handed-over" ? "accepted" : DELIVERY_RANKS.has(r.state) ? r.state : null;
             if (!state)
                 continue;
             items.push({
                 id: m.id, peer: r.address, state,
+                ...(state === "notified" && r.note === "untaken" ? { wake: "untaken" } : {}),
                 failure: r.outbox ? { code: r.outbox.last_error_code, attempts: r.outbox.attempts, next_retry_at: r.outbox.next_at } : null,
             });
         }
     }
-    return { items, truncated: rows.length > OWN_DELIVERY_LIMIT, drafts: null, draft_reason: "no draft store", task_completion: "not-reported" };
+    return { items, truncated: rows.length > limit, drafts: null, draft_reason: "no draft store", task_completion: "not-reported" };
 }
 /** Reconnect text when this identity's own connector report is missing or stale. Reads the lease; writes nothing. */
 export function connectorGuidance(store, agent, now = Date.now()) {

@@ -15,6 +15,8 @@ import { identityLeaseStatus, inspectLeaseProcesses, type IdentityLease, type Pr
 import { sessionRowLive, type MbxNode } from "./node.ts";
 import { wakeBindingsByAgent, type WakeBinding } from "./opencode-poller.ts";
 import type { OpencodeHost } from "./opencode-provider.ts";
+import { notSlot } from "./project-slot.ts";
+import { LIVE_DELIVERY_SQL } from "./store.ts";
 
 export type LivenessState = "live" | "idle" | "unknown" | "offline" | "conflict";
 
@@ -211,6 +213,17 @@ export function agentLiveness(node: MbxNode, name: string, o: LivenessOptions = 
   return agentLivenessBatch(node, [name], o).get(name) ?? { state: "offline", reason: "no session has held it under a lease", claimable: true };
 }
 
+/** T1004: the CLI and MCP append the same warning to a held row. The explicit
+ * unacked predicate permits the deliveries_pending partial index on large stores. */
+export function untakenWakeWarnings(node: MbxNode): Map<string, string> {
+  const warnings = new Map<string, string>();
+  const rows = node.store.db.prepare(`SELECT d.agent, COUNT(*) AS n FROM deliveries d
+    WHERE d.state <> 'acked' AND d.state='notified' AND d.note='untaken'
+    AND ${notSlot("d.agent")} AND ${LIVE_DELIVERY_SQL} GROUP BY d.agent`).all() as { agent: string; n: number }[];
+  for (const { agent, n } of rows) warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: the session may be stuck`);
+  return warnings;
+}
+
 /**
  * The `agentmbx agents` display for this host's directory: local names carry the shared liveness token and reason.
  * A shell participant (`agentmbx send --as`) has no session and no lease; it stays visible as live for two hours
@@ -221,6 +234,7 @@ export function agentDirectoryStates(node: MbxNode, o: LivenessOptions = {}): Ma
   const records = node.agents();
   const local = records.filter((a) => a.host === node.host);
   const answers = agentLivenessBatch(node, local.map((a) => a.name), o);
+  const warnings = untakenWakeWarnings(node);
   const since = new Date(now - 2 * 3_600_000).toISOString();
   const bound = new Set((node.store.db.prepare("SELECT DISTINCT agent FROM sessions").all() as { agent: string }[]).map((r) => r.agent));
   const out = new Map<string, { state: LivenessState; reason: string }>();
@@ -230,7 +244,10 @@ export function agentDirectoryStates(node: MbxNode, o: LivenessOptions = {}): Ma
     if (a.cli === "cli" && a.last_seen !== null && a.last_seen > since && !bound.has(a.name) && l?.state === "offline") {
       const mins = Math.max(0, Math.round((now - Date.parse(a.last_seen)) / 60_000));
       out.set(a.name, { state: "live", reason: `shell sender, last seen ${mins} min ago` });
-    } else if (l) out.set(a.name, { state: l.state, reason: l.reason });
+    } else if (l) {
+      const warning = l.state === "live" || l.state === "idle" ? warnings.get(a.name) : undefined;
+      out.set(a.name, { state: l.state, reason: l.reason + (warning ?? "") });
+    }
   }
   return out;
 }

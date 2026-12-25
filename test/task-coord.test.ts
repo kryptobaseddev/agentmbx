@@ -8,8 +8,8 @@ import { buildEnvelope, checkMetadata, checkShape, signEnvelope, verifyEnvelope,
 import { generateKeyPair } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
 import {
-  buildTaskMetadata, checkDecomposeChildren, checkIntentHorizon, checkTaskMeta, parseTaskBody, readTaskMeta, reduceTaskEvents, renderTaskBody, taskActor, taskAddress,
-  taskEnvelopeKind, taskIdempotencyKey, taskSubject, TASK_OPS, TASK_V1, type TaskActor, type TaskMeta, type TaskMetaInput, type TaskObservation,
+  buildTaskMetadata, checkDecomposeChildren, checkIntentHorizon, checkTaskBody, checkTaskMeta, parseTaskBody, readTaskMeta, reduceTaskEvents, renderTaskBody, taskActor, taskAddress,
+  taskEnvelopeKind, taskIdempotencyKey, taskSubject, TASK_LIMITS, TASK_OPS, TASK_V1, type TaskActor, type TaskMeta, type TaskMetaInput, type TaskObservation,
 } from "../src/task-coord.ts";
 import * as core from "../src/core.ts";
 import * as relay from "../src/relay-stateless.ts";
@@ -54,7 +54,7 @@ test("every op builds valid metadata that a v3 envelope carries, signs and verif
 
 test("the schema refuses self-asserted attribution and fields from other ops", () => {
   const base = { v: TASK_V1, op: "progress", stage: "applied", task: "T1", seq: 1 };
-  for (const field of ["actor", "agent", "by", "from", "harness", "provider", "host"]) {
+  for (const field of ["actor", "agent", "by", "from", "harness", "provider", "host", "mutation_grant"]) {
     assert.match(checkTaskMeta({ ...base, [field]: "claude" }) ?? "", /not allowed/, field);
   }
   assert.match(checkTaskMeta({ ...base, to: "x@y" }) ?? "", /not allowed for op progress/);
@@ -203,6 +203,20 @@ test("task body content: prose rides in the body, round-trips, and is validated"
   assert.deepEqual(parseTaskBody("~~~task-body/v1\nnot json\n~~~"), { ok: false, reason: "task body block is not JSON" });
   assert.deepEqual(parseTaskBody("~~~task-body/v1\n{}"), { ok: false, reason: "unterminated task body block" });
   assert.throws(() => renderTaskBody("x", { children: [{ title: "a\nb", acceptance: ["x"] }] }), /title/);
+});
+
+test("task body content: an opaque mutation grant rides sealed, form-checked only", () => {
+  const grant = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJUMSJ9.c2lnX-_0";
+  const back = parseTaskBody(renderTaskBody("Grant attached.", { note: "go", mutation_grant: grant }));
+  assert.ok(back && back.ok);
+  assert.deepEqual(back.content, { note: "go", mutation_grant: grant });
+  const max = "a." + "b".repeat(TASK_LIMITS.maxGrantBytes - 4) + ".c";
+  assert.equal(max.length, TASK_LIMITS.maxGrantBytes);
+  assert.equal(checkTaskBody({ mutation_grant: max }), null);
+  for (const bad of [" " + grant, grant + "\n", "a. b.c", "a.b", "a.b.c.d", "a..c", "a.b.c=", "YQ==.b.c", 42, null, ["a.b.c"], max + "c"])
+    assert.match(checkTaskBody({ mutation_grant: bad }) ?? "", /mutation_grant/, JSON.stringify(bad));
+  assert.throws(() => renderTaskBody("x", { mutation_grant: "a.b" }), /mutation_grant/);
+  assert.match(checkTaskBody({ grant }) ?? "", /field "grant"/);
   assert.throws(() => renderTaskBody("x", { children: [{ title: "a", acceptance: [] }] }), /acceptance/);
   assert.throws(() => renderTaskBody("x", { secret: "y" } as never), /field/);
 });
@@ -257,6 +271,39 @@ test("reduce: fencing drops a previous holder's events after a take-over", () =>
   assert.equal(v.done, null);
   assert.equal(v.ignored.length, 2);
   assert.ok(v.ignored.every((i) => /stale epoch 1 < 2|not from the holder/.test(i.reason)), JSON.stringify(v.ignored));
+});
+
+test("claim mode force: accepted, needs an epoch when applied, and a stale-epoch force is fenced like take-over", () => {
+  const live = actor("worker-a@linux-box"), forcer = actor("worker-b@mac-mini");
+  assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "intent", task: "T1", seq: 1, mode: "force", expires_at: "2026-12-13T20:00:00.000Z" }), null);
+  assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "applied", task: "T1", seq: 2, mode: "force", holder: { agent: forcer.address } }), "bad task: an applied claim carries its epoch");
+  assert.equal(checkTaskMeta({ v: TASK_V1, op: "claim", stage: "intent", task: "T1", seq: 1, mode: "steal", expires_at: "2026-12-13T20:00:00.000Z" }), "bad task.mode");
+  const claim = obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 1, epoch: 3, holder: { agent: live.address }, lease_expires_at: "2026-12-13T21:00:00.000Z" }, 0);
+  const forced = reduceTaskEvents("T1", [claim, obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 2, epoch: 4, holder: { agent: forcer.address }, mode: "force" }, 1)], { isAuthority });
+  assert.equal(forced.holder?.agent, forcer.address);
+  assert.equal(forced.epoch, 4);
+  const stale = reduceTaskEvents("T1", [claim, obs(AUTH, { op: "claim", stage: "applied", task: "T1", seq: 2, epoch: 2, holder: { agent: forcer.address }, mode: "force" }, 1)], { isAuthority });
+  assert.equal(stale.holder?.agent, live.address);
+  assert.equal(stale.epoch, 3);
+  assert.deepEqual(stale.ignored.map((i) => i.reason), ["stale epoch 2 < 3"]);
+});
+
+test("claim modes acquire, renew and take-over build byte-identical metadata (unchanged by force)", () => {
+  const holder = { agent: "worker@mac-mini", session: "ses_1" };
+  const cases: [TaskMetaInput, string][] = [
+    [{ op: "claim", stage: "intent", task: "T1", seq: 1, mode: "acquire", expires_at: "2026-12-13T20:00:00.000Z" },
+      '{"task":{"v":"task/v1","op":"claim","stage":"intent","task":"T1","seq":1,"mode":"acquire","expires_at":"2026-12-13T20:00:00.000Z"}}'],
+    [{ op: "claim", stage: "applied", task: "T1", seq: 2, epoch: 3, mode: "renew", holder, lease_expires_at: "2026-12-13T20:30:00.000Z" },
+      '{"task":{"v":"task/v1","op":"claim","stage":"applied","task":"T1","seq":2,"epoch":3,"mode":"renew","holder":{"agent":"worker@mac-mini","session":"ses_1"},"lease_expires_at":"2026-12-13T20:30:00.000Z"}}'],
+    [{ op: "claim", stage: "applied", task: "T1", seq: 3, epoch: 4, mode: "take-over", holder },
+      '{"task":{"v":"task/v1","op":"claim","stage":"applied","task":"T1","seq":3,"epoch":4,"mode":"take-over","holder":{"agent":"worker@mac-mini","session":"ses_1"}}}'],
+  ];
+  for (const [input, bytes] of cases) {
+    assert.equal(JSON.stringify(buildTaskMetadata(input)), bytes);
+    const read = readTaskMeta(JSON.parse(bytes));
+    assert.ok(read && read.ok);
+    assert.equal(JSON.stringify({ task: read.task }), bytes);
+  }
 });
 
 test("reduce: only the holder or the authority moves a task; unverified senders are ignored", () => {

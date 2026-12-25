@@ -1,0 +1,78 @@
+import { taskHintFields } from "./envelope.js";
+import { hudStatus } from "./hud.js";
+import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
+import { currentCaller } from "./identity-leases.js";
+import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.js";
+import { agentDirectoryStates } from "./liveness.js";
+import { sourceFields, trustLabel } from "./node.js";
+import { stage } from "./rpc-stages.js";
+import { resolveStatusIdentity } from "./status-identity.js";
+const usage = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
+/** `send --json`. */
+export function sendJson(r) {
+    if (r.duplicate)
+        return { id: r.id, thread: r.thread, ref: r.ref, duplicate: true, recipients: [], warnings: r.warnings, ...(r.receipt_token ? { receipt_token: r.receipt_token, receipt_token_reissued: true } : {}) };
+    return { id: r.id, thread: r.thread, ref: r.ref, recipients: r.recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}), ...(r.receipt_token ? { receipt_token: r.receipt_token } : {}) };
+}
+/** `inbox --json` for `me` (call inside its lease). */
+export function inboxJson(node, me, f) {
+    const limit = Number(f.limit ?? 500);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+        usage("--limit must be between 1 and 500");
+    stage("inbox: caller identity and lease checks");
+    const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
+        const e = JSON.parse(m.envelope);
+        return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
+            needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };
+    });
+    stage("inbox: shape rows");
+    return rows;
+}
+/** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
+export function statusHudJson(node, cli, session) {
+    const sid = session ?? null;
+    const resolved = sid ? resolveStatusIdentity(node, cli ?? "", { sessionId: sid }) : resolveStatusIdentity(node, cli ?? "", { pid: currentCaller().invoker });
+    return hudStatus(node, { agent: resolved.name, state: resolved.state, resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to });
+}
+/** `agents`: one tab-separated line per agent (it has no --json). */
+export function agentsLines(node) {
+    // T699: the same liveness answer as mbx_agents and the send receipt, with its reason as a trailing column.
+    const states = agentDirectoryStates(node);
+    return node.agents().map((a) => {
+        const local = states.get(a.name);
+        return `${a.name}@${a.host}\t${a.host === node.host ? local?.state ?? "offline" : "remote"}\t${a.role ?? ""}\t${a.cli ?? ""}\t${a.last_seen ?? ""}\t${a.description ?? ""}\t${a.host === node.host ? local?.reason ?? "" : ""}`;
+    });
+}
+/** `identity claim|release|takeover --json`: submit to the session's MCP holder and wait up to waitMs for its receipt. exit 75 = pending. */
+export async function identityRequest(node, action, cli, session, name, waitMs, o = {}) {
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 10_000)
+        usage("--wait-ms must be an integer from 0 to 10000");
+    const note = o.note ?? (() => { });
+    if (o.role && (action !== "claim" || !name))
+        usage("--role is only valid with identity claim <name>");
+    assertOwnAgyConversation(cli, session);
+    if (cli === "agy")
+        await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
+    const target = findIdentityControl(node.store, cli, session);
+    const approval = o.approve ? await o.approve(target) : undefined;
+    const request = submitIdentityControl(node.store, target, action, name, approval, o.role);
+    note(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}`);
+    const deadline = Date.now() + waitMs;
+    let receipt = request;
+    try {
+        while (Date.now() < deadline && receipt.status === "pending") {
+            await new Promise(resolve => setTimeout(resolve, 50));
+            receipt = identityControlReceipt(node.store, request.id) ?? receipt;
+        }
+    }
+    catch {
+        note("Receipt could not be read; the outcome remains unknown. Inspect the request before resubmitting.");
+    }
+    return { ...identityReceiptJson(receipt), receipt };
+}
+/** The JSON and exit code the CLI prints for an identity request receipt. */
+export function identityReceiptJson(receipt) {
+    const pending = receipt.status === "pending";
+    return { exitCode: pending ? 75 : receipt.status === "failed" ? 1 : 0, json: { ...receipt, outcome: pending ? "unknown" : receipt.status,
+            ...(pending ? { check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) } };
+}

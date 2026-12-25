@@ -8,7 +8,7 @@ import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availabil
 import { inspectLeaseProcess, type IdentityLease, type IdentityLeases } from "./identity-leases.ts";
 import { opencodeProviderPid } from "./opencode-provider.ts";
 import type { MbxNode } from "./node.ts";
-import { procTable } from "./proc.ts";
+import { loopArgv0, onProcLoop, procTable } from "./proc.ts";
 
 const label = z.string().min(1).max(300).regex(/^[^\p{Cc}\p{Cf}\u2028\u2029]+$/u), fp = z.string().regex(/^[a-f0-9]{4}(?:-[a-f0-9]{4}){3}$/), hash = z.string().regex(/^[a-f0-9]{64}$/);
 const previousSchema = z.object({ generation: hash, cli: label, session_id: label, key_fp: fp,
@@ -38,6 +38,8 @@ const lease = (node: MbxNode, name: string) => node.store.db.prepare("SELECT * F
  */
 export function sameLiveProvider(holderPid: number, claimant: Pick<IdentityControlDescriptor, "mcp_pid" | "parent_pid">, table = procTable()): boolean {
   if (holderPid === claimant.mcp_pid) return true;
+  // T997: on the MCP loop the walk reads only this call's prefetched argv0; without it the walk is unknown, so stay locked.
+  if (onProcLoop() && !loopArgv0()) return true;
   const holder = opencodeProviderPid(holderPid, table);
   const mine = opencodeProviderPid(claimant.mcp_pid, table);
   if (holder !== null && mine !== null) return holder === mine;
@@ -57,12 +59,13 @@ export function providerLabel(pid: number, table = procTable()): string {
 const lastActivity = (node: MbxNode, row: IdentityLease) => parseActivity(node.store.get(activityKey(row.name)))?.at ?? row.claimed_at;
 
 /** T469: a live holder under this session's own provider is the caller's own MCP, and force is not consent to replace it. */
-export function refuseSelfTakeover(row: IdentityLease, claimant: IdentityControlDescriptor, evidence = inspectLeaseProcess(row.holder_pid), lastActivity = row.claimed_at): void {
+export function refuseSelfTakeover(row: IdentityLease, claimant: IdentityControlDescriptor, evidence = inspectLeaseProcess(row.holder_pid), lastActivity = row.claimed_at,
+  ownProvider: () => boolean = () => sameLiveProvider(row.holder_pid, claimant)): void {
   if (row.released_at !== null || row.cli !== claimant.cli || row.session_id !== claimant.lease_session_id) return;
   // T608: a sibling idle for the stale threshold is stuck, not serving; the owner may replace it.
   if (Date.now() - lastActivity >= SHARED_IDLE_MS) return;
   if (!(evidence.alive === true && evidence.start === row.holder_start)) return;
-  if (!sameLiveProvider(row.holder_pid, claimant)) return;
+  if (!ownProvider()) return;
   throw refused("identity takeover --force cannot target your own live session MCP; use the harness reconnect controls, never kill or hand-spawn MBX MCPs");
 }
 
@@ -86,7 +89,9 @@ export function applyIdentityTakeover<T>(node: MbxNode, leases: IdentityLeases, 
   claimant: IdentityControlDescriptor, operation: () => T): T {
   if (operation.constructor.name === "AsyncFunction") throw refused("takeover operations must be synchronous");
   const { payload, sig } = identityTakeoverApprovalSchema.parse(approval);
-  procTable(); // refuseSelfTakeover → sameLiveProvider reads the table inside the write below (T591)
+  // T968: the provider walk (process table, argv0 ps) is read here, never under the write lock. Inside, the displaced holder must
+  // still be payload.previous (same pid, birth and session), so this verdict is about the row the transaction acts on.
+  const p = payload.previous, ownProvider = p.cli === claimant.cli && p.session_id === claimant.lease_session_id && sameLiveProvider(p.pid, claimant);
   return node.store.tx(() => {
     const owner = node.ownerPub, now = Date.now();
     if (!owner || fingerprint(owner) !== payload.owner_fp || !verifyData(owner, canonical(payload), sig)) throw refused("invalid owner takeover signature");
@@ -100,7 +105,7 @@ export function applyIdentityTakeover<T>(node: MbxNode, leases: IdentityLeases, 
     if (node.store.get(`identity-conflict:${payload.name}`)) throw refused("unresolved historical ownership requires separate recovery");
     const row = lease(node, payload.name);
     if (!row || row.released_at !== null || canonical(previousHolder(row)) !== canonical(payload.previous)) throw refused("displaced identity generation changed after approval");
-    refuseSelfTakeover(row, claimant, leases.processEvidence(row.holder_pid), lastActivity(node, row));
+    refuseSelfTakeover(row, claimant, leases.processEvidence(row.holder_pid), lastActivity(node, row), () => ownProvider);
     if (!leases.release(payload.name, row.token)) throw refused("displaced identity could not be released");
     // Retire only bindings belonging to the displaced key. Aliases may use a hook ID
     // distinct from the lease's canonical MCP session ID, so match by key as well.

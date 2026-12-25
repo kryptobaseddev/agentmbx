@@ -328,7 +328,7 @@ export function buildStatelessEnvelope(host: string, i: BuildEnvelopeInput): Env
   const at = i.ts === undefined ? new Date() : new Date(i.ts);
   if (!Number.isFinite(at.getTime())) throw new Error("bad ts");
   const id = i.id ?? newEnvelopeId(at.getTime());
-  const meta: Meta = { ...parseMeta(i.body), sender_verification: sv,
+  const meta: Meta = { ...parseMeta(i.body, { project: i.project_key ?? i.project }), sender_verification: sv,
     ...(i.origin === "external" ? { origin: "external" as const, external_since: at.toISOString(), external_source: "declared" as const } : {}),
     ...(i.hop ? { hop: i.hop } : {}), ...(i.project ? { project: i.project.slice(0, 300) } : {}), ...(i.project_key ? { project_key: i.project_key.slice(0, 300) } : {}),
     ...(i.on_behalf_of ? { on_behalf_of: i.on_behalf_of.trim().toLowerCase() } : {}) };
@@ -356,11 +356,14 @@ export async function sealStatelessEnvelope(e: Envelope, targetEncPub: string, h
 
 export type OpenedItem =
   | { ok: true; seq: number; item_id: string; kind: "envelope"; sender_pubkey: string; sender_fp: string; sender_host: string; sender_agent: string;
+      /** True only when senderKeys was supplied and sender_pubkey is pinned for sender_host; otherwise sender_host and sender_agent are self-asserted. */ host_pinned: boolean;
       /** Opened: plaintext body, enc kept, host signature still verifies. */ envelope: Envelope; /** The exact signed wire form. */ sealed: Envelope }
   | { ok: false; seq: number; item_id: string; kind: string; reason: string };
 
 /** Decode, verify and open one pulled item. Never throws: a bad item answers ok:false with the reason (quarantine it, then ack past it).
- *  sender_pubkey is the key the RELAY authenticated; pass senderKeys to require a key you pinned (directory/pairing) for the sending host. */
+ *  sender_pubkey is the key the RELAY authenticated; pass senderKeys to require a key you pinned (directory/pairing) for the sending host.
+ *  sender_host and sender_agent are self-asserted (read from the envelope's from, which any relay-authenticated key may sign) unless
+ *  host_pinned is true: never record or attribute them as a verified sender address when host_pinned is false. */
 export async function openPulledItem(item: PulledItem, encKey: EncKey, o: { senderKeys?: (host: string) => readonly string[] | undefined } = {}): Promise<OpenedItem> {
   const seq = Number(item?.seq), item_id = String(item?.item_id ?? ""), kind = String(item?.kind ?? "");
   const no = (reason: string): OpenedItem => ({ ok: false, seq, item_id, kind, reason });
@@ -382,7 +385,7 @@ export async function openPulledItem(item: PulledItem, encKey: EncKey, o: { send
     if (Buffer.byteLength(plain) > MAX_BODY) return no("body over " + MAX_BODY + " bytes");
     const opened: Envelope = { ...e, body: plain };
     if (!verifyEnvelope(opened, item.sender_pubkey)) return no("bad signature");
-    return { ok: true, seq, item_id, kind: "envelope", sender_pubkey: item.sender_pubkey, sender_fp: fingerprint(item.sender_pubkey), sender_host: senderHost, sender_agent: senderAgent, envelope: opened, sealed: e };
+    return { ok: true, seq, item_id, kind: "envelope", sender_pubkey: item.sender_pubkey, sender_fp: fingerprint(item.sender_pubkey), sender_host: senderHost, sender_agent: senderAgent, host_pinned: !!o.senderKeys, envelope: opened, sealed: e };
   } catch { return no("unreadable item"); }
 }
 

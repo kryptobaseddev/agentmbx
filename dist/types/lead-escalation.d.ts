@@ -28,16 +28,33 @@ export interface Episode {
     urgent_coalesced?: number;
 }
 export interface OfficeBacklog {
-    /** Unacked copies in the office (read or not). */
+    /** Unacked original requests in the office (read or not): direct, routed (sent to an alias or old name: still the only live
+     *  copy) or of unknown source (never inferred). */
     pending: number;
-    /** Copies nobody has opened (queued, delivered, notified). */
+    /** Original copies nobody has opened (queued, delivered, notified). */
     unread: number;
     needs_reply: number;
     alerts: number;
     oldest_unread_at: string | null;
     oldest_pending_at: string | null;
+    /** T970: forwarded and owner-transferred copies (imported backlog), counted apart from the original requests.
+     *  T972: `escalating` of them (read or not) are the only live copy: no other mailbox but the owner holds a live (direct, routed or
+     *  unknown source, unacked, unarchived) copy of the message, as after a forward from a dead or retired mailbox. They open and age a
+     *  backlog episode from when they reached the office (`oldest_unread_at`, the unread ones' forward time), never from their old
+     *  receive time; a copy whose original is still live elsewhere never counts twice. */
+    copies: {
+        pending: number;
+        unread: number;
+        escalating: number;
+        oldest_unread_at: string | null;
+    };
 }
-/** Office backlog from delivery and message metadata only: states, kinds, receive times and the needs_reply flag. */
+/** T972: when the backlog clock started: the oldest unread original or escalating forwarded copy (null: nothing unread waits). */
+export declare const backlogSince: (b: OfficeBacklog | null) => string | null;
+/** T972: the original requests and escalating forwarded copies the office holds (read or not). */
+export declare const backlogPending: (b: OfficeBacklog | null) => number;
+/** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
+ *  T970: original requests and forwarded copies are counted apart; T972: a forwarded copy that is the only live copy escalates too. */
 export declare function officeBacklog(node: MbxNode, slot: string): OfficeBacklog;
 export declare const readEpisode: (node: MbxNode, key: string) => Episode | null;
 /** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
@@ -48,6 +65,8 @@ export declare function takeBudget(node: MbxNode, key: string, channel: string, 
  * budget decides. The caller still writes its exactly-once marker for every copy.
  */
 export declare function coalesceUrgentNotice(node: MbxNode, key: string, now?: number): boolean;
+/** T970: forwarded copies, named apart from the original requests ("" when there are none). */
+export declare const copiesNote: (b: OfficeBacklog) => string;
 export interface EscalationOutcome {
     key: string;
     project: string;
@@ -84,13 +103,13 @@ export declare function runLeadEscalation(node: MbxNode, o?: {
  * key, so a crash or a failed send neither loses nor repeats a digest.
  */
 export declare function deliverOwnerDigest(node: MbxNode, now?: number): string | null;
-export type LeadSignalName = "ok" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
+export type LeadSignalName = "ok" | "unverified" | "stale" | "no-lead" | "expired" | "revoked" | "backlog";
 export interface ProjectLeadSignal {
     project: string;
     key: string;
     signal: LeadSignalName;
     level: "ok" | "info" | "warn";
-    /** One line an owner understands at a glance: NO LEAD, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
+    /** One line an owner understands at a glance: NO LEAD, LEAD UNVERIFIED, LEAD STALE, LEAD EXPIRED, LEAD REVOKED, BACKLOG or OK. */
     summary: string;
     backlog: OfficeBacklog | null;
     episode: {

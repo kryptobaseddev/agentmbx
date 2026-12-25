@@ -6,9 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "./vendor/zod.js";
 import { canonical, sha256 } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
-import { inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
+import { ROLE_RE } from "./registry.js";
+import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { opencodeServeRoot } from "./opencode-provider.js";
-import { procTable, recordedStartMatches } from "./proc.js";
+import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { identityTakeoverApprovalSchema } from "./identity-takeover.js";
 import { SCHEMA_VERSION } from "./store.js";
 const pid = z.number().int().positive(), label = z.string().min(1).max(300);
@@ -17,8 +18,9 @@ const descriptorSchema = z.object({ v: z.literal(1), cli: label, session_id: lab
     mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
     generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-    name: z.string().regex(NAME_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
-    created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval");
+    name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+    created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
+    .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 const fail = (message) => Object.assign(new Error(message), { code: "IDENTITY_CONTROL_REFUSED" });
 export const identityControlKey = (cli, sessionId) => `identity-control:${sha256(canonical([cli, sessionId]))}`;
 export const identityRequestKey = (id) => `identity-request:${z.string().uuid().parse(id)}`;
@@ -46,6 +48,25 @@ export function findIdentityControl(store, cli, sessionId) {
         throw fail("control endpoint identity mismatch");
     return descriptor;
 }
+const agyAdoptionSchema = z.object({ v: z.literal(1), session_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i),
+    control_key: label, requester_pid: pid, requester_start: label, expires_at: z.number().int().nonnegative() }).strict();
+export const agyAdoptionKey = (sessionId) => `agy-adopt:${sessionId}`;
+/** This transport's requests. Expired or malformed rows of any transport (a dead transport never reads its own) are swept first,
+ *  and the limit applies after the transport filter, so leftovers can never hide a live request. */
+export function pendingAgyAdoptions(store, controlKey, now = Date.now()) {
+    store.db.prepare(`DELETE FROM kv WHERE k GLOB 'agy-adopt:*' AND CASE WHEN json_valid(v)
+    THEN coalesce(json_extract(v,'$.expires_at') <= ?, 1) ELSE 1 END`).run(now);
+    return store.db.prepare(`SELECT v FROM kv WHERE k GLOB 'agy-adopt:*' AND json_extract(v,'$.control_key')=? LIMIT 20`).all(controlKey).flatMap(row => {
+        try {
+            const parsed = agyAdoptionSchema.safeParse(JSON.parse(row.v));
+            return parsed.success && parsed.data.control_key === controlKey ? [parsed.data] : [];
+        }
+        catch {
+            return [];
+        }
+    });
+}
+export const requestAgyAdoption = (store, a) => store.set(agyAdoptionKey(a.session_id), JSON.stringify(agyAdoptionSchema.parse(a)));
 export function listIdentityControls(store) {
     return store.db.prepare("SELECT v FROM kv WHERE k GLOB 'identity-control:*'").all().flatMap(row => {
         try {
@@ -66,15 +87,35 @@ export function removeIdentityControl(store, controlKey) {
 }
 const sameBirth = (p, start) => p.alive === false || (p.start !== null && p.start !== start) ? "invalid" : p.alive === true && p.start === start ? "valid" : "unknown";
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
-export function inspectIdentityControlCaller(target, requesterPid, requesterStart) {
-    const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid]);
+/** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
+export function inspectIdentityControlCaller(target, requesterPid, requesterStart, reuseTable = false) {
+    // T935: in an MBXRPC1 request, a re-check (no reuseTable) answers only from reads it takes itself.
+    const view = reuseTable ? null : currentProcView(), restore = view?.since() ?? null;
+    // T958: the parents this request's selection walked join the re-check's one fresh read (8 pids at most, proc.ts TARGETED_MAX,
+    // read in parallel), so its walk answers from that read instead of one ps per parent. Every answer is still read after since().
+    const chain = view ? view.readChain(requesterPid, target.parent_pid, 8 - new Set([requesterPid, target.parent_pid, target.mcp_pid]).size) : [];
+    try {
+        return inspectCaller(target, requesterPid, requesterStart, reuseTable, chain);
+    }
+    finally {
+        restore?.();
+    }
+}
+function inspectCaller(target, requesterPid, requesterStart, reuseTable, chain) {
+    const evidence = inspectLeaseProcesses([requesterPid, target.parent_pid, target.mcp_pid, ...chain]);
     const requester = evidence.get(requesterPid) ?? UNKNOWN_PROCESS, parent = evidence.get(target.parent_pid) ?? UNKNOWN_PROCESS, mcp = evidence.get(target.mcp_pid) ?? UNKNOWN_PROCESS;
-    // The ancestry walk must see a requester that may have spawned after any cached process table was
-    // taken, so it bypasses the shared short cache; the three-pid evidence above stays batched and cached.
-    const freshTable = procTable(0);
+    // The ancestry walk must see a requester that may have spawned after any cached process table was taken. T929: a table at
+    // most 1 s old answers only when it already holds this requester at its proven birth (the same process, so the same chain);
+    // otherwise, and whenever either birth cannot be compared, a fresh table is read. Only a table that answered is cached, and only
+    // reuseTable callers read it. The three-pid evidence above stays cached.
+    // T935: inside an MBXRPC1 request the walk reads only the pids it visits, fresh for this request (proc.ts ProcView).
+    const view = currentProcView()?.table() ?? null;
+    const cached = !view && reuseTable ? cachedProcTable(1000) : null, seen = cached?.get(requesterPid)?.start;
+    const freshTable = view ?? (cached && seen && recordedStartEpochMs(seen) !== null && recordedStartEpochMs(requesterStart) !== null
+        && recordedStartMatches(seen, requesterStart) ? cached : procTable(0));
     // A table without the requester (ps failed, or it predates the requester) cannot answer; one with it can, either way.
-    let current = requesterPid, ancestry = freshTable.has(requesterPid) ? "invalid" : "unknown";
-    for (let depth = 0; depth < 64; depth++) {
+    let current = requesterPid, ancestry = requesterPid === target.parent_pid ? "valid" : freshTable.has(requesterPid) ? "invalid" : "unknown";
+    for (let depth = 0; ancestry !== "valid" && depth < 64; depth++) {
         const next = freshTable.get(current)?.ppid;
         if (!next || next === current)
             break;
@@ -96,6 +137,9 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
         if (requesterRoot !== null && requesterRoot === mcpRoot)
             ancestry = "valid";
     }
+    // A walk a failed targeted read broke proves nothing either way.
+    if (ancestry !== "valid" && view?.unknown)
+        ancestry = "unknown";
     const verdicts = [ancestry, sameBirth(requester, requesterStart), sameBirth(parent, target.parent_start), sameBirth(mcp, target.mcp_start)];
     const state = verdicts.includes("invalid") ? "invalid" : verdicts.every(v => v === "valid") ? "valid" : "unknown";
     // Freshness is measured from when the evidence was taken, not from when collection began:
@@ -103,19 +147,20 @@ export function inspectIdentityControlCaller(target, requesterPid, requesterStar
     const at = performance.now();
     return { at, valid: state === "valid", state };
 }
-export function submitIdentityControl(store, target, action, name, approval) {
+export function submitIdentityControl(store, target, action, name, approval, role) {
     if (action === "release" && name)
         throw fail("release does not accept a target name");
+    const caller = currentCaller();
     // Unknown evidence is retried on the lease schedule; a definite answer, proof or refusal, stands at once (T340).
     const { requester, proof } = retryUnknown(store, () => {
-        const requester = inspectLeaseProcess(process.pid);
-        return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, process.pid, requester.start) : null };
+        const requester = inspectLeaseProcess(caller.pid);
+        return { requester, proof: requester.alive === true && requester.start ? inspectIdentityControlCaller(target, caller.pid, requester.start) : null };
     }, ({ requester, proof }) => proof ? proof.state === "unknown" : requester.alive !== false);
     if (!proof || !requester.start)
         throw fail("cannot verify requester process identity");
     const now = Date.now();
-    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(approval ? { approval } : {}), target,
-        requester_pid: process.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
+    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(approval ? { approval } : {}), target,
+        requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
     return store.tx(() => {
         if (!proof.valid || performance.now() - proof.at > 5000)
             throw fail("run this command inside the selected provider session; its process ancestry could not be verified");

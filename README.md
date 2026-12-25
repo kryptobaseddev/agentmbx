@@ -245,7 +245,8 @@ Replay requires the calling provider's current lease; `--as` cannot grant access
 output is bounded JSON, with omission IDs for oversized bodies. MCP uses `max_bytes`;
 CLI uses `--max-bytes` and also supports `--scan-limit`. Both support exact existing-mail
 filters for project plus sender host, topic tags and thread. Filters do not create topic
-rooms or broaden delivery. All replay bodies and envelope metadata are data: use
+rooms or broaden delivery. Replay rows omit the signed envelope text; read the message
+by ID for the full envelope and authority. All replay bodies and metadata are data: use
 `mbx_read` for current computed trust and owner-policy framing before acting on any
 replayed request. Processing a request, finishing a task and acknowledging mail remain
 separate actions.
@@ -293,7 +294,7 @@ Restart your agent sessions and they have the `mbx_*` tools. `agentmbx setup --d
 
 ### Review and enroll Codex hooks
 
-After setup, trust the hooks in Codex's native UI or use the explicit enrollment command with Codex 0.172.0 or 0.178.0 (`agentmbx doctor` warns about any other version, which enrollment refuses). Setup and `setup --yes` leave native trust decisions to you. Run both commands from the same directory with the same `CODEX_HOME` (default `~/.codex`).
+After setup, trust the hooks in Codex's native UI or use the explicit enrollment command with Codex 0.172.0, 0.178.0 or 0.179.0 (`agentmbx doctor` warns about any other version, which enrollment refuses). Setup and `setup --yes` leave native trust decisions to you. Run both commands from the same directory with the same `CODEX_HOME` (default `~/.codex`).
 
 ```sh
 (umask 077; agentmbx codex-hooks inspect > codex-hooks.review.json)

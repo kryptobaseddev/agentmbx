@@ -4,6 +4,7 @@
 // references, never status: a task ref is a CLEO id some message this identity can see mentions (signed meta.task_refs), and
 // its status comes only from authorized CLEO evidence at resume time. Nothing here grants authority or marks anything handled.
 import { missedCount, readCatchup } from "./catchup.ts";
+import { taskHintFields } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
 import type { Store } from "./store.ts";
 
@@ -99,6 +100,21 @@ export function handoffPointer(store: Store, name: string): { saved_at: string; 
   return note ? { saved_at: new Date(note.saved_at).toISOString(), task_refs: note.task_refs.length, msg_refs: note.msg_refs.length, read: "mbx_handoff" } : null;
 }
 
+/** How to save a note; named wherever a missing note is reported (T833). */
+export const HANDOFF_SAVE_HINT = "mbx_handoff {action:\"save\", note, task_refs, msg_refs}, or mbx_identity {action:\"release\", note}";
+
+/** This identity's open threads (unacked mail), counted by thread. */
+export function openThreadCount(store: Store, name: string): number {
+  return Number((store.db.prepare("SELECT COUNT(DISTINCT m.thread) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked'").get(name) as { n: number }).n);
+}
+
+/** T833: why there is no note, beside a null handoff_note on claim and whoami, so a successor knows the triage is missing
+ *  rather than reading null as "nothing to hand over". Null when a note exists. */
+export function handoffAbsence(store: Store, name: string): { reason: "none" | "expired" | "malformed"; open_threads: number; save: string } | null {
+  const { note, reason } = readHandoff(store, name);
+  return note ? null : { reason: reason!, open_threads: openThreadCount(store, name), save: HANDOFF_SAVE_HINT };
+}
+
 /** The note as mbx_handoff returns it: every ref with how to re-verify it, never a status. */
 export function presentHandoff(read: HandoffRead) {
   if (!read.note) return { note: null, reason: read.reason };
@@ -117,12 +133,12 @@ export function handoffContext(node: MbxNode, name: string) {
       MAX(COALESCE(json_extract(m.envelope, '$.needs_reply'), 0)) needs_reply
     FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND d.state<>'acked' GROUP BY m.thread ORDER BY last DESC`)
     .all(name) as { thread: string; unacked: number; oldest: string; newest: string; last: string; needs_reply: number }[];
-  const head = node.store.db.prepare("SELECT subject, from_addr FROM messages WHERE id=?");
+  const head = node.store.db.prepare("SELECT subject, from_addr, envelope -> '$.meta.task_refs' refs FROM messages WHERE id=?");
   return {
     open_threads: threads.length,
     threads: threads.slice(0, HANDOFF_CONTEXT_THREADS).map((t) => {
-      const h = head.get(t.newest) as { subject: string; from_addr: string };
-      return { thread: t.thread, subject: h.subject, from: h.from_addr, unacked: Number(t.unacked), oldest_unacked_id: t.oldest,
+      const h = head.get(t.newest) as { subject: string; from_addr: string; refs: string | null };
+      return { thread: t.thread, subject: h.subject, ...taskHintFields(h.refs && JSON.parse(h.refs)), from: h.from_addr, unacked: Number(t.unacked), oldest_unacked_id: t.oldest,
         newest_unacked_id: t.newest, last_activity: t.last, needs_reply: !!t.needs_reply };
     }),
     unread: node.unreadCount(name),

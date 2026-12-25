@@ -24,6 +24,8 @@ export interface HudStatus {
     read?: number;
     needs_reply: number;
     from_owner: number;
+    /** T913: imported backlog (forwarded or owner-transferred) not read yet. Counted apart from every field above; present only when non-zero. */
+    forwarded?: number;
     outbox_unsent: number;
     policy: string[];
     resolved_by: HudResolvedBy;
@@ -58,14 +60,6 @@ export declare function hudLine(snap: HudStatus): string;
  * pass, and the whole step is wrapped by the caller's own try.
  */
 export declare function writeHud(node: MbxNode, now?: number): void;
-/**
- * The mbx.status/v2 emitter (T404): one v2 snapshot for a (cli, session) pair, built on top of the v1
- * hudStatus snapshot so the two schemas never disagree on counts. Identity resolution is the caller's
- * (the T310 resolver at every call site): an unbound session yields an explicit unbound result, never an
- * error and never another identity's mailbox. Served by the T407 loopback endpoint and `agentmbx status
- * --schema mbx.status/v2` (T406); `sessionId` may be null for pid-resolved CLI calls, which skip the
- * lease/session-row lookups that need a session id.
- */
 export declare function hudStatusV2(node: MbxNode, o: {
     cli: string;
     sessionId: string | null;

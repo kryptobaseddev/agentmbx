@@ -129,6 +129,11 @@ export function opencodePluginStep(plugin, serveStart) {
     return null;
 }
 const DOCTOR_LIMIT = 20;
+/** MCP aliases belong to the client. Verify the holder instead of guessing which alias owns the lease. */
+export function holderUpgradeGuidance(pid, cli) {
+    const aliases = cli === "claude" ? " In Orca try mcp__agentmbx__mbx_whoami or the plugin's mcp__mbx__mbx_whoami." : "";
+    return `Call mbx_whoami twice on holder pid ${pid} to upgrade and verify.${aliases} If co_use appears, try the other alias. The holder upgrades in place, with no restart.`;
+}
 /** Doctor rows: one warn per live connector behind the installed build, naming its session and both versions. */
 export function connectorSkewChecks(node, opts = {}) {
     let live = [];
@@ -148,7 +153,7 @@ export function connectorSkewChecks(node, opts = {}) {
     const serveStart = node.store.db.prepare("SELECT pid_start FROM sessions WHERE cli='opencode' AND session_id=? AND pid IS NOT NULL ORDER BY updated_at DESC LIMIT 1");
     for (const c of behind.slice(0, DOCTOR_LIMIT)) {
         const who = `session ${c.session_id} (${c.agent})`;
-        let fix = "its next mbx tool call switches it to the installed build in place; if it stays behind, restart that session";
+        let fix = holderUpgradeGuidance(c.pid, c.cli);
         if (c.cli === "opencode" && c.session_id) {
             const step = opencodePluginStep(pluginOf(), serveStart.get(c.session_id)?.pid_start);
             if (step)
@@ -180,8 +185,8 @@ export function connectorSkewChecks(node, opts = {}) {
     return checks;
 }
 /** The note a live OpenCode session gets once per (connector version, installed version) pair. */
-export function skewNoteText(connector, installed, pluginStep) {
-    return `[mbx] AgentMBX ${installed} is installed; this session's mbx connector still runs ${connector}. Your next mbx tool call switches it to ${installed} in place, with no restart.`
+export function skewNoteText(connector, installed, pluginStep, pid) {
+    return `[mbx] AgentMBX ${installed} is installed. This session's mbx connector still runs ${connector}. ${holderUpgradeGuidance(pid, "opencode")}`
         + (pluginStep ? ` The OpenCode plugin is not switched that way: ${pluginStep}.` : "");
 }
 export const skewNoteKey = (sessionId, connector, installed) => `connector-skew-note:opencode:${sessionId}:${connector}->${installed}`;
@@ -219,7 +224,7 @@ function behindConnector(node, session, installed, inspect) {
     const e = (inspect ?? inspectLeaseProcesses)([lease.holder_pid]).get(lease.holder_pid);
     if (e?.alive !== true || !e.start || !recordedStartMatches(lease.holder_start, e.start))
         return null;
-    return r.version;
+    return { version: r.version, pid: lease.holder_pid };
 }
 /**
  * The one-line note for a wake about to go to this OpenCode session, or null. It covers what is actually stale:
@@ -234,12 +239,13 @@ export function wakeSkewNote(node, session, opts = {}) {
         const installed = opts.installed ?? version();
         const plugin = opts.plugin ?? skewSeams.plugin();
         const step = opencodePluginStep(plugin, session.pid_start);
-        const connector = behindConnector(node, session, installed, opts.inspect);
-        if (connector) {
+        const behind = behindConnector(node, session, installed, opts.inspect);
+        if (behind) {
+            const connector = behind.version;
             const key = skewNoteKey(session.session_id, connector, installed);
             if (node.store.get(key))
                 return null;
-            return { key, text: skewNoteText(connector, installed, step), agent: session.agent, session_id: session.session_id, connector, plugin: null, installed };
+            return { key, text: skewNoteText(connector, installed, step, behind.pid), agent: session.agent, session_id: session.session_id, connector, plugin: null, installed };
         }
         // T669: the connector is current, but this serve loaded an older plugin file than the one on disk.
         if (!step)

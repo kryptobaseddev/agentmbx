@@ -3,7 +3,7 @@
 // audit and 178k wake rows that were never trimmed and had no index (2026-12-10).
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -322,3 +322,43 @@ test("follow-up (a): doctor's latest relay.rotate_failed lookup uses the audit_e
   assert.match(plan, /audit_event_at/, plan);
 });
 
+
+test("T837: a new store is INCREMENTAL; an old store over a quarter free switches with one VACUUM, then returns freed pages in bounded steps", async (t) => {
+  const { compactStore, storeSpace } = await import("../src/housekeeping.ts");
+  const f = fixture(t);
+  assert.equal(storeSpace(f.node.store).auto_vacuum, "incremental", "new stores are created incremental");
+  // Model a pre-0.5.76 store: auto_vacuum off, then a prune that leaves most pages free.
+  f.db.exec("PRAGMA auto_vacuum=NONE"); f.db.exec("VACUUM");
+  assert.equal(storeSpace(f.node.store).auto_vacuum, "none");
+  const pad = "x".repeat(4000);
+  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)"); for (let i = 0; i < 3000; i++) a.run(iso(i), "test.pad", pad); });
+  f.node.store.tx(() => f.db.prepare("DELETE FROM audit WHERE event='test.pad'").run());
+  const before = storeSpace(f.node.store);
+  assert.ok(before.free_fraction > 0.25, `fixture leaves most pages free (${before.free_fraction})`);
+  const first = compactStore(f.node.store);
+  assert.equal(first.vacuumed, true);
+  assert.equal(first.after.auto_vacuum, "incremental");
+  assert.equal(first.after.free_pages, 0);
+  assert.ok(first.after.bytes < before.bytes / 2, `the file shrinks (${before.bytes} -> ${first.after.bytes})`);
+  assert.equal(first.wal_truncated, true, "the WAL the VACUUM wrote is checkpointed and truncated");
+  assert.equal(statSync(join(f.home, "mbx.db-wal")).size, 0);
+  assert.ok(statSync(join(f.home, "mbx.db")).size <= first.after.bytes, "the main file itself is the compacted size");
+  // Incremental from now on: a later prune's pages come back in bounded steps, no second VACUUM.
+  f.node.store.tx(() => { const a = f.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)"); for (let i = 0; i < 1000; i++) a.run(iso(i), "test.pad", pad); });
+  f.node.store.tx(() => f.db.prepare("DELETE FROM audit WHERE event='test.pad'").run());
+  const freed = storeSpace(f.node.store).free_pages;
+  assert.ok(freed > 500, `pages are free after the prune (${freed})`);
+  const step = compactStore(f.node.store, { stepPages: 100, budgetMs: 1 });
+  assert.equal(step.vacuumed, false);
+  assert.ok(step.released_pages >= 100 && step.released_pages < freed, `a 1 ms budget releases at least one step, not all (${step.released_pages} of ${freed})`);
+  // T900: a pass whose budget is already spent (a slow runner) still releases one step.
+  let tick = 0;
+  const late = compactStore(f.node.store, { stepPages: 100, budgetMs: 1, clock: () => (tick += 5) });
+  assert.ok(late.released_pages >= 1 && late.released_pages <= 100, `an expired budget still releases one step (${late.released_pages})`);
+  const rest = compactStore(f.node.store, { budgetMs: 10_000 });
+  assert.equal(rest.after.free_pages, 0, "further passes return the rest");
+  // A store under the threshold and not yet incremental is left alone.
+  const g = fixture(t);
+  g.db.exec("PRAGMA auto_vacuum=NONE"); g.db.exec("VACUUM");
+  assert.equal(compactStore(g.node.store).vacuumed, false, "nothing to gain: no VACUUM");
+});

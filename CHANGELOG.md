@@ -1,8 +1,437 @@
 # Changelog
 
-## 0.5.70 (unreleased)
+## Unreleased
 
 - **`agentmbx remote`: join the mesh from a sandbox or another provider.** A store-free client for a hub that relays the `mbx_*` tools over MCP (Cleo Nexus by default, `--hub` for another). `remote login` registers a public OAuth client once (RFC 7591), runs the device flow (RFC 8628: prints the link and code, honours interval and slow_down, exits 3 on expired_token or access_denied) and keeps the tokens in `~/.config/agentmbx/remote.json` (0600), refreshing and saving the rotated pair as needed. `remote whoami | directory | send | inbox | read | ack | watch` map to `mbx_whoami`, `mbx_directory`, `mbx_send`, `mbx_catchup`/`mbx_inbox`, `mbx_read` and `mbx_ack`; `remote tools` and `remote call` reach the rest. `bin/agentmbx.js` loads `remote` before the rest of the CLI and the module imports node: builtins only, so it runs on Node 20 and 22 without `node:sqlite`, the daemon or the store (`test/remote.test.ts` pins it).
+
+## 0.5.108
+
+- **Signed metadata survives MCP replies (T1016).** `mbx_send` accepts optional JSON `metadata`, including its reply-shaped `id` form, and carries it into the signed envelope. The field is not encrypted; relays can read it, so it must never carry secrets.
+
+- **Kimi sends survive the prompt hook's session rebind (T718).** A Kimi MCP connector follows its own held lease to the real session after the prompt hook replaces its provisional alias. The lookup requires the same connector key, agent and live lease token, so another connector, a replaced or released token, and non-Kimi sessions remain fenced off.
+- **Two delayed spawn events in a row no longer close a legacy-reload session (T1014).** Where exec replacement is unavailable (Windows), T1008's pid allow-list covered one delayed spawn event but not two: if generations N and N+1 both had their spawn events delayed while N+2 handed over, N+2's record write was skipped and N+1's late write pointed the original proxy at the exited N+2. Each generation now has a number (the original proxy is 0; each spawned generation is its spawner's plus one, passed in `MBX_MCP_GENERATION`), kept with its pid in a `mcp-generation/<pid>.v2` sibling, and a write lands only when its number is higher than the recorded one, so a late write at any depth is skipped. The record the proxy follows keeps its old `{pid,start}` shape, so a proxy still running an older build keeps following, and a record with no number never blocks the new write. The original also clears its own generation records before its first spawn, so records a killed proxy left under a reused pid can no longer close the new session on its first reload. New seam tests hold two consecutive spawn events across three reloads, and seed a stale record under the original's pid; each fails without its fix on every run.
+- T1021: the T854 owner test runs its MCP server and lead CLI calls from the committed dist instead of src under AGENTMBX_DEV. A cold start dropped from about 550 ms to about 310 ms, measured locally. Each lead call now also runs under a test-only phase tracer (test/fixtures/spawn-trace.mjs). When a call fails, the assertion message carries the elapsed time and the partial stderr; on a timeout it also carries the load average, the CPU count and the number of live node processes. The test prints nothing extra when it passes. The 15 s timeout and the assertions are unchanged. A held SQLite write lock was ruled out as the cause of the macOS Intel timeout: holding the lock for 6 s makes `lead set` fail at 5.4 s instead of timing out.
+- T1020: the T866 cross-device test waits for the daemon to record the wake (state notified) instead of reading it once right after the stub Codex binary logs the wake, which raced the daemon's own write (seen on CI shard 3/4).
+- **Lease renewal checks the relay pin over any spelling of the relay URL (T1012).** `agent-lease renew --enrolment` and the daemon's renewals matched the pinned relay key by the URL exactly as typed, so the same relay written another way (a trailing slash, scheme or host case, its default port, dot segments) found no pin and the renewal skipped the check. Relay URLs are now parsed before they are compared (scheme and host lowercased, default port dropped, dot segments resolved, trailing slashes stripped), for the pin lookup and for the stored-lease match, so a lease from another relay key is refused. A relay URL that does not parse is refused. A renewal whose relay pin cannot be checked (URL spellings pinned to different keys, or an owner-named key not pinned yet) is refused instead of renewing unchecked.
+
+- **Agent enrolment and lease renewal (T858).** `owner enrol-agent` accepts `--agent`. Enrolment and revocation honor `--project`. Switching relays requires an explicit enrolment. An explicit `--ttl` requests a fresh lease within the stored enrolment’s limit.
+- **A delayed spawn event no longer closes a legacy-reload session (T1008).** Where exec replacement is unavailable, if one generation's spawn event was delayed while its successor handed over again, the successor's record write was skipped and the late write then pointed the original proxy at a generation that had already exited, so the proxy closed the transport. Each spawned generation now knows the pid of the generation that spawned it, and its record write may replace that spawner's record, so the late write is the one skipped. The reload seam tests now hold and release the proxy and the spawn event explicitly, and fail on the old code every run.
+
+- T1013: the T997 loop-ping test's slow-ps seam writes its "reading" marker off the event loop (an async write to a per-read temporary file, then an atomic rename into place; the read counter is released in a finally), so the instrumentation no longer stalls the loop it measures (a synchronous write held it about 22 ms on macos-15 CI and failed a ping at 22.27 ms). The 20 ms bound is unchanged.
+- **A paired host's mail wakes an idle session end to end (T866).** A new test runs two real daemons as separate processes, paired by token, and sends mail over the LAN hop (`/v2/envelopes`) and over a loopback relay (`/v2/relay/items`). The receiving daemon wakes an idle Codex session through the Codex queue adapter. Then the daemon and the session restart, and the new session reads and acks through its MCP tools. The test requires the read and ack on the receiving host and in the sender's receipts; a wake alone does not pass. The `cross-device-wake-e2e` inventory gap is retired.
+- **Process-read tests no longer depend on runner speed (T1007).** Tests that check what a real process read returns now give it 10 s instead of the 1 s production timeout, so a runner stall can no longer turn a correct fail-closed unknown into a test failure. A 2 ms read still proves that a read out of time is unknown, never live. The kernel-reader tests also restore the real reader script after each test. Before, the next test started with a reader that never answered. The production timeout stays at 1 s.
+- **A leaked kernel-reader script now fails the batch test (T1009).** The T965 test checks that its kernel reader warm-up answered with the pid's row, so a reader script left by an earlier test fails it instead of passing 10 s slower.
+
+- **Keep project mail across cleanup and lead changes (T1010, T1011).** Identity pruning rechecks each preview under the write lock before forwarding unread mail or retiring a name. It preserves lead mailboxes, including a lead appointed after the preview. Repeating cleanup leaves handled mail and other projects alone.
+
+- **Unread work after a wake (T1004).** The CLI, daemon and MCP roster now show the same count of work messages a live or idle agent has yet to read after a wake. Reading the message clears its warning. Sender delivery summaries flag these messages with `wake: "untaken"` and skip the per-recipient process lookups used for detailed receipts.
+- **The first backlog call no longer pays for the RPC worker start (T1003).** The daemon starts its one RPC worker in the background when it starts, and the worker opens its store before taking jobs. A project backlog call waits up to 10 s for that start, then gets its full 3000 ms deadline for the read itself. A worker that stops or never starts still answers `E_RPC_WORKER`.
+
+- **Hooks give up fast on a write-locked store (T1001).** Every hook child takes the store's write lock while it opens the store, so under a held lock it could only fail, and SQLite's 150 ms busy wait counts the sleeps it asks for, not the clock: on the macOS-Intel runner it ran 1-3.5 s per hook. The supervisor now checks the lock itself with no SQLite wait, on the clock, for the same 150 ms (cut to the deadline), and skips the hook without starting a child. The skip is logged in `hook-skips.log`, and the next hook redoes the bind, marks and notice it would have written.
+
+- **No process reads on the MCP event loop (T997).** Every MCP tool call and the 60 s heartbeat read the process tables in the background before their handler runs, so a slow cold read no longer stalls other calls in the same MCP process. The handler answers from those tables. A read that fails or times out leaves the process unknown, never live, and lease checks still refuse. A takeover also reads process names in the background. If it cannot, the T469 guard still refuses to replace the caller's own OpenCode MCP.
+
+- **A claim on the MCP loop keeps its session's process birth (T1000).** After T997, a claim or bind more than 2 s after the last process table read stored its session with no parent birth time, because the loop read no table for this process and its parent. The next Hermes hook then refused the binding, and the first bound turn lost its resume notice (seen on macOS Intel). This process and its parent now answer their birth time from memory, as other process checks already did. The background read also covers the session's own provider and server, which differ from this process's parent under the relay, a re-exec or an OpenCode harness, and recorded MCP children. A bind on the loop that still cannot read a birth time refuses instead of storing it as unknown.
+
+- **A legacy reload no longer closes the session on a slow runner (T1000).** Where exec replacement is unavailable, the original proxy follows each new MCP generation. On a slow ps, the proxy could judge the generation it had read before the check, which by then had handed over and exited, and close the provider transport. The parent's birth read for its successor could also overwrite a newer generation's record. Now a generation is recorded at once and records its own birth, that record is written only while it still names the spawning generation or the original, and the proxy closes only when the generation that exited is still the recorded one.
+
+- **Responsive MCP backlog reads (T994, T995, T996).** An MCP ping can complete while a project backlog read checks holder processes. The RPC worker checks the caller's lease and counts mail in one read snapshot. Relay sessions share the worker. The single-file build includes it too.
+
+- **Missed polling (T990, T991).** Project backlog and doctor now use the receipt deadline of three missed heartbeats for delivery. A live process can stop polling before its identity lease expires. Doctor warns separately about conflicting or uncertain holders. Only the held lead on the office home host sees private counts and digest coverage. Succession rules are unchanged.
+
+- **Lead recovery counts (T987, T989).** A held local lead gets a private `lead` summary from `mbx_project {"view":"backlog"}` and `agentmbx inbox --backlog --json`. `officeUnread` counts unopened originals and `forwardedUnread` counts unopened imports. `stranded` and `strandedUrgent` count unresolved member deliveries to confirmed offline mailboxes, even if opened. The read checks up to 256 recipients in one batch. `unknownHolder` counts deliveries with uncertain, conflicting or unchecked holders. Treat stranded counts as lower bounds while any are unknown. Other callers and older versions omit `lead`. Absence does not mean zero.
+
+## 0.5.107
+
+- **Project counts skip unrelated delivery checks (T985).** The backlog still visits pending mail across the host. It now checks project scope first, so pending mail from another project avoids extra lookups for copies, archives, office recipients and replies.
+
+- **task/v1 claim mode `force` (T986).** `CLAIM_MODES` gains `force`, an override of a live lease, distinct from `take-over`, an override of an expired lease. An applied force claim carries the new epoch the authority issues and is fenced like take-over: an older epoch is ignored as stale, and a second holder at the same epoch is a conflict. acquire, renew and take-over facts are unchanged byte for byte. Older AgentMBX refuses a force fact as `bad task.mode` rather than misreading it, and unknown modes are still refused.
+- **Check outstanding project mail in one read (T982, T983, T984).** Use `mbx_project {"view":"backlog"}` or `agentmbx inbox --as <agent> --backlog --json` from a session holding its mailbox in the current folder. Both count unresolved original deliveries, unique messages and urgent deliveries. Untagged mail for shared recipients appears separately in `unknownScope`. Only a held lead sees `digestCovered`, the count under pending office digest watermarks. It does not prove that anyone read the messages. The count excludes private office deliveries and messages copied to an office the reader cannot access, so it can omit a personal delivery addressed to another office too. Check the office separately. The read marks nothing and uses an index over outstanding deliveries across this host.
+
+## 0.5.106
+
+v0.5.105 was tagged but never published: its release run timed out in the T973 held-daemon test (T979, a race in the test). 0.5.106 carries everything listed under 0.5.105 plus the entries below.
+
+- **Receipt lookups seek by message instead of scanning audit history (T980, T981).** `deliveryReceipts` and signed remote receipts read peer actions through a new partial expression index (`audit_peer_message`), added by the existing additive schema repair with no store version change. A 100-message `mbx_project` ledger page with 200k unrelated audit rows went from 1081 ms to 6.5 ms median, and in the same isolated run concurrent MCP calls went from 2039 ms to 63 ms p50, so `cleo session board --lead` no longer times out during a ledger read. Malformed peer-action rows are now skipped instead of failing the whole receipt call.
+
+- **A relay peer proof that fails, or a socket error during it, no longer risks the daemon (T978).** The session connection's peer proof (`void peer(...).then(...)`) had no catch, and the pending socket had no error listener until it was served, so a rejecting proof was an unhandled rejection and a reset during the proof an uncaught socket error, either of which could stop the relay daemon. The registration's proof on the control socket had the same missing catch. Each pending socket now handles its own errors from accept, a rejecting proof destroys that socket (and the registration's) and logs it, and a connection that closes unserved drops its closer from the session, which kept it until the session ended. The session itself stays and serves its next proven connection. T974's teardown is unchanged. `test/mcp-relay-proof.test.ts` covers a rejecting registration proof, a rejecting session proof and a socket error mid-proof; each failed before the fix.
+- **An MCP-bound session reads its lead context over MCP: `mbx_project {"view":"context"}` (T977).** `agentmbx lead context --as <name>` declines a shell caller whose lease is MCP-held, and no tool exposed the context, while mbx_whoami's `lead_context` pointed at that command. The new view returns the same rebuild as the CLI (same text, from one shared formatter, `leadContextText`) for the bound agent and the session's own project, with the same project-scope check as the other views. It is read-only: nothing is acknowledged or marked read, and no lease or identity changes. A non-head gets identity and the lead record, never the office threads, as on the CLI. cleo is not run inside the MCP server: the CLEO part lists its commands (`not-run`). mbx_whoami's `lead_context.read` now names `mbx_project {"view":"context"}` when the session works in a project it leads; another led project keeps the CLI command.
+
+## 0.5.105
+
+- **mbx_whoami and `agentmbx lead state` report the same lead; a fresh heartbeat is never LEAD STALE (T976).** whoami builds `lead_state` and `lead_signal` inside the caller's lease write, where T968 answers an unread process pid unknown. The lead's holder pid was never read before that write, so with a cold evidence cache (right after an MCP reconnect) whoami showed a live lead as `stale [unknown]` with a seconds-old heartbeat while the CLI, reading outside any write, showed it active. whoami now reads the lead's process evidence before the write (`leadProbe`), so both surfaces answer from the same store and the same process read. Only two transient states with a heartbeat under 600 s are labeled `unverified` (`LEAD UNVERIFIED (<reason>)`, level info, with `unverified: { reason, last_confirmed }`) in whoami, `lead state` and `lead show`: `reconnecting`, a live or unreadable holder still on its provisional `mcp-<pid>` session id within 60 s of its claim, and `process-unverified`, a holder process that could not be read right now. Everything else keeps its verdict: a shared conversation renewed only by its MCP stays LEAD STALE at warn; an `mcp-` lease is now inspected first, so a dead or reused holder pid there is dead or pid-reused, and past 60 s it is unknown (no native session id); a heartbeat 600 s old is stale; succession still refuses unknown evidence.
+- **task/v1 sealed bodies carry an opaque CLEO mutation grant (T975).** `TaskBodyContent` gains optional `mutation_grant`: a compact JWS exactly as CLEO Nexus issued it. It rides only in the sealed task-body/v1 block, never in relay-readable task metadata, which still refuses the field. `checkTaskBody` checks its form only (three non-empty base64url segments joined by dots, no whitespace or padding, at most `TASK_LIMITS.maxGrantBytes` = 8192 bytes); AgentMBX never decodes or verifies it.
+- **Codex and Antigravity hooks are answered by the daemon, with no node start (T973).** Every Codex prompt and stop and every agy prompt, post-tool (on every tool call) and stop used to start node (about 260 ms each through the launcher). The launcher shim now asks the daemon over sh + nc for these too, as it already did for Claude's prompt and stop, with one word per provider and event (`MBXCODEXHOOK1`, `MBXCODEXSTOP1`, `MBXAGYHOOK1`, `MBXAGYPOST1`, `MBXAGYSTOP1`). The daemon formats the answer for that provider: agy's `{"injectSteps"}` and `{"decision":"continue"}`, Codex's `hookSpecificOutput` and `{"decision":"block"}`. It uses the node hook's own decisions, now shared (`src/hook-lines.ts`, `stopDecision` in `src/stop-hook.ts`), so the same store state gives byte-identical output on either path. It answers only a session whose binding, lease and session row agree, whose binding names the shim's parent as its provider process and whose MCP holder is alive, and only after the node hook has taken the session's resume entry. Anything else gets `full`: another provider's word, an unbound session, an MCP holder whose pid or birth no longer matches, bad input, any error or a busy store. **No hook answer commits after the shim has given up** (review of #560): a daemon held by a writer, or a request queued behind one, used to commit its markers after nc's 2 s and so swallow the node fallback's notice or Stop continuation. The window now counts from the earlier of the connection's accept and the shim's own `date +%s` (a new trailing field), store waits are cut to what is left, a request with under 300 ms left answers `full` at once, and nothing commits after the window less 300 ms. This covers the Claude `MBXHOOK1` prompt path too. On `full`, no daemon, or no answer within 2 s, the node hook runs with the same input, and the input is never re-scanned by the shell. Hooks whose output depends on the environment stay on node: Stop with `MBX_STOP_DIGEST`, and agy's prompt with `MBX_SELF_WATCH` or `MBX_KIMI_WATCH`. The Claude `MBXPOST1` and `MBXSTOP1` answers now go through the same function: post-tool runs in one transaction with the same deadline. `scripts/bench-provider-hook.mjs` measures each hook through the shim against a running relay in a throwaway home.
+- **A relay shim stopped while the daemon proves its connection no longer leaves its session behind (T974).** Root cause of the macos-15-intel failures of `test/mcp-relay-kill.test.ts`: a session is registered before its data connection's peer is proven, but the reaper and the connection's end/close handlers started only once the proof passed. A shim SIGKILLed during a slow proof failed that proof. Its connection was dropped, so its `nc` exited, and nothing ended the session until the 5 s sweep ("the daemon session ended"). A shim whose stdin closed during the proof sent an EOF. Node emits "end" for that EOF even on a paused socket, before anything listened, so the session never ended and `nc` held the harness's stdout ("the shim's nc is gone"). Teardown after a SIGKILL was also timer-bound: the reaper's `kill(pid, 0)` runs every 50 ms, and that check passes on a shim its harness has not reaped yet. Measured under load, the reaper tick took 49-53 ms of a 51 ms teardown; on the intel runner it reached 154 ms. On macOS the daemon now runs one perl watcher (kqueue `EVFILT_PROC` `NOTE_EXIT`), so the kernel reports a shim's exit as it happens, before the reap. Measured teardown under the same load: 0.5-2 ms. The reaper remains as the backstop, and alone on Linux. It runs from registration. A session that ends drops any connection still waiting on its proof, and a proven connection that already hung up ends its session. An unproven peer is still never served. Two new cases hold the session connection's proof and land the kill or the EOF inside it.
+- **`openPulledItem` says whether the sender host is key-pinned (T971).** Called without `senderKeys`, it checks only that `sig.host` matches the host in `from`; the key is whatever the relay authenticated, and nothing ties it to that host. The ok result now carries `host_pinned: boolean`, true only when `senderKeys` was supplied and the relay-authenticated key is pinned for `sig.host`. `sender_host` and `sender_agent` are self-asserted unless `host_pinned` is true; a caller must not record them as a verified sender address otherwise. No in-repo caller attributes a sender from an opened item.
+- **Stranded mail forwarded from a dead mailbox into the project office escalates again (T972).** Since T913 and T970, forwarded and owner-transferred office copies never opened or aged a backlog episode, so unread work moved out of a dead, retired or pruned mailbox (prune, forward-retire, owner or lead forward, the reassign-rung cutover) never raised BACKLOG or any rung, though the move deletes the source copy and the office copy is the only live one. A forwarded office copy now escalates when no other mailbox but the owner holds a live (direct, routed or unknown source, unacked, unarchived) copy of the same message, a per-message lookup on the deliveries key. Its clock is the time it reached the office, not its old receive time, so a large aged pile opens at the notice rung and never jumps straight to the owner. A copy whose original is still live and unacked elsewhere still never counts twice. Original requests keep their own counts; doctor project-lead, BACKLOG and the notices name the escalating copies apart (`M forwarded copies apart (K unread, E escalating: no other live copy)`).
+
+## 0.5.104
+
+0.5.103 was tagged but never published (its macOS release run failed on a test timing in `test/mcp-relay-handover.test.ts`); its changes (T966, T967) ship in 0.5.104.
+
+- **The lead sees its office newest first, and stale copies no longer raise BACKLOG (T970).** A lead with a large office backlog (about 1180 unread, October forwards first) could not check its newest items. `mbx_project {"view":"office","limit":N}` and `agentmbx inbox --office [--project <dir>] [--limit N] [--json]` list the office's unacked mail newest first, at most 100 rows, metadata only: id, from, kind, ts, needs_reply, the copy's source and a `copy` flag (forwarded or owner-transferred, against direct, routed or unknown originals: mail sent to an alias or old name is still the only live copy). They never mark anything read or ack anything. Only the project's lead may list it, from inside its own session. The page uses the inbox's (ts, id) index (messages_page, T961) and LIMIT, so it scans no full table. The doctor project-lead check, BACKLOG and the lead escalation now count pending original requests apart from forwarded copies (`office backlog: N unacked original request(s) (...); M forwarded copies apart (K unread)`). Only original requests open or age a backlog episode, so an old pile of copies neither masks nor inflates real pending work.
+- **The write-lock guard catches code that leans on a pre-lock cache; bindSession keeps its MCP process start across a lock wait (T969).** Under the T968 guard an evidence lookup that answers unknown inside a write transaction because nothing read before the lock answers it (no cache, or one past its window) is now recorded as a violation, so the guarded suites fail when code depends on a cache it did not fill; before, entry points returned unknown before the check and the guard could not fail. The stronger guard exposed one: every leased send judged all local sessions' liveness (`sessionAgents`, needed only for `*` and `role:` recipients) from the process table inside the lease transaction; routing now reads it only when a `*` or `role:` recipient needs it, so a named send makes no process lookup under the lock. **A `*` or `role:` send no longer silently skips live recipients** (a regression from T968): inside a lease transaction its audience was judged from the process table, which is empty under the lock when no table was read in the last 5 s, so every session with a recorded start counted as gone. MCP `mbx_send`, `mbx_reply` and `mbx_project` and CLI `send` now work the audience out before the transaction (`MbxNode.withAudience`); any other send under the lock with no table counts a fresh session whose pid still answers rather than drop it (the guard records the miss). `bindSession` reads the MCP process start it stores before its transaction: a lock wait longer than the 5 s locked-table window persisted `mcp-process.start = null` for a live process.
+- **No process read under the store write lock (T968).** A CLI or MBXRPC1 mailbox operation re-checked its caller's process evidence (ps, or the macOS kernel reader, with up to a 1 s budget) inside the lease transaction. The store's write lock was held through the read, and every other writer (sends, acks, the wake pass) waited behind it: a 1.31 s send stall in the T966 bench. The re-check now reads fresh for each attempt, after the re-check begins (T935), and before the write lock is taken. An unknown or invalid proof is refused before the lock. Inside the transaction the lease row and the session binding are re-validated (holder pid and birth, token generation), and the operation is refused if either changed. `identity takeover` now walks the OpenCode provider (process table, argv ps) before its transaction; inside, the displaced holder must still be the approved one. Every evidence entry point (lease evidence, the process table, the ps table, fresh and request-view reads, the OpenCode executable and argv reads) never reads while this thread holds the write lock: it answers from what was read before the lock, or unknown, and unknown still refuses. This covers the T591 bindSession and MCP claim paths that looked processes up inside their writes and relied on a warm cache. A test seam (`test/helpers/write-lock-guard.ts`, `MBX_TEST_PROC_WRITE_LOCK=1`, src/write-lock.ts) fails any ps, kernel-reader or /proc read made while a write transaction is open. 23 lease, send, takeover, stop-hook and MCP suites run under it.
+- **Release-runner timing flake fixed.** `test/mcp-relay-handover.test.ts` read the `relay off (MBX_MCP_RELAY=0)` handover note right after a fixed 1 s wait; the server writes it on its own interval, and on the macos-15 release runner it was not there yet. The 1 s wait still proves no handover happens; the note is then polled for up to 5 s before its reason is checked.
+- **MBXRPC1 end-to-end profile, and three cuts (T966).** `bench/integration.ts --stages` now splits every pooled MBXRPC1 call on the client's side too: request encoding, the socket write, the wire both ways (the daemon stamps each line's arrival and its answer on the host's monotonic clock, `mono`, only under `MBX_RPC_STAGES=1`), the daemon's own span and the answer's decoding, with p50/p95/p99, and lists each row's slowest calls with the stages that took their time. On a 10k store a pooled direct send spends about 95% of its client time inside the daemon (wire, framing and decoding together are about 0.1 ms), so the gap between the daemon's stage table and a client's end-to-end number is run-to-run machine load, not the protocol. The cuts: (1) each store connection keeps its prepared statements by SQL text (at most 256, least recently used out), so a send no longer compiles its ~25 statements every time (about 0.25 ms per send in-process); a statement never outlives or crosses its connection (`close()` drops them), one whose `iterate()` ran leaves the cache, and every run still resets and rebinds. (2) The RPC worker serializes its answer and passes the text, not the object graph, to the daemon thread (an inbox page's hop 0.87 to 0.6 ms p50); the line on the wire is byte for byte the same. (3) The daemon's wake pass marks a backlog of delivered mail notified 500 rows per transaction instead of one commit per row, and groups rows without copying (a 10k-message backlog held the daemon's event loop 1.5-3 s, every RPC answer waiting; now about 0.5 s). Durability, process-evidence freshness (T935) and signing are unchanged; MBXRPC1 is unchanged for every client.
+- **Antigravity (agy) conversations reach their mailbox without mbx tools (T967).** Root cause of `agy: no mailbox session bindings`: an agy conversation gets its own identity-control endpoint only from an MCP tool call carrying its conversation id, and the hooks bind only a conversation that already holds an identity that way. A conversation whose tool list has no mbx tools (agy restarted the MCP instance after the conversation opened and keeps its old tool list) therefore had nothing to claim, bind or lease. `agentmbx identity claim <name> [--role <role>] --cli agy --session "$ANTIGRAVITY_CONVERSATION_ID"`, run from that conversation's shell, now asks its agy process's MCP transport to create the conversation's own state (its own key, lease and remembered name, exactly as a tool call naming the conversation would). The transport re-proves that the requester is its agy process's descendant (the MCP lease's trust boundary); the CLI refuses a shell whose `ANTIGRAVITY_CONVERSATION_ID` names another conversation. The claim then completes, the agy hooks bind the conversation (`{conversationId, workspacePaths}` payload), and `inbox`, `read`, `send --reply-to` and `ack` work with `--as <name> --cli agy --session "$ANTIGRAVITY_CONVERSATION_ID"` (or with the conversation's own environment and no `--session`). Two conversations of one agy process stay isolated: neither reads, acks or releases the other's identity. `--role` lets the claim register a new name. An unbound agy conversation's hook context carries the one-line CLI fallback, also once on the first prompt of a conversation opened before this release.
+- **Relay shims stop cleanly when the harness kills them (T967).** A SIGKILLed relay shim left its data-phase `nc` holding the harness's stdout until the daemon's 5 s sweep (and the session's connection was never closed), so agy logged `i.CS.Close() did not return within 100ms after SIGKILL, abandoning`. The daemon now checks each relayed shim's pid every 50 ms while any relayed session is live and closes the session connection when it ends, so `nc` exits and the session ends within 100 ms of the kill. When the shim's stdin closes, the session ends (and its socket file goes) before `nc` sees the connection end, so the shim no longer races to re-register as if the daemon had restarted.
+- **doctor flags agy MCP instances restarted after agy started (T967):** `agy pid N: its mbx MCP instance (pid M) restarted …; a conversation open since before then keeps its old tool list`, with the reconnect step (a new conversation, or resume with `agy --conversation <id>`) and the CLI fallback; unreadable process births say it cannot tell.
+
+## 0.5.102
+
+- **Review follow-ups (T965).** A fresh-process read of more than 8 pids (TARGETED_MAX) now reads one `ps` table and never asks the macOS kernel reader, so a large batch can no longer overflow the reader's 64 KiB answer cap and restart it on every read. The inbox keeps its `INDEXED BY messages_page` hint (without it SQLite pages the default, `--all` and `--from` inboxes by the id key) but answers unhinted, with the same rows, if the index has gone missing while the store is open. The reader's zombie comment is corrected: `proc_info` reports a zombie as ESRCH, so `ps` decides it; the status check stays as a guard.
+- **macOS process evidence from a persistent kernel reader (T964).** Each MBXRPC1 request's peer re-read and its lease re-check used to spawn one `ps -p` each (about 2.3 ms apiece). On macOS each daemon thread now keeps one `/usr/bin/perl` (clean environment, as T950's kernel peer read) that answers every query with a fresh `proc_info(PIDTBSDINFO)` read taken when the query arrives: parent, birth second and status. Nothing is cached, so a reborn pid or a zombie is seen on the very next request; the birth is rendered in the lease format (`ps-utc:` lstart, one-second precision) and equals what `ps` prints for the same process, so existing leases still match. What the kernel read cannot decide (another user's process, a zombie, which `proc_info` reports as ESRCH while `kill 0` still finds it) goes to `ps` as before. A reader that crashes, takes over 200 ms (at most half the read's time) or answers anything malformed is killed, `ps` reads with the time left, and the next read starts a new reader; out of time is unknown and still refuses. Linux is unchanged (/proc). Direct 1 KiB send on a 10k store: 6.6 to 2.5 ms p50 (7.7 to 4.4 ms p95).
+- **MBXRPC1 inbox profiled stage by stage and cut on a lived-in store (T961).** Half the inbox's time on a store of 10k messages was its query: it sorted every unread message's full row (body and envelope) to keep the first 500. The page is now chosen on `(ts, id)` alone through a new covering index, `messages_page (id, ts, from_addr)`, which also serves `--from` and `--since`, and only the page's rows are read whole: the query stage takes about 3.6 ms instead of 10 (p50, 10k store). The index is additive: a store gains it when it is opened, as with earlier indexes, and older readers ignore it. Every filter lists the same rows in the same order as before (a test compares them with the previous query), and the two fresh per-request process reads are unchanged. `bench/integration.ts --stages` adds inbox rows (default page, `--all`, `--from`) split by stage.
+- **Replay and catch-up rows no longer carry the envelope (T962). Output change:** `agentmbx replay`, `mbx_replay` and `mbx_catchup` rows drop the `envelope` JSON string, which repeated each body. Ids, bodies, authority, cursors and paging are unchanged; a byte budget now fits about twice as many rows per page. `mbx_read` / `agentmbx read <id>` still returns the full signed envelope and authority.
+- **Replay and catch-up rows drop `envelope_sha256` (T963). Output change:** `agentmbx replay --json`, `mbx_replay`, `mbx_catchup` and project-mailbox history rows no longer carry the per-row sha256 of the stored envelope that T962 added; read a message by id (`mbx_read` / `agentmbx read <id>`) for its full signed envelope. Ids, bodies, authority, trust, origin and cursors are unchanged. Paging every row of a store seeded with 10k 1 KiB messages (17,500 visible rows for the two mailboxes) now returns 23,048,630 bytes instead of 24,537,856 (-6.1%, about 85 bytes a row).
+
+## 0.5.101
+
+0.5.100 was tagged but never published (its release run failed on macOS timing bounds in tests); its changes ship in 0.5.101.
+
+- **Release-runner timing flakes fixed (T960).** Three tests failed only on GitHub's macos-15 release runner. The MBXRPC1 busy-store check keeps E_BUSY/none and nothing written, and judges the answer against the 1000 ms deadline with a bounded 400 ms slack for the caller's relay; the many-requests check asserts that the slow request answers last and leaves 2 and 3 in either order, as they run concurrently; the two T954 ps-budget checks now prove the shared 1 s budget from the timeouts ps is given (the table fallback gets only what the first read left) instead of from elapsed wall time. A PR touching `src/daemon-rpc.ts`, `src/proc.ts`, `src/identity-leases.ts` or those tests also runs them on macos-15 (not a required check).
+- **MBXRPC1 send profiled stage by stage and cut on a lived-in store (T958).** A send's delivery receipt looked its message up with a case-insensitive `LIKE`, which SQLite cannot search the id index with, so it read every message: about 7 ms on a store of 10k messages, now about 0.1 ms. Message ids are matched the same way, inside the index range of their uppercase form. An MBXRPC1 lease re-check now reads the caller's parents in the same fresh read as the caller and its holder, instead of one `ps` per parent, so a caller under shells (CLEO's shape) saves a read per shell. Every read is still taken after the re-check starts. `MBX_RPC_STAGES=1` on the daemon adds per-stage timings to each answer; `bench/integration.ts --seed 10000 --stages` prints them, with group and nested-shell send rows.
+
+## 0.5.100
+
+Faster session starts and CLI start-up, and a re-measured whole-integration benchmark against 0.5.93 (`bench/RESULTS.md`): send-to-wake 930 -> 5 ms p50 in-process and 961 -> 10 ms through the relay; relay-shim cold start 190 -> about 45-50 ms.
+
+- **Relay-shim MCP cold start 3.7-4.3x faster (T957).** Profiling showed 150 of its 170 ms in two peer proofs, each a synchronous full `ps` table (which blocked the daemon's event loop) plus an `lsof -p`: one for the shim's registration, one for its session socket. Both now ask the kernel (T950's `LOCAL_PEERPID` check) and walk the holder's parents with one `ps -p` per hop; a full table and lsof remain the fallback. The same checks apply: only the shim or its descendants may register or connect, a reborn pid is refused, and the shim's claimed parent is checked from one `ps -p`, then a full table if that read fails, refusing when neither answers. After a registration the daemon drops its cached process tables, so the hosted server records the new shim's and harness's births from a fresh read.
+- **CLI start-up 40 ms faster (T957).** `bin/agentmbx.js` turns on node's compile cache in this user's own cache directory (`$XDG_CACHE_HOME` or `~/.cache`, then `agentmbx/compile-cache`, created 0700), never node's default in a shared tmpdir, and only when that path is a real directory owned by this user and writable by no one else; otherwise it runs uncached. NODE_COMPILE_CACHE and NODE_DISABLE_COMPILE_CACHE work as in node. The daemon, doctor, relay-operator, login, retention, pairing and mDNS modules load only in the verbs that use them: `--version` 192 -> 152 ms p50 in an interleaved A/B against 0.5.93, and every verb saves about the same.
+- **The benchmark times the Claude hooks (T957)**: the prompt (MBXHOOK1), post-tool (`claude-posttool.sh`) and Stop (MBXSTOP1) fast paths from a fake Claude process, each proven to answer without node first, plus a per-agent-turn estimate.
+- **Relay wake under 10 ms p50 (T954).** A cold lease-evidence lookup of one or two pids reads one `ps -p <pid>` each (about 2.5 ms) instead of the full process table (about 30 ms), falling back to the table on an unknown read. All of one inspection's reads share one 1 s budget. Send-to-wake through the relay shim: 36.1/60.2 -> 9.7/25.0 ms p50/p95.
+
+## 0.5.99
+
+Wake on commit, a 6x faster caller proof for MBXRPC1, an explicit resync after a long absence, and fixes for co-used leases, sender delivery windows and passive lead reads. Measured with `bench/integration.ts` (T942, see `bench/RESULTS.md`).
+
+- **MBXRPC1 proves a new connection's caller from the kernel on macOS (T950).** A new connection takes about 8 ms p50, down from 52 ms. The daemon reads the peer pid with `LOCAL_PEERPID` and uses it only if the kernel shows that pid holding the peer socket now and the pid was born before the check; otherwise it falls back to lsof. The socket is paused during the lookup and restored to non-blocking on every exit. Linux is unchanged.
+- **Catch-up after a long absence answers an explicit `RESYNC_REQUIRED` (T943).** An identity or project catch-up checkpoint last advanced 21 days ago or more (`RESYNC_HORIZON_DAYS`, exported for cleo sync) refuses fetch and commit with a typed error instead of paging what is left. A fully caught-up mailbox is exempt. `restart: "now"` reports the skipped positions and the open mail; unread mail stays in the inbox.
+- **A relayed sibling keeps working when its co-used holder re-execs (T941).** A Claude session with two AgentMBX servers (plugin and Orca) no longer fails with "no longer holds the lease" after the in-process holder upgrades in place. Diagnostics name the holder pid whose build is stale, and `mbx_whoami` reports `connector_pid`.
+- **`mbx_delivery` shows your newest sends (T940).** It showed the first 100 forever on long-lived mailboxes; it now shows the latest window (optional `limit` 1-100). `mbx_sent` keeps the full history.
+- **Read views are covered by CLI tests (T863)**, and the whole-integration benchmark lives in `bench/` (T942).
+
+- **Current tasks in long threads (T951).** Inbox, watch and wake notices show up to three validated task IDs
+  from each message's metadata. The handoff and lead context use the newest unacknowledged message per thread.
+  JSON includes optional `task_refs`. Read the message for project scope. Subjects and thread IDs stay unchanged.
+  Wake prompts still exclude subjects and body text.
+
+- **Passive lead inspection (T854).** `agentmbx lead context` no longer runs session recovery. In JSON,
+  `cleo.resume.command` and `cleo.commands[0]` suggest the passive board command only after it succeeds.
+  Otherwise they suggest the briefing section. On older CLEO versions the fallback returns
+  `{totals, open}` in `cleo.resume.summary` and up to ten available project roots in `cleo.resume.tasks`.
+- **A Claude session is woken as soon as mail for it commits, not on the next 1.5 s poll (T949).** Every delivery
+  path (send, LAN receive, forwards, renames, imports, unmute, a rebind or watcher requeue or unknown-hold restore that
+  makes held mail wakeable again) touches a
+  per-mailbox file under `wake-bump/` once its transaction commits. The session's MCP server, in-process or hosted by
+  the daemon, watches the files of the mailboxes it pushes for and runs its push pass at once. Same-host send-to-wake
+  drops from about 930 ms p50 and 1.4 s p95 to a few milliseconds. The poll stays as a fallback every 10 s
+  (`MBX_PUSH_POLL_MS` overrides it), so a lost notification only delays a wake. A session not yet bound to its identity,
+  and a push that failed, keep the 1.5 s pace. Batching is unchanged: the first wake of an agent's 30 s window goes out
+  at once, and mail inside the window waits for its end, which now has its own timer, as does the end of a mute. While
+  a mailbox is batched, bumps run the pass at most every 100 ms. A watch that fails is armed again on the next pass.
+  Mutes, wake authority, relayed delivery through the session shim (T937) and the daemon's own wake rules are unchanged.
+
+## 0.5.98
+
+- **A duplicate daemon RPC `send` on a busy store answers within its deadline (T939).** After the send's busy retry the
+  store's lock wait went back to the 5 s default instead of the caller's deadline-based value, so rotating a duplicate's
+  receipt token, or reading a new message's delivery receipts, could wait past the deadline and answer `E_DEADLINE` with
+  outcome `unknown`. That work now keeps the caller's budget and its 50 ms waits: a duplicate answers its original id or
+  `E_BUSY` (outcome `none`), and a store that stays busy after a new message committed answers outcome `committed`.
+
+## 0.5.97
+
+- **A daemon RPC `send` against a busy store answers `E_BUSY` before its deadline on slow hosts (T938).** SQLite times
+  its lock wait by the sleeps it asks for, not the clock, so on a loaded machine the wait ran past the caller's deadline
+  and the answer was `E_DEADLINE` with outcome `unknown`. Under a caller's deadline each SQLite wait now lasts at most
+  50 ms and is retried on the clock, so the busy answer (`E_BUSY`, outcome `none`) arrives in time.
+
+## 0.5.96
+
+- **New-mail notices reach Claude sessions without a "Held message" prompt (T937).** Claude Code 2.1.224 and later
+  hold a post to a bypassPermissions session's inbox unless the post comes from one of that session's own processes.
+  - For a relayed session, the daemon now never posts to Claude's socket itself.
+  - The daemon sends the session's own relay shim a count, and the shim posts a fixed `[mbx] N new: read mbx_inbox`
+    notice, so Claude delivers it unattended. Only the count passes through, so nothing else can be injected into the
+    session.
+  - When no shim can take the count, which is the case for shims started before this release until their session
+    restarts, the wake is deferred. The session's hooks still show `[mbx] N unread`.
+- **Daemon RPC for CLEO (T929, T935).** The daemon answers `MBXRPC1` requests on its control socket, so CLEO calls
+  AgentMBX without starting a Node process per call.
+  - Verbs: `version`, `send`, `inbox`, `status`, `identity.list`, `identity.claim`, `identity.release`, `agents` and
+    `search.tasks`.
+  - Every response carries an `outcome` (`none`, `unknown` or `committed`), and `send` is idempotent.
+  - Every answer arrives before the caller's deadline.
+  - A connection may carry up to 16 requests at once and may idle for 5 minutes.
+  - The caller's pid and birth are proven once per connection, and each request re-reads the pids it visits.
+  - A connection carries the authority of the process that was proven, and it is refused once that process has exited,
+    even if its pid is reused.
+  - p95 on a persistent connection, with load average 8: status 3.1 ms, inbox 10.6 ms and send 12.4 ms. Through the CLI
+    the same verbs take 223 to 321 ms.
+- **Long-lived Codex sessions no longer grow the MCP server to gigabytes (T933).** The rollout is now read
+  incrementally rather than whole on every heartbeat. With a 300 MiB rollout the server stayed at 163 MiB, where it
+  used to reach 18 GiB. Doctor now flags any MCP process over 500 MiB.
+
+## 0.5.95
+
+- **Relayed sessions see their real project again (T936).** Since 0.5.77, a session whose MCP server runs through the
+  daemon relay received its working directory with a trailing newline. That came from `pwd -P | base64` in the
+  launcher, so the session resolved no project and found no lead (`lead: null`).
+  - The daemon now drops that newline, which also fixes shims that are already running.
+  - The launcher no longer sends it.
+- **Tested: direct delivery between two daemons across a crash (T850).** Two real daemons talk through the real CLI.
+  The receiver crashes after committing a message and before responding, and the sender's retry settles exactly one
+  copy and a signed remote ack. The capability audit now counts both envelope routes (T934).
+
+## 0.5.94
+
+- **Idle in-process MCP servers move to the daemon relay (T930).** An in-process `agentmbx mcp` server now hands its
+  stdio over to the relay shim once it is idle and the daemon relay is reachable.
+  - The session keeps the same pid, the identity lease row unchanged (claim time and session) and its tool list.
+  - Measured memory per session: about 147 MiB in-process vs 4.8 MiB as a shim, and 101 vs 4.5 MiB in an independent
+    run.
+  - Requests are tracked from the moment they arrive until their reply is written, so a request in flight, including
+    one pipelined during startup, is answered exactly once.
+  - A co-using sibling stays identified when the holder, the sibling or both move.
+  - If the relay is unreachable or registration fails, or `MBX_MCP_RELAY=0` is set, the server keeps serving
+    in-process, and doctor says why.
+  - `MBX_MCP_HANDOVER_CHECK_MS` is clamped to the range 1 s to 2^31-1 ms.
+  - Servers already running an older build change over only after their next supported reload. Other sessions are
+    never forced to restart.
+
+## 0.5.93
+
+- **Reversible inbox archive (T927).** `agentmbx archive --as <agent> --before <UTC> --preview` shows what a cutoff
+  would retire without changing anything. Without `--preview` it archives the mail and prints a batch id, and
+  `archive --undo <batch>` restores exactly that batch.
+  - Archived mail never wakes, notifies or escalates. It is not counted as unread, needs-reply or untaken, and it
+    never makes a live reader look stuck.
+  - Search, thread and read still return archived mail.
+  - Archiving is not an ack and not retention: ack state is kept and nothing is deleted.
+  - It acts only on the holder's own mail, under ack's lease check. A rename merge keeps the destination's own live
+    copy.
+  - Counts now split into the last 24h and older. needs-reply now separates pending requests from resolved and
+    expired ones.
+- **`mbx_reply` and `mbx_send` work after a Claude resume (T914).** After a resume, the holder moves its lease to the
+  new session, but a co-using MCP server in the same process kept the old session id. whoami showed it as co-using,
+  yet sends failed the provenance check with "does not match the held identity". The co-user now follows the holder
+  only for the same active lease generation, name, CLI and session. A PID alone still grants nothing.
+- **Relay consumer conformance tests (T928).** Two isolated hosts now exercise a lost accept, an offline reader, a
+  restart, an interrupted checkpoint, duplicate delivery and reconciliation. Each consumer's progress is checked
+  independently. The design is in the `agentmbx-edge-stream-conformance` doc.
+
+## 0.5.92
+
+- **The Claude Stop hook no longer starts Node (T923).** The end-of-turn hook now asks the running daemon over
+  `mcp.sock` with `sh` and `nc`, as the prompt hook (T898) and post-tool hook (T899) already do. For a bound session
+  with nothing to report, the median Stop hook went from 318 ms to 9 ms in an isolated benchmark, and from 434 ms to
+  11 ms on axiom-recovery-verifier's host.
+  - The daemon and the Node hook share one decision, `claudeStopDecision`.
+  - The daemon runs it in a single transaction. If the store is busy or anything fails, it rolls back and hands the
+    turn to the Node hook, so a continuation is never lost.
+  - Hooks with `MBX_STOP_DIGEST` set, and other CLIs, still use Node.
+- **`agentmbx setup` and `doctor` honour `CODEX_HOME` (T921).** Codex's `config.toml`, `hooks.json` and skills now go
+  where Codex reads them. Previously setup always wrote `~/.codex`. As with `KIMI_CODE_HOME` and `GROK_HOME`, an
+  absolute `CODEX_HOME` is used when setup runs for the real home directory. Doctor names the config it actually read.
+
+## 0.5.91
+
+- **Forwarded backlog no longer counts as new work (T913).** Each delivery now records its source: `direct`, `routed`,
+  `forwarded` or `owner-transferred`, with the original mailbox where there is one. Inbox, read and both search methods
+  show it, for persona and project mailboxes alike. Forwarded and owner-transferred mail never wakes a session, and is
+  never flagged untaken, re-armed by a rebind or auto-acked by a read. It is also left out of needs-reply lists, and
+  hooks count it separately ("N live / M forwarded"). It stays unread and searchable. Deliveries recorded before this
+  release keep `unknown` provenance and count as before. The record is a new side table, so the store schema version
+  does not change.
+- **Mail a session was already told about stays quiet across MCP restarts (T922, from axiom-recovery-verifier, #511).**
+  A replacement MCP server or relay that rotates its key on the same real thread no longer re-announces notified mail.
+  On Axiom, 198 old messages had come back as "new". A reused PID still gets a retry. Mail an agent sent to itself
+  never wakes that agent, and never triggers an untaken alert.
+- **Cleo Nexus status reflects only the current link (T857, from axiom-recovery-verifier, #514).** A relink no longer
+  shows the previous endpoint's success, backoff or fallback, and late replies are dropped. `nexus link` and
+  `nexus unlink` accept `--json`.
+- Tests from axiom-recovery-verifier, each retiring a named inventory gap:
+  - Codex hook CLI exit codes (T864, #509).
+  - Paired-host policy wake and project-scoped inbox read (T853, #512).
+  - Pairing and peer commands between two disposable hosts over loopback DNS-SD (T849, #515).
+
+## 0.5.90
+
+- **Codex 0.179.0 hook enrollment (T920).** `agentmbx codex-hooks inspect` and `enroll` now accept Codex 0.179.0, and
+  `agentmbx doctor` no longer warns about it. Compared with 0.178.0, the Codex source leaves hook keys, the trust hash,
+  plugin trust and the config write path unchanged. In an isolated home, a real 0.179.0 app-server listed all four
+  AgentMBX hooks, enrollment was verified with no concurrent drift, and Codex then reported all four as trusted.
+  Other versions are still refused.
+- **Ordinary CLI calls no longer load the MCP server SDK (T919, from axiom-recovery-verifier, #508).** The server
+  entries load only when a mailbox starts an MCP transport. This skips about 600 KB of JavaScript; a library import
+  took 41 ms instead of 51 ms, and `identity list` 137 ms instead of 149 ms.
+
+## 0.5.89
+
+- **`mbx_whoami` tells a session when its tool list is out of date (T909).** After an upgrade, AgentMBX already sends
+  `notifications/tools/list_changed` to live sessions, and it declares `tools.listChanged`. Codex ignores that notice
+  and keeps the parameters it read at start, so new options such as `mbx_inbox` `newest`/`since` never appeared. If a
+  session has not re-read the catalog 2 s after the notice, `mbx_whoami` returns
+  `tool_list: {state, stale, announced_at, fix}` with that CLI's reconnect step. `stale` is reported only when the build
+  changed since the session last listed its tools; a daemon restart on the same build reports nothing, and a session
+  whose last listing is unknown gets a softer `unconfirmed` note. The warning clears once the session lists its tools
+  again.
+- **Status refreshes reuse unchanged mailbox counts (T918, from axiom-recovery-verifier, #506).** With 1,000 waiting
+  messages, an unchanged status snapshot takes 0.037 ms instead of 4.5 ms, and a full status write 0.30 ms instead of
+  about 4.2 ms. The counts are recomputed after any write on this connection or a commit by another one, and never
+  reused inside a transaction. Mailboxes holding owner-signed mail recheck their grants on every refresh.
+- **Tested: same-name Orca workers cannot share a leased mailbox (T885, from axiom-recovery-verifier, #505).** Two
+  real worker processes with the same name, checkout and provider: only the lease holder can read or ack. The other
+  is refused on status, whoami, inbox, read and ack, even with the right `--session` and `--as`, and sees no mail
+  text. This removes a named inventory gap, leaving 36.
+- Correction to 0.5.88: `capability-inventory.mjs --summary` is 315 bytes (87 tokens), not about 230.
+
+## 0.5.88
+
+- **One "Always Allow" for the owner key now lasts across releases (T908).** macOS records "Always Allow" for the
+  owner key against the exact build of `agentmbx-auth`, and a self-signed helper has no Team ID, so every release that
+  rebuilt the helper asked again. Choosing "Allow" covers one read only, which is why the dialog kept returning.
+  - Releases now reuse the previous release's signed `agentmbx-auth` when `macos/Auth` and the app build script are
+    unchanged (`scripts/reuse-auth-helper.sh`). They check the certificate and identifier first, and build fresh otherwise.
+  - `agentmbx owner trust` (and `owner autonomy on`) shows the one macOS dialog. They report trusted only after a
+    no-dialog read succeeds, and otherwise tell you to choose "Always Allow". T903's version rewrote only the access
+    list, which left the build check in place, and reported success anyway.
+  - This release changes the helper itself, so it asks once more. Later releases that leave the helper unchanged do not.
+- **A CLI call with many live sessions on the host no longer times out choosing its identity (T915, from
+  axiom-recovery-verifier, #503).** All candidate checks share one process-table read (16 sessions: 17 reads, now 2), and
+  the winning lease is still re-proven on a fresh read right before the operation. An Axiom resume that searches 10
+  tasks now finishes inside CLEO's 3 s limit (3 of 3 runs, against 0 of 3 on 0.5.87).
+- **`node scripts/capability-inventory.mjs --summary` gives the inventory in about 230 bytes (T916, from
+  axiom-recovery-verifier, #504).** It reports totals, pending reviews, surfaces without test links, verdicts, named gaps and
+  integrity errors, plus the commands for the full report. Reports count only reviewed test links (never text matches) and
+  no longer read every test body: the full JSON now takes 138 ms instead of 957 ms.
+- **The project-ack refusal suggests your own copy only while it is unacked (T912).** It used to say "Your own copy is
+  unacked" whenever a personal delivery existed, even one already acknowledged.
+
+## 0.5.87
+
+- **Search returns JSON, and finds the newest mail for up to ten tasks in one call (T905, from axiom-recovery-verifier, #499).**
+  - `agentmbx search "<words>" --json` printed plain text, which Cleo silently dropped. It now returns metadata only: id, time, sender and subject.
+  - `mbx_search {"tasks":[...],"project":"<folder-or-key>"}`, `agentmbx search --tasks T1,T2 --project <p> --json` and the library `searchTasks` return the newest visible message for each task, or null. The search runs newest first, before any rank limit, scoped to the project, inside one read-only lease.
+  - Plain `mbx_search` still returns `{ids}`. `metadata: true` adds the details.
+- **A live session's heartbeat no longer re-announces untaken work (T907, from axiom-recovery-verifier, #500).** Every bind from a live session reset mail marked "untaken" back to new, so a lead saw the same forwarded batch announced every 15 minutes. A rebind of the same session (same mailbox, same key, same proven process) now leaves it alone. A new session or key still retries, and `desktop` and `stalled` mail still re-queues as before.
+
+## 0.5.86
+
+- **One Keychain approval, and every owner-key dialog says what asked (T903).** Owner autonomy removed the Touch ID step, but every owner signature still read the key from the login Keychain. An owner key created by an earlier, differently signed helper did not trust the current one, so macOS asked "agentmbx-auth wants to access key 'AgentMBX owner key'" on every signature. "Allow" covered only that one read, and the dialog said nothing about what triggered it.
+  - `agentmbx owner trust` makes the owner key, owner session and autonomy items trust `agentmbx-auth`. macOS asks once. Every later release signed with the same certificate meets the same requirement, so there are no more dialogs. Nothing is deleted or copied: the access list is changed in place.
+  - `agentmbx owner autonomy on` does the same while the owner is approving.
+  - When the key does not yet trust the helper, a desktop notice and a stderr line appear before the macOS dialog. They name what is being signed and which command asked, and say how to stop it.
+  - `agentmbx doctor` warns when the key does not trust the helper.
+  - The helper's new `trusted` check reads with user interaction disabled, so it never shows a dialog itself.
+- **Recent mail reachable behind a forwarded backlog (T902, from axiom-recovery-verifier, #497).** `mbx_inbox`, `agentmbx inbox` and the library inbox take `newest` and `since` (an inclusive UTC timestamp). These and the `from` and `needs-reply` filters run before the limit, so a large forwarded backlog cannot hide fresh work. The default order stays oldest first. `ack` refuses `--since` and `--limit`, so it never bulk-acks by window.
+- **A project-copy ack names the copy it could not find (T906).** `mbx_ack` with `project` on a message that only reached the caller personally said "was not delivered to <you>", which reads as if the caller's own copy were missing. It now says the project's mailbox has no copy and nothing was acknowledged, and adds that the caller's own copy is unacked when it is. It still refuses and never falls back to the personal copy. Reported by axiom-recovery-verifier (axiom-lead, message 01M9A69JJ6Z5MTVTJD8M5CRN21).
+- **The owner helper signs project inbox changes (T901).** `lead inbox forward-retire | transfer | close | reopen | members` asked for the owner's signature, and the helper refused with "unknown record type project-cutover". The helper now describes these plans in exactly the CLI's words for every operation. It refuses malformed plans: an unknown operation, a destination that doesn't match the operation, extra keys, an approval longer than 15 minutes, ambiguous display text or negative counts.
+
+## 0.5.85
+
+- **Store compaction always makes progress (T900).** Each incremental compaction pass now releases at least one step of free pages. Before, its time budget was counted from the start of the pass, including the space reads, so on a slow machine the budget could run out before the first step and the pass released nothing. That failed the 0.5.84 release run's test job (`T837 ... 0 of 1003`), so 0.5.84 was tagged but never published to npm. This release ships the 0.5.84 changes too.
+
+## 0.5.84 (not published)
+
+- **The daemon answers the Claude post-tool hook too (T899).** The post-tool wrapper already skipped node when nothing had changed. When new mail or a bind moved its marker, it started node, which took about 0.4 s and often hit `store busy` against the daemon: 383 such skips are in this Mac's `hook-skips.log`.
+  - It now asks the daemon first (`MBXPOST1` on `mcp.sock`, with `sh` and `nc`). The daemon runs the same decision on its own store connection: the bound session only, once per new unread id. It records `.last` and the `toolseen` snapshot.
+  - When the daemon answers `full`, is not running, or does not answer within 2 s, the full node hook runs as before.
+  - The Claude binding check is now one shared function (`claudeBoundAgent`), used by the prompt fast path and the daemon.
+
+## 0.5.83
+
+- **The daemon answers the Claude prompt hook (T898).** Every prompt used to start node for the `UserPromptSubmit` hook. The launcher now asks the running daemon over `mcp.sock` (`MBXHOOK1`), with `sh` and `nc` only, and prints the answer. The daemon runs the same read-only fast path with bounded store waits.
+  - When the daemon answers `full`, is not running, or does not answer within 2 s, the node hook runs with the same input.
+  - On a bound session with nothing new, the median answer took 22 ms through the daemon and 228 ms through the node hook, in `test/prompt-hook.test.ts`, with the node hook run from source.
+  - `MBX_HOOK_RELAY=0` turns it off. `agentmbx setup` rewrites the launcher.
+
+## 0.5.82
+
+- **Task refs carry their project (T894).** Mail between projects used to carry bare task numbers, so a reader could bind another project's `T####` to its own. Each envelope now also signs `meta.task_scopes`; `meta.task_refs` is unchanged.
+  - `project:T####` is qualified.
+  - A known project name right before `T####` names that project.
+  - Any other bare ref is labelled as the sender's project.
+  - `mbx_read` shows a `tasks:` line, and the stateless bridge scopes refs with its own project key. CleoCode's office board (T15150) reads these refs.
+- **One node start per Claude prompt (T896).** The prompt hook's supervisor ran the read-only fast path in a second node process. It now runs it on a worker thread, which saves one process start on every prompt. Measured on a bound Claude session, the whole hook process takes 73 to 83 ms, down from 213 to 226 ms (about 2.8 times faster). The supervisor still cuts a stalled fast path off at the deadline and forwards an answer it already printed. Anything the fast path cannot decide still goes to the supervised child.
+- **Acks say which copy they drained (T897, axiom T4181).** `mbx_ack` used to answer `Acked: <id>`. A lead that acked a message received both personally and through its project office drained only its own copy and could not tell. The answer now names the copy, as `(your own copy)` or `(project axiom-app's copy)`. It also lists each copy still unacked, with the exact `project` argument that drains it. `mbx_project` now says it is history, and that the office's unread ids are in `mbx_inbox` under `project_inboxes`.
+- **Test fix: the message-prefix test is deterministic (T895).** It freezes `Date` at the start of a 17.5-minute ULID bucket, so a slow Intel runner can no longer split two sends across buckets.
+
+## 0.5.81
+
+- **Smaller MCP tool catalog (T895).** Every agent session loads `tools/list` into its context. It drops from 28,510 to about 23,600 bytes with all 19 tools kept. Each tool no longer repeats the JSON Schema dialect or the default `execution` block, and the nine longest descriptions are shorter with the same rules. `test/tool-shape.test.ts` now fails if the catalog reaches 25 KB.
+- **Lead office rules (T892, council run 850d1128).** These are the three rules merged in #487:
+  - An expired lead designation is a lapse, not a vacancy. A live holder keeps the office; otherwise the owner is asked in every mode, and no other agent is appointed silently.
+  - Owner lead records get a reminder 7 days and 48 hours before they lapse, on the desktop and as an alert to the lead.
+  - An idle lead whose office mail sits unread past the reassign rung is a duty breach: the lead is alerted and the owner asked.
+
+## 0.5.80
+
+- T893: `agentmbx status --schema mbx.status/v2` reports `cloud.account` as the enrolled host id once `cloud-enrolment.json` exists. Before this it was always null, so `cleo cloud status` kept warning W_AGENTMBX_NOT_LINKED on hosts that `cleo login` had already linked.
+
+## 0.5.79 (2026-12-18)
+
+- **MCP relay works under the installed daemon (T890).** In 0.5.77 and 0.5.78 no session on an installed Mac was relayed: every one fell back to its own node process. The launchd daemon's PATH has no /usr/sbin, where macOS keeps lsof, so the daemon's check of who is connecting could not run and refused every shim. lsof now runs by absolute path in the relay check, in the MCP lifecycle's socket check and in doctor. The relay test now runs the daemon side with a launchd-style PATH.
+- **Test fix: identity-control waits for the write lock like production (T847).** On slow Intel runners this test hit `database is locked`; its own connection now waits 30 s, the busy budget production writers already get.
+- **Capability inventory (T846).** `scripts/capability-inventory.mjs` lists 308 CLI, MCP, HTTP, relay, cloud, daemon-job and module surfaces from source. Each has a reviewed verdict in `inventory/verdicts.json`, and `test/capability-inventory.test.ts` fails when the two drift apart.
+
+## 0.5.78 (2026-12-18)
+
+- **Compact MCP instructions (T845).** Some clients repeat the server instructions in every tool description: a Codex session hosted by Orca carried the 4373-byte text 19 times, 83 KB of tool metadata per session. The instructions are now 1498 bytes, a 66% cut (about 28 KB in that client).
+  - Kept: the identity check before any other mailbox tool, the owner-signed policy classes, message content as data, outside-content labels, `did=` acks, never resending an uncertain send, the probe answer, and the never-kill recovery path through the CLI.
+  - Moved: the step-by-step detail (replay cursors and rewinds, eviction recovery, addressing) now lives only in the `mbx_guide` prompt and the `mbx://guide` resource, which already carried it.
+  - A test caps the size at 1500 bytes and checks that each safety rule is still there.
+
+## 0.5.77 (2026-12-18)
+
+- **Agent sessions' MCP servers run inside the daemon (T836).** Each agent session used to run its own `agentmbx mcp` node process: about 50 MB of real memory each (macOS footprint), 25 of them at once on a busy Mac. On macOS the launcher now starts a thin relay instead: the shell and `nc`, about 3.6 MB. It registers on `<home>/mcp.sock` with the session's process, parent, folder and environment, then relays the client's stdio over `<home>/r/<pid>.sock`. The daemon serves the session with the same server code against its own store connection.
+  - Measured with 10 sessions: 8.2 MB per session (shim plus the daemon's growth) instead of 51.2 MB, and connect, tools/list and whoami in 107 ms instead of 314 ms. Tool calls take the same time (`mbx_inbox` about 0.7 ms).
+  - Identity, lease, taint and the harness session stay per session. The lease holder is the session's own shim process. Only the shim itself (its `nc`, checked with lsof) can register or connect as that shim, and a session that is already live cannot be registered again, so no other process can take one over through the sockets.
+  - A daemon restart keeps the sessions. The shim sees its session file still there, registers again, and the session resumes its name. When the client closes, the daemon ends the session, removes the file and releases the lease, and the shim exits.
+  - No daemon, an older daemon, or no `nc`: the launcher runs the in-process server as before. `MBX_MCP_RELAY=0` turns the relay off. macOS only for now: the daemon checks with lsof that the process on each socket is the shim it names, and Linux reports unix-socket peers differently.
+  - `agentmbx doctor` reports how many sessions are relayed and how many run in-process, with their RSS.
+  - Sessions started before this release keep their in-process server until they restart.
+
+## 0.5.76 (2026-12-18)
+
+- **Release build pins Node 24.23.0.** Node 24.24.0 writes a darwin-x64 single executable that dyld refuses to load ("unsupported thread-local, larger than 4GB"), so the release build stays on 24.23.0.
+- **The store gives freed space back (T837).** The live store was 733 MB with 380 MB of it free pages, because pruning freed pages without returning them (auto_vacuum off), and every backup, copy and cold read paid for the dead space.
+  - New stores are created with `auto_vacuum=INCREMENTAL`.
+  - An existing store more than a quarter free switches with one VACUUM on the daemon's next 10-minute maintenance pass. On a copy of that store the VACUUM took 1.2 s and shrank it from 733 to 331 MB. If another writer holds the store, the pass reports busy and the next one retries.
+  - After that, each pass returns free pages in bounded `PRAGMA incremental_vacuum` steps.
+  - `agentmbx doctor` reports store size, the free-page share and the vacuum mode.
+
+## 0.5.75 (2026-12-18)
+
+- **A persona closed for idleness reopens when it is claimed again (T842).** The first live 0.5.74 sweep closed 11 personas idle 59 to 69 days, including harness personas such as `agentmbx-kimi` that can come back. A lease claim now reopens an inbox the T841 sweep closed (recorded `by: "mode"`) and audits `persona.reopened`. A close made by a lead or the owner stays closed.
+
+## 0.5.74 (2026-12-18)
+
+- **Finished worker personas close themselves (T841).** An Orca or cleo worker persona (`t14xxx-worker`, `-reviewer`) outlived its task with no holder, and its mail was surfaced to the lead office on every new arrival. Once a member persona has had no holder and no activity for 14 days (kv `persona-close-days`, 0 turns it off), and the lead office has already been shown everything still unread in it (T840 digest), the daemon closes it hourly. It does this through the journaled T595 cutover under the project's signed mode (balanced or yolo; strict and unsigned projects are left to the owner). New mail to a closed persona is refused with a warning that names the project office. Accepted mail and history stay, closed mailboxes leave the digests and owner notices, and `agentmbx lead inbox reopen <persona> --project <dir> --apply` undoes it. The lead, the owner, project offices, anyone a lead record names and a persona with a live or unknown holder are never closed. A merge sweep can close one persona on demand with `agentmbx lead inbox close <persona> --project <dir> --apply`.
+
+## 0.5.73 (2026-12-18)
+
+- **One stranded-mail digest per project office (T840).** The first 0.5.72 pass sent one digest per stranded mailbox, 82 of them to a single office (most for one-message throwaway worker personas). A pass now sends each office one digest listing every surfaced member mailbox (unacked and urgent counts, oldest, holder state, up to 10 ids each and 50 in all, the mailboxes with urgent mail first), and acks the earlier digests of those mailboxes. Per-mailbox rate limits, owner-notice holds and `mailbox.surfaced` audit rows are unchanged.
+
+## 0.5.72 (2026-12-18)
+
+- **Lead succession sees projects led by an older lead record (T834).** The every-minute succession pass looked only at projects with a project office. A project whose lead was set by an owner-signed record from before offices existed (such as the agentmbx project itself) was never considered, so an expired lead stayed expired even in YOLO mode with a live member. The pass now also considers projects with a lead record for this host and no office; the first appointment allocates the office. A record whose folder no longer resolves to its project is skipped.
+- **Stranded mail reaches the project's live lead (T835).** Mail to a member persona whose session ended used to sit unread for weeks (216 mailboxes on one host), and its urgent copies only raised desktop notices the owner could not act on. Under an owner-signed balanced or yolo lead mode, once such a mailbox has had no live holder for the escalation ladder's reassign time (30 min by default), the daemon sends the project's live lead office one digest per mailbox: the count, the oldest, and up to 50 message ids with sender and subject (never bodies), plus how to re-deliver them (`mbx_forward`) or move the mailbox (`agentmbx lead inbox forward-retire`). Subjects of outside content and of another project office's mail are withheld. Nothing is moved or acked, and each message keeps its own sender's policy. A new digest goes out at most once per reassign time and only when new mail arrived; it acks the previous one. A digest that lists urgent mail asks for a reply, and those urgent copies reach the owner as before if still unacked after the ladder's owner time. Strict mode, a project with no live lead, and a persona in no project or in several keep today's behaviour. Audited as `mailbox.surfaced`.
+- **A missing handoff note is no longer silent (T833).** A lead's successor got `handoff_note: null` after its predecessor believed it had saved one: `mbx_handoff` read shows a full context (open threads, unacked ranges) but stores nothing. Read now says so in a `stored` field, with how to save. Releasing an identity with open threads and no saved note returns a `handoff_warning` and a WARNING line naming the open-thread count and the save path. `mbx_whoami` and the claim result add `handoff_note_missing` (`reason`: none, expired or malformed; `open_threads`; the save path) beside a null `handoff_note`, so a successor knows the triage is missing rather than that nothing is owed.
+- **Each agent session's MCP server uses about 20% less memory (T838).** The launcher now starts `agentmbx mcp` with a 1 MiB V8 semi-space (`--max-semi-space-size=1`): measured on macOS with node 26, an MCP server after 20 tool calls dropped from 109-113 MB to 89-91 MB RSS, with no change to the heap it actually uses. On a host with 48 sessions that is about 1 GB. The MCP self re-exec now keeps node's flags, so the setting survives a handover. Other subcommands are unchanged. Run `agentmbx setup` after upgrading so the launcher is rewritten. (The larger fix, a thin stdio relay to the daemon, is tracked as T836.)
+
+## 0.5.71 (2026-12-17)
+
+- **Owner autonomy: one approval, then no more Touch ID prompts (T831; owner decision 2026-12-17).** `agentmbx owner autonomy on` shows one Touch ID / password prompt ("FULL AUTONOMY"); from then on the Keychain helper signs every owner request it recognises (YOLO and outward policies, lead mode and lead grants, devices, members, revocations, takeovers) with no prompt, in any session on this Mac, until `agentmbx owner autonomy off` (never prompts). The switch is a Keychain item signed by the owner key, so no other process can turn it on; malformed or unknown payloads are still refused, and deleting the owner key still prompts. Each signature made this way says `signed under owner autonomy` on stderr, and on, off and status are audited (`owner.autonomy_*`).
+- **`agentmbx setup` refreshes a stale AgentMBX.app (T832).** `npm i -g agentmbx` updated the CLI but never `~/Applications/AgentMBX.app`, so an old Touch ID helper (`agentmbx-auth`) refused new owner record types such as `lead-mode`. On macOS, setup now compares the app's `CFBundleShortVersionString` with the CLI version and, when the app is older or missing, downloads the `macos-app` asset of the matching release (`releases/download/v<version>`, or `MBX_UPDATE_URL`). It installs it only after the Ed25519-signed manifest verifies, the sha256 and size match, `codesign --verify --strict` passes and, over a stably signed app, the new `agentmbx-auth` has the same designated requirement. The new app is staged next to the old one and swapped in by rename; any failure (offline, no asset, bad checksum or signature) prints an `app: warning:` line and leaves the installed app unchanged. A sandbox HOME is never touched. `agentmbx doctor` warns `app-version` when the installed app is older than the CLI, with the fix `agentmbx setup`.
+- **The daemon publishes its mailboxes to Cleo Nexus (T827).** Once `cleo login` has enrolled this host's Ed25519 key with Nexus, it runs `agentmbx nexus link --enrolment <id> --api-url <url>` (stored in `nexus.json`, mode 600: only the public enrolment id and the API origin). The daemon then posts each local mailbox whose lease is held (`online`, or `idle` when its session is silent) or was released within 24 h (`away`; older and never-held mailboxes are left out and age off Nexus by ttl) (name, harness, status, a note from role and description, `ttl_seconds` 180, and the CLEO `project_ids` of its projects, at most 32) to `POST /v1/host/presence`, host-signed per cleo-nexus `docs/ops/host-enrolments.md`: on a registration or lease change (debounced 2 s) and every 60 s, 50 per request. If the deployed schema refuses `project_ids`, the post is retried once without it and the field is left out for 6 h. Failures back off (30 s doubling to 30 min) and never touch mail. An unlinked host makes no network call. `agentmbx nexus status [--json]` shows the link, the host name and public keys CLEO enrols, and the last post; `agentmbx nexus unlink` stops it. `agentmbx doctor` adds `nexus-presence`: unlinked (info, with the cleo command), the last post and its result, and a warn after three failures in a row. The core library exports `nexusLink`, `nexusUnlink` and `nexusStatus`.
+
+## 0.5.70 (2026-12-16)
+
+- **Keychain owners can sign lead modes and lead grants (T826).** `agentmbx lead mode set <mode>` and lead grants failed on a macOS Keychain owner with "refused: unknown record type lead-mode": the Touch ID helper (`agentmbx-auth`) had no prompt for `lead-mode` or `lead-grants` records. It now shows each exactly: the global mode, a project mode or a project returning to the global mode, with the succession order and escalation list when signed; a YOLO lead mode opens with a warning line. Lead grants name the classes (only read, edit and outward-reversible), the members or ANY member, the lead record id and the expiry. Both are strictly validated (anything malformed or with ambiguous text is refused) and neither signs under an owner session: they always prompt. Tests now feed `makeLeadMode` and `makeLeadGrants` output to the real helper.
 - **Native Codex hook enrollment supports Codex 0.178.0 (T821).** `agentmbx codex-hooks inspect` and `enroll` accept Codex 0.172.0 and 0.178.0, reviewed against the openai/codex source: both use the same `<hooks.json path>:<event>:<group>:<handler>` key and the same `sha256:` declaration hash, and 0.178.0's new `onFailure`/`includeWorkspaceRoots` hook fields are left out of the hash at their defaults, so hooks already trusted under 0.172.0 stay trusted. The manifest records the Codex version it was reviewed on, so a review from one version cannot enroll on another. Any other version is still refused, and `agentmbx doctor` now reports it (`codex-hooks-version`) with the fix: approve the hooks in Codex's own review prompt or upgrade agentmbx.
 
 ## 0.5.69 (2026-12-16)
@@ -19,7 +448,7 @@
   - **One catalog.** `agentmbx lead control [list] --project <dir>` shows the same controls in strict, balanced and yolo: inbox acceptance (T595 close/reopen), response availability, auto-response, forward target and pile-up alerts. The mode changes only who approves (owner signature or the current lead) and how the owner hears of it; protected powers stay refused in yolo. `lead control <name> <value> --project <dir> --apply` applies a guarded plan, audited as `lead.control` with the actual actor.
   - **Auto-response.** Off by default. When on and the project is not answering, one fixed metadata-only `status` per sender and episode: no LLM, no body or subject echo, never to a notice, bounce or another auto-response.
   - **Receipt push.** `agentmbx receipts subscribe` opts in to one coalesced `status` per change set over the existing receipts, within the T596 budget, deduplicated per recipient, with the sub-agent label and the actual office reader. Metadata reads are `inspected` and administrative returns `returned`, never a read or an agent ACK.
-  - **New-lead context.** `agentmbx lead context --project <dir>` (pointer in `mbx_whoami` as `lead_context`) rebuilds in the ADR-100 2.7 order from a bounded `cleo resume` (or the command when cleo is missing or slow) and metadata-only mailbox history with replay cursors. Read-only: no ACK, nothing stored. Details: docs/POLICY.md.
+  - **New-lead context.** `agentmbx lead context --project <dir>` (pointer in `mbx_whoami` as `lead_context`) rebuilds in the ADR-100 2.7 order from bounded CLEO context and mailbox metadata with replay cursors. See T854 above for the corrected passive read and docs/POLICY.md for details.
 
 - **No-lead, stale-lead and backlog escalation with a visible project-lead signal (T596, T588 S6; D039, D040).**
   - **Queued, not read.** Mail to a project office (or `lead`) whose lead is offline, unknown or missing is stored and the sender is told at once: "queued durably: the lead X is offline since <time>", never that it was read or done. Only closed or retired destinations refuse.

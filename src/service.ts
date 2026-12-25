@@ -4,11 +4,13 @@ import { createRequire } from "node:module";
 // plist names the app in AssociatedBundleIdentifiers, so Login Items / the "Background Items Added" alert can show
 // AgentMBX instead of "node". Without the app bundle the plist falls back to running Node directly.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { activeLauncher, stableNodePath } from "./launcher.ts";
+import { compareSemver, downloadAsset, fetchManifest, updateBase } from "./update.ts";
+import { version } from "./version.ts";
 
 export const APP_BUNDLE_ID = "com.agentmbx.app";
 export const APP_NAME = "AgentMBX.app";
@@ -54,11 +56,78 @@ export function installAppBundle(opts: { home?: string; pkgRoot?: string; env?: 
     mkdirSync(dirname(dst), { recursive: true });
     rmSync(dst, { recursive: true, force: true });
     (opts.copy ?? ((s, d) => execFileSync("/usr/bin/ditto", [s, d])))(src, dst);
-    try {
-      execFileSync("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", dst], { stdio: "ignore" });
-    } catch { /* registration also happens lazily */ }
+    try { execFileSync(LSREGISTER, ["-f", dst], { stdio: "ignore" }); } catch { /* registration also happens lazily */ }
   }
   return isApp(dst) ? dst : null;
+}
+
+const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+export const RELEASE_DOWNLOAD = "https://github.com/kryptobaseddev/agentmbx/releases/download";
+
+/** CFBundleShortVersionString of an app bundle, or null when it is missing or unreadable. */
+export function appVersion(app: string): string | null {
+  try { return /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync(join(app, "Contents/Info.plist"), "utf8"))?.[1].trim() ?? null; }
+  catch { return null; }
+}
+
+/** Doctor (T832): a warning when the installed app (and its Touch ID helper) is older than this CLI, else null. */
+export function appVersionWarning(home = homedir(), cur = version()): string | null {
+  const have = appVersion(installedAppPath(home));
+  try { return have && compareSemver(have, cur) < 0 ? `AgentMBX.app ${have} is older than the CLI ${cur} (its Touch ID helper may refuse new owner records)` : null; }
+  catch { return null; }
+}
+
+export type Run = (file: string, args: string[]) => string;
+const run: Run = (file, args) => execFileSync(file, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+/**
+ * T832: npm updates the CLI but not ~/Applications/AgentMBX.app. When the installed app is missing or older than
+ * this CLI, install the signed release's macos-app asset: the manifest signature, sha256 and size must verify,
+ * `codesign --verify --strict` must pass, and a stably signed installed app is only replaced by one with the same
+ * agentmbx-auth designated requirement (the Keychain trusts the owner-key helper by it). Never throws: any failure
+ * leaves the installed app untouched and comes back as ok=false.
+ */
+export async function refreshAppBundle(opts: { home?: string; current?: string; base?: string; publicKey?: string; exec?: Run } = {}): Promise<{ ok: boolean; line: string }> {
+  const dst = installedAppPath(opts.home), cur = opts.current ?? version(), exec = opts.exec ?? run;
+  const have = appVersion(dst);
+  try { if (have && isApp(dst) && compareSemver(have, cur) >= 0) return { ok: true, line: `app: ${dst} ${have} is current` }; }
+  catch { /* unparseable version: refresh */ }
+  const base = opts.base ?? (process.env.MBX_UPDATE_URL ? updateBase() : `${RELEASE_DOWNLOAD}/v${cur}`);
+  const dr = (app: string) => { try { return /designated => (.+)/.exec(exec("/usr/bin/codesign", ["-d", "-r-", join(app, "Contents/MacOS/agentmbx-auth")]))?.[1].trim() ?? null; } catch { return null; } };
+  let tmp: string | null = null;
+  try {
+    const manifest = await fetchManifest({ base, publicKey: opts.publicKey });
+    if (compareSemver(manifest.version, cur) !== 0) throw new Error(`the release manifest is for ${manifest.version}, not ${cur}`);
+    const asset = manifest.assets["macos-app"];
+    if (!asset) throw new Error(`release ${cur} has no macos-app asset`);
+    tmp = mkdtempSync(join(tmpdir(), "agentmbx-app-"));
+    const zip = await downloadAsset(asset, tmp, base);
+    exec("/usr/bin/ditto", ["-x", "-k", zip, join(tmp, "x")]);
+    const app = join(tmp, "x", APP_NAME);
+    if (!isApp(app)) throw new Error(`${asset.file} does not contain ${APP_NAME}`);
+    try { exec("/usr/bin/codesign", ["--verify", "--strict", app]); }
+    catch (e) { throw new Error(`codesign --verify --strict failed for the downloaded app (${String((e as { stderr?: string }).stderr || (e as Error).message).trim().split("\n")[0]})`); }
+    const oldReq = isApp(dst) ? dr(dst) : null;
+    if (oldReq && /certificate/.test(oldReq) && dr(app) !== oldReq)
+      throw new Error(`the downloaded agentmbx-auth is signed differently (${dr(app) ?? "unsigned"}) from the installed one (${oldReq}); keeping the installed app so the Keychain keeps trusting it`);
+    // stage next to the target, then two renames: a failure at any point leaves the installed app in place
+    const staged = `${dst}.new-${process.pid}`, old = `${dst}.old-${process.pid}`;
+    mkdirSync(dirname(dst), { recursive: true });
+    rmSync(staged, { recursive: true, force: true });
+    exec("/usr/bin/ditto", [app, staged]);
+    if (existsSync(dst)) renameSync(dst, old);
+    try { renameSync(staged, dst); } catch (e) { if (existsSync(old)) renameSync(old, dst); rmSync(staged, { recursive: true, force: true }); throw e; }
+    rmSync(old, { recursive: true, force: true });
+    try { exec(LSREGISTER, ["-f", dst]); } catch { /* registration also happens lazily */ }
+    return { ok: true, line: `app: installed ${APP_NAME} ${cur} from the signed release${have ? ` (was ${have})` : ""}` };
+  } catch (e) {
+    return { ok: false, line: `app: warning: could not refresh ${dst}${have ? ` (${have})` : ""} to ${cur}: ${(e as Error).message}; the installed app is unchanged` };
+  } finally { if (tmp) rmSync(tmp, { recursive: true, force: true }); }
+}
+
+/** The account's real home from the user database (null when unknown). */
+export function accountHome(): string | null {
+  try { return execFileSync("/usr/bin/id", ["-P"], { encoding: "utf8" }).split(":")[8] || null; } catch { return null; }
 }
 
 const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -93,7 +162,7 @@ export function servicePathEnv(home = homedir()): string {
 
 export function installService(mbxHome: string): void {
   // a HOME that isn't the account's real home (tests, sandboxes) must never replace the real background job
-  const realHome = (() => { try { return execFileSync("/usr/bin/id", ["-P"], { encoding: "utf8" }).split(":")[8] || null; } catch { return null; } })();
+  const realHome = accountHome();
   if (process.platform === "darwin" && realHome && resolve(homedir()) !== resolve(realHome) && !process.env.MBX_SERVICE_LABEL)
     throw new Error(`HOME (${homedir()}) is not this account's home (${realHome}); set MBX_SERVICE_LABEL to install a separate test job`);
   // standalone (SEA) binary: the service runs the binary itself; npm/dev: a stable node + the script

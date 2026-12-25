@@ -8,6 +8,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { generateKeyPair } from "../src/crypto.ts";
 import { connectorKey } from "../src/diagnostics.ts";
+import { agentsLines } from "../src/cli-ops.ts";
+import { flagUntakenWakes, UNTAKEN_AFTER_MS } from "../src/wake.ts";
+import type { AgentsV1 } from "../src/status-schema.ts";
+import { rosterText } from "../src/roster.ts";
 import { MbxNode } from "../src/node.ts";
 import type { OwnDelivery } from "../src/receipts.ts";
 
@@ -33,6 +37,95 @@ async function world(t: { after: (fn: () => Promise<void>) => void }) {
 }
 
 const parsed = (r: { content: { text: string }[] }) => JSON.parse(r.content[0].text) as OwnDelivery & { guidance: string[] };
+
+test("T1004: a live holder with untaken work is visible to Cleo and both MCP roster views", async (t) => {
+  const { n, session } = await world(t);
+  const boss = await session("boss");
+  await session("worker");
+  const work = () => n.send({ from: "boss", to: ["worker"], kind: "request", subject: "private", body: SECRET }).envelope.id;
+  const first = work();
+  work();
+  n.store.db.prepare("UPDATE deliveries SET state='notified', updated_at=? WHERE agent='worker'")
+    .run(new Date(Date.now() - UNTAKEN_AFTER_MS - 60000).toISOString());
+  assert.deepEqual(flagUntakenWakes(n), [{ agent: "worker", count: 2 }]);
+  n.store.db.prepare("INSERT INTO agents(name,host) VALUES ('worker','beta')").run();
+  const check = async (count: number) => {
+    const lines = agentsLines(n);
+    const cli = lines.find(l => l.startsWith("worker@alpha\t"))!.split("\t");
+    assert.equal(cli[1], "live");
+    assert.doesNotMatch(lines.find(l => l.startsWith("worker@beta\t"))!, /untaken/);
+    const mcp = await boss("mbx_agents", { project: "*", all: true });
+    const roster = mcp.structuredContent as unknown as AgentsV1;
+    const holder = roster.agents.find(r => r.address === "worker@alpha")!;
+    assert.equal(holder.state, "live");
+    if (count) {
+      const long = { ...holder, reason: "session-id-".repeat(40) + holder.reason };
+      const short = rosterText({ ...roster, agents: [long] });
+      assert.ok(short.includes(`${count} woken work message(s) untaken`));
+      assert.ok(!short.includes("session-id-"));
+    }
+    for (const reason of [holder.reason, cli.slice(6).join("\t"), mcp.content[0].text]) {
+      const n = Number(/(\d+) woken work message\(s\) untaken/.exec(reason)?.[1] ?? 0);
+      assert.equal(n, count, reason);
+      assert.ok(!reason.includes(SECRET));
+    }
+  };
+  await check(2);
+  n.markRead([{ id: first }], "worker");
+  await check(1);
+  const { batch } = n.store.archive("worker", new Date(Date.now() + 1).toISOString());
+  await check(0);
+  assert.ok(parsed(await boss("mbx_delivery")).items.every(row => !row.wake));
+  n.store.unarchive("worker", batch);
+  await check(1);
+  assert.equal(parsed(await boss("mbx_delivery")).items.filter(row => row.wake === "untaken").length, 1);
+});
+
+test("T1004: own delivery reports an untaken wake without exposing arbitrary delivery notes", async (t) => {
+  const { n, session } = await world(t);
+  const boss = await session("boss");
+  n.registerAgent("reader");
+  const send = (note: string) => {
+    const id = n.send({ from: "boss", to: ["reader"], kind: "request", subject: "private", body: SECRET }).envelope.id;
+    n.store.db.prepare("UPDATE deliveries SET state='notified', note=? WHERE msg_id=?").run(note, id);
+    return id;
+  };
+  const id = send("untaken");
+  send(SECRET);
+  const result = await boss("mbx_delivery");
+  assert.ok(!JSON.stringify(result).includes(SECRET));
+  const expected = { state: "notified", peer: "reader@alpha", failure: null };
+  assert.deepEqual(parsed(result).items[0], { id, ...expected, wake: "untaken" });
+  assert.ok(!("wake" in parsed(result).items[1]));
+  n.markRead([{ id }], "reader");
+  assert.deepEqual(parsed(await boss("mbx_delivery")).items[0], { id, ...expected, state: "read" });
+});
+
+test("T940: delivery follows recent sends without losing recipients or access to earlier history", async (t) => {
+  const { n, session } = await world(t);
+  const boss = await session("boss");
+  n.registerAgent("reader");
+  n.registerAgent("reviewer");
+  const send = (to: string[]) => n.send({ from: "boss", to, subject: "check", body: "private" }).envelope.id;
+  const ids = Array.from({ length: 100 }, () => send(["reader"]));
+  const full = parsed(await boss("mbx_delivery"));
+  assert.equal(full.truncated, false);
+  assert.deepEqual(full.items.map(i => i.id), ids);
+
+  const last = send(["reader", "reviewer"]);
+  n.send({ from: "reader", to: ["boss"], subject: "reply", body: "private" });
+  const recent = parsed(await boss("mbx_delivery"));
+  assert.equal(recent.truncated, true);
+  assert.deepEqual(recent.items.map(i => i.id), [...ids.slice(1), last, last]);
+  const one = parsed(await boss("mbx_delivery", { limit: 1 }));
+  assert.equal(one.truncated, true);
+  assert.deepEqual(one.items.map(i => i.id), [last, last]);
+  assert.deepEqual(one.items.map(i => i.peer).sort(), ["reader@alpha", "reviewer@alpha"]);
+  for (const limit of [0, 1.5, 101]) assert.equal((await boss("mbx_delivery", { limit })).isError, true);
+
+  const history = await boss("mbx_sent", { limit: 1 });
+  assert.ok(history.content[0].text.startsWith(ids[0]));
+});
 
 test("T163: own delivery, a class instead of the raw error, and reconnect guidance that leaves the lease", async (t) => {
   const { n, session } = await world(t);

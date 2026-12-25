@@ -94,9 +94,9 @@ function boundaries(node, o) {
         else if (srcKeys.length > 1 && op !== "member-remove")
             blocked.push(`${source} is a member of ${srcKeys.length} projects; mixed-project inboxes stay with the owner`);
     }
-    if (op === "member-remove") {
+    if (op === "member-remove" || op === "close") { // T841: closing the current lead's inbox would refuse its own mail
         if (leadState(node, o.project, o.now, o.probe).head?.agent === source)
-            blocked.push(`${source} is the project's lead; replace the lead before removing it`);
+            blocked.push(`${source} is the project's lead; replace the lead before ${op === "close" ? "closing" : "removing"} it`);
     }
     if (MOVES.includes(op) || op === "close") {
         if (!gone)
@@ -271,7 +271,7 @@ export function applyCutover(node, plan, auth, o = {}) {
                 if (p.op === "transfer" || p.op === "forward-retire")
                     cur.moved = moveUnread(node, p.source, p.dest, { authority: by, project: p.key, lead, route: p.op === "forward-retire", extra: { cutover: p.id } }).ids;
                 else if (p.op === "close")
-                    node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? "owner" }));
+                    node.store.set(closedKey(p.source), JSON.stringify({ at: now.toISOString(), cutover: p.id, by: cur.authority.caller ?? by, caller: cur.authority.caller }));
                 else if (p.op === "reopen")
                     node.store.db.prepare("DELETE FROM kv WHERE k=?").run(closedKey(p.source));
                 else if (p.op === "member-add")

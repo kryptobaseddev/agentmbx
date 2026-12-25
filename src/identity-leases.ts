@@ -3,8 +3,18 @@
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.ts";
-import { _resetPsEvidenceCache, procSeams, psEvidenceTable, readLinuxProcess, recordedStartMatches, sleepSync } from "./proc.ts";
+import { noteLockedMiss, underWriteLock } from "./write-lock.ts";
+import { _resetPsEvidenceCache, currentProcView, onProcLoop, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.ts";
 import type { Store } from "./store.ts";
+
+/** T929: the process a mailbox operation acts for. The CLI acts for itself; the daemon's MBXRPC1 acts for its socket peer, whose
+ *  pid comes from peer credentials. pid is the requester whose ancestry and birth prove a lease (the CLI's process.pid); invoker is
+ *  the process that asked (the CLI's process.ppid); env is the requester's environment (the daemon cannot read a peer's: empty). */
+export interface Caller { pid: number; invoker: number; env: NodeJS.ProcessEnv }
+const callerContext = new AsyncLocalStorage<Caller>();
+export const currentCaller = (): Caller => callerContext.getStore() ?? { pid: process.pid, invoker: process.ppid, env: process.env };
+/** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
+export const withCaller = <T>(caller: Caller, fn: () => T): T => callerContext.run(caller, fn);
 
 // Only a synchronous, open write operation may attest which sender it currently holds.
 const heldOperation = new AsyncLocalStorage<{ store: Store; name: string; token: string; active: boolean; readOnly: boolean }>();
@@ -51,7 +61,7 @@ const error = (code: string, message: string) => Object.assign(new Error(message
 export function retryUnknown<T>(store: Store, attempt: () => T, unknown: (answer: T) => boolean): T {
   for (let i = 0; ; i++) {
     const answer = attempt();
-    if (!unknown(answer) || i >= UNKNOWN_RETRY_DELAYS_MS.length || store.db.isTransaction) return answer;
+    if (!unknown(answer) || i >= UNKNOWN_RETRY_DELAYS_MS.length || store.db.isTransaction || onProcLoop()) return answer;
     sleepSync(UNKNOWN_RETRY_DELAYS_MS[i]);
   }
 }
@@ -80,6 +90,16 @@ const evidenceCache = new Map<number, { value: ProcessEvidence; at: number }>();
  */
 const settled = (value: ProcessEvidence) => value.alive === false || (value.alive === true && !!value.start);
 
+/** T954: a cold lookup of at most this many pids reads each with its own `ps -p` instead of the full table. */
+const TARGETED_EVIDENCE_MAX = 2;
+/** One inspection's ps reads (targeted, the table fallback, a table re-read) share this budget, as the one table read did. */
+const PS_INSPECT_BUDGET_MS = 1_000;
+/**
+ * T954: targeted rows of pids whose liveness probe is unknown (EPERM: a process we may not signal). Their answer is never
+ * settled, so the evidence cache does not keep it; the row answers their start for the cache window, as a fresh table did.
+ */
+const unsignalledRows = new Map<number, { at: number; start: string }>();
+
 let selfEvidenceCache: ProcessEvidence | null = null;
 /** Own pid is alive by definition; its birth time is computed once per process, never per call. */
 function inspectSelf(): ProcessEvidence {
@@ -97,15 +117,19 @@ let parentEvidenceCache: { pid: number; value: ProcessEvidence } | null = null;
  * Evidence for every requested pid from one inventory read: /proc on Linux, otherwise one full `ps -A` table filtered here
  * (T332; never `ps -p <list>`, which takes 0.3-0.7 s on macOS). Liveness is probed now; start times come from the table.
  * `at` is when that inventory was read: a table shared from earlier in the pass is as old as its read, not as this call.
+ * T954: with no fresh table, one or two pids are read with one `ps -p <pid>` each (about 2.5 ms, against about 30 ms for the
+ * table); a pid that read answers unknown falls back to the table. A fresh table still answers without a spawn. Every read of
+ * one inspection shares PS_INSPECT_BUDGET_MS: once it is spent, the pids left are probed only (start unknown), never read.
+ * `at` is the oldest read any answer came from.
  */
-function psInspectBatch(pids: number[]): { at: number; found: Map<number, ProcessEvidence> } {
+function psInspectBatch(requestedPids: number[]): { at: number; found: Map<number, ProcessEvidence> } {
   const found = new Map<number, ProcessEvidence>(), requested = performance.now();
   const probe = (pid: number): boolean | null => {
     try { process.kill(pid, 0); return true; }
     catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH" ? false : null; }
   };
   if (procSeams.platform === "linux") {
-    for (const pid of pids) {
+    for (const pid of requestedPids) {
       const alive = probe(pid);
       if (alive === false) { found.set(pid, { alive: false, start: null }); continue; }
       const p = readLinuxProcess(pid);
@@ -113,30 +137,68 @@ function psInspectBatch(pids: number[]): { at: number; found: Map<number, Proces
     }
     return { at: requested, found };
   }
-  let read = psEvidenceTable();
+  // Whole ms: execFile rejects a fractional timeout.
+  const deadline = requested + PS_INSPECT_BUDGET_MS, left = () => Math.floor(deadline - performance.now());
+  let pids = requestedPids, at = requested;
+  if (pids.length <= TARGETED_EVIDENCE_MAX && !warmPsEvidenceTable()) {
+    pids = [];
+    for (const pid of requestedPids) {
+      const kept = unsignalledRows.get(pid);
+      if (kept && performance.now() - kept.at <= EVIDENCE_CACHE_MS) {
+        found.set(pid, { alive: probe(pid), start: kept.start });
+        at = Math.min(at, kept.at);
+        continue;
+      }
+      const readAt = performance.now(), ms = left();
+      const r = ms >= 1 ? readProcsFresh([pid], ms).get(pid) ?? null : null;
+      if (r === null) { pids.push(pid); continue; } // unknown read: the table answers below, within the budget
+      if (r === "gone") { found.set(pid, { alive: false, start: null }); continue; }
+      const alive = probe(pid);
+      found.set(pid, { alive, start: r.start });
+      if (alive === null) unsignalledRows.set(pid, { at: readAt, start: r.start });
+    }
+    if (!pids.length) return { at, found };
+  }
+  let read = left() >= 1 ? psEvidenceTable(undefined, left()) : null;
   // A table shared from earlier in this pass predates a process that is alive but absent from it: read once more.
-  if (read && read.at < requested && pids.some(pid => !read!.table.has(pid) && probe(pid) !== false)) read = psEvidenceTable(0) ?? read;
+  if (read && read.at < requested && left() >= 1 && pids.some(pid => !read!.table.has(pid) && probe(pid) !== false)) read = psEvidenceTable(0, left()) ?? read;
   for (const pid of pids) {
     const row = read?.table.get(pid);
-    // No table (ps failed or timed out): probed liveness only, start stays unknown.
+    // No table (ps failed, timed out or the budget is spent): probed liveness only, start stays unknown.
     found.set(pid, row?.zombie ? { alive: false, start: null } : { alive: probe(pid), start: row?.start ?? null });
   }
-  return { at: read?.at ?? requested, found };
+  return { at: Math.min(read?.at ?? at, at), found };
 }
 
-/** Batched, cached process evidence for other pids: one inventory read per cache-miss set, never one per pid. */
+/** T997: true when `pid`'s lease evidence answers from a cache now, with no read (this process, its parent, or a fresh entry). */
+export function evidenceSettled(pid: number): boolean {
+  if (pid === process.pid) return !!selfEvidenceCache;
+  if (pid === process.ppid && parentEvidenceCache?.pid === pid) return true;
+  const cached = evidenceCache.get(pid);
+  return !!cached && performance.now() - cached.at <= EVIDENCE_CACHE_MS - 500; // the handler must still find it fresh
+}
+
+/** Batched, cached process evidence for other pids: one inventory read per cache-miss set (T954: or one `ps -p` per pid for one or two). */
 export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEvidence> {
+  // T935: inside an MBXRPC1 request, the request's own fresh read answers, never this process's shared cache.
+  const view = currentProcView();
+  if (view) return new Map([...view.lookupMany(pids)].map(([pid, p]) => [pid, p === null ? UNKNOWN_PROCESS : p === "gone" ? { alive: false, start: null } : { alive: true, start: p.start }]));
   const now = performance.now();
   const out = new Map<number, ProcessEvidence>();
   const missing: number[] = [];
   for (const pid of new Set(pids.filter(p => Number.isSafeInteger(p) && p > 0))) {
-    if (pid === process.pid) { out.set(pid, inspectSelf()); continue; }
+    if (pid === process.pid && (selfEvidenceCache || !underWriteLock())) { out.set(pid, inspectSelf()); continue; }
     if (pid === process.ppid && parentEvidenceCache?.pid === pid) { out.set(pid, parentEvidenceCache.value); continue; }
     const cached = evidenceCache.get(pid);
     if (cached && now - cached.at <= EVIDENCE_CACHE_MS) out.set(pid, cached.value);
     else missing.push(pid);
   }
-  if (missing.length) {
+  // T968: under the store write lock only the caches answer; a miss is unknown, never a read (unknown still refuses).
+  if (missing.length && underWriteLock()) {
+    noteLockedMiss("a lease evidence read");
+    for (const pid of missing) out.set(pid, UNKNOWN_PROCESS);
+  }
+  else if (missing.length) {
     // Stamp answers with the inventory's read time (T340): a table shared for up to a second must not restart the
     // per-pid cache window, or one read could answer for nearly two seconds.
     const { at, found } = psInspectBatch(missing);
@@ -148,10 +210,11 @@ export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEviden
     }
   }
   for (const [pid, cached] of evidenceCache) if (now - cached.at > EVIDENCE_CACHE_STALE_MS) evidenceCache.delete(pid);
+  for (const [pid, kept] of unsignalledRows) if (now - kept.at > EVIDENCE_CACHE_STALE_MS) unsignalledRows.delete(pid);
   return out;
 }
 
-export const _resetEvidenceCacheForTests = () => { evidenceCache.clear(); selfEvidenceCache = null; parentEvidenceCache = null; _resetPsEvidenceCache(); };
+export const _resetEvidenceCacheForTests = () => { evidenceCache.clear(); unsignalledRows.clear(); selfEvidenceCache = null; parentEvidenceCache = null; _resetPsEvidenceCache(); };
 
 // ---- T507: sweep rows of processes that died before running their cleanup ---------------------
 
@@ -344,6 +407,11 @@ export class IdentityLeases {
         claimed_at=excluded.claimed_at,heartbeat_at=excluded.heartbeat_at,idle_ttl=excluded.idle_ttl,released_at=NULL,release_reason=NULL`)
         .run(name, token, holder.pid, holder.start, holder.keyFp, holder.cli, holder.sessionId, now, now, this.ttl);
       this.store.audit("identity.claim", { name, holder, previousHolder: prior ? this.holder(prior) : null, at: now });
+      // T842: a persona the daemon closed for idleness (T841, recorded by "mode" with no caller; a lead persona that
+      // happens to be named "mode" records itself as the caller) is back in use: a new
+      // claim reopens it. A close a lead or the owner made stays closed.
+      if (this.store.db.prepare("DELETE FROM kv WHERE k=? AND json_valid(v) AND json_extract(v,'$.by')='mode' AND json_type(v,'$.caller') IS NOT 'text'").run(`inbox-closed:${name}`).changes)
+        this.store.audit("persona.reopened", { name, by: "claim" });
       const claimed = this.row(name)!;
       this.#prepared.getStore()?.observations.set(name, { row: claimed, process: p, at });
       return claimed;
@@ -366,8 +434,8 @@ export class IdentityLeases {
         if (!result.row) throw error("IDENTITY_LEASE_LOST", `identity ${name} lease is no longer usable; explicitly reclaim it`);
         return result.row;
       }
-      // Never inspect or sleep while an outer transaction holds the write lock: fail fast there, as before.
-      if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction) throw error("IDENTITY_STATUS_UNKNOWN", `identity ${name} process status is unknown; retry this lease token after inspection recovers`);
+      // Never inspect or sleep while an outer transaction holds the write lock, nor on the MCP loop (T997): fail fast there.
+      if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction || onProcLoop()) throw error("IDENTITY_STATUS_UNKNOWN", `identity ${name} process status is unknown; retry this lease token after inspection recovers`);
       sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt]);
     }
   }
@@ -420,7 +488,7 @@ export class IdentityLeases {
         return this.withObservedOnce(name, token, attempt === 0 ? observed : this.freshObservation(name), operation, readOnly);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "IDENTITY_STATUS_UNKNOWN") throw e;
-        if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction) throw e; // no sleeping under an outer write lock
+        if (attempt >= UNKNOWN_RETRY_DELAYS_MS.length || this.store.db.isTransaction || onProcLoop()) throw e; // no sleeping under an outer write lock, nor on the MCP loop (T997: a retry there reads nothing new)
         sleepSync(UNKNOWN_RETRY_DELAYS_MS[attempt]);
       }
     }
