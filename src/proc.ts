@@ -48,7 +48,7 @@ export const procSeams: { platform: NodeJS.Platform; ps: (args: string[], option
  * a cache still fresh) and a miss is unknown, never a synchronous read. Linux reads /proc files, no spawn, so it is exempt.
  * `guard` (MBX_TEST_PROC_LOOP=1, or set in a test) records each miss in `violations`; `fresh` (tests) makes every prefetch read.
  */
-export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
+export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
 /** True while an MCP tool handler runs on the event loop (see loopSeams). */
 export const onProcLoop = (): boolean => loopSeams.depth > 0 && procSeams.platform !== "linux";
 /** Called where a read on the loop answers unknown because the call's prefetch left nothing fresh. */
@@ -149,9 +149,9 @@ export function procTable(maxAgeMs = 2_000): Map<number, Proc> {
   const table = onProcLoop() ? loopProcTable(maxAgeMs) : readProcTable(maxAgeMs);
   return snapshot ? snapshot.table = table : table;
 }
-/** T997: on the MCP loop, the table this call's prefetch read, or one still fresh; else empty (unknown). Never reads. */
+/** T997: on the MCP loop, the table this call's prefetch read or judged fresh (T1037), or one still fresh; else empty (unknown). Never reads. */
 function loopProcTable(maxAgeMs: number): Map<number, Proc> {
-  if (cache && (cache.at >= loopSeams.sinceWall || Date.now() - cache.at < maxAgeMs)) return cache.table;
+  if (cache && (cache.at >= loopSeams.sinceTable || Date.now() - cache.at < maxAgeMs)) return cache.table;
   noteLoopMiss("a process table read");
   return new Map();
 }
@@ -268,22 +268,25 @@ let tableRead: Promise<void> | null = null, evidenceRead: Promise<number | null>
  * is too when it misses a live pid, as psEvidenceTable(0) would for a process born since. Concurrent calls share one read. Returns
  * the call's start, from which reads answer on the loop; T1030: its `mono` is no later than the start of the evidence read the call
  * awaited (its own or a shared one) or of the table it judged fresh, so that table answers on the loop however slow the read was.
+ * T1037: likewise its `table` is no later than the process table it judged fresh, so a session's birth answers from that table
+ * when the call waits past the table's 2 s window (a slow evidence read under load); `wall` stays the call's start (loopArgv0).
  * A process born since is absent from it and so stays unknown (probed alive, no start), never dead. Never rejects: a failed or timed-out read is unknown. `argv` (a takeover's
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
 export async function prefetchProcEvidence(pids: () => number[] = () => [], settled: (pid: number) => boolean = () => false,
-  opts: { argv?: boolean } = {}): Promise<{ wall: number; mono: number }> {
-  const fresh = loopSeams.fresh, since = { wall: Date.now(), mono: performance.now() };
+  opts: { argv?: boolean } = {}): Promise<{ wall: number; mono: number; table: number }> {
+  const fresh = loopSeams.fresh, wall = Date.now(), since = { wall, mono: performance.now(), table: wall };
   if (procSeams.platform === "linux") return since;
   const live = validPids([process.pid, process.ppid, ...pids()]).filter((pid) => !probeGone(pid));
   const reads: Promise<unknown>[] = [];
-  if (fresh || ((opts.argv || live.some((pid) => residentStartOf(pid) === null)) && (!cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS))) {
+  const needsTable = opts.argv || live.some((pid) => residentStartOf(pid) === null);
+  if (fresh || (needsTable && (!cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS))) {
     reads.push(tableRead ??= (async () => {
       processEvidenceSpawns.count += 1;
       const out = await procSeams.psAsync(PROC_TABLE_ARGS, { env: { ...process.env, LC_ALL: "C" }, timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
       keepProcTable(Date.now(), parseProcTable(out));
     })().finally(() => { tableRead = null; }));
-  }
+  } else if (needsTable && cache) since.table = Math.min(wall, cache.at); // judged fresh: it answers even if the handler runs past its window
   const open = live.filter((pid) => !settled(pid)), kept = psEvidence, table = kept?.table;
   let evidenceAt: Promise<number | null> | number | null = null;
   if (fresh || (open.length && (!table || performance.now() - kept!.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
@@ -318,9 +321,9 @@ let argv0: { at: number; map: Map<number, string> } | null = null;
  *  read none or the read failed, which callers treat as unknown. */
 export const loopArgv0 = (): Map<number, string> | null => argv0 && argv0.at >= loopSeams.sinceWall ? argv0.map : null;
 /** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
-export function onEventLoop<T>(since: { wall: number; mono: number }, fn: () => T): T {
-  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono };
-  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono });
+export function onEventLoop<T>(since: { wall: number; mono: number; table?: number }, fn: () => T): T {
+  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable };
+  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall });
   try { return fn(); } finally { Object.assign(loopSeams, prior); }
 }
 

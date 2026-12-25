@@ -134,14 +134,31 @@ async function resumed(t: TestContext, cli = "claude") {
   assert.equal(held.release(), true);
   old.kill("SIGKILL");
   await once(old, "exit");
-  const run = (event: string) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "hook", event, "--cli", cli], {
-    input: JSON.stringify({ session_id: sid, cwd: process.cwd(), prompt: "continue" }), encoding: "utf8", timeout: 10_000,
-    env: { ...process.env, MBX_HOME: home, AGENTMBX_DEV: "1", MBX_AGENT: "unrelated" },
+  const run = (event: string, source?: string, dev = true) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "hook", event, "--cli", cli], {
+    input: JSON.stringify({ session_id: sid, cwd: process.cwd(), source, prompt: "continue" }), encoding: "utf8", timeout: 10_000,
+    env: { ...process.env, MBX_HOME: home, AGENTMBX_DEV: dev ? "1" : "", MBX_AGENT: "unrelated" },
   });
   return { home, node, sid, run, descriptor, note: () => hookResumingNote(node, cli, sid, process.pid) };
 }
 const contextOf = (cli: string, stdout: string) =>
   cli === "hermes" ? JSON.parse(stdout).context as string : JSON.parse(stdout).hookSpecificOutput.additionalContext as string;
+
+for (const cli of ["claude", "codex"]) test(`T1035 ${cli}: an unresolved resume checks the mailbox before offering a new identity`, async t => {
+  const f = await resumed(t, cli);
+  f.node.store.db.prepare("DELETE FROM kv WHERE k=?").run(`name:${cli}:${f.sid}`);
+  const leases = () => f.node.store.db.prepare("SELECT * FROM identity_leases").all();
+  const before = leases();
+  for (const dev of [true, false]) {
+    const result = f.run("session-start", "resume", dev);
+    assert.equal(result.status, 0, result.stderr);
+    const context = contextOf(cli, result.stdout);
+    assert.match(context, /mbx_whoami.*mbx_catchup/);
+    assert.doesNotMatch(context, /no mailbox identity yet|mbx_identity|builder@|You are|register a new/i);
+  }
+  assert.deepEqual(leases(), before);
+  assert.equal(f.node.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'resume-entry:%'").get()!.n, 0);
+  assert.match(contextOf(cli, f.run("session-start", "startup").stdout), /no mailbox identity yet/);
+});
 
 test("T573 a resumed Claude session's hook, run before its MCP reconnects, does not report the identity lost", async t => {
   const f = await resumed(t);
