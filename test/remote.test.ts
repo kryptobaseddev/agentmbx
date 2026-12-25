@@ -402,3 +402,49 @@ test("remote logout: removes the tokens and keeps the registered client", async 
     assert.equal(await remoteMain(["whoami"], h.deps), REMOTE_EXIT.AUTH);
   } finally { h.cleanup(); }
 });
+
+test("remote: a 404 for a dropped session re-initializes once and retries under the new session", async () => {
+  let sessions = 0;
+  let dropped = false;
+  const h = harness({ mcp: (call) => {
+    const msg = JSON.parse(call.body) as { id?: number; method: string };
+    if (msg.method === "initialize") {
+      sessions += 1;
+      return json({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: {} } }, 200, { "mcp-session-id": `sess-${sessions}` });
+    }
+    if (msg.id === undefined) return new Response(null, { status: 202 });
+    if (!dropped) { dropped = true; return json({ error: "session not found" }, 404); }
+    return json({ jsonrpc: "2.0", id: msg.id, result: { structuredContent: { acked: 1, ignored: [] }, content: [], isError: false } });
+  } });
+  try {
+    h.seed({});
+    assert.equal(await remoteMain(["ack", "m1"], h.deps), 0, h.err.join("\n"));
+    const mcp = h.calls.filter((c) => new URL(c.url).pathname === "/mcp").map((c) => ({ sid: c.headers["mcp-session-id"], m: JSON.parse(c.body).method }));
+    assert.deepEqual(mcp, [
+      { sid: undefined, m: "initialize" }, { sid: "sess-1", m: "notifications/initialized" }, { sid: "sess-1", m: "tools/call" },
+      { sid: undefined, m: "initialize" }, { sid: "sess-2", m: "notifications/initialized" }, { sid: "sess-2", m: "tools/call" },
+    ]);
+  } finally { h.cleanup(); }
+});
+
+test("remote tools and call: list the hub's tools and call any tool, answered over SSE", async () => {
+  const seen: Array<{ name: string; args: unknown }> = [];
+  const sse = (body: unknown) => new Response(`event: message\ndata: ${JSON.stringify(body)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  const h = harness({ mcp: (call) => {
+    const msg = JSON.parse(call.body) as { id?: number; method: string; params?: { name: string; arguments: unknown } };
+    if (msg.method === "initialize") return sse({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: {} } });
+    if (msg.id === undefined) return new Response(null, { status: 202 });
+    if (msg.method === "tools/list") return sse({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "agents_list", description: "Agents in the hub. More." }] } });
+    seen.push({ name: msg.params!.name, args: msg.params!.arguments });
+    return sse({ jsonrpc: "2.0", id: msg.id, result: { structuredContent: { mailboxes: [{ address: "lead@acme" }] }, content: [], isError: false } });
+  } });
+  try {
+    h.seed({});
+    assert.equal(await remoteMain(["tools"], h.deps), 0, h.err.join("\n"));
+    assert.match(h.out.join("\n"), /^agents_list {2}Agents in the hub\.$/m);
+    assert.equal(await remoteMain(["call", "agents_search", '{"query":"lead"}'], h.deps), 0, h.err.join("\n"));
+    assert.deepEqual(seen, [{ name: "agents_search", args: { query: "lead" } }]);
+    assert.match(h.out.join("\n"), /lead@acme/);
+    assert.equal(await remoteMain(["call", "agents_search", "[1]"], h.deps), REMOTE_EXIT.USAGE);
+  } finally { h.cleanup(); }
+});
