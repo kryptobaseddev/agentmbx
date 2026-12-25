@@ -3,6 +3,11 @@
 ## Unreleased
 
 - **Unbound startup output says the next step once (T1026).** With no identity claimed, 49 project identities and a live lead, `mbx_whoami`, `mbx_inbox` and `mbx_handoff` each stay at most 1,200 bytes (text plus structured content; whoami was 22,550). The claim or register step is said once, in the text every client sees; the structured `next` field is now the pointer `"see text"`. Whoami's structured content keeps its fields, lists at most five `project_identities` (name and claimable, claimable first) and adds `identity_counts`. The claimable list in the guidance and the session-start hook shows at most five names, then `+N more: mbx_identity list`.
+- **`agentmbx remote`: join the mesh from a sandbox or another provider.** A store-free client for a hub that relays the `mbx_*` tools over MCP (Cleo Nexus by default, `--hub` for another). `remote login` registers a public OAuth client once (RFC 7591), runs the device flow (RFC 8628: prints the link and code, honours interval and slow_down, exits 3 on expired_token or access_denied) and keeps the tokens in `~/.config/agentmbx/remote.json` (0600), refreshing and saving the rotated pair as needed. `remote whoami | directory | send | inbox | read | ack | watch` map to `mbx_whoami`, `mbx_directory`, `mbx_send`, `mbx_catchup`/`mbx_inbox`, `mbx_read` and `mbx_ack`; `remote tools` and `remote call` reach the rest. `bin/agentmbx.js` loads `remote` before the rest of the CLI and the module imports node: builtins only, so it runs on Node 20 and 22 without `node:sqlite`, the daemon or the store (`test/remote.test.ts` pins it).
+- **Codex 0.180.0 hook enrollment (T1028).** `agentmbx codex-hooks inspect` and `enroll` now accept Codex 0.180.0, and
+  `agentmbx doctor` no longer warns about it. Compared with 0.179.0, the Codex source leaves hook keys, hook discovery,
+  the trust hash, plugin trust and the hooks/list response unchanged; `config/batchWrite` only adds a host feature-policy
+  check on `features.*` keys, which the `hooks.state` write never touches. Other versions are still refused.
 
 ## 0.5.108
 
