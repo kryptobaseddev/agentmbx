@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **SessionStart never invites a claim for a session that already holds its identity (T1043).** Before the unbound guidance, the hook resolves the provider session's identity the way `mbx_whoami` resumes it: the `name:<cli>:<sid>` binding, its lease and the project's lead-seat epoch. A session whose seat is held prints that identity and epoch with "call mbx_whoami, then mbx_catchup". A lookup that throws or exceeds its bound prints "Identity unknown: call mbx_whoami first" instead. Only a confirmed absence keeps the unbound text. The lookup is read-only and spawns nothing.
+
 ## 0.5.112
 
 - **Linux daemon RPC callers proven without lsof (T1038).** On Linux an MBXRPC1 caller's pid now comes from the kernel: `SO_PEERCRED` names the connecting process, which must hold the socket's peer end now (the peer inode from `NETLINK_SOCK_DIAG`, found among its `/proc/<pid>/fd` links, at most 4096) and must have been born before that check. The birth check and the refusal of reused pids are unchanged. `lsof` is never run for it, so minimal images and CI guests without `lsof` no longer fail every first `identity.claim` with `E_RPC_PEER`. The reader is `/usr/bin/perl`, as on macOS. The end-to-end MBXRPC1 test now runs on Linux with `lsof` unavailable.

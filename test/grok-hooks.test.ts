@@ -206,7 +206,9 @@ test("T384 AC3: a grok post-tool hint rebinds a provisional grok MCP session", a
   node.keepName("grok", sid, "agentmbx-grok");
   const unbound = hook(home, "post-tool", sid);
   assert.equal(unbound.status, 0, unbound.stderr);
-  assert.match(unbound.stdout, /no mailbox identity yet/);
+  // T1043: a remembered binding with no lease is not a confirmed absence: point to mbx_whoami, never invite a claim.
+  assert.match(unbound.stdout, /Identity unknown: call mbx_whoami first/);
+  assert.doesNotMatch(unbound.stdout, /no mailbox identity yet/);
   const start = inspectLeaseProcess(process.pid).start;
   assert.ok(start, "the test process has birth-time evidence");
   assert.equal(sessionHint(node.store, "grok", process.pid, start), sid);

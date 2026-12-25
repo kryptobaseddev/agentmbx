@@ -81,7 +81,7 @@ import { publishIdentityControl, findIdentityControl, identityControlReceipt, re
 import { armNexusPresence, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.ts";
 import { armConversationLoopReports } from "./loop-detector.ts";
 import { mcpStarting } from "./mcp-startup.ts";
-import { hookDisconnectedNote, hookResumingNote } from "./hook-connection.ts";
+import { hookDisconnectedNote, hookResumingNote, hookSessionIdentity } from "./hook-connection.ts";
 import { projectLabel, projectMailboxBySlot, projectsLedBy } from "./project-mailbox.ts";
 import { isSlotName } from "./project-slot.ts";
 import { sendMessage } from "./core.ts";
@@ -2584,6 +2584,10 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     // T1035: a resume can beat both the MCP startup marker and identity lookup.
     // Only scan the directory for an actual invitation, never on a bound hook.
     const guidance = () => {
+      // T1043: only a confirmed absence invites a claim; a held or unreadable identity points to mbx_whoami instead.
+      const own = hookSessionIdentity(node, cli, sid, projectOf(cwd) ?? null);
+      if (own === "unknown") return "[mbx] Identity unknown: call mbx_whoami first. Don't claim or register until it confirms no identity.";
+      if (own !== "none") return `[mbx] This session holds ${own.name}@${node.host}${own.epoch === null ? "" : ` (lead seat epoch ${own.epoch})`}: call mbx_whoami, then mbx_catchup.`;
       if (event === "session-start" && input.source === "resume" && (cli === "claude" || cli === "codex"))
         return "[mbx] Resume identity unconfirmed. Call mbx_whoami first. If bound, call mbx_catchup. Only follow claim or registration guidance if mbx_whoami confirms no identity.";
       const released = cli === "grok" && grokReleasedInvite(node, sid);
