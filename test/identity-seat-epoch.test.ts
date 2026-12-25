@@ -45,7 +45,8 @@ function fixture(t: { after: (fn: () => Promise<void>) => void }, cli: "claude" 
 }
 type R = { isError?: boolean; structuredContent?: Record<string, unknown>; content: { text: string }[] };
 const out = (r: unknown) => (r as R).structuredContent ?? {};
-const errCode = (r: unknown) => (r as R).isError ? (JSON.parse((r as R).content[0]!.text) as { error: { code: string } }).error.code : null;
+// Tool errors are message text; a seat refusal leads with its code.
+const errCode = (r: unknown) => (r as R).isError ? /^([A-Z_]+):/.exec((r as R).content[0]!.text)?.[1] ?? (r as R).content[0]!.text : null;
 
 test("T1024 AC2/AC3 + T1025: a successor claim takes a proven-dead holder's office at epoch+1 under strict; stale epochs are refused", async t => {
   const f = fixture(t, "claude");

@@ -129,7 +129,7 @@ export type LeadAppointment = {
     mode: {
         id: string;
         gen: number;
-        mode: "balanced" | "yolo";
+        mode: LeadMode;
         scope: string;
     };
     control: "lead.fill-vacancy" | "lead.replace-stale";
@@ -202,6 +202,8 @@ export declare function leadLiveness(node: MbxNode, o: {
     key: string;
     now: number;
 } & LivenessProbe): LeadLiveness;
+/** T1024: the holder is proven dead: its process is gone (dead or reused pid) and its heartbeat is LEAD_STALE_MS old or more. */
+export declare const provenDead: (l: LeadLiveness | null) => boolean;
 /** ADR-100 2.5 lease states. */
 export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
 /** What a stale verdict rests on. lease-lost: positive evidence the lead is gone (heartbeat 600 s old, released with its session
@@ -260,7 +262,10 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
  * the seat must be at `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence
  * (lead.replace-stale; a head whose liveness is unknown or that failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
- * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
+ * record that allowed it; it never carries or imitates an owner signature. Unsigned or invalid modes refuse; strict refuses
+ * unless the stale holder is proven dead (T1024: dead or reused process and a heartbeat 600 s old), which any signed mode allows.
+ * claiming: the caller binds `agent`'s lease in its own enclosing transaction (mbx_identity claim with expected_epoch), so the
+ * candidate liveness check is that bind; a failed bind rolls this appointment back.
  */
 export declare function appointLead(node: MbxNode, o: {
     project: string;
@@ -268,6 +273,7 @@ export declare function appointLead(node: MbxNode, o: {
     expectedEpoch: number;
     ttlMs?: number;
     now?: Date;
+    claiming?: boolean;
 } & LivenessProbe): {
     appointment: LeadAppointment;
     entry: SeatEntry;

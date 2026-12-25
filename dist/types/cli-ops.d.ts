@@ -24,6 +24,7 @@ export declare function identityRequest(node: MbxNode, action: "claim" | "releas
     approve?: (target: ReturnType<typeof findIdentityControl>) => Promise<IdentityTakeoverApproval>;
     note?: (line: string) => void;
     role?: string;
+    expectedEpoch?: number;
 }): Promise<{
     json: Record<string, unknown>;
     exitCode: number;

@@ -55,7 +55,7 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
         await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
     const target = findIdentityControl(node.store, cli, session);
     const approval = o.approve ? await o.approve(target) : undefined;
-    const request = submitIdentityControl(node.store, target, action, name, approval, o.role);
+    const request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch);
     note(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}`);
     const deadline = Date.now() + waitMs;
     let receipt = request;

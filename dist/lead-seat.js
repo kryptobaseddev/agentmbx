@@ -170,7 +170,7 @@ export function seatOf(store, project, key) {
 const LeadAppointmentSchema = z.object({
     v: z.literal(2), type: z.literal("lead-appointment"), id: ULID, project: z.string().min(1).max(1024), key: z.string().min(1).max(1024),
     agent: AGENT, host: z.string().min(1).max(40), epoch: z.number().int().min(1), prev: z.number().int().min(0),
-    mode: z.object({ id: ULID, gen: z.number().int().min(1), mode: z.enum(["balanced", "yolo"]), scope: z.string().min(1).max(1024) }).strict(),
+    mode: z.object({ id: ULID, gen: z.number().int().min(1), mode: z.enum(LEAD_MODES), scope: z.string().min(1).max(1024) }).strict(),
     control: z.enum(["lead.fill-vacancy", "lead.replace-stale"]),
     iat: z.string().datetime(), exp: z.string().datetime(), attester_fp: z.string().min(4).max(64),
 }).strict();
@@ -185,6 +185,8 @@ function verifiedAppointment(node, e) {
         const a = p.data;
         if (a.id !== e.ref || a.key !== e.key || a.epoch !== e.epoch || a.prev !== e.epoch - 1)
             return null;
+        if (a.mode.mode === "strict" && a.control !== "lead.replace-stale")
+            return null; // T1024: strict appoints only over a proven-dead holder
         const pub = node.hostKeys(a.host).find((k) => fingerprint(k) === a.attester_fp);
         if (!pub || !verifyData(pub, canonical(a), e.sig))
             return null;
@@ -323,6 +325,8 @@ export function leadLiveness(node, o) {
 /** Positive evidence the lead is gone; everything else that is not active/idle stays unknown (T593 AC2/AC3). */
 const livenessEvidence = (l) => l.state === "active" || l.state === "idle" ? null
     : l.state === "stale" || l.state === "dead" || l.state === "pid-reused" || (l.state === "released" && !l.session_running) ? "lease-lost" : "unknown";
+/** T1024: the holder is proven dead: its process is gone (dead or reused pid) and its heartbeat is LEAD_STALE_MS old or more. */
+export const provenDead = (l) => !!l && (l.state === "dead" || l.state === "pid-reused") && l.heartbeat_age_s !== null && l.heartbeat_age_s * 1000 >= LEAD_STALE_MS;
 /** The queryable lead state of one project. Metadata only: no keys, lease tokens, signatures or mail. */
 export function leadState(node, project, now = new Date(), probe = {}) {
     const key = resolveProject(project).key;
@@ -388,7 +392,10 @@ export function leadStateBrief(node, project, probe = {}) {
  * the seat must be at `expectedEpoch` and vacant (none/expired/revoked: lead.fill-vacancy) or stale on lease-lost evidence
  * (lead.replace-stale; a head whose liveness is unknown or that failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
- * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
+ * record that allowed it; it never carries or imitates an owner signature. Unsigned or invalid modes refuse; strict refuses
+ * unless the stale holder is proven dead (T1024: dead or reused process and a heartbeat 600 s old), which any signed mode allows.
+ * claiming: the caller binds `agent`'s lease in its own enclosing transaction (mbx_identity claim with expected_epoch), so the
+ * candidate liveness check is that bind; a failed bind rolls this appointment back.
  */
 export function appointLead(node, o) {
     const now = o.now ?? new Date(), ttl = o.ttlMs ?? LEAD_DEFAULT_TTL_MS;
@@ -406,8 +413,8 @@ export function appointLead(node, o) {
         if (home && home !== node.host)
             fail("LEAD_NOT_HOME", `project ${o.project} is homed on ${home}; only its home appoints its lead`);
         // A candidate needs verified fresh native liveness here (active or idle), not just an unexpired lease row.
-        const cand = leadLiveness(node, { agent: o.agent, host: node.host, key, now: now.getTime(), ...probe });
-        if (cand.state !== "active" && cand.state !== "idle")
+        const cand = o.claiming ? null : leadLiveness(node, { agent: o.agent, host: node.host, key, now: now.getTime(), ...probe });
+        if (cand && cand.state !== "active" && cand.state !== "idle")
             fail("LEAD_CANDIDATE", `${o.agent} has no verified live session on ${node.host}: ${cand.reason}`);
         const state = leadState(node, o.project, now, probe);
         if (state.epoch !== o.expectedEpoch)
@@ -420,7 +427,10 @@ export function appointLead(node, o) {
         if (state.evidence === "unverified")
             fail("LEAD_SEAT_FAULT", `${state.reason}; only the owner (lead set) can replace it`);
         const control = state.state === "stale" ? "lead.replace-stale" : "lead.fill-vacancy";
-        const decision = modeDecision(state.mode, control);
+        const dead = control === "lead.replace-stale" && state.mode.authorized && provenDead(state.liveness);
+        const decision = dead && state.mode.mode === "strict"
+            ? { approval: "mode", notify: "digest", reason: `the holder is proven dead (${state.liveness.reason}); strict (${state.mode.source} mode ${state.mode.id}, generation ${state.mode.gen})` }
+            : modeDecision(state.mode, control);
         if (decision.approval !== "mode")
             fail("LEAD_MODE_DENIED", `${control} needs the owner's approval: ${decision.reason}`);
         const m = state.mode;
