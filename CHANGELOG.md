@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Codex 0.180.0 hook enrollment (T1028).** `agentmbx codex-hooks inspect` and `enroll` now accept Codex 0.180.0, and
+  `agentmbx doctor` no longer warns about it. Compared with 0.179.0, the Codex source leaves hook keys, hook discovery,
+  the trust hash, plugin trust and the hooks/list response unchanged; `config/batchWrite` only adds a host feature-policy
+  check on `features.*` keys, which the `hooks.state` write never touches. Other versions are still refused.
+
 ## 0.5.108
 
 - **Signed metadata survives MCP replies (T1016).** `mbx_send` accepts optional JSON `metadata`, including its reply-shaped `id` form, and carries it into the signed envelope. The field is not encrypted; relays can read it, so it must never carry secrets.
