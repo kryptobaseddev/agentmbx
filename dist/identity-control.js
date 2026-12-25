@@ -18,7 +18,7 @@ const descriptorSchema = z.object({ v: z.literal(1), cli: label, session_id: lab
     mcp_pid: pid, mcp_start: label, parent_pid: pid, parent_start: label, agent: z.union([z.string().regex(NAME_RE), z.literal("")]),
     generation: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict();
 const requestSchema = z.object({ v: z.literal(1), id: z.string().uuid(), action: z.enum(["claim", "release", "takeover"]),
-    name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
+    name: z.string().regex(NAME_RE).optional(), role: z.string().regex(ROLE_RE).optional(), expected_epoch: z.number().int().min(0).optional(), approval: identityTakeoverApprovalSchema.optional(), target: descriptorSchema, requester_pid: pid, requester_start: label,
     created_at: z.number().int().nonnegative(), expires_at: z.number().int().nonnegative(), status: z.literal("pending") }).strict().refine(r => r.action === "takeover" ? !!r.name && !!r.approval : !r.approval, "takeover requires a name and owner approval; other actions cannot carry approval")
     .refine(r => !r.role || (r.action === "claim" && !!r.name), "role is only valid with a named claim");
 const fail = (message) => Object.assign(new Error(message), { code: "IDENTITY_CONTROL_REFUSED" });
@@ -147,7 +147,7 @@ function inspectCaller(target, requesterPid, requesterStart, reuseTable, chain) 
     const at = performance.now();
     return { at, valid: state === "valid", state };
 }
-export function submitIdentityControl(store, target, action, name, approval, role) {
+export function submitIdentityControl(store, target, action, name, approval, role, expectedEpoch) {
     if (action === "release" && name)
         throw fail("release does not accept a target name");
     const caller = currentCaller();
@@ -159,7 +159,7 @@ export function submitIdentityControl(store, target, action, name, approval, rol
     if (!proof || !requester.start)
         throw fail("cannot verify requester process identity");
     const now = Date.now();
-    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(approval ? { approval } : {}), target,
+    const request = requestSchema.parse({ v: 1, id: randomUUID(), action, ...(name ? { name } : {}), ...(role ? { role } : {}), ...(expectedEpoch !== undefined ? { expected_epoch: expectedEpoch } : {}), ...(approval ? { approval } : {}), target,
         requester_pid: caller.pid, requester_start: requester.start, created_at: now, expires_at: now + 10_000, status: "pending" });
     return store.tx(() => {
         if (!proof.valid || performance.now() - proof.at > 5000)

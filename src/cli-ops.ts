@@ -55,15 +55,16 @@ export function agentsLines(node: MbxNode): string[] {
 
 /** `identity claim|release|takeover --json`: submit to the session's MCP holder and wait up to waitMs for its receipt. exit 75 = pending. */
 export async function identityRequest(node: MbxNode, action: "claim" | "release" | "takeover", cli: string, session: string, name: string | undefined, waitMs: number,
-  o: { approve?: (target: ReturnType<typeof findIdentityControl>) => Promise<IdentityTakeoverApproval>; note?: (line: string) => void; role?: string } = {}): Promise<{ json: Record<string, unknown>; exitCode: number; receipt: IdentityControlReceipt }> {
+  o: { approve?: (target: ReturnType<typeof findIdentityControl>) => Promise<IdentityTakeoverApproval>; note?: (line: string) => void; role?: string; expectedEpoch?: number } = {}): Promise<{ json: Record<string, unknown>; exitCode: number; receipt: IdentityControlReceipt }> {
   if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 10_000) usage("--wait-ms must be an integer from 0 to 10000");
   const note = o.note ?? (() => {});
   if (o.role && (action !== "claim" || !name)) usage("--role is only valid with identity claim <name>");
+  if (o.expectedEpoch !== undefined && !(Number.isSafeInteger(o.expectedEpoch) && o.expectedEpoch >= 0)) usage("--expected-epoch must be a non-negative integer");
   assertOwnAgyConversation(cli, session);
   if (cli === "agy") await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
   const target = findIdentityControl(node.store, cli, session);
   const approval = o.approve ? await o.approve(target) : undefined;
-  const request = submitIdentityControl(node.store, target, action, name, approval, o.role);
+  const request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch);
   note(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}`);
   const deadline = Date.now() + waitMs;
   let receipt: IdentityControlReceipt = request;
@@ -76,9 +77,27 @@ export async function identityRequest(node: MbxNode, action: "claim" | "release"
   return { ...identityReceiptJson(receipt), receipt };
 }
 
-/** The JSON and exit code the CLI prints for an identity request receipt. */
+/** T1024: the lead seat refusal code a failed identity request's message leads with (LEAD_EPOCH_STALE, LEAD_SEAT_HELD, ...). */
+export const leadRefusalCode = (error: string | undefined): string | undefined => error ? /^(LEAD_[A-Z_]+): /.exec(error)?.[1] : undefined;
+
+/** The state a completed identity result names: bound (claimed), released (the lease ended), co-use (a sibling stopped
+ *  co-using; the live server still holds it) or unbound (nothing was held). */
+const identityState = (r: Record<string, unknown>): string => r.detached === true
+  ? r.released === true ? "released" : r.co_use === true ? "co-use" : "unbound"
+  : r.agent ? "bound" : "unbound";
+
+/** The JSON and exit code the CLI prints for an identity request receipt. T1024: a completed one also carries its result as
+ *  `identity` (with `name` and `state` beside `agent`, for readers such as CLEO's parseIdentity) and `seat_epoch`, `unread` and
+ *  `succeeded_to` at the top level; a failed one its seat refusal code as `error_code`. Every receipt field stays. */
 export function identityReceiptJson(receipt: IdentityControlReceipt): { json: Record<string, unknown>; exitCode: number } {
   const pending = receipt.status === "pending";
+  const result = receipt.status === "completed" && receipt.result && typeof receipt.result === "object" ? receipt.result as Record<string, unknown> : undefined;
+  const code = receipt.status === "failed" ? leadRefusalCode(receipt.error) : undefined;
+  const lift = (r: Record<string, unknown>) => Object.fromEntries((["seat_epoch", "unread", "succeeded_to"] as const).filter((k) => r[k] !== undefined).map((k) => [k, r[k]]));
   return { exitCode: pending ? 75 : receipt.status === "failed" ? 1 : 0, json: { ...receipt, outcome: pending ? "unknown" : receipt.status,
-    ...(pending ? { check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) } };
+    ...(result ? { identity: { ...result, name: result.agent ?? null, state: identityState(result),
+      ...(receipt.expected_epoch !== undefined ? { expected_epoch: receipt.expected_epoch } : {}) }, ...lift(result) } : {}),
+    ...(code ? { error_code: code } : {}),
+    // T1024: a pending receipt names its id as receipt_id too, so a reader checks it instead of resubmitting.
+    ...(pending ? { receipt_id: receipt.id, check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) } };
 }

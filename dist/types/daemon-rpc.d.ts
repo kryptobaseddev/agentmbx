@@ -10,11 +10,15 @@ export declare const RPC_INFLIGHT_MAX = 16, RPC_IDLE_MS: number;
 export declare const RPC_WORKER_START_MS = 10000;
 export type RpcOutcome = "none" | "unknown" | "committed";
 export type RpcId = string | number | null;
+/** details (T1024): machine-readable facts beside the fix text, e.g. receipt_id of a still-pending identity request. */
 export type RpcError = {
     code: string;
     message: string;
     outcome: RpcOutcome;
     fix?: string;
+    details?: {
+        receipt_id: string;
+    };
 };
 /** stages (T958): ms per stage, and mono (T966): the line's arrival and the answer's encoding on the host's monotonic clock
  *  (rpc-stages.ts monoMs), only when the daemon runs with MBX_RPC_STAGES=1 (rpc-stages.ts). */

@@ -19,6 +19,7 @@ export type IdentityControlRequest = {
     action: "claim" | "release" | "takeover";
     name?: string | undefined;
     role?: string | undefined;
+    expected_epoch?: number | undefined;
     approval?: IdentityTakeoverApproval | undefined;
     target: IdentityControlDescriptor;
     requester_pid: number;
@@ -69,7 +70,7 @@ export interface CallerProof {
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
 /** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
 export declare function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable?: boolean): CallerProof;
-export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string): IdentityControlRequest;
+export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string, expectedEpoch?: number): IdentityControlRequest;
 export declare function pendingIdentityControls(store: Store, controlKey: string): IdentityControlRequest[];
 /** Mutation and receipt share a transaction; failed callbacks roll back before the failure receipt. */
 export declare function consumeIdentityControl(store: Store, request: IdentityControlRequest, current: IdentityControlDescriptor, proof: {

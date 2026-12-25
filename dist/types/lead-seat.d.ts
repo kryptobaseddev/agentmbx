@@ -176,7 +176,8 @@ export interface LeadLiveness {
     generation: string | null;
     heartbeat_at: string | null;
     heartbeat_age_s: number | null;
-    /** Released only: the same native session still runs (T699), so release alone is not proof the lead is gone. */
+    /** Released, dead and pid-reused: the same native session still runs (T699), so release or a gone MCP server alone is not
+     *  proof the lead is gone. */
     session_running?: boolean;
     /** T976: a transient unknown verdict with a fresh heartbeat (under 600 s): unverified, not stale. reconnecting: a live or
      *  unreadable holder whose lease still carries the provisional mcp-<pid> session id within LEAD_RECONNECT_MS of its claim (an
@@ -202,6 +203,9 @@ export declare function leadLiveness(node: MbxNode, o: {
     key: string;
     now: number;
 } & LivenessProbe): LeadLiveness;
+/** T1024: the holder is proven gone, as a successor claim requires: its MCP process is gone (dead or reused pid) with a heartbeat
+ *  LEAD_STALE_MS old or more, or it released; and in every case no live session row of its harness remains (T699). */
+export declare const provenDead: (l: LeadLiveness | null) => boolean;
 /** ADR-100 2.5 lease states. */
 export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
 /** What a stale verdict rests on. lease-lost: positive evidence the lead is gone (heartbeat 600 s old, released with its session
@@ -261,6 +265,9 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
  * (lead.replace-stale; a head whose liveness is unknown or that failed verification is refused and left to the owner), and the effective mode must
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
+ * claiming (T1024, mbx_identity claim with expected_epoch): the caller binds `agent`'s lease in its own enclosing transaction, so
+ * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there), and a stale
+ * holder is replaced only when provenDead.
  */
 export declare function appointLead(node: MbxNode, o: {
     project: string;
@@ -268,6 +275,7 @@ export declare function appointLead(node: MbxNode, o: {
     expectedEpoch: number;
     ttlMs?: number;
     now?: Date;
+    claiming?: boolean;
 } & LivenessProbe): {
     appointment: LeadAppointment;
     entry: SeatEntry;

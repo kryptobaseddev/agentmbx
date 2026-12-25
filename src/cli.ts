@@ -143,8 +143,8 @@ Messages
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
   agentmbx identity migrate-basename --project <dir> [--apply] [--json]   preview legacy unread copies; --apply requires this session's current project-lead write lease
-  agentmbx identity claim [name] [--role <role>] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (--role registers a new name)
-  agentmbx identity release --cli <provider> --session <id> [--wait-ms 5000] [--json]
+  agentmbx identity claim [name] [--role <role>] [--expected-epoch <n>] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (--role registers a new name; --expected-epoch takes the lead office at n+1)
+  agentmbx identity release [--expected-epoch <n>] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (a seat past epoch n refuses: LEAD_EPOCH_STALE)
   agentmbx diagnostics --mailbox <name> [--cli <provider> --session <id>] [--limit 20] [--json]
                   read-only local diagnostics; connector version stays unknown without runtime evidence
   agentmbx identity takeover <name> --force --cli <provider> --session <id>   replace a holder after owner signature
@@ -456,7 +456,7 @@ async function run(argv: string[]) {
     cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
     compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
     backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" }, order: { type: "string" }, ladder: { type: "string" },
-    project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
+    project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
     "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
     deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
     "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
@@ -688,7 +688,9 @@ async function run(argv: string[]) {
           return { payload, sig: (await ownerSignCanonical(node.home, canonical(payload), summary)).sig };
         };
         const { receipt } = await identityRequest(node, pos[0], cli, sid, pos[1], wait,
-          { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`), role: str("role") });
+          { approve: pos[0] === "takeover" ? approve : undefined, note: (line) => process.stderr.write(`${line}\n`), role: str("role"),
+            // Number("") is 0: anything but digits is a usage error, never an epoch.
+            ...((e) => e === undefined ? {} : /^\d+$/.test(e) ? { expectedEpoch: Number(e) } : die("--expected-epoch must be a non-negative integer"))(str("expected-epoch")) });
         return outputReceipt(receipt);
       } finally { node.close(); }
     }

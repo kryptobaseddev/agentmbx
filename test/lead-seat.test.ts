@@ -276,3 +276,30 @@ test("T592: lead state and lead mode show are queryable from the CLI", t => {
   const show = run("show", "--project", w.project);
   assert.equal(show.status, 0, show.stderr);
 });
+
+test("T1024 AC3: a successor claim takes a proven-gone holder's office at epoch+1 under balanced; strict still needs the owner", t => {
+  const w = world(t);
+  w.mode("strict");
+  w.lead("first-lead"); // owner-signed head at epoch 1
+  const DEAD = 2_000_000_000; // a pid the probe reports gone
+  const start = inspectLeaseProcess(process.pid).start!;
+  new IdentityLeases(w.n.store).claim("first-lead", { pid: process.pid, start, keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: "s-first" });
+  w.n.store.db.prepare("UPDATE identity_leases SET holder_pid=?, heartbeat_at=? WHERE name='first-lead'").run(DEAD, Date.now() - 700_000);
+  const inspect = (pid: number) => pid === DEAD ? { alive: false, start: null } : inspectLeaseProcess(pid);
+  const claim = (expectedEpoch: number) => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch, inspect, claiming: true });
+  // Strict is held for the owner (T1024 review): even a proven-gone holder is not replaced without the owner.
+  assert.throws(() => claim(1), code("LEAD_MODE_DENIED"));
+  w.mode("balanced");
+  // A 600 s old heartbeat with a live MCP process is stale, not gone: a successor claim is refused.
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "second-lead", expectedEpoch: 1, claiming: true,
+    inspect: (pid) => pid === DEAD ? { alive: true, start } : inspectLeaseProcess(pid) }), code("LEAD_HOLDER_NOT_DEAD"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 1, "a refusal writes nothing");
+  // Proven gone (process gone, heartbeat 700 s old, no session row): taken at epoch 2 with no owner signature.
+  const { appointment, entry, decision } = claim(1);
+  assert.deepEqual([entry.epoch, appointment.prev, appointment.control, appointment.mode.mode, decision.approval], [2, 1, "lead.replace-stale", "balanced", "mode"]);
+  assert.equal(leadState(w.n, w.project).head?.agent, "second-lead");
+  // The stale holder, still at epoch 1, is refused.
+  assert.throws(() => localLeadSeat(w.n.store).compareAndSwap(w.project, 1, { kind: "owner", ref: ulid() }), code("LEAD_EPOCH_STALE"));
+  assert.throws(() => claim(1), code("LEAD_EPOCH_STALE"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 2);
+});
