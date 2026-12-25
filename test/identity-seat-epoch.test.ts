@@ -203,7 +203,7 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
   const cli = (...args: string[]) => new Promise<{ code: number; json: Record<string, unknown>; stderr: string }>(resolve =>
     execFile(process.execPath, [bin, "identity", ...args, "--json"], { cwd: f.project, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } },
       (e, stdout, stderr) => { let json = {}; try { json = JSON.parse(stdout); } catch { /* refusal */ } resolve({ code: e ? Number(e.code) : 0, json, stderr }); }));
-  const rpc = (verb: "identity.list" | "identity.release", args: Record<string, unknown>) =>
+  const rpc = (verb: "identity.list" | "identity.release" | "identity.result", args: Record<string, unknown>) =>
     runRpcVerb(f.node, { v: 1, id: verb, verb, args, deadline_ms: 8000 }, process.pid, Date.now() + 8000, { start: inspectLeaseProcess(process.pid).start!, wanted: [] });
   const read = () => cli("list", "--project", f.project, "--release-for", name);
   assert.notEqual((await cli("release", "--cli", "claude", "--session", session, "--release-for", name)).code, 0);
@@ -243,8 +243,44 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
   assert.equal((await rpc("identity.release", { ...args, expected_generation: proof.generation })).ok, false);
   assert.equal((await f.call(c, "mbx_identity", { action: "release", expected_epoch: 1, expected_generation: proof.generation })).isError, true);
   assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
-  const done = await rpc("identity.release", { ...args, expected_generation: fresh.generation });
+  const id = "b846a515-ccb2-42c0-a635-84a3c39ed75c";
+  const keyed = { ...args, expected_generation: fresh.generation, request_id: id };
+  assert.equal((await rpc("identity.release", { ...args, request_id: id })).ok, false);
+  const done = await rpc("identity.release", keyed);
   assert.equal(done.ok && (done.data as {result: {released: boolean}}).result.released, true);
+  assert.equal(done.ok && (done.data as {id:string}).id, id);
+  // T1034: the response is lost. Repeat through both transports after the endpoint changed.
+  assert.equal(first.release_request_id, true);
+  const result = await rpc("identity.result", { request_id: id });
+  assert.deepEqual(result.ok && result.data, done.ok && done.data);
+  assert.deepEqual((await cli("result", id)).json, done.ok && done.data);
+  const replay = await rpc("identity.release", keyed);
+  assert.deepEqual(replay.ok && replay.data, done.ok && done.data);
+  const retry = await cli("release", "--cli", "claude", "--session", session, "--expected-epoch", "1", "--expected-generation", fresh.generation, "--request-id", id);
+  assert.deepEqual(retry.json, done.ok && done.data);
+  // A parked request to an offline endpoint stays pending until its deadline.
+  // Use the disposable receipt to construct that endpoint, with no live consumer.
+  const parkedId = "ba84d311-557d-4289-a8cc-a6802e161c83";
+  const {target, requester_pid, requester_start} = retry.json;
+  const park = (expires_at:number) => f.node.store.set("identity-request:" + parkedId, JSON.stringify({
+    v:1, id:parkedId, action:"release", status:"pending", expected_generation:fresh.generation, expected_epoch:1,
+    target:{ ...target as object, control_key:"fixture-disconnected" },requester_pid,requester_start,created_at:expires_at-10_000,expires_at,
+  }));
+  const parked = async () => {
+    const r=await rpc("identity.result",{request_id:parkedId});
+    assert.equal(r.ok,true);
+    return r.data as {status:string};
+  };
+  park(Date.now()+9_000);
+  assert.equal((await parked()).status,"pending");
+  park(Date.now()-1);
+  const expired=await parked();
+  assert.equal(expired.status,"failed");
+  assert.deepEqual((await cli("result",parkedId)).json, expired);
+  assert.deepEqual(await parked(),expired);
+  for (const change of [{expected_epoch: 0}, {expected_generation: proof.generation}, {session: "other"}, {cli:"kimi"}])
+    assert.equal((await rpc("identity.release", { ...keyed, ...change })).ok, false);
+  assert.deepEqual((await cli("result", id)).json, done.ok && done.data);
   assert.equal(out(await f.call(c, "mbx_whoami")).agent, null);
 });
 

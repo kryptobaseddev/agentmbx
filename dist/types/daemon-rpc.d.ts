@@ -1,6 +1,6 @@
 import { type MbxNode } from "./node.ts";
 import type { ProjectBacklog } from "./project-backlog.ts";
-export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "agents", "search.tasks"];
+export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks"];
 export type RpcVerb = typeof RPC_VERBS[number];
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export declare const RPC_DEADLINE_MAX_MS = 8000, RPC_DEADLINE_DEFAULT_MS = 3000;
@@ -54,7 +54,7 @@ export type WorkerJob = RpcRequest | {
     token: string;
     project: string;
 };
-export declare const WRITE_VERBS: Set<"agents" | "identity.claim" | "identity.list" | "identity.release" | "inbox" | "search.tasks" | "send" | "status" | "version">;
+export declare const WRITE_VERBS: Set<"agents" | "identity.claim" | "identity.list" | "identity.release" | "identity.result" | "inbox" | "search.tasks" | "send" | "status" | "version">;
 /** T966: an answer the RPC worker already serialized (its JSON text, stages apart), so the hop moves one string, not the answer's
  *  object graph (an inbox page of 500 rows cost about 0.8 ms to clone). The line is byte for byte what encoding the object gives. */
 export type RpcEncoded = {

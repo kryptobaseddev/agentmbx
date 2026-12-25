@@ -1361,6 +1361,15 @@
     "daemon-rpc.test.ts"
    ]
   },
+  "daemon-rpc:identity.result": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Fetches the original receipt after a lost response without issuing a second mailbox release.",
+   "tests": [
+    "daemon-rpc.test.ts",
+    "identity-seat-epoch.test.ts"
+   ]
+  },
   "daemon-rpc:inbox": {
    "verdict": "keep",
    "review": "source-reviewed",

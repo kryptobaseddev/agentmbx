@@ -158,6 +158,7 @@ export declare function identityList(home?: string, opts?: {
     observed_at: string;
     advisory: boolean;
     project?: string | undefined;
+    release_request_id?: boolean | undefined;
     release_proof?: {
         generation: string;
         seat_epoch: number;
@@ -270,6 +271,7 @@ export declare class Mailbox {
         observed_at: string;
         advisory: boolean;
         project?: string | undefined;
+        release_request_id?: boolean | undefined;
         release_proof?: {
             generation: string;
             seat_epoch: number;
