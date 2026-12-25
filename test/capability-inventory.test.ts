@@ -42,6 +42,24 @@ function run(file: string, flag: string, status = 0) {
   return JSON.parse(result.stdout);
 }
 
+test("T1032: the public RPC verbs have individual verdicts and reviewed test links", () => {
+  const rows: { kind: string; name: string; module: string; tests: string[]; coverage: string }[] = run(script, "--json").surfaces;
+  const rpc = rows.filter(row => row.kind === "daemon-rpc");
+  assert.deepEqual(rpc.map(row => row.name).sort(), [
+    "agents", "identity.claim", "identity.list", "identity.release", "inbox", "search.tasks", "send", "status", "version",
+  ]);
+  for (const row of rpc) {
+    assert.equal(row.module, "src/daemon-rpc.ts");
+    assert.ok(row.tests.includes("daemon-rpc.test.ts"), row.name);
+  }
+  for (const row of rows) assert.equal(row.coverage, row.tests.length ? "historical-test-only" : "untested", row.name);
+  const report = spawnSync(process.execPath, [script], { encoding: "utf8" });
+  assert.equal(report.status, 0, report.stderr);
+  assert.match(report.stdout, /\| daemon-rpc \| 9 \| 9 \| 0 \|/);
+  assert.match(report.stdout, /historical-test-only/);
+  assert.doesNotMatch(report.stdout, /runtime-tested/);
+});
+
 test("T916: summary counts agree with the full report and keep the evidence reachable", () => {
   const summary = run(script, "--summary"), full = run(script, "--json");
   const rows: { verdict: string; review: string; tests: string[] }[] = full.surfaces;
@@ -53,7 +71,27 @@ test("T916: summary counts agree with the full report and keep the evidence reac
     assert.equal(summary.verdicts[v], rows.filter(r => r.verdict === v).length);
   assert.equal(summary.integrityErrors, 0);
   assert.match(summary.full, /capability-inventory\.mjs --json$/);
+  assert.match(summary.lookup, /--surface <kind>:<name>$/);
   assert.ok(Buffer.byteLength(JSON.stringify(summary)) < 1024);
+});
+
+test("T1032: exact inventory lookup preserves the entire row and refuses partial or missing IDs", () => {
+  const full = run(script, "--json");
+  for (const id of ["daemon-rpc:identity.release", "cli:identity claim", "module:src/mcp.ts"]) {
+    const result = spawnSync(process.execPath, [script, "--surface", id], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const one = JSON.parse(result.stdout);
+    assert.equal(one.surface.id, id);
+    assert.deepEqual(one.surface, full.surfaces.find((row: { id: string }) => row.id === id));
+    assert.equal(one.namedGaps, full.gaps.length);
+    assert.equal(one.integrityErrors, 0);
+    assert.equal(one.surfaces, undefined);
+  }
+  for (const args of [[], ["--json"], ["daemon-rpc:identity"], ["cli:identity", "claim"]]) {
+    const result = spawnSync(process.execPath, [script, "--surface", ...args], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.ok(result.stdout.length < 256);
+  }
 });
 
 test("T916: missing verdicts fail summary without reading test bodies or promoting text matches", t => {
@@ -63,23 +101,30 @@ test("T916: missing verdicts fail summary without reading test bodies or promoti
   const fixture = join(root, "scripts/capability-inventory.mjs");
   copyFileSync(script, fixture);
   for (const name of ["cli", "mcp", "http", "relay"]) writeFileSync(join(root, "src", name + ".ts"), "");
+  const rpc = join(root, "src/daemon-rpc.ts");
+  writeFileSync(rpc, 'export const RPC_VERBS = ["example.read"] as const;');
   writeFileSync(join(root, "src/http.ts"), 'post(node, peer.addr, "/v2/envelopes", body);');
   // The test directory is listable but reading this entry as a file would fail.
   mkdirSync(join(root, "test/placeholder.test.ts"));
   symlinkSync(join(root, "scripts"), join(root, "linked"), "junction");
   const alias = join(root, "linked/capability-inventory.mjs");
   const summary = run(alias, "--summary", 1);
-  assert.equal(summary.total, 4);
-  assert.equal(summary.integrityErrors, 4);
-  assert.equal(summary.withoutTestLinks, 4);
+  assert.equal(summary.total, 6);
+  assert.equal(summary.integrityErrors, 6);
+  assert.equal(summary.withoutTestLinks, 6);
   writeFileSync(join(root, "test/match.test.ts"), 'import "../src/cli.ts";');
   const full = run(fixture, "--json");
-  assert.ok(full.surfaces.every((row: { coverage: string }) => row.coverage !== "runtime-tested"));
+  assert.ok(full.surfaces.every((row: { coverage: string }) => row.coverage === "untested"));
   const surfaces = Object.fromEntries(full.surfaces.map(({ id }: { id: string }) =>
     [id, { verdict: "keep", reason: "fixture", review: "inventoried", tests: [] }]));
   mkdirSync(join(root, "inventory"));
   writeFileSync(join(root, "inventory/verdicts.json"), JSON.stringify({ surfaces }));
   const checked = spawnSync(process.execPath, [alias, "--check"], { encoding: "utf8" });
   assert.equal(checked.status, 0, checked.stderr);
-  assert.match(checked.stdout, /^ok: 4 surfaces, all with verdicts/);
+  assert.match(checked.stdout, /^ok: 6 surfaces, all with verdicts/);
+  writeFileSync(rpc, 'export const RPC_VERBS = ["example.write"] as const;');
+  const drift = spawnSync(process.execPath, [alias, "--check"], { encoding: "utf8" });
+  assert.equal(drift.status, 1);
+  assert.match(drift.stderr, /no verdict: daemon-rpc:example\.write/);
+  assert.match(drift.stderr, /no longer has: daemon-rpc:example\.read/);
 });
