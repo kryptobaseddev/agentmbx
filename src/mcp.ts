@@ -1783,8 +1783,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return text(JSON.stringify(result, null, 2), result);
   };
   server.registerTool("mbx_identity", {
-    title: "List, claim, register or release an identity",
-    description: "list: this project's identities (role, state, claimable, unread, holder). claim: resume an identity whose holder is gone (role: unregistered). register: a new <prefix>-<role> identity (the project's shared prefix or name); no generated or reserved names. release: only at session end or handoff, with an optional note of at most 4000 characters; mail is kept, this session's bindings go. released true: done, a successor may claim it; co_use true: this session's live server holds it; else nothing was held. expected_epoch (a seat_epoch from claim, release or whoami) fences both: a moved seat refuses LEAD_EPOCH_STALE. In balanced or yolo, a fenced claim takes the vacant office, or a proven-gone holder's, at epoch+1; succeeded_to tells. One identity per session. Next: mbx_inbox after a claim.",
+    title: "Session identity",
+    description: "One identity per session. List project holders. Release note at most 4000 characters. Register <prefix>-<role> or claim a free name. Release only at handoff or session end. Mail stays. released=true frees it, co_use=true leaves it held. A moved seat refuses expected_epoch (LEAD_EPOCH_STALE). Balanced/yolo fenced claims can take vacant or proven-dead seats at epoch+1 (succeeded_to). Next: mbx_inbox after claim.",
     inputSchema: { action: z.enum(["list", "claim", "register", "release"]),
       name: z.string().regex(NAME_RE).optional().describe("identity to claim or register"),
       role: z.string().regex(ROLE_RE).optional().describe("role, e.g. lead (required to register)"),
@@ -1792,11 +1792,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       task: z.string().regex(/^T\d+$/).optional().describe("CLEO task of this session"),
       lane: z.string().regex(ROLE_RE).optional().describe("swim lane, e.g. the CLEO phase"),
       all: z.boolean().optional().describe("list: every identity on this host"),
-      note: z.string().max(HANDOFF_NOTE_INPUT_MAX).optional().describe("release: note for the next holder, at most 4000 characters"),
+      note: z.string().max(HANDOFF_NOTE_INPUT_MAX).optional().describe("handoff at most 4000 characters"),
       task_refs: z.array(z.string().max(16)).max(100).optional().describe("release: CLEO task ids"),
       msg_refs: z.array(z.string().max(64)).max(100).optional().describe("release: message ids"),
-      release_for: z.string().regex(NAME_RE).optional().describe("list: read one project mailbox and its original release proof"),
-      expected_generation: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("release: original lease generation, with its original expected_epoch"),
+      release_for: z.string().regex(NAME_RE).optional().describe("list one mailbox with release proof"),
+      expected_generation: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("release with original generation and epoch"),
       expected_epoch: z.number().int().min(0).max(2 ** 31).optional().describe("claim/release: expected seat epoch") },
     annotations: { destructiveHint: false },
   }, identityOperation);
