@@ -98,8 +98,10 @@ export function parseRpcLine(line) {
     const rid = id;
     if (r.v !== 1)
         throw bad("E_RPC_VERSION", `unsupported request version ${JSON.stringify(r.v)}; this daemon speaks rpc [1]`, rid);
-    if (typeof r.verb !== "string" || !RPC_VERBS.includes(r.verb))
-        throw Object.assign(new Error("unknown method"), { rpc: failure(rid, "E_RPC_METHOD", `unknown method ${JSON.stringify(r.verb)}; this daemon is agentmbx ${version()} (rpc ${RPC_PROTOCOL} revision ${RPC_REVISION}) and serves: ${RPC_VERBS.join(", ")}`, "none", "upgrade agentmbx, or call rpc.methods for what this daemon serves") });
+    if (typeof r.verb !== "string" || !RPC_VERBS.includes(r.verb)) {
+        const msg = `unknown method ${JSON.stringify(r.verb)}; this daemon is agentmbx ${version()} (rpc ${RPC_PROTOCOL} revision ${RPC_REVISION}) and serves: ${RPC_VERBS.join(", ")}`;
+        throw Object.assign(new Error(msg), { rpc: failure(rid, "E_RPC_METHOD", msg, "none", "upgrade agentmbx, or call rpc.methods for what this daemon serves") });
+    }
     const verb = r.verb, args = r.args === undefined ? {} : r.args;
     if (!args || typeof args !== "object" || Array.isArray(args))
         throw bad("E_RPC_ARGS", "args must be a JSON object", rid);
