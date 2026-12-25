@@ -52,12 +52,14 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
         usage("--role is only valid with identity claim <name>");
     if (o.expectedEpoch !== undefined && !(Number.isSafeInteger(o.expectedEpoch) && o.expectedEpoch >= 0))
         usage("--expected-epoch must be a non-negative integer");
+    if (o.expectedGeneration !== undefined && (action !== "release" || o.expectedEpoch === undefined || !/^[a-f0-9]{64}$/.test(o.expectedGeneration)))
+        usage("--expected-generation requires release and --expected-epoch from a project release proof");
     assertOwnAgyConversation(cli, session);
     if (cli === "agy")
         await adoptAgyConversation(node, session); // T967: a conversation no tool call ever named gets its own State
     const target = findIdentityControl(node.store, cli, session);
     const approval = o.approve ? await o.approve(target) : undefined;
-    const request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch);
+    const request = submitIdentityControl(node.store, target, action, name, approval, o.role, o.expectedEpoch, o.expectedGeneration);
     note(`Identity request ${request.id} submitted; inspect with agentmbx identity result ${request.id}`);
     const deadline = Date.now() + waitMs;
     let receipt = request;

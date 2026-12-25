@@ -30,6 +30,7 @@ export declare function listIdentityStatus(home: string, options?: {
     now?: number;
     inspect?: (pid: number) => ProcessEvidence;
     project?: string;
+    releaseFor?: string;
     caller?: {
         cli: string;
         sessionId: string;
@@ -47,6 +48,10 @@ export declare function listIdentityStatus(home: string, options?: {
     observed_at: string;
     advisory: boolean;
     project?: string | undefined;
+    release_proof?: {
+        generation: string;
+        seat_epoch: number;
+    } | null | undefined;
     identities: IdentityStatus[];
 };
 /**

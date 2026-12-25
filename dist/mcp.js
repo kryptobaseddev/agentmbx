@@ -24,7 +24,7 @@ import { opencodeProviderPid } from "./opencode-provider.js";
 import { sharedConversationCli } from "./cli-identity.js";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.js";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.js";
-import { agyAdoptionKey, consumeIdentityControl, identityControlAliases, identityControlKey, identityGeneration, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
+import { agyAdoptionKey, consumeIdentityControl, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS } from "./node.js";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.js";
 import { setSessionPresence } from "./presence.js";
@@ -1054,12 +1054,20 @@ async function configureMcp(server, node, startupClosed, p) {
             now: Date.now(), caller: { cli: env.cli, sessionId: state.sessionId, rootSessionId: state.rootSessionId, providerPid: env.ppid,
                 ...holderProviderView(procTable(), prior.holder_pid, env.ppid, recorded, recordedEvidence, !!env.harnessProvider) } });
     };
+    /** T1024: the lead seat epoch of this session's project (0: never written; null: no project). */
+    const seatEpoch = () => project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null;
     const claimFor = (state, agent, explicit) => {
         const evidence = { pid: p.pid, start: holderStart() ?? "", keyFp: fingerprint(state.key.publicKey), cli: env.cli, sessionId: state.sessionId };
         // Anchor for a first catch-up checkpoint: the lease row about to be replaced, so a crashed holder's
         // window is the origin, never the current end (spec R3).
         const previous = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent);
         const finish = (token) => {
+            // bind holds the write transaction. An adoption or idempotent bind must
+            // never refresh the original lease's authority from a later seat.
+            if (project && token !== previous?.token) {
+                const key = resolveProject(project).key;
+                rememberIdentityClaim(node.store, agent, token, env.cli, state.sessionId, key, seatOf(node.store, project, key).head?.epoch ?? 0);
+            }
             ensureCatchup(node.store, agent, previous ?? null, state.sessionId);
             return token;
         };
@@ -1914,15 +1922,24 @@ async function configureMcp(server, node, startupClosed, p) {
         recent_notes: node.store.db.prepare("SELECT msg_id,note,updated_at FROM deliveries WHERE agent=? AND note IS NOT NULL ORDER BY updated_at DESC LIMIT 3").all(agent),
         handoff_note: handoffPointer(node.store, agent), // T159: a saved note exists (never its text): read it with mbx_handoff
         ...((a) => a ? { handoff_note_missing: a } : {})(handoffAbsence(node.store, agent)) }); // T833: why it is null
-    /** T1024: the lead seat epoch of this session's project (0: never written; null: no project). */
-    const seatEpoch = () => project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null;
     /** T1024: refuse an action fenced on an epoch the seat has moved past (a delayed request arriving after a re-election). */
-    const fence = (expected) => {
+    const fence = (expected, generation) => {
+        if (generation !== undefined) {
+            const state = current();
+            const issued = project && state.leaseToken && !state.coUse
+                ? identityClaim(node.store.db, state.agent, state.leaseToken, env.cli, state.sessionId, resolveProject(project).key) : null;
+            if (!issued || issued.generation !== generation || issued.seat_epoch !== expected)
+                throw Object.assign(new Error("LEAD_CLAIM_STALE: release no longer matches the original mailbox claim"), { code: "LEAD_CLAIM_STALE" });
+        }
         const epoch = seatEpoch();
         if (expected !== undefined && epoch !== expected)
             throw Object.assign(new Error(`LEAD_EPOCH_STALE: the lead seat${project ? ` of ${project}` : ""} is at epoch ${epoch ?? "none (no project)"}, not ${expected}; re-read it with mbx_whoami (a writer holding an older epoch is refused)`), { code: "LEAD_EPOCH_STALE" });
     };
-    const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch }) => {
+    const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch, expected_generation, release_for }) => {
+        if (expected_generation !== undefined && (action !== "release" || expected_epoch === undefined))
+            throw new Error("expected_generation requires release and expected_epoch");
+        if (release_for !== undefined && (action !== "list" || all))
+            throw new Error("release_for requires a project list");
         const state = current();
         if (action === "takeover") {
             if (!name || !approval || approval.payload.name !== name || !controlTarget)
@@ -1939,7 +1956,7 @@ async function configureMcp(server, node, startupClosed, p) {
         if (expected_epoch !== undefined && action !== "claim" && action !== "release")
             throw new Error("expected_epoch is only valid for claim and release");
         if (action === "list") {
-            const result = listIdentityStatus(node.home, { project: all ? undefined : project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
+            const result = listIdentityStatus(node.home, { project: all ? undefined : project, releaseFor: release_for, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
             const out = { ...result, you: bound(state) ? { agent: state.agent, address: `${state.agent}@${node.host}`, ...(state.coUse ? { co_use: CO_USE_NOTE } : {}) }
                     : { agent: null, pending: state.pending ?? null, reason: state.lostTo ?? state.pendingReason ?? null },
                 next: bound(state) ? "This session already holds an identity; release it before claiming another."
@@ -1947,7 +1964,7 @@ async function configureMcp(server, node, startupClosed, p) {
             return text(JSON.stringify(out, null, 2), out);
         }
         if (action === "release")
-            fence(expected_epoch);
+            fence(expected_epoch, expected_generation);
         if (action === "release" && state.coUse) {
             // T439: a co-using sibling only stops acting as the identity. The lease, the session's remembered name and its
             // binding belong to the session's live server and are left untouched.
@@ -1963,7 +1980,7 @@ async function configureMcp(server, node, startupClosed, p) {
             const draft = withNote && bound(state) ? validateHandoff(node, state.agent, { note, task_refs, msg_refs }) : null;
             let saved = null;
             const released = node.store.tx(() => {
-                fence(expected_epoch); // again under the write lock: the seat cannot move between the check and the release
+                fence(expected_epoch, expected_generation); // again under the write lock: the seat cannot move between the check and the release
                 const released = state.leaseToken ? leases.release(state.agent, state.leaseToken) : false;
                 if (released && draft)
                     saved = saveHandoff(node.store, state.agent, draft, state.sessionId);
@@ -2094,7 +2111,9 @@ async function configureMcp(server, node, startupClosed, p) {
             note: z.string().max(HANDOFF_NOTE_INPUT_MAX).optional().describe("release: note for the next holder, at most 4000 characters"),
             task_refs: z.array(z.string().max(16)).max(100).optional().describe("release: CLEO task ids"),
             msg_refs: z.array(z.string().max(64)).max(100).optional().describe("release: message ids"),
-            expected_epoch: z.number().int().min(0).max(2 ** 31).optional().describe("claim/release: the seat_epoch last read") },
+            release_for: z.string().regex(NAME_RE).optional().describe("list: read one project mailbox and its original release proof"),
+            expected_generation: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("release: original lease generation, with its original expected_epoch"),
+            expected_epoch: z.number().int().min(0).max(2 ** 31).optional().describe("claim/release: expected seat epoch") },
         annotations: { destructiveHint: false },
     }, identityOperation);
     /**

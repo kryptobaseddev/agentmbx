@@ -45,9 +45,9 @@ const ARGS = {
     send: { ...SELECT, to: "list", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     status: { cli: "string", session: "string" },
-    "identity.list": { project: "string", all: "boolean" },
+    "identity.list": { project: "string", all: "boolean", release_for: "string" },
     "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
-    "identity.release": { cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
+    "identity.release": { cli: "string", session: "string", wait_ms: "int", expected_epoch: "int", expected_generation: "string" },
     agents: {},
     "search.tasks": { ...SELECT, tasks: "list", project: "string" },
 };
@@ -166,13 +166,13 @@ async function runVerb(node, req, pid, deadlineAt) {
                     const project = s("project");
                     if (project !== undefined && !isAbsolute(project))
                         usage("--project must be an absolute folder over RPC (the daemon's folder is not the caller's)");
-                    return listIdentityStatus(node.home, { project: project ? projectOf(project) : undefined, includeRetired: !!a.all });
+                    return listIdentityStatus(node.home, { project: project ? projectOf(project) : undefined, includeRetired: !!a.all, releaseFor: s("release_for") });
                 }
                 case "identity.claim":
                 case "identity.release": {
                     const cli = s("cli") ?? usage("identity commands require --cli and --session"), session = s("session") ?? usage("identity commands require --cli and --session");
                     const wait = Math.min(a.wait_ms === undefined ? 5000 : a.wait_ms, Math.max(0, left() - 50));
-                    const r = await identityRequest(node, req.verb === "identity.claim" ? "claim" : "release", cli, session, s("name"), wait, a.expected_epoch === undefined ? {} : { expectedEpoch: a.expected_epoch });
+                    const r = await identityRequest(node, req.verb === "identity.claim" ? "claim" : "release", cli, session, s("name"), wait, { expectedEpoch: a.expected_epoch, expectedGeneration: s("expected_generation") });
                     if (r.exitCode === 75)
                         throw Object.assign(new Error(`identity request ${r.receipt.id} is still pending; do not resubmit`), { code: "IDENTITY_PENDING", outcome: "unknown", fix: `agentmbx identity result ${r.receipt.id} --json`, details: { receipt_id: r.receipt.id } });
                     // T1024: a seat refusal (LEAD_EPOCH_STALE, ...) keeps its own code, as over MCP and in the CLI receipt's error_code.

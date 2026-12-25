@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import type { Store } from "./store.ts";
 import { type IdentityTakeoverApproval } from "./identity-takeover.ts";
 export type IdentityControlDescriptor = {
@@ -20,6 +21,7 @@ export type IdentityControlRequest = {
     name?: string | undefined;
     role?: string | undefined;
     expected_epoch?: number | undefined;
+    expected_generation?: string | undefined;
     approval?: IdentityTakeoverApproval | undefined;
     target: IdentityControlDescriptor;
     requester_pid: number;
@@ -37,6 +39,13 @@ export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
 export declare const identityControlKey: (cli: string, sessionId: string) => string;
 export declare const identityRequestKey: (id: string) => string;
 export declare const identityGeneration: (token?: string) => string | null;
+/** T1033. One local record per name, written only when a new lease is minted. */
+export declare function rememberIdentityClaim(store: Store, name: string, token: string, cli: string, session: string, project: string, epoch: number): void;
+/** Read the original issue, never today's seat. A missing or displaced binding has no release proof. */
+export declare function identityClaim(db: DatabaseSync, name: string, token: string, cli: string, session: string, project: string): {
+    generation: string;
+    seat_epoch: number;
+} | null;
 export declare function publishIdentityControl(store: Store, descriptor: IdentityControlDescriptor): void;
 export declare function findIdentityControl(store: Store, cli: string, sessionId: string): IdentityControlDescriptor;
 /** T967: a shell of an agy conversation that no tool call named asks its process's MCP transport for the conversation's own
@@ -70,7 +79,7 @@ export interface CallerProof {
 /** All process inspection precedes the operation's transaction. Missing proof never authorizes it. */
 /** reuseTable (T929): only the first, selecting proof of a lease check passes it; every re-check, request and holder proof reads fresh. */
 export declare function inspectIdentityControlCaller(target: IdentityControlDescriptor, requesterPid: number, requesterStart: string, reuseTable?: boolean): CallerProof;
-export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string, expectedEpoch?: number): IdentityControlRequest;
+export declare function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string, expectedEpoch?: number, expectedGeneration?: string): IdentityControlRequest;
 export declare function pendingIdentityControls(store: Store, controlKey: string): IdentityControlRequest[];
 /** Mutation and receipt share a transaction; failed callbacks roll back before the failure receipt. */
 export declare function consumeIdentityControl(store: Store, request: IdentityControlRequest, current: IdentityControlDescriptor, proof: {
