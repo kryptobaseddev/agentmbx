@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.109
 
 - **Relayed MCP sessions no longer fail heartbeats and tool calls as "process status is unknown" under load (T1030).** Since 0.5.108 (T997), sessions in one process share one off-loop ps evidence read, but on the loop only the session that started it could use the table once it was past its 1 s window; every session that joined the read, or had judged a recent table fresh and then waited, answered unknown, so `renew` threw `IDENTITY_STATUS_UNKNOWN` for the same sessions every minute. A call now answers from the read it awaited or the table it judged fresh. A process born since that read is absent from it and stays unknown, never dead, and the loop still never reads ps synchronously.
 - **Unbound startup output says the next step once (T1026).** With no identity claimed, 49 project identities and a live lead, `mbx_whoami`, `mbx_inbox` and `mbx_handoff` each stay at most 1,200 bytes (text plus structured content; whoami was 22,550). The claim or register step is said once, in the text every client sees; the structured `next` field is now the pointer `"see text"`. Whoami's structured content keeps its fields, lists at most five `project_identities` (name and claimable, claimable first) and adds `identity_counts`. The claimable list in the guidance and the session-start hook shows at most five names, then `+N more: mbx_identity list`.
