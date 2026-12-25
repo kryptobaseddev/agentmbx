@@ -506,11 +506,17 @@ test("grok hooks (T668): a released mailbox is invited by name and stays unclaim
     const content = (result as { content?: { type?: string; text?: string }[] }).content ?? [];
     return content.find((part) => part.type === "text")?.text ?? "";
   };
-  const who = JSON.parse(body(await second.callTool({ name: "mbx_whoami", arguments: {} }))) as { agent: string | null; unbound?: boolean };
+  // T1026: an unbound whoami's text is the step itself, so a text-only client learns how to claim; the fields are structured content.
+  const unboundWho = async () => {
+    const r = await second.callTool({ name: "mbx_whoami", arguments: {} });
+    assert.match(body(r), /no mailbox identity yet.*"action":"claim"/s);
+    return r.structuredContent as { agent: string | null; unbound?: boolean };
+  };
+  const who = await unboundWho();
   assert.equal(who.agent, null);
   assert.equal(who.unbound, true);
   expectInvite(hook(home, "post-tool", sid), "PostToolUse");
-  const whoAfter = JSON.parse(body(await second.callTool({ name: "mbx_whoami", arguments: {} }))) as { agent: string | null; unbound?: boolean };
+  const whoAfter = await unboundWho();
   assert.equal(whoAfter.agent, null);
   assert.equal(whoAfter.unbound, true);
   const still = n.store.db.prepare("SELECT release_reason, released_at FROM identity_leases WHERE name='worker'").get() as { release_reason: string; released_at: number | null };
