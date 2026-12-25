@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // T846: source-owned AgentMBX capability inventory. Every surface is read from source, so the list cannot drift:
 // CLI commands (the HELP text), MCP tools, resources and prompts (registrations), daemon HTTP routes,
-// relay routes, cloud endpoints this client calls, daemon background jobs and every src module.
+// daemon RPC verbs, relay routes, cloud endpoints this client calls, daemon background jobs and every src module.
 // Verdicts (keep / consolidate / remove, with a reason and review state) live in inventory/verdicts.json.
 //   node scripts/capability-inventory.mjs           print the inventory as markdown
 //   node scripts/capability-inventory.mjs --json    print it as JSON
+//   node scripts/capability-inventory.mjs --surface daemon-rpc:identity.release   one full record as JSON
 //   node scripts/capability-inventory.mjs --summary   bounded JSON counts and links to the full report
 //   node scripts/capability-inventory.mjs --check   exit 1 if a surface has no verdict or a verdict names no surface
 import { readFileSync, readdirSync, existsSync, realpathSync } from "node:fs";
@@ -53,6 +54,15 @@ export function surfaces({ discoverTests = true } = {}) {
   for (const m of body.matchAll(/server\.registerTool\("([a-z_]+)"/g)) add("mcp-tool", m[1], "src/mcp.ts", testsMatching(new RegExp(`["']${m[1]}["']`)));
   for (const m of body.matchAll(/server\.registerResource\("[^"]+", "([^"]+)"/g)) add("mcp-resource", m[1], "src/mcp.ts", testsMatching(new RegExp(esc(m[1]))));
   for (const m of body.matchAll(/server\.registerPrompt\("([a-z_]+)"/g)) add("mcp-prompt", m[1], "src/mcp.ts", testsMatching(new RegExp(`["']${m[1]}["']`)));
+
+  // Read the public contract without importing the daemon or counting private jobs such as mcp.backlog.
+  const rpcFile = "src/daemon-rpc.ts";
+  const declaration = source[rpcFile]?.match(/^export\s+const\s+RPC_VERBS\s*=\s*(\[[^\]]*\])\s*as\s+const\s*;/m);
+  if (!declaration) throw new Error("Cannot inventory RPC_VERBS in " + rpcFile);
+  const verbs = JSON.parse(declaration[1]);
+  if (!verbs.length || new Set(verbs).size !== verbs.length || verbs.some(v => typeof v !== "string" || !v.trim()))
+    throw new Error("Expected unique, nonempty RPC_VERBS in " + rpcFile);
+  for (const verb of verbs) add("daemon-rpc", verb, rpcFile, testsMatching(new RegExp("rpc\\([\"']" + esc(verb) + "[\"']")));
 
   // Count exact dispatch paths, including version aliases sharing one handler.
   // Outbound calls and prefix checks (e.g. the relay's /v2/ check) are not routes.
@@ -103,15 +113,24 @@ export function check(all = surfaces({ discoverTests: false }), v = loadVerdicts
   return problems;
 }
 
-function render(fmt) {
+function render(fmt, id) {
   const all = surfaces({ discoverTests: false }), v = loadVerdicts();
   const rows = all.map(s => {
     const x = v.surfaces[s.id] ?? {}, tests = Array.isArray(x.tests) ? x.tests : [];
-    return { ...s, ...x, tests, coverage: tests.length ? "runtime-tested" : "untested" };
+    return { ...s, ...x, tests, coverage: tests.length ? "historical-test-only" : "untested" };
   });
-  if (fmt === "summary") {
+  if (fmt === "surface" || fmt === "summary") {
     const integrityErrors = check(all, v.surfaces).length;
     if (integrityErrors) process.exitCode = 1;
+    const full = "node scripts/capability-inventory.mjs --json";
+    if (fmt === "surface") {
+      const matches = rows.filter(row => row.id === id);
+      if (matches.length !== 1) {
+        process.exitCode = 1;
+        return JSON.stringify({ error: matches.length ? "ambiguous surface" : "unknown surface", full });
+      }
+      return JSON.stringify({ surface: matches[0], namedGaps: v.gaps?.length ?? 0, integrityErrors, full });
+    }
     return JSON.stringify({
       total: rows.length,
       pendingReview: rows.filter(r => r.review !== "source-reviewed").length,
@@ -120,7 +139,8 @@ function render(fmt) {
       verdicts: Object.fromEntries(["keep", "consolidate", "remove"].map(k => [k, rows.filter(r => r.verdict === k).length])),
       integrityErrors,
       evidence: "Reviewed test links only. No tests were executed.",
-      full: "node scripts/capability-inventory.mjs --json",
+      lookup: "node scripts/capability-inventory.mjs --surface <kind>:<name>",
+      full,
       check: "node scripts/capability-inventory.mjs --check",
     });
   }
@@ -128,9 +148,9 @@ function render(fmt) {
   const kinds = uniq(rows.map(r => r.kind)), count = (k, f) => rows.filter(r => r.kind === k && f(r)).length;
   const lines = ["# AgentMBX capability inventory (T846)", "",
     "Generated from source by `node scripts/capability-inventory.mjs`; verdicts in `inventory/verdicts.json`; `test/capability-inventory.test.ts` fails when a surface has no verdict.", "",
-    "Coverage states: **runtime-tested** = a reviewer confirmed at least one test file in this repo exercises the surface (CI runs every test file; tests that only grep source do not count); **untested** = none does. Review states: **source-reviewed** = a reviewer read the owning code for this verdict; **inventoried** = listed with a verdict from its description only.", "",
-    "| kind | surfaces | runtime-tested | untested | source-reviewed | keep | consolidate | remove |", "|---|---|---|---|---|---|---|---|",
-    ...kinds.map(k => `| ${k} | ${count(k, () => true)} | ${count(k, r => r.coverage === "runtime-tested")} | ${count(k, r => r.coverage === "untested")} | ${count(k, r => r.review === "source-reviewed")} | ${count(k, r => r.verdict === "keep")} | ${count(k, r => r.verdict === "consolidate")} | ${count(k, r => r.verdict === "remove")} |`), ""];
+    "**historical-test-only** means a reviewed test file is linked. **untested** means no test is linked. This report does not run tests. **source-reviewed** means a reviewer read the implementation. **inventoried** means the verdict relies on the description alone.", "",
+    "| kind | surfaces | historical-test-only | untested | source-reviewed | keep | consolidate | remove |", "|---|---|---|---|---|---|---|---|",
+    ...kinds.map(k => `| ${k} | ${count(k, () => true)} | ${count(k, r => r.coverage === "historical-test-only")} | ${count(k, r => r.coverage === "untested")} | ${count(k, r => r.review === "source-reviewed")} | ${count(k, r => r.verdict === "keep")} | ${count(k, r => r.verdict === "consolidate")} | ${count(k, r => r.verdict === "remove")} |`), ""];
   if (v.gaps?.length) lines.push("## Known gaps (not proven by any current test)", "", ...v.gaps.map(g => `- **${g.id}**: ${g.detail}`), "");
   for (const k of kinds) {
     lines.push(`## ${k}`, "", "| surface | module | coverage | tests | review | verdict | reason |", "|---|---|---|---|---|---|---|");
@@ -142,9 +162,16 @@ function render(fmt) {
 
 // A symlinked checkout or macOS /var can leave argv[1] different from the resolved module URL.
 if (process.argv[1] && existsSync(process.argv[1]) && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
-  if (process.argv.includes("--check")) {
+  const args = process.argv.slice(2);
+  if (args.includes("--surface")) {
+    if (args.length !== 2 || args[0] !== "--surface" || !args[1] || args[1].startsWith("--")) {
+      console.error("Use --surface <kind>:<name> alone. Quote IDs containing spaces.");
+      process.exit(1);
+    }
+    console.log(render("surface", args[1]));
+  } else if (args.includes("--check")) {
     const all = surfaces({ discoverTests: false }), problems = check(all);
     if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
     console.log(`ok: ${all.length} surfaces, all with verdicts`);
-  } else console.log(render(process.argv.includes("--summary") ? "summary" : process.argv.includes("--json") ? "json" : "md"));
+  } else console.log(render(args.includes("--summary") ? "summary" : args.includes("--json") ? "json" : "md"));
 }
