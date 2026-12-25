@@ -74,14 +74,23 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
 }
 /** T1024: the lead seat refusal code a failed identity request's message leads with (LEAD_EPOCH_STALE, LEAD_SEAT_HELD, ...). */
 export const leadRefusalCode = (error) => error ? /^(LEAD_[A-Z_]+): /.exec(error)?.[1] : undefined;
+/** The state a completed identity result names: bound (claimed), released (the lease ended), co-use (a sibling stopped
+ *  co-using; the live server still holds it) or unbound (nothing was held). */
+const identityState = (r) => r.detached === true
+    ? r.released === true ? "released" : r.co_use === true ? "co-use" : "unbound"
+    : r.agent ? "bound" : "unbound";
 /** The JSON and exit code the CLI prints for an identity request receipt. T1024: a completed one also carries its result as
- *  `identity` and its `seat_epoch` at the top level; a failed one its seat refusal code as `error_code`. */
+ *  `identity` (with `name` and `state` beside `agent`, for readers such as CLEO's parseIdentity) and `seat_epoch`, `unread` and
+ *  `succeeded_to` at the top level; a failed one its seat refusal code as `error_code`. Every receipt field stays. */
 export function identityReceiptJson(receipt) {
     const pending = receipt.status === "pending";
     const result = receipt.status === "completed" && receipt.result && typeof receipt.result === "object" ? receipt.result : undefined;
     const code = receipt.status === "failed" ? leadRefusalCode(receipt.error) : undefined;
+    const lift = (r) => Object.fromEntries(["seat_epoch", "unread", "succeeded_to"].filter((k) => r[k] !== undefined).map((k) => [k, r[k]]));
     return { exitCode: pending ? 75 : receipt.status === "failed" ? 1 : 0, json: { ...receipt, outcome: pending ? "unknown" : receipt.status,
-            ...(result ? { identity: result, ...(result.seat_epoch !== undefined ? { seat_epoch: result.seat_epoch } : {}) } : {}),
+            ...(result ? { identity: { ...result, name: result.agent ?? null, state: identityState(result),
+                    ...(receipt.expected_epoch !== undefined ? { expected_epoch: receipt.expected_epoch } : {}) }, ...lift(result) } : {}),
             ...(code ? { error_code: code } : {}),
-            ...(pending ? { check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) } };
+            // T1024: a pending receipt names its id as receipt_id too, so a reader checks it instead of resubmitting.
+            ...(pending ? { receipt_id: receipt.id, check_command: ["agentmbx", "identity", "result", receipt.id, "--json"] } : {}) } };
 }

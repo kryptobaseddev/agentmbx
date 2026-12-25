@@ -66,7 +66,7 @@ export const encodeAnswer = (r, mono) => {
     const extra = (r.stages ? `,"stages":${JSON.stringify(r.stages)}` : "") + (mono ? `,"mono":${JSON.stringify(mono)}` : "");
     return `${Buffer.from(extra ? `${r.json.slice(0, -1)}${extra}}` : r.json, "utf8").toString("base64")}\n`;
 };
-const failure = (id, code, message, outcome = "none", fix) => ({ v: 1, id, ok: false, error: { code, message, outcome, ...(fix ? { fix } : {}) } });
+const failure = (id, code, message, outcome = "none", fix, details) => ({ v: 1, id, ok: false, error: { code, message, outcome, ...(fix ? { fix } : {}), ...(details ? { details } : {}) } });
 const bad = (code, message, id = null) => Object.assign(new Error(message), { rpc: failure(id, code, message) });
 /** Parse one MBXRPC1 line. Throws { rpc } (a ready answer, outcome none) for anything malformed, unknown or out of range. */
 export function parseRpcLine(line) {
@@ -174,7 +174,7 @@ async function runVerb(node, req, pid, deadlineAt) {
                     const wait = Math.min(a.wait_ms === undefined ? 5000 : a.wait_ms, Math.max(0, left() - 50));
                     const r = await identityRequest(node, req.verb === "identity.claim" ? "claim" : "release", cli, session, s("name"), wait, a.expected_epoch === undefined ? {} : { expectedEpoch: a.expected_epoch });
                     if (r.exitCode === 75)
-                        throw Object.assign(new Error(`identity request ${r.receipt.id} is still pending; do not resubmit`), { code: "IDENTITY_PENDING", outcome: "unknown", fix: `agentmbx identity result ${r.receipt.id} --json` });
+                        throw Object.assign(new Error(`identity request ${r.receipt.id} is still pending; do not resubmit`), { code: "IDENTITY_PENDING", outcome: "unknown", fix: `agentmbx identity result ${r.receipt.id} --json`, details: { receipt_id: r.receipt.id } });
                     // T1024: a seat refusal (LEAD_EPOCH_STALE, ...) keeps its own code, as over MCP and in the CLI receipt's error_code.
                     if (r.exitCode)
                         throw Object.assign(new Error(r.receipt.error ?? "identity request failed"), { code: leadRefusalCode(r.receipt.error) ?? "IDENTITY_REQUEST_FAILED", outcome: "none", fix: `agentmbx identity result ${r.receipt.id} --json` });
@@ -214,7 +214,7 @@ function errorOf(node, req, e) {
         return ["E_BUSY", err.message, "none", "retry later; a send with the same idempotency_key is never sent twice"];
     const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
     if (err?.outcome)
-        return [code, message, err.outcome, err.fix];
+        return [code, message, err.outcome, err.fix, err.details];
     const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_)/.test(code);
     if (!WRITE_VERBS.has(req.verb) || refused)
         return [code, message, "none"];

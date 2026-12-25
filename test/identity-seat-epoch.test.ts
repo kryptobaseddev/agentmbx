@@ -11,6 +11,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { canonical, signData, ulid } from "../src/crypto.ts";
 import { runRpcVerb } from "../src/daemon-rpc.ts";
+import { identityReceiptJson } from "../src/cli-ops.ts";
+import type { IdentityControlReceipt } from "../src/identity-control.ts";
 import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { GLOBAL_SCOPE, leadState, localLeadSeat, makeLeadMode, storeLeadMode } from "../src/lead-seat.ts";
 import { MbxNode } from "../src/node.ts";
@@ -174,4 +176,45 @@ test("T1024: the same stale release is refused alike over MCP, the CLI and daemo
   assert.equal(plain.ok, true, JSON.stringify(plain));
   const data = (plain as { data: Record<string, unknown> }).data;
   assert.deepEqual([data.seat_epoch, (data.identity as Record<string, unknown>).agent], [1, "seat-holder"]);
+  // A request still pending when the call returns names its receipt in error.details, so a caller checks it instead of resubmitting.
+  const pending = await rpc("identity.release", { wait_ms: 0 });
+  assert.equal(pending.ok, false);
+  const err = (pending as { error: { code: string; outcome: string; fix?: string; details?: { receipt_id: string } } }).error;
+  assert.deepEqual([err.code, err.outcome], ["IDENTITY_PENDING", "unknown"]);
+  assert.match(err.details!.receipt_id, /^[0-9a-f-]{36}$/);
+  assert.equal(err.fix, `agentmbx identity result ${err.details!.receipt_id} --json`);
+});
+
+// A copy of the field reads of CLEO's parseIdentity (cleocode packages/core/src/orchestrate/agentmbx.ts, read-only here):
+// the identity is root.identity, else the root; name, state and role from it; unread from the root. Keep in step with it.
+const cleoParseIdentity = (stdout: string) => {
+  const rec = (v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null;
+  const root = rec(JSON.parse(stdout)), identity = rec(root?.identity) ?? root, s = (k: string) => typeof identity?.[k] === "string" ? identity[k] as string : "";
+  return { name: s("name") || null, state: s("state") || "unknown", role: s("role") || null, unread: typeof root?.unread === "number" ? root.unread : 0 };
+};
+
+test("T1024: CLI and RPC identity receipts carry what CLEO's parseIdentity reads, with seat_epoch, expected_epoch and succeeded_to", () => {
+  const base = { v: 1, id: "00000000-0000-4000-8000-000000000000", target: {} as IdentityControlReceipt["target"], requester_pid: 1, requester_start: "x",
+    created_at: 0, expires_at: 1, completed_at: 1, status: "completed" as const };
+  const receipt = (action: "claim" | "release", result: Record<string, unknown>, expected?: number) =>
+    identityReceiptJson({ ...base, action, ...(action === "claim" ? { name: "seat-lead" } : {}), ...(expected === undefined ? {} : { expected_epoch: expected }), result } as IdentityControlReceipt).json;
+  for (const succeeded of [true, false]) {
+    const json = receipt("claim", { agent: "seat-lead", address: "seat-lead@alpha", role: "lead", unread: 7, seat_epoch: 2, succeeded_to: succeeded }, 1);
+    assert.deepEqual(cleoParseIdentity(JSON.stringify(json)), { name: "seat-lead", state: "bound", role: "lead", unread: 7 });
+    const id = json.identity as Record<string, unknown>;
+    assert.deepEqual([id.agent, id.seat_epoch, id.expected_epoch, id.succeeded_to], ["seat-lead", 2, 1, succeeded]);
+    assert.deepEqual([json.seat_epoch, json.unread, json.succeeded_to, json.expected_epoch, json.status, json.outcome, json.name], [2, 7, succeeded, 1, "completed", "completed", "seat-lead"], "existing and top-level fields stay");
+  }
+  const states = [[{ agent: "seat-lead", released: true, detached: true, seat_epoch: 2 }, "released"],
+    [{ agent: "seat-lead", released: false, detached: true, co_use: true, seat_epoch: 2 }, "co-use"],
+    [{ agent: "seat-lead", released: false, detached: true, seat_epoch: 2 }, "unbound"]] as const;
+  for (const [result, state] of states) {
+    const json = receipt("release", result, 2);
+    assert.deepEqual(cleoParseIdentity(JSON.stringify(json)), { name: "seat-lead", state, role: null, unread: 0 });
+    assert.deepEqual([(json.identity as Record<string, unknown>).released, json.seat_epoch, json.expected_epoch], [result.released, 2, 2]);
+  }
+  const waiting = identityReceiptJson({ ...base, action: "release", status: "pending" } as IdentityControlReceipt);
+  assert.deepEqual([waiting.exitCode, waiting.json.outcome, waiting.json.receipt_id, waiting.json.id], [75, "unknown", base.id, base.id], "a pending receipt names its id");
+  const refused = identityReceiptJson({ ...base, action: "release", expected_epoch: 1, status: "failed", error: "LEAD_EPOCH_STALE: the lead seat is at epoch 2, not 1" } as IdentityControlReceipt);
+  assert.deepEqual([refused.exitCode, refused.json.error_code, refused.json.identity], [1, "LEAD_EPOCH_STALE", undefined]);
 });
