@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.5.117
+- **A lead that crashed gets its own seat back at once (T1101).** A new session claiming the lead's own name with `expected_epoch` no longer waits for the old heartbeat to be 600 s old when the old holder process is proven gone (exited, or its pid reused with a different birth) and no session of it still runs. Any other agent still waits, and a silent, unverified or remote holder is never replaced this way.
+
 ## 0.5.116
 - **An MBXRPC1 send to a live session no longer stalls on a full process table read (T1092).** The send's delivery receipt captures the recipient's wake identity, and that capture read the whole process table (`ps -A`, 30-40 ms on a busy host) whenever the 2 s table cache had aged out, before answering. Inside an MBXRPC1 request the request's own targeted reads already answer both pids (before and under the lease write), so the capture now skips the table there; the wake pass and other callers keep the read. With sends paced 250 ms apart, about one in eight paid the stall, which set CLEO's 10-run direct p95. `bench/integration.ts --gap <ms>` paces pooled MBXRPC1 calls the way CLEO's harness does, and `--stages --json` writes every call's stages and client segments.
 - **A stale heartbeat never costs a running lead its seat or mail (T1031).** The daemon's succession pass, the reassign rung and `lead inbox` moves now need proof that the holder is gone: its process exited (or it released) and no session of it runs, the rule `mbx_identity claim` already used. A lead that only missed heartbeats stays designated and shows as `stale` with evidence `unknown` ("heartbeat stale, not proven gone"), no longer `lease-lost`; the owner is still told at 3600 s. A reassign rung held for that reason forwards the work once the holder is proven gone.

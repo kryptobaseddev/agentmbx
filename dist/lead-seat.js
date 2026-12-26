@@ -9,9 +9,10 @@ import { canonical, fingerprint, signData, ulid, verifyData } from "./crypto.js"
 import { LEAD_DEFAULT_TTL_MS, LEAD_MAX_TTL_MS, LeadRevocationSchema, legacyHead, signedBy } from "./lead-record.js";
 import { activityKey, MCP_HEARTBEAT_MS, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
 import { identityGeneration } from "./identity-control.js";
-import { inspectLeaseProcesses, UNKNOWN_PROCESS } from "./identity-leases.js";
+import { inspectLeaseProcesses, processGone, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { livenessOf } from "./liveness.js";
 import { sessionRowLive } from "./node.js";
+import { recordedStartEpochMs } from "./proc.js";
 import { allocateProjectMailbox, projectMailboxByKey } from "./project-mailbox.js";
 import { resolveProject } from "./project-key.js";
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -337,6 +338,19 @@ export const livenessEvidence = (l) => l.state === "active" || l.state === "idle
  *  LEAD_STALE_MS old or more, or it released; and in every case no live session row of its harness remains (T699). */
 export const provenDead = (l) => !!l && l.session_running === false
     && (l.state === "released" || ((l.state === "dead" || l.state === "pid-reused") && l.heartbeat_age_s !== null && l.heartbeat_age_s * 1000 >= LEAD_STALE_MS));
+/** T1101: the same lead skips the stale interval after a local crash. Its own seat only, on the seat's own host, with the
+ *  holder process proven gone against its recorded birth and no harness session left; read under the appointment's lock. */
+function canReclaim(store, state, agent, probe) {
+    const l = state.liveness;
+    if (state.head?.agent !== agent || l?.scope !== "native" || !l.authoritative || l.session_running !== false
+        || (l.state !== "dead" && l.state !== "pid-reused"))
+        return false;
+    const row = store.db.prepare("SELECT holder_pid, holder_start FROM identity_leases WHERE name=?").get(agent);
+    if (!row || typeof row.holder_pid !== "number" || typeof row.holder_start !== "string" || !Number.isFinite(recordedStartEpochMs(row.holder_start)))
+        return false;
+    // A reused pid: compare parsed starts, since two spellings can name one birth.
+    return l.state === "dead" || processGone(row.holder_start, probe.inspect?.(row.holder_pid) ?? UNKNOWN_PROCESS);
+}
 /** The queryable lead state of one project. Metadata only: no keys, lease tokens, signatures or mail. */
 export function leadState(node, project, now = new Date(), probe = {}) {
     const key = resolveProject(project).key;
@@ -405,7 +419,7 @@ export function leadStateBrief(node, project, probe = {}) {
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
  * claiming (T1024, mbx_identity claim with expected_epoch): the caller binds `agent`'s lease in its own enclosing transaction, so
  * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there).
- * Every caller replaces a stale holder only when provenDead (T1031).
+ * Every caller replaces a stale holder only when provenDead (T1031); a claiming lead also reclaims its own seat at once after a proven crash (T1101).
  */
 export function appointLead(node, o) {
     const now = o.now ?? new Date(), ttl = o.ttlMs ?? LEAD_DEFAULT_TTL_MS;
@@ -432,7 +446,8 @@ export function appointLead(node, o) {
         if (state.state === "live")
             fail("LEAD_SEAT_HELD", `${state.head.agent}@${state.head.host} holds the lead seat live at epoch ${state.epoch}`);
         // D049/D050: succession replaces a stale lead, never one that is merely unseen from here or a verification fault.
-        if (state.state === "stale" && state.liveness && ["stale", "dead", "pid-reused"].includes(state.liveness.state) && !provenDead(state.liveness))
+        if (state.state === "stale" && state.liveness && ["stale", "dead", "pid-reused"].includes(state.liveness.state) && !provenDead(state.liveness)
+            && !(o.claiming && canReclaim(node.store, state, o.agent, probe)))
             fail("LEAD_HOLDER_NOT_DEAD", `succession replaces only a holder proven gone (MCP process gone and its harness session ended): ${state.liveness?.reason ?? state.reason}`);
         if (state.evidence === "unknown")
             fail("LEAD_SEAT_UNKNOWN", `the lead's liveness is unknown here (${state.reason}); only the owner (lead set) can replace it`);
