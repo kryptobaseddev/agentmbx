@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.119
+
+- Sending to a session that runs two AgentMBX connectors no longer reads every process on the host first: the wake check reads only the few processes it needs (T1110).
+
 ## 0.5.118
 - Codex sessions can be woken again: when a connector's own state and its conversation both resumed one mailbox, the second replaced the session's key without updating the lease, and every wake was then refused as "could not be verified". Both now use one key, and a daemon restart repairs sessions already in that state (T1108).
 - **A Grok session with its own home folder binds its real session id (T1105).** The daemon's MCP relay read Grok's session list from the daemon's home, not the connecting session's `GROK_HOME`, so such a session held a provisional id and missed session switches. When a process cannot see the holder's Grok profile, a takeover based only on silence is refused.
