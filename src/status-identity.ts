@@ -2,7 +2,7 @@
 // it never grants anything. Resolution is exact: the provider's current session id, then that provider process's own
 // bindings (one live holder under that pid), else unbound. It never guesses from a directory or a shared default name,
 // because in a folder used by several agents that name belongs to whoever registered it first (owner report 2026-10-02).
-import { fingerprint } from "./crypto.ts";
+import { canonical, fingerprint, sha256 } from "./crypto.ts";
 import { sharedConversationCli } from "./cli-identity.ts";
 import type { MbxNode } from "./node.ts";
 import { claudeSessionId } from "./proc.ts";
@@ -30,6 +30,16 @@ export function statusHintPids(node: MbxNode, cli: string, sid: string): number[
   const prefix = sessionHintKey(cli, 0).slice(0, -1);
   return (node.store.db.prepare("SELECT k FROM kv WHERE k GLOB ? AND json_valid(v) AND json_extract(v,'$.session_id')=?").all(`${prefix}*`, sid) as { k: string }[])
     .map((r) => Number(r.k.slice(prefix.length))).filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+}
+
+/** T1065: where a proven session.join records the CLEO session id beside a harness session's binding (kv). */
+export const cleoSessionKey = (cli: string, harnessSessionId: string) => `cleo-session:${sha256(canonical([cli, harnessSessionId]))}`;
+/** T1066: the CLEO session id a proven join recorded for this harness session, else null. Read-only. */
+export function cleoSessionOf(node: MbxNode, cli: string, harnessSessionId: string): string | null {
+  try {
+    const v = JSON.parse(node.store.get(cleoSessionKey(cli, harnessSessionId)) ?? "null") as { cleo_session_id?: unknown } | null;
+    return typeof v?.cleo_session_id === "string" ? v.cleo_session_id : null;
+  } catch { return null; }
 }
 
 export function resolveStatusIdentity(node: MbxNode, cli: string, o: { sessionId?: string | null; pid?: number | null; birth?: StatusBirth } = {}): StatusIdentity {

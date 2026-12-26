@@ -215,3 +215,36 @@ test("T1045 AC1: /v1/status for the id a resumed Claude reports reads bound thro
   birth = "ps-utc:Fri Dec 25 18:00:00 2026"; // the pid was reborn: another process
   assert.equal((await get()).identity.state, "unbound");
 });
+
+test("T1066: the v2 snapshot carries the session's mailbox, harness and CLEO ids, unread and threads_by_task of its own copies only", async (t) => {
+  const { cleoSessionKey } = await import("../src/status-identity.ts");
+  const { THREADS_BY_TASK_MAX } = await import("../src/hud.ts");
+  const n = newNode();
+  bindSession(n, "opencode", "ses_t1066", "probe-staff");
+  const send = (to: string, subject: string, body: string, thread?: string) =>
+    n.send({ from: "boss", to: [to], subject, body, kind: "message", ...(thread ? { thread, reply_to: thread } : {}) } as unknown as Parameters<MbxNode["send"]>[0]).envelope;
+  const a = send("probe-staff", "first", "about T101 and T102");
+  send("probe-staff", "re", "more on T101", a.id);
+  send("probe-staff", "other thread", "T101 again");
+  const acked = send("probe-staff", "done", "T103 handled");
+  n.ack(acked.id, "probe-staff");
+  for (let i = 0; i < 3; i++) send("someone-else", "theirs", "T101 T104"); // another mailbox's copies never count here
+  for (let i = 0; i < THREADS_BY_TASK_MAX + 2; i++) send("probe-staff", `bulk ${i}`, `T${500 + i}`);
+  n.store.set(cleoSessionKey("opencode", "ses_t1066"), JSON.stringify({ cleo_session_id: "ses_cleo_9", at: Date.now() }));
+  const s = await startServer(n, 0, "127.0.0.1");
+  t.after(() => { s.close(); n.close(); });
+  const { port } = s.address() as AddressInfo;
+  const get = async (sid: string) => await (await fetch(`http://127.0.0.1:${port}/v1/status?cli=opencode&session=${sid}&schema=${encodeURIComponent("mbx.status/v2")}`)).json() as Record<string, any>;
+  const changesBefore = (n.store.db.prepare("SELECT total_changes() c").get() as { c: number }).c;
+  const j = await get("ses_t1066");
+  assert.deepEqual([j.mailbox, j.harness_session_id, j.cleo_session_id, j.unread], ["probe-staff", "ses_t1066", "ses_cleo_9", 3 + THREADS_BY_TASK_MAX + 2]);
+  assert.equal(j.unread, j.inbox.unread);
+  assert.equal(j.threads_by_task.length, THREADS_BY_TASK_MAX, "bounded");
+  assert.deepEqual(j.threads_by_task[0], { task: "T101", unread: 3, threads: 2, last_activity: j.threads_by_task[0].last_activity });
+  const rest = j.threads_by_task.slice(1) as { unread: number; last_activity: string }[];
+  assert.ok(rest.every((x, i) => x.unread === 1 && (i === 0 || rest[i - 1].last_activity >= x.last_activity)), "then most recent first");
+  assert.ok(!j.threads_by_task.some((x: { task: string }) => x.task === "T103" || x.task === "T104"), "acked mail and another mailbox's copies are not counted");
+  assert.equal((n.store.db.prepare("SELECT total_changes() c").get() as { c: number }).c, changesBefore, "read-only");
+  const unbound = await get("ses_nobody");
+  assert.deepEqual([unbound.mailbox, unbound.harness_session_id, unbound.cleo_session_id, unbound.unread, unbound.threads_by_task], [null, "ses_nobody", null, 0, []]);
+});
