@@ -67,6 +67,7 @@ import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-contex
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.js";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
+import { STATUSLINE_CLIS } from "./harness/registry.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.js";
 import { runProbe, storeProbeIO } from "./probe.js";
@@ -244,9 +245,8 @@ const die = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR"
 /** TBD-READ: 6 = no owner inbox-read grant covers this lease-free read (OWNER_GRANT_REQUIRED), or it is metadata-only (OWNER_GRANT_SCOPE). */
 /** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
 const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6, WAIT_TIMEOUT: 7 };
-// T313: every CLI with a statusline adapter. Session files are namespaced by these names, so a
-// statusline can never read another CLI's snapshot.
-const STATUSLINE_CLIS = ["claude", "codex", "kimi", "opencode", "grok", "copilot", "cursor", "gemini", "agy"];
+// T313: every CLI with a statusline adapter (STATUSLINE_CLIS, src/harness/registry.ts). Session files are namespaced by
+// these names, so a statusline can never read another CLI's snapshot.
 /** Help lines for one command (`agentmbx <cmd> --help`). */
 function commandHelp(cmd) {
     const lines = [];

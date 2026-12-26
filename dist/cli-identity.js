@@ -4,6 +4,7 @@ import { findIdentityControl, identityControlKey, identityGeneration, inspectIde
 import { currentCaller, IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAYS_MS } from "./identity-leases.js";
 import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.js";
 import { kimiInstances } from "./kimi-web.js";
+import { REBINDING_CLIS, sharedConversationCli } from "./harness/registry.js";
 const refused = (message) => Object.assign(new Error(message), { code: "IDENTITY_LEASE_REQUIRED" });
 /** Evidence that could not be read: neither a holder nor a refusal, so the caller retries it (T340). */
 const unknownEvidence = (message) => Object.assign(new Error(message), { code: "IDENTITY_STATUS_UNKNOWN" });
@@ -31,9 +32,9 @@ export function assertOwnAgyConversation(cli, session) {
 }
 /** CLIs whose one provider process holds one conversation at a time: /clear, /new and /resume replace the session id
  *  of the same process and the same MCP holder (T460: Hermes TUI/CLI). A multi-session host is not one of them. */
-export const REBINDING_CLIS = ["claude", "hermes"];
-/** CLIs where one provider MCP transport multiplexes multiple conversations per process. */
-export const sharedConversationCli = (cli) => cli === "opencode" || cli === "agy";
+export { REBINDING_CLIS };
+/** CLIs where one provider MCP transport multiplexes multiple conversations per process (src/harness/registry.ts). */
+export { sharedConversationCli };
 /** A live shared-conversation control (OpenCode or Antigravity) under this provider whose lease still matches. A dead pid or a stale generation is not live. */
 function sharedHolderLive(node, descriptor) {
     const evidence = inspectLeaseProcess(descriptor.mcp_pid);
