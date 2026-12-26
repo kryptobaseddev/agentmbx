@@ -115,6 +115,9 @@ test("daemon check runs once per 24 h, notifies once per version, and feeds the 
 
 // Build the real SEA under a throwaway root. Only the test managers are on the CLI's PATH.
 test("standalone CLI installs and removes its service, then checks and replaces only its own binary", async t => {
+  const vars = process.config.variables;
+  if ("single_executable_application" in vars && vars.single_executable_application === false)
+    return t.skip("This Node build disables single executable applications");
   const home = realpathSync(mkdtempSync(join(tmpdir(), "mbx-install-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const scripts = join(home, "scripts"), bin = join(home, "bin"), log = join(home, "calls");
@@ -162,6 +165,7 @@ test("standalone CLI installs and removes its service, then checks and replaces 
     assert.match((await cli("version")).stdout, /1\.0\.0 \(sea,/);
   } finally { files.set(url, asset); }
   assert.match((await cli("update", "--yes")).stdout, /installed agentmbx 9\.9\.9/);
+  if (!mac) assert.equal(readFileSync(log, "utf8").trim().split("\n").at(-1), "systemctl --user restart agentmbx");
   assert.deepEqual(readFileSync(binary), asset);
   assert.equal((await cli("version")).stdout.trim(), "fake agentmbx 9.9.9");
 });
