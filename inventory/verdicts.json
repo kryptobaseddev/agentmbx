@@ -4345,7 +4345,7 @@
   "cli:remote": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "remote.ts remoteMain: the store-free hub client for sandboxes and other providers (Node 20+); bin/agentmbx.js and cli.ts hand `remote` to it before loading the store. Each subcommand is one MCP tools/call to the hub (Cleo Nexus by default).",
+   "reason": "T1093: src/remote.ts:549 exposes a hub client without a daemon or local store. The delegated help covers authentication, tool discovery, mail and polling.",
    "tests": [
     "remote.test.ts"
    ]
@@ -4353,7 +4353,7 @@
   "cli:remote login": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "remote.ts: OAuth discovery (RFC 9728/8414), cached public client registration (RFC 7591) and the device flow (RFC 8628, slow_down, expired_token/access_denied exit 3); tokens in a 0600 remote.json. No overlap with `login`, which enrols a local host.",
+   "reason": "T1093: src/remote.ts:604 starts the hub device flow and stores tokens in a private remote.json. Local login enrols a host.",
    "tests": [
     "remote.test.ts"
    ]
@@ -4361,7 +4361,79 @@
   "cli:remote whoami": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "remote.ts: calls the hub's mbx_whoami and prints the cloud mailbox, address and hub; the remote counterpart of `whoami`, which reads the local store.",
+   "reason": "T1093: src/remote.ts:619 calls mbx_whoami to identify the cloud mailbox, hub and scopes independently of the local identity.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote logout": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:611 removes the selected hub's tokens and retains the registered client for the next login.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote directory": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:632 filters mbx_directory by project, harness and online status so agents can locate a reachable mailbox.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote send": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:645 forwards recipients, thread, project and idempotency key to mbx_send. A required confirmation leaves the message unsent.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:667 separates unread mbx_catchup from paged mbx_inbox with --all, retaining project filters and cursors.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote read": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:683 retrieves one message with mbx_read and labels the body as untrusted in human output.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote ack": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:698 acknowledges up to 100 message IDs with mbx_ack and reports ignored IDs.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote watch": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:707 polls mbx_catchup without acknowledging. The bounded seen set at line 742 can repeat unread mail after it resets.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote tools": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:712 lists the tools available to this hub session using tools/list.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote call": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:717 lets a provider invoke other hub tools with a JSON object, without a dedicated CLI verb per tool.",
    "tests": [
     "remote.test.ts"
    ]
