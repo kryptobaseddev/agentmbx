@@ -38,9 +38,11 @@ test("T1062: a send commits while every ps read is held; the receipts read the t
   // Every ps read (process table or evidence) waits while `hold` exists, and is logged as it starts. Nothing reads ps synchronously on the loop.
   writeFileSync(hook, `
     import { loopSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
+    import { kernelReaderSeams } from ${JSON.stringify(new URL("../src/proc-reader.ts", import.meta.url).href)};
     import { appendFileSync, existsSync } from "node:fs";
     import { isMainThread } from "node:worker_threads";
     procSeams.platform = "darwin";
+    kernelReaderSeams.perl = null; // every process read is a ps read here, so holding ps holds them all (T1077)
     loopSeams.guard = true;
     const { ps, psAsync } = procSeams;
     procSeams.ps = (args, o) => { if (isMainThread && loopSeams.depth > 0) appendFileSync(${JSON.stringify(violations)}, "ps " + args.join(" ") + "\\n"); return ps(args, o); };

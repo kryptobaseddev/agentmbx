@@ -344,7 +344,7 @@ export function startRpcHost(node, peerPid, opts = {}) {
             clearTimeout(timer);
         }
     };
-    const run = (req, pid, deadlineAt, peer) => {
+    const run = async (req, pid, deadlineAt, peer) => {
         const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
         if (hasWorker)
             worker ??= spawn();
@@ -432,8 +432,14 @@ export function startRpcHost(node, peerPid, opts = {}) {
                 return answer({ v: 1, id: req.id, ok: true, data: methodsData() });
             // T1003/T1088: the one worker starts with the first request that needs it, so its start overlaps that request's caller proof.
             // A daemon nobody calls holds no worker (its own isolate and store connection, about 27 MB RSS).
+            // T1117: a worker that cannot start is this request's answer, never a rejection that leaves the caller waiting.
             if (hasWorker)
-                worker ??= spawn();
+                try {
+                    worker ??= spawn();
+                }
+                catch (e) {
+                    return answer(failure(req.id, "E_RPC_WORKER", e.message, "none"));
+                }
             const deadlineAt = at + req.deadline_ms;
             let pid = 0, peer;
             if (CALLER_VERBS.has(req.verb)) {

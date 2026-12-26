@@ -51,4 +51,4 @@ export const SESSION_IDS = {
     agy: [{ kind: "mcp-meta", keys: ["antigravity.google/conversation_id"], pattern: UUID, root: "antigravity.google/root_conversation_id" }],
 };
 /** The harness's MCP _meta session-id source, if its tool calls carry one. */
-export const mcpMetaSessionIds = (cli) => SESSION_IDS[cli]?.find((s) => s.kind === "mcp-meta");
+export const mcpMetaSessionIds = (cli) => (Object.hasOwn(SESSION_IDS, cli) ? SESSION_IDS[cli] : undefined)?.find((s) => s.kind === "mcp-meta");

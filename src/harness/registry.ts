@@ -102,4 +102,4 @@ export const SESSION_IDS: { readonly [K in Harness["id"]]?: readonly SessionIdSo
 
 /** The harness's MCP _meta session-id source, if its tool calls carry one. */
 export const mcpMetaSessionIds = (cli: string): McpMetaSessionIds | undefined =>
-  SESSION_IDS[cli as Harness["id"]]?.find((s): s is McpMetaSessionIds => s.kind === "mcp-meta");
+  (Object.hasOwn(SESSION_IDS, cli) ? SESSION_IDS[cli as Harness["id"]] : undefined)?.find((s): s is McpMetaSessionIds => s.kind === "mcp-meta");

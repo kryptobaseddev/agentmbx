@@ -566,7 +566,7 @@ test("T901 real helper: a project cutover plan is described exactly as the CLI d
     assert.equal(ok(p), cutoverSummary(p as Parameters<typeof cutoverSummary>[0]), op);
   }
   const good = plan("forward-retire", "axiom-lead");
-  for (const bad of [{ ...good, op: "delete" }, { ...good, dest: null }, { ...plan("keep", null), dest: "x" }, { ...good, exp: hours(1) }, { ...good, source: "axiom\u202eqa" },
+  for (const bad of [{ ...good, op: "delete" }, { ...good, dest: null }, { ...plan("keep", null), dest: "x" }, { ...plan("keep", null), dest: 7 }, { ...plan("close", null), dest: ["x"] }, { ...good, exp: hours(1) }, { ...good, source: "axiom\u202eqa" },
     { ...good, extra: 1 }, { ...good, preview: { ...good.preview, pending: -1 } }, { ...good, control: "other" }]) {
     assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
   }
@@ -668,4 +668,12 @@ test("T760: owner session start/status/end go through the Keychain helper and ar
     const events = (n.store.db.prepare("SELECT event FROM audit WHERE event LIKE 'owner.session_%' ORDER BY rowid").all() as { event: string }[]).map((r) => r.event);
     assert.deepEqual(events, ["owner.session_status", "owner.session_start", "owner.session_status", "owner.session_end"]);
   } finally { n.close(); }
+});
+
+test("T1117: the notice shown before a macOS key dialog names the command, never its arguments", async () => {
+  const { signRequester } = await import("../src/owner.ts"), argv = process.argv;
+  try {
+    process.argv = ["node", "agentmbx", "--json", "lead", "set", "private-name", "--reason", "private text"];
+    assert.match(signRequester(), /^agentmbx lead \(pid \d+, parent \d+\)$/);
+  } finally { process.argv = argv; }
 });

@@ -31,3 +31,7 @@ test("T1050 AC1: contextFor reads _meta only through the registry source", () =>
   assert.match(body, /mcpMetaSessionIds\(env\.cli\)/);
   assert.doesNotMatch(body, /meta\?*\.(?:threadId|sessionID|\[["'])/);
 });
+
+test("T1117: a harness name found on Object.prototype has no session-id source and does not throw", () => {
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) assert.equal(mcpMetaSessionIds(name), undefined);
+});

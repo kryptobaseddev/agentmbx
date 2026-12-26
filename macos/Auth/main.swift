@@ -335,9 +335,11 @@ func summarizeRaw(_ o: [String: Any]) throws -> String {
       let issued = parseDate(o["iat"] as? String), let exp = o["exp"] as? String, let expires = parseDate(exp),
       expires > issued, expires.timeIntervalSince(issued) <= 15 * 60
     else { throw Refusal(reason: "incomplete project cutover plan") }
+    // T1117: checked before the cast, which would turn a present non-string into "no destination".
+    guard o["dest"] is String || o["dest"] is NSNull else { throw Refusal(reason: "incomplete project cutover plan") }
     let dest = o["dest"] as? String
     let moves = op == "transfer" || op == "forward-retire"
-    guard moves == (dest != nil), (dest == nil || o["dest"] is String) else { throw Refusal(reason: "project cutover destination does not match its operation") }
+    guard moves == (dest != nil) else { throw Refusal(reason: "project cutover destination does not match its operation") }
     if let d = dest { guard (1...200).contains(d.count) else { throw Refusal(reason: "incomplete project cutover plan") } }
     guard ([id, project, key, source, exp] + (dest.map { [$0] } ?? [])).allSatisfy({ clean($0, Int.max) == $0 })
     else { throw Refusal(reason: "project cutover plan contains ambiguous display text") }

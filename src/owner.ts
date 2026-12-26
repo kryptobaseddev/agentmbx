@@ -193,10 +193,11 @@ export async function ownerKeyTrust(action: "check" | "set", helper = authHelper
   return action === "set" && result === true ? ownerKeyTrust("check", helper) : result;
 }
 
-/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. */
+/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. T1117: the command word only; its
+ *  arguments can hold private values, and the request's own summary already says what is signed. */
 export function signRequester(): string {
-  const args = process.argv.slice(2).filter((a) => !/^--?(json|yes)$/.test(a)).join(" ").slice(0, 120);
-  return `agentmbx ${args || "(library call)"} (pid ${process.pid}, parent ${process.ppid})`;
+  const command = process.argv.slice(2).find((a) => /^[a-z][a-z-]{0,30}$/.test(a));
+  return `agentmbx ${command ?? "(library call)"} (pid ${process.pid}, parent ${process.ppid})`;
 }
 
 // ---- file backend -----------------------------------------------------------------------------------------------

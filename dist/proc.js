@@ -403,7 +403,12 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
     }
     else if (needsTable && cache)
         since.table = Math.min(wall, cache.at); // judged fresh: it answers even if the handler runs past its window
-    const open = live.filter((pid) => !settled(pid)), kept = psEvidence, table = kept?.table;
+    let open = live.filter((pid) => !settled(pid));
+    // T1077: the kernel reader decides just these pids; one `ps -A` of a loaded host outlives its timeout, and every session sharing
+    // it was then told "process status is unknown". What the kernel leaves undecided still reads the table.
+    if (!fresh && open.length)
+        open = await kernelEvidence(open);
+    const kept = psEvidence, table = kept?.table;
     let evidenceAt = null;
     if (fresh || (open.length && (!table || performance.now() - kept.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
         reads.push(evidenceAt = evidenceRead ??= (async () => {
@@ -436,6 +441,16 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
     if (at !== null)
         since.mono = Math.min(since.mono, at);
     return since;
+}
+/** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
+export const leaseEvidenceSink = { keep: null };
+/** Read `pids` from the kernel into the lease evidence cache; returns the ones still undecided. This process's own birth stays with ps. */
+async function kernelEvidence(pids) {
+    const keep = leaseEvidenceSink.keep, want = pids.filter((pid) => pid !== process.pid);
+    if (!keep || !want.length || want.length > PROBE_MAX || !kernelReaderOn())
+        return pids;
+    const at = performance.now(), read = await readKernelProcs(want, KERNEL_READ_MAX_MS);
+    return pids.filter((pid) => { const p = read?.get(pid); return !p || !keep(pid, at, p); });
 }
 let argv0 = null;
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call

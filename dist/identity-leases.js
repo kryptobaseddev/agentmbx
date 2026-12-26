@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.js";
 import { noteLockedMiss, underWriteLock } from "./write-lock.js";
-import { _resetPsEvidenceCache, currentProcView, onProcLoop, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.js";
+import { _resetPsEvidenceCache, currentProcView, leaseEvidenceSink, loopSeams, onProcLoop, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.js";
 const callerContext = new AsyncLocalStorage();
 export const currentCaller = () => callerContext.getStore() ?? { pid: process.pid, invoker: process.ppid, env: process.env };
 /** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
@@ -66,6 +66,18 @@ export function inspectLeaseProcess(pid) {
 const EVIDENCE_CACHE_MS = 1_000;
 const EVIDENCE_CACHE_STALE_MS = 10 * EVIDENCE_CACHE_MS;
 const evidenceCache = new Map();
+/** T1077: a prefetch's kernel answers. A process we may not signal is not kept: the ps path judges it. */
+leaseEvidenceSink.keep = (pid, at, p) => {
+    if (p !== "gone")
+        try {
+            process.kill(pid, 0);
+        }
+        catch {
+            return false;
+        }
+    evidenceCache.set(pid, { value: p === "gone" ? { alive: false, start: null } : { alive: true, start: p.start }, at });
+    return true;
+};
 /**
  * Only an answer can be cached: a live process with its birth time, or a pid proven gone. An unknown answer (ps failed or
  * timed out, a pid missing from the table while it still answers signals, a process we may not signal) is returned but never
@@ -195,7 +207,8 @@ export function inspectLeaseProcesses(pids) {
             continue;
         }
         const cached = evidenceCache.get(pid);
-        if (cached && now - cached.at <= EVIDENCE_CACHE_MS)
+        // On the MCP loop, what this call's prefetch read answers however long the call then waited, as the ps table does (T1030).
+        if (cached && (now - cached.at <= EVIDENCE_CACHE_MS || (onProcLoop() && cached.at >= loopSeams.sinceMono)))
             out.set(pid, cached.value);
         else
             missing.push(pid);

@@ -119,6 +119,12 @@ export declare function prefetchProcEvidence(pids?: () => number[], settled?: (p
     mono: number;
     table: number;
 }>;
+/** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
+export declare const leaseEvidenceSink: {
+    keep: ((pid: number, at: number, p: {
+        start: string;
+    } | "gone") => boolean) | null;
+};
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
  *  read none or the read failed, which callers treat as unknown. */
 export declare const loopArgv0: () => Map<number, string> | null;

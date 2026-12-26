@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { activityKey } from "../src/identity-availability.ts";
 import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
-import { dueLeadReminders, isLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
+import { dueLeadReminders, sendLeadReminders, isLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { GLOBAL_SCOPE, appointLead, effectiveMode, leadState, localLeadSeat, makeLeadMode, storeLeadMode, type EffectiveMode, type LeadMode } from "../src/lead-seat.ts";
 import { LEAD_REPLACE_STALE_MS, planSuccession, rankCandidates, runLeadSuccession, seatViewOf, successionCandidates, type SeatView, type SuccessionCandidate } from "../src/lead-succession.ts";
 import { MbxNode } from "../src/node.ts";
@@ -421,10 +421,13 @@ test("T892: an owner lead record is reminded once at 7 days and once at 48 h bef
   const w = world(t);
   w.lead("keeper", 10 * 86_400 * S); // expires at T0 + 10 days
   const at = (days: number) => new Date(w.T0 + days * 86_400 * S);
-  assert.deepEqual(dueLeadReminders(w.n, at(1)), [], "more than 7 days left: nothing");
-  assert.deepEqual(dueLeadReminders(w.n, at(4)).map((r) => [r.record.agent, r.stage]), [["keeper", "7d"]]);
-  assert.deepEqual(dueLeadReminders(w.n, at(5)), [], "the 7-day notice is sent once");
-  assert.deepEqual(dueLeadReminders(w.n, at(8.5)).map((r) => r.stage), ["48h"]);
-  assert.deepEqual(dueLeadReminders(w.n, at(9)), []);
-  assert.deepEqual(dueLeadReminders(w.n, at(11)), [], "lapsed: no reminder");
+  const sent = (days: number) => { const out: string[][] = []; sendLeadReminders(w.n, (r) => out.push([r.record.agent, r.stage]), at(days)); return out; };
+  assert.deepEqual(sent(1), [], "more than 7 days left: nothing");
+  sendLeadReminders(w.n, () => { throw new Error("db busy"); }, at(4));
+  assert.equal(dueLeadReminders(w.n, at(4)).length, 1, "T1117: a reminder whose send failed is still due");
+  assert.deepEqual(sent(4), [["keeper", "7d"]], "and the next pass sends it");
+  assert.deepEqual(sent(5), [], "the 7-day notice is sent once");
+  assert.deepEqual(sent(8.5), [["keeper", "48h"]]);
+  assert.deepEqual(sent(9), []);
+  assert.deepEqual(sent(11), [], "lapsed: no reminder");
 });
