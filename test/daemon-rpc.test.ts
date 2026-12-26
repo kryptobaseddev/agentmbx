@@ -753,6 +753,26 @@ test("review 6 and unknown-retry: a re-check reads its own fresh evidence; unkno
   });
 });
 
+test("T1106: a read slower than the view's age limit answers the walk that waited for it, once", (t) => {
+  const me: FreshRead = { ppid: 4_000_002, start: "ps-utc:Mon Jan 1 00:00:00 2001" }, saved = { ...procReadSeams };
+  t.after(() => { Object.assign(procReadSeams, saved); });
+  const pause = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+  let reads = 0, slow = ProcView.VIEW_MAX_AGE_MS + 50;
+  procReadSeams.readSync = (pids) => { reads++; pause(slow); return new Map(pids.map((p): [number, FreshRead] => [p, me])); };
+  const view = new ProcView();
+  view.lookupMany([4_000_001, 4_000_002]);
+  view.lookup(4_000_001); view.lookup(4_000_002);
+  assert.equal(reads, 1, "the slow read is fresh when it arrives, so nothing reads again");
+  slow = 0;
+  pause(ProcView.VIEW_MAX_AGE_MS + 50);
+  view.lookup(4_000_001);
+  assert.equal(reads, 2, "past the limit after it arrived, it reads again");
+  const restore = view.since();
+  view.lookup(4_000_001);
+  assert.equal(reads, 3, "a re-check never takes a read that began before it");
+  restore();
+});
+
 test("T958: a re-check reads the parents its selection walked in the same fresh read, not one read per parent", async (t) => {
   const { execFileSync, spawn } = await import("node:child_process");
   const { inspectIdentityControlCaller } = await import("../src/identity-control.ts");

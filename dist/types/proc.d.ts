@@ -149,7 +149,8 @@ export declare const procReadSeams: {
 };
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */

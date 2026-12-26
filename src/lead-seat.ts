@@ -361,8 +361,16 @@ export function leadLiveness(node: MbxNode, o: { agent: string; host: string; ke
   const sessionRunning = (anyId = row.session_id.startsWith("mcp-")): boolean | undefined => {
     const rows = node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND (? OR session_id=?)").all(o.agent, row.cli, anyId ? 1 : 0, row.session_id) as
       { pid: number | null; pid_start: string | null; updated_at: string }[];
-    if (rows.some((r) => sessionRowLive(r, o.now))) return true;
-    return rows.some((r) => r.pid && o.now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && (r.pid_start ? processUnread(r.pid) : alive(r.pid))) ? undefined : false;
+    // T1104: checked on both sides of the live check. The cached table can expire between two reads, and one that failed must not be
+    // forgotten because the other answered.
+    const unproven = (r: (typeof rows)[number]) => !!r.pid && o.now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && (r.pid_start ? processUnread(r.pid) : alive(r.pid));
+    let unread = false;
+    for (const r of rows) {
+      const before = unproven(r);
+      if (sessionRowLive(r, o.now)) return true;
+      unread ||= before || unproven(r);
+    }
+    return unread ? undefined : false;
   };
   // T1031: a lease that expired for want of a heartbeat says nothing about its holder, so that process is still read below.
   const idled = row.released_at !== null && row.release_reason === "idle";

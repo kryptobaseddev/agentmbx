@@ -579,7 +579,8 @@ export const procReadSeams = {
 };
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */
@@ -594,9 +595,10 @@ export class ProcView {
     constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
     left() { return Math.min(1000, this.deadlineAt - Date.now()); }
     keep(at, reads) {
+        const done = performance.now();
         for (const [pid, p] of reads) {
             if (p)
-                this.seen.set(pid, { at, p });
+                this.seen.set(pid, { at, done, p });
             else
                 this.seen.delete(pid);
         }
@@ -613,7 +615,7 @@ export class ProcView {
         for (const pid of validPids(pids)) {
             this.asked.add(pid);
             const s = this.seen.get(pid);
-            if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS)
+            if (s && s.at >= this.notBefore && now - s.done <= ProcView.VIEW_MAX_AGE_MS)
                 out.set(pid, s.p);
             else
                 missing.push(pid);
