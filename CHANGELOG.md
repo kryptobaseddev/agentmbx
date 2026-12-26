@@ -2,6 +2,7 @@
 
 ## Unreleased
 - **Each harness's MCP session-id source is registry data (T1050).** The `_meta` keys and id patterns that name a Codex thread, OpenCode session or Antigravity conversation moved from `src/mcp.ts` into `src/harness/registry.ts` (`SESSION_IDS`), and the hook's disconnect note uses `REBINDING_CLIS` instead of its own Claude/Hermes list. No behaviour change.
+- **Check recent sends without paging through history (T1098).** `agentmbx receipts recent --limit 7` returns the same delivery summary as `mbx_delivery` for the current sender. The limit counts messages and keeps every recipient. `mbx_sent` still pages from the oldest send and now points to the recent view.
 
 ## 0.5.116
 - **An MBXRPC1 send to a live session no longer stalls on a full process table read (T1092).** The send's delivery receipt captures the recipient's wake identity, and that capture read the whole process table (`ps -A`, 30-40 ms on a busy host) whenever the 2 s table cache had aged out, before answering. Inside an MBXRPC1 request the request's own targeted reads already answer both pids (before and under the lease write), so the capture now skips the table there; the wake pass and other callers keep the read. With sends paced 250 ms apart, about one in eight paid the stall, which set CLEO's 10-run direct p95. `bench/integration.ts --gap <ms>` paces pooled MBXRPC1 calls the way CLEO's harness does, and `--stages --json` writes every call's stages and client segments.

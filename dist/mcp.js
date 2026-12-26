@@ -2781,7 +2781,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_sent", {
         title: "What happened to mail you sent",
-        description: "Sender receipts: the messages you sent from this host, oldest first, each with its recipients: delivered → notified → read → acked (with the recipient's note and did line), the recipient's liveness now, and for paired hosts whether the message is still queued. Page with next_cursor (opaque; persist it yourself). Next: mbx_thread for the conversation, or mbx_send a nudge to an offline recipient's successor.",
+        description: "Sent history on this host, oldest first. Save next_cursor to continue. Each recipient shows delivery, notification, read, ack, note, did, liveness and paired-host queue state. Next: mbx_delivery for recent sends (limit counts newest messages), mbx_thread for the conversation.",
         inputSchema: { cursor: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).default(20) },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit }) => {

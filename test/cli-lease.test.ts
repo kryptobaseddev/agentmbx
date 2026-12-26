@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { verifyEnvelope } from "../src/envelope.ts";
 import { MbxNode, trustLabel } from "../src/node.ts";
+import type { OwnDelivery } from "../src/receipts.ts";
 
 const cliCommand = (home: string, ...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], {
   encoding: "utf8", timeout: 10_000, env: { ...process.env, MBX_HOME: home, AGENTMBX_DEV: "1" },
@@ -79,6 +80,18 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI guar
     assert.equal(r.status, 0, r.stderr);
     return r.stdout.trim();
   };
+  const latest = node.send({ from: me.agent, to: ["sender", "other"], subject: "private", body: "never show this" }).envelope.id;
+  const recent: OwnDelivery = JSON.parse(receipts("recent", "--limit", "1", "--json"));
+  assert.deepEqual(recent, (await call("mbx_delivery", { limit: 1 })).structuredContent);
+  assert.equal(recent.truncated, true);
+  assert.deepEqual(recent.items.map(r => r.id), [latest, latest]);
+  assert.equal(recent.task_completion, "not-reported");
+  assert.doesNotMatch(JSON.stringify(recent), /private|never show this/);
+  assert.notEqual(cliCommand(home, "receipts", "recent", "--cli", cli, "--session", sid, "--as", "sender").status, 0);
+  if (cli === "codex") {
+    for (const args of [["--limit", "101"], ["--limit", "0"], ["--limit", "1.5"], ["--wait", "read"], ["--token", "invalid"], ["extra"]])
+      assert.notEqual(cliCommand(home, "receipts", "recent", ...args, ...selected).status, 0);
+  }
   assert.equal(receipts("subscription", "--json"), "null");
   const sub = JSON.parse(receipts("subscribe", "--json"));
   assert.deepEqual(sub.states, ["read", "acked"]);
@@ -94,7 +107,7 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI guar
   assert.equal(receipts("subscription", "--json"), "null");
   assert.equal(receipts("unsubscribe"), "not subscribed");
   assert.notEqual((await call("mbx_identity", { action: "release" })).isError, true);
-  for (const verb of ["subscribe", "subscription", "unsubscribe"]) {
+  for (const verb of ["subscribe", "subscription", "unsubscribe", "recent"]) {
     assert.equal(cliCommand(home, "receipts", verb, ...selected).status, 1, `released lease: ${verb}`);
   }
   assert.equal(guarded(home, selection).status, 1, "a released descriptor cannot authorize a mailbox operation");
