@@ -67,7 +67,8 @@ agentmbx remote watch --interval 30      # print each new unread message once; -
 ```
 
 - **Unread mail.** When the hub returns `next_cursor`, repeat `remote inbox` with `--cursor <value>` and the same project
-  filter, even after an empty page. `remote watch` follows up to ten pages per interval. At the end it uses `watch_cursor`
+  filter, even after an empty page. Pass the opaque value unchanged. If the mailbox or filter changes, start without
+  a cursor. `remote watch` follows up to ten pages per interval. At the end it uses `watch_cursor`
   when available to request only new arrivals. Restart it to rescan earlier mail after a scope change. Neither command
   acknowledges messages.
   On older hubs without unread cursors, use `remote inbox --all` to page through the full mailbox.

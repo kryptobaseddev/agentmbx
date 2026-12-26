@@ -833,7 +833,8 @@ function unreadCursor(page, after) {
     return advancingCursor(next, after);
 }
 function advancingCursor(next, after) {
-    if (typeof next !== "string" || !/^\d{1,15}$/.test(next) || Number(next) <= Number(after ?? -1)) {
+    // Opaque hub tokens have no client-side ordering. Keep the printed --cursor argument shell-safe.
+    if (typeof next !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9._~-]{0,127}$/.test(next) || next === after) {
         throw new RemoteError("mbx_catchup did not return an advancing unread cursor", "bad-cursor");
     }
     return next;
@@ -841,6 +842,7 @@ function advancingCursor(next, after) {
 /** Drain up to ten pages per interval so even an endless backlog yields to the polling delay. */
 export async function watch(mcp, deps, intervalS, json, project) {
     const seen = new Set();
+    const recentCursors = new Set();
     const stopped = () => !!deps.signal?.aborted;
     let cursor;
     let mailbox;
@@ -866,14 +868,18 @@ export async function watch(mcp, deps, intervalS, json, project) {
             break;
         // Continue pages immediately. A terminal watch cursor is only for the next poll.
         const next = unreadCursor(r, cursor);
-        if (next) {
-            cursor = next;
-            if (++pages < 10)
-                continue;
+        const position = next ?? (r.watch_cursor !== undefined && r.next_cursor === null
+            ? advancingCursor(r.watch_cursor, cursor) : undefined);
+        if (position) {
+            if (recentCursors.has(position))
+                throw new RemoteError("mbx_catchup repeated an unread cursor", "bad-cursor");
+            if (recentCursors.size >= 100)
+                recentCursors.delete(recentCursors.values().next().value);
+            recentCursors.add(position);
+            cursor = position;
         }
-        else if (r.watch_cursor !== undefined && r.next_cursor === null) {
-            cursor = advancingCursor(r.watch_cursor, cursor);
-        }
+        if (next && ++pages < 10)
+            continue;
         pages = 0;
         await deps.sleep(intervalS * 1000);
     }
