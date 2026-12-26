@@ -1,5 +1,25 @@
 {
   "schemaVersion": 1,
   "id": "071b70b3-551d-44bb-b993-1e84bfa2fe09",
-  "name": "agentmbx"
+  "name": "agentmbx",
+  "resumeAnchors": {
+    "schemaVersion": 1,
+    "projectId": "071b70b3-551d-44bb-b993-1e84bfa2fe09",
+    "rootTaskIds": [
+      "T848",
+      "T1047",
+      "T1048",
+      "T1064",
+      "T588",
+      "T809"
+    ],
+    "continuation": {
+      "kind": "task",
+      "id": "T848"
+    },
+    "source": {
+      "kind": "task",
+      "id": "T848"
+    }
+  }
 }
