@@ -84,14 +84,15 @@ export interface MbxProcess {
     client: "live" | "dead" | "reused" | "unknown";
     rssBytes: number | null;
 }
-/** Read-only inventory: legacy/watch processes without a recorded client retain unknown liveness. */
-export declare function mbxProcessInventory(home: string, inspect?: typeof inspectLeaseProcesses): {
+type ProcessInventory = {
     processes: MbxProcess[];
     unavailable: boolean;
 };
+/** Read-only inventory: legacy/watch processes without a recorded client retain unknown liveness. */
+export declare function mbxProcessInventory(home: string, inspect?: typeof inspectLeaseProcesses): ProcessInventory;
 /** Read-only: PID 1, missing records and unavailable evidence never prove an orphan. RSS from ps is KiB. */
-export declare function mcpOrphanCensus(home: string, inspect?: typeof inspectLeaseProcesses): McpOrphanCensus;
-export declare function mcpOrphanCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
+export declare function mcpOrphanCensus(home: string, inspect?: typeof inspectLeaseProcesses, inventory?: ProcessInventory): McpOrphanCensus;
+export declare function mcpOrphanCheck(home: string, inspect?: typeof inspectLeaseProcesses, inventory?: ProcessInventory): {
     id: "mcp-orphans";
     level: "ok" | "warn";
     label: string;
@@ -102,7 +103,7 @@ export declare const relaySessionDir: (home: string) => string;
 /** T937: the relay shim's wake socket (`<pid>.w.sock`): the daemon sends it a count and the shim posts the notice to Claude. */
 export declare const relayWakePath: (home: string, pid: number) => string;
 /** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
-export declare function mcpRelayCheck(home: string, inspect?: typeof inspectLeaseProcesses): {
+export declare function mcpRelayCheck(home: string, inspect?: typeof inspectLeaseProcesses, inv?: ProcessInventory): {
     id: "mcp-relay";
     level: "ok" | "warn";
     label: string;

@@ -403,8 +403,7 @@ export function mbxProcessInventory(home, inspect = inspectLeaseProcesses) {
         }) };
 }
 /** Read-only: PID 1, missing records and unavailable evidence never prove an orphan. RSS from ps is KiB. */
-export function mcpOrphanCensus(home, inspect = inspectLeaseProcesses) {
-    const inventory = mbxProcessInventory(home, inspect);
+export function mcpOrphanCensus(home, inspect = inspectLeaseProcesses, inventory = mbxProcessInventory(home, inspect)) {
     const out = { total: 0, orphans: 0, orphanRssBytes: 0, unknown: 0, unknownMemory: 0, unavailable: inventory.unavailable };
     for (const item of inventory.processes) {
         if (item.kind !== "mcp" || item.alive === false)
@@ -422,8 +421,8 @@ export function mcpOrphanCensus(home, inspect = inspectLeaseProcesses) {
     }
     return out;
 }
-export function mcpOrphanCheck(home, inspect = inspectLeaseProcesses) {
-    const c = mcpOrphanCensus(home, inspect);
+export function mcpOrphanCheck(home, inspect = inspectLeaseProcesses, inventory) {
+    const c = mcpOrphanCensus(home, inspect, inventory);
     if (c.unavailable)
         return { id: "mcp-orphans", level: "warn", label: "MCP orphan census unavailable (process inventory unreadable); nothing killed" };
     return {
@@ -438,7 +437,7 @@ export const relaySessionDir = (home) => join(home, "r");
 /** T937: the relay shim's wake socket (`<pid>.w.sock`): the daemon sends it a count and the shim posts the notice to Claude. */
 export const relayWakePath = (home, pid) => join(relaySessionDir(home), `${pid}.w.sock`);
 /** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
-export function mcpRelayCheck(home, inspect = inspectLeaseProcesses) {
+export function mcpRelayCheck(home, inspect = inspectLeaseProcesses, inv = mbxProcessInventory(home, inspect)) {
     let files = [];
     try {
         files = readdirSync(relaySessionDir(home)).filter(f => /^\d+\.sock$/.test(f));
@@ -446,7 +445,7 @@ export function mcpRelayCheck(home, inspect = inspectLeaseProcesses) {
     catch { /* no relay yet */ }
     const pids = files.map(f => Number(f.slice(0, -5))), live = inspect(pids);
     const relayed = pids.filter(p => live.get(p)?.alive === true).length;
-    const inv = mbxProcessInventory(home, inspect), inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
+    const inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
     const rss = inProcess.reduce((a, p) => a + (p.rssBytes ?? 0), 0);
     // T930: why each in-process server has not moved onto the relay, as it last recorded (same pid and birth only).
     const why = new Map();

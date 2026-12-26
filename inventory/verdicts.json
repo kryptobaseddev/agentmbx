@@ -2173,8 +2173,8 @@
   },
   "module:src/doctor.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "The `agentmbx doctor` checklist and version JSON (doctor, doctorJson, versionJson and many check functions); imported by cli.ts and connector-skew.ts.",
+   "review": "source-reviewed",
+   "reason": "doctor.ts:214-275 distinguishes a matching daemon and live session bindings from actual receipt. Lines 338-390 surface stranded mail and project lead state. Lines 939-1036 share process and harness observations within one check. Lines 1169-1185 distinguish pending receipts, retries and delivery failures. The CLI needs both machine contracts at 1192-1202 and 1257-1263.",
    "tests": [
     "agy-harness.test.ts",
     "claude-plugin.test.ts",
@@ -2186,6 +2186,7 @@
     "doctor-kimi-desktop.test.ts",
     "doctor-kimi-hook-evidence.test.ts",
     "doctor-legacy-shim.test.ts",
+    "doctor-processes.test.ts",
     "doctor-sessions.test.ts",
     "doctor-shell-word.test.ts",
     "doctor-statusline.test.ts",
@@ -2798,6 +2799,7 @@
    "review": "source-reviewed",
    "reason": "Imported by mcp.ts, mcp-relay.ts and doctor.ts; MCP connection claims, generation records, orphan census and the mcp-relay doctor check.",
    "tests": [
+    "doctor-processes.test.ts",
     "mcp-client-lifecycle.test.ts",
     "mcp-connection-collision.test.ts",
     "mcp-connection.test.ts",
