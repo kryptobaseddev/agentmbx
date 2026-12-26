@@ -73,7 +73,7 @@ export interface McpProc {
   /** The client already initialized (a shim reconnecting after a daemon restart, or MBX_MCP_RESUMED=1 on its fallback). */
   resumed?: boolean;
   /** Under the daemon: no build handover (the daemon's restart is the reload) and no process lifecycle. */
-  relay?: { onClose(cb: () => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
+  relay?: { onClose(cb: (over: boolean) => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
 }
 export const selfProc = (): McpProc => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
   resumed: process.env.MBX_MCP_RESUMED === "1" });
@@ -755,7 +755,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     controlAliases?: string[];
     parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
   // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
-  const carried = !p.env[REEXEC_ENV] || !p.env[HANDOVER_AT_ENV] ? null : takeCarriedKeys(node.home, p.pid, holderStart());
+  // T1063: so does a daemon restart (the shim registers again, resumed) and a build handover (exec, same pid and birth).
+  const carried = p.env[REEXEC_ENV] || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
   const base: State = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
   if (detached?.base?.released) { base.agent = detached.base.agent ?? ""; base.released = true; base.controlAliases = detached.base.aliases; }
   const states = new Map<string, State>();
@@ -1258,7 +1259,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const real = hookBoundRealSessions(base);
     if (real?.length === 1) base.sessionId = env.sessionId = real[0];
   }
-  const initial = parentAgent ?? launch ?? rememberedName(base);
+  // T1063: the lease this pid still holds with the carried key is this session's own: re-claim it under its session (same token).
+  const own = carried ? node.store.db.prepare("SELECT name,session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND key_fp=? AND cli=? AND released_at IS NULL")
+    .get(p.pid, holderStart(), fingerprint(base.key.publicKey), env.cli) as { name: string; session_id: string } | undefined : undefined;
+  if (own && !base.released) base.sessionId = env.sessionId = own.session_id;
+  const initial = (base.released ? undefined : own?.name) ?? parentAgent ?? launch ?? rememberedName(base);
   for (;;) {
     try {
       if (base.released) prepareState(base, undefined, () => publishControl(base));
@@ -1553,7 +1558,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           // provably spawned: a failure here leaves this server fully serving (T441).
           const detached = detachedReloadSchema.parse(detachedForReload());
           // Subsequent requests belong to the replacement's reader, as on a build-only handover.
-          handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire);
+          handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, handoverRetire());
         }
         throw e;
       }
@@ -1583,7 +1588,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
             handedOver = false;
             try { p.input.resume(); } catch { /* already closed */ }
           };
-          if (!handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire, abortHandover)) abortHandover();
+          if (!handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, handoverRetire(), abortHandover)) abortHandover();
         };
       }
       const state = contextFor(a[1]);
@@ -2490,9 +2495,35 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       });
     } catch (e) { process.stderr.write(`[mbx] session cleanup failed: ${(e as Error).message}\n`); }
   };
-  lc?.onShutdown(() => { try { retire(); } finally { node.close(); } });
+  /**
+   * T1063: losing the transport without the session ending (a daemon stop, a build handover by exec) is not a release. Every lease,
+   * binding and control stays, and the session keys are left for this pid's next server, whose claim is then the idempotent
+   * same-holder claim (same token). With no process birth to bind the keys to, it retires as before.
+   */
+  let carriedAway = false;
+  const detach = () => {
+    if (closed) return;
+    const start = holderStart();
+    if (!start) return retire();
+    carryKeys(node.home, { pid: p.pid, start, base: base.key, sessions: Object.fromEntries([...states].map(([sid, s]) => [sid, s.key])) });
+    closed = carriedAway = true;
+    localRpc?.stop();
+    for (const timer of timers) clearInterval(timer);
+    for (const dispose of disposers) dispose();
+    process.off("exit", retire);
+  };
+  // A build handover by exec keeps this pid and birth, so it passes the leases on; the legacy spawn child is another process.
+  const handoverRetire = () => typeof process.execve === "function" ? detach : retire;
+  // This process exiting after a detach (its exec failed) is the session's end after all: nothing will re-claim the keys.
+  lc?.onShutdown(() => {
+    try {
+      if (carriedAway) { carriedAway = closed = false; dropCarriedKeys(node.home, p.pid); }
+      retire();
+    } finally { node.close(); }
+  });
   server.server.onclose = () => lc ? lc.shutdown() : retire();
-  if (p.relay) p.relay.onClose(() => { void server.close().catch(() => {}); retire(); });
+  // Only a session end (the shim's EOF, its harness gone) releases; a daemon stop detaches and the shim registers again.
+  if (p.relay) p.relay.onClose((over) => { if (over) retire(); else detach(); void server.close().catch(() => {}); });
   else process.once("exit", retire);
   // SIGTERM/SIGHUP and EOF remain owned by the lifecycle controller across mailbox retirement.
   if (closed) return;

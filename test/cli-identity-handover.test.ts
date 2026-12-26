@@ -58,14 +58,17 @@ for (const bindings of ["several threads", "no hook row"]) test(`Codex exec reta
   // The already-held thread is known even when a parent-wide hook lookup cannot select it.
   if (bindings === "several threads") node.bindSession({ agent: "t665-other", cli: "codex", session_id: OTHER, cwd: install, pid: process.pid });
   else node.store.db.prepare("DELETE FROM sessions WHERE cli='codex' AND session_id=?").run(THREAD);
+  await client.listTools();
+  const listed = () => node.store.get(`mcp-tools-listed:${held.holder_pid}`), bootBefore = listed();
+  assert.ok(bootBefore, "the loaded build is recorded");
   appendFileSync(join(install, "src/cli.ts"), "\n// T665 deployed build\n");
   assert.notEqual((await call("mbx_whoami")).isError, true, "the triggering reply finishes before exec");
   const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline && (lease().token === held.token || lease().released_at !== null))
-    await new Promise(resolve => setTimeout(resolve, 25));
-  await client.listTools(); // Reclaim precedes complete replacement startup.
+  do await client.listTools(); // Reclaim precedes complete replacement startup.
+  while (listed() === bootBefore && Date.now() < deadline && !await new Promise(resolve => setTimeout(resolve, 25)));
+  assert.notEqual(listed(), bootBefore, "the exec replacement serves the deployed build");
   const current = lease();
-  assert.notEqual(current.token, held.token, "handover releases and claims a fresh generation");
+  assert.equal(current.token, held.token, "T1063: the exec handover passes the same lease on, never a release then a claim");
   assert.equal(current.holder_pid, held.holder_pid, "actual exec keeps the MCP pid");
   assert.equal(current.holder_start, held.holder_start);
   assert.equal(current.released_at, null);
@@ -79,7 +82,7 @@ for (const bindings of ["several threads", "no hook row"]) test(`Codex exec reta
   assert.equal((after.structuredContent as { harness_session: string }).harness_session, THREAD);
   const restored = node.sessionsFor(AGENT).find(s => s.session_id === THREAD);
   assert.ok(restored);
-  assert.notEqual(restored.session_key, original.session_key, "replacement publishes its new key without a hook");
+  assert.equal(restored.session_key, original.session_key, "T1063: the replacement keeps the carried session key");
   const wake = captureWakeIdentity(node, restored);
   assert.ok(wake, "real-thread wake routing works immediately without another hook bind");
   assert.equal(wake.run(() => "routed"), "routed");
