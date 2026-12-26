@@ -309,7 +309,7 @@ test("agy-statusline.sh renders HUD line when alive and session matches", () => 
       env: { ...process.env, MBX_HOME: home },
       encoding: "utf8",
     });
-    assert.equal(diffOut.trim(), "mbx unbound: no persona");
+    assert.equal(diffOut.trim(), "mbx (unknown)");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

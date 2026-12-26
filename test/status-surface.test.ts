@@ -73,7 +73,7 @@ test("statusline check: own session renders the segment, unknown session renders
   assert.match(own.stdout, /^mbx probe-staff/);
   assert.ok(own.stdout.includes("2↑") && own.stdout.includes("1↺"));
   const unknown = statusline(h, "opencode", "ses_nope");
-  assert.equal(unknown.stdout, "mbx unbound: no persona\n", "an unknown session has no binding, never another identity (T308 AC2, T1083)");
+  assert.equal(unknown.stdout, "mbx (unknown)\n", "an unknown session has no binding, never another identity (T308 AC2, T1083)");
 });
 
 test("statusline check: kimi is alert-only — nothing to show means an empty line", (t) => {

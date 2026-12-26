@@ -39,7 +39,7 @@ test("Claude HUD follows the session identity and excludes another sender's outg
   assert.equal(displayed.stdout, "mbx renamed 1↑ 1 unsent\n", "only this identity's unsent queue is counted");
   node.ack(other, "renamed");
   assert.equal(run("hud-session").stdout, "mbx renamed 1 unsent\n");
-  assert.equal(run("missing").stdout, "mbx unbound: no persona\n");
+  assert.equal(run("missing").stdout, "mbx (unknown)\n");
   assert.equal(run("'; DELETE FROM outbox; --").stdout, "mbx unknown\n");
   assert.equal(node.store.db.prepare("SELECT count(*) n FROM outbox").get()!.n, 3);
 });
@@ -74,7 +74,7 @@ for (const state of ["bound", "unbound", "cloud-down", "peers-down"]) test(`T408
     assert.equal(own.stdout, expected, `${cli} must render this fixture's identity and counts only`);
     const unknown = run(cli, "missing-fixture-session");
     assert.equal(unknown.status, 0, unknown.stderr);
-    assert.equal(unknown.stdout, "mbx unbound: no persona\n", `${cli} must not borrow a sibling's line`);
+    assert.equal(unknown.stdout, "mbx (unknown)\n", `${cli} must not borrow a sibling's line`);
   }
   const shell = (session: string) => spawnSync("sh", [resolve("skill/scripts/claude-statusline.sh")], {
     input: JSON.stringify({ session_id: session, workspace: { session_id: "sibling" } }),
@@ -86,7 +86,7 @@ for (const state of ["bound", "unbound", "cloud-down", "peers-down"]) test(`T408
   assert.equal(rendered.stdout, expected, "the bundled pure-sh Claude adapter shares the fixture line");
   const unknown = shell("missing-fixture-session");
   assert.equal(unknown.status, 0, unknown.stderr);
-  assert.equal(unknown.stdout, "mbx unbound: no persona\n", "nested sibling metadata must not supply another session's line");
+  assert.equal(unknown.stdout, "mbx (unknown)\n", "nested sibling metadata must not supply another session's line");
   writeFileSync(join(hud, ".alive"), String(Date.now() - 20_000));
   const stale = shell(sid);
   assert.equal(stale.status, 0, stale.stderr);

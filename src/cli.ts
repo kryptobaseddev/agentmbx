@@ -15,7 +15,7 @@ import type { RelayMoveNotice } from "./relay-move.ts";
 import { relayTick } from "./relay-pace.ts";
 import { tolerateBusy } from "./daemon-guard.ts";
 import type { Check } from "./doctor.ts";
-import { HUD_ALIVE_MAX_MS, HUD_LINE_DAEMON_DOWN, HUD_LINE_NO_BINDING, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud, type HudStatus } from "./hud.ts";
+import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud, type HudStatus } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.ts";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.ts";
@@ -728,16 +728,16 @@ async function run(argv: string[]) {
     const say = (line: string) => { process.stdout.write(`${line}\n`); };
     try {
       const aliveAt = Number(readFileSync(hudAlivePath(home), "utf8"));
-      if (!Number.isFinite(aliveAt) || Date.now() - aliveAt > HUD_ALIVE_MAX_MS) return say(HUD_LINE_DAEMON_DOWN);
-    } catch { return say(HUD_LINE_DAEMON_DOWN); }
+      if (!Number.isFinite(aliveAt) || Date.now() - aliveAt > HUD_ALIVE_MAX_MS) return say(HUD_LINE_UNKNOWN);
+    } catch { return say(HUD_LINE_UNKNOWN); }
     const sid = [info.session_id, info.sessionID, info.sessionId, info.thread_id]
       .find((v): v is string => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v));
     // The daemon pre-renders one line per bound, unbound or unknown binding (T1083): the render is a single cat.
-    // Critical: when the provider DID name a session id, a missing line means this session has no
-    // binding (released, or not yet bound in a shared process): never fall back to the pid file,
+    // Critical: when the provider DID name a session id, a missing line means the daemon reported no state
+    // for it (no binding, bound since the last tick, or a failed row): unknown, and never the pid file,
     // which may belong to a sibling session's holder.
     if (sid) {
-      try { process.stdout.write(readFileSync(hudSessionLinePath(home, which, sid), "utf8")); } catch { say(HUD_LINE_NO_BINDING); }
+      try { process.stdout.write(readFileSync(hudSessionLinePath(home, which, sid), "utf8")); } catch { say(HUD_LINE_UNKNOWN); }
       return;
     }
     // Round 3: the pid fallback is allowed only for one-conversation-per-process CLIs (Claude).

@@ -32,8 +32,8 @@ BEGIN { RS = "\001" }
   }
 }')
 # T1083: never blank. No usable session id: unknown. A stale or absent daemon heartbeat: (unknown).
-# A live daemon with no line for this session: it holds no binding, so unbound. The daemon writes the
-# line for bound, unbound (with the reason) and unknown bindings alike.
+# A live daemon with no line for this session reported no state for it: (unknown), never unbound. The
+# daemon writes the line for bound, unbound (with the reason) and unknown bindings alike.
 case "$sid" in
   *[!A-Za-z0-9_-]*|'') echo "mbx unknown"; exit 0 ;;
 esac
@@ -44,4 +44,4 @@ case "$alive" in
 esac
 now=$(( $(date +%s) * 1000 )) # seconds is macOS-portable; the 10 s staleness budget absorbs the rounding
 [ $(( now - alive )) -le 10000 ] || { echo "mbx (unknown)"; exit 0; } # a future-dated alive (clock skew) is negative: passes
-cat "$hud/claude-$sid.line" 2>/dev/null || echo "mbx unbound: no persona"
+cat "$hud/claude-$sid.line" 2>/dev/null || echo "mbx (unknown)"

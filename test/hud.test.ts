@@ -68,7 +68,7 @@ test("critical: a pid shared by several sessions gets NO pid file — an unknown
   const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: h, MBX_NO_DESKTOP: "1" } as Record<string, string>;
   const probe = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "statusline", "opencode"],
     { input: JSON.stringify({ session_id: "unknown" }), encoding: "utf8", env });
-  assert.equal(probe.stdout, "mbx unbound: no persona\n", "an unknown session under a shared pid says it has no binding, never another agent's mail (T1083)");
+  assert.equal(probe.stdout, "mbx (unknown)\n", "an unknown session under a shared pid says it has no binding, never another agent's mail (T1083)");
   const known = spawnSync(process.execPath, [resolve("bin/agentmbx.js"), "statusline", "opencode"],
     { input: JSON.stringify({ session_id: "oc-2" }), encoding: "utf8", env });
   assert.match(known.stdout, /^mbx other/);
@@ -186,7 +186,7 @@ test("the bundled Claude adapter renders with node absent from PATH — pure sh,
   assert.match(ok.stdout, /^mbx drum 1↑ 1↺/);
   const unbound = spawnSync("/bin/sh", [script], { input: JSON.stringify({ session_id: "nope" }), encoding: "utf8", env: shEnv });
   assert.equal(unbound.status, 0, unbound.stderr);
-  assert.equal(unbound.stdout, "mbx unbound: no persona\n", "a session with no binding says so (T1083)");
+  assert.equal(unbound.stdout, "mbx (unknown)\n", "a session with no binding says so (T1083)");
   const noSid = spawnSync("/bin/sh", [script], { input: "{}", encoding: "utf8", env: shEnv });
   assert.equal(noSid.stdout, "mbx unknown\n", "no session id on stdin is unknown");
   // Round 4: the FIRST session_id wins — a nested key must never override the conversation's own id,
@@ -202,7 +202,7 @@ test("the bundled Claude adapter renders with node absent from PATH — pure sh,
   // top-level id (null, number, object) renders nothing even when a nested string id is bound.
   const render = (payload: string) => spawnSync("/bin/sh", [script], { input: payload, encoding: "utf8", env: shEnv });
   assert.equal(render(JSON.stringify({ session_id: null, agent: { session_id: "claude-1" } })).stdout, "mbx unknown\n", "a null top-level id never falls through to a nested one");
-  assert.equal(render(JSON.stringify({ agent: { session_id: "claude-1" }, session_id: "nope" })).stdout, "mbx unbound: no persona\n", "a nested key before the top-level one is ignored");
+  assert.equal(render(JSON.stringify({ agent: { session_id: "claude-1" }, session_id: "nope" })).stdout, "mbx (unknown)\n", "a nested key before the top-level one is ignored");
   assert.match(render(JSON.stringify({ agent: { session_id: "nope" }, session_id: "claude-1" })).stdout, /^mbx drum/, "the top-level id wins when it comes last");
   assert.equal(render(JSON.stringify({ session_id: 7 })).stdout, "mbx unknown\n", "a number id renders nothing");
   assert.equal(render(JSON.stringify({ session_id: { session_id: "claude-1" } })).stdout, "mbx unknown\n", "an object id renders nothing");
@@ -226,9 +226,9 @@ test("the CLI adapter resolves exactly without opening the store — an empty ho
   assert.match(ok.stdout, /^mbx drum 1↑ 1↺/);
   // cross-CLI isolation: the kimi adapter cannot read claude's file
   const cross = run(["kimi"], JSON.stringify({ session_id: "claude-1" }));
-  assert.equal(cross.stdout, "mbx unbound: no persona\n", "session files are namespaced by CLI");
+  assert.equal(cross.stdout, "mbx (unknown)\n", "session files are namespaced by CLI");
   const missing = run(["opencode"], JSON.stringify({ session_id: "nope" }));
-  assert.equal(missing.stdout, "mbx unbound: no persona\n", "a CLI with no binding anywhere says so");
+  assert.equal(missing.stdout, "mbx (unknown)\n", "a CLI with no binding anywhere says so");
   const codex = run(["codex"], "{}");
   assert.match(codex.stdout, /no custom statusline command yet/);
   // an entirely fresh home: the adapter neither creates keys nor a database
@@ -279,7 +279,7 @@ test("T366: the bundled Kimi adapter renders its own session's alert — every e
   writeHud(n);
   const unbound = render(JSON.stringify({ session_id: "kimi-1" }));
   assert.equal(unbound.status, 0, unbound.stderr);
-  assert.equal(unbound.stdout, "mbx unbound: no persona\n", "a session with no binding is the alert (T1083)");
+  assert.equal(unbound.stdout, "mbx (unknown)\n", "a session with no binding is the alert (T1083)");
   // a home the daemon never touched: no heartbeat, no line files — still empty, still exit 0
   const dead = home();
   t.after(() => rmSync(dead, { recursive: true, force: true }));
@@ -370,7 +370,7 @@ test("copilot, cursor and gemini adapters render by session id only (Claude-comp
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stdout, /^mbx drum/, `${cli} renders its own session's segment`);
     if (cli !== "copilot")
-      assert.equal(run(cli, JSON.stringify({ session_id: "copilot-1" })).stdout, "mbx unbound: no persona\n", `${cli} cannot read copilot's file`);
+      assert.equal(run(cli, JSON.stringify({ session_id: "copilot-1" })).stdout, "mbx (unknown)\n", `${cli} cannot read copilot's file`);
     assert.equal(run(cli, "{}").stdout, "mbx unknown\n", `${cli} names no session id: never the pid fallback`);
   }
   const unknown = run("vscode", "{}");

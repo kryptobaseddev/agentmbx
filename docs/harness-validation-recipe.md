@@ -28,7 +28,7 @@ isolated setup (separate `HOME`/`XDG_*`, recorded PIDs — see `scripts/t409-iso
    `harness_session` field of this session's `mbx_whoami` JSON (NOT `session`, which is the lease
    key fingerprint, and NOT the lease session id; T548). `echo '{"session_id":"<harness_session>"}'
    | agentmbx statusline <cli>` prints this session's segment (`mbx <identity> …`); an unknown
-   session id prints nothing (never another identity's data — T308 AC2). Evidence: stdout for both
+   session id prints `mbx (unknown)` (never another identity's data — T308 AC2, T1083). Evidence: stdout for both
    cases. Automated per CLI by `test/status-surface.test.ts`; the whoami→statusline id hand-off is
    automated in `test/whoami-harness-session.test.ts`.
 6. **Doctor is clean for the harness.** `agentmbx doctor` shows the harness's MCP, hooks and

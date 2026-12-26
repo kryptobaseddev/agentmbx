@@ -53,8 +53,8 @@ test("T613: grok statusline adapter matches the CLI and a refresh starts no node
 
   const unknown = shell("00000000-0000-0000-0000-000000000000");
   assert.equal(unknown.status, 0, unknown.stderr);
-  assert.equal(unknown.stdout, "mbx unbound: no persona\n");
-  assert.equal(cli("00000000-0000-0000-0000-000000000000").stdout, "mbx unbound: no persona\n");
+  assert.equal(unknown.stdout, "mbx (unknown)\n");
+  assert.equal(cli("00000000-0000-0000-0000-000000000000").stdout, "mbx (unknown)\n");
   assert.doesNotMatch(shell(sid).stdout, /another-persona|claude-persona/, "another session's line is not this one");
 
   writeFileSync(join(hud, ".alive"), String(Date.now() - 20_000));

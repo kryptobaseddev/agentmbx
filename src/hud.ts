@@ -188,10 +188,9 @@ export { hudLine };
 // T650: only new mail raises Kimi's alert; read-but-unacked mail alone leaves Kimi's own footer in place.
 const cliLine = (cli: string, snap: HudStatus): string => cli === "kimi" && !newCount(snap) ? "" : hudLine(snap);
 
-/** T1083: what a statusline prints when the daemon's heartbeat is stale or absent: it cannot say, so `(unknown)`, never blank. */
-export const HUD_LINE_DAEMON_DOWN = `mbx ${HUD_NAME_UNKNOWN}`;
-/** T1083: a live daemon has no line for this session id: it holds no binding, so no persona. */
-export const HUD_LINE_NO_BINDING = hudLine({ schema: STATUS_V2_SCHEMA, identity: { name: null, state: "unbound" } });
+/** T1083: what a statusline prints when the daemon did not report this session's state: a stale or absent heartbeat, or
+ *  no line for the session (never bound, bound since the last tick, or a row whose step failed). Never blank, never "unbound". */
+export const HUD_LINE_UNKNOWN = `mbx ${HUD_NAME_UNKNOWN}`;
 /** T1083: the statusline input named no usable session id, so nothing can say which persona it is. */
 export const HUD_LINE_NO_SESSION = hudLine(null);
 const writeSeg = (path: string, seg: string): void => writeIfChanged(path, seg ? `${seg}\n` : "");
