@@ -6,12 +6,17 @@ export interface StatusLostTo {
     cli: string;
     session: string;
 }
+/** `via` (pid resolution only): the provider pid and the binding row whose live lease proved the name. */
 export interface StatusIdentity {
     name: string | null;
     state: StatusIdentityState;
     resolved_by: "session_id" | "pid" | null;
     candidates?: string[];
     lost_to?: StatusLostTo;
+    via?: {
+        pid: number;
+        session_id: string;
+    };
 }
 /** Birth evidence for one pid in lease format (`start` null when dead or unknown). */
 export type StatusBirth = (pid: number) => {

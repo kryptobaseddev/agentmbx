@@ -12,7 +12,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { procStart } from "../src/proc.ts";
 import { identityControlKey, publishIdentityControl } from "../src/identity-control.ts";
-import { registerIdentity } from "../src/registry.ts";
+import { recordSessionHint, registerIdentity } from "../src/registry.ts";
 
 // The test process plays Claude: the MCP server and the hooks are its children, so their parent pid is process.pid.
 // `before` sets up what earlier sessions left in the store, before this Claude process starts.
@@ -142,7 +142,7 @@ test("a crashed session's remembered name comes back once the server follows the
 // T1045: `claude --resume <old>` continues under a new id while its MCP server holds <old>. The server follows the id
 // Claude reports (its session file under CLAUDE_CONFIG_DIR, else its hooks' session hint) with the same lease: no second
 // lease, no rename. Then name:claude:<new> resolves, so SessionStart, mbx_whoami and status all name the held identity.
-async function resumedUnderNewId(t: TestContext, o: { configDir: boolean }) {
+async function resumedUnderNewId(t: TestContext, o: { configDir: boolean; rebornHint?: boolean }) {
   const home = mkdtempSync(join(tmpdir(), "mbx-resume-new-")), fakeHome = mkdtempSync(join(tmpdir(), "mbx-resume-new-home-"));
   const n = new MbxNode(home, { host: "alpha" });
   const client = new Client({ name: "resume-new-id", version: "1" });
@@ -170,6 +170,15 @@ async function resumedUnderNewId(t: TestContext, o: { configDir: boolean }) {
   assert.deepEqual(n.sessionsFor("orbit-dev").map(s => s.session_id), ["old-id"]);
   const lease = () => n.store.db.prepare("SELECT token,session_id FROM identity_leases WHERE name='orbit-dev' AND released_at IS NULL").get() as { token: string; session_id: string };
   const token = lease().token;
+  if (o.rebornHint) {
+    // A hint for this pid recorded by an earlier process with that pid (another birth) names nothing for this one.
+    recordSessionHint(n.store, "claude", process.pid, "ps-utc:Thu Jan 1 00:00:00 2026", "new-id");
+    assert.equal(await whoami(), "orbit-dev");
+    assert.deepEqual(n.sessionsFor("orbit-dev").map(s => s.session_id), ["old-id"]);
+    assert.equal(n.store.get("name:claude:new-id"), undefined, "a reborn pid's hint never rewrites name:claude:<sid>");
+    assert.deepEqual({ ...lease() }, { token, session_id: "old-id" });
+    return;
+  }
   // Claude continues under a new id: its file says so (when readable) and its unbound hook records the hint.
   if (o.configDir) write("new-id");
   // T1043 + T1045: before the server follows, SessionStart under the new id already names the held identity (its hint).
@@ -196,4 +205,8 @@ test("T1045 AC2: a resumed Claude under CLAUDE_CONFIG_DIR follows its new id wit
 
 test("T1045 AC2: with no readable session file the server follows the hooks' hinted id with the same lease", async t => {
   await resumedUnderNewId(t, { configDir: false });
+});
+
+test("T1045 AC3: the server never follows a hint whose pid birth does not match this provider", async t => {
+  await resumedUnderNewId(t, { configDir: false, rebornHint: true });
 });

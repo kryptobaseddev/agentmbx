@@ -46,10 +46,14 @@ export function resolveStatusIdentity(node, cli, o = {}) {
     if (pid) {
         // The provider process's own bindings, held by a live lease: after /clear the session row may still carry the
         // previous id until the next hook rebinds it, but it is the same process and the same holder.
-        const names = [...new Set(db.prepare(`SELECT s.agent FROM sessions s JOIN identity_leases l ON l.name=s.agent
-      WHERE s.cli=? AND s.pid=? AND l.released_at IS NULL`).all(cli, pid).map((r) => r.agent))];
+        // T1045 review: the live lease must be this row's own (its session, or the row's key), never a lease another
+        // session took after this process's lease expired: a leftover row of a lost mailbox resolves nothing.
+        const rows = db.prepare(`SELECT s.agent,s.session_id,s.session_key,l.cli AS lcli,l.session_id AS lsid,l.key_fp FROM sessions s
+      JOIN identity_leases l ON l.name=s.agent WHERE s.cli=? AND s.pid=? AND l.released_at IS NULL`).all(cli, pid)
+            .filter((r) => (r.lcli === cli && r.lsid === r.session_id) || (!!r.session_key && fingerprint(r.session_key) === r.key_fp));
+        const names = [...new Set(rows.map((r) => r.agent))];
         if (names.length === 1)
-            return { name: names[0], state: "bound", resolved_by: "pid" };
+            return { name: names[0], state: "bound", resolved_by: "pid", via: { pid, session_id: rows[0].session_id } };
         if (names.length > 1)
             return { name: null, state: "ambiguous", resolved_by: null, candidates: names.sort() };
     }

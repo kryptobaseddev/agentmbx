@@ -12,7 +12,8 @@ import { sessionHint, sessionHintKey } from "./registry.ts";
 export type StatusIdentityState = "bound" | "unbound" | "ambiguous";
 /** T723: this session's binding names a mailbox whose live lease another holder (another key) has: it is not this session's. */
 export interface StatusLostTo { name: string; cli: string; session: string }
-export interface StatusIdentity { name: string | null; state: StatusIdentityState; resolved_by: "session_id" | "pid" | null; candidates?: string[]; lost_to?: StatusLostTo }
+/** `via` (pid resolution only): the provider pid and the binding row whose live lease proved the name. */
+export interface StatusIdentity { name: string | null; state: StatusIdentityState; resolved_by: "session_id" | "pid" | null; candidates?: string[]; lost_to?: StatusLostTo; via?: { pid: number; session_id: string } }
 
 /** Birth evidence for one pid in lease format (`start` null when dead or unknown). */
 export type StatusBirth = (pid: number) => { start: string | null };
@@ -56,9 +57,14 @@ export function resolveStatusIdentity(node: MbxNode, cli: string, o: { sessionId
   if (pid) {
     // The provider process's own bindings, held by a live lease: after /clear the session row may still carry the
     // previous id until the next hook rebinds it, but it is the same process and the same holder.
-    const names = [...new Set((db.prepare(`SELECT s.agent FROM sessions s JOIN identity_leases l ON l.name=s.agent
-      WHERE s.cli=? AND s.pid=? AND l.released_at IS NULL`).all(cli, pid) as { agent: string }[]).map((r) => r.agent))];
-    if (names.length === 1) return { name: names[0], state: "bound", resolved_by: "pid" };
+    // T1045 review: the live lease must be this row's own (its session, or the row's key), never a lease another
+    // session took after this process's lease expired: a leftover row of a lost mailbox resolves nothing.
+    const rows = (db.prepare(`SELECT s.agent,s.session_id,s.session_key,l.cli AS lcli,l.session_id AS lsid,l.key_fp FROM sessions s
+      JOIN identity_leases l ON l.name=s.agent WHERE s.cli=? AND s.pid=? AND l.released_at IS NULL`).all(cli, pid) as
+      { agent: string; session_id: string; session_key: string | null; lcli: string; lsid: string; key_fp: string }[])
+      .filter((r) => (r.lcli === cli && r.lsid === r.session_id) || (!!r.session_key && fingerprint(r.session_key) === r.key_fp));
+    const names = [...new Set(rows.map((r) => r.agent))];
+    if (names.length === 1) return { name: names[0], state: "bound", resolved_by: "pid", via: { pid, session_id: rows[0].session_id } };
     if (names.length > 1) return { name: null, state: "ambiguous", resolved_by: null, candidates: names.sort() };
   }
   return { name: null, state: "unbound", resolved_by: null };

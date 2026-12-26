@@ -9,6 +9,8 @@ import { MbxNode } from "../src/node.ts";
 import { IdentityLeases } from "../src/identity-leases.ts";
 import { resolveStatusIdentity, type StatusBirth } from "../src/status-identity.ts";
 import { recordSessionHint, sessionHintKey } from "../src/registry.ts";
+import { hookSessionIdentity } from "../src/hook-connection.ts";
+import { inspectLeaseProcess } from "../src/identity-leases.ts";
 
 test("status identity: session id, then the provider pid's live holder, else unbound or ambiguous", (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-status-id-"));
@@ -25,7 +27,7 @@ test("status identity: session id, then the provider pid's live holder, else unb
   hold("app-dev", "sid-a", 111);
   n.registerAgent("app"); // the folder-named mailbox another CLI registered first: never a fallback
   assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "sid-a" }), { name: "app-dev", state: "bound", resolved_by: "session_id" });
-  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "sid-after-clear", pid: 111 }), { name: "app-dev", state: "bound", resolved_by: "pid" });
+  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "sid-after-clear", pid: 111 }), { name: "app-dev", state: "bound", resolved_by: "pid", via: { pid: 111, session_id: "sid-a" } });
   assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "unknown", pid: 999 }), { name: null, state: "unbound", resolved_by: null });
   assert.equal(resolveStatusIdentity(n, "codex", { sessionId: "sid-a" }).state, "unbound", "another provider's binding never matches");
   hold("app-review", "sid-b", 111);
@@ -57,7 +59,7 @@ function resumedFixture(t: import("node:test").TestContext) {
 
 test("T1045 AC1: a live session hint naming the reported id resolves through that pid's binding", (t) => {
   const { n, birth } = resumedFixture(t);
-  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "2406427c-new", birth }), { name: "agentmbx-lead", state: "bound", resolved_by: "pid" });
+  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "2406427c-new", birth }), { name: "agentmbx-lead", state: "bound", resolved_by: "pid", via: { pid: 72410, session_id: "68c3e237-old" } });
   assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "68c3e237-old", birth }), { name: "agentmbx-lead", state: "bound", resolved_by: "session_id" });
   assert.equal(resolveStatusIdentity(n, "codex", { sessionId: "2406427c-new", birth }).state, "unbound", "a claude hint never answers another provider");
   assert.equal(resolveStatusIdentity(n, "claude", { sessionId: "someone-else", birth }).state, "unbound", "an id no hint names stays unbound");
@@ -87,4 +89,23 @@ test("T1045 AC3: a dead or reborn pid, an expired hint, or two live bindings nev
   births.set(555, "ps-utc:Fri Dec 25 17:00:00 2026");
   recordSessionHint(n.store, "claude", 555, "ps-utc:Fri Dec 25 17:00:00 2026", "2406427c-new");
   assert.deepEqual(q(), { name: null, state: "unbound", resolved_by: null });
+});
+
+test("T1045 AC3: a hinted pid whose old row names a mailbox another session now holds resolves nothing (status and hook)", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-status-lost-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true }); });
+  const leases = new IdentityLeases(n.store, { inspect: () => ({ alive: true, start: "fixture" }) });
+  // Claude Q holds orbit-dev under SQ; Claude P (pid 72410 for status, this test process for the hook) kept its S1 row
+  // after its own lease expired, then continued as S2 and its hook recorded that hint.
+  leases.claim("orbit-dev", { pid: process.pid, start: "fixture", keyFp: "aaaa-bbbb-cccc-2001", cli: "claude", sessionId: "SQ" });
+  for (const pid of [72410, process.pid]) n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,cwd,pid,session_key,channel,updated_at) VALUES ('orbit-dev','claude',?,'/p',?,NULL,0,?)")
+    .run(`S1-${pid}`, pid, new Date().toISOString());
+  const birth: StatusBirth = (pid) => ({ start: pid === 72410 ? "ps-utc:Fri Dec 25 16:23:03 2026" : null });
+  recordSessionHint(n.store, "claude", 72410, "ps-utc:Fri Dec 25 16:23:03 2026", "S2");
+  assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "S2", birth }), { name: null, state: "unbound", resolved_by: null });
+  assert.deepEqual(resolveStatusIdentity(n, "claude", { pid: 72410 }), { name: null, state: "unbound", resolved_by: null });
+  // The hook path, with this process's real birth as the hint's (the evidence the hook itself reads).
+  recordSessionHint(n.store, "claude", process.pid, inspectLeaseProcess(process.pid).start, "S2-hook");
+  assert.equal(hookSessionIdentity(n, "claude", "S2-hook", null, 5000), "none");
 });

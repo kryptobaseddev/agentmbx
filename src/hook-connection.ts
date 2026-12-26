@@ -63,13 +63,15 @@ export function hookSessionIdentity(node: MbxNode, cli: string, session: string,
     let name = node.store.get(`name:${cli}:${session}`);
     // T1045: a provider that continued under a new id (`claude --resume`) before its server followed: the one live,
     // birth-verified session hint naming this id resolves through that provider's own binding, as status does.
-    const hinted = !name && (() => { const r = resolveStatusIdentity(node, cli, { sessionId: session }); return r.resolved_by === "pid" ? r.name : null; })();
-    if (hinted) name = hinted;
+    // T1043's guard below then checks the lease against the binding it resolved through.
+    const hinted = name ? null : (() => { const r = resolveStatusIdentity(node, cli, { sessionId: session }); return r.resolved_by === "pid" && r.name && r.via ? r : null; })();
+    if (hinted) name = hinted.name!;
+    const leaseSession = hinted?.via?.session_id ?? session;
     let result: { name: string; epoch: number | null } | "none" | "unknown" = "none";
     if (name) {
       const lease = node.store.db.prepare("SELECT cli,session_id,released_at FROM identity_leases WHERE name=?").get(name);
       if (!NAME_RE.test(name) || !lease || node.store.get(`identity-conflict:${name}`) !== undefined) result = "unknown";
-      else if (!hinted && lease.released_at === null && (lease.cli !== cli || lease.session_id !== session)) result = "none";
+      else if (lease.released_at === null && (lease.cli !== cli || lease.session_id !== leaseSession)) result = "none";
       else result = { name, epoch: project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null };
     }
     return clock() - started > boundMs ? "unknown" : result;
