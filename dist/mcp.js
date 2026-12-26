@@ -1750,7 +1750,7 @@ async function configureMcp(server, node, startupClosed, p) {
         catch { /* best effort: diagnostics then reports no observation */ }
     };
     const register = server.registerTool.bind(server);
-    let calls = Promise.resolve();
+    let calls = Promise.resolve(), pendingHandover = null;
     // T1000: every pid a handler may look up: holders, bound sessions, recorded MCP children (bindSession's stale-key check, the
     // legacy-holder check), and this session's own server and provider, which under the relay, a re-exec or an OpenCode harness
     // are not this process or its parent (so no remembered birth answers them, and a first bind must find them in the table).
@@ -1793,6 +1793,10 @@ async function configureMcp(server, node, startupClosed, p) {
                 ? prefetchProcEvidence(holderPids, evidenceSettled).then((since) => ({ r: onEventLoop(since, () => withProcSnapshot(x.r[receiptResult])) }))
                 : x);
             calls = turn.then(() => { }, () => { });
+            // A build handover this call started runs once its whole turn (receipts included) has settled, so its result is written first.
+            const handover = () => { const h = pendingHandover; pendingHandover = null; if (h)
+                setImmediate(h); };
+            turn.then(handover, handover);
             return turn.then((x) => x.r);
         });
         function call(...a) {
@@ -1818,7 +1822,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 // Finish and send this tool result before retiring every hosted session generation.
                 // Otherwise the parent can keep renewing leases that the replacement cannot claim.
                 p.input.pause();
-                setImmediate(() => {
+                pendingHandover = () => {
                     // Validate the handover payload before anything else: a failure here keeps this server serving (T383/T441).
                     let detached;
                     try {
@@ -1845,7 +1849,7 @@ async function configureMcp(server, node, startupClosed, p) {
                     };
                     if (!handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire, abortHandover))
                         abortHandover();
-                });
+                };
             }
             const state = contextFor(a[1]);
             followProvider(state);

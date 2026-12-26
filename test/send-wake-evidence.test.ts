@@ -13,6 +13,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { fingerprint, generateKeyPair } from "../src/crypto.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
+import { launcherScript } from "../src/launcher.ts";
+import { startMcpRelay } from "../src/mcp-relay.ts";
+import { loopSeams } from "../src/proc.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -74,4 +77,64 @@ test("T1062: a send commits while every ps read is held; the receipts read the t
     assert.deepEqual(recipients.map((r) => r.to), ["reader"], "the receipt is still read and returned");
   } finally { if (existsSync(hold)) unlinkSync(hold); await client.close(); }
   assert.equal(existsSync(violations) ? readFileSync(violations, "utf8") : "", "", "no synchronous ps or unprefetched miss inside a tool handler");
+});
+
+test("T1062: role: and task: audiences judge a separate session process from the table the send's prefetch read", async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-send-audience-")));
+  const project = join(root, "alpha-app");
+  mkdirSync(project, { recursive: true });
+  const n = new MbxNode(join(root, "home"), { host: "alpha" });
+  const kid = spawn("sleep", ["60"], { stdio: "ignore" });
+  t.after(() => { kid.kill(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  n.registerAgent("mcp-user"); n.registerAgent("worker", { role: "builder" });
+  // The audience's session is neither the server nor its parent: only a table read answers whether it is live.
+  bindWakeLease(n, { agent: "worker", cli: "claude", session_id: "worker-session", pid: kid.pid!, cwd: project });
+  n.store.db.prepare("UPDATE sessions SET task='T42' WHERE agent='worker'").run();
+  const violations = join(root, "violations"), hook = join(root, "hook.mjs");
+  writeFileSync(hook, `
+    import { loopSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
+    import { appendFileSync } from "node:fs";
+    import { isMainThread } from "node:worker_threads";
+    procSeams.platform = "darwin";
+    loopSeams.guard = true;
+    const { ps } = procSeams;
+    procSeams.ps = (args, o) => { if (isMainThread && loopSeams.depth > 0) appendFileSync(${JSON.stringify(violations)}, "ps " + args.join(" ") + "\\n"); return ps(args, o); };
+    process.on("exit", () => { if (isMainThread && loopSeams.violations.length) appendFileSync(${JSON.stringify(violations)}, loopSeams.violations.join("\\n---\\n")); });
+  `);
+  const client = new Client({ name: "send-audience", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", hook, bin, "mcp"],
+    cwd: project, env: { PATH: process.env.PATH!, MBX_HOME: n.home, HOME: root, MBX_NO_DESKTOP: "1", AGENTMBX_DEV: "1", MBX_AGENT: "mcp-user", MBX_CLI: "claude" } }));
+  try {
+    assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true);
+    for (const to of ["role:builder", "task:T42"]) {
+      await delay(2_100); // the process table aged out: the send's own prefetch must read it for the audience
+      const r = await client.callTool({ name: "mbx_send", arguments: { to: [to], subject: `to ${to}`, body: "x" } });
+      assert.notEqual(r.isError, true, JSON.stringify(r.content));
+      const got = n.store.db.prepare("SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent='worker' AND m.subject=?").get(`to ${to}`);
+      assert.ok(got, `${to} reaches the live worker session`);
+    }
+  } finally { await client.close(); }
+  assert.equal(existsSync(violations) ? readFileSync(violations, "utf8") : "", "", "no synchronous ps or unprefetched miss inside a tool handler");
+});
+
+// macOS only, as test/mcp-relay-daemon.test.ts: the relay proves its shim with the kernel's peer pid there.
+test("T1062: a relayed sender, whose lease holder is the shim, commits on the shim's evidence its prefetch read", { skip: process.platform !== "darwin" }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-send-relay-"))), home = join(root, "mail"), launcher = join(root, "agentmbx");
+  writeFileSync(launcher, launcherScript({ node: process.execPath, entry: join(import.meta.dirname, "../bin/agentmbx.js") }), { mode: 0o755 });
+  const n = new MbxNode(home, { host: "alpha" });
+  n.registerAgent("peer");
+  const relay = startMcpRelay(n), client = new Client({ name: "send-relay", version: "1" }), guard = loopSeams.guard;
+  t.after(async () => { loopSeams.guard = guard; loopSeams.violations.length = 0; await client.close().catch(() => {}); relay.stop(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const env = { ...process.env, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_AGENT: "relayed", MBX_CLI: "claude", MBX_NO_DESKTOP: "1" } as Record<string, string>;
+  delete env.AGENTMBX_DEV;
+  const transport = new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], env, stderr: "ignore" });
+  await client.connect(transport);
+  assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true);
+  const holder = (n.store.db.prepare("SELECT holder_pid FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get() as { holder_pid: number }).holder_pid;
+  assert.equal(holder, transport.pid, "the lease holder is the shim, not this (daemon) process or its parent");
+  loopSeams.guard = true; loopSeams.violations.length = 0;
+  await delay(2_100); // the shim's evidence aged out: the send's own prefetch must read it, or its lease is unknown
+  const sent = await client.callTool({ name: "mbx_send", arguments: { to: ["peer"], subject: "via relay", body: "x" } });
+  assert.notEqual(sent.isError, true, JSON.stringify(sent.content));
+  assert.deepEqual(loopSeams.violations, [], "the relayed send's lease check answered from its prefetch");
 });
