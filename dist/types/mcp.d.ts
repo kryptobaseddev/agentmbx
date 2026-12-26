@@ -20,6 +20,7 @@ export interface McpProc {
     resumed?: boolean;
     /** Under the daemon: no build handover (the daemon's restart is the reload) and no process lifecycle. */
     relay?: {
+        stale?: boolean;
         onClose(cb: (over: boolean) => void): void;
         close(): void;
         backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog>;

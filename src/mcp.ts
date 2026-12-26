@@ -74,7 +74,8 @@ export interface McpProc {
   /** The client already initialized (a shim reconnecting after a daemon restart, or MBX_MCP_RESUMED=1 on its fallback). */
   resumed?: boolean;
   /** Under the daemon: no build handover (the daemon's restart is the reload) and no process lifecycle. */
-  relay?: { onClose(cb: (over: boolean) => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
+  relay?: { /** T1082: a previous daemon died holding this shim's leases and left no carried keys. */ stale?: boolean;
+    onClose(cb: (over: boolean) => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
 }
 export const selfProc = (): McpProc => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
   resumed: process.env.MBX_MCP_RESUMED === "1" });
@@ -752,7 +753,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
   // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
   // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
-  const carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
+  let carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
   const base: State = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
   if (detached?.base?.released) { base.agent = detached.base.agent ?? ""; base.released = true; base.controlAliases = detached.base.aliases; }
   const states = new Map<string, State>();
@@ -1263,6 +1264,26 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   if (parentAgent && base.sessionId.startsWith("mcp-")) {
     const real = hookBoundRealSessions(base);
     if (real?.length === 1) base.sessionId = env.sessionId = real[0];
+  }
+  // T1082: a daemon that died hard left no keys. Each lease this exact process (pid, birth, cli) holds for a proven session of its own
+  // is adopted under that session's new key, same token: the base's session (its id, or the one real session its hooks bound), and on
+  // a shared transport each conversation's own id, whose key only that conversation's State ever uses. Any other lease is released,
+  // as before. A different session never gets a lease: its claim still finds the holder.
+  if (!carried && p.relay?.stale && holderStart()) {
+    const start = holderStart()!, shared = env.cli === "codex" || sharedConversationCli(env.cli);
+    const rows = node.store.db.prepare("SELECT name,token,session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND cli=? AND released_at IS NULL")
+      .all(p.pid, start, env.cli) as { name: string; token: string; session_id: string }[];
+    const real = rows.length && !base.released && base.sessionId.startsWith("mcp-") ? hookBoundRealSessions(base) : null;
+    const sessions: Record<string, ReturnType<typeof generateKeyPair>> = {};
+    for (const r of rows) {
+      const own = !base.released && (r.session_id === base.sessionId || (real?.length === 1 && real[0] === r.session_id));
+      const key = own ? base.key : shared ? (sessions[r.session_id] ??= generateKeyPair()) : null;
+      if (!key || !leases.adopt(r.name, r.token, { pid: p.pid, start, keyFp: fingerprint(key.publicKey), cli: env.cli, sessionId: r.session_id })) {
+        try { leases.release(r.name, r.token); } catch { /* already moved on */ }
+        delete sessions[r.session_id];
+      }
+    }
+    carried = { base: base.key, sessions };
   }
   // T1063: the lease this pid still holds with the carried key is this session's own: re-claim it under its session (same token).
   const own = carried ? node.store.db.prepare("SELECT name,session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND key_fp=? AND cli=? AND released_at IS NULL")

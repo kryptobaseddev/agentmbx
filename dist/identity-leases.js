@@ -502,6 +502,28 @@ export class IdentityLeases {
             return true;
         });
     }
+    /**
+     * T1082: the same live holder (pid, birth, cli and session) takes its own held lease under a new key, same token. A daemon that
+     * died hard left no carried keys, so the next server of that very process re-keys the lease instead of release-then-claim.
+     * False when any part of the holder differs, the lease moved on, or the process is not that live birth.
+     */
+    adopt(name, token, holder) {
+        this.validateClaim(name, holder);
+        const p = this.evidence(holder.pid);
+        if (p.alive !== true || p.start !== holder.start)
+            return false;
+        return this.store.tx(() => {
+            const row = this.row(name);
+            if (!row || row.token !== token || row.released_at !== null || row.holder_pid !== holder.pid || row.holder_start !== holder.start
+                || row.cli !== holder.cli || row.session_id !== holder.sessionId)
+                return false;
+            if (row.key_fp === holder.keyFp)
+                return true;
+            this.store.db.prepare("UPDATE identity_leases SET key_fp=? WHERE name=? AND token=? AND released_at IS NULL").run(holder.keyFp, name, token);
+            this.store.audit("identity.adopt", { name, holder, previousKeyFp: row.key_fp });
+            return true;
+        });
+    }
     /** The same holder, process and key under the provider's new session id (Claude replaces it within one process, T326). */
     moveSession(name, token, sessionId) {
         return this.store.tx(() => {
