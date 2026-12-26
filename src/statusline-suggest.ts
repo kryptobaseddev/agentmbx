@@ -15,10 +15,10 @@ import { dirname, join } from "node:path";
 import { defaultHome, MbxNode } from "./node.ts";
 import { resolveStatusIdentity } from "./status-identity.ts";
 import { detect, edits, resolveCommand, shJoin, statuslineCommand, statuslineConfiguredCommand, statuslineForms, statuslineState, timestamp, type SetupCtx } from "./setup.ts";
+import { SUGGEST_CLIS, type SuggestCli } from "./harness/registry.ts";
 
 export const SUGGEST_SCHEMA = "mbx.statusline-suggest/v1" as const;
-export const SUGGEST_CLIS = ["claude", "kimi", "grok"] as const;
-export type SuggestCli = (typeof SUGGEST_CLIS)[number];
+export { SUGGEST_CLIS, type SuggestCli }; // T1080: the registry's suggest flag
 export type SuggestState = "absent" | "ours" | "foreign";
 // Claude renders built-in items PLUS the command's output; kimi/grok render ONLY the command's
 // output (T366 — `command` replaces the footer, items never render alongside it).

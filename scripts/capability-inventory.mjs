@@ -32,9 +32,11 @@ export function surfaces({ discoverTests = true } = {}) {
   // CLI: the first one or two words of each "agentmbx …" line in HELP (a second word counts when it is a plain subcommand).
   const cli = source["src/cli.ts"];
   const help = cli.slice(cli.indexOf("const HELP = `"), cli.indexOf("`;", cli.indexOf("const HELP = `")));
+  // The top-level help abbreviates the delegated remote commands.
+  const remoteHelp = source["src/remote.ts"]?.match(/const REMOTE_HELP = `([^`]*)`/)?.[1] ?? "";
   // Expand "receipts subscribe [flags] | receipts unsubscribe" only for the
   // same verb. A pipe between options or argument values is not a command.
-  const usage = help.replace(/^ +agentmbx ([a-z][a-z0-9-]*) .*$/gm,
+  const usage = (help + "\n" + remoteHelp).replace(/^ +agentmbx ([a-z][a-z0-9-]*) .*$/gm,
     (line, verb) => line.replaceAll(" | " + verb + " ", " | agentmbx " + verb + " "));
   const cmds = uniq([...usage.matchAll(/agentmbx ([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)(?: (?!agentmbx)([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*))?/g)]
     .flatMap(([, verb, actions]) => {
@@ -45,7 +47,7 @@ export function surfaces({ discoverTests = true } = {}) {
   for (const c of cmds.sort()) {
     const words = c.split(" ");
     const re = new RegExp(`["'\`](?:${esc(words[0])})["'\`][^\\n]*${words[1] ? `["'\`]${esc(words[1])}["'\`]` : ""}|agentmbx ${esc(c)}\\b|bin/agentmbx\\.js"?\\)?,?\\s*\\[?[^\\n]*["']${esc(words[0])}["']${words[1] ? `,\\s*["']${esc(words[1])}["']` : ""}`);
-    add("cli", c, "src/cli.ts", testsMatching(re));
+    add("cli", c, words[0] === "remote" ? "src/remote.ts" : "src/cli.ts", testsMatching(re));
   }
 
   // MCP: tools, resources and prompts registered by the server (the probe registrations near the top are excluded by line).

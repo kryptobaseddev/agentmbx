@@ -24,7 +24,7 @@ import { identityGeneration } from "./identity-control.js";
 import { hasHeldIdentity } from "./identity-leases.js";
 import { isRetired, moveUnread, retireMailbox } from "./identity-cleanup.js";
 import { trustedOwners } from "./lead-record.js";
-import { effectiveMode, leadLiveness, leadState, modeDecision } from "./lead-seat.js";
+import { effectiveMode, leadLiveness, leadState, livenessEvidence, modeDecision } from "./lead-seat.js";
 import { bumpPostToolMarkersForAgent } from "./posttool.js";
 import { inLedger } from "./project-ledger.js";
 import { leadingReaders, projectKeysOf, projectMailboxByAlias, projectMailboxByKey } from "./project-mailbox.js";
@@ -72,7 +72,8 @@ function boundaries(node, o) {
     let outside = 0;
     const live = leadLiveness(node, { agent: source, host: node.host, key, now: o.now.getTime(), ...o.probe });
     // T593: only positive evidence the holder is gone lets a mailbox move or close. Live, idle and unknown stay with their holder.
-    const gone = live.state === "stale" || live.state === "dead" || live.state === "pid-reused" || (live.state === "released" && !live.session_running);
+    // T1031: a stale heartbeat alone is not that evidence.
+    const gone = livenessEvidence(live) === "lease-lost";
     if (source === "owner" || isSlotName(source))
         blocked.push(`${source} is ${source === "owner" ? "the owner" : "a project mailbox"}, not a member inbox`);
     else if (!node.knownLocalName(source) && op !== "member-remove")

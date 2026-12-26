@@ -140,6 +140,7 @@ test("T596 AC2: a signed list moves every rung, and succession replaces at its r
   w.mode("balanced", { notice_s: 120, reassign_s: 240, owner_s: 360 });
   w.staleHead("old-lead");
   w.member("next", w.T0 + 1_000 * S);
+  w.procs.set(HEAD_PID, { alive: false, start: null }); // T1031: only a holder proven gone is replaced
   // T593 stale starts at 600 s regardless; the list's rungs are measured from the last heartbeat.
   assert.deepEqual(w.fired(w.T0 + 600 * S), ["notice", "reassign"], "both rungs past due fire together; the owner rung waits a pass");
   assert.deepEqual(w.fired(w.T0 + 660 * S), ["owner"]);
@@ -209,6 +210,7 @@ test("T596 AC3/AC4: the reassign rung forwards a lease-lost lead's project work 
     w.member("amy");
     const work = w.mail("old-lead", { kind: "request" }).envelope.id;
     w.esc(w.T0 + 30 * S); // the digest cursor starts here: history is not news
+    w.procs.set(HEAD_PID, { alive: false, start: null }); // T1031: only a holder proven gone is replaced
     w.esc(w.T0 + 600 * S);
     const out = w.esc(w.T0 + 1_800 * S)[0]!;
     const where = (w.n.store.db.prepare("SELECT agent FROM deliveries WHERE msg_id=?").all(work) as { agent: string }[]).map((r) => r.agent);
@@ -237,6 +239,25 @@ test("T596 AC3/AC4: the reassign rung forwards a lease-lost lead's project work 
   assert.equal(w.audits("lead.escalation").filter((a) => a.outcome === "forward-refused").length, 1);
   // Blocked recovery still reaches the owner in yolo.
   assert.deepEqual(w.fired(w.T0 + 3_600 * S), ["owner"]);
+});
+
+test("T1031 AC1: the reassign rung moves nothing from a running lead with a stale heartbeat, and forwards once it is proven gone", (t) => {
+  const w = world(t);
+  w.mode("yolo");
+  w.staleHead("old-lead");
+  const work = w.mail("old-lead", { kind: "request" }).envelope.id;
+  const where = () => (w.n.store.db.prepare("SELECT agent FROM deliveries WHERE msg_id=?").all(work) as { agent: string }[]).map((r) => r.agent);
+  w.esc(w.T0 + 600 * S);
+  assert.match(w.esc(w.T0 + 1_800 * S)[0]!.fired[0]!.outcome, /refused: old-lead is not proven gone/);
+  assert.deepEqual(where(), ["old-lead"]);
+  assert.deepEqual(w.fired(w.T0 + 1_860 * S), [], "held once, not once a minute");
+  assert.deepEqual(w.fired(w.T0 + 3_600 * S), ["owner"], "the owner still hears of it");
+  w.procs.set(HEAD_PID, { alive: false, start: null });
+  const out = w.esc(w.T0 + 3_660 * S)[0]!;
+  assert.deepEqual(out.fired.map((f) => f.rung), ["reassign"]);
+  assert.match(out.fired[0]!.outcome, /transferred 1/);
+  assert.deepEqual(where(), [w.office]);
+  assert.deepEqual(w.fired(w.T0 + 3_720 * S), []);
 });
 
 test("T596 AC3: balanced delivers the T594 succession digest to the owner, coalesced; yolo audits only", (t) => {
@@ -369,7 +390,13 @@ test("T596: the owner-visible signal: projectLeadSignal (whoami lead_signal), le
   w.staleHead("old-lead");
   const sig = projectLeadSignal(w.n, w.project, new Date(w.T0 + 700 * S), { inspect: w.inspect });
   assert.deepEqual([sig.signal, sig.level], ["stale", "warn"]);
-  assert.match(sig.summary, /^LEAD STALE: old-lead@alpha \(lease-lost, last heartbeat .*, 700 s ago/);
+  assert.match(sig.summary, /^LEAD STALE: old-lead@alpha \(heartbeat stale, not proven gone, last heartbeat .*, 700 s ago/, "T1031: its process is alive");
+  assert.doesNotMatch(sig.summary, /lease-lost|dead/);
+  const seen = projectLeadChecks(w.n, new Date(w.T0 + 700 * S)).find((c) => c.subject === w.project)!;
+  assert.equal(seen.level, "warn");
+  w.procs.set(HEAD_PID, { alive: false, start: null });
+  assert.match(projectLeadSignal(w.n, w.project, new Date(w.T0 + 700 * S), { inspect: w.inspect }).summary, /^LEAD STALE: old-lead@alpha \(lease-lost, last heartbeat .*, 700 s ago/);
+  w.procs.set(HEAD_PID, { alive: true, start: "head-birth" });
   // live with mail read promptly: ok; unread past the notice rung under a live lead: backlog.
   w.beat("old-lead", w.T0 + 700 * S);
   w.n.store.db.prepare("UPDATE deliveries SET state='read' WHERE agent=?").run(w.office);
