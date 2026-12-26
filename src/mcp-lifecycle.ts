@@ -284,8 +284,10 @@ export interface MbxProcess {
   clientPid: number | null; client: "live" | "dead" | "reused" | "unknown"; rssBytes: number | null;
 }
 
+type ProcessInventory = { processes: MbxProcess[]; unavailable: boolean };
+
 /** Read-only inventory: legacy/watch processes without a recorded client retain unknown liveness. */
-export function mbxProcessInventory(home: string, inspect = inspectLeaseProcesses): { processes: MbxProcess[]; unavailable: boolean } {
+export function mbxProcessInventory(home: string, inspect = inspectLeaseProcesses): ProcessInventory {
   let listing: string;
   try {
     listing = procSeams.ps(["-A", "-o", "pid=,ppid=,rss=,args="], {
@@ -323,8 +325,7 @@ export function mbxProcessInventory(home: string, inspect = inspectLeaseProcesse
 }
 
 /** Read-only: PID 1, missing records and unavailable evidence never prove an orphan. RSS from ps is KiB. */
-export function mcpOrphanCensus(home: string, inspect = inspectLeaseProcesses): McpOrphanCensus {
-  const inventory = mbxProcessInventory(home, inspect);
+export function mcpOrphanCensus(home: string, inspect = inspectLeaseProcesses, inventory = mbxProcessInventory(home, inspect)): McpOrphanCensus {
   const out: McpOrphanCensus = { total: 0, orphans: 0, orphanRssBytes: 0, unknown: 0, unknownMemory: 0, unavailable: inventory.unavailable };
   for (const item of inventory.processes) {
     if (item.kind !== "mcp" || item.alive === false) continue;
@@ -338,8 +339,8 @@ export function mcpOrphanCensus(home: string, inspect = inspectLeaseProcesses): 
   return out;
 }
 
-export function mcpOrphanCheck(home: string, inspect = inspectLeaseProcesses): { id: "mcp-orphans"; level: "ok" | "warn"; label: string; fix?: string } {
-  const c = mcpOrphanCensus(home, inspect);
+export function mcpOrphanCheck(home: string, inspect = inspectLeaseProcesses, inventory?: ProcessInventory): { id: "mcp-orphans"; level: "ok" | "warn"; label: string; fix?: string } {
+  const c = mcpOrphanCensus(home, inspect, inventory);
   if (c.unavailable) return { id: "mcp-orphans", level: "warn", label: "MCP orphan census unavailable (process inventory unreadable); nothing killed" };
   return {
     id: "mcp-orphans",
@@ -355,12 +356,12 @@ export const relaySessionDir = (home: string): string => join(home, "r");
 export const relayWakePath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.w.sock`);
 
 /** T836: how this host's MCP sessions run: relayed through the daemon (a few MB each) or as in-process servers. */
-export function mcpRelayCheck(home: string, inspect = inspectLeaseProcesses): { id: "mcp-relay"; level: "ok" | "warn"; label: string; fix?: string } {
+export function mcpRelayCheck(home: string, inspect = inspectLeaseProcesses, inv = mbxProcessInventory(home, inspect)): { id: "mcp-relay"; level: "ok" | "warn"; label: string; fix?: string } {
   let files: string[] = [];
   try { files = readdirSync(relaySessionDir(home)).filter(f => /^\d+\.sock$/.test(f)); } catch { /* no relay yet */ }
   const pids = files.map(f => Number(f.slice(0, -5))), live = inspect(pids);
   const relayed = pids.filter(p => live.get(p)?.alive === true).length;
-  const inv = mbxProcessInventory(home, inspect), inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
+  const inProcess = inv.processes.filter(p => p.kind === "mcp" && p.alive !== false);
   const rss = inProcess.reduce((a, p) => a + (p.rssBytes ?? 0), 0);
   // T930: why each in-process server has not moved onto the relay, as it last recorded (same pid and birth only).
   const why = new Map<string, number>();

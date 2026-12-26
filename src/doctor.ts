@@ -941,8 +941,9 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
   const add = (key: string | { id: string; subject: string }, level: Level, label: string, fix?: string, fixArgv?: string[]) =>
     out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}), ...(fix && fixArgv ? { fixArgv } : {}) });
   add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
-  out.push(mcpOrphanCheck(mbxHome));
-  out.push(mcpRelayCheck(mbxHome));
+  const inventory = mbxProcessInventory(mbxHome);
+  out.push(mcpOrphanCheck(mbxHome, undefined, inventory));
+  out.push(mcpRelayCheck(mbxHome, undefined, inventory));
   try {
     const errors = recentMcpStartupErrors(mbxHome);
     add("mcp-startup-errors", errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);
@@ -973,9 +974,10 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
       out.push(await daemonReadiness(node));
     }
   }
-  { const inv = mbxProcessInventory(mbxHome); if (!inv.unavailable) out.push(...oversizedMcpChecks(node, inv.processes)); }
+  if (!inventory.unavailable) out.push(...oversizedMcpChecks(node, inventory.processes));
 
-  for (const d of detect(ctx)) {
+  const harnesses = detect(ctx);
+  for (const d of harnesses) {
     if (!d.found) { if (d.why !== "not found") add({ id: "harness-detect", subject: d.cli }, "info", `${d.cli}: ${d.why}`); continue; }
     const es = edits(ctx, d.cli);
     for (const kind of ["mcp", "hooks", "sidebar"] as const) {
@@ -1028,7 +1030,7 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
   }
 
   if (node) {
-    for (const d of detect(ctx).filter((d) => d.found)) out.push(sessionReadiness(node, d.cli), ...(d.cli === "agy" ? agyMcpRestarts(node) : []));
+    for (const d of harnesses.filter(d => d.found)) out.push(sessionReadiness(node, d.cli), ...(d.cli === "agy" ? agyMcpRestarts(node) : []));
     for (const c of kimiServerHooks(ctx.home)) out.push(c);
     for (const c of kimiHookEvidence(node)) out.push(c);
     for (const c of nonExpiringYoloPolicies(node)) out.push(c);
