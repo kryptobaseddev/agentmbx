@@ -10,6 +10,8 @@ import { createInterface } from "node:readline";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { noteProject } from "../src/registry.ts";
+import { setSessionPresence } from "../src/presence.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { version } from "../src/version.ts";
@@ -69,7 +71,8 @@ test("T1068: rpc.methods lists the protocol and each method's version with no pe
   const m = await call("rpc.methods");
   assert.equal(m.ok, true, JSON.stringify(m.error));
   assert.equal(m.id, "rpc.methods");
-  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 4]);
+  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 5]);
+  assert.equal(m.data!.methods.find(x => x.name === "send")?.version, 2);
   assert.deepEqual(m.data!.methods.map((x) => x.name), [...RPC_VERBS]);
   assert.ok(m.data!.methods.every((x) => Number.isSafeInteger(x.version) && x.version >= 1));
   assert.ok(m.data!.methods.some((x) => x.name === "rpc.methods"));
@@ -131,7 +134,7 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   t.after(async () => { caller?.kill(); await client.close().catch(() => {}); relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const env = { ...process.env, ...iso, MBX_MCP_RELAY: "1", MBX_AGENT: "relayed", MBX_CLI: "claude" } as Record<string, string>;
   delete env.AGENTMBX_DEV;
-  await client.connect(new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], env, stderr: "ignore" }));
+  await client.connect(new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], cwd: root, env, stderr: "ignore" }));
   await client.callTool({ name: "mbx_whoami", arguments: {} });
   const lease = node.store.db.prepare("SELECT cli, session_id FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get() as { cli: string; session_id: string };
   assert.equal(lease.cli, "claude");
@@ -171,6 +174,35 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.equal(again.id, first.id);
   assert.equal(again.duplicate, true);
   assert.deepEqual(again, await cliJson("send", "--as", "relayed", "--to", "peer", "--subject", "hi", "-m", "hello", "--idempotency-key", "k-rpc", "--json"));
+
+  // T1084: a scratch MCP cwd must not mask the sender's binding. A second binding requires a choice.
+  const scope = (name: string, id: string) => {
+    const dir = join(root, name);
+    mkdirSync(join(dir, ".cleo"), { recursive: true });
+    writeFileSync(join(dir, ".cleo", "project-id"), id);
+    node.bindSession({ agent: name, cli: "grok", session_id: name, pid: process.pid, cwd: dir });
+    setSessionPresence(node, { cli: "grok", sessionId: name, task: "T33" });
+    noteProject(node.store, name, dir, true);
+    noteProject(node.store, "relayed", dir, true);
+    return dir;
+  };
+  const east = scope("east", "oak-001");
+  const task = { to: ["task:T33"], subject: "progress", body: "T33" };
+  const mcpSend = async (project?: string) => {
+    const r = await client.callTool({ name: "mbx_send", arguments: { ...task, project } });
+    assert.ok(!r.isError, JSON.stringify(r.content));
+  };
+  await mcpSend();
+  assert.equal(node.inbox("east").length, 1);
+  scope("west", "elm-002");
+  assert.equal((await rpc("send", { ...task, as: "relayed" })).error?.code, "TASK_PROJECT_AMBIGUOUS");
+  assert.equal((await rpc("send", { ...task, as: "relayed", project: "./relative" })).error?.code, "TASK_PROJECT_MISMATCH");
+  data(await rpc("send", { ...task, as: "relayed", project: "elm-002" }));
+  assert.deepEqual([node.inbox("east").length, node.inbox("west").length], [1, 1]);
+  await cliJson("send", "--as", "relayed", "--to", "task:T33", "--subject", "progress", "-m", "T33", "--project", east, "--json");
+  assert.deepEqual([node.inbox("east").length, node.inbox("west").length], [2, 1]);
+  await mcpSend("elm-002");
+  assert.deepEqual([node.inbox("east").length, node.inbox("west").length], [2, 2]);
 
   // mail for the caller, then the read verbs: byte-identical data.
   node.send({ from: "peer", to: ["relayed"], subject: "T7 for you", body: "about T7", kind: "request", needs_reply: true, refs: [] } as unknown as Parameters<MbxNode["send"]>[0]);

@@ -150,7 +150,7 @@ function sendMessageImpl(node, input) {
         const fit = fitSubject(input.subject ?? (reply ? (reply.subject.startsWith("Re: ") ? reply.subject : `Re: ${reply.subject}`) : usage("--subject is required")));
         if (fit.truncated && [...(input.subject ?? "")].length > MAX_SUBJECT_INPUT)
             usage(`--subject is over ${MAX_SUBJECT_INPUT} characters`);
-        const sent = node.send({ from, to: toList, subject: fit.subject,
+        const sent = node.send({ from, to: toList, project: input.project, subject: fit.subject,
             body, kind, reply_to: reply?.id ?? null, thread: reply?.thread,
             needs_reply: !!input.needsReply, urgent: !!input.urgent, ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}), refs: input.refs ?? [], unverifiedSender: unverified,
             ...(declared || taint ? { origin: "external" } : originArg === "agent" ? { origin: originArg } : {}),
