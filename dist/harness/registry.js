@@ -41,3 +41,14 @@ export function detectCli(comm, args) {
             return d.id;
     return "unknown";
 }
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+/** Each harness's session-id sources, ordered. Kept beside HARNESSES (not inline) until the open T1080 entry edits land. */
+export const SESSION_IDS = {
+    // Codex threadId is the resumable thread. Its sessionId is a distinct execution ID.
+    codex: [{ kind: "mcp-meta", keys: ["threadId"], pattern: UUID }],
+    // OpenCode 2.0.15 uses the namespaced key; current docs also describe sessionID.
+    opencode: [{ kind: "mcp-meta", keys: ["ai.opencode/sessionID", "sessionID"], pattern: /^ses_[a-zA-Z0-9]{1,128}$/ }],
+    agy: [{ kind: "mcp-meta", keys: ["antigravity.google/conversation_id"], pattern: UUID, root: "antigravity.google/root_conversation_id" }],
+};
+/** The harness's MCP _meta session-id source, if its tool calls carry one. */
+export const mcpMetaSessionIds = (cli) => SESSION_IDS[cli]?.find((s) => s.kind === "mcp-meta");

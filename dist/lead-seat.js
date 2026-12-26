@@ -11,8 +11,8 @@ import { activityKey, MCP_HEARTBEAT_MS, parseActivity, SHARED_IDLE_MS } from "./
 import { identityGeneration } from "./identity-control.js";
 import { inspectLeaseProcesses, processGone, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { livenessOf } from "./liveness.js";
-import { sessionRowLive } from "./node.js";
-import { recordedStartEpochMs } from "./proc.js";
+import { alive, LIVE_AGENT_MS, sessionRowLive } from "./node.js";
+import { processUnread, recordedStartEpochMs } from "./proc.js";
 import { allocateProjectMailbox, projectMailboxByKey } from "./project-mailbox.js";
 import { resolveProject } from "./project-key.js";
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -274,15 +274,23 @@ export function leadLiveness(node, o) {
     const unverified = (why, reason) => at("unknown", reason, age >= 0 && age < LEAD_STALE_MS ? { unverified: { reason: why, last_confirmed: ev.heartbeat_at } } : {});
     const holder = `${row.cli} session ${row.session_id}`;
     // T699: whether the holder's exact harness session still runs (its MCP server may be gone while the conversation is not).
-    const sessionRunning = () => node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND session_id=?").all(o.agent, row.cli, row.session_id).some((r) => sessionRowLive(r, o.now));
+    // T1101: anyId counts every session row of this agent and harness: a hook records the native id (first bind, /clear) before the
+    // MCP server's next call moves the lease to it, and a server that dies in between leaves the old id on the lease.
+    // undefined: a recorded session's process could not be read now, so its end is not proven.
+    const sessionRunning = (anyId = row.session_id.startsWith("mcp-")) => {
+        const rows = node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND (? OR session_id=?)").all(o.agent, row.cli, anyId ? 1 : 0, row.session_id);
+        if (rows.some((r) => sessionRowLive(r, o.now)))
+            return true;
+        return rows.some((r) => r.pid && o.now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && (r.pid_start ? processUnread(r.pid) : alive(r.pid))) ? undefined : false;
+    };
     // T1031: a lease that expired for want of a heartbeat says nothing about its holder, so that process is still read below.
     const idled = row.released_at !== null && row.release_reason === "idle";
     if (row.released_at !== null && !idled) {
         const why = row.release_reason ?? "released";
         if (why === "dead")
-            return at("dead", `the process of ${holder} exited (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning() });
+            return at("dead", `the process of ${holder} exited (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning(true) });
         if (why === "pid-reused")
-            return at("pid-reused", `the pid of ${holder} now belongs to another process (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning() });
+            return at("pid-reused", `the pid of ${holder} now belongs to another process (lease expired ${new Date(row.released_at).toISOString()})`, { session_running: sessionRunning(true) });
         // Transport shutdown retains the native binding. Explicit release and takeover remove it.
         if (row.release_reason === "released" && age >= 0 && age < LEAD_STALE_MS && row.released_at <= o.now
             && !row.session_id.startsWith("mcp-") && node.store.get(`name:${row.cli}:${row.session_id}`) === o.agent
@@ -290,7 +298,7 @@ export function leadLiveness(node, o) {
             return unverified("reconnecting", `${holder} retained its mailbox binding after disconnect. Await a fresh heartbeat before assuming it is available.`);
         // T699: a released lease whose exact session still runs is idle, not gone (an evicted MCP); the lead is not proven absent.
         const running = sessionRunning();
-        return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : `${holder} released its lease and is no longer running`, { session_running: running });
+        return at("released", running ? `${holder} released its lease but is still running; it is seen again on its next turn` : running === undefined ? `${holder} released its lease; whether it still runs could not be read` : `${holder} released its lease and is no longer running`, { session_running: running });
     }
     let p;
     try {
@@ -300,9 +308,9 @@ export function leadLiveness(node, o) {
         p = UNKNOWN_PROCESS;
     }
     if (p.alive === false)
-        return at("dead", `the holder process of ${holder} (pid ${row.holder_pid}) has exited`, { session_running: sessionRunning() });
+        return at("dead", `the holder process of ${holder} (pid ${row.holder_pid}) has exited`, { session_running: sessionRunning(true) });
     if (p.alive === true && p.start && p.start !== row.holder_start)
-        return at("pid-reused", `pid ${row.holder_pid} of ${holder} is now another process`, { session_running: sessionRunning() });
+        return at("pid-reused", `pid ${row.holder_pid} of ${holder} is now another process`, { session_running: sessionRunning(true) });
     if (idled)
         return at("stale", `${holder} stopped heartbeating; its lease expired ${new Date(row.released_at).toISOString()}`);
     if (row.session_id.startsWith("mcp-")) {

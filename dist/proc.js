@@ -294,6 +294,13 @@ export function sameProcess(pid, start) {
         return e.code === "EPERM";
     }
 }
+/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
+export function processUnread(pid) {
+    if (residentStartOf(pid) || probedProc(pid) !== undefined)
+        return false;
+    const view = currentProcView();
+    return view ? !view.lookup(pid) : procTable().size === 0;
+}
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
  *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
 export function provenProcess(pid, start) {

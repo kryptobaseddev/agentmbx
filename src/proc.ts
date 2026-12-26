@@ -245,6 +245,13 @@ export function sameProcess(pid: number | null | undefined, start: string | null
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
+/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
+export function processUnread(pid: number): boolean {
+  if (residentStartOf(pid) || probedProc(pid) !== undefined) return false;
+  const view = currentProcView();
+  return view ? !view.lookup(pid) : procTable().size === 0;
+}
+
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
  *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
 export function provenProcess(pid: number | null | undefined, start: string | null | undefined): boolean {

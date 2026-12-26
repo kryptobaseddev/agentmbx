@@ -59,7 +59,7 @@ import { isSlotName } from "./project-slot.js";
 import { recordMcpStartupError } from "./logs.js";
 import { recordCodexHome } from "./codex-home.js";
 import { rosterWarnings } from "./peer-directory.js";
-import { detectCli, PUSH_CLIS } from "./harness/registry.js";
+import { detectCli, mcpMetaSessionIds, PUSH_CLIS } from "./harness/registry.js";
 let lifecycle;
 export const selfProc = () => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
     resumed: process.env.MBX_MCP_RESUMED === "1" });
@@ -1610,17 +1610,16 @@ async function configureMcp(server, node, startupClosed, p) {
         return state;
     };
     const contextFor = (extra) => {
-        if (env.cli !== "opencode" && env.cli !== "codex" && env.cli !== "agy")
+        // T1050: the _meta keys and the valid-id pattern come from the harness registry (SESSION_IDS).
+        const source = mcpMetaSessionIds(env.cli);
+        if (!source)
             return base;
         const meta = extra?._meta;
-        // OpenCode 2.0.15 uses the namespaced key; current docs also describe sessionID.
-        const namespaced = meta?.["ai.opencode/sessionID"], documented = meta?.sessionID;
-        if (env.cli === "opencode" && namespaced !== undefined && documented !== undefined && namespaced !== documented)
-            throw new Error("Conflicting OpenCode sessionID metadata");
+        const given = source.keys.map(k => meta?.[k]).filter(v => v !== undefined);
+        if (given.some(v => v !== given[0]))
+            throw new Error("Conflicting OpenCode sessionID metadata"); // only OpenCode has two keys
         // Only the per-call metadata names the conversation: the shared MCP process's own environment is every conversation's.
-        const agySid = env.cli === "agy" ? meta?.["antigravity.google/conversation_id"] : undefined;
-        // Codex threadId is the resumable thread. Its sessionId is a distinct execution ID.
-        const sid = env.cli === "codex" ? meta?.threadId : env.cli === "agy" ? agySid : namespaced !== undefined ? namespaced : documented;
+        const sid = given[0];
         if (sid === undefined) {
             if (env.cli === "opencode")
                 throw Object.assign(new Error('OpenCode session metadata is required; this transport may serve multiple conversations. '
@@ -1630,7 +1629,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 throw Object.assign(new Error('Antigravity conversation metadata is required; this transport may serve multiple conversations. Pass _meta {"antigravity.google/conversation_id":"<uuid>"}.'), { code: "AGY_CONVERSATION_REQUIRED" });
             return base;
         }
-        const valid = env.cli === "codex" || env.cli === "agy" ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i : /^ses_[a-zA-Z0-9]{1,128}$/;
+        const valid = source.pattern;
         if (typeof sid !== "string" || !valid.test(sid))
             throw new Error(`Invalid ${env.cli} session identity metadata`);
         if (env.cli === "codex" && !codexHomes.has(sid)) {
@@ -1640,8 +1639,8 @@ async function configureMcp(server, node, startupClosed, p) {
             }
             catch { /* retried on the next process */ }
         }
-        const rootSid = env.cli === "agy" && typeof meta?.["antigravity.google/root_conversation_id"] === "string" && valid.test(meta["antigravity.google/root_conversation_id"])
-            ? meta["antigravity.google/root_conversation_id"] : undefined;
+        const root = source.root ? meta?.[source.root] : undefined;
+        const rootSid = typeof root === "string" && valid.test(root) ? root : undefined;
         // A hook-resumed base already represents this exact conversation; a second State would use a different key.
         if (sid === base.sessionId) {
             if (rootSid && !base.rootSessionId)
@@ -2782,7 +2781,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_sent", {
         title: "What happened to mail you sent",
-        description: "Sender receipts: the messages you sent from this host, oldest first, each with its recipients: delivered → notified → read → acked (with the recipient's note and did line), the recipient's liveness now, and for paired hosts whether the message is still queued. Page with next_cursor (opaque; persist it yourself). Next: mbx_thread for the conversation, or mbx_send a nudge to an offline recipient's successor.",
+        description: "Sent history on this host, oldest first. Save next_cursor to continue. Each recipient shows delivery, notification, read, ack, note, did, liveness and paired-host queue state. Next: mbx_delivery for recent sends (limit counts newest messages), mbx_thread for the conversation.",
         inputSchema: { cursor: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).default(20) },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit }) => {

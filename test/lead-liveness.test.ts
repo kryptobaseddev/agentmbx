@@ -19,7 +19,7 @@ import {
 import { MCP_HEARTBEAT_MS } from "../src/mcp.ts";
 import { MbxNode } from "../src/node.ts";
 import { projectLeadSignal } from "../src/lead-escalation.ts";
-import { procStart } from "../src/proc.ts";
+import { _resetProcCache, procSeams, procStart } from "../src/proc.ts";
 
 const S = 1000;
 const LEAD_PID = 900_001, NEXT_PID = 900_002, CAND_PID = 900_003;
@@ -224,6 +224,42 @@ test("T1101: a missing recorded birth or a surviving harness keeps the fresh sea
   w.lead(name, "ownerhost");
   assert.throws(() => appointLead(w.n, { ...claim, expectedEpoch: w.state(w.T0).epoch }), code("LEAD_SEAT_UNKNOWN"));
 });
+
+test("T1101: an unreadable process table never proves the lead's harness session ended", t => {
+  const w = world(t);
+  w.lead();
+  w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
+  w.claim("first-lead", LEAD_PID);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
+  const ps = procSeams.ps;
+  t.after(() => { procSeams.ps = ps; _resetProcCache(); child.kill("SIGKILL"); });
+  _resetProcCache();
+  w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,updated_at) VALUES (?,?,?,?,?,?)")
+    .run("first-lead", "claude", "s-first-lead", child.pid!, procStart(child.pid!), new Date().toISOString());
+  w.procs.set(LEAD_PID, { alive: false, start: null }); // only the MCP server died
+  const claim = () => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 1, claiming: true, inspect: w.inspect });
+  assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
+  _resetProcCache();
+  procSeams.ps = () => { throw new Error("ETIMEDOUT"); };
+  assert.equal(w.state(w.T0 + 5 * S).liveness?.session_running, undefined);
+  assert.equal(provenDead(w.state(w.T0 + 700 * S).liveness), false, "nor after 600 s");
+  assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
+});
+
+for (const [what, leaseId] of [["a provisional lease id", `mcp-${LEAD_PID}`], ["an id from before /clear", "native-0"]] as const)
+  test(`T1101: a live harness session is found when the lease still has ${what}`, t => {
+    const w = world(t);
+    w.lead();
+    w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
+    w.claim("first-lead", LEAD_PID, "claude", leaseId);
+    w.n.bindSession({ agent: "first-lead", cli: "claude", session_id: "native-1", cwd: w.project, pid: process.pid }); // the harness's own hook
+    w.procs.set(LEAD_PID, { alive: false, start: null });
+    assert.equal(w.state(w.T0 + 5 * S).liveness?.session_running, true);
+    const claim = () => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 1, claiming: true, inspect: w.inspect });
+    assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
+    w.n.store.db.prepare("DELETE FROM sessions WHERE agent='first-lead'").run();
+    assert.equal(claim().appointment.epoch, 2);
+  });
 
 test("T593 AC2: a harness without a native session id is unknown", t => {
   const w = world(t);
