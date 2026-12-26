@@ -29,6 +29,7 @@ import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.ts";
 import { appVersionWarning } from "./service.ts";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.ts";
 import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired, type CliId, type SetupCtx } from "./setup.ts";
+import { MCP_TIMEOUT_CLIS } from "./harness/registry.ts";
 import { mailboxLiveness } from "./receipts.ts";
 import { CODEX_VERSIONS } from "./codex-hook-trust.ts";
 import { liveWatcher } from "./wake.ts";
@@ -752,7 +753,7 @@ export function hermesHooksChecks(ctx: SetupCtx): Check[] {
 
 /** The CLIs whose MCP config format has a real startup-timeout field (T502). Claude's ~/.claude.json
  *  and Kimi's mcp.json have none, so setup writes (and doctor checks) a timeout only for these. */
-const TIMEOUT_CLIS: CliId[] = ["codex", "opencode", "hermes", "grok"];
+const TIMEOUT_CLIS = MCP_TIMEOUT_CLIS; // T1080: the registry's mcpTimeout flag
 /** T502: the minimum explicit startup timeout setup writes and doctor accepts (seconds). */
 export const MCP_STARTUP_TIMEOUT_MIN_SEC = 30;
 
