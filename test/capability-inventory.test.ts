@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { REMOTE_HELP } from "../src/remote.ts";
 // @ts-expect-error plain ESM script without types
 import { surfaces, check } from "../scripts/capability-inventory.mjs";
 
@@ -29,6 +30,18 @@ test("T859: grouped CLI actions have separate verdicts without treating flag val
   assert.deepEqual(family("agent-lease"), ["cli:agent-lease renew", "cli:agent-lease show"]);
   assert.ok(family("owner").includes("cli:owner attest"));
   assert.deepEqual(family("archive"), []);
+});
+
+test("T1093: remote help, dispatch and the inventory cover the same commands exactly once", () => {
+  const source = readFileSync(join(import.meta.dirname, "../src/remote.ts"), "utf8");
+  const dispatch = [...source.matchAll(/^ *(?:if \(sub === |case )"([^"]+)"/gm)].map(m => "remote " + m[1]).sort();
+  const help = [...REMOTE_HELP.matchAll(/^ +agentmbx (remote [a-z0-9-]+)/gm)].map(m => m[1]).sort();
+  assert.ok(dispatch.includes("remote send") && dispatch.includes("remote call"));
+  assert.deepEqual(help, dispatch);
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string; module: string }[];
+  const remote = all.filter(s => s.kind === "cli" && s.name.startsWith("remote "));
+  assert.deepEqual(remote.map(s => s.name).sort(), dispatch);
+  assert.ok(remote.every(s => s.module === "src/remote.ts"));
 });
 
 test("T846: every surface has a keep/consolidate/remove verdict with a reason, and no verdict outlives its surface", () => {
