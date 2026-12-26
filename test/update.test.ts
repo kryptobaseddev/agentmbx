@@ -1,11 +1,13 @@
 // Signed self-update: manifest signature, fail-closed placeholder key, semver, and the checksum-verified download.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { generateKeyPair, signData } from "../src/crypto.ts";
 import { RELEASE_KEY_PLACEHOLDER, RELEASE_PUBLIC_KEY } from "../src/release-key.ts";
@@ -109,4 +111,61 @@ test("daemon check runs once per 24 h, notifies once per version, and feeds the 
   assert.equal(updateAvailable(store), "9.9.9");
   kv.set("update.latest", version());
   assert.equal(updateAvailable(store), null);
+});
+
+// Build the real SEA under a throwaway root. Only the test managers are on the CLI's PATH.
+test("standalone CLI installs and removes its service, then checks and replaces only its own binary", async t => {
+  const vars = process.config.variables;
+  if ("single_executable_application" in vars && vars.single_executable_application === false)
+    return t.skip("This Node build disables single executable applications");
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "mbx-install-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const scripts = join(home, "scripts"), bin = join(home, "bin"), log = join(home, "calls");
+  mkdirSync(scripts);
+  mkdirSync(bin);
+  for (const entry of ["package.json", "src", "skill", "node_modules"]) symlinkSync(resolve(entry), join(home, entry));
+  copyFileSync(resolve("scripts/build-sea.mjs"), join(scripts, "build-sea.mjs"));
+  const exec = promisify(execFile);
+  await exec(process.execPath, ["scripts/build-sea.mjs"], {
+    cwd: home, timeout: 120_000,
+    env: { HOME: home, PATH: "/usr/bin:/bin", AGENTMBX_RELEASE_PUBKEY: key.publicKey, AGENTMBX_VERSION: "1.0.0" },
+  });
+  const binary = join(home, "build", `agentmbx-${platformKey()}`);
+  assert.equal(realpathSync(binary), binary);
+  for (const manager of ["launchctl", "systemctl"]) {
+    writeFileSync(join(bin, manager), '#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$HOME/calls"\n[ "$1" != print ]\n', { mode: 0o755 });
+  }
+  const label = `com.agentmbx.test.${process.pid}`, mailbox = join(home, "mail");
+  const env = { HOME: home, PATH: bin, MBX_HOME: mailbox, MBX_SERVICE_LABEL: label,
+    MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1", MBX_UPDATE_URL: base };
+  const cli = (...args: string[]) => exec(binary, args, { cwd: home, env, timeout: 20_000 });
+  await cli("init", "--host", "fixture");
+  await cli("daemon", "install");
+  const mac = process.platform === "darwin";
+  const unit = join(home, mac ? `Library/LaunchAgents/${label}.plist` : ".config/systemd/user/agentmbx.service");
+  const definition = readFileSync(unit, "utf8");
+  assert.ok(definition.includes(binary));
+  assert.ok(definition.includes(mailbox));
+  assert.match(readFileSync(log, "utf8"), mac ? /launchctl bootstrap gui\// : /systemctl --user enable --now agentmbx\.service/);
+  await cli("daemon", "uninstall");
+  const stopped = readFileSync(log, "utf8").trim().split("\n").at(-1);
+  assert.equal(stopped, mac ? `launchctl bootout gui/${process.getuid!()}/${label}` : "systemctl --user disable --now agentmbx.service");
+  if (mac) assert.equal(existsSync(unit), false);
+
+  const body = JSON.stringify(manifest);
+  publish(body, signData(key.privateKey, body));
+  const original = statSync(binary).ino;
+  assert.match((await cli("update", "--check")).stdout, /update available: 9\.9\.9/);
+  assert.equal(statSync(binary).ino, original);
+  const url = `/${manifest.assets[platformKey()].file}`;
+  files.set(url, Buffer.from("bad download"));
+  try {
+    await assert.rejects(cli("update", "--yes"), /checksum mismatch/);
+    assert.equal(statSync(binary).ino, original);
+    assert.match((await cli("version")).stdout, /1\.0\.0 \(sea,/);
+  } finally { files.set(url, asset); }
+  assert.match((await cli("update", "--yes")).stdout, /installed agentmbx 9\.9\.9/);
+  if (!mac) assert.equal(readFileSync(log, "utf8").trim().split("\n").at(-1), "systemctl --user restart agentmbx");
+  assert.deepEqual(readFileSync(binary), asset);
+  assert.equal((await cli("version")).stdout.trim(), "fake agentmbx 9.9.9");
 });
