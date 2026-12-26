@@ -2,7 +2,7 @@
 import { canonical, fingerprint } from "./crypto.ts";
 import { findIdentityControl, identityGeneration, type IdentityControlDescriptor } from "./identity-control.ts";
 import { IdentityLeases, inspectLeaseProcesses, type IdentityLease } from "./identity-leases.ts";
-import { procTable, residentStartOf, withProcSnapshot } from "./proc.ts";
+import { currentProcView, procTable, residentStartOf, withProcSnapshot } from "./proc.ts";
 import type { MbxNode } from "./node.ts";
 
 type WakeSession = ReturnType<MbxNode["sessionsFor"]>[number];
@@ -59,7 +59,9 @@ export function captureWakeIdentity(node: MbxNode, session: WakeSession) {
       return withProcSnapshot(() => {
       // sameSession below runs inside the lease write. Read the table before either lock when this
       // process or its parent is not already remembered (T591). A remembered birth does not spawn.
-      if (residentStartOf(descriptor.parent_pid) == null || residentStartOf(descriptor.mcp_pid) == null) procTable();
+      // T1092: inside an MBXRPC1 request its own view answers both pids, here and under the lock (targeted reads, never the
+      // table), so a full table read (ps -A, 30-40 ms on a busy host, cold every 2 s) only held up a send's answer.
+      if (!currentProcView() && (residentStartOf(descriptor.parent_pid) == null || residentStartOf(descriptor.mcp_pid) == null)) procTable();
       const evidence = inspectLeaseProcesses([descriptor.parent_pid, descriptor.mcp_pid]);
       const parent = evidence.get(descriptor.parent_pid) ?? { alive: null, start: null }, child = evidence.get(descriptor.mcp_pid) ?? { alive: null, start: null };
       // Freshness is measured from after the evidence was taken; slow collection under load must not fence a valid wake.
