@@ -188,3 +188,30 @@ test("T410: opt-in inbox summaries are bounded, session-scoped, body-free and re
     assert.deepEqual(unknown.inbox.recent, []);
   } finally { s.close(); n.close(); }
 });
+
+test("T1045 AC1: /v1/status for the id a resumed Claude reports reads bound through its hinted pid, births read off the loop", async (t) => {
+  const { procReadSeams } = await import("../src/proc.ts");
+  const { IdentityLeases } = await import("../src/identity-leases.ts");
+  const { recordSessionHint } = await import("../src/registry.ts");
+  const n = newNode();
+  new IdentityLeases(n.store, { inspect: () => ({ alive: true, start: "fixture" }) })
+    .claim("agentmbx-lead", { pid: process.pid, start: "fixture", keyFp: "aaaa-bbbb-cccc-1045", cli: "claude", sessionId: "68c3e237-old" });
+  n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,updated_at) VALUES ('agentmbx-lead','claude','68c3e237-old',72410,?)").run(new Date().toISOString());
+  recordSessionHint(n.store, "claude", 72410, "ps-utc:Fri Dec 25 16:23:03 2026", "2406427c-new");
+  // Injected birth evidence: only the async reader answers; a synchronous read would fail the test.
+  const prior = { ...procReadSeams }, asked: number[][] = [];
+  let birth: string | null = "ps-utc:Fri Dec 25 16:23:03 2026";
+  procReadSeams.readAsync = async (pids) => { asked.push(pids); return new Map(pids.map((p) => [p, p === 72410 && birth ? { ppid: 1, start: birth } : "gone" as const])); };
+  procReadSeams.readSync = () => { throw new Error("synchronous process read on the daemon loop"); };
+  const s = await startServer(n, 0, "127.0.0.1");
+  t.after(() => { Object.assign(procReadSeams, prior); s.close(); n.store.db.close?.(); });
+  const { port } = s.address() as AddressInfo;
+  const get = async () => await (await fetch(`http://127.0.0.1:${port}/v1/status?cli=claude&session=2406427c-new&schema=${encodeURIComponent("mbx.status/v2")}`)).json() as Record<string, any>;
+  const bound = await get();
+  assert.equal(bound.identity.state, "bound");
+  assert.equal(bound.identity.name, "agentmbx-lead");
+  assert.equal(bound.resolved_by, "pid");
+  assert.deepEqual(asked, [[72410]]);
+  birth = "ps-utc:Fri Dec 25 18:00:00 2026"; // the pid was reborn: another process
+  assert.equal((await get()).identity.state, "unbound");
+});

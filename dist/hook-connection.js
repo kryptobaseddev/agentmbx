@@ -8,6 +8,7 @@ import { kimiMultiHost } from "./kimi-web.js";
 import { seatOf } from "./lead-seat.js";
 import { procStart } from "./proc.js";
 import { resolveProject } from "./project-key.js";
+import { resolveStatusIdentity } from "./status-identity.js";
 const invalidSession = (session) => session.length > 300 || session !== session.trim() || !session || /[\u0000-\u001f\u007f-\u009f]/u.test(session) || session.startsWith("mcp-");
 /**
  * T573/T614: a resumed provider process runs its first hook before its own mbx server has
@@ -54,18 +55,26 @@ export function hookResumingNote(node, cli, session, providerPid) {
  * T1043: before the unbound invitation, resolve this provider session's identity the way mbx_whoami resumes it
  * (mcp.ts rememberedName: the name:<cli>:<sid> binding and its lease) and report the project's lead-seat epoch as
  * whoami's seat_epoch does. "none" is a confirmed absence: no binding, or the binding's lease is held by another session.
- * A throw, a binding with no lease or a conflict, or a lookup past `boundMs` is "unknown". Read-only; spawns nothing.
+ * A throw, a binding with no lease or a conflict, or a lookup past `boundMs` is "unknown". Read-only; a session hint's
+ * pid birth comes from the lease evidence cache the hook's own hint write just filled (T1045).
  */
 export function hookSessionIdentity(node, cli, session, project, boundMs = 250, clock = Date.now) {
     const started = clock();
     try {
-        const name = node.store.get(`name:${cli}:${session}`);
+        let name = node.store.get(`name:${cli}:${session}`);
+        // T1045: a provider that continued under a new id (`claude --resume`) before its server followed: the one live,
+        // birth-verified session hint naming this id resolves through that provider's own binding, as status does.
+        // T1043's guard below then checks the lease against the binding it resolved through.
+        const hinted = name ? null : (() => { const r = resolveStatusIdentity(node, cli, { sessionId: session }); return r.resolved_by === "pid" && r.name && r.via ? r : null; })();
+        if (hinted)
+            name = hinted.name;
+        const leaseSession = hinted?.via?.session_id ?? session;
         let result = "none";
         if (name) {
             const lease = node.store.db.prepare("SELECT cli,session_id,released_at FROM identity_leases WHERE name=?").get(name);
             if (!NAME_RE.test(name) || !lease || node.store.get(`identity-conflict:${name}`) !== undefined)
                 result = "unknown";
-            else if (lease.released_at === null && (lease.cli !== cli || lease.session_id !== session))
+            else if (lease.released_at === null && (lease.cli !== cli || lease.session_id !== leaseSession))
                 result = "none";
             else
                 result = { name, epoch: project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null };
