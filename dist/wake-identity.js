@@ -20,7 +20,8 @@ function holderAuthority(node, session, row, published) {
     if (!session.pid || !session.pid_start || !session.session_key || row.cli !== session.cli || row.session_id !== session.session_id
         || fingerprint(session.session_key) !== row.key_fp || !row.holder_pid || !row.holder_start)
         return null;
-    const table = procTable();
+    // Inside an MBXRPC1 request its own view reads just these parents, as in run() below; an unread parent refuses.
+    const table = currentProcView()?.table() ?? procTable();
     let ancestor = table.get(row.holder_pid)?.ppid;
     for (let hop = 1; ancestor && ancestor !== session.pid && hop < HOLDER_HOPS; hop++)
         ancestor = table.get(ancestor)?.ppid;
