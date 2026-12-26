@@ -69,6 +69,8 @@ export declare function probedProc(pid: number): Proc | "gone" | undefined;
 export declare function residentStartOf(pid: number | null | undefined): string | null;
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
 export declare function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean;
+/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
+export declare function processUnread(pid: number): boolean;
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
  *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
 export declare function provenProcess(pid: number | null | undefined, start: string | null | undefined): boolean;

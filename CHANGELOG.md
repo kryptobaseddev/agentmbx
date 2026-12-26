@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+
+## 0.5.117
+- **A lead that crashed gets its own seat back at once (T1101).** A new session claiming the lead's own name with `expected_epoch` no longer waits for the old heartbeat to be 600 s old when the old holder process is proven gone (exited, or its pid reused with a different birth) and no session of it still runs. Any other agent still waits, and a silent, unverified or remote holder is never replaced this way. A harness session whose process could not be read, or that a hook recorded under a newer id than the lease, now counts as possibly running for every lead check.
+- **Each harness's MCP session-id source is registry data (T1050).** The `_meta` keys and id patterns that name a Codex thread, OpenCode session or Antigravity conversation moved from `src/mcp.ts` into `src/harness/registry.ts` (`SESSION_IDS`), and the hook's disconnect note uses `REBINDING_CLIS` instead of its own Claude/Hermes list. No behaviour change.
 - **Check recent sends without paging through history (T1098).** `agentmbx receipts recent --limit 7` returns the same delivery summary as `mbx_delivery` for the current sender. The limit counts messages and keeps every recipient. `mbx_sent` still pages from the oldest send and now points to the recent view.
 
 ## 0.5.116

@@ -1,5 +1,8 @@
 // T593 (T588 S3): lead liveness from the shared native heartbeat (60 s cadence, 600 s stale), on a fake clock with injected
 // process evidence. Liveness is an assessment: it never grants authority, and only positive evidence of absence is lease-lost.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -8,15 +11,15 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { activityKey } from "../src/identity-availability.ts";
 import { identityGeneration } from "../src/identity-control.ts";
-import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
+import { IdentityLeases, inspectLeaseProcess, type ProcessEvidence } from "../src/identity-leases.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import {
-  GLOBAL_SCOPE, LEAD_HEARTBEAT_MS, LEAD_STALE_MS, appointLead, leadSeatLabel, leadState, leadStateBrief, localLeadSeat, makeLeadMode, provenDead, storeLeadMode,
+  GLOBAL_SCOPE, LEAD_HEARTBEAT_MS, LEAD_STALE_MS, appointLead, leadProbe, leadSeatLabel, leadState, leadStateBrief, localLeadSeat, makeLeadMode, provenDead, storeLeadMode,
 } from "../src/lead-seat.ts";
 import { MCP_HEARTBEAT_MS } from "../src/mcp.ts";
 import { MbxNode } from "../src/node.ts";
 import { projectLeadSignal } from "../src/lead-escalation.ts";
-import { procStart } from "../src/proc.ts";
+import { _resetProcCache, procSeams, procStart } from "../src/proc.ts";
 
 const S = 1000;
 const LEAD_PID = 900_001, NEXT_PID = 900_002, CAND_PID = 900_003;
@@ -152,6 +155,112 @@ test("T593 AC2: released, dead and reused-PID holders are lease-lost; a released
   w.n.store.db.prepare("DELETE FROM sessions WHERE agent='first-lead'").run();
   assert.deepEqual(verdict(w.state(w.T0 + 30 * S)), ["stale", "lease-lost", "pid-reused"]);
 });
+
+test("T1101: the same lead reclaims a killed holder immediately, but silence cannot displace it", async t => {
+  const w = world(t);
+  w.lead();
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  await once(child, "spawn");
+  const pid = child.pid!;
+  const start = inspectLeaseProcess(pid).start;
+  assert.ok(start);
+  const leases = new IdentityLeases(w.n.store), name = "first-lead";
+  const holder = { cli: "claude", keyFp: fingerprint(generateKeyPair().publicKey), pid, start, sessionId: "before" };
+  const old = leases.claim(name, holder);
+  const claim = { project: w.project, agent: name, expectedEpoch: 1, claiming: true };
+  assert.throws(() => appointLead(w.n, { ...claim, now: new Date(old.heartbeat_at + LEAD_STALE_MS + 1) }), code("LEAD_HOLDER_NOT_DEAD"));
+
+  const exit = once(child, "exit"), began = performance.now();
+  assert.ok(child.kill("SIGKILL"));
+  await exit;
+  // Allow the normal one-second process cache to turn over. Do not age the heartbeat.
+  while (inspectLeaseProcess(pid).alive !== false && performance.now() - began < 30_000) await delay(25);
+  const next = { ...holder, pid: process.pid, start: inspectLeaseProcess(process.pid).start!, sessionId: "after" };
+  const probe = leadProbe(w.n, w.project);
+  const result = leases.prepare([name], [next.pid], () => w.n.store.tx(() => {
+    const { appointment } = appointLead(w.n, { ...claim, ...probe });
+    leases.claim(name, next);
+    return appointment;
+  }));
+  assert.deepEqual([result.epoch, leadState(w.n, w.project).liveness?.session?.session_id], [2, "after"]);
+  assert.equal(w.n.store.db.prepare("SELECT count(*) AS n FROM audit WHERE event='lead.appointed' AND json_extract(detail,'$.epoch')=2").get()!.n, 1);
+  assert.throws(() => appointLead(w.n, claim), code("LEAD_EPOCH_STALE"));
+  assert.throws(() => leases.renew(name, old.token), code("IDENTITY_LEASE_LOST"));
+});
+
+test("T1101: only a verified change of birth allows a fresh same-name claim on a reused pid", t => {
+  const w = world(t);
+  w.lead();
+  const name = "first-lead";
+  const claim = { project: w.project, agent: name, expectedEpoch: 1, claiming: true, inspect: w.inspect };
+  w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
+  w.claim(name, LEAD_PID);
+  w.procs.set(LEAD_PID, { alive: null, start: null });
+  assert.throws(() => appointLead(w.n, claim), code("LEAD_SEAT_UNKNOWN"));
+  w.procs.set(LEAD_PID, { alive: true, start: null });
+  assert.throws(() => appointLead(w.n, claim), code("LEAD_SEAT_UNKNOWN"));
+  w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 11:00:00 2026" });
+  assert.throws(() => appointLead(w.n, { ...claim, agent: "candidate" }), code("LEAD_HOLDER_NOT_DEAD"));
+  assert.equal(appointLead(w.n, claim).appointment.epoch, 2);
+});
+
+test("T1101: a missing recorded birth or a surviving harness keeps the fresh seat", t => {
+  const w = world(t);
+  w.lead();
+  const name = "first-lead";
+  const claim = { project: w.project, agent: name, expectedEpoch: 1, claiming: true, inspect: w.inspect };
+  w.claim(name, LEAD_PID);
+  w.procs.set(LEAD_PID, { alive: false, start: null });
+  w.n.store.db.prepare("UPDATE identity_leases SET holder_start='' WHERE name=?").run(name);
+  assert.throws(() => appointLead(w.n, claim), code("LEAD_HOLDER_NOT_DEAD"));
+  w.n.store.db.prepare("UPDATE identity_leases SET holder_start=? WHERE name=?").run("ps-utc:Fri Dec 25 10:00:00 2026", name);
+  w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,updated_at) VALUES (?,?,?,?,?,?)")
+    .run(name, "claude", "s-first-lead", process.pid, procStart(process.pid), new Date().toISOString());
+  assert.throws(() => appointLead(w.n, claim), code("LEAD_HOLDER_NOT_DEAD"));
+  assert.equal(w.state(w.T0).epoch, 1);
+  // The same name leading from another host: nothing here proves that holder gone.
+  w.n.store.db.prepare("DELETE FROM sessions WHERE agent=?").run(name);
+  w.lead(name, "ownerhost");
+  assert.throws(() => appointLead(w.n, { ...claim, expectedEpoch: w.state(w.T0).epoch }), code("LEAD_SEAT_UNKNOWN"));
+});
+
+test("T1101: an unreadable process table never proves the lead's harness session ended", t => {
+  const w = world(t);
+  w.lead();
+  w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
+  w.claim("first-lead", LEAD_PID);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
+  const seams = { ...procSeams };
+  t.after(() => { Object.assign(procSeams, seams); _resetProcCache(); child.kill("SIGKILL"); });
+  _resetProcCache();
+  w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,updated_at) VALUES (?,?,?,?,?,?)")
+    .run("first-lead", "claude", "s-first-lead", child.pid!, procStart(child.pid!), new Date().toISOString());
+  w.procs.set(LEAD_PID, { alive: false, start: null }); // only the MCP server died
+  const claim = () => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 1, claiming: true, inspect: w.inspect });
+  assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
+  _resetProcCache();
+  procSeams.platform = "darwin"; // Linux reads /proc, never ps
+  procSeams.ps = () => { throw new Error("ETIMEDOUT"); };
+  assert.equal(w.state(w.T0 + 5 * S).liveness?.session_running, undefined);
+  assert.equal(provenDead(w.state(w.T0 + 700 * S).liveness), false, "nor after 600 s");
+  assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
+});
+
+for (const [what, leaseId] of [["a provisional lease id", `mcp-${LEAD_PID}`], ["an id from before /clear", "native-0"]] as const)
+  test(`T1101: a live harness session is found when the lease still has ${what}`, t => {
+    const w = world(t);
+    w.lead();
+    w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
+    w.claim("first-lead", LEAD_PID, "claude", leaseId);
+    w.n.bindSession({ agent: "first-lead", cli: "claude", session_id: "native-1", cwd: w.project, pid: process.pid }); // the harness's own hook
+    w.procs.set(LEAD_PID, { alive: false, start: null });
+    assert.equal(w.state(w.T0 + 5 * S).liveness?.session_running, true);
+    const claim = () => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 1, claiming: true, inspect: w.inspect });
+    assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
+    w.n.store.db.prepare("DELETE FROM sessions WHERE agent='first-lead'").run();
+    assert.equal(claim().appointment.epoch, 2);
+  });
 
 test("T593 AC2: a harness without a native session id is unknown", t => {
   const w = world(t);
