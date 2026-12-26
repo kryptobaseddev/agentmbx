@@ -77,7 +77,7 @@ import { leadGrantsSummary, leadGrantsView, makeLeadGrants, storeLeadGrants, wit
 import { resolveProject } from "./project-key.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 import { buildIdentityTakeover, type IdentityTakeoverApproval } from "./identity-takeover.ts";
-import { publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
+import { heldByResumedConversation, heldByResumedMessage, publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { armNexusPresence, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.ts";
 import { armConversationLoopReports } from "./loop-detector.ts";
 import { mcpStarting } from "./mcp-startup.ts";
@@ -2588,6 +2588,10 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
       const own = hookSessionIdentity(node, cli, sid, projectOf(cwd) ?? null);
       if (own === "unknown") return "[mbx] Identity unknown: call mbx_whoami first. Don't claim or register until it confirms no identity.";
       if (own !== "none") return `[mbx] This session holds ${own.name}@${node.host}${own.epoch === null ? "" : ` (lead seat epoch ${own.epoch})`}: call mbx_whoami, then mbx_catchup.`;
+      // T1075: this conversation remembers a mailbox whose binding records another conversation's durable id: say who holds it.
+      const remembered = node.store.get(`name:${cli}:${sid}`);
+      const heldBy = remembered && NAME_RE.test(remembered) ? heldByResumedConversation(node.store, remembered, cli, sid) : null;
+      if (heldBy) return `[mbx] ${heldByResumedMessage(`${remembered}@${node.host}`, heldBy)}. This session does not hold it: call mbx_whoami, then claim or register another identity (mbx_identity), or ask your user.`;
       if (event === "session-start" && input.source === "resume" && (cli === "claude" || cli === "codex"))
         return "[mbx] Resume identity unconfirmed. Call mbx_whoami first. If bound, call mbx_catchup. Only follow claim or registration guidance if mbx_whoami confirms no identity.";
       const released = cli === "grok" && grokReleasedInvite(node, sid);
