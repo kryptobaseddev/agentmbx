@@ -13,7 +13,7 @@ import { endianness } from "node:os";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { MbxNode } from "./node.ts";
-import { inspectLeaseProcess, IdentityLeases } from "./identity-leases.ts";
+import { inspectLeaseProcess } from "./identity-leases.ts";
 import { runMcp, type McpProc } from "./mcp.ts";
 import { relaySessionDir, relayWakePath } from "./mcp-lifecycle.ts";
 export { relaySessionDir };
@@ -27,7 +27,7 @@ import { delegationNote } from "./policy.ts";
 import { logHookSkip } from "./hook-entry.ts";
 import { stopDecision } from "./stop-hook.ts";
 import { startRpcHost } from "./daemon-rpc.ts";
-import { hasCarriedKeys } from "./mcp-handover.ts";
+import { hasCarriedKeys, sweepCarriedKeys } from "./mcp-handover.ts";
 
 export const relayControlPath = (home: string): string => join(home, "mcp.sock");
 export const relaySessionPath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.sock`);
@@ -396,6 +396,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
   const home = node.home, dir = relaySessionDir(home), sessions = new Map<number, Session>();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
+  sweepCarriedKeys(home); // T1082
   // A previous daemon's session files: keep the live shims' (they register again), drop the dead ones.
   const files = readdirSync(dir), procs = files.length ? table() : new Map();
   for (const f of files) {
@@ -420,10 +421,10 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
 
   const open = (h: RelayHeader, done: (err?: Error) => void) => {
     const path = relaySessionPath(home, h.pid);
-    // A previous daemon died holding this shim's lease: the same pid and birth claim it again below, so free it first.
-    // Only a shim whose session file the previous daemon left behind is resuming.
-    // T1063: a daemon that stopped cleanly left the session's keys instead, and its next server re-claims the same leases.
-    if (h.resumed && existsSync(path) && !hasCarriedKeys(home, h.pid)) releaseStaleLeases(node, h.pid);
+    // A previous daemon died holding this shim's leases (only a shim whose session file it left behind is resuming).
+    // T1063: a daemon that stopped cleanly left the session's keys, and its next server re-claims the same leases.
+    // T1082: one that died hard left none: the next server adopts each lease its own session holds (mcp.ts), never release-then-claim.
+    const stale = !!h.resumed && existsSync(path) && !hasCarriedKeys(home, h.pid, inspectLeaseProcess(h.pid).start);
     try { unlinkSync(path); } catch { /* absent */ }
     // T967: half-open, so the client's EOF (the shim's stdin closed) ends the session, and removes its file, before nc sees the
     // connection end: otherwise the shim could find the file still there, take it for a daemon restart and register again.
@@ -459,7 +460,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       taken = true;
       s.sock = sock;
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
-        relay: { backlog: rpc.backlog, onClose: (cb) => { if (s.ended) cb(true); else s.closers.push(cb); }, close: () => end(s, true) } };
+        relay: { stale, backlog: rpc.backlog, onClose: (cb) => { if (s.ended) cb(true); else s.closers.push(cb); }, close: () => end(s, true) } };
       sock.on("error", () => end(s, true));
       sock.on("end", () => end(s, true));
       sock.on("close", () => end(s, true));
@@ -585,12 +586,3 @@ function pokeWake(path: string, unlink: boolean) {
   c.unref();
 }
 
-/** Leases a dead daemon's session left held by this shim (same pid): released so the shim's next server resumes the name. */
-function releaseStaleLeases(node: MbxNode, pid: number) {
-  const start = inspectLeaseProcess(pid).start ?? "";
-  const rows = node.store.db.prepare("SELECT name, token FROM identity_leases WHERE holder_pid=? AND holder_start=? AND released_at IS NULL")
-    .all(pid, start) as { name: string; token: string }[];
-  if (!rows.length) return;
-  const leases = new IdentityLeases(node.store);
-  for (const r of rows) try { leases.release(r.name, r.token); } catch { /* already moved on */ }
-}

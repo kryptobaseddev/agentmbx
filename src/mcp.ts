@@ -25,7 +25,7 @@ import { opencodeProviderPid } from "./opencode-provider.ts";
 import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
-import { agyAdoptionKey, consumeIdentityControl, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
+import { agyAdoptionKey, consumeIdentityControl, heldByResumedConversation, heldByResumedMessage, HELD_BY_RESUMED, type RecordedConversation, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
 import { setSessionPresence } from "./presence.ts";
@@ -74,7 +74,8 @@ export interface McpProc {
   /** The client already initialized (a shim reconnecting after a daemon restart, or MBX_MCP_RESUMED=1 on its fallback). */
   resumed?: boolean;
   /** Under the daemon: no build handover (the daemon's restart is the reload) and no process lifecycle. */
-  relay?: { onClose(cb: (over: boolean) => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
+  relay?: { /** T1082: a previous daemon died holding this shim's leases and left no carried keys. */ stale?: boolean;
+    onClose(cb: (over: boolean) => void): void; close(): void; backlog?: (agent: string, token: string, project: string) => Promise<ProjectBacklog> };
 }
 export const selfProc = (): McpProc => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
   resumed: process.env.MBX_MCP_RESUMED === "1" });
@@ -449,7 +450,7 @@ export function detectHost(ppid = process.ppid, envIn: NodeJS.ProcessEnv = proce
   // (tests, scripts) inherits the variables but must never push into that unrelated session. Sockets are named <pid>.sock.
   const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
   const socket = cli === "claude" && !channel && !!sock && process.env.MBX_SESSION_SOCKET !== "0" && basename(sock) === `${ppid}.sock`;
-  const sessionId = (cli === "claude" ? claudeSessionId(ppid) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
+  const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid)) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
   return { cli, channel, socket, sessionId, ppid, harnessProvider };
 }
 
@@ -736,6 +737,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     rootSessionId?: string;
     /** The identity this session resumes as soon as its holder is gone (it never takes another name meanwhile). */
     pending?: string; pendingReason?: string;
+    /** T1075: the pending identity's binding records another conversation's durable id: that conversation resumes it, not this one. */
+    heldBy?: RecordedConversation;
     /** Set when another session explicitly claimed this session's identity: never re-claimed automatically. */
     lostTo?: string;
     /**
@@ -750,7 +753,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
   // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
   // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
-  const carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
+  let carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
   const base: State = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
   if (detached?.base?.released) { base.agent = detached.base.agent ?? ""; base.released = true; base.controlAliases = detached.base.aliases; }
   const states = new Map<string, State>();
@@ -1045,7 +1048,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // follows that file rather than the id it started with. Only this process's own binding moves, and only to that id.
   // T1045: with no readable file, the id this Claude process's own hooks reported (its session hint, birth-verified) is
   // the current one: `--resume <id>` continues under a new id, and the hooks see that id while this server held the old one.
-  const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid) : null;
+  const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid, () => { try { return leases.processEvidence(env.ppid).start; } catch { return null; } }) : null;
   const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
     : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
   /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */
@@ -1114,6 +1117,15 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   /** Claim `name` for this session; on failure the session stays unbound and keeps `name` pending. Never another name. */
   const resume = (state: State, name: string, o: { explicit?: boolean; launch?: boolean } = {}): boolean => {
     if (subagentMayNotClaim(state, name, !!o.explicit)) return false;
+    // T1075: an automatic resume (a remembered name, never an explicit claim, a launch name or a handover) takes a mailbox only
+    // when its binding records this conversation's durable id, or records none. After a crash two resumed conversations may
+    // both remember one seat: the recorded one wins whichever starts first; the other is told who holds it and never takes it.
+    const heldBy = o.explicit || o.launch || name === parentAgent ? null : heldByResumedConversation(node.store, name, env.cli, state.sessionId, state.rootSessionId);
+    state.heldBy = heldBy ?? undefined;
+    if (heldBy) {
+      if (!bound(state)) { state.agent = ""; state.pending = name; state.pendingReason = heldByResumedMessage(name, heldBy); }
+      return false;
+    }
     const before = { agent: state.agent, leaseToken: state.leaseToken, coUse: state.coUse };
     state.agent = name; state.leaseToken = undefined; state.coUse = undefined;
     try {
@@ -1252,6 +1264,26 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   if (parentAgent && base.sessionId.startsWith("mcp-")) {
     const real = hookBoundRealSessions(base);
     if (real?.length === 1) base.sessionId = env.sessionId = real[0];
+  }
+  // T1082: a daemon that died hard left no keys. Each lease this exact process (pid, birth, cli) holds for a proven session of its own
+  // is adopted under that session's new key, same token: the base's session (its id, or the one real session its hooks bound), and on
+  // a shared transport each conversation's own id, whose key only that conversation's State ever uses. Any other lease is released,
+  // as before. A different session never gets a lease: its claim still finds the holder.
+  if (!carried && p.relay?.stale && holderStart()) {
+    const start = holderStart()!, shared = env.cli === "codex" || sharedConversationCli(env.cli);
+    const rows = node.store.db.prepare("SELECT name,token,session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND cli=? AND released_at IS NULL")
+      .all(p.pid, start, env.cli) as { name: string; token: string; session_id: string }[];
+    const real = rows.length && !base.released && base.sessionId.startsWith("mcp-") ? hookBoundRealSessions(base) : null;
+    const sessions: Record<string, ReturnType<typeof generateKeyPair>> = {};
+    for (const r of rows) {
+      const own = !base.released && (r.session_id === base.sessionId || (real?.length === 1 && real[0] === r.session_id));
+      const key = own ? base.key : shared ? (sessions[r.session_id] ??= generateKeyPair()) : null;
+      if (!key || !leases.adopt(r.name, r.token, { pid: p.pid, start, keyFp: fingerprint(key.publicKey), cli: env.cli, sessionId: r.session_id })) {
+        try { leases.release(r.name, r.token); } catch { /* already moved on */ }
+        delete sessions[r.session_id];
+      }
+    }
+    carried = { base: base.key, sessions };
   }
   // T1063: the lease this pid still holds with the carried key is this session's own: re-claim it under its session (same token).
   const own = carried ? node.store.db.prepare("SELECT name,session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND key_fp=? AND cli=? AND released_at IS NULL")
@@ -1447,6 +1479,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const unboundMessage = (state: State, rows?: number): string => {
     if (state.lostTo) return `This session lost its identity lease for ${state.pending}: ${state.lostTo} claimed it. It is not taken back automatically: call mbx_identity {"action":"list"} and claim another identity, or ask your user.`;
     if (state.released) return `This session released its identity${state.agent ? ` ${state.agent}` : ""}. Claim one with mbx_identity {"action":"claim","name":"<name>"} (see {"action":"list"}).`;
+    if (state.pending && state.heldBy) return `${state.pendingReason}. Claim or register another identity with mbx_identity (see {"action":"list"}), or ask your user.`;
     if (state.pending) return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends. Check with mbx_identity {"action":"list"}.`;
     return formatUnboundStart(node.home, project, rows);
   };
@@ -1878,6 +1911,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
         lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), seat_epoch: seatEpoch(), pending: state.pending ?? null,
+        ...(state.heldBy ? { code: HELD_BY_RESUMED, held_by: { cli: state.heldBy.cli, session: state.heldBy.session_id } } : {}),
         // T1026: the step is the text (no rows: project_identities carries at most five, claimable first); next only points there.
         reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: NEXT_IN_TEXT,
         project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5).map(i => ({ name: i.name, claimable: i.claimable })),

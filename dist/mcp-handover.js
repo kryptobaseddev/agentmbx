@@ -2,11 +2,12 @@
 // relay at an idle point: it execs the launcher's relay shim with the same pid and stdio, and the daemon-hosted server takes
 // the session over with the re-exec env (identity, provider, detached names). Anything that would stop it is recorded per
 // pid in <home>/mcp-handover/<pid>.json, so doctor can say why a session still runs in-process.
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { activeLauncher } from "./launcher.js";
+import { inspectLeaseProcess } from "./identity-leases.js";
 /** Set on the exec into the shim; seen again by an in-process server, it means the shim fell back to in-process. */
 export const HANDOVER_AT_ENV = "MBX_MCP_HANDOVER_AT";
 /** The shim's answer from the daemon when its first registration failed (written by the launcher). */
@@ -108,7 +109,45 @@ export function carryKeys(home, keys) {
     writeFileSync(tmp, JSON.stringify(keys), { mode: 0o600 });
     renameSync(tmp, keysPath(home, keys.pid));
 }
-export const hasCarriedKeys = (home, pid) => existsSync(keysPath(home, pid));
+/** T1082: keys left for this pid that name this process birth (a reused pid's leftover file is not its keys). */
+export function hasCarriedKeys(home, pid, start) {
+    if (!start)
+        return false;
+    try {
+        const k = JSON.parse(readFileSync(keysPath(home, pid), "utf8"));
+        return k.pid === pid && k.start === start;
+    }
+    catch {
+        return false;
+    }
+}
+/** T1082: at daemon start, drop the carried keys of a shim that died while no daemon ran (dead pid, or a reused pid's other birth). */
+export function sweepCarriedKeys(home) {
+    let files;
+    try {
+        files = readdirSync(noteDir(home));
+    }
+    catch {
+        return;
+    }
+    for (const f of files) {
+        const pid = Number(/^(\d+)\.keys\.json$/.exec(f)?.[1]);
+        if (!Number.isSafeInteger(pid) || pid <= 0)
+            continue;
+        const p = inspectLeaseProcess(pid);
+        if (p.alive === null)
+            continue; // unknown liveness proves nothing
+        let start;
+        try {
+            start = JSON.parse(readFileSync(keysPath(home, pid), "utf8")).start;
+        }
+        catch {
+            start = undefined;
+        }
+        if (p.alive === false || (p.start !== null && p.start !== start))
+            dropCarriedKeys(home, pid);
+    }
+}
 export function dropCarriedKeys(home, pid) { try {
     unlinkSync(keysPath(home, pid));
 }

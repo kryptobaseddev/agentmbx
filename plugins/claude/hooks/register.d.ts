@@ -3,7 +3,9 @@
 // its JSDoc so `tsc --noEmit` types the tests. Keep it in sync with the JSDoc signatures.
 export function resolveSessionId(env: Record<string, string | undefined>): string | null;
 export function statusRequestUrl(sessionId: string): string;
+export function identityText(snapshot: unknown): string;
 export function renderStatus(sessionId: string | null, snapshot: unknown): string;
+export function hudLine(snapshot: unknown): string;
 export function statusLineText(snapshot: unknown): string | null;
 export function bandText(sessionId: string | null, snapshot: unknown): string;
 export function renderSections(snapshot: unknown): string[] | null;
