@@ -119,6 +119,12 @@ export declare class IdentityLeases {
     /** No automatic reacquisition: callers must explicitly claim after losing a lease. */
     renew(name: string, token: string): IdentityLease;
     release(name: string, token: string): boolean;
+    /**
+     * T1082: the same live holder (pid, birth, cli and session) takes its own held lease under a new key, same token. A daemon that
+     * died hard left no carried keys, so the next server of that very process re-keys the lease instead of release-then-claim.
+     * False when any part of the holder differs, the lease moved on, or the process is not that live birth.
+     */
+    adopt(name: string, token: string, holder: LeaseHolder): boolean;
     /** The same holder, process and key under the provider's new session id (Claude replaces it within one process, T326). */
     moveSession(name: string, token: string, sessionId: string): IdentityLease;
     /** Move ownership atomically with a fresh generation; a failed destination claim restores the source. */
