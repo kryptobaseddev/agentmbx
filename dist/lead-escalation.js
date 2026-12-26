@@ -11,7 +11,7 @@
 // 15 minutes and three per day per project and channel. Detection reads metadata only (counts, kinds, times, needs_reply), never a body.
 import { createHash } from "node:crypto";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
-import { escalationLadder, leadState, LEAD_STALE_MS } from "./lead-seat.js";
+import { escalationLadder, leadState, LEAD_STALE_MS, provenDead } from "./lead-seat.js";
 import { passProbe, successionCandidates } from "./lead-succession.js";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.js";
 import { projectLabel, projectMailboxByKey } from "./project-mailbox.js";
@@ -210,7 +210,9 @@ export function runLeadEscalation(node, o = {}) {
             if (age < ladder[RUNG_FIELD[rung]] * 1000)
                 break;
             const prev = ep.rungs[rung];
-            if (prev && prev.outcome !== "due")
+            // T1031: a reassign rung that held for an unproven holder runs again once that holder is proven gone.
+            const provenSince = rung === "reassign" && prev?.outcome.includes(NOT_PROVEN_GONE) && provenDead(s.liveness);
+            if (prev && prev.outcome !== "due" && !provenSince)
                 continue;
             // Progressive: the owner rung never fires in the pass that fired an earlier one, so a daemon that was down does not jump
             // straight to the owner before succession (which runs right after this pass) had its chance.
@@ -231,6 +233,8 @@ export function runLeadEscalation(node, o = {}) {
     catch { /* the cursor stays: the next pass retries */ }
     return out;
 }
+/** T1031: why a stale lead keeps its seat and mail (also marks a reassign rung that runs again once the holder is proven gone). */
+const NOT_PROVEN_GONE = "not proven gone";
 /** Run one rung. Returns its final outcome, or "due" when its notice could not be confirmed (retried next pass). */
 function fire(node, a) {
     const { rung, ep, s, box, backlog } = a, t = a.now.getTime(), label = projectLabel(box);
@@ -310,9 +314,11 @@ function fire(node, a) {
         }
         if (!plan.plan.preview.pending)
             return `${parts[0]}; ${former} holds no unread project work`;
-        if (plan.plan.preview.blocked.length) {
-            node.store.audit("lead.escalation", { key: ep.key, episode: ep.id, rung, outcome: "forward-refused", source: former, blocked: plan.plan.preview.blocked, notify: "audit" });
-            return `${parts[0]}; forwarding ${former}'s project work refused: ${plan.plan.preview.blocked.join("; ")}`;
+        // T1031: the same proof as succession; a stale heartbeat or a running session keeps the lead's mail where it is.
+        const blocked = [...(ep.reason === "stale" && !provenDead(s.liveness) ? [`${former} is ${NOT_PROVEN_GONE}`] : []), ...plan.plan.preview.blocked];
+        if (blocked.length) {
+            node.store.audit("lead.escalation", { key: ep.key, episode: ep.id, rung, outcome: "forward-refused", source: former, blocked, notify: "audit" });
+            return `${parts[0]}; forwarding ${former}'s project work refused: ${blocked.join("; ")}`;
         }
         if (plan.decision.approval !== "mode") {
             // Strict (or an unsigned mode): nothing moves; the owner gets an approval request in its digest.
@@ -433,7 +439,7 @@ export function projectLeadSignal(node, project, now = new Date(), probe = {}, s
         return { ...base, signal: "unverified", level: "info", summary: `LEAD UNVERIFIED (${u.reason}): ${who} heartbeated ${s.liveness.heartbeat_age_s} s ago, last confirmed ${u.last_confirmed}; not stale (stale at ${LEAD_STALE_MS / 1000} s), but ${s.reason}${waiting}` };
     if (s.state === "stale") {
         const beat = s.liveness?.heartbeat_at, age = s.liveness?.heartbeat_age_s;
-        return { ...base, signal: "stale", level: "warn", summary: `LEAD STALE: ${who || "the head"} (${s.evidence}${beat ? `, last heartbeat ${beat}${age !== null && age !== undefined ? `, ${age} s ago` : ""}` : ""}; stale at ${LEAD_STALE_MS / 1000} s)${waiting}` };
+        return { ...base, signal: "stale", level: "warn", summary: `LEAD STALE: ${who || "the head"} (${s.liveness?.state === "stale" ? `heartbeat stale, ${NOT_PROVEN_GONE}` : s.evidence}${beat ? `, last heartbeat ${beat}${age !== null && age !== undefined ? `, ${age} s ago` : ""}` : ""}; stale at ${LEAD_STALE_MS / 1000} s)${waiting}` };
     }
     if (s.state === "expired")
         return { ...base, signal: "expired", level: "warn", summary: `LEAD EXPIRED: the claim of ${who} expired ${s.head.exp}; no lead${waiting}` };
