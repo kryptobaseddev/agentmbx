@@ -138,3 +138,58 @@ test("T1062: a relayed sender, whose lease holder is the shim, commits on the sh
   assert.notEqual(sent.isError, true, JSON.stringify(sent.content));
   assert.deepEqual(loopSeams.violations, [], "the relayed send's lease check answered from its prefetch");
 });
+
+// T1071: with other agents' sessions live (the normal host), the send judges them from per-pid kernel probes, not a full ps table:
+// it still commits while every ps read is held. macOS only: the probes are the macOS kernel reader's (Linux reads /proc, no ps).
+test("T1071: with five other live sessions, a send after 2 s idle commits while every ps read is held", { skip: process.platform !== "darwin" }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-send-others-")));
+  const project = join(root, "alpha-app");
+  mkdirSync(project, { recursive: true });
+  const n = new MbxNode(join(root, "home"), { host: "alpha" });
+  // Idle fixture sessions; each exit is observed from its spawn, so teardown never waits on a late listener.
+  const kids = Array.from({ length: 5 }, () => { const kid = spawn("sleep", ["60"], { stdio: "ignore" }); return { kid, exited: new Promise((r) => kid.once("exit", r)) }; });
+  t.after(async () => {
+    for (const k of kids) k.kid.kill("SIGKILL");
+    await Promise.race([Promise.all(kids.map((k) => k.exited)), delay(5_000)]);
+    n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  for (const agent of ["reader", "mcp-user"]) n.registerAgent(agent);
+  bindWakeLease(n, { agent: "reader", cli: "claude", session_id: "reader-session", pid: process.pid, cwd: project });
+  kids.forEach((k, i) => { n.registerAgent(`other${i}`); bindWakeLease(n, { agent: `other${i}`, cli: "claude", session_id: `other-${i}`, pid: k.kid.pid!, cwd: project }); });
+
+  const hold = join(root, "hold"), violations = join(root, "violations"), hook = join(root, "hook.mjs");
+  writeFileSync(hook, `
+    import { loopSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
+    import { appendFileSync, existsSync } from "node:fs";
+    import { isMainThread } from "node:worker_threads";
+    loopSeams.guard = true;
+    const { ps, psAsync } = procSeams;
+    procSeams.ps = (args, o) => { if (isMainThread && loopSeams.depth > 0) appendFileSync(${JSON.stringify(violations)}, "ps " + args.join(" ") + "\\n"); return ps(args, o); };
+    procSeams.psAsync = async (args, o) => {
+      if (isMainThread) for (let i = 0; i < 1000 && existsSync(${JSON.stringify(hold)}); i++) await new Promise((r) => setTimeout(r, 10));
+      return psAsync(args, o);
+    };
+    process.on("exit", () => { if (isMainThread && loopSeams.violations.length) appendFileSync(${JSON.stringify(violations)}, loopSeams.violations.join("\\n---\\n")); });
+  `);
+  const client = new Client({ name: "send-others", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", hook, bin, "mcp"],
+    cwd: project, env: { PATH: process.env.PATH!, MBX_HOME: n.home, HOME: root, MBX_NO_DESKTOP: "1", AGENTMBX_DEV: "1", MBX_AGENT: "mcp-user", MBX_CLI: "claude" } }));
+  try {
+    assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true);
+    for (const [to, subject] of [[["reader"], "direct"], [["*"], "broadcast"]] as const) {
+      await delay(2_100); // past the process table's 2 s window: before T1071 the send read a full table before it committed
+      writeFileSync(hold, "1");
+      const sent = client.callTool({ name: "mbx_send", arguments: { to, subject, body: "x", kind: "message" } });
+      const delivered = () => n.store.db.prepare("SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent='reader' AND m.subject=?").get(subject);
+      let committed = false;
+      for (let i = 0; i < 500 && !committed; i++) { committed = delivered() !== undefined; if (!committed) await delay(10); }
+      assert.ok(committed, `${subject}: the send commits while every ps read is held`);
+      unlinkSync(hold);
+      const result = await sent;
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      if (subject === "broadcast") for (let i = 0; i < 5; i++)
+        assert.ok(n.store.db.prepare("SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent=? AND m.subject='broadcast'").get(`other${i}`), `other${i} is live to the broadcast`);
+    }
+  } finally { if (existsSync(hold)) unlinkSync(hold); await client.close(); }
+  assert.equal(existsSync(violations) ? readFileSync(violations, "utf8") : "", "", "no synchronous ps or unprefetched miss inside a tool handler");
+});
