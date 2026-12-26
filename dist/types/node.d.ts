@@ -610,6 +610,28 @@ export declare class MbxNode {
             message: null;
         })[];
     };
+    /**
+     * T1067: the threads `agent` can see that hold a message referencing `task` (scoped to `project` when given), latest activity
+     * first, a page at a time. Counts and times cover only the thread's messages `agent` can see; unread is its copies not yet read.
+     */
+    taskThreads(task: string, agent: string, opts?: {
+        project?: string;
+        limit?: number;
+        cursor?: string;
+    }): {
+        schema: "mbx.task-threads/v1";
+        task: string;
+        threads: {
+            id: string;
+            subject: string;
+            last_activity: string;
+            messages: number;
+            unread: number;
+        }[];
+        next_cursor: string | null;
+    };
+    /** The messages `agent` can see that reference `task`, newest first: scoped to `project` when given, else any task ref. */
+    private taskHits;
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q: string, limit?: number, agent?: string): MessageRow[];
     private searchRows;

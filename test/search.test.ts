@@ -86,6 +86,38 @@ test("task search filters project and visibility before selecting the newest exa
   assert.throws(() => n.searchTasks(tasks, "reader", ""), /project/i);
 });
 
+// T1067: a task's threads, newest activity first, paged by cursor, and only threads the caller may see.
+test("task threads lists the caller's visible threads for a task with counts, unread and a cursor", t => {
+  const n = fixture(t);
+  const ts = (id: string, at: string) => n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(at, id);
+  const a = n.send({ from: "sender", to: ["reader"], subject: "first", body: "about T42", project_key: "alpha" }).envelope;
+  const aReply = n.send({ from: "reader", to: ["sender"], subject: "re: first", body: "no ref", reply_to: a.id, thread: a.thread }).envelope;
+  const b = n.send({ from: "reader", to: ["sender"], subject: "second", body: "T42 sent by me", project_key: "alpha" }).envelope;
+  const c = n.send({ from: "sender", to: ["reader"], subject: "third", body: "T42 again", project_key: "alpha" }).envelope;
+  const priv = n.send({ from: "sender", to: ["other"], subject: "private", body: "T42 not yours", project_key: "alpha" }).envelope;
+  n.send({ from: "sender", to: ["reader"], subject: "elsewhere", body: "T42 in beta", project_key: "beta" });
+  ts(a.id, "2026-01-01T00:00:00.000Z"); ts(aReply.id, "2026-01-05T00:00:00.000Z"); ts(b.id, "2026-01-03T00:00:00.000Z"); ts(c.id, "2026-01-04T00:00:00.000Z");
+  ts(priv.id, "2026-01-09T00:00:00.000Z");
+  n.markRead([{ id: c.id }], "reader", { mode: "metadata" });
+  const all = n.taskThreads("T42", "reader", { project: "alpha" });
+  assert.equal(all.next_cursor, null);
+  assert.equal(all.threads.find(x => x.id === priv.thread), undefined, "another agent's private thread is not returned");
+  assert.deepEqual(all.threads.map(x => [x.id, x.subject, x.last_activity, x.messages, x.unread]), [
+    [a.thread, "first", "2026-01-05T00:00:00.000Z", 2, 1],
+    [c.thread, "third", "2026-01-04T00:00:00.000Z", 1, 0],
+    [b.thread, "second", "2026-01-03T00:00:00.000Z", 1, 0],
+  ]);
+  assert.equal(n.taskThreads("T42", "reader").threads.length, 4, "without a project, every visible task ref counts");
+  assert.deepEqual(n.taskThreads("T42", "other", { project: "alpha" }).threads.map(x => x.id), [priv.thread]);
+  const p1 = n.taskThreads("T42", "reader", { project: "alpha", limit: 2 });
+  assert.deepEqual(p1.threads.map(x => x.id), [a.thread, c.thread]);
+  const p2 = n.taskThreads("T42", "reader", { project: "alpha", limit: 2, cursor: p1.next_cursor! });
+  assert.deepEqual([p2.threads.map(x => x.id), p2.next_cursor], [[b.thread], null]);
+  for (const bad of [{ limit: 0 }, { limit: 101 }, { cursor: "nope" }, { project: "" }])
+    assert.throws(() => n.taskThreads("T42", "reader", bad), { code: "USAGE_ERROR" });
+  assert.throws(() => n.taskThreads("T42 OR T1", "reader"), { code: "USAGE_ERROR" });
+});
+
 test("leased search returns metadata only across CLI, MCP and library, without changing delivery state", async t => {
   const n = fixture(t);
   for (const a of ["reader", "sender"]) n.registerAgent(a, {});

@@ -30,13 +30,14 @@ import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stage
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
-export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods"] as const;
+export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads"] as const;
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
- *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly. */
-export const RPC_PROTOCOL = 1, RPC_REVISION = 2;
+ *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
+ *  Revision 3 (T1067) adds task.threads. */
+export const RPC_PROTOCOL = 1, RPC_REVISION = 3;
 export const RPC_METHOD_VERSIONS: Record<RpcVerb, number> = {
-  version: 1, send: 1, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1,
+  version: 1, send: 1, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1,
 };
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
@@ -75,9 +76,10 @@ const ARGS: Record<RpcVerb, Record<string, ArgType>> = {
   "identity.result": { request_id: "string" },
   agents: {},
   "search.tasks": { ...SELECT, tasks: "list", project: "string" },
+  "task.threads": { ...SELECT, task: "string", project: "string", limit: "int", cursor: "string" },
 };
 /** Verbs that act for the caller: they need its pid. The rest read the store as any process of this user can. */
-const CALLER_VERBS = new Set<RpcVerb>(["send", "inbox", "status", "identity.claim", "identity.release", "search.tasks"]);
+const CALLER_VERBS = new Set<RpcVerb>(["send", "inbox", "status", "identity.claim", "identity.release", "search.tasks", "task.threads"]);
 export const WRITE_VERBS = new Set<RpcVerb>(["send", "identity.claim", "identity.release"]);
 
 /** T966: an answer the RPC worker already serialized (its JSON text, stages apart), so the hop moves one string, not the answer's
@@ -210,6 +212,9 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
           const tasks = list(a.tasks) ?? usage("search.tasks needs tasks"), project = s("project") ?? usage("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
           return withCliIdentity(node, { as: s("as"), cli: s("cli"), session: s("session"), readOnly: true }, (me) => node.searchTasks(tasks.split(","), me, project));
         }
+        // T1067: the same proven caller and visibility as search.tasks; project is optional here.
+        case "task.threads": return withCliIdentity(node, { as: s("as"), cli: s("cli"), session: s("session"), readOnly: true },
+          (me) => node.taskThreads(s("task") ?? usage("task.threads needs task"), me, { project: s("project"), limit: a.limit as number | undefined, cursor: s("cursor") }));
       }
     });
     await rpcSeams.afterVerb?.(req);
