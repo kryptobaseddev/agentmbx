@@ -31,6 +31,12 @@ interface HarnessHomes {
     codexHome?: string;
     grokSessionsFile?: string;
 }
+interface GrokHolder {
+    start: () => string | null;
+    providerPid: number;
+    session: () => string | null;
+}
+export declare function trackGrokHolder(pid: number, holder: GrokHolder): () => void;
 /** The provider a holder recorded at claim (`mcp-provider:<mcpPid>`). Start is the lease-layer birth time, not a proc-table field. */
 export interface RecordedProvider {
     pid: number;
@@ -87,7 +93,7 @@ export declare function identityAvailability(o: {
         holderProviderPid?: number | null;
         holderProviderAlive?: boolean | null;
     };
-    /** Isolated Codex home or Grok session file. Omitted, the real harness locations are read. */
+    /** Explicit test locations. Grok otherwise requires the live holder’s tracker. */
     homes?: HarnessHomes;
 }): Availability;
 export {};

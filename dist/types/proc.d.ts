@@ -208,13 +208,15 @@ export declare function recordedStartEpochMs(start: string): number | null;
 export declare function recordedStartMatches(recorded: string, live: string): boolean;
 /** The process start as epoch ms, comparable with ISO timestamps (T337 review: reject a session row older than its process). */
 export declare function procStartEpochMs(pid: number): number | null;
+/** Resolve a Grok registry in the calling shim's profile, never in the relay's home. */
+export declare function grokSessionsFile(env?: NodeJS.ProcessEnv, cwd?: string): string | null;
 /** The grok CLI tracks live sessions in active_sessions.json: [{session_id, pid, cwd, opened_at}].
  *  T337: this MCP server is that grok process's child, so a pid match names its session. Review:
  *  one process can host several sessions (forks, "+ New Agent") — never guess unless exactly one
  *  row matches; a row older than the process is a reused pid's leftover, never its session. */
-export declare function grokSessionId(pid: number): string | null;
+export declare function grokSessionId(pid: number, file?: string | null): string | null;
 /** grok switches sessions in-process (/new, /clear, /resume): re-read the registry when it changes (review med 7). */
-export declare function grokSessionTracker(pid: number): () => string | null;
+export declare function grokSessionTracker(pid: number, file?: string | null): () => string | null;
 /**
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
