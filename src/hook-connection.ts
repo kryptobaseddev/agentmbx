@@ -93,7 +93,7 @@ export function hookDisconnectedNote(node: MbxNode, cli: string, session: string
   // Before a first binding, a live provider connector can still initialize this conversation.
   const exact = controls.filter(d => d.session_id === session || (key && d.control_key === fingerprint(key)));
   const selected = exact.length ? exact : controls.filter(d => (!key && !name)
-    || ["claude", "hermes"].includes(cli) || (cli === "kimi" && !kimiMultiHost(providerPid))
+    || REBINDING_CLIS.includes(cli) || (cli === "kimi" && !kimiMultiHost(providerPid))
     || (cli === "opencode" && name && d.agent === name));
   const records = selected.map(d => ({ pid: d.mcp_pid, start: d.mcp_start, parentStart: d.parent_start }));
   if (key) {

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Each harness's MCP session-id source is registry data (T1050).** The `_meta` keys and id patterns that name a Codex thread, OpenCode session or Antigravity conversation moved from `src/mcp.ts` into `src/harness/registry.ts` (`SESSION_IDS`), and the hook's disconnect note uses `REBINDING_CLIS` instead of its own Claude/Hermes list. No behaviour change.
 - **Check recent sends without paging through history (T1098).** `agentmbx receipts recent --limit 7` returns the same delivery summary as `mbx_delivery` for the current sender. The limit counts messages and keeps every recipient. `mbx_sent` still pages from the oldest send and now points to the recent view.
 
 ## 0.5.116
