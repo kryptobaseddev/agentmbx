@@ -1959,24 +1959,28 @@
   },
   "module:src/cli.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "The command-line entry point (main) that bin/agentmbx.js loads; mcp.ts also imports it. At 2935 lines it is the largest module but has a distinct responsibility.",
+   "review": "source-reviewed",
+   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115).",
    "tests": [
+    "agy-cli-fallback.test.ts",
     "claude-launcher.test.ts",
+    "cli-diagnostics.test.ts",
     "cli-ergonomics.test.ts",
-    "cli-identity-handover.test.ts",
-    "handover-rollback.test.ts",
-    "launcher-src-guard.test.ts",
-    "lead-grants.test.ts",
+    "cli-lease.test.ts",
+    "cli-repeated-to.test.ts",
+    "cli-replay.test.ts",
+    "cli-send-busy.test.ts",
+    "cross-device-wake.test.ts",
     "load-resilience.test.ts",
     "login.test.ts",
     "owner.test.ts",
     "pair-cli.test.ts",
     "project-backlog.test.ts",
-    "project-mailbox.test.ts",
     "prompt-hook.test.ts",
+    "provenance-reads-clear.test.ts",
+    "setup-daemon.test.ts",
     "setup.test.ts",
-    "startup-logs.test.ts"
+    "update.test.ts"
    ]
   },
   "module:src/cloud-key.ts": {
@@ -2848,20 +2852,32 @@
   },
   "module:src/mcp.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Imported by cli.ts, core.ts and mcp-relay.ts; the MCP server (runMcp and every mbx_* tool). Core surface; read header, imports and exports only (2261 lines).",
+   "review": "source-reviewed",
+   "reason": "T1095, fdb56fca, src/mcp.ts:1–2805. Keep the server used by src/cli.ts:492 and src/mcp-relay.ts:388–389,462–467. It owns per-session leases and co-use (719–1398), disclosure and call fencing (1399–1862), 19 tools and the guide (1863–2518), then teardown and push. The probes at 666–668 are removed. Read and thread can change delivery state despite readOnlyHint (T1113).",
    "tests": [
+    "agy-cli-fallback.test.ts",
     "agy-harness.test.ts",
+    "catchup.test.ts",
     "channel-detection.test.ts",
+    "cli-identity-handover.test.ts",
     "cli-instruction-commands.test.ts",
+    "delivery-guidance.test.ts",
+    "delivery-receipts.test.ts",
+    "handover-rollback.test.ts",
     "hermes-hooks.test.ts",
     "lead-liveness.test.ts",
     "lean-notices.test.ts",
+    "mcp-replay.test.ts",
+    "mcp.test.ts",
     "opencode-reconnect.test.ts",
     "project-backlog.test.ts",
+    "project-mailbox-mcp.test.ts",
     "project-names.test.ts",
+    "provenance-reads-clear.test.ts",
+    "same-session-sibling.test.ts",
     "same-session-takeover.test.ts",
     "send-urgent.test.ts",
+    "sender-receipts.test.ts",
     "session-socket.test.ts",
     "setup.test.ts",
     "startup-logs.test.ts",
@@ -4485,11 +4501,11 @@
  "gaps": [
   {
    "id": "provider-native-multi-device-wake",
-   "detail": "T851 in cross-device-wake.test.ts verifies OpenCode to Codex MCP delivery across paired daemon processes, a single wake and signed ACK recovery by a fresh Codex sender. Both devices use loopback with test clients and a recording Codex queue. Wake and resumption with installed provider applications on separate physical devices remain unverified."
+   "detail": "T851 in cross-device-wake.test.ts verifies OpenCode to Codex MCP delivery across paired daemon processes, a single wake and signed ACK recovery by a fresh Codex sender. Both devices use loopback with test clients and a recording Codex queue. Wake and resumption with installed provider applications on separate physical devices remain unverified. Follow-up T1112."
   },
   {
    "id": "daemon-install-service",
-   "detail": "T860 in update.test.ts checks service definitions and calls to recording launchctl and systemctl programs. Real service loading, startup and persistence across login remain unverified."
+   "detail": "T860 in update.test.ts checks service definitions and calls to recording launchctl and systemctl programs. Real service loading, startup and persistence across login remain unverified. Follow-up T1114."
   },
   {
    "id": "claude-channel-idle-wake",
@@ -4497,7 +4513,7 @@
   },
   {
    "id": "owner-clear-inert",
-   "detail": "owner clear/attest stores a signed clearance that no code reads (currentSessionClearance has no caller), so the help line's 'session-wide exposure snapshot' does nothing yet."
+   "detail": "T865. src/cli.ts:1943–1976 signs, records and revokes a session snapshot. provenance-reads-clear.test.ts:302 covers that CLI path. No production caller of currentSessionClearance (src/session-taint.ts:265) was found, so the snapshot has no demonstrated approval effect."
   },
   {
    "id": "per-provider-receipt-truth",
@@ -4505,11 +4521,11 @@
   },
   {
    "id": "mcp-relay-non-macos",
-   "detail": "The daemon starts startMcpRelay only on darwin (src/cli.ts:1332) and the launcher defaults MBX_MCP_RELAY to 1 only on darwin (src/launcher.ts:41). The only relay round-trip test is skipped off macOS (test/mcp-relay-daemon.test.ts:29), so required CI (ubuntu-24.04) never runs it. Untested off macOS: MBX_MCP_RELAY=1 forced on Linux (no mcp.sock, shim must fall back; only the no-daemon fallback test runs there), the lsof unix-socket peer check (mcp-relay.ts:51) on Linux lsof, and nc -U variants (OpenBSD, GNU, busybox). (The macOS shards of the release workflow do run test/mcp-relay-daemon.test.ts; only PR CI, which is Ubuntu, never does.)"
+   "detail": "T869. src/cli.ts:1434–1436 starts the daemon MCP relay only on macOS. src/launcher.ts:41–53 defaults it off elsewhere. daemon-rpc.test.ts:116 covers Linux kernel peer proof without lsof, and mcp-relay-daemon.test.ts:161 forces the no-daemon fallback. Its live shim and restart case at line 37 is macOS-only. Off-macOS MCP round trips and nc -U variants remain unverified."
   },
   {
    "id": "daemon-loop-untested",
-   "detail": "The daemon tick, the 10 s beacon change detection, the 60 s pass ordering and the remind/updCheck notify wrappers are inline closures in src/cli.ts that no test runs; only the functions they call are tested."
+   "detail": "T870. pair-cli.test.ts (T850) and cross-device-wake.test.ts (T866) exercise live daemon delivery. They do not pin the full tick order, the address-change beacon, the minute pass or the reminder and update wrappers in src/cli.ts:1408–1492."
   },
   {
    "id": "kimi-desktop-plugin-install",
@@ -4521,11 +4537,11 @@
   },
   {
    "id": "cli-identity-agy-env-select",
-   "detail": "withCliIdentity's CLI-path choice of an agy candidate by ANTIGRAVITY_CONVERSATION_ID (and its refusal when it mismatches) is not exercised by the cli-identity test importers; only agy-mcp-conversations.test.ts sets that variable, at the MCP level."
+   "detail": "T873. agy-cli-fallback.test.ts:32–96 already checks environment-only reads with two live conversations, wrong-mailbox refusal and mismatched explicit session selection. A lone valid candidate with a different environment ID and no explicit session still needs a direct refusal assertion (src/cli-identity.ts:224–228)."
   },
   {
    "id": "codex-rollout-lookup-drift",
-   "detail": "The rollout-file lookup is implemented three times (codex-home.ts, codex-activity.ts, identity-availability.ts). No test proves they agree for a thread in a non-default (Orca) CODEX_HOME; codex-queue.test.ts covers only codexHomeFor."
+   "detail": "T874. src/mcp.ts:728 uses the shim CODEX_HOME for activity, but 1334 and 1386 omit it when recording the thread home. src/codex-home.ts:21–40 can prefer an existing daemon home over the shim rollout. codex-queue.test.ts does not compare the queue, activity and identity-availability readers across distinct Orca homes."
   },
   {
    "id": "opencode-wake-poll-cancel",
@@ -4537,7 +4553,7 @@
   },
   {
    "id": "project-mailbox-test-static-scan",
-   "detail": "project-mailbox.test.ts appears in the test lists of lead-controls, lead-escalation, loop-detector, mcp, persona-gc, probe, project-inbox, project-ledger and prompt-hook only because its enumeration contract greps their source text. It proves query shape, not behaviour, and is excluded from tests_verified for those modules."
+   "detail": "T877. The enumeration contract in project-mailbox.test.ts:414–525 scans source, including src/cli.ts and src/mcp.ts. A match alone cannot establish mailbox behavior. The CLI and MCP module verdicts exclude this scan and link behavioral fixtures such as project-backlog.test.ts and project-mailbox-mcp.test.ts. Recheck remaining links for lead-controls, lead-escalation, loop-detector, persona-gc, probe, project-inbox, project-ledger and prompt-hook separately."
   },
   {
    "id": "relay-v2-hop-signing-unchecked-against-relay-cf",
@@ -4549,7 +4565,7 @@
   },
   {
    "id": "daemon-relay-pass-composition",
-   "detail": "The daemon's composed relay pass in cli.ts (relayTick, then the v1 fallback, relaySettle, renewDueLeases, relayMovePass) is only exercised piecewise; no test drives one daemon tick end to end across two hosts to prove ordering (for example a relay move mid-pass, or lease renewal failure leaving mail queued)."
+   "detail": "T880. src/cli.ts:1418–1429 runs relayTick, LAN delivery, receipts, wakes and permissions, conditional v1 drain and pull, settlement, relay move, then lease renewal. Loopback coverage in cross-device-wake.test.ts does not establish this order or recovery after mid-pass move or renewal failures."
   },
   {
    "id": "receipt-ladders-disagree",
