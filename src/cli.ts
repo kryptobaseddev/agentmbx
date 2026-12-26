@@ -15,7 +15,7 @@ import type { RelayMoveNotice } from "./relay-move.ts";
 import { relayTick } from "./relay-pace.ts";
 import { tolerateBusy } from "./daemon-guard.ts";
 import type { Check } from "./doctor.ts";
-import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud, type HudStatus } from "./hud.ts";
+import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud, type HudStatus } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.ts";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.ts";
@@ -70,7 +70,7 @@ import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-contex
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.ts";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover, type CutoverAuth, type CutoverOp, type CutoverPlan, type CutoverResult } from "./project-inbox.ts";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
-import { STATUSLINE_CLIS } from "./harness/registry.ts";
+import { SHARED_PROCESS_CLIS, STATUSLINE_CLIS, STOP_HOOK_CLIS } from "./harness/registry.ts";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity, type CliIdentitySelection } from "./cli-identity.ts";
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.ts";
 import { runProbe, storeProbeIO } from "./probe.ts";
@@ -731,29 +731,31 @@ async function run(argv: string[]) {
       return;
     }
     // Freshness: the daemon touches hud/.alive on every tick; older than ~10 s means the daemon is
-    // down, and a stale snapshot must never render (review high 2).
+    // down, and a stale snapshot must never render (review high 2). T1083: it says so, never blank.
+    const say = (line: string) => { process.stdout.write(`${line}\n`); };
     try {
       const aliveAt = Number(readFileSync(hudAlivePath(home), "utf8"));
-      if (!Number.isFinite(aliveAt) || Date.now() - aliveAt > HUD_ALIVE_MAX_MS) return;
-    } catch { return; }
+      if (!Number.isFinite(aliveAt) || Date.now() - aliveAt > HUD_ALIVE_MAX_MS) return say(HUD_LINE_UNKNOWN);
+    } catch { return say(HUD_LINE_UNKNOWN); }
     const sid = [info.session_id, info.sessionID, info.sessionId, info.thread_id]
       .find((v): v is string => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v));
-    // The daemon pre-renders one line per snapshot: the render is a single cat, no JSON parsing.
-    // Critical: when the provider DID name a session id, a missing snapshot means this session is
-    // unbound (released, or not yet bound in a shared process) — never fall back to the pid file,
+    // The daemon pre-renders one line per bound, unbound or unknown binding (T1083): the render is a single cat.
+    // Critical: when the provider DID name a session id, a missing line means the daemon reported no state
+    // for it (no binding, bound since the last tick, or a failed row): unknown, and never the pid file,
     // which may belong to a sibling session's holder.
     if (sid) {
-      try { process.stdout.write(readFileSync(hudSessionLinePath(home, which, sid), "utf8")); } catch { /* unbound: render nothing */ }
+      try { process.stdout.write(readFileSync(hudSessionLinePath(home, which, sid), "utf8")); } catch { say(HUD_LINE_UNKNOWN); }
       return;
     }
     // Round 3: the pid fallback is allowed only for one-conversation-per-process CLIs (Claude).
-    // A shared-process CLI (Kimi, OpenCode) that names no session id renders nothing: its pid file
-    // cannot know whether an unbound sibling conversation exists in that process.
-    if (which !== "claude") return;
+    // A shared-process CLI (Kimi, OpenCode) that names no session id cannot say which persona: its
+    // pid file cannot know whether an unbound sibling conversation exists in that process.
+    if (which !== "claude") return say(HUD_LINE_NO_SESSION);
     try {
       const out = execFileSync("ps", ["-p", String(process.ppid), "-o", "lstart="], { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
-      if (out) process.stdout.write(readFileSync(hudPidLinePath(home, which, process.ppid, `ps-utc:${out.replace(/\s+/g, " ")}`), "utf8"));
-    } catch { /* no pid snapshot: render nothing */ }
+      if (!out) return say(HUD_LINE_NO_SESSION);
+      process.stdout.write(readFileSync(hudPidLinePath(home, which, process.ppid, `ps-utc:${out.replace(/\s+/g, " ")}`), "utf8"));
+    } catch { say(HUD_LINE_NO_SESSION); }
     return;
   }
   if (cmd === "login") {
@@ -2312,7 +2314,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         publishIdentityControl(node.store, { ...descriptor, session_id: sid });
       }
       // This session's own activity keeps a shared-process conversation's identity from looking abandoned (R4).
-      try { node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: ["codex", "opencode", "agy"].includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) })); } catch { /* advisory */ }
+      try { node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: SHARED_PROCESS_CLIS.includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) })); } catch { /* advisory */ }
       if (ocEntry && sid && ["session-start", "prompt", "post-tool"].includes(event!) && node.store.get(ocEntry) === "created") {
         const noticed = `resume-noticed:opencode:${sid}:${agent}`;
         if (!node.store.get(noticed)) {
@@ -2452,7 +2454,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         // T391: OpenCode Stop arrives from the plugin's session.idle (the turn just ended); the block
         // reason is injected back into the session by the plugin's client. The stopseen marker prevents
         // repeating the same mail; the conversation loop detector reports repeated exchanges without blocking.
-        if (!["claude", "codex", "kimi", "grok", "opencode", "agy"].includes(cli)) return;
+        if (!STOP_HOOK_CLIS.includes(cli)) return;
         if (cli === "grok" && typeof input.reason === "string" && input.reason !== "end_turn") return;
         if (cli === "agy" && !agyStopEligible(input)) return;
         // T923: Claude's Stop is one shared decision, also answered by the daemon (MBXSTOP1) with no node start.
@@ -2579,7 +2581,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     const linked = (() => { try { const l = JSON.parse(node.store.get(linkedKey(cli, sid)) ?? "null"); process.kill(l.mcp_pid, 0); return true; } catch { return false; } })();
     const link = multi && !linked ? bindInstruction(issueBindTicket(node.store, { cli, session_id: sid, cwd, parent_pid: process.ppid })) : null;
     // A dedicated provider process tells its mbx server which session it is, so a resumed session gets its identity back.
-    if (!multi && !["codex", "opencode", "agy"].includes(cli)) try { recordSessionHint(node.store, cli, process.ppid, inspectLeaseProcess(process.ppid).start, sid); } catch { /* advisory */ }
+    if (!multi && !SHARED_PROCESS_CLIS.includes(cli)) try { recordSessionHint(node.store, cli, process.ppid, inspectLeaseProcess(process.ppid).start, sid); } catch { /* advisory */ }
     // T573: a resumed process whose mbx server has not connected yet keeps its identity; say so instead of "lost" or "unbound".
     const resuming = grokUnboundPost ? null : hookResumingNote(node, cli, sid, process.ppid);
     if (resuming) {
