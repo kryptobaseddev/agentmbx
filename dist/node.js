@@ -1842,26 +1842,70 @@ export class MbxNode {
             throw Object.assign(new Error("tasks must be 1 to 10 distinct IDs such as T123"), { code: "USAGE_ERROR" });
         if (!agent || !project?.trim() || project.length > 1024)
             throw Object.assign(new Error("task search requires a mailbox and project"), { code: "USAGE_ERROR" });
-        const key = resolveProject(project).key;
-        const aliases = new Set([projectSlug(project), projectSlug(key)].filter(Boolean));
-        const known = this.knownProjects();
         const results = tasks.map(task => {
-            // Iterate in time order, never just the first page of relevance-ranked hits.
-            for (const row of this.searchRows(task, -1, agent, true)) {
-                const meta = JSON.parse(row.envelope).meta;
-                const sender = meta.project_key ?? meta.project;
-                const ctx = { project: sender, known, searchTask: task };
-                // Body scopes take precedence over a bare ID in the subject. Reconstruct pre-T894 scopes.
-                const recorded = meta.task_scopes?.filter(s => s.ref === task);
-                const body = recorded?.length ? recorded : taskScopes(row.body, ctx);
-                const refs = body.length ? body : taskScopes(row.subject, ctx);
-                if (refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
-                    : s.project !== undefined && aliases.has(s.project)))
-                    return { task, message: searchHit(this.withSource(row, agent)) };
-            }
+            for (const row of this.taskHits(task, agent, project))
+                return { task, message: searchHit(this.withSource(row, agent)) };
             return { task, message: null };
         });
         return { schema: "mbx.task-search/v1", results };
+    }
+    /**
+     * T1067: the threads `agent` can see that hold a message referencing `task` (scoped to `project` when given), latest activity
+     * first, a page at a time. Counts and times cover only the thread's messages `agent` can see; unread is its copies not yet read.
+     */
+    taskThreads(task, agent, opts = {}) {
+        if (typeof task !== "string" || !/^T[0-9]{1,10}$/.test(task))
+            throw Object.assign(new Error("task must be an ID such as T123"), { code: "USAGE_ERROR" });
+        const limit = opts.limit ?? 20;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
+            throw Object.assign(new Error("limit must be 1 to 100"), { code: "USAGE_ERROR" });
+        if (!agent || (opts.project !== undefined && (!opts.project.trim() || opts.project.length > 1024)))
+            throw Object.assign(new Error("task threads requires a mailbox and, when given, a project"), { code: "USAGE_ERROR" });
+        let after = null;
+        if (opts.cursor !== undefined) {
+            try {
+                after = JSON.parse(Buffer.from(opts.cursor, "base64url").toString("utf8"));
+            }
+            catch {
+                after = null;
+            }
+            if (!Array.isArray(after) || after.length !== 2 || !after.every(x => typeof x === "string"))
+                throw Object.assign(new Error("cursor is not one this call returned"), { code: "USAGE_ERROR" });
+        }
+        const ids = new Set();
+        for (const row of this.taskHits(task, agent, opts.project))
+            ids.add(row.thread);
+        const names = JSON.stringify([agent, ...this.linkedNames(agent), ...this.readableSlots(agent)]);
+        const unread = this.store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND state NOT IN ('read','acked') AND agent IN (SELECT value FROM json_each(?)) LIMIT 1");
+        const threads = [...ids].map(id => {
+            const rows = this.thread(id, agent);
+            return { id, subject: rows[0]?.subject ?? "", last_activity: rows.reduce((t, m) => m.ts > t ? m.ts : t, ""), messages: rows.length,
+                unread: rows.filter(m => unread.get(m.id, names)).length };
+        }).filter(t => t.messages)
+            .sort((a, b) => a.last_activity === b.last_activity ? (a.id < b.id ? 1 : -1) : a.last_activity < b.last_activity ? 1 : -1)
+            .filter(t => !after || t.last_activity < after[0] || (t.last_activity === after[0] && t.id < after[1]));
+        const page = threads.slice(0, limit), last = page.at(-1);
+        return { schema: "mbx.task-threads/v1", task, threads: page,
+            next_cursor: threads.length > limit && last ? Buffer.from(JSON.stringify([last.last_activity, last.id])).toString("base64url") : null };
+    }
+    /** The messages `agent` can see that reference `task`, newest first: scoped to `project` when given, else any task ref. */
+    *taskHits(task, agent, project) {
+        const key = project === undefined ? undefined : resolveProject(project).key;
+        const aliases = new Set([projectSlug(project), projectSlug(key)].filter(Boolean));
+        const known = this.knownProjects();
+        // Iterate in time order, never just the first page of relevance-ranked hits.
+        for (const row of this.searchRows(task, -1, agent, true)) {
+            const meta = JSON.parse(row.envelope).meta;
+            const sender = meta.project_key ?? meta.project;
+            const ctx = { project: sender, known, searchTask: task };
+            // Body scopes take precedence over a bare ID in the subject. Reconstruct pre-T894 scopes.
+            const recorded = meta.task_scopes?.filter(s => s.ref === task);
+            const body = recorded?.length ? recorded : taskScopes(row.body, ctx);
+            const refs = body.length ? body : taskScopes(row.subject, ctx);
+            if (project === undefined ? refs.length > 0 : refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
+                : s.project !== undefined && aliases.has(s.project)))
+                yield row;
+        }
     }
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q, limit = 20, agent) {

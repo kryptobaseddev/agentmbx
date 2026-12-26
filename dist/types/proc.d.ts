@@ -61,6 +61,10 @@ export declare function lockedTableUnknown(): boolean;
 /** Birth time in the table's raw lstart format. This process and its parent answer from memory (residentStartOf), never a read:
  *  on the MCP loop (T997) the prefetch reads no table for them, so a table lookup there was empty once the cache aged out (T1000). */
 export declare const procStart: (pid: number | null | undefined) => string | null;
+/** ps's lstart in the C locale (`%c`: `%a %b %e %H:%M:%S %Y`) for an epoch second, in this process's time zone, as ps prints it. */
+export declare function localLstart(sec: number): string;
+/** A probed pid's row (or "gone") while it may answer where the cached table would; undefined: not probed, or no longer fresh. */
+export declare function probedProc(pid: number): Proc | "gone" | undefined;
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export declare function residentStartOf(pid: number | null | undefined): string | null;
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
@@ -106,6 +110,7 @@ export declare const _resetPsEvidenceCache: () => void;
  */
 export declare function prefetchProcEvidence(pids?: () => number[], settled?: (pid: number) => boolean, opts?: {
     argv?: boolean;
+    probe?: boolean;
 }): Promise<{
     wall: number;
     mono: number;
