@@ -183,6 +183,10 @@ export function holderProviderView(table, holderPid, callerProvider, recorded, e
     const holderProviderAlive = verdict === "valid" ? true : verdict === "dead" ? false : holderProvider != null ? true : null;
     return { holderProviderPid: holderProvider, holderProviderAlive };
 }
+// A missing profile cannot prove a quiet takeover. It does not disprove a fresh process heartbeat.
+function unknownGrokActivity(holder) {
+    return { claimable: false, state: "unknown", reason: `held by ${holder}, whose Grok profile could not be verified` };
+}
 export function identityAvailability(o) {
     if (o.conflict)
         return { claimable: false, state: "conflict", reason: "historical ownership requires explicit owner recovery" };
@@ -201,11 +205,6 @@ export function identityAvailability(o) {
     const isDirectCaller = o.caller && lease.cli === o.caller.cli && lease.session_id === o.caller.sessionId && !o.caller.sessionId.startsWith("mcp-");
     const isSubagentOfHolder = o.caller && lease.cli === o.caller.cli && o.caller.rootSessionId !== undefined
         && lease.session_id === o.caller.rootSessionId && !o.caller.rootSessionId.startsWith("mcp-");
-    if (harness === undefined) {
-        const sameProvider = o.caller?.providerPid !== undefined && o.caller.providerPid === o.caller.holderProviderPid;
-        if (!((isDirectCaller || isSubagentOfHolder) && sameProvider) && !(isDirectCaller && o.caller?.holderProviderAlive === false))
-            return { claimable: false, state: "unknown", reason: `held by ${holder}, whose Grok profile could not be verified` };
-    }
     if (isDirectCaller || isSubagentOfHolder) {
         // T383: a provider may start a second, short-lived MCP server for a session whose own server is still live and serving
         // (Codex did). T439: a server under the caller's own provider co-uses the lease. T440: a different parent is takeover
@@ -222,8 +221,11 @@ export function identityAvailability(o) {
         // session takes its own identity back without the owner. A holder still in use keeps it, so two live servers do not
         // trade the lease.
         const sessionQuiet = o.now - Math.max(o.activity?.at ?? lease.claimed_at, harness?.at ?? 0);
-        if (holderProvider !== providerPid && sessionQuiet >= SHARED_IDLE_MS)
+        if (holderProvider !== providerPid && sessionQuiet >= SHARED_IDLE_MS) {
+            if (harness === undefined && holderProviderAlive !== false)
+                return unknownGrokActivity(holder);
             return { claimable: true, state: "idle", reason: `held by an idle MCP server of this same ${lease.cli} session (pid ${lease.holder_pid}, no mbx activity for ${minutes(sessionQuiet)})`, takeover: "same-session" };
+        }
         if (providerPid !== undefined && holderProvider != null && holderProvider !== providerPid) {
             if (holderProviderAlive === false)
                 return { claimable: true, state: "live", reason: `held by an older process of this same ${lease.cli} session`, takeover: "same-session" };
@@ -237,8 +239,11 @@ export function identityAvailability(o) {
     }
     const quiet = mbxAt !== null ? o.now - mbxAt : null;
     const effectiveQuiet = mbxAt !== null || harness ? o.now - effectiveAt : null;
-    if (o.activity?.shared && quiet !== null && quiet >= SHARED_IDLE_MS && (effectiveQuiet ?? quiet) >= SHARED_IDLE_MS)
+    if (o.activity?.shared && quiet !== null && quiet >= SHARED_IDLE_MS && (effectiveQuiet ?? quiet) >= SHARED_IDLE_MS) {
+        if (harness === undefined)
+            return unknownGrokActivity(holder);
         return { claimable: true, state: "idle", reason: `held by ${holder} in a shared ${lease.cli} process with no mbx activity for ${minutes(quiet)} (that conversation has probably ended)`, takeover: "idle-conversation" };
+    }
     const showHarness = harness != null && (mbxAt === null || harness.at >= mbxAt);
     const suffix = showHarness ? `, last activity ${minutes(o.now - harness.at)} ago (${harness.source})` : quiet !== null ? `, last mbx activity ${minutes(quiet)} ago` : "";
     return { claimable: false, state: "live", reason: `held by live ${holder}${suffix}` };

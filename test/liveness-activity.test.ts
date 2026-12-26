@@ -4,8 +4,11 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { identityAvailability, SHARED_IDLE_MS, trackGrokHolder } from "../src/identity-availability.ts";
-import type { IdentityLease } from "../src/identity-leases.ts";
+import { activityKey, identityAvailability, SHARED_IDLE_MS, trackGrokHolder } from "../src/identity-availability.ts";
+import { IdentityLeases, type IdentityLease } from "../src/identity-leases.ts";
+import { leadLiveness } from "../src/lead-seat.ts";
+import { livenessOf } from "../src/liveness.ts";
+import { MbxNode } from "../src/node.ts";
 
 const THREAD = "44444444-4444-4444-8444-444444444444";
 /** A pid the OS has already reaped: the Grok dead-harness check must not depend on a fabricated pid being free. */
@@ -56,6 +59,29 @@ test("a live Grok session with a stale mbx call reads as active", () => {
     assert.equal(got.state, "live");
     assert.match(got.reason, /last activity 1 min ago \(grok session\)/);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("T1105: outside the relay a missing Grok tracker blocks only quiet takeovers", () => {
+  const now = Date.now(), row = lease("grok", "grok-t1105", now);
+  for (const shared of [false, true]) for (const quiet of [false, true]) {
+    const activity = { at: quiet ? row.claimed_at : now - 60_000, shared };
+    const verdict = livenessOf({ lease: row, evidence: live, now, activity });
+    assert.equal(verdict.state, shared && quiet ? "unknown" : "live");
+    assert.equal(verdict.claimable, false);
+  }
+});
+
+test("T1105: a healthy Grok lead remains visible outside its profile", t => {
+  const now = Date.now(), home = dir(), node = new MbxNode(home, { host: "alpha" });
+  t.after(() => { node.close(); rmSync(home, { recursive: true, force: true }); });
+  const inspect = () => live;
+  new IdentityLeases(node.store, { clock: () => now, inspect }).claim("reader", {
+    pid: process.pid, start: live.start, keyFp: "aaaa-aaaa-aaaa-aaaa", cli: "grok", sessionId: "grok-t1105",
+  });
+  const state = () => leadLiveness(node, { agent: "reader", host: node.host, key: "demo", now, inspect }).state;
+  assert.equal(state(), "idle");
+  node.store.set(activityKey("reader"), JSON.stringify({ at: now - 60_000, shared: true }));
+  assert.equal(state(), "active");
 });
 
 test("T1105: an unverified Grok profile cannot authorize a stale takeover", t => {
