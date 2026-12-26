@@ -132,5 +132,5 @@ test("kimi render: the statusline shows the v2 snapshot's persona name for its o
   const own = statusline(h, "kimi", "ses_kp");
   assert.equal(own.status, 0, own.stderr);
   assert.match(own.stdout, new RegExp(`^mbx ${v2.identity.name}`));
-  assert.equal(statusline(h, "kimi", "ses_other").stdout.trim(), "", "another kimi session never shows this persona");
+  assert.equal(statusline(h, "kimi", "ses_other").stdout.trim(), "mbx (unknown)", "another kimi session never shows this persona (T1083: unknown, never blank)");
 });
