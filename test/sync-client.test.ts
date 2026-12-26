@@ -293,8 +293,9 @@ test("the daemon tick stays silent without a link, and a linked tick does not se
   assert.equal(batch.host.relay.enrolled, true);
   assert.equal(batch.host.relay.last_pull_at, null);
   assert.deepEqual(batch.host.peers.map((peer) => peer.host_name), ["fedora"]);
-  assert.equal(batch.agents.upsert[0].cli, "unknown");
-  assert.equal(batch.agents.upsert[0].holder?.cli, "unknown");
+  // T1080: grok is an allowlisted harness, so the agent and its holder keep it (before, they went as "unknown").
+  assert.equal(batch.agents.upsert[0].cli, "grok");
+  assert.equal(batch.agents.upsert[0].holder?.cli, "grok");
   assert.equal(batch.agents.upsert[0].state, "live");
   assert.deepEqual(batch.threads.upsert[0].flags, []);
   assert.deepEqual(batch.threads.upsert[0].trust, ["unverified"]);
