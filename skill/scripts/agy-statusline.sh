@@ -2,8 +2,8 @@
 # Optional MBX segment for an Antigravity (agy) statusLine command (T725). Pure sh: awk, date and
 # one cat — no node startup on the render path. Reads the daemon-written HUD snapshot for the
 # conversation whose session_id Antigravity pipes on stdin; stacks with the built-in status line
-# when stack_with_default is true, and renders nothing (taking zero lines) when the daemon
-# heartbeat is stale or the conversation is unbound.
+# when stack_with_default is true. T1083: never blank: a stale heartbeat prints "mbx (unknown)",
+# an unbound conversation its reason.
 set -f
 json=$(cat 2>/dev/null) || exit 0
 # Only the TOP-LEVEL "session_id" counts, and only when its value is a string. A small awk scanner
@@ -32,14 +32,17 @@ BEGIN { RS = "\001" }
     if (d == 1 && c == ":" && key == "session_id") want = 1
   }
 }')
+# T1083: never blank. No usable session id: unknown. A stale or absent daemon heartbeat: (unknown).
+# A live daemon with no line for this session: it holds no binding, so unbound. The daemon writes the
+# line for bound, unbound (with the reason) and unknown bindings alike.
 case "$sid" in
-  *[!A-Za-z0-9_-]*|'') exit 0 ;;
+  *[!A-Za-z0-9_-]*|'') echo "mbx unknown"; exit 0 ;;
 esac
 hud="${MBX_HOME:-$HOME/.local/share/agentmbx}/hud"
-alive=$(cat "$hud/.alive" 2>/dev/null) || exit 0
+alive=$(cat "$hud/.alive" 2>/dev/null) || alive=
 case "$alive" in
-  *[!0-9]*|'') exit 0 ;;
+  *[!0-9]*|'') echo "mbx (unknown)"; exit 0 ;;
 esac
 now=$(( $(date +%s) * 1000 )) # seconds is macOS-portable; the 10 s staleness budget absorbs the rounding
-[ $(( now - alive )) -le 10000 ] || exit 0 # a future-dated alive (clock skew) is negative: passes
-cat "$hud/agy-$sid.line" 2>/dev/null || exit 0
+[ $(( now - alive )) -le 10000 ] || { echo "mbx (unknown)"; exit 0; } # a future-dated alive (clock skew) is negative: passes
+cat "$hud/agy-$sid.line" 2>/dev/null || echo "mbx unbound: no persona"

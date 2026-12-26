@@ -39,8 +39,8 @@ test("Claude HUD follows the session identity and excludes another sender's outg
   assert.equal(displayed.stdout, "mbx renamed 1↑ 1 unsent\n", "only this identity's unsent queue is counted");
   node.ack(other, "renamed");
   assert.equal(run("hud-session").stdout, "mbx renamed 1 unsent\n");
-  assert.equal(run("missing").stdout, "");
-  assert.equal(run("'; DELETE FROM outbox; --").stdout, "");
+  assert.equal(run("missing").stdout, "mbx unbound: no persona\n");
+  assert.equal(run("'; DELETE FROM outbox; --").stdout, "mbx unknown\n");
   assert.equal(node.store.db.prepare("SELECT count(*) n FROM outbox").get()!.n, 3);
 });
 
@@ -52,12 +52,12 @@ for (const state of ["bound", "unbound", "cloud-down", "peers-down"]) test(`T408
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   mkdirSync(hud);
   const sid = fixture.harness.session_id!;
-  // The real producer pre-renders lines only for bound identities; adapters never parse v2.
-  const line = fixture.identity.state === "bound" ? hudLine({
+  // The real producer pre-renders a line per binding, unbound included (T1083); adapters never parse v2.
+  const line = fixture.identity.state !== "bound" ? hudLine(fixture) + "\n" : hudLine({
     schema: "mbx.status/v1", mbx_version: fixture.mbx_version, update_available: null,
     identity: fixture.identity, ...fixture.inbox, policy: fixture.harness.policy, resolved_by: fixture.resolved_by,
-  }) + "\n" : "";
-  const expected = state === "unbound" ? "" : state === "bound"
+  }) + "\n";
+  const expected = state === "unbound" ? "mbx unbound: no persona\n" : state === "bound"
     ? "mbx agentmbx-kimi(builder) 2↑ 1↺ 3 unsent\n" : "mbx agentmbx-fixture(builder) 2↑ 1↺ 3 unsent\n";
   assert.equal(line, expected);
   const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" };
@@ -67,14 +67,14 @@ for (const state of ["bound", "unbound", "cloud-down", "peers-down"]) test(`T408
   for (const cli of ["claude", "opencode", "kimi", "grok"]) {
     writeFileSync(join(hud, `${cli}-${sid}.v2.json`), JSON.stringify(fixture));
     writeFileSync(join(hud, `${cli}-sibling.line`), "mbx another-persona 99↑\n");
-    if (line) writeFileSync(join(hud, `${cli}-${sid}.line`), line);
+    writeFileSync(join(hud, `${cli}-${sid}.line`), line);
     writeFileSync(join(hud, ".alive"), String(Date.now()));
     const own = run(cli, sid);
     assert.equal(own.status, 0, own.stderr);
     assert.equal(own.stdout, expected, `${cli} must render this fixture's identity and counts only`);
     const unknown = run(cli, "missing-fixture-session");
     assert.equal(unknown.status, 0, unknown.stderr);
-    assert.equal(unknown.stdout, "", `${cli} must not borrow a sibling's line`);
+    assert.equal(unknown.stdout, "mbx unbound: no persona\n", `${cli} must not borrow a sibling's line`);
   }
   const shell = (session: string) => spawnSync("sh", [resolve("skill/scripts/claude-statusline.sh")], {
     input: JSON.stringify({ session_id: session, workspace: { session_id: "sibling" } }),
@@ -86,11 +86,11 @@ for (const state of ["bound", "unbound", "cloud-down", "peers-down"]) test(`T408
   assert.equal(rendered.stdout, expected, "the bundled pure-sh Claude adapter shares the fixture line");
   const unknown = shell("missing-fixture-session");
   assert.equal(unknown.status, 0, unknown.stderr);
-  assert.equal(unknown.stdout, "", "nested sibling metadata must not supply another session's line");
+  assert.equal(unknown.stdout, "mbx unbound: no persona\n", "nested sibling metadata must not supply another session's line");
   writeFileSync(join(hud, ".alive"), String(Date.now() - 20_000));
   const stale = shell(sid);
   assert.equal(stale.status, 0, stale.stderr);
-  assert.equal(stale.stdout, "", "a stale producer suppresses even a bound fixture line");
+  assert.equal(stale.stdout, "mbx (unknown)\n", "a stale producer suppresses even a bound fixture line: unknown");
   assert.deepEqual(readdirSync(home), ["hud"], "fixture rendering must not create a store or keys");
   assert.equal(JSON.stringify(fixture), before);
 });

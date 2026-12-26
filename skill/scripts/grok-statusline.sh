@@ -1,7 +1,7 @@
 #!/bin/sh
 # Grok status line (T613). Pure sh: awk, date and one cat — no node on a refresh.
-# Prints only this session's daemon-written HUD line (T308 AC2). Nothing for an
-# unknown session, a stale heartbeat, or a missing line. No pid fallback.
+# Prints only this session's daemon-written HUD line (T308 AC2), never another's. T1083: never
+# blank: a stale heartbeat prints "mbx (unknown)", an unbound session its reason. No pid fallback.
 set -f
 json=$(cat 2>/dev/null) || exit 0
 # Only the TOP-LEVEL "session_id" counts, and only when its value is a string. A small awk scanner
@@ -30,14 +30,17 @@ BEGIN { RS = "\001" }
     if (d == 1 && c == ":" && key == "session_id") want = 1
   }
 }')
+# T1083: never blank. No usable session id: unknown. A stale or absent daemon heartbeat: (unknown).
+# A live daemon with no line for this session: it holds no binding, so unbound. The daemon writes the
+# line for bound, unbound (with the reason) and unknown bindings alike.
 case "$sid" in
-  *[!A-Za-z0-9_-]*|'') exit 0 ;;
+  *[!A-Za-z0-9_-]*|'') echo "mbx unknown"; exit 0 ;;
 esac
 hud="${MBX_HOME:-$HOME/.local/share/agentmbx}/hud"
-alive=$(cat "$hud/.alive" 2>/dev/null) || exit 0
+alive=$(cat "$hud/.alive" 2>/dev/null) || alive=
 case "$alive" in
-  *[!0-9]*|'') exit 0 ;;
+  *[!0-9]*|'') echo "mbx (unknown)"; exit 0 ;;
 esac
 now=$(( $(date +%s) * 1000 )) # seconds is macOS-portable; the 10 s staleness budget absorbs the rounding
-[ $(( now - alive )) -le 10000 ] || exit 0 # a future-dated alive (clock skew) is negative: passes
-cat "$hud/grok-$sid.line" 2>/dev/null || exit 0
+[ $(( now - alive )) -le 10000 ] || { echo "mbx (unknown)"; exit 0; } # a future-dated alive (clock skew) is negative: passes
+cat "$hud/grok-$sid.line" 2>/dev/null || echo "mbx unbound: no persona"
