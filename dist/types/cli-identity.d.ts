@@ -1,5 +1,6 @@
 import { type IdentityControlDescriptor } from "./identity-control.ts";
 import type { MbxNode } from "./node.ts";
+import { REBINDING_CLIS, sharedConversationCli } from "./harness/registry.ts";
 export interface CliIdentitySelection {
     as?: string;
     cli?: string;
@@ -13,9 +14,9 @@ export declare function withCliIdentity<T>(node: MbxNode, selection: CliIdentity
 export declare function assertOwnAgyConversation(cli: string, session: string): void;
 /** CLIs whose one provider process holds one conversation at a time: /clear, /new and /resume replace the session id
  *  of the same process and the same MCP holder (T460: Hermes TUI/CLI). A multi-session host is not one of them. */
-export declare const REBINDING_CLIS: readonly string[];
-/** CLIs where one provider MCP transport multiplexes multiple conversations per process. */
-export declare const sharedConversationCli: (cli: string) => boolean;
+export { REBINDING_CLIS };
+/** CLIs where one provider MCP transport multiplexes multiple conversations per process (src/harness/registry.ts). */
+export { sharedConversationCli };
 /**
  * T967: only a tool call with Antigravity's conversation metadata gives an agy conversation its own State and control endpoint. A
  * conversation whose tool list never had mbx (agy restarted the MCP instance after it opened, or dropped its tools) had none, so
