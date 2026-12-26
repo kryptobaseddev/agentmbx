@@ -17,7 +17,8 @@ import { version } from "./version.js";
 import { activeLauncher } from "./launcher.js";
 import { opencodeSidebarPackageJson, opencodeSidebarSchemaSource, opencodeSidebarServerSource, opencodeSidebarSource, OPENCODE_SIDEBAR_MARKER } from "./opencode-sidebar.js";
 import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo } from "./owner.js";
-export const CLIS = ["claude", "codex", "opencode", "kimi", "hermes", "grok", "agy"];
+import { SETUP_CLIS } from "./harness/registry.js";
+export const CLIS = SETUP_CLIS;
 // T502: the explicit MCP startup timeout setup writes. Measured cold starts sit close to the harness
 // defaults (OpenCode connects in ~2.2s against a 5000ms default; Claude's p99 is ~4.3s), so every
 // harness whose config format has a real startup-timeout field gets at least this much, written

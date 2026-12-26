@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Every harness shows its session's mailbox, and a fast status line can too (T1046).** The daemon writes `hud/<cli>-<session>.name` (the bare mailbox name from the same snapshot as `mbx.status/v2`) beside each bound session's snapshot, atomically, written on claim and removed on release; a custom status line shows it with one shell `read` and no process. `docs/persona-display.md` lists, for Claude, Codex, Kimi, AGY and OpenCode, where the name shows, the setup command and a live check against `mbx_whoami`; AGY's status line already shows it. `agentmbx setup` now offers Codex's nearest substitute on first install, since Codex has no custom status line (openai/codex#17827).
+- **One harness list (T1049).** `src/harness/registry.ts` exports `HARNESSES`, and setup's `CLIS`, the statusline adapters, `REBINDING_CLIS`, `sharedConversationCli`, `WakeProvider` and `detectHost`'s classification are derived from it, where five hand-kept lists disagreed before. Each entry's flags keep today's per-list membership, order and detection precedence, so no behaviour changes. The registry imports nothing, so the statusline and post-tool fast paths never load `node.ts` or `mcp.ts`.
 
 ## 0.5.113
 

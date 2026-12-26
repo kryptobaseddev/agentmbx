@@ -1,6 +1,7 @@
 import { type CliRunner } from "./claude-plugin.ts";
-export declare const CLIS: readonly ["claude", "codex", "opencode", "kimi", "hermes", "grok", "agy"];
-export type CliId = (typeof CLIS)[number];
+import { type CliId } from "./harness/registry.ts";
+export declare const CLIS: readonly ("agy" | "claude" | "codex" | "grok" | "hermes" | "kimi" | "opencode")[];
+export type { CliId };
 export type Action = "added" | "updated" | "removed" | "unchanged" | "skipped" | "manual" | "error";
 export declare const MCP_STARTUP_TIMEOUT_SEC = 30;
 export interface SetupCtx {

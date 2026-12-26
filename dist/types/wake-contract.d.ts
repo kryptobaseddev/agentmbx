@@ -1,4 +1,6 @@
-export type WakeProvider = "codex" | "opencode" | "kimi" | "claude" | "hermes" | "desktop";
+import type { WakeHarness } from "./harness/registry.ts";
+/** Every harness with a wake adapter (WAKE_HARNESSES, src/harness/registry.ts), plus the notice-only desktop. */
+export type WakeProvider = WakeHarness | "desktop";
 /** How an adapter reaches a session: `native` addresses the exact bound session id; `inferred` resolves one (e.g. by
  *  directory) and MUST be declared, never presented as exact; `none` cannot target a session at all. */
 export type TargetSupport = "native" | "inferred" | "none";
