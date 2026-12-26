@@ -45,12 +45,17 @@ can show the name with a shell builtin: no `agentmbx`, no node, no `cat`, no dae
 The script already extracts `mbx_session` from Claude's `session_id`; add (bash 3.2 compatible):
 
 ```bash
-IFS= read -r mbx_name 2>/dev/null < "${MBX_HOME:-$HOME/.local/share/agentmbx}/hud/claude-$mbx_session.name" || mbx_name=""
+hud="${MBX_HOME:-$HOME/.local/share/agentmbx}/hud"
+mbx_name="(unknown)"   # the daemon cannot say: stopped, crashed, or not yet ticked
+if IFS= read -r a < "$hud/.alive" 2>/dev/null && [ $(( $(date +%s) * 1000 - a )) -le 10000 ]; then
+  IFS= read -r mbx_name < "$hud/claude-$mbx_session.name" 2>/dev/null || mbx_name="(unbound)"
+fi
 ```
 
 then print `$mbx_name` where the segment goes. For another harness, replace `claude-` with its
 cli name (`codex-`, `kimi-`, `agy-`, `opencode-`) and use that harness's session id.
 
-The file can outlive a daemon that stopped without a clean exit. The bundled scripts guard this by
-comparing `hud/.alive` (milliseconds, touched every tick) with the clock, which costs one `date`.
-A bash 5 script can do it free: `IFS= read -r a < "$hud/.alive" && (( EPOCHSECONDS * 1000 - a <= 10000 ))`.
+The snippet never shows a name from a stale file: `hud/.alive` (milliseconds, touched every tick)
+must be under 10 s old, or it prints `(unknown)`. With a live daemon, a missing `.name` file means
+the session holds no mailbox, so it prints `(unbound)`. That costs one `date`; a bash 5 script can
+drop it: `IFS= read -r a < "$hud/.alive" && (( EPOCHSECONDS * 1000 - a <= 10000 ))`.
