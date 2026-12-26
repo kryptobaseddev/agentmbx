@@ -27,6 +27,7 @@ import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } fr
 import { resolveStatusIdentity } from "./status-identity.ts";
 import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.ts";
 import { readStdin, stdinIsTTY } from "./stdin.ts";
+import { connectorGuidance, OWN_DELIVERY_LIMIT, ownDelivery } from "./receipts.ts";
 import { messageReceipts, receiptsText, waitForReceipts, type MessageReceipts, type WaitState } from "./receipt-query.ts";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.ts";
 import { closeIdlePersonas } from "./persona-gc.ts";
@@ -109,6 +110,8 @@ Messages
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
   agentmbx owner revoke-agent --relay <url> [--project <id>] [--] <enrolment id>     owner-signed (Touch ID / passphrase); put -- before an id that starts with '-'
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+  agentmbx receipts recent [--as <agent>] [--cli <cli> --session <id>] [--limit 1-100] [--json]
+           your newest sends (default 100), oldest first, all recipients per send. JSON delivery states do not prove task completion.
   agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
            sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
@@ -1116,9 +1119,20 @@ async function run(argv: string[]) {
       return show(s);
     }
     case "receipts": {
+      const sel = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
+      if (pos[0] === "recent") {
+        if (pos.length !== 1 || Object.keys(o).some(k => !["as", "cli", "session", "limit", "json"].includes(k)))
+          die("usage: agentmbx receipts recent [--as <agent>] [--cli <cli> --session <id>] [--limit 1-100] [--json]");
+        const limit = Number(str("limit") ?? OWN_DELIVERY_LIMIT);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > OWN_DELIVERY_LIMIT) die(`--limit must be an integer from 1 to ${OWN_DELIVERY_LIMIT}`);
+        const view = withCliIdentity(node, { ...sel, readOnly: true }, agent => ({
+          ...ownDelivery(node, agent, Date.now(), limit),
+          guidance: connectorGuidance(node.store, agent),
+        }));
+        return console.log(JSON.stringify(view));
+      }
       if (pos[0] === "subscribe" || pos[0] === "unsubscribe" || pos[0] === "subscription") {
         // T597: opt-in, coalesced push over these same receipts, scoped to the caller's own sent mail (its own lease).
-        const sel = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
         return withCliIdentity(node, { ...sel, readOnly: pos[0] === "subscription" }, (me, d) => {
           const agent = me.split("@")[0]!, by = `${agent}@${node.host} (${d.cli} ${d.session_id})`;
           if (pos[0] === "subscription") { const x = receiptSubscription(node, agent); return console.log(o.json ? JSON.stringify(x) : x ? `subscribed to ${x.states.join(", ")} since ${x.created_at}` : "not subscribed"); }
@@ -1137,7 +1151,7 @@ async function run(argv: string[]) {
       if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 3_600_000) die("--wait-ms must be 0-3600000");
       const look = (): MessageReceipts => token !== undefined
         ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
-        : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true },
+        : withCliIdentity(node, { ...sel, readOnly: true },
           (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
       const { receipts: x, done } = await waitForReceipts(look, wait, waitMs, (e) => isStoreBusy(e) || (e as { code?: string }).code === "STORE_BUSY");
       console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
