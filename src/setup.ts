@@ -21,8 +21,10 @@ import { activeLauncher } from "./launcher.ts";
 import { opencodeSidebarPackageJson, opencodeSidebarSchemaSource, opencodeSidebarServerSource, opencodeSidebarSource, OPENCODE_SIDEBAR_MARKER } from "./opencode-sidebar.ts";
 import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo } from "./owner.ts";
 
-export const CLIS = ["claude", "codex", "opencode", "kimi", "hermes", "grok", "agy"] as const;
-export type CliId = (typeof CLIS)[number];
+import { SETUP_CLIS, type CliId } from "./harness/registry.ts";
+
+export const CLIS = SETUP_CLIS;
+export type { CliId };
 export type Action = "added" | "updated" | "removed" | "unchanged" | "skipped" | "manual" | "error";
 
 // T502: the explicit MCP startup timeout setup writes. Measured cold starts sit close to the harness

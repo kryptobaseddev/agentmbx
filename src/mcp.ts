@@ -62,6 +62,7 @@ import { isSlotName } from "./project-slot.ts";
 import { recordMcpStartupError } from "./logs.ts";
 import { recordCodexHome } from "./codex-home.ts";
 import { rosterWarnings } from "./peer-directory.ts";
+import { detectCli } from "./harness/registry.ts";
 
 let lifecycle: ReturnType<typeof startMcpLifecycle> | undefined;
 
@@ -437,14 +438,7 @@ export function detectHost(ppid = process.ppid, envIn: NodeJS.ProcessEnv = proce
   }
   const args = sh("/bin/ps", ["-o", "args=", "-p", String(ppid)]);
   const comm = basename(sh("/bin/ps", ["-o", "comm=", "-p", String(ppid)]) || args.split(" ")[0] || "");
-  const cli = process.env.MBX_CLI || (/claude/i.test(comm) || /claude/.test(args) ? "claude"
-    // T337 review: ^grok$ on the binary name, right after Claude's check — before any args rule,
-    // because `grok "fix the claude hook"` and `--cwd …/kimi-tools` would otherwise misclassify;
-    // and ngrok is not grok.
-    : /^grok$/i.test(comm) ? "grok"
-    : /codex/i.test(args) ? "codex" : /opencode/i.test(args) ? "opencode" : /kimi/i.test(args) ? "kimi" : /hermes/i.test(args) ? "hermes"
-    : /^agy$/i.test(comm) ? "agy"
-    : "unknown");
+  const cli = process.env.MBX_CLI || detectCli(comm, args); // T1049: rules in src/harness/registry.ts
   const harnessProvider = cli === "opencode" ? opencodeProviderPid(ppid) : null;
   if (harnessProvider) ppid = harnessProvider;
   if (cli !== "unknown" && !process.env.MBX_CLI) process.env.MBX_CLI = cli; // re-exec children inherit a stable classification

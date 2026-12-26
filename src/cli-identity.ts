@@ -5,6 +5,7 @@ import { currentCaller, IdentityLeases, inspectLeaseProcess, UNKNOWN_RETRY_DELAY
 import { claudeSessionId, sleepSync, withProcSnapshot } from "./proc.ts";
 import { kimiInstances } from "./kimi-web.ts";
 import type { MbxNode } from "./node.ts";
+import { REBINDING_CLIS, sharedConversationCli } from "./harness/registry.ts";
 
 const refused = (message: string) => Object.assign(new Error(message), { code: "IDENTITY_LEASE_REQUIRED" });
 /** Evidence that could not be read: neither a holder nor a refusal, so the caller retries it (T340). */
@@ -34,10 +35,10 @@ export function assertOwnAgyConversation(cli: string, session: string): void {
 
 /** CLIs whose one provider process holds one conversation at a time: /clear, /new and /resume replace the session id
  *  of the same process and the same MCP holder (T460: Hermes TUI/CLI). A multi-session host is not one of them. */
-export const REBINDING_CLIS: readonly string[] = ["claude", "hermes"];
+export { REBINDING_CLIS };
 
-/** CLIs where one provider MCP transport multiplexes multiple conversations per process. */
-export const sharedConversationCli = (cli: string): boolean => cli === "opencode" || cli === "agy";
+/** CLIs where one provider MCP transport multiplexes multiple conversations per process (src/harness/registry.ts). */
+export { sharedConversationCli };
 
 /** A live shared-conversation control (OpenCode or Antigravity) under this provider whose lease still matches. A dead pid or a stale generation is not live. */
 function sharedHolderLive(node: MbxNode, descriptor: IdentityControlDescriptor): boolean {
