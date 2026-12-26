@@ -48,6 +48,8 @@ export interface Selection {
     session?: string;
 }
 export interface SendInput extends Selection {
+    /** Absolute project folder or CLEO project id for task: recipients. */
+    project?: string;
     to: string | string[];
     subject?: string;
     body?: string;

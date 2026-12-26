@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -11,6 +11,8 @@ import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
 import { generateEncKeyPair } from "../src/body-encryption.ts";
 import { checkMetadata, checkShape, verifyEnvelope, type Envelope, MAX_METADATA_BYTES } from "../src/envelope.ts";
 import { MbxNode } from "../src/node.ts";
+import { noteProject } from "../src/registry.ts";
+import { setSessionPresence } from "../src/presence.ts";
 import {
   createStatelessRelayClient, normalizeOutboundKind, signRelayRequest, relayRequestPayload, ed25519KeyPair, x25519KeyPair,
   buildStatelessEnvelope, checkRecipient, relayBase, type CostFooterMetadata, type PulledItem,
@@ -243,6 +245,15 @@ test("P1b/R9: cloud-delegated mail to *, role: and task: passes checkShape + sig
   const n = new MbxNode(home, { host: "beta" });
   t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); if (prev === undefined) delete process.env.MBX_NO_DESKTOP; else process.env.MBX_NO_DESKTOP = prev; });
   n.registerAgent("worker"); n.registerAgent("lead");
+  const bind = (agent: string, key: string, task = "T14845") => {
+    const cwd = join(home, agent);
+    mkdirSync(join(cwd, ".cleo"), { recursive: true });
+    writeFileSync(join(cwd, ".cleo", "project-id"), key);
+    n.bindSession({ agent, cli: "grok", session_id: agent, pid: process.pid, cwd });
+    noteProject(n.store, agent, cwd, true);
+    setSessionPresence(n, { cli: "grok", sessionId: agent, task });
+  };
+  bind("worker", "held-001");
   const cloudKey = generateKeyPair();
   // worst case: the cloud host is paired here under THIS host's own owner key, which would make ordinary mail same-owner
   n.addApprovedPeer({ host: "nexus-acme", pubkey: cloudKey.publicKey, owner_pubkey: owner.publicKey, addr: "unused" }, "fixture");
@@ -264,6 +275,7 @@ test("P1b/R9: cloud-delegated mail to *, role: and task: passes checkShape + sig
       const wire = JSON.parse(Buffer.from(relay.items.get(n.key.publicKey)!.at(-1)!.wire_b64, "base64").toString()) as Envelope;
       assert.equal(sent.targets[0]!.status, "accepted");
       assert.equal(n.receive(wire, "nexus-acme"), "accepted", to.join(",") + " " + kind);
+      if (to[0] === "task:T14845") assert.ok(n.inbox("worker").some(m => m.id === e.id));
       for (const agent of ["worker", "lead"]) {
         const d = n.wakeDecision(row(e.id), agent);
         assert.equal(d.allowed, false, agent + ": " + d.reason);
@@ -275,6 +287,30 @@ test("P1b/R9: cloud-delegated mail to *, role: and task: passes checkShape + sig
       }
     }
   }
+  const taskMail = (project_key?: string, to = ["task:T14845"]) => cl.buildAndSignEnvelope({
+    from: "kimi-dev@nexus-acme", to, subject: "task", body: "x", project: PROJECT, project_key,
+  });
+  assert.equal(n.receive(await taskMail("wrong-003"), "nexus-acme"), "rejected:TASK_PROJECT_NO_MATCH");
+  assert.equal(n.receive(await taskMail(undefined, ["task:T100"]), "nexus-acme"), "rejected:TASK_PROJECT_NO_MATCH");
+  bind("lead", "held-002");
+  const ambiguous = await taskMail();
+  for (let i = 0; i < 2; i++) assert.equal(n.receive(ambiguous, "nexus-acme"), "rejected:TASK_PROJECT_AMBIGUOUS");
+  assert.equal(row(ambiguous.id), undefined);
+  const alerts = n.store.db.prepare("SELECT envelope FROM messages JOIN outbox ON id=msg_id WHERE host='nexus-acme'").all();
+  assert.equal(alerts.length, 1);
+  const alert = JSON.parse(String(alerts[0]!.envelope));
+  assert.deepEqual([alert.to, alert.kind, alert.subject], [["kimi-dev@nexus-acme"], "alert", "TASK_PROJECT_AMBIGUOUS"]);
+  assert.ok(alert.body.includes(ambiguous.id));
+  const scoped = await taskMail("held-001");
+  assert.equal(n.receive(scoped, "nexus-acme"), "accepted");
+  assert.ok(n.inbox("worker").some(m => m.id === scoped.id));
+  assert.ok(!n.inbox("lead").some(m => m.id === scoped.id));
+  setSessionPresence(n, { cli: "grok", sessionId: "lead", task: "T123" });
+  assert.equal(n.receive(ambiguous, "nexus-acme"), "rejected:TASK_PROJECT_AMBIGUOUS", "replay cannot retarget a rejected send");
+  assert.equal(n.receive(await taskMail(), "nexus-acme"), "accepted", "new message has one live project");
+  const mixed = await taskMail(undefined, ["worker@beta", "task:T14845", "task:T123"]);
+  assert.equal(n.receive(mixed, "nexus-acme"), "rejected:TASK_PROJECT_AMBIGUOUS");
+  assert.equal(row(mixed.id), undefined);
   // a relay lease never upgrades a cloud-delegated sender either
   const leased = await cl.buildAndSignEnvelope({ from: "kimi-dev@nexus-acme", to: ["*"], kind: "task", subject: "with lease", body: "x" });
   const withLease = await (await import("../src/relay-stateless.ts")).signStatelessEnvelope({ ...leased, meta: { ...leased.meta, relay_lease: { v: 1 } } as Envelope["meta"] }, "nexus-acme", cloudKey);

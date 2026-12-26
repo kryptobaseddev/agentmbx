@@ -75,7 +75,7 @@ import { REBINDING_CLIS, withCliIdentity, withHookIdentity, type CliIdentitySele
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.ts";
 import { runProbe, storeProbeIO } from "./probe.ts";
 import { leadGrantsSummary, leadGrantsView, makeLeadGrants, storeLeadGrants, withLeadGrants } from "./lead-grants.ts";
-import { resolveProject } from "./project-key.ts";
+import { PROJECT_ID_RE, resolveProject } from "./project-key.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 import { buildIdentityTakeover, type IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { heldByResumedConversation, heldByResumedMessage, publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
@@ -99,7 +99,7 @@ Start here
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
-  agentmbx send --as <agent> --to <a,b,role:x,*,owner> --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
+  agentmbx send --as <agent> --to <a,b,role:x,task:T123,*,owner> [--project <dir|key>] --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
            [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
@@ -207,7 +207,7 @@ Owner (each signature needs you: a Touch ID / password prompt on macOS with Agen
   agentmbx owner autonomy on|off|status          one Touch ID, then every owner request signs with no prompt until off (T831)
                   sign the current session-wide exposure snapshot, at most 1 hour; no future roots or new action class
   agentmbx owner revoke-clearance <id>             revoke one signed session clearance
-  agentmbx owner send --to <agents> --subject "…" -m "…" [--kind task] [--needs-reply]   one message signed by you (OWNER)
+  agentmbx owner send --to <agents> [--project <dir|key>] --subject "…" -m "…" [--kind task] [--needs-reply]   one message signed by you (OWNER)
   agentmbx owner relay-move --to <agents> --target <https://…cleocode.dev/p/<project>> --key <fingerprint> [--from <current relay>] [--reason "…"] [--days 30] [--seq N] [--via <relay url>]
                   owner-signed relay move notice (decision): 0.5.64+ hosts switch after checking your signature and the target key;
                   older hosts get the one-line command. --via pushes it now over that relay (its key must already be pinned here)
@@ -420,6 +420,13 @@ async function relayServerCommand(pos: string[], o: Record<string, unknown>, str
   console.log(`[agentmbx] untrusted store-and-forward relay listening on :${port} (ADR-035; durable store ${join(dir, STORE_DB)}, epoch ${core.store.epoch()})`);
   console.log(`[agentmbx] relay key ${fingerprint(relayKey.publicKey)} (${envKey ? "from MBX_RELAY_KEY" : "keep relay.key with its store"}; record this fingerprint for clients)`);
   return new Promise(() => void server);
+}
+
+function sendProject(o: Record<string, unknown>) {
+  const dirs = o.project as string[] | undefined;
+  if (!dirs) return undefined;
+  if (dirs.length !== 1 || !dirs[0].trim()) die("pass one --project <dir|key>");
+  return PROJECT_ID_RE.test(dirs[0]) ? dirs[0] : projectOf(dirs[0]) ?? die("pass a project folder or CLEO key");
 }
 
 async function run(argv: string[]) {
@@ -1052,7 +1059,7 @@ async function run(argv: string[]) {
       const body = str("m") ?? (str("body-file") ? readFileSync(str("body-file")!, "utf8") : stdinIsTTY() ? "" : readStdin());
       // The send path itself (lease, taint, idempotency, receipt token, busy retry, unverified fallback) lives in
       // src/core.ts, which agentmbx/core exports, so the CLI and in-process callers (CLEO) share one implementation.
-      const r = sendMessage(node, { to: str("to")!, subject: str("subject"), body, kind: str("kind") as Envelope["kind"] | undefined,
+      const r = sendMessage(node, { to: str("to")!, project: sendProject(o), subject: str("subject"), body, kind: str("kind") as Envelope["kind"] | undefined,
         replyTo: str("reply-to"), needsReply: !!o["needs-reply"], urgent: !!o.urgent, onBehalfOf: str("on-behalf-of"), refs: (o.ref as string[] | undefined) ?? [],
         origin: originArg, payload, context: str("context"), sources: o.source as string[] | undefined, idempotencyKey: str("idempotency-key"),
         receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"],
@@ -2017,7 +2024,7 @@ async function owner(node: MbxNode, pos: string[], str: (k: string) => string | 
     const body = str("m") ?? (str("body-file") ? readFileSync(str("body-file")!, "utf8") : die("-m or --body-file is required"));
     const kind = (str("kind") ?? "task") as Envelope["kind"];
     const subject = str("subject") ?? die("--subject is required");
-    const r = await node.sendAsOwner({ from: "owner", to, subject, body, kind, needs_reply: !!o["needs-reply"] },
+    const r = await node.sendAsOwner({ from: "owner", to, project: sendProject(o), subject, body, kind, needs_reply: !!o["needs-reply"] },
       (payload) => ownerSignCanonical(node.home, payload, `Send as OWNER to ${to.join(", ")}: ${subject} (${kind}, ${Buffer.byteLength(body)} bytes)`));
     r.warnings.forEach((w) => process.stderr.write(`warning: ${w}\n`));
     return console.log(`${r.envelope.id}  (owner-signed; delivered to ${[...r.local, ...r.remote].join(", ")})`);
