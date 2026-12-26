@@ -11,13 +11,14 @@ import { projectLeadView } from "./lead-record.js";
 import { identityLeaseStatus, inspectLeaseProcess, inspectLeaseProcesses } from "./identity-leases.js";
 import { relayFor } from "./relay-client.js";
 import { relayState } from "./relay-v2.js";
-import { resolveStatusIdentity } from "./status-identity.js";
+import { cleoSessionOf, resolveStatusIdentity } from "./status-identity.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { sweepPostToolMarkers } from "./posttool.js";
 import { procStart } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { version } from "./version.js";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
+import { taskHintFields } from "./envelope.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 export const HUD_SCHEMA = "mbx.status/v1";
 export const HUD_ALIVE_MAX_MS = 10_000;
@@ -50,14 +51,17 @@ export function hudNameText(v2) {
 }
 const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const THREADS_BY_TASK_MAX = 10;
 const mailCounts = new WeakMap();
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
 // total_changes observes this connection, data_version observes commits by other connections.
 // Never read or populate the memo inside a transaction, which may roll back. Only counts
 // survive a tick. An authority-bearing mailbox always rechecks current grants and keys.
+// T1066: the same scan tallies unread copies by task ref, so threads_by_task shares this memo and its invalidation (any
+// delivery, read or ack commits a change, which moves total_changes or data_version).
 function deliveryCounts(node, name) {
     if (!name)
-        return { unread: 0, new: 0, read: 0, needs_reply: 0, from_owner: 0 };
+        return { counts: { unread: 0, new: 0, read: 0, needs_reply: 0, from_owner: 0 }, tasks: [] };
     const db = node.store.db;
     let agents;
     if (!db.isTransaction) {
@@ -79,6 +83,7 @@ function deliveryCounts(node, name) {
         WHERE d.agent = ? AND d.state <> 'acked'`).all(name);
     let hasAuthority = false;
     let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
+    const byTask = new Map();
     for (const row of rows) {
         if (!row.live) {
             if (!row.archived && row.delivery_state !== "read")
@@ -93,6 +98,15 @@ function deliveryCounts(node, name) {
         const e = JSON.parse(row.envelope);
         if (e.needs_reply)
             needs_reply += 1;
+        const m = row;
+        for (const task of taskHintFields(e.meta?.task_refs).task_refs ?? []) {
+            const t = byTask.get(task) ?? { unread: 0, threads: new Set(), last: "" };
+            t.unread += 1;
+            t.threads.add(m.thread);
+            if (m.ts > t.last)
+                t.last = m.ts;
+            byTask.set(task, t);
+        }
         if (e.authority != null) {
             hasAuthority = true;
             if (node.authorityFor(row)?.ok)
@@ -100,14 +114,20 @@ function deliveryCounts(node, name) {
         }
     }
     const counts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
+    const tasks = [...byTask].map(([task, t]) => ({ task, unread: t.unread, threads: t.threads.size, last_activity: t.last }))
+        .sort((a, b) => b.unread - a.unread || (a.last_activity === b.last_activity ? (a.task < b.task ? -1 : 1) : a.last_activity < b.last_activity ? 1 : -1))
+        .slice(0, THREADS_BY_TASK_MAX);
+    const tally = { counts, tasks };
     if (!hasAuthority && (unread || forwarded))
-        agents?.set(name, counts);
-    return counts;
+        agents?.set(name, tally);
+    return tally;
 }
+/** T1066: `name`'s own unread copies by task: the top THREADS_BY_TASK_MAX tasks by unread count, then latest activity. */
+export const unreadByTask = (node, name) => deliveryCounts(node, name).tasks;
 /** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
 export function hudStatus(node, o) {
     const name = o.agent;
-    const counts = deliveryCounts(node, name);
+    const { counts } = deliveryCounts(node, name);
     const outbox = name
         ? node.store.db.prepare(`SELECT COUNT(DISTINCT o.msg_id) n FROM outbox o JOIN messages m ON m.id = o.msg_id
         WHERE substr(m.from_addr, 1, instr(m.from_addr, '@') - 1) = ?`).get(name)
@@ -400,5 +420,11 @@ export function hudStatusV2(node, o, cached) {
             ? { directory: projectDir, lead: projectLeadView(node, projectDir).address, members: [...projectIdentities(node.store, projectDir)].sort() }
             : null,
         resolved_by: v1.resolved_by,
+        // T1066: the session's own mailbox and ids, for CLEO's briefing and statusline. Counts are that mailbox's own copies only.
+        mailbox: name && o.state === "bound" ? name : null,
+        harness_session_id: o.sessionId,
+        cleo_session_id: o.sessionId ? cleoSessionOf(node, o.cli, o.sessionId) : null,
+        unread: v1.unread,
+        threads_by_task: name && o.state === "bound" ? unreadByTask(node, name) : [],
     };
 }

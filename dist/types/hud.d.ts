@@ -55,6 +55,16 @@ export declare function hudNameText(v2: {
     };
     mailbox?: unknown;
 }): string;
+/** T1066: the mailbox's unread copies grouped by the CLEO task ids their envelopes reference, bounded to THREADS_BY_TASK_MAX. */
+export interface TaskThreadCount {
+    task: string;
+    unread: number;
+    threads: number;
+    last_activity: string;
+}
+export declare const THREADS_BY_TASK_MAX = 10;
+/** T1066: `name`'s own unread copies by task: the top THREADS_BY_TASK_MAX tasks by unread count, then latest activity. */
+export declare const unreadByTask: (node: MbxNode, name: string) => TaskThreadCount[];
 /** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
 export declare function hudStatus(node: MbxNode, o: {
     agent: string | null;

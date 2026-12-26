@@ -58,6 +58,14 @@ export interface StatusV2 {
   devices: StatusV2Device[];
   project: StatusV2Project | null;
   resolved_by: StatusV2ResolvedBy;
+  // T1066 (additive): the session's own mailbox (null unless bound), its harness and CLEO session ids (the CLEO id a proven
+  // MBXRPC1 session.join recorded, else null), its unread copies, and those copies by CLEO task: at most 10 tasks, most
+  // unread first, then latest activity. Read-only; counts cover only the mailbox's own copies.
+  mailbox?: string | null;
+  harness_session_id?: string | null;
+  cleo_session_id?: string | null;
+  unread?: number;
+  threads_by_task?: { task: string; unread: number; threads: number; last_activity: string }[];
 }
 
 // ---- mbx.agents/v1 (T496): the live agent roster `mbx_agents` returns ----------------------------------------------

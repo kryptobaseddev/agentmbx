@@ -11,7 +11,7 @@ import { projectLeadView } from "./lead-record.ts";
 import { identityLeaseStatus, inspectLeaseProcess, inspectLeaseProcesses, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 import { relayFor } from "./relay-client.ts";
 import { relayState } from "./relay-v2.ts";
-import { resolveStatusIdentity, type StatusLostTo } from "./status-identity.ts";
+import { cleoSessionOf, resolveStatusIdentity, type StatusLostTo } from "./status-identity.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 import type { StatusV2WithInbox } from "./status-inbox.ts";
 import { sweepPostToolMarkers } from "./posttool.ts";
@@ -20,6 +20,7 @@ import { updateAvailable } from "./update.ts";
 import { version } from "./version.ts";
 import type { MbxNode } from "./node.ts";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
+import { taskHintFields } from "./envelope.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 
 export const HUD_SCHEMA = "mbx.status/v1" as const;
@@ -85,16 +86,22 @@ const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 type MailCounts = Required<Pick<HudStatus, "unread" | "new" | "read" | "needs_reply" | "from_owner">> & Pick<HudStatus, "forwarded">;
-const mailCounts = new WeakMap<MbxNode, { local: number; external: number; agents: Map<string, MailCounts> }>();
+/** T1066: the mailbox's unread copies grouped by the CLEO task ids their envelopes reference, bounded to THREADS_BY_TASK_MAX. */
+export interface TaskThreadCount { task: string; unread: number; threads: number; last_activity: string }
+export const THREADS_BY_TASK_MAX = 10;
+type Tally = { counts: MailCounts; tasks: TaskThreadCount[] };
+const mailCounts = new WeakMap<MbxNode, { local: number; external: number; agents: Map<string, Tally> }>();
 
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
 // total_changes observes this connection, data_version observes commits by other connections.
 // Never read or populate the memo inside a transaction, which may roll back. Only counts
 // survive a tick. An authority-bearing mailbox always rechecks current grants and keys.
-function deliveryCounts(node: MbxNode, name: string | null): MailCounts {
-  if (!name) return { unread: 0, new: 0, read: 0, needs_reply: 0, from_owner: 0 };
+// T1066: the same scan tallies unread copies by task ref, so threads_by_task shares this memo and its invalidation (any
+// delivery, read or ack commits a change, which moves total_changes or data_version).
+function deliveryCounts(node: MbxNode, name: string | null): Tally {
+  if (!name) return { counts: { unread: 0, new: 0, read: 0, needs_reply: 0, from_owner: 0 }, tasks: [] };
   const db = node.store.db;
-  let agents: Map<string, MailCounts> | undefined;
+  let agents: Map<string, Tally> | undefined;
   if (!db.isTransaction) {
     const { local, external } = db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get() as { local: number; external: number };
     const prior = mailCounts.get(node);
@@ -112,26 +119,40 @@ function deliveryCounts(node: MbxNode, name: string | null): MailCounts {
         WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number; archived: number } & Parameters<MbxNode["authorityFor"]>[0])[];
   let hasAuthority = false;
   let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
+  const byTask = new Map<string, { unread: number; threads: Set<string>; last: string }>();
   for (const row of rows) {
     if (!row.live) { if (!row.archived && row.delivery_state !== "read") forwarded += 1; continue; } // T927: archived counts nowhere
     unread += 1;
     if (row.delivery_state === "read") read += 1; else fresh += 1;
-    const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown };
+    const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown; meta?: { task_refs?: unknown } };
     if (e.needs_reply) needs_reply += 1;
+    const m = row as unknown as { thread: string; ts: string };
+    for (const task of taskHintFields(e.meta?.task_refs).task_refs ?? []) {
+      const t = byTask.get(task) ?? { unread: 0, threads: new Set<string>(), last: "" };
+      t.unread += 1; t.threads.add(m.thread); if (m.ts > t.last) t.last = m.ts;
+      byTask.set(task, t);
+    }
     if (e.authority != null) {
       hasAuthority = true;
       if (node.authorityFor(row)?.ok) from_owner += 1;
     }
   }
   const counts: MailCounts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
-  if (!hasAuthority && (unread || forwarded)) agents?.set(name, counts);
-  return counts;
+  const tasks = [...byTask].map(([task, t]) => ({ task, unread: t.unread, threads: t.threads.size, last_activity: t.last }))
+    .sort((a, b) => b.unread - a.unread || (a.last_activity === b.last_activity ? (a.task < b.task ? -1 : 1) : a.last_activity < b.last_activity ? 1 : -1))
+    .slice(0, THREADS_BY_TASK_MAX);
+  const tally = { counts, tasks };
+  if (!hasAuthority && (unread || forwarded)) agents?.set(name, tally);
+  return tally;
 }
+
+/** T1066: `name`'s own unread copies by task: the top THREADS_BY_TASK_MAX tasks by unread count, then latest activity. */
+export const unreadByTask = (node: MbxNode, name: string): TaskThreadCount[] => deliveryCounts(node, name).tasks;
 
 /** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
 export function hudStatus(node: MbxNode, o: { agent: string | null; state: HudStatus["identity"]["state"]; resolvedBy: HudResolvedBy; candidates?: string[]; lostTo?: StatusLostTo }): HudStatus {
   const name = o.agent;
-  const counts = deliveryCounts(node, name);
+  const { counts } = deliveryCounts(node, name);
   const outbox = name
     ? node.store.db.prepare(`SELECT COUNT(DISTINCT o.msg_id) n FROM outbox o JOIN messages m ON m.id = o.msg_id
         WHERE substr(m.from_addr, 1, instr(m.from_addr, '@') - 1) = ?`).get(name) as { n: number }
@@ -406,5 +427,11 @@ export function hudStatusV2(node: MbxNode, o: {
       ? { directory: projectDir, lead: projectLeadView(node, projectDir).address, members: [...projectIdentities(node.store, projectDir)].sort() }
       : null,
     resolved_by: v1.resolved_by,
+    // T1066: the session's own mailbox and ids, for CLEO's briefing and statusline. Counts are that mailbox's own copies only.
+    mailbox: name && o.state === "bound" ? name : null,
+    harness_session_id: o.sessionId,
+    cleo_session_id: o.sessionId ? cleoSessionOf(node, o.cli, o.sessionId) : null,
+    unread: v1.unread,
+    threads_by_task: name && o.state === "bound" ? unreadByTask(node, name) : [],
   };
 }
