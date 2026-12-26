@@ -63,6 +63,23 @@ export const hudSessionLinePath = (home: string, cli: string, sessionId: string)
 export const hudPidLinePath = (home: string, cli: string, pid: number, start: string): string =>
   join(hudDir(home), `${cli}-pid-${pid}-${start.replaceAll(/[^0-9A-Za-z_-]/g, "")}.line`);
 export const hudAlivePath = (home: string): string => join(hudDir(home), ".alive");
+/** T1046: this session's persona as one line, so a custom statusline shows it with a shell `read`, no process spawn. */
+export const hudSessionNamePath = (home: string, cli: string, sessionId: string): string =>
+  join(hudDir(home), `${cli}-${sessionId}.name`);
+
+export const HUD_NAME_UNKNOWN = "(unknown)";
+/** T1046: the persona line, from an mbx.status/v2 snapshot only: the name when bound (`mailbox` when the snapshot
+ *  carries it), `(unbound: <reason>)` when the daemon says unbound, else `(unknown)`. Never "unbound" for unknown.
+ *  Names cannot hold parentheses, so the two non-name states can never read as a mailbox. */
+export function hudNameText(v2: { identity: { name: string | null; state: string; lost_to?: StatusLostTo }; mailbox?: unknown }): string {
+  const id = v2.identity;
+  if (id.state === "bound") {
+    const name = typeof v2.mailbox === "string" && v2.mailbox ? v2.mailbox : id.name;
+    return name ? name : HUD_NAME_UNKNOWN;
+  }
+  if (id.state === "unbound") return `(unbound: ${id.lost_to ? `${id.lost_to.name} is held by ${id.lost_to.cli} ${id.lost_to.session}` : "no identity"})`;
+  return HUD_NAME_UNKNOWN;
+}
 
 const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -218,20 +235,35 @@ export function writeHud(node: MbxNode, now = Date.now()): void {
       const liveStart = procStart(row.pid);
       if (row.pid_start && liveStart && liveStart !== row.pid_start) continue;
       const resolved = resolveStatusIdentity(node, row.cli, { sessionId: row.session_id, pid: row.pid });
-      if (resolved.state !== "bound" || !resolved.name) continue; // never render unbound or ambiguous (review low 9)
+      const namePath = hudSessionNamePath(node.home, row.cli, row.session_id);
+      if (resolved.state !== "bound" || !resolved.name) {
+        // never render unbound or ambiguous mail (review low 9); T1046: the persona line still says which state it is
+        let text = HUD_NAME_UNKNOWN;
+        try {
+          text = hudNameText(hudStatusV2(node, { cli: row.cli, sessionId: row.session_id, agent: null, state: resolved.state,
+            resolvedBy: "none", candidates: resolved.candidates, lostTo: resolved.lost_to }));
+        } catch { /* no v2 snapshot: unknown */ }
+        wanted.add(namePath);
+        writeIfChanged(namePath, `${text}\n`);
+        continue;
+      }
       const resolvedBy = resolved.resolved_by ?? "none";
       const snapshot = snapshotFor(resolved.name, resolvedBy);
       const sessionPath = hudSessionPath(node.home, row.cli, row.session_id);
       wanted.add(sessionPath);
       writeIfChanged(sessionPath, JSON.stringify(snapshot));
       const v2Path = hudSessionV2Path(node.home, row.cli, row.session_id);
+      let nameText = HUD_NAME_UNKNOWN; // T1046: no v2 snapshot means the persona is unknown, never a guess
       try {
         const v2 = hudStatusV2(node, {
           cli: row.cli, sessionId: row.session_id, agent: resolved.name, state: "bound", resolvedBy,
         }, { v1: snapshot, processes: evidence, now });
         writeIfChanged(v2Path, JSON.stringify(v2));
         wanted.add(v2Path);
+        nameText = hudNameText(v2);
       } catch { /* v2 metadata failure must not suppress legacy statuslines; stale v2 prunes */ }
+      wanted.add(namePath);
+      writeIfChanged(namePath, `${nameText}\n`);
       const line = cliLine(row.cli, snapshot);
       wanted.add(hudSessionLinePath(node.home, row.cli, row.session_id));
       writeSeg(hudSessionLinePath(node.home, row.cli, row.session_id), line);

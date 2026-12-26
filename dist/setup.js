@@ -3156,8 +3156,11 @@ export function runSetup(ctx, o) {
             }
             rows.push(row);
         }
-        if (d.cli === "codex" && o.mode === "install" && rows.some((r) => r.cli === "codex" && r.item.startsWith("hooks") && r.action !== "unchanged"))
+        if (d.cli === "codex" && o.mode === "install" && rows.some((r) => r.cli === "codex" && r.item.startsWith("hooks") && r.action !== "unchanged")) {
             rows.push({ cli: "codex", item: "note", path: "-", action: "manual", note: "Review and trust hooks in Codex or use agentmbx codex-hooks inspect followed by explicit enrollment" });
+            // T1046: Codex has no custom status line to install, so setup offers the nearest substitute instead.
+            rows.push({ cli: "codex", item: "display", path: "-", action: "manual", note: "Codex has no custom status line (openai/codex#17827): the SessionStart hook names the mailbox in the session, and a pane or tmux status can read it from $MBX_HOME/hud/codex-<thread id>.name (docs/persona-display.md)" });
+        }
         // T460: Hermes registers shell hooks when it builds a session's agent, so a session that is already running keeps what it had.
         if (d.cli === "hermes" && o.mode === "install" && rows.some((r) => r.cli === "hermes" && r.item.startsWith("hooks") && (r.action === "added" || r.action === "updated")))
             rows.push({ cli: "hermes", item: "note", path: "-", action: "manual", note: "Hermes reads hooks when a session starts: they apply to sessions started after this" });

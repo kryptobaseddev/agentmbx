@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Every harness shows its session's mailbox, and a fast status line can too (T1046).** The daemon writes `hud/<cli>-<session>.name` (the bare mailbox name from the same snapshot as `mbx.status/v2`) beside each bound session's snapshot, atomically, written on claim and removed on release; a custom status line shows it with one shell `read` and no process. `docs/persona-display.md` lists, for Claude, Codex, Kimi, AGY and OpenCode, where the name shows, the setup command and a live check against `mbx_whoami`; AGY's status line already shows it. `agentmbx setup` now offers Codex's nearest substitute on first install, since Codex has no custom status line (openai/codex#17827).
+
 ## 0.5.113
 
 - **A resumed Claude session reads bound, not unbound (T1045).** `claude --resume <id>` continues under a new session id, while the mbx server kept the old one, so the band, `agentmbx statusline` and the hooks said unbound. Claude's session file is now read from `CLAUDE_CONFIG_DIR` when set (Orca profiles set it), and with no readable file the server follows the id its own hooks reported (the birth-verified session hint). It moves the same lease, with no second lease or rename, so `name:<cli>:<new id>` resolves. `/v1/status`, statusline and the T1043 SessionStart lookup resolve a Claude id with no binding row through the one live hint that names it, when that pid's birth matches the hint: a dead or reborn pid, an expired hint, or two live bindings stay unbound or ambiguous. The daemon reads that birth asynchronously, never with a synchronous ps. `npm test` unsets `CLAUDE_CONFIG_DIR` so fixtures' fake homes apply.
