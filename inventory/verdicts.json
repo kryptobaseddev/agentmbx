@@ -1411,6 +1411,14 @@
     "daemon-rpc.test.ts"
    ]
   },
+  "daemon-rpc:session.join": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Confirms the proven caller's harness session mailbox and seat epoch for CLEO session start and records its CLEO session id; claims nothing.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
   "daemon-rpc:send": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3874,6 +3882,12 @@
     "status-identity.test.ts",
     "status-inbox.test.ts"
    ]
+  },
+  "module:src/session-join.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "MBXRPC1 session.join (T1065): identity.claim's caller proof, the T1045 resolver with its own-lease rule, and the recorded CLEO session id.",
+   "tests": []
   },
   "module:src/status-inbox.ts": {
    "verdict": "consolidate",
