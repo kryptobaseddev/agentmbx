@@ -1,11 +1,11 @@
 import { type MbxNode } from "./node.ts";
 import type { ProjectBacklog } from "./project-backlog.ts";
-export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads"];
+export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join"];
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 (T1067) adds task.threads. */
-export declare const RPC_PROTOCOL = 1, RPC_REVISION = 3;
+ *  Revision 3 (T1067) adds task.threads; revision 4 (T1065) adds session.join. */
+export declare const RPC_PROTOCOL = 1, RPC_REVISION = 4;
 export declare const RPC_METHOD_VERSIONS: Record<RpcVerb, number>;
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export declare const RPC_DEADLINE_MAX_MS = 8000, RPC_DEADLINE_DEFAULT_MS = 3000;
@@ -59,7 +59,7 @@ export type WorkerJob = RpcRequest | {
     token: string;
     project: string;
 };
-export declare const WRITE_VERBS: Set<"agents" | "identity.claim" | "identity.list" | "identity.release" | "identity.result" | "inbox" | "rpc.methods" | "search.tasks" | "send" | "status" | "task.threads" | "version">;
+export declare const WRITE_VERBS: Set<"agents" | "identity.claim" | "identity.list" | "identity.release" | "identity.result" | "inbox" | "rpc.methods" | "search.tasks" | "send" | "session.join" | "status" | "task.threads" | "version">;
 /** T966: an answer the RPC worker already serialized (its JSON text, stages apart), so the hop moves one string, not the answer's
  *  object graph (an inbox page of 500 rows cost about 0.8 ms to clone). The line is byte for byte what encoding the object gives. */
 export type RpcEncoded = {
