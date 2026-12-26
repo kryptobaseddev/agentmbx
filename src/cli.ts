@@ -2545,6 +2545,8 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     }
     // Missing ownership is a quiet hook result, not a provider failure or an invitation to recreate a binding.
     if (entered) throw error;
+    // T1089: an unbound hook often prints nothing; MBX_DEBUG says why (e.g. a provisional mcp-* id from a misread sessions file).
+    if (process.env.MBX_DEBUG) process.stderr.write(`[mbx] hook ${event} --cli ${cli}: session not bound (${error instanceof Error ? error.message : String(error)})\n`);
     if (!sid || (event !== "session-start" && event !== "prompt" && !grokUnboundPost)) return;
     // The retry above returns while the marker is live. If it appears between that check and this catch, keep the same sentence and do not record the hint.
     if (grokUnboundPost && mcpStarting(node.home, cli, process.ppid)) {
