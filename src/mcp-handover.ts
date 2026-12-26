@@ -2,7 +2,7 @@
 // relay at an idle point: it execs the launcher's relay shim with the same pid and stdio, and the daemon-hosted server takes
 // the session over with the re-exec env (identity, provider, detached names). Anything that would stop it is recorded per
 // pid in <home>/mcp-handover/<pid>.json, so doctor can say why a session still runs in-process.
-import { accessSync, constants, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -105,6 +105,7 @@ export function carryKeys(home: string, keys: CarriedKeys): void {
   writeFileSync(tmp, JSON.stringify(keys), { mode: 0o600 });
   renameSync(tmp, keysPath(home, keys.pid));
 }
+export const hasCarriedKeys = (home: string, pid: number): boolean => existsSync(keysPath(home, pid));
 export function dropCarriedKeys(home: string, pid: number): void { try { unlinkSync(keysPath(home, pid)); } catch { /* absent */ } }
 /** The keys a handover left for this pid and birth, removed as they are read; null when there are none or they are not ours. */
 export function takeCarriedKeys(home: string, pid: number, start: string | null): Omit<CarriedKeys, "pid" | "start"> | null {
