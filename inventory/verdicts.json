@@ -3887,7 +3887,9 @@
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "MBXRPC1 session.join (T1065): identity.claim's caller proof, the T1045 resolver with its own-lease rule, and the recorded CLEO session id.",
-   "tests": []
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
   },
   "module:src/status-inbox.ts": {
    "verdict": "consolidate",
