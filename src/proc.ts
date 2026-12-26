@@ -578,7 +578,7 @@ export function claudeSessionId(pid: number, start?: string | null): string | nu
     if (start !== undefined && recorded) {
       if (!start) return null;
       const a = recordedStartEpochMs(recorded), b = recordedStartEpochMs(start);
-      if (a !== null && b !== null && Math.abs(a - b) >= 2_000) return null;
+      if (a === null || b === null ? !recordedStartMatches(recorded, start) : Math.abs(a - b) >= 2_000) return null; // unparseable: exact match only
     }
     return id;
   } catch { return null; }
