@@ -4,6 +4,8 @@ export declare const HARNESSES: readonly [{
     readonly statusline: 0;
     readonly wake: true;
     readonly process: "rebinding";
+    readonly stopHook: true;
+    readonly suggest: true;
     readonly detect: {
         readonly rank: 0;
         readonly comm: RegExp;
@@ -15,6 +17,10 @@ export declare const HARNESSES: readonly [{
     readonly statusline: 1;
     readonly wake: true;
     readonly process: "one-conversation";
+    readonly mcpTimeout: true;
+    readonly push: true;
+    readonly sharedProcess: true;
+    readonly stopHook: true;
     readonly detect: {
         readonly rank: 2;
         readonly args: RegExp;
@@ -25,6 +31,10 @@ export declare const HARNESSES: readonly [{
     readonly statusline: 3;
     readonly wake: true;
     readonly process: "shared-transport";
+    readonly mcpTimeout: true;
+    readonly push: true;
+    readonly sharedProcess: true;
+    readonly stopHook: true;
     readonly detect: {
         readonly rank: 3;
         readonly args: RegExp;
@@ -35,6 +45,8 @@ export declare const HARNESSES: readonly [{
     readonly statusline: 2;
     readonly wake: true;
     readonly process: "one-conversation";
+    readonly stopHook: true;
+    readonly suggest: true;
     readonly detect: {
         readonly rank: 4;
         readonly args: RegExp;
@@ -44,6 +56,7 @@ export declare const HARNESSES: readonly [{
     readonly setup: true;
     readonly wake: true;
     readonly process: "rebinding";
+    readonly mcpTimeout: true;
     readonly detect: {
         readonly rank: 5;
         readonly args: RegExp;
@@ -54,6 +67,9 @@ export declare const HARNESSES: readonly [{
     readonly statusline: 4;
     readonly wake: false;
     readonly process: "one-conversation";
+    readonly mcpTimeout: true;
+    readonly stopHook: true;
+    readonly suggest: true;
     readonly detect: {
         readonly rank: 1;
         readonly comm: RegExp;
@@ -64,6 +80,8 @@ export declare const HARNESSES: readonly [{
     readonly statusline: 8;
     readonly wake: false;
     readonly process: "shared-transport";
+    readonly sharedProcess: true;
+    readonly stopHook: true;
     readonly detect: {
         readonly rank: 6;
         readonly comm: RegExp;
@@ -100,8 +118,25 @@ export type WakeHarness = Extract<Harness, {
     wake: true;
 }>["id"];
 export declare const WAKE_HARNESSES: readonly WakeHarness[];
-export declare const REBINDING_CLIS: readonly string[];
+/** Harnesses whose /clear, /new or /resume replace the session id of the same process. `includes` takes any cli string. */
+export type RebindingCli = Extract<Harness, {
+    process: "rebinding";
+}>["id"];
+export declare const REBINDING_CLIS: readonly RebindingCli[] & {
+    includes(cli: string): boolean;
+};
 export declare const sharedConversationCli: (cli: string) => boolean;
+/** T1080: the per-feature lists below, each from its own per-entry flag. */
+export declare const MCP_TIMEOUT_CLIS: readonly CliId[];
+export declare const PUSH_CLIS: readonly string[];
+export declare const SHARED_PROCESS_CLIS: readonly string[];
+export declare const STOP_HOOK_CLIS: readonly string[];
+export type SuggestCli = Extract<Harness, {
+    suggest: true;
+}>["id"];
+export declare const SUGGEST_CLIS: readonly SuggestCli[];
+/** T1080: the cli values the cloud status and sync projections may carry; anything else goes as "unknown". */
+export declare const SYNC_CLIS: ReadonlySet<string>;
 /** detectHost's classification of a provider process from its comm (basename) and args; "unknown" when no rule matches. */
 export declare function detectCli(comm: string, args: string): string;
 export {};
