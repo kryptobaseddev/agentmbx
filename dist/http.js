@@ -19,7 +19,7 @@ import { cancelOpencodeWake, completeOpencodeWake, listOpencodeWakeWaiters, wait
 import { opencodePermissionDecision } from "./opencode-permission.js";
 import { serveBindingLive } from "./opencode-poller.js";
 import { activityKey, parseActivity } from "./identity-availability.js";
-import { version } from "./version.js";
+import { TASK_SCOPE, version } from "./version.js";
 import { isStoreBusy } from "./store.js";
 import { rotationLog, saveRotationLog } from "./key-rotation.js";
 import { storedPolicies, acceptSigned, policyUnexpired } from "./policy.js";
@@ -844,7 +844,7 @@ function directoryAgents(node) {
         }
         return {
             name: a.name, role: a.role, cli: a.cli, description: a.description, last_seen: a.last_seen,
-            state, harness, project_keys: [...keys].sort(), task_scope: 1,
+            state, harness, project_keys: [...keys].sort(), task_scope: TASK_SCOPE,
         };
     });
 }

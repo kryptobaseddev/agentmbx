@@ -15,8 +15,10 @@ import { signData } from "./crypto.js";
 import { notSlot } from "./project-slot.js";
 import { privatePath } from "./private-files.js";
 import { tolerateBusy } from "./daemon-guard.js";
+import { TASK_SCOPE } from "./version.js";
 export const NEXUS_LINK_FILE = "nexus.json";
-export const PRESENCE_PATH = "/v1/host/presence";
+// Only the request target is signed. Older Nexus releases ignore this query.
+export const PRESENCE_PATH = `/v1/host/presence?task_scope=${TASK_SCOPE}`;
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
 export const PROJECT_IDS_FIELD = "project_ids";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */

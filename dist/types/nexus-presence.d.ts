@@ -1,7 +1,7 @@
 import { type KeyPair } from "./crypto.ts";
 import type { MbxNode } from "./node.ts";
 export declare const NEXUS_LINK_FILE = "nexus.json";
-export declare const PRESENCE_PATH = "/v1/host/presence";
+export declare const PRESENCE_PATH = "/v1/host/presence?task_scope=1";
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
 export declare const PROJECT_IDS_FIELD = "project_ids";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */

@@ -36,7 +36,7 @@ const WithProjectIds = bodyOf(z.object({ ...agentShape, [PROJECT_IDS_FIELD]: z.a
 
 const ENROLMENT = "0190f5c2-7b1e-7a00-8000-000000000001";
 
-interface Seen { body: { agents: Record<string, unknown>[] }; headers: Record<string, string | string[] | undefined> }
+interface Seen { target: string; body: { agents: Record<string, unknown>[] }; headers: Record<string, string | string[] | undefined> }
 async function fakeNexus(t: { after: (fn: () => unknown) => void }, o: { hostPub: () => string; acceptsProjectIds: boolean; status?: () => number | undefined }) {
   const seen: Seen[] = [], nonces = new Set<string>();
   const server: Server = createServer((req, res) => {
@@ -48,7 +48,7 @@ async function fakeNexus(t: { after: (fn: () => unknown) => void }, o: { hostPub
       if (forced) return reply(forced, { error: { code: "E_UNAUTHENTICATED", details: { reason: "host-revoked" } } });
       const h = (k: string) => String(req.headers[k] ?? "");
       const ts = h("x-nexus-host-timestamp"), nonce = h("x-nexus-host-nonce");
-      if (req.method !== "POST" || req.url !== "/v1/host/presence") return reply(404, {});
+      if (req.method !== "POST" || !req.url || req.url.split("?")[0] !== "/v1/host/presence") return reply(404, {});
       if (h("x-nexus-host-enrolment") !== ENROLMENT || !/^\d{1,12}$/.test(ts) || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) return reply(401, { error: { details: { reason: "host-signature-malformed" } } });
       if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return reply(401, { error: { details: { reason: "host-signature-expired" } } });
       const message = Buffer.from(["nexus-host-request/v1", "POST", req.url, ts, nonce].join("\n"), "utf8");
@@ -57,7 +57,7 @@ async function fakeNexus(t: { after: (fn: () => unknown) => void }, o: { hostPub
       if (nonces.has(nonce)) return reply(401, { error: { details: { reason: "host-signature-replayed" } } });
       nonces.add(nonce);
       const body = JSON.parse(raw) as Seen["body"];
-      seen.push({ body, headers: req.headers });
+      seen.push({ target: req.url, body, headers: req.headers });
       const parsed = (o.acceptsProjectIds ? WithProjectIds : HostPresenceBody).safeParse(body);
       if (!parsed.success) return reply(400, { error: { code: "E_VALIDATION", details: { issues: parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) } } });
       reply(200, { success: true, data: { host_name: "alpha", mailboxes: body.agents.map((a) => `${a.name}@alpha`), accepted: body.agents.length } });
@@ -99,6 +99,23 @@ test("canonical message and signature follow docs/ops/host-enrolments.md (fixed 
   assert.ok(verify(null, Buffer.from(hostRequestMessage({ method: "POST", target: "/v1/host/presence", timestamp: "1800000000", nonce: "AAAAAAAAAAAAAAAAAAAAAAAA" })), pub, Buffer.from(h["x-nexus-host-signature"]!, "base64url")));
   const fresh = signHostRequest(key, { enrolmentId: ENROLMENT, method: "POST", target: "/v1/host/presence", nowMs: Date.now() });
   assert.match(fresh["x-nexus-host-nonce"]!, /^[A-Za-z0-9_-]{16,128}$/);
+});
+
+test("T1087: legacy and scoped presence interoperate; a proxy cannot add or strip task scope", async (t) => {
+  const node = home(t), nexus = await fakeNexus(t, { hostPub: hostPubOf(node), acceptsProjectIds: true });
+  const legacy = "/v1/host/presence", scoped = legacy + "?task_scope=1";
+  const post = async (signed: string, sent: string) => {
+    const headers = signHostRequest(node.key, { enrolmentId: ENROLMENT, method: "POST", target: signed, nowMs: Date.now() });
+    const res = await fetch(nexus.url + sent, { method: "POST", headers, body: JSON.stringify({ agents: [] }) });
+    await res.text();
+    return res.status;
+  };
+  assert.equal(await post(legacy, legacy), 200);
+  assert.equal(await post(legacy, scoped), 401);
+  assert.equal(await post(scoped, legacy), 401);
+  writeNexusLink(node.home, ENROLMENT, nexus.url);
+  assert.equal(await presenceTick(node, newPresenceTimer()), "posted");
+  assert.deepEqual(nexus.seen.map(s => s.target), [legacy, scoped]);
 });
 
 test("link file: private, validated, removable; core export", async (t) => {

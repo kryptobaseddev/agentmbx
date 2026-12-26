@@ -21,7 +21,7 @@ import { cancelOpencodeWake, completeOpencodeWake, listOpencodeWakeWaiters, wait
 import { opencodePermissionDecision } from "./opencode-permission.ts";
 import { serveBindingLive } from "./opencode-poller.ts";
 import { activityKey, parseActivity } from "./identity-availability.ts";
-import { version } from "./version.ts";
+import { TASK_SCOPE, version } from "./version.ts";
 import { isStoreBusy } from "./store.ts";
 import { rotationLog, saveRotationLog, type SignedRotation } from "./key-rotation.ts";
 import { storedPolicies, acceptSigned, policyUnexpired, type AnyRecord, type Signed } from "./policy.ts";
@@ -743,7 +743,7 @@ function directoryAgents(node: MbxNode): DirectoryAgent[] {
     }
     return {
       name: a.name, role: a.role, cli: a.cli, description: a.description, last_seen: a.last_seen,
-      state, harness, project_keys: [...keys].sort(), task_scope: 1,
+      state, harness, project_keys: [...keys].sort(), task_scope: TASK_SCOPE,
     };
   });
 }
