@@ -50,7 +50,10 @@ export interface CarriedKeys {
     sessions: Record<string, KeyPair>;
 }
 export declare function carryKeys(home: string, keys: CarriedKeys): void;
-export declare const hasCarriedKeys: (home: string, pid: number) => boolean;
+/** T1082: keys left for this pid that name this process birth (a reused pid's leftover file is not its keys). */
+export declare function hasCarriedKeys(home: string, pid: number, start: string | null): boolean;
+/** T1082: at daemon start, drop the carried keys of a shim that died while no daemon ran (dead pid, or a reused pid's other birth). */
+export declare function sweepCarriedKeys(home: string): void;
 export declare function dropCarriedKeys(home: string, pid: number): void;
 /** The keys a handover left for this pid and birth, removed as they are read; null when there are none or they are not ours. */
 export declare function takeCarriedKeys(home: string, pid: number, start: string | null): Omit<CarriedKeys, "pid" | "start"> | null;
