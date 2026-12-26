@@ -567,7 +567,7 @@
   "cli:owner send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1918-1928 node.sendAsOwner: one OWNER-signed message.",
+   "reason": "cli.ts:2023-2031 signs one owner message with its task project selected before approval.",
    "tests": [
     "owner.test.ts"
    ]
@@ -826,8 +826,9 @@
   "cli:send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:971-1002 -> sendMessage (core.ts), shared with in-process callers; busy-retry open (cli.ts:786).",
+   "reason": "cli.ts:1062 forwards an explicit task project through core.ts sendMessage, shared with RPC and in-process callers.",
    "tests": [
+    "daemon-rpc.test.ts",
     "cli-ergonomics.test.ts",
     "cli-send-busy.test.ts",
     "cli-repeated-to.test.ts",
@@ -1422,7 +1423,7 @@
   "daemon-rpc:send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Submits messages with an idempotency key so clients can reconcile retries after losing a reply.",
+   "reason": "Send v2 in daemon-rpc.ts:184 accepts a project folder or CLEO id and preserves idempotent retries.",
    "tests": [
     "daemon-rpc.test.ts"
    ]
@@ -1726,8 +1727,9 @@
   "mcp-tool:mbx_send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Primary new-conversation path (node.send with recipient receipts, idempotency, provenance, src/mcp.ts:1833); also forwards reply-shaped calls to the shared sendReply path (T652).",
+   "reason": "Primary new-conversation path (node.send with recipient receipts, idempotency, provenance, src/mcp.ts:2123–2181). Task sends use an explicit project, the CLEO folder or the unique binding. Reply-shaped calls use sendReply (T652).",
    "tests": [
+    "daemon-rpc.test.ts",
     "chosen-identity.test.ts",
     "delivery-receipts.test.ts",
     "diagnostics.test.ts",
@@ -2870,7 +2872,7 @@
   "module:src/node.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Keep one mailbox core for session binding, transactional delivery, lease-bound replay, per-copy acknowledgement and wake decisions (src/node.ts:272–387, 944–1118, 1501–1531, 1608–1673). Task routing now checks project membership on send and paired receive (748–840, 978, 1067). Task threads still load all matching threads before slicing a page (1710–1734).",
+   "reason": "Keep one mailbox core for session binding, transactional delivery, lease-bound replay, per-copy acknowledgement and wake decisions (src/node.ts:274–389, 959–1133, 1516–1546, 1623–1688). Task routing checks project membership and paired capability before delivery (750–852, 993, 1082, src/http.ts:817–867). Task threads still load all matching threads before slicing a page (1725–1749).",
    "tests": [
     "ack-survives-restart.test.ts",
     "ack.test.ts",

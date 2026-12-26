@@ -25,6 +25,8 @@ import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } f
 import { bumpWake } from "./wake-bump.ts";
 import { privatePath } from "./private-files.ts";
 import { TASK_RE } from "./presence.ts";
+import { peerDirectory, ROSTER_FRESH_MS } from "./peer-directory.ts";
+import { PROJECT_ID_RE } from "./project-key.ts";
 import { backfillProjectKeys, backfillRegistry, projectOf, resolveProject } from "./registry.ts";
 import { ensureRepoTable, recordRepoAssociation, repoAssociation } from "./repo-association.ts";
 import { resolveLeadRecipients } from "./lead-record.ts";
@@ -749,16 +751,20 @@ export class MbxNode {
   private taskDraft(d: Draft, sender: string): Draft {
     if (!d.to.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)))) return d;
     let project = d.project, key: string | undefined;
-    if (!project) {
+    if (project === undefined) {
       const projects = projectKeysOf(this.store, sender);
-      if (projects.length !== 1) throw Object.assign(new Error(`task address needs one project for ${sender}. Candidates: ${projects.join(", ") || "none"}`),
+      if (projects.length !== 1) throw Object.assign(new Error(`task address needs one project for ${sender}. Candidates: ${projects.join(", ") || "none"}. Pass --project <dir|key> (project over RPC or MCP) or address the persona by name.`),
         { code: projects.length ? "TASK_PROJECT_AMBIGUOUS" : "TASK_PROJECT_REQUIRED", projects });
-      if (isAbsolute(projects[0])) project = projects[0];
-      else key = projects[0];
+      project = projects[0];
+    }
+    if (!isAbsolute(project)) {
+      if (!PROJECT_ID_RE.test(project)) throw Object.assign(new Error("pass an absolute project folder or CLEO project id"), { code: "TASK_PROJECT_MISMATCH" });
+      key = project;
+      project = undefined;
     }
     if (project) key = resolveProject(project).cleoId ?? repoAssociation(project).remote_key ?? undefined;
     if ((d.project_key && key !== d.project_key) || (project && project.length > 300))
-      throw Object.assign(new Error("task address has conflicting or truncated project identity"), { code: "TASK_PROJECT_MISMATCH" });
+      throw Object.assign(new Error("task address has conflicting or truncated project identity. Pass one CLEO project id."), { code: "TASK_PROJECT_MISMATCH" });
     return { ...d, project, project_key: key };
   }
 
@@ -789,7 +795,9 @@ export class MbxNode {
     // named send (often inside a lease's write transaction) never judges session liveness from the process table.
     let liveAgents: Set<string> | null = null;
     const live = () => liveAgents ??= this.sessionAgents();
-    const approved = this.peers().filter((p) => p.state === "approved").map((p) => p.host);
+    const peers = this.peers().filter((p) => p.state === "approved");
+    const approved = peers.map(p => p.host);
+    let scoped: Set<string> | undefined;
     for (const t of to) {
       if (t === "*") {
         localAgents.forEach((a) => { if (live().has(a)) { local.add(a); targets.push({ to: t, name: a }); } });
@@ -809,7 +817,7 @@ export class MbxNode {
         const key = !forReceive && scope?.project ? resolveProject(scope.project).key : scope?.project_key;
         if (!key || (forReceive && isAbsolute(key))) {
           if (forReceive) { warnings.push("TASK_PROJECT_REQUIRED"); continue; }
-          throw Object.assign(new Error(`${t} requires a project`), { code: "TASK_PROJECT_REQUIRED" });
+          throw Object.assign(new Error(`${t} requires a project. Pass --project <dir|key> or address the persona by name.`), { code: "TASK_PROJECT_REQUIRED" });
         }
         const candidates = new Set<string>();
         const matching = this.taskAgents(id, key, candidates, forReceive);
@@ -817,7 +825,11 @@ export class MbxNode {
         if (forReceive) { if (!matching.size) warnings.push("TASK_PROJECT_NO_MATCH"); continue; }
         // Signed peer directories currently advertise git origins. The receiver still requires the exact signed project key.
         const hosts = new Set<string>();
-        if (scope?.project_key && approved.length) {
+        scoped ??= new Set(peers.filter(p => {
+          const d = peerDirectory(this, p.host);
+          return d?.signed && d.taskScopeKey === p.pubkey && Date.now() - Date.parse(d.at) < ROSTER_FRESH_MS;
+        }).map(p => p.host));
+        if (scope?.project_key && scoped.size) {
           const keys = new Set([scope.project_key]);
           if (scope.project) {
             const origin = repoAssociation(scope.project).remote_key;
@@ -827,11 +839,11 @@ export class MbxNode {
               JOIN project_repos r ON r.dir=p.project WHERE p.project_key=? AND r.remote_key IS NOT NULL`).all(key);
             for (const row of rows) keys.add(String(row.remote_key));
           }
-          for (const a of agents) if (approved.includes(a.host) && a.project_keys?.some(k => keys.has(k))) hosts.add(a.host);
+          for (const a of agents) if (scoped.has(a.host) && a.project_keys?.some(k => keys.has(k))) hosts.add(a.host);
         }
         if (!matching.size && !hosts.size) {
           const projects = [...candidates].sort();
-          throw Object.assign(new Error(`${t} has no unique live binding in ${key}. Candidates: ${projects.join(", ") || "none"}`),
+          throw Object.assign(new Error(`${t} has no unique live binding in ${key}. Candidates: ${projects.join(", ") || "none"}. Check the project or address the persona by name@host if the peer lacks a fresh signed directory with scoped task support.`),
             { code: candidates.has(key) ? "TASK_PROJECT_AMBIGUOUS" : "TASK_PROJECT_NO_MATCH", projects });
         }
         hosts.forEach(h => { remote.add(h); targets.push({ to: t, host: h }); });
@@ -883,6 +895,9 @@ export class MbxNode {
         if (!known) warnings.push(`${name} is not a known agent; delivered to this host's inbox for ${name}`);
       }
     }
+    // A mixed send also carries the task address to every named host in the signed envelope.
+    if (scoped) for (const host of remote) if (!scoped.has(host))
+      throw Object.assign(new Error(`${host} cannot confirm scoped task delivery. Send separately by name@host.`), { code: "TASK_PROJECT_UNSUPPORTED" });
     return { local, remote, warnings, targets };
   }
 

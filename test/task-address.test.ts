@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildEnvelope, capsNeeded, type Envelope, signEnvelope } from "../src/envelope.ts";
 import { MbxNode } from "../src/node.ts";
+import { refreshDirectory } from "../src/http.ts";
+import { canonical, signData } from "../src/crypto.ts";
 import { setSessionPresence } from "../src/presence.ts";
 import { noteProject } from "../src/registry.ts";
 import { assertKnownRecipients, recipientReceipts } from "../src/receipts.ts";
@@ -83,6 +85,9 @@ test("T1084: task addressing uses the explicit project or the sender's one bindi
   assert.equal(n.inbox("foreign").length, 0);
   assert.deepEqual(n.send({ ...draft, project: elm }).local, ["foreign"]);
   assert.equal(n.searchTasks(["T33"], "foreign", elm).results[0].message?.id, n.inbox("foreign")[0].id);
+  const byId = n.send({ ...draft, project: "elm-002" });
+  assert.deepEqual(byId.local, ["foreign"]);
+  assert.equal(byId.envelope.meta.project_key, "elm-002");
 });
 
 test("T1084: a shared git origin alone does not merge two local folders", (t) => {
@@ -106,11 +111,11 @@ test("T1084: missing or ambiguous bindings refuse the whole send before delivery
   n.bindSession({ agent: "unbound", cli: "grok", session_id: "s", pid: process.pid, cwd: oak });
   setSessionPresence(n, { cli: "grok", sessionId: "s", task: "T33" });
   assert.throws(() => n.send({ ...draft, project: oak, project_key: "elm-002" }), { code: "TASK_PROJECT_MISMATCH" });
-  assert.throws(() => n.send({ ...draft, from: "unknown" }), { code: "TASK_PROJECT_REQUIRED" });
+  assert.throws(() => n.send({ ...draft, from: "unknown" }), { code: "TASK_PROJECT_REQUIRED", message: /--project/ });
   assert.throws(() => n.send(draft), { code: "TASK_PROJECT_NO_MATCH" });
   bind("worker", "w", elm);
   setSessionPresence(n, { cli: "grok", sessionId: "w", task: "T33" });
-  assert.throws(() => n.send(draft), { code: "TASK_PROJECT_NO_MATCH", message: /elm-002/ });
+  assert.throws(() => n.send(draft), { code: "TASK_PROJECT_NO_MATCH", message: /elm-002.*name@host/ });
   noteProject(n.store, "boss", elm, true);
   assert.throws(() => n.send(draft), { code: "TASK_PROJECT_AMBIGUOUS", message: /elm-002.*oak-001/ });
   noteProject(n.store, "worker", oak, true);
@@ -121,7 +126,7 @@ test("T1084: missing or ambiguous bindings refuse the whole send before delivery
   assert.equal(n.store.db.prepare("SELECT count(*) AS n FROM messages").get()?.n, 0);
 });
 
-test("task: queues one scoped copy to a paired host and does not fan out again on receive", (t) => {
+test("task: queues one scoped copy to a paired host and does not fan out again on receive", async (t) => {
   const { n, bind } = world(t);
   bind("on-task", "s-on");
   setSessionPresence(n, { cli: "grok", sessionId: "s-on", task: "T497" });
@@ -132,8 +137,17 @@ test("task: queues one scoped copy to a paired host and does not fan out again o
   beta.bind("remote-oak", "oak");
   beta.bind("remote-elm", "elm", beta.elm);
   for (const sessionId of ["oak", "elm"]) setSessionPresence(beta.n, { cli: "grok", sessionId, task: "T497" });
-  n.store.db.prepare("INSERT INTO agents (host,name,last_seen,project_keys) VALUES ('beta','remote-oak',?,?)")
-    .run(new Date().toISOString(), JSON.stringify(["github.com/example/oak-001"]));
+  const refresh = async (seq: number, task_scope?: number) => {
+    const agents = [{ name: "remote-oak", state: "live", harness: "grok", project_keys: ["github.com/example/oak-001"], ...(task_scope && { task_scope }) }];
+    const sign = (data: object) => signData(beta.n.key.privateKey, canonical(data));
+    const body = { v: 1, host: "beta", agents };
+    await refreshDirectory(n, (async () => Response.json({ ...body, sig: sign(body), seq, seq_sig: sign({ ...body, v: 2, seq }) })) as typeof fetch);
+  };
+  await refresh(1); // 0.5.114 advertises the same project key but fans out to unrelated projects.
+  const draft = { from: "boss", to: ["task:T497"], subject: "s", body: "b" };
+  assert.throws(() => n.send({ ...draft, to: [...draft.to, "remote-oak@beta"] }), { code: "TASK_PROJECT_UNSUPPORTED" });
+  assert.deepEqual(n.send(draft).remote, []);
+  await refresh(2, 1);
   const sent = n.send({ from: "boss", to: ["task:T497", "on-task"], subject: "s", body: "b" });
   assert.deepEqual(sent.remote, ["beta"]);
   assert.deepEqual(sent.envelope.meta.local_names, ["on-task"]);

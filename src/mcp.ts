@@ -28,7 +28,7 @@ import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from ".
 import { agyAdoptionKey, consumeIdentityControl, heldByResumedConversation, heldByResumedMessage, HELD_BY_RESUMED, type RecordedConversation, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
-import { setSessionPresence } from "./presence.ts";
+import { setSessionPresence, TASK_RE } from "./presence.ts";
 import { activePolicies, delegationNote, INBOX_READ_MODES, LEVEL_MAX_HOP, MAX_HOP } from "./policy.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
 import { messageReceipts, receiptsText } from "./receipt-query.ts";
@@ -1392,7 +1392,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     }
     return page;
   };
-  const relay = (origin?: "agent" | "external", to?: string[]) => {
+  const relay = (origin?: "agent" | "external", to?: string[], taskProject?: string) => {
     const state = current(), { parent, agent } = state;
     const now = Date.now();
     // A prompt the owner typed since an exposure ends that agent-to-agent chain (T104): only depth resets, never external origin.
@@ -1405,10 +1405,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const taint = taintOf(state, now);
     // B7 (cleocode-lead field report): an owner-designated project lead is the owner's hub for its project, so its own
     // sends start a new chain at depth 0 instead of inheriting the fleet's depth. External origin is unaffected.
-    const hub = isLead(node, agent, project);
+    // An incidental MCP cwd is not a task binding. Leave it to taskDraft to require one unique membership.
+    const task = to?.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)));
+    const scope = task ? taskProject ?? (project && resolveProject(project).cleoId ? project : undefined) : project;
+    const hub = scope === project && isLead(node, agent, project);
     const draft = { hop: depths.length && !hub ? Math.min(MAX_RELAY_DEPTH, Math.max(...depths) + 1) : 0, origin: origin === "external" || taint ? "external" as const : "agent" as const,
       // inherited taint carries its ROOT exposure; a declared send is first-hand, rooted at its own send time
-      ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project, project_key: crossHostKey(project) };
+      ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project: scope, project_key: task ? undefined : crossHostKey(project) };
     // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
     const top = live.reduce<(typeof live)[number] | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
     const source = !hub && top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
@@ -2121,6 +2124,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     title: "Send an mbx message",
     description: "Start a conversation (to answer a message, use mbx_reply). `to`: agent names (vida-dev), agent@host, role:<role>, task:T123 (live personas on that CLEO task), lead and role:lead (the owner-designated lead of this session's project; refused if none), * (everyone) or owner; find names with mbx_agents. Waking: request/task/decision/alert wake an idle recipient; message/reply wake only with needs_reply, urgent or an @mention; status never wakes. When you need an answer use kind=request with needs_reply=true. Success is acceptance, not delivery, reply or completion; never resend an uncertain send by hand (there is no draft API). recipients[] gives each state: live-wake, live-next-prompt, offline (it waits), forwarded or remote. Unknown names are refused with suggestions. Subject: one line, at most 200 characters; longer subjects are truncated with …. Given a message id and no to, it is sent as mbx_reply {id, body} would be. on_behalf_of labels the sub-agent this mailbox fronts (agent-6, not an address). context/payload/sources declare payload inputs; they never prove isolation. Next: mbx_inbox for answers.",
     inputSchema: {
+      project: z.string().min(1).max(300).optional().describe("absolute folder or CLEO project id for task: recipients"),
       // T652: to and subject are checked in the handler, so a reply-shaped call ({id, body}) is answered, not refused by the schema
       to: z.array(z.string().min(1)).min(1).max(20).optional().describe("recipients; required unless you are answering a message (then use mbx_reply, or pass id)"),
       subject: z.string().min(1).max(MAX_SUBJECT_INPUT * 2)
@@ -2139,7 +2143,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       origin: z.enum(["agent", "external"]).optional().describe("external only when the body carries outside content (web page, issue, PR comment, email); requires payload firsthand-outside or derived-outside, else it is sent as agent mail. Never for coordination between agents"),
       ...provenanceSchema,
     },
-  }, ({ to, subject, body, kind, reply_to, id, needs_reply, urgent, on_behalf_of, metadata, refs, idempotency_key, origin, context, payload, sources }) => {
+  }, ({ to, project: taskProject, subject, body, kind, reply_to, id, needs_reply, urgent, on_behalf_of, metadata, refs, idempotency_key, origin, context, payload, sources }) => {
     const { agent } = current();
     if (idempotency_key) {
       const prev = node.store.get(`idem:${agent}:${idempotency_key}`);
@@ -2170,7 +2174,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     assertUrgent(urgent, kind ?? "message", to);
     assertKnownRecipients(node, to); // T205: never create a mailbox by typo
     const ev = evidencedOrigin(origin, payload);
-    const rel = relay(ev.origin, to);
+    const rel = relay(ev.origin, to, taskProject);
     const fit = fitSubject(subject); // T649: truncate a long subject instead of refusing the send
     // TBD-SEND: the key is recorded in the transaction that stores the message (node.send's `once`), never as a later write.
     let r: ReturnType<MbxNode["send"]>;
