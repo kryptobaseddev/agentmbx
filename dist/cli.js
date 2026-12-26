@@ -13,7 +13,7 @@ import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy } from "./daemon-guard.js";
-import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
+import { HUD_ALIVE_MAX_MS, HUD_LINE_DAEMON_DOWN, HUD_LINE_NO_BINDING, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.js";
@@ -854,39 +854,45 @@ async function run(argv) {
             return;
         }
         // Freshness: the daemon touches hud/.alive on every tick; older than ~10 s means the daemon is
-        // down, and a stale snapshot must never render (review high 2).
+        // down, and a stale snapshot must never render (review high 2). T1083: it says so, never blank.
+        const say = (line) => { process.stdout.write(`${line}\n`); };
         try {
             const aliveAt = Number(readFileSync(hudAlivePath(home), "utf8"));
             if (!Number.isFinite(aliveAt) || Date.now() - aliveAt > HUD_ALIVE_MAX_MS)
-                return;
+                return say(HUD_LINE_DAEMON_DOWN);
         }
         catch {
-            return;
+            return say(HUD_LINE_DAEMON_DOWN);
         }
         const sid = [info.session_id, info.sessionID, info.sessionId, info.thread_id]
             .find((v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v));
-        // The daemon pre-renders one line per snapshot: the render is a single cat, no JSON parsing.
-        // Critical: when the provider DID name a session id, a missing snapshot means this session is
-        // unbound (released, or not yet bound in a shared process) — never fall back to the pid file,
+        // The daemon pre-renders one line per bound, unbound or unknown binding (T1083): the render is a single cat.
+        // Critical: when the provider DID name a session id, a missing line means this session has no
+        // binding (released, or not yet bound in a shared process): never fall back to the pid file,
         // which may belong to a sibling session's holder.
         if (sid) {
             try {
                 process.stdout.write(readFileSync(hudSessionLinePath(home, which, sid), "utf8"));
             }
-            catch { /* unbound: render nothing */ }
+            catch {
+                say(HUD_LINE_NO_BINDING);
+            }
             return;
         }
         // Round 3: the pid fallback is allowed only for one-conversation-per-process CLIs (Claude).
-        // A shared-process CLI (Kimi, OpenCode) that names no session id renders nothing: its pid file
-        // cannot know whether an unbound sibling conversation exists in that process.
+        // A shared-process CLI (Kimi, OpenCode) that names no session id cannot say which persona: its
+        // pid file cannot know whether an unbound sibling conversation exists in that process.
         if (which !== "claude")
-            return;
+            return say(HUD_LINE_NO_SESSION);
         try {
             const out = execFileSync("ps", ["-p", String(process.ppid), "-o", "lstart="], { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
-            if (out)
-                process.stdout.write(readFileSync(hudPidLinePath(home, which, process.ppid, `ps-utc:${out.replace(/\s+/g, " ")}`), "utf8"));
+            if (!out)
+                return say(HUD_LINE_NO_SESSION);
+            process.stdout.write(readFileSync(hudPidLinePath(home, which, process.ppid, `ps-utc:${out.replace(/\s+/g, " ")}`), "utf8"));
         }
-        catch { /* no pid snapshot: render nothing */ }
+        catch {
+            say(HUD_LINE_NO_SESSION);
+        }
         return;
     }
     if (cmd === "login") {
