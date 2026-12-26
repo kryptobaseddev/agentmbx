@@ -80,6 +80,12 @@ export declare const newCount: (snap: Pick<HudStatus, "unread" | "new">) => numb
  *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget).
  *  T1051: rendered by the shared status renderer, so it names the persona as the mod and the sidebar do. */
 export { hudLine };
+/** T1083: what a statusline prints when the daemon's heartbeat is stale or absent: it cannot say, so `(unknown)`, never blank. */
+export declare const HUD_LINE_DAEMON_DOWN = "mbx (unknown)";
+/** T1083: a live daemon has no line for this session id: it holds no binding, so no persona. */
+export declare const HUD_LINE_NO_BINDING: string;
+/** T1083: the statusline input named no usable session id, so nothing can say which persona it is. */
+export declare const HUD_LINE_NO_SESSION: string;
 /**
  * Write snapshots for every bound session and (only when the resolver proves one holder) holder
  * pid+start; drop files whose binding vanished; touch .alive. Per-row failures never abort the
