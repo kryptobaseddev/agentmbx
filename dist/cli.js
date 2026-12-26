@@ -67,7 +67,7 @@ import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-contex
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.js";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
-import { STATUSLINE_CLIS } from "./harness/registry.js";
+import { SHARED_PROCESS_CLIS, STATUSLINE_CLIS, STOP_HOOK_CLIS } from "./harness/registry.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.js";
 import { runProbe, storeProbeIO } from "./probe.js";
@@ -2852,7 +2852,7 @@ async function hook(node, event, cli) {
             }
             // This session's own activity keeps a shared-process conversation's identity from looking abandoned (R4).
             try {
-                node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: ["codex", "opencode", "agy"].includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) }));
+                node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: SHARED_PROCESS_CLIS.includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) }));
             }
             catch { /* advisory */ }
             if (ocEntry && sid && ["session-start", "prompt", "post-tool"].includes(event) && node.store.get(ocEntry) === "created") {
@@ -3018,7 +3018,7 @@ async function hook(node, event, cli) {
                 // T391: OpenCode Stop arrives from the plugin's session.idle (the turn just ended); the block
                 // reason is injected back into the session by the plugin's client. The stopseen marker prevents
                 // repeating the same mail; the conversation loop detector reports repeated exchanges without blocking.
-                if (!["claude", "codex", "kimi", "grok", "opencode", "agy"].includes(cli))
+                if (!STOP_HOOK_CLIS.includes(cli))
                     return;
                 if (cli === "grok" && typeof input.reason === "string" && input.reason !== "end_turn")
                     return;
@@ -3182,7 +3182,7 @@ async function hook(node, event, cli) {
         } })();
         const link = multi && !linked ? bindInstruction(issueBindTicket(node.store, { cli, session_id: sid, cwd, parent_pid: process.ppid })) : null;
         // A dedicated provider process tells its mbx server which session it is, so a resumed session gets its identity back.
-        if (!multi && !["codex", "opencode", "agy"].includes(cli))
+        if (!multi && !SHARED_PROCESS_CLIS.includes(cli))
             try {
                 recordSessionHint(node.store, cli, process.ppid, inspectLeaseProcess(process.ppid).start, sid);
             }

@@ -36,7 +36,7 @@ function receipt(over: Partial<ReceiptInput> = {}): ReceiptInput {
 test("a body, a subject, an absolute path, and the username are absent when paths are off", () => {
   const absolute = `${HOME}/projects/${USER}/repo`;
   const got = projectSync(snap({
-    agents: [agent({ cli: "grok", holder: { cli: "grok", since: "2026-10-05T00:00:00.000Z" }, project_keys: [absolute, KEY] })],
+    agents: [agent({ cli: "copilot", holder: { cli: "copilot", since: "2026-10-05T00:00:00.000Z" }, project_keys: [absolute, KEY] })],
     threads: [thread()],
     paths: [pathOf(absolute)],
     host: { ...host(), daemon_version: "0.5.10", peers: [{ host_name: "fedora", host_key_fp: "abcd-ef01-2345-6789", last_seen_at: null }] },
@@ -53,7 +53,7 @@ test("a body, a subject, an absolute path, and the username are absent when path
   assert.equal(body.includes("project_paths"), false);
   assert.equal(body.includes("local_path"), false);
   assert.equal(body.includes("needs_reply"), false);
-  assert.equal(body.includes("\"grok\""), false);
+  assert.equal(body.includes("\"copilot\""), false);
   const batch = got.batch;
   const agents = (batch.agents as { upsert: { cli: string; holder: { cli: string }; project_keys: string[] }[] }).upsert;
   assert.equal(agents[0].cli, "unknown");
@@ -266,4 +266,14 @@ test("T640: the repo association rides contract 3 only — key plus worktree cou
   assert.equal(clamp.ok, true);
   if (!clamp.ok) return;
   assert.deepEqual((clamp.batch.agents as { upsert: { repo: unknown }[] }).upsert[0]!.repo, { project_key: KEY, worktree_count: 64 });
+});
+
+test("T1080 AC2: a grok or agy agent syncs its persona with its own harness, not unknown", () => {
+  for (const cli of ["grok", "agy"]) {
+    const got = projectSync(snap({ agents: [agent({ name: `${cli}-staff`, role: "builder", cli, holder: { cli, since: "2026-10-05T00:00:00.000Z" } })] }));
+    assert.equal(got.ok, true);
+    if (!got.ok) return;
+    const [row] = (got.batch.agents as { upsert: { name: string; role: string; cli: string; holder: { cli: string } }[] }).upsert;
+    assert.deepEqual({ name: row.name, role: row.role, cli: row.cli, holder: row.holder.cli }, { name: `${cli}-staff`, role: "builder", cli, holder: cli });
+  }
 });

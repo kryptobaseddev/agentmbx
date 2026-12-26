@@ -11,7 +11,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MbxNode } from "../src/node.ts";
-import { hudLine, writeHud } from "../src/hud.ts";
+import { hudLine, hudSessionV2Path, writeHud } from "../src/hud.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { STATUS_V2_SCHEMA, type StatusV2 } from "../src/status-schema.ts";
 import { renderSections, renderStatus } from "../plugins/claude/hooks/register.js";
@@ -116,4 +116,21 @@ test("hud check: a bound hermes session gets hermes-<sid> v1, v2 and line snapsh
   n.store.db.prepare("UPDATE sessions SET pid_start=? WHERE cli='hermes' AND session_id=?").run("2000-01-01T00:00:00Z", "hermes-ses_hud");
   writeHud(n);
   assert.throws(() => readFileSync(join(h, "hud", "hermes-hermes-ses_hud.json"), "utf8"), "a stale hermes snapshot prunes once its process is proven reused");
+});
+
+// T1080: Kimi's persona display — the statusline names the same mailbox as the session's v2 snapshot.
+test("kimi render: the statusline shows the v2 snapshot's persona name for its own session only (T1080)", (t) => {
+  const h = mkdtempSync(join(tmpdir(), "mbx-status-surface-kimi-persona-")), n = new MbxNode(h, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(h, { recursive: true, force: true }); });
+  n.bindSession({ agent: "kimi-persona", cli: "kimi", session_id: "ses_kp", pid: process.pid, session_key: "k" });
+  new IdentityLeases(n.store).claim("kimi-persona", { pid: process.pid, start: inspectLeaseProcess(process.pid).start!, keyFp: "aaaa-bbbb-cccc-dddd", cli: "kimi", sessionId: "ses_kp" });
+  n.send({ from: "boss", to: ["kimi-persona"], subject: "ping", body: "b" });
+  writeHud(n);
+  const v2 = JSON.parse(readFileSync(hudSessionV2Path(h, "kimi", "ses_kp"), "utf8")) as StatusV2;
+  assert.equal(v2.harness.cli, "kimi");
+  assert.equal(v2.identity.name, "kimi-persona");
+  const own = statusline(h, "kimi", "ses_kp");
+  assert.equal(own.status, 0, own.stderr);
+  assert.match(own.stdout, new RegExp(`^mbx ${v2.identity.name}`));
+  assert.equal(statusline(h, "kimi", "ses_other").stdout.trim(), "", "another kimi session never shows this persona");
 });

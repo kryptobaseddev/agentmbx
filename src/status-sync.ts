@@ -5,11 +5,13 @@
 // Contract 2 stays reserved for the T446 lead record. This object rides the
 // contract-1 host report as an optional field.
 
+import { SYNC_CLIS } from "./harness/registry.ts";
+
 const NAME_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const ROLE_RE = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/;
 const HOST_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const SEMVER_RE = /^\d{1,4}\.\d{1,4}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,40})?$/;
-const CLIS = new Set(["claude", "codex", "kimi", "opencode", "hermes", "grok", "agy", "cli", "unknown"]);
+const CLIS = SYNC_CLIS; // T1080: from src/harness/registry.ts
 const LEVELS = new Set(["ask", "collaborate", "autonomous", "yolo"]);
 const CLASSES = new Set(["read", "edit", "outward-reversible", "outward", "permissions"]);
 const STATES = new Set(["live", "idle", "offline", "pending", "conflict", "free", "retired", "unknown"]);

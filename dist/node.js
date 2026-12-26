@@ -18,6 +18,7 @@ import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.j
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
 import { lockedTableUnknown, onProcLoop, procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.js";
 import { noteLockedMiss, underWriteLock } from "./write-lock.js";
+import { PUSH_CLIS } from "./harness/registry.js";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.js";
 import { bumpWake } from "./wake-bump.js";
 import { privatePath } from "./private-files.js";
@@ -85,7 +86,7 @@ export function sessionRowLive(r, now = Date.now()) {
         return sameProcess(r.pid, r.pid_start);
     return now - Date.parse(r.updated_at) < SESSION_FRESH_MS && alive(r.pid);
 }
-const WAKEABLE = new Set(["codex", "opencode"]);
+const WAKEABLE = new Set(PUSH_CLIS); // T1080: the registry's push flag
 /** Idle Grok has no first-party inject (T385). `grok --help` has no queue command. `~/.grok/leader.sock`
  *  is the leader for config and MCP watches, not a prompt socket (user-guide 26-config-reference.md).
  *  `grok -p --resume` starts another process (user-guide 14-headless-mode.md). ACP `session/prompt`

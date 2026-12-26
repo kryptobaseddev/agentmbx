@@ -8,6 +8,7 @@
 // contract lists project_leads (T393, T446).
 
 import { allowStatus } from "./status-sync.ts";
+import { SYNC_CLIS } from "./harness/registry.ts";
 
 export const CONTRACT_VERSION = 4;
 export const PROJECT_PATHS_SINCE = 2;
@@ -23,7 +24,8 @@ const FP_RE = /^[0-9a-f]{4}(-[0-9a-f]{4}){3}$/;
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const ADDR_RE = /^[a-z0-9][a-z0-9-]{1,39}@[a-z0-9][a-z0-9-]{1,39}$/;
 export const PROJECT_KEY_RE = /^(github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|git\.sr\.ht|dev\.azure\.com|ssh\.dev\.azure\.com|gitee\.com)(\/(?!\.{1,2}(?:\/|$))[!-.0-@[-~]{1,200})+$|^h:[0-9a-f]{32}$/;
-const CLIS = new Set(["claude", "codex", "kimi", "opencode", "hermes", "cli", "unknown"]);
+// T1080: from src/harness/registry.ts; it lacked grok and agy, so their agents synced as "unknown".
+const CLIS = SYNC_CLIS;
 const KINDS = ["message", "request", "reply", "status", "decision", "alert", "task"] as const;
 const STATES = ["queued", "handed-over", "delivered", "notified", "read", "acked", "forwarded", "returned"] as const;
 const LEVELS = new Set(["ask", "collaborate", "autonomous", "yolo"]);

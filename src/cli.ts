@@ -70,7 +70,7 @@ import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-contex
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.ts";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover, type CutoverAuth, type CutoverOp, type CutoverPlan, type CutoverResult } from "./project-inbox.ts";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
-import { STATUSLINE_CLIS } from "./harness/registry.ts";
+import { SHARED_PROCESS_CLIS, STATUSLINE_CLIS, STOP_HOOK_CLIS } from "./harness/registry.ts";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity, type CliIdentitySelection } from "./cli-identity.ts";
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.ts";
 import { runProbe, storeProbeIO } from "./probe.ts";
@@ -2305,7 +2305,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         publishIdentityControl(node.store, { ...descriptor, session_id: sid });
       }
       // This session's own activity keeps a shared-process conversation's identity from looking abandoned (R4).
-      try { node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: ["codex", "opencode", "agy"].includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) })); } catch { /* advisory */ }
+      try { node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: SHARED_PROCESS_CLIS.includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) })); } catch { /* advisory */ }
       if (ocEntry && sid && ["session-start", "prompt", "post-tool"].includes(event!) && node.store.get(ocEntry) === "created") {
         const noticed = `resume-noticed:opencode:${sid}:${agent}`;
         if (!node.store.get(noticed)) {
@@ -2445,7 +2445,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         // T391: OpenCode Stop arrives from the plugin's session.idle (the turn just ended); the block
         // reason is injected back into the session by the plugin's client. The stopseen marker prevents
         // repeating the same mail; the conversation loop detector reports repeated exchanges without blocking.
-        if (!["claude", "codex", "kimi", "grok", "opencode", "agy"].includes(cli)) return;
+        if (!STOP_HOOK_CLIS.includes(cli)) return;
         if (cli === "grok" && typeof input.reason === "string" && input.reason !== "end_turn") return;
         if (cli === "agy" && !agyStopEligible(input)) return;
         // T923: Claude's Stop is one shared decision, also answered by the daemon (MBXSTOP1) with no node start.
@@ -2570,7 +2570,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
     const linked = (() => { try { const l = JSON.parse(node.store.get(linkedKey(cli, sid)) ?? "null"); process.kill(l.mcp_pid, 0); return true; } catch { return false; } })();
     const link = multi && !linked ? bindInstruction(issueBindTicket(node.store, { cli, session_id: sid, cwd, parent_pid: process.ppid })) : null;
     // A dedicated provider process tells its mbx server which session it is, so a resumed session gets its identity back.
-    if (!multi && !["codex", "opencode", "agy"].includes(cli)) try { recordSessionHint(node.store, cli, process.ppid, inspectLeaseProcess(process.ppid).start, sid); } catch { /* advisory */ }
+    if (!multi && !SHARED_PROCESS_CLIS.includes(cli)) try { recordSessionHint(node.store, cli, process.ppid, inspectLeaseProcess(process.ppid).start, sid); } catch { /* advisory */ }
     // T573: a resumed process whose mbx server has not connected yet keeps its identity; say so instead of "lost" or "unbound".
     const resuming = grokUnboundPost ? null : hookResumingNote(node, cli, sid, process.ppid);
     if (resuming) {
