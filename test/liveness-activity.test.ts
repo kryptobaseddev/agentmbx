@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { identityAvailability, SHARED_IDLE_MS } from "../src/identity-availability.ts";
+import { identityAvailability, SHARED_IDLE_MS, trackGrokHolder } from "../src/identity-availability.ts";
 import type { IdentityLease } from "../src/identity-leases.ts";
 
 const THREAD = "44444444-4444-4444-8444-444444444444";
@@ -56,6 +56,32 @@ test("a live Grok session with a stale mbx call reads as active", () => {
     assert.equal(got.state, "live");
     assert.match(got.reason, /last activity 1 min ago \(grok session\)/);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("T1105: an unverified Grok profile cannot authorize a stale takeover", t => {
+  const now = Date.now(), row = lease("grok", "grok-t1105", now);
+  const opts = { lease: row, evidence: live, now, activity: { at: row.claimed_at, shared: true } };
+  const caller = { cli: row.cli, sessionId: row.session_id, providerPid: 12, holderProviderPid: 13 };
+  assert.equal(identityAvailability(opts).state, "unknown");
+  assert.equal(identityAvailability({ ...opts, caller }).claimable, false);
+  assert.equal(identityAvailability({ ...opts, caller: { ...caller, providerPid: 13 } }).coUse, true);
+  assert.equal(identityAvailability({ ...opts, caller: { ...caller, holderProviderAlive: false } }).takeover, "same-session");
+
+  const holder = { start: () => row.holder_start, providerPid: process.pid, session: () => row.session_id };
+  const old = trackGrokHolder(row.holder_pid, { ...holder, start: () => "other birth" });
+  t.after(old);
+  assert.equal(identityAvailability(opts).state, "unknown");
+  let current: string | null = null;
+  const dispose = trackGrokHolder(row.holder_pid, { ...holder, session: () => current });
+  t.after(dispose);
+  old();
+  assert.equal(identityAvailability(opts).state, "unknown");
+  current = row.session_id;
+  assert.equal(identityAvailability(opts).state, "live");
+  current = "another-session";
+  assert.equal(identityAvailability(opts).takeover, "idle-conversation");
+  dispose();
+  assert.equal(identityAvailability(opts).state, "unknown");
 });
 
 test("a dead harness still reads as stale", () => {
