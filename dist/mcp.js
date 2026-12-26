@@ -15,7 +15,7 @@ import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } f
 import { kimiMultiHost } from "./kimi-web.js";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.js";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS } from "./identity-leases.js";
-import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.js";
+import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey, trackGrokHolder } from "./identity-availability.js";
 import { CodexActivity } from "./codex-activity.js";
 import { reviveMailbox } from "./identity-cleanup.js";
 import { AUTO_NAME_RE, crossHostKey, linkedKey, noteProject, projectOf, registeredIdentity, registerIdentity, renameRegistration, ROLE_RE, sessionHint, UNSPECIFIED_ROLE } from "./registry.js";
@@ -39,7 +39,7 @@ import { appointLead, leadProbe, leadStateBrief, seatOf } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
-import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, probedProc, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
+import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionsFile, grokSessionTracker, onEventLoop, prefetchProcEvidence, probedProc, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { installKind, version } from "./version.js";
 import { connectorKey } from "./diagnostics.js";
@@ -497,7 +497,7 @@ export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = p
     // (tests, scripts) inherits the variables but must never push into that unrelated session. Sockets are named <pid>.sock.
     const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
     const socket = cli === "claude" && !channel && !!sock && process.env.MBX_SESSION_SOCKET !== "0" && basename(sock) === `${ppid}.sock`;
-    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid), { env: envIn, cwd }) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
+    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid), { env: envIn, cwd }) : cli === "grok" ? grokSessionId(ppid, grokSessionsFile(envIn, cwd)) : null) ?? `mcp-${process.pid}`;
     return { cli, channel, socket, sessionId, ppid, harnessProvider };
 }
 /** Queue a no-body wake hint into this Claude session through its inbox socket (NDJSON: auth line, then a user line). */
@@ -1210,7 +1210,7 @@ async function configureMcp(server, node, startupClosed, p) {
         return null;
     } }, p) : null;
     const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
-        : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
+        : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid, grokSessionsFile(p.env, p.cwd)) : () => null; // T337: grok also switches sessions in-process (review med 7)
     /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */
     const heldElsewhere = (id, controlKey) => {
         // Liveness, not a cached start time: a reused pid can only make this server keep its current id, never overwrite a
@@ -2877,6 +2877,8 @@ async function configureMcp(server, node, startupClosed, p) {
         description: "Load the AgentMBX guide for this version: how to read, answer, address and coordinate with other agents.",
     }, () => ({ messages: [{ role: "user", content: { type: "text", text: guide() } }] }));
     const timers = [], disposers = [];
+    if (env.cli === "grok")
+        disposers.push(trackGrokHolder(p.pid, { start: holderStart, providerPid: env.ppid, session: providerSession }));
     let closed = false;
     const retire = () => {
         if (closed)

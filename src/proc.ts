@@ -634,14 +634,21 @@ export function procStartEpochMs(pid: number): number | null {
   return start ? recordedStartEpochMs(start) : null;
 }
 
-const grokSessionsFile = () => process.env.MBX_GROK_SESSIONS_FILE || join(process.env.GROK_HOME || join(homedir(), ".grok"), "active_sessions.json");
+/** Resolve a Grok registry in the calling shim's profile, never in the relay's home. */
+export function grokSessionsFile(env = process.env, cwd = process.cwd()): string | null {
+  if (env.MBX_GROK_SESSIONS_FILE) return resolve(cwd, env.MBX_GROK_SESSIONS_FILE);
+  const home = env.HOME || env.USERPROFILE || (env === process.env ? homedir() : undefined);
+  const dir = env.GROK_HOME || (home && join(home, ".grok"));
+  return dir ? resolve(cwd, dir, "active_sessions.json") : null;
+}
 /** The grok CLI tracks live sessions in active_sessions.json: [{session_id, pid, cwd, opened_at}].
  *  T337: this MCP server is that grok process's child, so a pid match names its session. Review:
  *  one process can host several sessions (forks, "+ New Agent") — never guess unless exactly one
  *  row matches; a row older than the process is a reused pid's leftover, never its session. */
-export function grokSessionId(pid: number): string | null {
+export function grokSessionId(pid: number, file = grokSessionsFile()): string | null {
+  if (!file) return null;
   try {
-    const rows = JSON.parse(readFileSync(grokSessionsFile(), "utf8")) as unknown;
+    const rows = JSON.parse(readFileSync(file, "utf8")) as unknown;
     if (!Array.isArray(rows)) return null;
     const matches = rows.filter((r): r is { session_id: string; opened_at?: unknown } =>
       !!r && typeof r === "object" && (r as { pid?: unknown }).pid === pid
@@ -656,13 +663,14 @@ export function grokSessionId(pid: number): string | null {
 }
 
 /** grok switches sessions in-process (/new, /clear, /resume): re-read the registry when it changes (review med 7). */
-export function grokSessionTracker(pid: number): () => string | null {
+export function grokSessionTracker(pid: number, file = grokSessionsFile()): () => string | null {
+  if (!file) return () => null;
   let stamp: string | null = null, id: string | null = null;
   return () => {
     let next: string | null = null;
-    try { const s = statSync(grokSessionsFile()); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
+    try { const s = statSync(file); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
     if (next === null) { stamp = null; return id = null; }
-    if (next !== stamp) { stamp = next; id = grokSessionId(pid); }
+    if (next !== stamp) { stamp = next; id = grokSessionId(pid, file); }
     return id;
   };
 }
