@@ -39,7 +39,7 @@ import { appointLead, leadProbe, leadStateBrief, seatOf } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
-import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
+import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, probedProc, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { installKind, version } from "./version.js";
 import { connectorKey } from "./diagnostics.js";
@@ -1790,7 +1790,7 @@ async function configureMcp(server, node, startupClosed, p) {
             const sends = name === "mbx_send" || name === "mbx_reply";
             const turn = calls.then(() => {
                 const own = sends ? new Set(ownHolderPids()) : null;
-                return prefetchProcEvidence(own ? () => [...own, ...recentSessionPids()] : holderPids, own ? (pid) => !own.has(pid) || evidenceSettled(pid) : evidenceSettled, { argv: name === "mbx_identity" && a[0]?.action === "takeover" });
+                return prefetchProcEvidence(own ? () => [...own, ...recentSessionPids()] : holderPids, own ? (pid) => !own.has(pid) || evidenceSettled(pid) : evidenceSettled, { argv: name === "mbx_identity" && a[0]?.action === "takeover", probe: sends });
             }).then((since) => ({ r: onEventLoop(since, () => call(...a)) }))
                 .then((x) => x.r && typeof x.r === "object" && receiptResult in x.r
                 ? prefetchProcEvidence(holderPids, evidenceSettled).then((since) => ({ r: onEventLoop(since, () => withProcSnapshot(x.r[receiptResult])) }))
@@ -1905,7 +1905,8 @@ async function configureMcp(server, node, startupClosed, p) {
                 // These handlers ask inside the lease write. Fill the snapshot first when that ask still needs a
                 // table. This process and its parent answer from the birth time remembered on the first read, so a
                 // steady whoami or send does not spawn (T591 AC3). A call that does not ask stays at zero.
-                const needsProcTable = (agent) => recentSessionPids(agent).some((pid) => residentStartOf(pid) == null);
+                // T1071: a session the prefetch probed (proc.ts probedProc) answers from its probe, so it needs no table either.
+                const needsProcTable = (agent) => recentSessionPids(agent).some((pid) => residentStartOf(pid) == null && probedProc(pid) === undefined);
                 const readsProcInWrite = () => {
                     const args = a[0];
                     if (name === "mbx_whoami" && bound(state))

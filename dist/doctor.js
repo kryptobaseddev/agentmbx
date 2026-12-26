@@ -1098,8 +1098,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
     const out = opts.into ?? [];
     const add = (key, level, label, fix, fixArgv) => out.push({ ...(typeof key === "string" ? { id: key } : key), level, label, ...(fix ? { fix } : {}), ...(fix && fixArgv ? { fixArgv } : {}) });
     add("agentmbx-version", "info", `agentmbx ${VERSION} (node ${process.versions.node})`);
-    out.push(mcpOrphanCheck(mbxHome));
-    out.push(mcpRelayCheck(mbxHome));
+    const inventory = mbxProcessInventory(mbxHome);
+    out.push(mcpOrphanCheck(mbxHome, undefined, inventory));
+    out.push(mcpRelayCheck(mbxHome, undefined, inventory));
     try {
         const errors = recentMcpStartupErrors(mbxHome);
         add("mcp-startup-errors", errors.length ? "warn" : "info", `MCP startup errors in the last 24h (${errors.length} shown):${errors.length ? `\n${errors.join("\n")}` : " none"}`);
@@ -1142,12 +1143,10 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             out.push(await daemonReadiness(node));
         }
     }
-    {
-        const inv = mbxProcessInventory(mbxHome);
-        if (!inv.unavailable)
-            out.push(...oversizedMcpChecks(node, inv.processes));
-    }
-    for (const d of detect(ctx)) {
+    if (!inventory.unavailable)
+        out.push(...oversizedMcpChecks(node, inventory.processes));
+    const harnesses = detect(ctx);
+    for (const d of harnesses) {
         if (!d.found) {
             if (d.why !== "not found")
                 add({ id: "harness-detect", subject: d.cli }, "info", `${d.cli}: ${d.why}`);
@@ -1225,7 +1224,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         }
     }
     if (node) {
-        for (const d of detect(ctx).filter((d) => d.found))
+        for (const d of harnesses.filter(d => d.found))
             out.push(sessionReadiness(node, d.cli), ...(d.cli === "agy" ? agyMcpRestarts(node) : []));
         for (const c of kimiServerHooks(ctx.home))
             out.push(c);

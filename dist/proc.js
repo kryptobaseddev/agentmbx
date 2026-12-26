@@ -189,7 +189,71 @@ export function lockedTableUnknown() {
 }
 /** Birth time in the table's raw lstart format. This process and its parent answer from memory (residentStartOf), never a read:
  *  on the MCP loop (T997) the prefetch reads no table for them, so a table lookup there was empty once the cache aged out (T1000). */
-export const procStart = (pid) => (pid ? residentStartOf(pid) ?? procTable().get(pid)?.start ?? null : null);
+export const procStart = (pid) => {
+    if (!pid)
+        return null;
+    const probed = residentStartOf(pid) ? undefined : probedProc(pid);
+    return residentStartOf(pid) ?? (probed !== undefined ? (probed === "gone" ? null : probed.start) : procTable().get(pid)?.start ?? null);
+};
+/**
+ * T1071: per-pid kernel reads (proc-reader.ts) a prefetch took in place of a full `ps -A` table, in the table's own row format, so
+ * a pid they cover answers exactly as that table's row would (absent when gone). Kept only when the kernel decided every pid asked;
+ * any pid it left undecided (another user's process, a zombie) makes the prefetch read the full table instead. A covered pid
+ * answers under the same freshness rules as the table; any other pid still reads the table (on the loop, unknown).
+ */
+let probes = null;
+/** Probes cover at most this many pids; more read one full table. */
+const PROBE_MAX = 256;
+/** ps's lstart in the C locale (`%c`: `%a %b %e %H:%M:%S %Y`) for an epoch second, in this process's time zone, as ps prints it. */
+export function localLstart(sec) {
+    const d = new Date(sec * 1000), two = (n) => String(n).padStart(2, "0");
+    return `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${Object.keys(PS_MONTHS)[d.getMonth()]} ${String(d.getDate()).padStart(2, " ")} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())} ${d.getFullYear()}`;
+}
+/** A probed pid's row (or "gone") while it may answer where the cached table would; undefined: not probed, or no longer fresh. */
+export function probedProc(pid) {
+    // A full table read since answers; so does an MBXRPC1 request's own fresh view (T935), which never shares a read.
+    if (!probes || (cache && cache.at >= probes.at) || currentProcView())
+        return undefined;
+    const p = probes.map.get(pid);
+    if (p === undefined)
+        return undefined;
+    const snapshot = snapshots.getStore();
+    if (snapshot && (!snapshot.active || performance.now() - snapshot.at > 5000))
+        return undefined;
+    if (snapshot?.table?.size)
+        return undefined; // the scope already holds a full table: it answers, so the scope stays consistent
+    const age = Date.now() - probes.at;
+    if (underWriteLock())
+        return age < LOCKED_TABLE_MAX_MS ? p : undefined;
+    if (onProcLoop())
+        return probes.at >= loopSeams.sinceTable || age < 2_000 ? p : undefined;
+    return age < 2_000 ? p : undefined;
+}
+/** Read `pids` from the kernel and keep them as probes. False (nothing kept) when there is no reader, it failed, or any pid is undecided. */
+async function probeProcs(pids) {
+    if (!pids.length || pids.length > PROBE_MAX || procSeams.platform !== "darwin" || kernelReaderSeams.perl === null)
+        return false;
+    const at = Date.now(), read = await readKernelProcs(pids, KERNEL_READ_MAX_MS);
+    if (!read)
+        return false;
+    const map = new Map();
+    for (const pid of pids) {
+        const k = read.get(pid), ms = k && k !== "gone" ? recordedStartEpochMs(k.start) : null;
+        if (k === "gone")
+            map.set(pid, "gone");
+        else if (k && ms !== null)
+            map.set(pid, { ppid: k.ppid, start: localLstart(ms / 1000) });
+        else
+            return false;
+    }
+    probes = { at, map };
+    for (const pid of [process.pid, process.ppid]) {
+        const p = map.get(pid);
+        if (p && p !== "gone" && !residentStart.has(pid))
+            residentStart.set(pid, p.start);
+    }
+    return true;
+}
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export function residentStartOf(pid) {
     if (pid !== process.pid && pid !== process.ppid)
@@ -203,6 +267,9 @@ export function sameProcess(pid, start) {
     const known = start ? residentStartOf(pid) : null;
     if (known)
         return known === start;
+    const probed = probedProc(pid); // T1071: a pid this call's prefetch probed answers as its table row would
+    if (probed !== undefined)
+        return probed !== "gone" && (!start || probed.start === start);
     // T935: inside an MBXRPC1 request, the request's fresh read of this pid answers (its birth is in lease format: compare moments).
     const view = currentProcView();
     if (view) {
@@ -235,7 +302,7 @@ export function provenProcess(pid, start) {
     const known = residentStartOf(pid);
     if (known)
         return known === start;
-    return (currentProcView() !== null || procTable().size > 0) && sameProcess(pid, start);
+    return (currentProcView() !== null || probedProc(pid) !== undefined || procTable().size > 0) && sameProcess(pid, start);
 }
 /** This process's ancestors, nearest first (the shell, the agent CLI, its parents …). */
 export function ancestors(pid = process.pid, max = 16) {
@@ -316,10 +383,15 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
     const fresh = loopSeams.fresh, wall = Date.now(), since = { wall, mono: performance.now(), table: wall };
     if (procSeams.platform === "linux")
         return since;
-    const live = validPids([process.pid, process.ppid, ...pids()]).filter((pid) => !probeGone(pid));
+    const asked = validPids([process.pid, process.ppid, ...pids()]), live = asked.filter((pid) => !probeGone(pid));
     const reads = [];
     const needsTable = opts.argv || live.some((pid) => residentStartOf(pid) === null);
-    if (fresh || (needsTable && (!cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS))) {
+    const stale = !cache || Date.now() - cache.at >= 2_000 - LOOP_REFRESH_MARGIN_MS;
+    // T1071: `probe` (a send's pre-commit prefetch, whose handler judges only the pids asked) replaces a stale table with kernel
+    // reads of just those pids (gone ones too, so their lookups answer), when the kernel decides every one; else the full table,
+    // as before. Other calls (receipts walk holders' ancestors, a takeover reads argv0) always read the full table.
+    if (opts.probe && !fresh && !opts.argv && needsTable && stale && await probeProcs(asked.filter((pid) => residentStartOf(pid) === null))) { /* probes answer */ }
+    else if (fresh || (needsTable && stale)) {
         reads.push(tableRead ??= (async () => {
             processEvidenceSpawns.count += 1;
             const out = await procSeams.psAsync(PROC_TABLE_ARGS, { env: { ...process.env, LC_ALL: "C" }, timeout: LOOP_READ_TIMEOUT_MS }).catch(() => null);
@@ -586,8 +658,8 @@ export const withProcView = (view, fn) => views.run(view, fn);
 export const cachedProcTable = (maxAgeMs) => cache && cache.table.size && Date.now() - cache.at < maxAgeMs ? cache.table : null;
 /** T957: drop the cached tables (not this process's remembered birth), so the next lookup reads a process born since: the daemon's
  *  relay proves a new shim without a full table and then calls this, as its full read used to refresh the cache. */
-export const expireProcTables = () => { cache = null; psEvidence = null; };
-export const _resetProcCache = () => { cache = null; psEvidence = null; residentStart.clear(); };
+export const expireProcTables = () => { cache = null; psEvidence = null; probes = null; };
+export const _resetProcCache = () => { cache = null; psEvidence = null; probes = null; residentStart.clear(); };
 /**
  * The session id Claude Code currently records for its process `pid` (<config dir>/sessions/<pid>.json). /clear, /resume
  * and compaction rewrite it while the same process (and its mbx MCP server) lives on, so it is read fresh each time.
