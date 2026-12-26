@@ -231,8 +231,8 @@ test("T1101: an unreadable process table never proves the lead's harness session
   w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
   w.claim("first-lead", LEAD_PID);
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
-  const ps = procSeams.ps;
-  t.after(() => { procSeams.ps = ps; _resetProcCache(); child.kill("SIGKILL"); });
+  const seams = { ...procSeams };
+  t.after(() => { Object.assign(procSeams, seams); _resetProcCache(); child.kill("SIGKILL"); });
   _resetProcCache();
   w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,updated_at) VALUES (?,?,?,?,?,?)")
     .run("first-lead", "claude", "s-first-lead", child.pid!, procStart(child.pid!), new Date().toISOString());
@@ -240,6 +240,7 @@ test("T1101: an unreadable process table never proves the lead's harness session
   const claim = () => appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 1, claiming: true, inspect: w.inspect });
   assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
   _resetProcCache();
+  procSeams.platform = "darwin"; // Linux reads /proc, never ps
   procSeams.ps = () => { throw new Error("ETIMEDOUT"); };
   assert.equal(w.state(w.T0 + 5 * S).liveness?.session_running, undefined);
   assert.equal(provenDead(w.state(w.T0 + 700 * S).liveness), false, "nor after 600 s");
