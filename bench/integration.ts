@@ -3,6 +3,7 @@
 // It never touches ~/.local/share/agentmbx or the live daemon: every child gets a built-from-scratch environment.
 //
 //   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,hook,e2e,cold,rss] [--json <file>] [--seed 10000] [--stages]
+//     [--others 5] [--idle 2100]
 //
 // --seed <n> (T958) pre-fills each store with n 1 KiB messages (direct mail both ways and a 4-recipient group) before the daemon
 // starts, so the rows show a lived-in store, as CLEO's replay of 10k messages does. MBXRPC1 send rows then send 1 KiB bodies.
@@ -33,6 +34,10 @@ const SEED = Math.max(0, Number(arg("seed") ?? 0));
 const GROUP = ["bench-sink", "bench-g1", "bench-g2", "bench-g3"];
 const KIB = "x".repeat(1024);
 const STAGES = process.argv.includes("--stages");
+/** --others (T1071): this many other live agent sessions (idle fixture processes bound in the store), as on a working host. */
+const OTHERS = Math.max(0, Number(arg("others") ?? 0));
+/** --idle (T1071): each e2e trial first waits this many ms more, so the sender is idle past the process table's 2 s window. */
+const IDLE = Math.max(0, Number(arg("idle") ?? 0));
 /** --stages: each MBXRPC1 send and inbox row's timed samples, stage by stage (ms). */
 const stageSamples = new Map<string, Map<string, number[]>>();
 function addStages(row: string, i: number, stages: Record<string, number> | undefined) {
@@ -75,7 +80,7 @@ const freePort = () => new Promise<number>((res) => { const s = createServer(); 
 
 /** Create the store with the build's own code (so its schema version matches), the agents, a test owner key and a signed
  *  autonomous policy for the wake targets (as test/helpers/wake-lease.ts does). */
-async function seed(b: Build, w: World, port: number) {
+async function seed(b: Build, w: World, port: number, others: number[] = []) {
   const script = join(w.root, "seed.mjs"), u = (f: string) => JSON.stringify(pathToFileURL(join(b.lib, f)).href);
   writeFileSync(script, `const { MbxNode } = await import(${u("node.js")});
 const { createOwnerKey, unlockOwnerKey } = await import(${u("owner.js")});
@@ -93,6 +98,8 @@ for (let i = 0; i < ${SEED}; i++) {
   const k = i % 4, from = k === 1 || k === 2 ? "bench-sink" : "bench-a", to = k === 3 ? group : k === 0 ? ["bench-sink"] : ["bench-a"];
   n.send({ from, to, subject: "seed " + i, body, kind: "message", needs_reply: false, refs: [] });
 }
+// --others: each fixture process is another agent's live session.
+${JSON.stringify(others)}.forEach((pid, i) => { n.registerAgent("bench-o" + i); n.bindSession({ agent: "bench-o" + i, cli: "claude", session_id: "other-" + i, pid, cwd: process.cwd() }); });
 n.close();`);
   await run(process.execPath, [script], w.env, w.proj);
 }
@@ -248,8 +255,13 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
   const children: ChildProcess[] = [], clients: Client[] = [];
   const inbox = fakeInbox(w.root); await inbox.listening;
   let daemon: ChildProcess | undefined;
+  // --others: harmless idle processes, killed by their own handles at the end; each exit is observed from its spawn.
+  const others = Array.from({ length: OTHERS }, () => {
+    const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], { stdio: "ignore" });
+    return { c, exited: new Promise((r) => c.once("exit", r)) };
+  });
   try {
-    await seed(b, w, await freePort());
+    await seed(b, w, await freePort(), others.map((o) => o.c.pid!));
     daemon = await startDaemon(b, w); children.push(daemon);
     if (ONLY.has("rss")) { await sleep(3000); out.set("RSS daemon idle at start (MB)", { mb: await rssMb(daemon.pid!) }); }
     const { launcherScript } = await import(pathToFileURL(join(b.lib, "launcher.js")).href) as { launcherScript: (t: { node: string; entry: string }) => string };
@@ -368,7 +380,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
         for (let i = 0; i < N + 1; i++) {
           // The push is a poll; trials started right after the previous wake would all land at the same phase of its period.
           // Stagger the start over 2 s so the trials sample the phase evenly, as mail arriving at random would.
-          await sleep(Math.round((i * 2000) / (N + 1)));
+          await sleep(IDLE + Math.round((i * 2000) / (N + 1)));
           db.exec("DELETE FROM wakes");
           const start = inbox.posts.length, t0 = now(); // the push can land before mbx_send returns
           await tool(a.client, "mbx_send", { to: [target], subject: `wake ${i}`, body: "b", kind: "request" });
@@ -413,6 +425,8 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
   } finally {
     for (const c of clients) await c.close().catch(() => {});
     for (const c of children) c.kill("SIGTERM");
+    for (const o of others) o.c.kill("SIGTERM");
+    await Promise.race([Promise.all(others.map((o) => o.exited)), sleep(3000)]);
     if (daemon) await new Promise((r) => { if (daemon!.exitCode !== null) r(null); else { daemon!.once("exit", r); setTimeout(r, 3000); } });
     inbox.server.close();
     rmSync(w.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -438,7 +452,7 @@ async function main() {
   const baseRes = baseline ? await measure(baseline, existsSync(join(baseline.lib, "daemon-rpc.js"))) : new Map<string, Result>();
   const rows = [...new Set([...curRes.keys(), ...baseRes.keys()])];
   const lines = [
-    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z${SEED ? ` on a store seeded with ${SEED} 1 KiB messages` : ""} on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
+    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z${SEED ? ` on a store seeded with ${SEED} 1 KiB messages` : ""}${OTHERS ? ` with ${OTHERS} other live sessions` : ""}${IDLE ? `, ${IDLE} ms idle before each e2e trial` : ""} on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
     "",
     `| Flow | Baseline ${baseline?.version ?? "(none)"} p50 / p95 | Current ${current.version} p50 / p95 | Current p99 / max | Speedup (p50) |`,
     "|---|---|---|---|---|",
