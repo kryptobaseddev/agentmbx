@@ -3,7 +3,7 @@
 import { execFile, execFileSync, type StdioOptions } from "node:child_process";
 import { existsSync, fstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.ts";
 import { noteLockedMiss, noteProcRead, underWriteLock } from "./write-lock.ts";
@@ -565,9 +565,9 @@ export const _resetProcCache = () => { cache = null; psEvidence = null; probes =
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export function claudeSessionId(pid: number, start?: string | null): string | null {
+export function claudeSessionId(pid: number, start?: string | null, profile?: ClaudeProfile): string | null {
   try {
-    const file = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8")), id = file?.sessionId;
+    const file = JSON.parse(readFileSync(claudeSessionFile(pid, profile), "utf8")), id = file?.sessionId;
     if (typeof id !== "string" || !id.trim()) return null;
     // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
     // this one: a file an earlier process with this pid left behind names another conversation, and an unknown birth proves nothing.
@@ -583,7 +583,13 @@ export function claudeSessionId(pid: number, start?: string | null): string | nu
     return id;
   } catch { return null; }
 }
-const claudeSessionFile = (pid: number) => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions", `${pid}.json`);
+// T1078: a relay serves shims with different profiles. Resolve relative paths from the shim's working directory.
+type ClaudeProfile = { env: NodeJS.ProcessEnv; cwd: string };
+const claudeSessionFile = (pid: number, profile?: ClaudeProfile) => {
+  const env = profile?.env ?? process.env;
+  const dir = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+  return join(profile ? resolve(profile.cwd, dir) : dir, "sessions", `${pid}.json`);
+};
 
 const PS_LSTART_RE = /^[A-Z][a-z]{2} ([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 const PS_MONTHS: Record<string, number> = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
@@ -656,16 +662,16 @@ export function grokSessionTracker(pid: number): () => string | null {
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export function claudeSessionTracker(pid: number, birth?: () => string | null): () => string | null {
+export function claudeSessionTracker(pid: number, birth?: () => string | null, profile?: ClaudeProfile): () => string | null {
   let stamp: string | null = null, id: string | null = null;
   return () => {
     let next: string | null = null;
-    try { const s = statSync(claudeSessionFile(pid)); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
+    try { const s = statSync(claudeSessionFile(pid, profile)); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
     if (next === null) { stamp = null; return id = null; }
     if (next !== stamp) {
       // T1075: an unknown birth leaves the file unread for now (re-read on the next call), never trusted.
       const start = birth ? birth() : undefined;
-      id = claudeSessionId(pid, start);
+      id = claudeSessionId(pid, start, profile);
       stamp = start === null ? null : next;
     }
     return id;

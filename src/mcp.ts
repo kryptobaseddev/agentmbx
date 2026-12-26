@@ -429,7 +429,7 @@ export function hasMbxChannel(args: string): boolean {
   return false;
 }
 
-export function detectHost(ppid = process.ppid, envIn: NodeJS.ProcessEnv = process.env, selfPid = process.pid) {
+export function detectHost(ppid = process.ppid, envIn: NodeJS.ProcessEnv = process.env, selfPid = process.pid, cwd = process.cwd()) {
   const process = { env: envIn, pid: selfPid }; // T836: the session's own, which under the relay are not this process's
   if (process.env[REEXEC_ENV] && process.env.MBX_MCP_PROVIDER_PID) {
     const pid = Number(process.env.MBX_MCP_PROVIDER_PID), evidence = Number.isSafeInteger(pid) && pid > 0 ? inspectLeaseProcess(pid) : null;
@@ -450,7 +450,7 @@ export function detectHost(ppid = process.ppid, envIn: NodeJS.ProcessEnv = proce
   // (tests, scripts) inherits the variables but must never push into that unrelated session. Sockets are named <pid>.sock.
   const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
   const socket = cli === "claude" && !channel && !!sock && process.env.MBX_SESSION_SOCKET !== "0" && basename(sock) === `${ppid}.sock`;
-  const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid)) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
+  const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid), { env: envIn, cwd }) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
   return { cli, channel, socket, sessionId, ppid, harnessProvider };
 }
 
@@ -603,7 +603,7 @@ export async function runMcp(existing?: MbxNode, p: McpProc = selfProc()) {
     if (logged) return;
     logged = true;
     let cli = p.env.MBX_CLI || "unknown";
-    try { cli = detectHost(p.ppid, p.env, p.pid).cli; } catch { /* Provider detection may itself be the startup failure. */ }
+    try { cli = detectHost(p.ppid, p.env, p.pid, p.cwd).cli; } catch { /* Provider detection may itself be the startup failure. */ }
     recordMcpStartupError(home, cli, error);
   };
   const outputError = (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") reportError(error); };
@@ -717,7 +717,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const lc = p.relay ? undefined : lifecycle;
   // the project this session works in (not the home folder), stamped on what it sends and recorded per identity
   let project = projectOf(p.cwd); // a hosted conversation moves it to its own folder when it links (bind ticket)
-  const env = detectHost(p.ppid, p.env, p.pid);
+  const env = detectHost(p.ppid, p.env, p.pid, p.cwd);
   if (env.ppid > 1) lc?.watchClient({ pid: env.ppid, start: p.env.MBX_MCP_PROVIDER_START || inspectLeaseProcess(env.ppid).start });
   const detached = detachedReloadState(p.env);
   // Chosen identities only (T204): the launch config (MBX_AGENT) or the identity this provider session held before. A
@@ -1048,7 +1048,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // follows that file rather than the id it started with. Only this process's own binding moves, and only to that id.
   // T1045: with no readable file, the id this Claude process's own hooks reported (its session hint, birth-verified) is
   // the current one: `--resume <id>` continues under a new id, and the hooks see that id while this server held the old one.
-  const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid, () => { try { return leases.processEvidence(env.ppid).start; } catch { return null; } }) : null;
+  const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid, () => { try { return leases.processEvidence(env.ppid).start; } catch { return null; } }, p) : null;
   const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
     : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
   /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */

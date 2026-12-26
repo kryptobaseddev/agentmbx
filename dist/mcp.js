@@ -474,7 +474,7 @@ export function hasMbxChannel(args) {
     }
     return false;
 }
-export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = process.pid) {
+export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = process.pid, cwd = process.cwd()) {
     const process = { env: envIn, pid: selfPid }; // T836: the session's own, which under the relay are not this process's
     if (process.env[REEXEC_ENV] && process.env.MBX_MCP_PROVIDER_PID) {
         const pid = Number(process.env.MBX_MCP_PROVIDER_PID), evidence = Number.isSafeInteger(pid) && pid > 0 ? inspectLeaseProcess(pid) : null;
@@ -497,7 +497,7 @@ export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = p
     // (tests, scripts) inherits the variables but must never push into that unrelated session. Sockets are named <pid>.sock.
     const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
     const socket = cli === "claude" && !channel && !!sock && process.env.MBX_SESSION_SOCKET !== "0" && basename(sock) === `${ppid}.sock`;
-    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid)) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
+    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid), { env: envIn, cwd }) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
     return { cli, channel, socket, sessionId, ppid, harnessProvider };
 }
 /** Queue a no-body wake hint into this Claude session through its inbox socket (NDJSON: auth line, then a user line). */
@@ -659,7 +659,7 @@ export async function runMcp(existing, p = selfProc()) {
         logged = true;
         let cli = p.env.MBX_CLI || "unknown";
         try {
-            cli = detectHost(p.ppid, p.env, p.pid).cli;
+            cli = detectHost(p.ppid, p.env, p.pid, p.cwd).cli;
         }
         catch { /* Provider detection may itself be the startup failure. */ }
         recordMcpStartupError(home, cli, error);
@@ -824,7 +824,7 @@ async function configureMcp(server, node, startupClosed, p) {
     const lc = p.relay ? undefined : lifecycle;
     // the project this session works in (not the home folder), stamped on what it sends and recorded per identity
     let project = projectOf(p.cwd); // a hosted conversation moves it to its own folder when it links (bind ticket)
-    const env = detectHost(p.ppid, p.env, p.pid);
+    const env = detectHost(p.ppid, p.env, p.pid, p.cwd);
     if (env.ppid > 1)
         lc?.watchClient({ pid: env.ppid, start: p.env.MBX_MCP_PROVIDER_START || inspectLeaseProcess(env.ppid).start });
     const detached = detachedReloadState(p.env);
@@ -1208,7 +1208,7 @@ async function configureMcp(server, node, startupClosed, p) {
     }
     catch {
         return null;
-    } }) : null;
+    } }, p) : null;
     const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
         : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
     /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */
