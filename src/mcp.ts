@@ -356,8 +356,8 @@ const codeEntry = (): string => {
  * provisional base identity (`mcp-<pid>`) plus a state per provider session id, all sharing one process; any
  * of them can legitimately end up holding a name another one is now claiming (a stale binding window lets the
  * base adopt a session's remembered name at startup; concurrent first calls race on one session id).
- * "transfer" releases our base's claim so the real session takes over; "adopt" reuses a racing same-session
- * state's claim. Anything in another process (or another session in this one) stays a genuine conflict.
+ * "transfer" releases our base's claim so the real session takes over; "adopt" keeps the same-session lease: co-used
+ * while the state that claimed it lives, else re-keyed (T1108). Anything in another process (or another session in this one) stays a genuine conflict.
  */
 /** What a sibling MCP server of a live provider session is told about the identity it co-uses (T439). */
 export const CO_USE_NOTE = "co-using this session's identity: the live MCP server of this same provider session holds its lease; this server acts as that identity "
@@ -938,7 +938,15 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     catch (e) {
       const prior = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent) as IdentityLease | undefined;
       const action = leaseCollisionAction(e, prior, { pid: p.pid, start: holderStart(), baseSessionId: env.sessionId, stateSessionId: state.sessionId });
-      if (action === "adopt" && prior) return finish(prior.token);
+      if (action === "adopt" && prior) {
+        // T1108: this process holds the lease for this same session under another key. A live state's key stays: this state co-uses
+        // its lease. With no such state (a restart lost the key) the lease takes this state's key. A binding or control endpoint
+        // under a key the lease does not name refuses every wake.
+        if ([base, ...states.values()].some(s => s !== state && bound(s) && !s.coUse && s.leaseToken === prior.token))
+          throw Object.assign(new Error(`identity ${agent} is co-used: held by this process (pid ${p.pid}) for another context of this same session`), { code: "IDENTITY_CO_USE", coUse: { agent, token: prior.token } });
+        if (!leases.adopt(agent, prior.token, evidence)) throw e;
+        return finish(prior.token);
+      }
       if (action === "transfer" && prior) {
         leases.release(agent, prior.token);
         return finish(leases.claim(agent, evidence).token);
@@ -1378,8 +1386,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (env.cli === "codex" && !codexHomes.has(sid)) { codexHomes.add(sid); try { recordCodexHome(node.store, sid); } catch { /* retried on the next process */ } }
     const root = source.root ? meta?.[source.root] : undefined;
     const rootSid = typeof root === "string" && valid.test(root) ? root : undefined;
-    // A hook-resumed base already represents this exact conversation; a second State would use a different key.
-    if (sid === base.sessionId) {
+    // A hook-resumed base already represents this exact conversation; a second State would use a different key. A conversation
+    // that already has its own State keeps it (T1108): the base then only co-uses that State's lease.
+    if (sid === base.sessionId && !states.has(sid)) {
       if (rootSid && !base.rootSessionId) base.rootSessionId = rootSid;
       return base;
     }

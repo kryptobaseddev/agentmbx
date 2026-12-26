@@ -79,8 +79,8 @@ export declare const codeFingerprint: (entry?: string, stat?: (p: string) => {
  * provisional base identity (`mcp-<pid>`) plus a state per provider session id, all sharing one process; any
  * of them can legitimately end up holding a name another one is now claiming (a stale binding window lets the
  * base adopt a session's remembered name at startup; concurrent first calls race on one session id).
- * "transfer" releases our base's claim so the real session takes over; "adopt" reuses a racing same-session
- * state's claim. Anything in another process (or another session in this one) stays a genuine conflict.
+ * "transfer" releases our base's claim so the real session takes over; "adopt" keeps the same-session lease: co-used
+ * while the state that claimed it lives, else re-keyed (T1108). Anything in another process (or another session in this one) stays a genuine conflict.
  */
 /** What a sibling MCP server of a live provider session is told about the identity it co-uses (T439). */
 export declare const CO_USE_NOTE: string;

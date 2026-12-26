@@ -3,6 +3,7 @@
 ## Unreleased
 
 ## 0.5.118
+- Codex sessions can be woken again: when a connector's own state and its conversation both resumed one mailbox, the second replaced the session's key without updating the lease, and every wake was then refused as "could not be verified". Both now use one key, and a daemon restart repairs sessions already in that state (T1108).
 - **A Grok session with its own home folder binds its real session id (T1105).** The daemon's MCP relay read Grok's session list from the daemon's home, not the connecting session's `GROK_HOME`, so such a session held a provisional id and missed session switches. When a process cannot see the holder's Grok profile, a takeover based only on silence is refused.
 - **A slow process read no longer repeats itself (T1106).** The daemon counted a reading's 250 ms life from when the read started, so on a slow or busy host one that took longer was stale on arrival and every process in the caller's ancestry was read again. The life now starts when the reading arrives; a re-check still refuses any read that began before it.
 - **A failed process read cannot make a running lead look gone (T1104).** If the process table failed to read and the next read succeeded within one check, the lead's session could count as ended.
