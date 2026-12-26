@@ -29,8 +29,8 @@ for (const state of ["bound", "unbound", "cloud-down", "peers-down"]) test(`T408
   if (state === "unbound") {
     assert.equal(fixture.identity.state, "unbound");
     assert.equal(fixture.identity.name, null);
-    assert.equal(compact, "unbound");
-    assert.deepEqual(sections, ["mbx unbound"]);
+    assert.equal(compact, "mbx unbound: no persona");
+    assert.deepEqual(sections, ["mbx unbound: no persona"]);
   } else {
     assert.equal(fixture.identity.state, "bound");
     // Existing v1 statusline compatibility: project/health fields don't alter own-mail counts.

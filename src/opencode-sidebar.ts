@@ -9,6 +9,7 @@
 // package under ~/.config/opencode/plugins/agentmbx-sidebar/ and registers it in tui.json;
 // full-sidebar polish is T410.
 import { version } from "./version.ts";
+import { STATUS_RENDER_TS } from "./status-render-source.ts";
 
 /** Line 1 of every file we manage in the sidebar package. The ` (agentmbx <ver>)` suffix on the
  *  entrypoint sources and package.json's "version" are the MANAGED VERSION HEADER (T486): a file
@@ -124,6 +125,7 @@ export function opencodeSidebarSource(ver: string): string {
 // endpoint and renders; it never derives status itself. Local edits make this file foreign:
 // setup stops managing it and doctor reports it. Uninstall with: agentmbx setup --uninstall --only opencode
 import { STATUS_V2_SCHEMA, type StatusV2, type StatusV2WithInbox } from "./status-schema.ts";
+` + STATUS_RENDER_TS + String.raw`
 
 /** Pure render: one v2 snapshot -> one display line. Free of any UI import so tests exercise
  *  exactly what the TUI shows. Field-for-field with src/status-schema.ts; unknown shapes degrade
@@ -135,13 +137,12 @@ const bound = (s: Snapshot | null): boolean => s?.identity?.state === "bound" &&
 export const formatStatusV2 = (value: unknown): string => {
   const s = snapshot(value);
   if (!s) return "mbx disconnected — check agentmbx doctor";
-  const id = s.identity ?? {};
-  // T723: a binding whose mailbox another conversation now holds is not this session's; never show it as held.
-  if (!bound(s) && id.lost_to) return "mbx lost " + clean(id.lost_to.name) + " — held by " + clean(id.lost_to.cli) + " " + clean(id.lost_to.session, 16);
-  if (!bound(s)) return id.state === "ambiguous" ? "mbx ambiguous — check mbx_whoami" : "mbx unbound — claim or register a persona";
-  const tag = clean(id.name) + (id.role ? "(" + clean(id.role) + ")" : "");
+  // T1051: the persona text is the shared renderer's (identityText above), so it reads the same on the Claude band and
+  // the statusline. T723: a binding whose mailbox another conversation now holds says who holds it, never "held".
+  const state = s.identity?.state;
+  if (!bound(s)) return "mbx " + identityText(s) + (state === "unbound" && !s.identity.lost_to ? " — claim or register a persona" : state === "ambiguous" ? " — check mbx_whoami" : "");
   const inbox = s.inbox ?? {};
-  const seg = ["mbx " + tag];
+  const seg = ["mbx " + identityText(s)];
   // T650: the headline is new mail; read-but-unacked is its own segment. A daemon from before T650 sends only unread.
   const fresh = inbox.new ?? inbox.unread;
   if (fresh) seg.push(fresh + "↑");

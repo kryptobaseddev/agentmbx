@@ -1,5 +1,6 @@
 import { type ProcessEvidence } from "./identity-leases.ts";
 import { type StatusLostTo } from "./status-identity.ts";
+import { hudLine } from "./status-render.ts";
 import type { StatusV2WithInbox } from "./status-inbox.ts";
 import type { MbxNode } from "./node.ts";
 export declare const HUD_SCHEMA: "mbx.status/v1";
@@ -52,8 +53,9 @@ export declare function hudStatus(node: MbxNode, o: {
 /** New (unread, not yet read) mail; a snapshot from before T650 only has the unacked total. */
 export declare const newCount: (snap: Pick<HudStatus, "unread" | "new">) => number;
 /** The pre-rendered statusline segment: the daemon writes it next to each snapshot so the adapter
- *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget). */
-export declare function hudLine(snap: HudStatus): string;
+ *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget).
+ *  T1051: rendered by the shared status renderer, so it names the persona as the mod and the sidebar do. */
+export { hudLine };
 /**
  * Write snapshots for every bound session and (only when the resolver proves one holder) holder
  * pid+start; drop files whose binding vanished; touch .alive. Per-row failures never abort the
