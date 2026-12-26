@@ -95,7 +95,7 @@ test("T1062: role: and task: audiences judge a separate session process from the
     import { loopSeams, procSeams } from ${JSON.stringify(new URL("../src/proc.ts", import.meta.url).href)};
     import { appendFileSync } from "node:fs";
     import { isMainThread } from "node:worker_threads";
-    procSeams.platform = "darwin";
+    // The host's own platform: forcing the BSD path on Linux would compare a ps birth with the session's linux: birth.
     loopSeams.guard = true;
     const { ps } = procSeams;
     procSeams.ps = (args, o) => { if (isMainThread && loopSeams.depth > 0) appendFileSync(${JSON.stringify(violations)}, "ps " + args.join(" ") + "\\n"); return ps(args, o); };
