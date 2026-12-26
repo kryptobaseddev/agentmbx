@@ -24,6 +24,7 @@ import { ownerStep } from "../src/setup.ts";
 import { leadGrantFor, makeLeadGrants } from "../src/lead-grants.ts";
 import { activeLead, makeLead } from "../src/lead-record.ts";
 import { noteProject } from "../src/registry.ts";
+import { setSessionPresence } from "../src/presence.ts";
 import { GLOBAL_SCOPE, leadModeSummary, makeLeadMode } from "../src/lead-seat.ts";
 
 const tmp = (p = "mbx-owner-") => mkdtempSync(join(tmpdir(), p));
@@ -327,6 +328,16 @@ test("owner send (CLI) signs through the helper; local and paired receivers veri
   const e = JSON.parse(rows[0].envelope) as Envelope;
   assert.equal(checkAuthority(e, a.ownerPub, new Set()).ok, true);
   assert.equal(checkAuthority({ ...e, subject: "tampered" }, a.ownerPub, new Set()).ok, false);
+
+  const dir = realpathSync(tmp());
+  a.bindSession({ agent: "helper", cli: "grok", session_id: "helper", pid: process.pid, cwd: dir });
+  setSessionPresence(a, { cli: "grok", sessionId: "helper", task: "T33" });
+  noteProject(a.store, "helper", dir, true);
+  const task = await cli(env, ["owner", "send", "--to", "task:T33", "--project", dir, "--subject", "T33", "-m", "progress"]);
+  assert.equal(task.code, 0, task.err);
+  const message = a.inbox("helper").find(m => m.subject === "T33")!;
+  assert.equal(JSON.parse(message.authority!).ok, true);
+  assert.equal((JSON.parse(fake.calls().filter(c => c.args[0] === "sign").at(-1)!.payload!) as Envelope).meta.project, dir);
 });
 
 test("owner grant and revoke (CLI) sign through the helper; the grant verifies like a file-key grant", async () => {

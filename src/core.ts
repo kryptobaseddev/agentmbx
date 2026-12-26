@@ -93,6 +93,8 @@ const usage = (msg: string): never => { throw Object.assign(new Error(msg), { co
 export interface Selection { as?: string; cli?: string; session?: string }
 
 export interface SendInput extends Selection {
+  /** Absolute project folder or CLEO project id for task: recipients. */
+  project?: string;
   to: string | string[];
   subject?: string;
   body?: string;
@@ -160,7 +162,7 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
     // T649: a long subject is truncated (with a warning), not refused
     const fit = fitSubject(input.subject ?? (reply ? (reply.subject.startsWith("Re: ") ? reply.subject : `Re: ${reply.subject}`) : usage("--subject is required")));
     if (fit.truncated && [...(input.subject ?? "")].length > MAX_SUBJECT_INPUT) usage(`--subject is over ${MAX_SUBJECT_INPUT} characters`);
-    const sent = node.send({ from, to: toList, subject: fit.subject,
+    const sent = node.send({ from, to: toList, project: input.project, subject: fit.subject,
       body, kind, reply_to: reply?.id ?? null, thread: reply?.thread,
       needs_reply: !!input.needsReply, urgent: !!input.urgent, ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}), refs: input.refs ?? [], unverifiedSender: unverified,
       ...(declared || taint ? { origin: "external" as const } : originArg === "agent" ? { origin: originArg } : {}),

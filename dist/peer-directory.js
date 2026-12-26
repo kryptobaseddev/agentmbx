@@ -1,8 +1,8 @@
 const key = (host) => `peer-directory:${host}`;
 /** A roster older than this is reported with its age and no longer treated as proof that a name is missing. */
 export const ROSTER_FRESH_MS = 3_600_000;
-export function noteDirectory(node, host, names, signed, now = Date.now()) {
-    node.store.set(key(host), JSON.stringify({ at: new Date(now).toISOString(), signed, names: [...new Set(names)].sort() }));
+export function noteDirectory(node, host, names, signed, now = Date.now(), taskScopeKey) {
+    node.store.set(key(host), JSON.stringify({ at: new Date(now).toISOString(), signed, names: [...new Set(names)].sort(), taskScopeKey }));
 }
 export function peerDirectory(node, host) {
     try {

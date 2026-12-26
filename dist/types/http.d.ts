@@ -150,6 +150,7 @@ interface DirectoryAgent {
     state: DirectoryState;
     harness: string | null;
     project_keys: string[];
+    task_scope: 1;
 }
 /** The directory body a peer verifies: `canonical` of this object, not of the object that also carries `sig`. */
 export declare function signedDirectory(node: MbxNode): {

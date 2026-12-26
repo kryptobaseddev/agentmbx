@@ -567,7 +567,7 @@
   "cli:owner send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1918-1928 node.sendAsOwner: one OWNER-signed message.",
+   "reason": "cli.ts:2023-2031 signs one owner message with its task project selected before approval.",
    "tests": [
     "owner.test.ts"
    ]
@@ -826,8 +826,9 @@
   "cli:send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:971-1002 -> sendMessage (core.ts), shared with in-process callers; busy-retry open (cli.ts:786).",
+   "reason": "cli.ts:1062 forwards an explicit task project through core.ts sendMessage, shared with RPC and in-process callers.",
    "tests": [
+    "daemon-rpc.test.ts",
     "cli-ergonomics.test.ts",
     "cli-send-busy.test.ts",
     "cli-repeated-to.test.ts",
@@ -1422,7 +1423,7 @@
   "daemon-rpc:send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Submits messages with an idempotency key so clients can reconcile retries after losing a reply.",
+   "reason": "Send v2 in daemon-rpc.ts:184 accepts a project folder or CLEO id and preserves idempotent retries.",
    "tests": [
     "daemon-rpc.test.ts"
    ]
@@ -1726,8 +1727,9 @@
   "mcp-tool:mbx_send": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Primary new-conversation path (node.send with recipient receipts, idempotency, provenance, src/mcp.ts:1833); also forwards reply-shaped calls to the shared sendReply path (T652).",
+   "reason": "Primary new-conversation path (node.send with recipient receipts, idempotency, provenance, src/mcp.ts:2123–2181). Task sends use an explicit project, the CLEO folder or the unique binding. Reply-shaped calls use sendReply (T652).",
    "tests": [
+    "daemon-rpc.test.ts",
     "chosen-identity.test.ts",
     "delivery-receipts.test.ts",
     "diagnostics.test.ts",
@@ -2869,8 +2871,8 @@
   },
   "module:src/node.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Imported by about 60 src modules; MbxNode, the mailbox core (send, read, ack, identities). Central; read header and exports only (1693 lines).",
+   "review": "source-reviewed",
+   "reason": "Keep one mailbox core for session binding, transactional delivery, lease-bound replay, per-copy acknowledgement and wake decisions (src/node.ts:275–390, 967–1152, 1535–1565, 1642–1707). Task routing checks project membership and paired capability before delivery. Cloud mail without project_key requires one live project or replay-safe refusal on ambiguity (751–860, 1001, 1089–1103, src/http.ts:817–867). Task threads still load all matching threads before slicing a page (1744–1768).",
    "tests": [
     "ack-survives-restart.test.ts",
     "ack.test.ts",

@@ -5,14 +5,14 @@
 import type { MbxNode } from "./node.ts";
 import type { RecipientReceipt } from "./receipts.ts";
 
-export interface PeerDirectory { at: string; signed: boolean; names: string[] }
+export interface PeerDirectory { at: string; signed: boolean; names: string[]; taskScopeKey?: string }
 
 const key = (host: string) => `peer-directory:${host}`;
 /** A roster older than this is reported with its age and no longer treated as proof that a name is missing. */
 export const ROSTER_FRESH_MS = 3_600_000;
 
-export function noteDirectory(node: MbxNode, host: string, names: string[], signed: boolean, now = Date.now()): void {
-  node.store.set(key(host), JSON.stringify({ at: new Date(now).toISOString(), signed, names: [...new Set(names)].sort() } satisfies PeerDirectory));
+export function noteDirectory(node: MbxNode, host: string, names: string[], signed: boolean, now = Date.now(), taskScopeKey?: string): void {
+  node.store.set(key(host), JSON.stringify({ at: new Date(now).toISOString(), signed, names: [...new Set(names)].sort(), taskScopeKey } satisfies PeerDirectory));
 }
 
 export function peerDirectory(node: MbxNode, host: string): PeerDirectory | null {

@@ -80,6 +80,7 @@ test("AC1: GET /v1/agents carries verified state, harness and project keys under
   assert.equal(live.state, "live");
   assert.equal(live.harness, "grok");
   assert.deepEqual(live.project_keys, [KEY]);
+  assert.equal(live.task_scope, 1);
   assert.equal(live.role, "dev");
   assert.equal(typeof live.last_seen, "string");
   assert.equal(Object.hasOwn(live, "unread"), false);
