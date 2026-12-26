@@ -155,9 +155,15 @@ export { hudLine };
 // and `command` compose was wrong), so every kimi-rendered line is alert-only: with nothing to show
 // (unread == 0) the line is EMPTY and Kimi renders its own footer items untouched; with unread mail
 // the alert takes footer line 1. Every other CLI's command composes with its built-in items and its
-// line is unchanged. Unbound/ambiguous rows never reach this — the writer skips them before render.
+// line is unchanged. Unbound/ambiguous rows never reach this: the writer renders their identity text
+// for every CLI, Kimi included, since a session with no persona is itself the alert (T1083).
 // T650: only new mail raises Kimi's alert; read-but-unacked mail alone leaves Kimi's own footer in place.
 const cliLine = (cli, snap) => cli === "kimi" && !newCount(snap) ? "" : hudLine(snap);
+/** T1083: what a statusline prints when the daemon did not report this session's state: a stale or absent heartbeat, or
+ *  no line for the session (never bound, bound since the last tick, or a row whose step failed). Never blank, never "unbound". */
+export const HUD_LINE_UNKNOWN = `mbx ${HUD_NAME_UNKNOWN}`;
+/** T1083: the statusline input named no usable session id, so nothing can say which persona it is. */
+export const HUD_LINE_NO_SESSION = hudLine(null);
 const writeSeg = (path, seg) => writeIfChanged(path, seg ? `${seg}\n` : "");
 const writeIfChanged = (path, content) => {
     try {
@@ -226,14 +232,22 @@ export function writeHud(node, now = Date.now()) {
             const namePath = hudSessionNamePath(node.home, row.cli, row.session_id);
             if (resolved.state !== "bound" || !resolved.name) {
                 // never render unbound or ambiguous mail (review low 9); T1046: the persona line still says which state it is
-                let text = HUD_NAME_UNKNOWN;
+                // T1083: the .line says it too (identityText: unbound with its reason, or unknown), so no statusline goes blank.
+                // The shared process inventory and clock are passed, so this row never spawns its own ps on a tick.
+                let text = HUD_NAME_UNKNOWN, seg = HUD_LINE_NO_SESSION;
                 try {
-                    text = hudNameText(hudStatusV2(node, { cli: row.cli, sessionId: row.session_id, agent: null, state: resolved.state,
-                        resolvedBy: "none", candidates: resolved.candidates, lostTo: resolved.lost_to }));
+                    const o = { cli: row.cli, sessionId: row.session_id, agent: null, state: resolved.state,
+                        resolvedBy: "none", candidates: resolved.candidates, lostTo: resolved.lost_to };
+                    const v2 = hudStatusV2(node, o, { v1: hudStatus(node, o), processes: evidence, now });
+                    text = hudNameText(v2);
+                    seg = hudLine(v2);
                 }
                 catch { /* no v2 snapshot: unknown */ }
                 wanted.add(namePath);
                 writeIfChanged(namePath, `${text}\n`);
+                const linePath = hudSessionLinePath(node.home, row.cli, row.session_id);
+                wanted.add(linePath);
+                writeSeg(linePath, seg);
                 continue;
             }
             const resolvedBy = resolved.resolved_by ?? "none";

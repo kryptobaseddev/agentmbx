@@ -4,9 +4,10 @@
 # node adapter measured 0.21–0.34 s, i.e. one node start per second per session — review major 5).
 # Kimi's custom command REPLACES the footer — the built-in items render only when the command
 # prints nothing — so this adapter is alert-only: it cats the daemon-written PER-SESSION line for
-# the session whose id Kimi pipes on stdin, and every "nothing to show" path (no/invalid session
-# id, missing or stale heartbeat, missing line file, zero unread — the daemon writes an EMPTY
-# per-session line then) prints NOTHING and exits 0, so Kimi renders its built-in footer items.
+# the session whose id Kimi pipes on stdin. A bound session with zero new mail has an EMPTY line, so
+# Kimi renders its built-in footer items. T1083: a session the owner cannot place is the alert: no
+# session id prints "mbx unknown", a stale or absent heartbeat or a missing line "mbx (unknown)", and an
+# unbound or ambiguous binding the daemon's line for it. Exit is 0.
 # A session never sees another session's line: the render is one cat of its own kimi-<sid>.line.
 set -f
 json=$(cat 2>/dev/null) || exit 0
@@ -35,14 +36,17 @@ BEGIN { RS = "\001" }
     if (d == 1 && c == ":" && key == "session_id") want = 1
   }
 }')
+# T1083: never blank. No usable session id: unknown. A stale or absent daemon heartbeat: (unknown).
+# A live daemon with no line for this session reported no state for it: (unknown), never unbound. The
+# daemon writes the line for bound, unbound (with the reason) and unknown bindings alike.
 case "$sid" in
-  *[!A-Za-z0-9_-]*|'') exit 0 ;;
+  *[!A-Za-z0-9_-]*|'') echo "mbx unknown"; exit 0 ;;
 esac
 hud="${MBX_HOME:-$HOME/.local/share/agentmbx}/hud"
-alive=$(cat "$hud/.alive" 2>/dev/null) || exit 0
+alive=$(cat "$hud/.alive" 2>/dev/null) || alive=
 case "$alive" in
-  *[!0-9]*|'') exit 0 ;;
+  *[!0-9]*|'') echo "mbx (unknown)"; exit 0 ;;
 esac
 now=$(( $(date +%s) * 1000 )) # seconds is macOS-portable; the 10 s staleness budget absorbs the rounding
-[ $(( now - alive )) -le 10000 ] || exit 0 # a future-dated alive (clock skew) is negative: passes
-cat "$hud/kimi-$sid.line" 2>/dev/null || exit 0 # unbound / pruned: nothing to show, not an error
+[ $(( now - alive )) -le 10000 ] || { echo "mbx (unknown)"; exit 0; } # a future-dated alive (clock skew) is negative: passes
+cat "$hud/kimi-$sid.line" 2>/dev/null || echo "mbx (unknown)"

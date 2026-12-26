@@ -293,23 +293,23 @@ test("agy-statusline.sh renders HUD line when alive and session matches", () => 
     });
     assert.equal(out.trim(), "mbx test-agent 3↑");
 
-    // Stale .alive renders nothing
+    // Stale .alive renders unknown (T1083)
     writeFileSync(join(hud, ".alive"), String(Date.now() - 20_000));
     const staleOut = execFileSync("sh", [script], {
       input: JSON.stringify({ session_id: sid }),
       env: { ...process.env, MBX_HOME: home },
       encoding: "utf8",
     });
-    assert.equal(staleOut.trim(), "");
+    assert.equal(staleOut.trim(), "mbx (unknown)");
 
-    // Different session renders nothing
+    // Different session has no binding: never another line
     writeFileSync(join(hud, ".alive"), String(Date.now()));
     const diffOut = execFileSync("sh", [script], {
       input: JSON.stringify({ session_id: "other-session" }),
       env: { ...process.env, MBX_HOME: home },
       encoding: "utf8",
     });
-    assert.equal(diffOut.trim(), "");
+    assert.equal(diffOut.trim(), "mbx (unknown)");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
