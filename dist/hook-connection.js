@@ -2,7 +2,7 @@
 import { REBINDING_CLIS } from "./cli-identity.js";
 import { fingerprint } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
-import { listIdentityControls } from "./identity-control.js";
+import { heldByResumedConversation, listIdentityControls } from "./identity-control.js";
 import { inspectLeaseProcesses, processGone, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { kimiMultiHost } from "./kimi-web.js";
 import { seatOf } from "./lead-seat.js";
@@ -24,6 +24,9 @@ export function hookResumingNote(node, cli, session, providerPid) {
     const name = node.store.get(`name:${cli}:${session}`);
     // An explicit release or takeover deletes this binding: nothing will be reclaimed.
     if (!name || !NAME_RE.test(name) || node.store.get(`identity-conflict:${name}`) !== undefined)
+        return null;
+    // T1075: another conversation's durable id is what this mailbox's binding records: the server will not resume it here.
+    if (heldByResumedConversation(node.store, name, cli, session))
         return null;
     // A provider that already connected and lost its connector is disconnected (T503), not resuming. A row whose recorded
     // birth time differs belongs to an earlier process that had this pid; unknown evidence counts as connected.
@@ -74,6 +77,9 @@ export function hookSessionIdentity(node, cli, session, project, boundMs = 250, 
             const lease = node.store.db.prepare("SELECT cli,session_id,released_at FROM identity_leases WHERE name=?").get(name);
             if (!NAME_RE.test(name) || !lease || node.store.get(`identity-conflict:${name}`) !== undefined)
                 result = "unknown";
+            // T1075: a crashed or retired lease whose binding records another conversation is that conversation's, not this one's.
+            else if (heldByResumedConversation(node.store, name, cli, leaseSession))
+                result = "none";
             else if (lease.released_at === null && (lease.cli !== cli || lease.session_id !== leaseSession))
                 result = "none";
             else

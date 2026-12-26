@@ -191,7 +191,9 @@ test("reboot: 20 sessions of one folder start at once; remembered ones resume th
   assert.deepEqual(held, [0, 1, 2, 3, 4].map(i => `orbit-agent-${i}`), "no other identity exists");
 });
 
-test("a remembered identity held by another live session leaves this one unbound and pending; it resumes when the holder ends", async (t) => {
+// T1075: the older conversation is not the one the binding records, so it never takes the seat when the holder merely ends (a
+// crash or retire keeps the holder's binding); only an explicit release, which deletes that binding, frees it for anyone.
+test("a remembered identity held by another live session leaves this one unbound and pending; it resumes once the holder releases it", async (t) => {
   const { node, connect } = fixture(t);
   const a = await connect("sess-a");
   await a.callTool({ name: "mbx_identity", arguments: { action: "register", name: "orbit-lead", role: "lead" } });
@@ -202,11 +204,11 @@ test("a remembered identity held by another live session leaves this one unbound
   const waiting = await b.callTool({ name: "mbx_inbox", arguments: {} });
   assert.notEqual(waiting.isError, true, "T464: a session waiting on a held identity is still starting up");
   assert.deepEqual([json(waiting).agent, json(waiting).unbound, json(waiting).messages, json(waiting).pending], [null, true, [], "orbit-lead"]);
-  assert.match(textOf(waiting), /orbit-lead is not available yet.*resumes automatically/s);
+  assert.match(textOf(waiting), /MAILBOX_HELD_BY_RESUMED_CONVERSATION: orbit-lead follows its recorded conversation \(claude session sess-a\)/);
   assert.equal(node.store.get("name:claude:sess-b"), "orbit-lead", "a failed resume never overwrites the remembered name");
   assert.equal(node.store.db.prepare("SELECT COUNT(*) n FROM identity_leases").get()!.n, 1, "and never mints a substitute");
-  await a.close();
-  assert.equal(json(await b.callTool({ name: "mbx_whoami", arguments: {} })).agent, "orbit-lead", "the pending identity resumes once its holder ended");
+  assert.notEqual((await a.callTool({ name: "mbx_identity", arguments: { action: "release" } })).isError, true);
+  assert.equal(json(await b.callTool({ name: "mbx_whoami", arguments: {} })).agent, "orbit-lead", "the pending identity resumes once its holder released it");
 });
 
 test("list and claim agree: a quiet conversation of a shared process can be claimed; the old conversation learns it lost the lease", async (t) => {

@@ -2,7 +2,7 @@
 import { REBINDING_CLIS } from "./cli-identity.ts";
 import { fingerprint } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
-import { listIdentityControls } from "./identity-control.ts";
+import { heldByResumedConversation, listIdentityControls } from "./identity-control.ts";
 import { inspectLeaseProcesses, processGone, UNKNOWN_PROCESS } from "./identity-leases.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { seatOf } from "./lead-seat.ts";
@@ -26,6 +26,8 @@ export function hookResumingNote(node: MbxNode, cli: string, session: string, pr
   const name = node.store.get(`name:${cli}:${session}`);
   // An explicit release or takeover deletes this binding: nothing will be reclaimed.
   if (!name || !NAME_RE.test(name) || node.store.get(`identity-conflict:${name}`) !== undefined) return null;
+  // T1075: another conversation's durable id is what this mailbox's binding records: the server will not resume it here.
+  if (heldByResumedConversation(node.store, name, cli, session)) return null;
   // A provider that already connected and lost its connector is disconnected (T503), not resuming. A row whose recorded
   // birth time differs belongs to an earlier process that had this pid; unknown evidence counts as connected.
   const start = procStart(providerPid);
@@ -71,6 +73,8 @@ export function hookSessionIdentity(node: MbxNode, cli: string, session: string,
     if (name) {
       const lease = node.store.db.prepare("SELECT cli,session_id,released_at FROM identity_leases WHERE name=?").get(name);
       if (!NAME_RE.test(name) || !lease || node.store.get(`identity-conflict:${name}`) !== undefined) result = "unknown";
+      // T1075: a crashed or retired lease whose binding records another conversation is that conversation's, not this one's.
+      else if (heldByResumedConversation(node.store, name, cli, leaseSession)) result = "none";
       else if (lease.released_at === null && (lease.cli !== cli || lease.session_id !== leaseSession)) result = "none";
       else result = { name, epoch: project ? seatOf(node.store, project, resolveProject(project).key).head?.epoch ?? 0 : null };
     }
