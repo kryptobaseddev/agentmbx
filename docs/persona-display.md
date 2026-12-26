@@ -7,13 +7,15 @@ The daemon resolves each bound session once per tick and writes, under `$MBX_HOM
 | File | Content | Read by |
 |---|---|---|
 | `<cli>-<session>.v2.json` | the `mbx.status/v2` snapshot (also `GET /v1/status`, `agentmbx status --schema mbx.status/v2`) | the OpenCode sidebar, the Claude mod (over `/v1/status`) |
-| `<cli>-<session>.line` | the pre-rendered segment, `mbx <name>(<role>) <counts>` | `agentmbx statusline <cli>` and the bundled `skill/scripts/<cli>-statusline.sh` |
+| `<cli>-<session>.line` | the pre-rendered segment: `mbx <name>(<role>) <counts>` when bound, `mbx unbound: <reason>` when the daemon says unbound, `mbx unknown` when it cannot say (T1083) | `agentmbx statusline <cli>` and the bundled `skill/scripts/<cli>-statusline.sh` |
 | `<cli>-<session>.name` | one line from the v2 snapshot: the mailbox name when bound (the v2 `mailbox` field when present, else `identity.name`), `(unbound: <reason>)` when the daemon says unbound, `(unknown)` when it cannot say | custom status lines (one shell `read`, no process) |
 
 A claim writes the files on the next tick, a release (or a dead holder) removes them on the next tick,
-and a new claim on the same session rewrites them. A session with no binding row has no files and
-renders nothing. A binding whose mailbox another holder took keeps only its `.name` file, reading for
-example `(unbound: drum is held by opencode ses_…)`. Names cannot contain parentheses, so neither
+and a new claim on the same session rewrites them. A binding whose mailbox another holder took keeps its
+`.name` and `.line` files, reading for example `(unbound: drum is held by opencode ses_…)` and
+`mbx unbound: drum held by opencode ses_…`. A statusline never goes blank (T1083): a stale or absent
+daemon heartbeat, or a session with no `.line` file (no binding, bound since the last tick, or a row
+the daemon failed to write), renders `mbx (unknown)`, because the daemon did not report its state. Names cannot contain parentheses, so neither
 non-name state can be mistaken for a mailbox, and an unknown state is never shown as unbound. Every renderer stays a reader of these files or of the same snapshot over HTTP.
 
 ## Matrix
@@ -48,7 +50,7 @@ The script already extracts `mbx_session` from Claude's `session_id`; add (bash 
 hud="${MBX_HOME:-$HOME/.local/share/agentmbx}/hud"
 mbx_name="(unknown)"   # the daemon cannot say: stopped, crashed, or not yet ticked
 if IFS= read -r a < "$hud/.alive" 2>/dev/null && [ $(( $(date +%s) * 1000 - a )) -le 10000 ]; then
-  IFS= read -r mbx_name < "$hud/claude-$mbx_session.name" 2>/dev/null || mbx_name="(unbound)"
+  IFS= read -r mbx_name < "$hud/claude-$mbx_session.name" 2>/dev/null || mbx_name="(unknown)"
 fi
 ```
 
@@ -57,5 +59,6 @@ cli name (`codex-`, `kimi-`, `agy-`, `opencode-`) and use that harness's session
 
 The snippet never shows a name from a stale file: `hud/.alive` (milliseconds, touched every tick)
 must be under 10 s old, or it prints `(unknown)`. With a live daemon, a missing `.name` file means
-the session holds no mailbox, so it prints `(unbound)`. That costs one `date`; a bash 5 script can
+the daemon reported no state for the session yet, so it prints `(unknown)` too (an unbound binding has
+its own `.name` file with the reason). That costs one `date`; a bash 5 script can
 drop it: `IFS= read -r a < "$hud/.alive" && (( EPOCHSECONDS * 1000 - a <= 10000 ))`.
