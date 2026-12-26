@@ -69,7 +69,7 @@ test("T1068: rpc.methods lists the protocol and each method's version with no pe
   const m = await call("rpc.methods");
   assert.equal(m.ok, true, JSON.stringify(m.error));
   assert.equal(m.id, "rpc.methods");
-  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 3]);
+  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 4]);
   assert.deepEqual(m.data!.methods.map((x) => x.name), [...RPC_VERBS]);
   assert.ok(m.data!.methods.every((x) => Number.isSafeInteger(x.version) && x.version >= 1));
   assert.ok(m.data!.methods.some((x) => x.name === "rpc.methods"));
@@ -156,7 +156,7 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   // version
   const v = data(await rpc("version")) as { agentmbx: string; rpc: number[]; verbs: string[] };
   assert.deepEqual(v.rpc, [1]);
-  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 12);
+  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 13);
   const m = data(await rpc("rpc.methods")) as { agentmbx: string; methods: { name: string }[] };
   assert.deepEqual([m.agentmbx, m.methods.map((x) => x.name)], [v.agentmbx, v.verbs]);
   assert.match((await cli("--version")).stdout, new RegExp(`agentmbx ${v.agentmbx.replace(/\./g, "\\.")} `));
@@ -830,4 +830,76 @@ test("T1038: on Linux the kernel names the connecting pid with no lsof; a forked
   assert.equal(stale.pids.length, 2);
   assert.equal(stale.k, null);
   assert.equal(stale.p, null);
+});
+
+// T1065: session.join confirms the proven caller's harness session's mailbox and records its CLEO session id; it never claims.
+// The fixture's peer is this test process, which is also the provider process each control endpoint below names.
+test("T1065: session.join answers the bound mailbox idempotently, follows a resumed id with no second lease, and refuses an unproven caller", async (t) => {
+  const { inspectLeaseProcess, IdentityLeases } = await import("../src/identity-leases.ts");
+  const { publishIdentityControl } = await import("../src/identity-control.ts");
+  const { recordSessionHint } = await import("../src/registry.ts");
+  const { cleoSessionOf } = await import("../src/status-identity.ts");
+  const { node, open } = await rpcFixture(t);
+  const a = open();
+  let seq = 0;
+  const rpc = async (verb: string, args: Record<string, unknown>) => { const id = ++seq; a.send(id, verb, args); return a.answer(id); };
+  const start = inspectLeaseProcess(process.pid).start!;
+  const project = mkdtempSync(join(tmpdir(), "mbx-join-proj-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const leases = new IdentityLeases(node.store, { inspect: () => ({ alive: true, start: "fixture" }) });
+  const control = (sid: string, agent: string, provider = process.pid, providerStart = start) => publishIdentityControl(node.store, { v: 1, cli: "claude", session_id: sid,
+    lease_session_id: sid, control_key: `k-${sid}`, mcp_pid: process.pid, mcp_start: start, parent_pid: provider, parent_start: providerStart, agent, generation: null });
+  let k = 0;
+  const bind = (agent: string, sid: string, holderSid = sid) => {
+    leases.claim(agent, { pid: process.pid, start: "fixture", keyFp: `aaaa-bbbb-cccc-10${65 + ++k}`, cli: "claude", sessionId: holderSid });
+    node.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,cwd,pid,session_key,channel,updated_at) VALUES (?,?,?,?,?,NULL,0,?)")
+      .run(agent, "claude", sid, project, process.pid, new Date().toISOString());
+  };
+  const leaseRows = () => node.store.db.prepare("SELECT name,token,session_id FROM identity_leases ORDER BY name").all();
+  const join1 = (sid: string, cleo = "ses_cleo_1") => rpc("session.join", { cli: "claude", harness_session_id: sid, cleo_session_id: cleo });
+
+  // AC1: a bound session joins and gets its mailbox and seat epoch; a repeat is idempotent.
+  bind("joiner", "S-old");
+  control("S-old", "joiner");
+  const leasesBefore = leaseRows();
+  const first = await join1("S-old");
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.deepEqual(first.data, { mailbox: "joiner", seat_epoch: 0, harness_session_id: "S-old", cleo_session_id: "ses_cleo_1" });
+  assert.deepEqual((await join1("S-old")).data, first.data, "a repeated join answers the same");
+  assert.equal(cleoSessionOf(node, "claude", "S-old"), "ses_cleo_1", "the CLEO session id is recorded beside the binding");
+
+  // AC2: `claude --resume` continued under S-new before the server followed: the hooks' hint names S-new under this provider.
+  recordSessionHint(node.store, "claude", process.pid, start, "S-new");
+  const resumed = await join1("S-new", "ses_cleo_2");
+  assert.deepEqual(resumed.data, { mailbox: "joiner", seat_epoch: 0, harness_session_id: "S-new", cleo_session_id: "ses_cleo_2" });
+  assert.deepEqual(leaseRows(), leasesBefore, "no second lease, and the lease itself never moved");
+  assert.equal(cleoSessionOf(node, "claude", "S-new"), "ses_cleo_2");
+
+  // Unproven: no server answers for the session, or one does but the caller is not inside its provider process.
+  const none = await join1("S-nobody");
+  assert.deepEqual([none.ok, none.error?.code, none.error?.outcome], [false, "E_SESSION_MISMATCH", "none"]);
+  const { spawn: spawnChild } = await import("node:child_process");
+  const other = spawnChild("/bin/sleep", ["30"], { stdio: "ignore" });
+  const exited = new Promise<void>((r) => other.once("exit", () => r()));
+  t.after(async () => { other.kill("SIGKILL"); await Promise.race([exited, sleep(2000)]); });
+  let otherStart: string | null = null;
+  for (let i = 0; i < 50 && !otherStart; i++) { otherStart = inspectLeaseProcess(other.pid!).start; if (!otherStart) await sleep(20); }
+  control("S-foreign", "", other.pid!, otherStart!);
+  const foreign = await join1("S-foreign");
+  assert.deepEqual([foreign.ok, foreign.error?.code, foreign.error?.outcome], [false, "E_SESSION_MISMATCH", "none"]);
+  assert.equal(cleoSessionOf(node, "claude", "S-foreign"), null, "a refused join records nothing");
+
+  // Unbound: proven, holds nothing: null, and nothing is claimed or bound.
+  control("S-unbound", "");
+  const unbound = await join1("S-unbound");
+  assert.deepEqual(unbound.data, { mailbox: null, seat_epoch: null, harness_session_id: "S-unbound", cleo_session_id: "ses_cleo_1" });
+  assert.deepEqual(leaseRows(), leasesBefore, "an unbound join claims nothing");
+  assert.equal(node.store.db.prepare("SELECT 1 FROM sessions WHERE session_id='S-unbound'").get(), undefined, "and binds nothing");
+
+  // The T1045 negative: this session's row still names lost-box, but another session holds its live lease now.
+  bind("lost-box", "S-lost", "S-elsewhere");
+  control("S-lost", "lost-box");
+  assert.deepEqual((await join1("S-lost")).data, { mailbox: null, seat_epoch: null, harness_session_id: "S-lost", cleo_session_id: "ses_cleo_1" });
+
+  assert.equal((await rpc("session.join", { cli: "claude", harness_session_id: "S-old", cleo_session_id: "bad id!" })).error?.code, "USAGE_ERROR");
 });

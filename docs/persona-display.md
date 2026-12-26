@@ -1,0 +1,61 @@
+# Which mailbox is this session? (T1046)
+
+Every harness shows its session's mailbox name from one source: the daemon's `mbx.status/v2` snapshot.
+The daemon resolves each bound session once per tick and writes, under `$MBX_HOME/hud/` (default
+`~/.local/share/agentmbx/hud/`, private 0700/0600, atomic temp-and-rename, rewritten only on change):
+
+| File | Content | Read by |
+|---|---|---|
+| `<cli>-<session>.v2.json` | the `mbx.status/v2` snapshot (also `GET /v1/status`, `agentmbx status --schema mbx.status/v2`) | the OpenCode sidebar, the Claude mod (over `/v1/status`) |
+| `<cli>-<session>.line` | the pre-rendered segment, `mbx <name>(<role>) <counts>` | `agentmbx statusline <cli>` and the bundled `skill/scripts/<cli>-statusline.sh` |
+| `<cli>-<session>.name` | one line from the v2 snapshot: the mailbox name when bound (the v2 `mailbox` field when present, else `identity.name`), `(unbound: <reason>)` when the daemon says unbound, `(unknown)` when it cannot say | custom status lines (one shell `read`, no process) |
+
+A claim writes the files on the next tick, a release (or a dead holder) removes them on the next tick,
+and a new claim on the same session rewrites them. A session with no binding row has no files and
+renders nothing. A binding whose mailbox another holder took keeps only its `.name` file, reading for
+example `(unbound: drum is held by opencode ses_…)`. Names cannot contain parentheses, so neither
+non-name state can be mistaken for a mailbox, and an unknown state is never shown as unbound. Every renderer stays a reader of these files or of the same snapshot over HTTP.
+
+## Matrix
+
+| Harness | Where the name shows | Setup command | Live check on this host (2026-12-26, agentmbx 0.5.112) |
+|---|---|---|---|
+| Claude | Status line segment `mbx <name>(<role>)`; the mod's band above the prompt and `/mbx-status` | `agentmbx setup --only claude` (status line plus the `agentmbx@agentmbx` plugin) | session `c0aa7980…`: `agentmbx statusline claude` printed `mbx ancharr-lead(lead) 1↑ 16 read 6↺`; v2 `identity.name` = `ancharr-lead`. This worker's own session: `mbx_whoami` returned `agent: null`, the status line printed nothing and v2 said `unbound` |
+| Codex | No custom status line upstream (openai/codex#17827, #20140). Nearest substitute: the SessionStart hook tells the session `[mbx] You are <name>@<host>`, and a terminal pane, tmux status or ADE can read `hud/codex-<thread id>.name` | `agentmbx setup --only codex`; on first install setup prints a `display` row offering this substitute | thread `01a2b0ca…`: `agentmbx statusline codex` printed the upstream note; v2 `identity.name` = `cleocode-owner-ask` (`bound`). The `.name` file ships with this change; the installed 0.5.112 daemon does not write it yet |
+| Kimi | `[status_line]` is alert-only: Kimi's command replaces its own footer, so the line (with the name) shows only while there is new mail. The SessionStart hook names the mailbox; `hud/kimi-<session>.name` has it at all times | `agentmbx setup --only kimi` | session `session_c555376e…`: printed `mbx cleocode-mbx-optimizer(messaging-optimizer) 1↑`; v2 = `cleocode-mbx-optimizer` |
+| AGY (Antigravity) | `statusLine` with `stack_with_default: true`, so the segment `mbx <name>(<role>)` stacks under the built-in line. AGY's status JSON is Claude's shape (`session_id`, `current_dir`, `project_dir`, …), and `session_id` is the conversation id the hooks bind | `agentmbx setup --only agy` | conversation `8bcb494d…`: printed `mbx ancharr-auth-worker(auth-worker)`; v2 = `ancharr-auth-worker`. Conversation `bde29750…`: `mbx cleocode-perf-runtime(runtime-investigator) 1 read`; v2 = `cleocode-perf-runtime` |
+| OpenCode | TUI sidebar panel `mbx <name>(<role>)`, rendered from the v2 snapshot | `agentmbx setup --only opencode` | session `ses_d697840…`: printed `mbx opencode-goal-builder(builder) 2↑ 1 read`; v2 = `opencode-goal-builder` |
+
+Each live row was taken with:
+
+```sh
+printf '{"session_id":"<id>"}' | agentmbx statusline <cli>
+agentmbx status --cli <cli> --session <id> --json --schema mbx.status/v2   # identity.name
+```
+
+`mbx_whoami` and `status --schema mbx.status/v2` resolve through the same resolver
+(`resolveStatusIdentity`), so the v2 name is the name `mbx_whoami` gives that session.
+`test/persona-display.test.ts` checks the same agreement: the `.name` file equals the v2
+`identity.name`, the AGY script renders the name, and setup installs or offers each display.
+
+## A custom status line that must stay fast
+
+The owner's `~/.claude/statusline.sh` dropped its mbx segment for speed. With the `.name` file it
+can show the name with a shell builtin: no `agentmbx`, no node, no `cat`, no daemon round trip.
+The script already extracts `mbx_session` from Claude's `session_id`; add (bash 3.2 compatible):
+
+```bash
+hud="${MBX_HOME:-$HOME/.local/share/agentmbx}/hud"
+mbx_name="(unknown)"   # the daemon cannot say: stopped, crashed, or not yet ticked
+if IFS= read -r a < "$hud/.alive" 2>/dev/null && [ $(( $(date +%s) * 1000 - a )) -le 10000 ]; then
+  IFS= read -r mbx_name < "$hud/claude-$mbx_session.name" 2>/dev/null || mbx_name="(unbound)"
+fi
+```
+
+then print `$mbx_name` where the segment goes. For another harness, replace `claude-` with its
+cli name (`codex-`, `kimi-`, `agy-`, `opencode-`) and use that harness's session id.
+
+The snippet never shows a name from a stale file: `hud/.alive` (milliseconds, touched every tick)
+must be under 10 s old, or it prints `(unknown)`. With a live daemon, a missing `.name` file means
+the session holds no mailbox, so it prints `(unbound)`. That costs one `date`; a bash 5 script can
+drop it: `IFS= read -r a < "$hud/.alive" && (( EPOCHSECONDS * 1000 - a <= 10000 ))`.

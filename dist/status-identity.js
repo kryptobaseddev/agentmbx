@@ -2,7 +2,7 @@
 // it never grants anything. Resolution is exact: the provider's current session id, then that provider process's own
 // bindings (one live holder under that pid), else unbound. It never guesses from a directory or a shared default name,
 // because in a folder used by several agents that name belongs to whoever registered it first (owner report 2026-10-02).
-import { fingerprint } from "./crypto.js";
+import { canonical, fingerprint, sha256 } from "./crypto.js";
 import { sharedConversationCli } from "./cli-identity.js";
 import { claudeSessionId } from "./proc.js";
 import { inspectLeaseProcess } from "./identity-leases.js";
@@ -20,6 +20,18 @@ export function statusHintPids(node, cli, sid) {
     const prefix = sessionHintKey(cli, 0).slice(0, -1);
     return node.store.db.prepare("SELECT k FROM kv WHERE k GLOB ? AND json_valid(v) AND json_extract(v,'$.session_id')=?").all(`${prefix}*`, sid)
         .map((r) => Number(r.k.slice(prefix.length))).filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+}
+/** T1065: where a proven session.join records the CLEO session id beside a harness session's binding (kv). */
+export const cleoSessionKey = (cli, harnessSessionId) => `cleo-session:${sha256(canonical([cli, harnessSessionId]))}`;
+/** T1066: the CLEO session id a proven join recorded for this harness session, else null. Read-only. */
+export function cleoSessionOf(node, cli, harnessSessionId) {
+    try {
+        const v = JSON.parse(node.store.get(cleoSessionKey(cli, harnessSessionId)) ?? "null");
+        return typeof v?.cleo_session_id === "string" ? v.cleo_session_id : null;
+    }
+    catch {
+        return null;
+    }
 }
 export function resolveStatusIdentity(node, cli, o = {}) {
     const db = node.store.db;
