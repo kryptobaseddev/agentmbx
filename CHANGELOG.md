@@ -1,7 +1,6 @@
 # Changelog
 
 ## Unreleased
-
 - **Task mail stays in its project (T1084).** For `task:T123`, choose a project with `send --project <folder|CLEO-id>`, `owner send --project`, or `project` in MCP and MBXRPC1 (revision 5, send v2). Use an absolute folder or CLEO id over RPC and MCP. Without a choice, the sender needs one project binding or an identified CLEO session folder in MCP. Upgrade both hosts. Peers without a recent signed directory confirming scoped task delivery and a matching project key are skipped. If no destination matches, use `name@host` or refresh the peer directory after upgrading both hosts.
 
 ## 0.5.114
