@@ -673,10 +673,17 @@ export function claudeSessionId(pid, start) {
             return null;
         // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
         // this one: a file an earlier process with this pid left behind names another conversation, and an unknown birth proves nothing.
-        // Claude writes procStart as a UTC lstart with no prefix ("Sat Dec 26 05:03:22 2026"), so it is read as ps-utc.
+        // Claude writes procStart as a UTC lstart with no prefix ("Sat Dec 26 05:03:22 2026"), so it is read as ps-utc. That is
+        // whole seconds, while a Linux start (boot time plus ticks) has sub-second precision and a rounded boot time: one
+        // process differs by under 2 s, and a pid is never reused within that.
         const recorded = typeof file.procStart === "string" && file.procStart ? (/^[A-Z]/.test(file.procStart) ? `ps-utc:${file.procStart}` : file.procStart) : null;
-        if (start !== undefined && recorded && (!start || !recordedStartMatches(recorded, start)))
-            return null;
+        if (start !== undefined && recorded) {
+            if (!start)
+                return null;
+            const a = recordedStartEpochMs(recorded), b = recordedStartEpochMs(start);
+            if (a !== null && b !== null && Math.abs(a - b) >= 2_000)
+                return null;
+        }
         return id;
     }
     catch {

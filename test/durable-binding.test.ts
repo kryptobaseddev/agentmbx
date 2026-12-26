@@ -187,6 +187,6 @@ test("a lease's own id is never held against it, and Claude's UTC procStart matc
   writeFileSync(join(dir, "sessions/777.json"), JSON.stringify({ pid: 777, sessionId: "ddc09244", procStart: "Sat Dec 26 05:03:22 2026" }));
   const local = `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.getDay()]} Dec ${String(at.getDate()).padStart(2)} ${[at.getHours(), at.getMinutes(), at.getSeconds()].map(v => String(v).padStart(2, "0")).join(":")} ${at.getFullYear()}`;
   assert.equal(claudeSessionId(777, local), "ddc09244");
-  assert.equal(claudeSessionId(777, "ps-utc:Sat Dec 26 05:03:23 2026"), null, "another birth names nothing");
+  assert.equal(claudeSessionId(777, "ps-utc:Sat Dec 26 05:03:27 2026"), null, "another birth names nothing");
   assert.equal(claudeSessionId(777, null), null, "an unknown birth proves nothing");
 });
