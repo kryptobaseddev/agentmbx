@@ -226,7 +226,11 @@ export function residentStartOf(pid: number | null | undefined): string | null {
 }
 
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean {
+export const sameProcess = (pid: number | null | undefined, start: string | null | undefined): boolean => sameProcessState(pid, start) === true;
+
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export function sameProcessState(pid: number | null | undefined, start: string | null | undefined): boolean | null {
   if (!pid) return false;
   const known = start ? residentStartOf(pid) : null;
   if (known) return known === start;
@@ -241,15 +245,8 @@ export function sameProcess(pid: number | null | undefined, start: string | null
   }
   const t = view ? new Map<number, Proc>() : procTable();
   if (t.size) { const p = t.get(pid); return !!p && (!start || p.start === start); }
-  if (start) return false; // can't inspect processes: a recorded start time can't be confirmed, so it isn't
+  if (start) return null; // can't inspect processes: a recorded start time can't be confirmed
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
-}
-
-/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
-export function processUnread(pid: number): boolean {
-  if (residentStartOf(pid) || probedProc(pid) !== undefined) return false;
-  const view = currentProcView();
-  return view ? !view.lookup(pid) : procTable().size === 0;
 }
 
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
@@ -492,14 +489,15 @@ export const procReadSeams: { readSync: (pids: number[], timeoutMs: number) => M
 
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */
 export class ProcView {
   static readonly VIEW_MAX_AGE_MS = 250;
   readonly asked = new Set<number>();
-  private readonly seen = new Map<number, { at: number; p: FreshProc | "gone" }>();
+  private readonly seen = new Map<number, { at: number; done: number; p: FreshProc | "gone" }>();
   private readonly deadlineAt: number;
   /** Reads older than this (performance.now()) never answer: a re-check sets it to its own start (since). */
   private notBefore = -Infinity;
@@ -507,7 +505,8 @@ export class ProcView {
   constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
   private left() { return Math.min(1000, this.deadlineAt - Date.now()); }
   private keep(at: number, reads: Map<number, FreshRead>) {
-    for (const [pid, p] of reads) { if (p) this.seen.set(pid, { at, p }); else this.seen.delete(pid); }
+    const done = performance.now();
+    for (const [pid, p] of reads) { if (p) this.seen.set(pid, { at, done, p }); else this.seen.delete(pid); }
   }
   async prefetch(pids: Iterable<number>): Promise<void> {
     const at = performance.now(), ms = this.left();
@@ -520,7 +519,7 @@ export class ProcView {
     for (const pid of validPids(pids)) {
       this.asked.add(pid);
       const s = this.seen.get(pid);
-      if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS) out.set(pid, s.p); else missing.push(pid);
+      if (s && s.at >= this.notBefore && now - s.done <= ProcView.VIEW_MAX_AGE_MS) out.set(pid, s.p); else missing.push(pid);
     }
     const ms = this.left();
     if (missing.length && ms < 1) for (const pid of missing) out.set(pid, null); // past the deadline: unknown, nothing read

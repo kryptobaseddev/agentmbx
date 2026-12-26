@@ -11,8 +11,8 @@ import { activityKey, MCP_HEARTBEAT_MS, parseActivity, SHARED_IDLE_MS } from "./
 import { identityGeneration } from "./identity-control.ts";
 import { inspectLeaseProcesses, processGone, UNKNOWN_PROCESS, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 import { livenessOf } from "./liveness.ts";
-import { alive, LIVE_AGENT_MS, sessionRowLive, type MbxNode } from "./node.ts";
-import { processUnread, recordedStartEpochMs } from "./proc.ts";
+import { alive, LIVE_AGENT_MS, SESSION_FRESH_MS, type MbxNode } from "./node.ts";
+import { recordedStartEpochMs, sameProcessState } from "./proc.ts";
 import { allocateProjectMailbox, projectMailboxByKey } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
 import type { Store } from "./store.ts";
@@ -361,8 +361,16 @@ export function leadLiveness(node: MbxNode, o: { agent: string; host: string; ke
   const sessionRunning = (anyId = row.session_id.startsWith("mcp-")): boolean | undefined => {
     const rows = node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND (? OR session_id=?)").all(o.agent, row.cli, anyId ? 1 : 0, row.session_id) as
       { pid: number | null; pid_start: string | null; updated_at: string }[];
-    if (rows.some((r) => sessionRowLive(r, o.now))) return true;
-    return rows.some((r) => r.pid && o.now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && (r.pid_start ? processUnread(r.pid) : alive(r.pid))) ? undefined : false;
+    let unread = false;
+    for (const r of rows) {
+      const age = o.now - Date.parse(r.updated_at);
+      if (!r.pid || !Number.isSafeInteger(r.pid) || r.pid <= 0 || age > LIVE_AGENT_MS) continue;
+      // T1104: one read decides each row, as sessionRowLive would. A row with no recorded birth proves a live session only while fresh.
+      const same = r.pid_start ? sameProcessState(r.pid, r.pid_start) : alive(r.pid) ? (age < SESSION_FRESH_MS || null) : false;
+      if (same) return true;
+      unread ||= same === null;
+    }
+    return unread ? undefined : false;
   };
   // T1031: a lease that expired for want of a heartbeat says nothing about its holder, so that process is still read below.
   const idled = row.released_at !== null && row.release_reason === "idle";

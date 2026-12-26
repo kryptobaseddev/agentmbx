@@ -247,6 +247,28 @@ test("T1101: an unreadable process table never proves the lead's harness session
   assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
 });
 
+for (const fails of [1, 2]) test(`T1104: a failed process table read among successful ones never reads as an ended session (read ${fails} fails)`, t => {
+  const w = world(t);
+  w.lead();
+  w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
+  w.claim("first-lead", LEAD_PID);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" }), seams = { ...procSeams };
+  t.after(() => { Object.assign(procSeams, seams); _resetProcCache(); child.kill("SIGKILL"); });
+  _resetProcCache();
+  const start = "Fri Dec 25 10:00:00 2026";
+  w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,updated_at) VALUES (?,?,?,?,?,?)")
+    .run("first-lead", "claude", "s-first-lead", child.pid!, start, new Date().toISOString());
+  w.procs.set(LEAD_PID, { alive: false, start: null }); // only the MCP server died
+  _resetProcCache();
+  procSeams.platform = "darwin"; // Linux reads /proc, never ps
+  let reads = 0, clock = Date.now();
+  procSeams.ps = () => { if (++reads === fails) throw new Error("ETIMEDOUT"); return `${child.pid} 1 ${start}\n`; };
+  t.mock.method(Date, "now", () => clock += 3000); // the cached table has always expired by the next read
+  const running = w.state(w.T0 + 5 * S).liveness?.session_running;
+  assert.equal(reads, 1, "one read decides, so no other read can hide its failure");
+  assert.equal(running, fails === 1 ? undefined : true);
+});
+
 for (const [what, leaseId] of [["a provisional lease id", `mcp-${LEAD_PID}`], ["an id from before /clear", "native-0"]] as const)
   test(`T1101: a live harness session is found when the lease still has ${what}`, t => {
     const w = world(t);

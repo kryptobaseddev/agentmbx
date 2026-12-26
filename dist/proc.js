@@ -261,7 +261,10 @@ export function residentStartOf(pid) {
     return residentStart.get(pid) ?? null;
 }
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export function sameProcess(pid, start) {
+export const sameProcess = (pid, start) => sameProcessState(pid, start) === true;
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export function sameProcessState(pid, start) {
     if (!pid)
         return false;
     const known = start ? residentStartOf(pid) : null;
@@ -285,7 +288,7 @@ export function sameProcess(pid, start) {
         return !!p && (!start || p.start === start);
     }
     if (start)
-        return false; // can't inspect processes: a recorded start time can't be confirmed, so it isn't
+        return null; // can't inspect processes: a recorded start time can't be confirmed
     try {
         process.kill(pid, 0);
         return true;
@@ -293,13 +296,6 @@ export function sameProcess(pid, start) {
     catch (e) {
         return e.code === "EPERM";
     }
-}
-/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
-export function processUnread(pid) {
-    if (residentStartOf(pid) || probedProc(pid) !== undefined)
-        return false;
-    const view = currentProcView();
-    return view ? !view.lookup(pid) : procTable().size === 0;
 }
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
  *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
@@ -579,7 +575,8 @@ export const procReadSeams = {
 };
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */
@@ -594,9 +591,10 @@ export class ProcView {
     constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
     left() { return Math.min(1000, this.deadlineAt - Date.now()); }
     keep(at, reads) {
+        const done = performance.now();
         for (const [pid, p] of reads) {
             if (p)
-                this.seen.set(pid, { at, p });
+                this.seen.set(pid, { at, done, p });
             else
                 this.seen.delete(pid);
         }
@@ -613,7 +611,7 @@ export class ProcView {
         for (const pid of validPids(pids)) {
             this.asked.add(pid);
             const s = this.seen.get(pid);
-            if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS)
+            if (s && s.at >= this.notBefore && now - s.done <= ProcView.VIEW_MAX_AGE_MS)
                 out.set(pid, s.p);
             else
                 missing.push(pid);

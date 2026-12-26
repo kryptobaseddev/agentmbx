@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.118
+- **A Grok session with its own home folder binds its real session id (T1105).** The daemon's MCP relay read Grok's session list from the daemon's home, not the connecting session's `GROK_HOME`, so such a session held a provisional id and missed session switches. When a process cannot see the holder's Grok profile, a takeover based only on silence is refused.
+- **A slow process read no longer repeats itself (T1106).** The daemon counted a reading's 250 ms life from when the read started, so on a slow or busy host one that took longer was stale on arrival and every process in the caller's ancestry was read again. The life now starts when the reading arrives; a re-check still refuses any read that began before it.
+- **A failed process read cannot make a running lead look gone (T1104).** If the process table failed to read and the next read succeeded within one check, the lead's session could count as ended.
+
 ## 0.5.117
 - **A Claude session with its own config folder binds its real session id (T1078).** The daemon's MCP relay looked for the session file in the daemon's Claude profile, not the connecting session's, so a Claude started with its own `CLAUDE_CONFIG_DIR` (as Orca does for each account) could hold a provisional id and miss `/clear` and resume. Two connectors in one conversation now share one lease.
 - **A lead that crashed gets its own seat back at once (T1101).** A new session claiming the lead's own name with `expected_epoch` no longer waits for the old heartbeat to be 600 s old when the old holder process is proven gone (exited, or its pid reused with a different birth) and no session of it still runs. Any other agent still waits, and a silent, unverified or remote holder is never replaced this way. A harness session whose process could not be read, or that a hook recorded under a newer id than the lease, now counts as possibly running for every lead check.

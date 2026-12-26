@@ -210,7 +210,10 @@ for (const open of [false, true]) test(`the existing MCP heartbeat records ${ope
   else assert.deepEqual(activity, { at, shared: true });
   const first = activity!.at;
   await new Promise(resolve => setTimeout(resolve, 200));
-  if (open) assert.ok(parseActivity(node.store.get(activityKey(lease.name)))!.at > first);
+  // T1106: a slow runner can take longer than 200 ms for the next heartbeat; wait for it, bounded.
+  const last = () => parseActivity(node.store.get(activityKey(lease.name)))!.at;
+  for (let i = 0; open && i < 200 && last() <= first; i++) await new Promise(resolve => setTimeout(resolve, 50));
+  if (open) assert.ok(last() > first);
   else assert.equal(parseActivity(node.store.get(activityKey(lease.name)))?.at, at, "an idle heartbeat does not substitute now");
   assert.equal(Math.floor(lstatSync(path).mtimeMs), at, "heartbeats do not write the rollout");
 });
