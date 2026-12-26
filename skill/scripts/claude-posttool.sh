@@ -1,6 +1,7 @@
 #!/bin/sh
 # Claude PostToolUse hook, fast path (T342). The hook fires on EVERY tool call; steady state is
-# "nothing new", and this wrapper decides that with two small file reads — zero node starts.
+# "nothing new", and this wrapper decides that with two small file reads — zero node starts (T1086: and
+# in the common case no external process at all, only sh builtins).
 # The daemon bumps <cli>-<sid>.marker whenever the hook's decision could change (a delivery, a
 # bind); the full `agentmbx hook post-tool` path records the marker value it processed in
 # <cli>-<sid>.last. marker == last means the decision is provably identical: no output.
@@ -12,7 +13,16 @@
 # high). Invoked with no arguments it falls back to `agentmbx` from PATH.
 set -f
 [ "$#" -ge 1 ] || set -- agentmbx
-json=$(cat 2>/dev/null) || json=""
+# T1086: the common case runs no external process. Claude's hook JSON is one line, so the read builtin takes all of it; a
+# second read sees end of input. Only a second line (or a blank line) makes the shell read the rest with cat, and it then
+# rebuilds the same text $(cat) gives (trailing newlines stripped). stdin is always read to its end: the writer never blocks.
+json=""; l2=""
+if IFS= read -r json; then
+  if IFS= read -r l2; then json=$( { printf '%s\n%s\n' "$json" "$l2"; cat; } 2>/dev/null) || json=""
+  elif [ -n "$l2" ]; then json="$json
+$l2"
+  fi
+fi
 dir="${MBX_HOME:-$HOME/.local/share/agentmbx}/posttool"
 sid=""
 run_full() {
@@ -27,7 +37,13 @@ AGENTMBX_JSON_END
 }
 # Only the TOP-LEVEL "session_id" counts, and only when its value is a string — the same scanner
 # as the statusline adapter (review low: a nested key must never select another session's marker).
-sid=$(printf '%s' "$json" | LC_ALL=C awk '
+# T1086: JSON that starts with that key and a string value is read with parameter expansion (the
+# value up to its closing quote; no closing quote is no id, as in the scanner). Anything else runs the scanner.
+case "$json" in
+  '{"session_id":"'*)
+    sid=${json#'{"session_id":"'}
+    case "$sid" in *'"'*) sid=${sid%%'"'*} ;; *) sid="" ;; esac ;;
+  *) sid=$(printf '%s' "$json" | LC_ALL=C awk '
 BEGIN { RS = "\001" }
 {
   n = length($0); d = 0; ins = 0; esc = 0; tok = ""; key = ""; expectkey = 0; want = 0
@@ -49,10 +65,16 @@ BEGIN { RS = "\001" }
     if (d == 1 && c == ",") { expectkey = 1; key = ""; continue }
     if (d == 1 && c == ":" && key == "session_id") want = 1
   }
-}')
+}') ;;
+esac
 case "$sid" in
   *[!A-Za-z0-9_-]*|'') sid=""; run_full "$@" ;;
 esac
+# T1086: the read builtin settles the steady state when each file is one line with no newline (what posttool.ts writes) and
+# the two are equal and not empty. Any other shape, a missing file included, takes the cat comparison below unchanged.
+m=""; l=""
+if ! IFS= read -r m <"$dir/claude-$sid.marker" 2>/dev/null && [ -n "$m" ] \
+  && ! IFS= read -r l <"$dir/claude-$sid.last" 2>/dev/null && [ "$m" = "$l" ]; then exit 0; fi
 m=$(cat "$dir/claude-$sid.marker" 2>/dev/null) || run_full "$@"
 l=$(cat "$dir/claude-$sid.last" 2>/dev/null) || run_full "$@"
 [ -n "$m" ] && [ "$m" = "$l" ] && exit 0

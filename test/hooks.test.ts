@@ -269,6 +269,76 @@ test("T899: a moved post-tool marker is answered by the daemon with no node star
   assert.ok(existsSync(sentinel), "unbound: full falls through to the node hook");
 });
 
+// T1086: the wrapper decides the common case (top-level session_id first, one line) with sh builtins only, and every other
+// shape takes today's path: the awk scanner for the id and cat for the files. Each case runs under every POSIX sh on the host.
+test("T1086: the post-tool wrapper runs no external process in steady state; every other input shape behaves as before", t => {
+  const script = resolve("skill/scripts/claude-posttool.sh");
+  const root = mkdtempSync(join(tmpdir(), "mbx-t1086-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const home = join(root, "home"), dir = join(home, "posttool"), empty = join(root, "empty-path");
+  mkdirSync(dir, { recursive: true }); mkdirSync(empty);
+  // The "full hook": builtins only, so it runs with an empty PATH too. It records its arguments and the exact stdin it got.
+  const full = join(root, "full"), args = join(root, "args"), got = join(root, "stdin");
+  writeFileSync(full, `#!/bin/sh\nprintf '%s ' "$@" > '${args}'\n: > '${got}'\nwhile IFS= read -r x; do printf '%s\\n' "$x" >> '${got}'; done\n[ -z "$x" ] || printf '%s' "$x" >> '${got}'\n`, { mode: 0o700 });
+  const pair = (sid: string, m: string | null, l: string | null) => {
+    for (const [ext, v] of [["marker", m], ["last", l]] as const) {
+      const f = join(dir, `claude-${sid}.${ext}`); rmSync(f, { force: true }); if (v !== null) writeFileSync(f, v);
+    }
+  };
+  pair("s1", "100-0", "100-0"); // steady
+  pair("moved", "101-1", "100-0"); // the marker moved
+  pair("nl", "100-0\n", "100-0"); // not the shape posttool.ts writes: cat compares (trailing newline stripped), as today
+  pair("other", "100-0", "100-0");
+  const shells = ["/bin/sh", "/bin/dash", "/bin/bash"].filter(existsSync);
+  for (const sh of shells) {
+    const wrap = (input: string, path = "/bin:/usr/bin") => {
+      rmSync(args, { force: true }); rmSync(got, { force: true });
+      const r = spawnSync(sh, [script, full], { input, encoding: "utf8", maxBuffer: 1 << 24,
+        env: { HOME: root, MBX_HOME: home, MBX_HOOK_RELAY: "0", PATH: path } });
+      assert.equal(r.status, 0, `${sh}: ${r.stderr}`);
+      assert.equal(r.stdout, "");
+      return existsSync(args) ? { full: true, args: readFileSync(args, "utf8"), stdin: readFileSync(got, "utf8") } : { full: false };
+    };
+    const skip = (input: string, why: string, path?: string) => assert.equal(wrap(input, path).full, false, `${sh}: ${why} is skipped`);
+    const runs = (input: string, why: string) => {
+      const r = wrap(input);
+      assert.equal(r.full, true, `${sh}: ${why} runs the full hook`);
+      assert.equal(r.args, "hook post-tool --cli claude ", `${sh}: ${why}`);
+      assert.equal(r.stdin, input.replace(/\n+$/, "") + "\n", `${sh}: ${why} hands the full hook the same JSON`);
+    };
+    const one = JSON.stringify({ session_id: "s1", transcript_path: "/t", cwd: "/", hook_event_name: "PostToolUse", tool_name: "Bash" });
+    // Common case: an empty PATH proves no cat, awk or other external process ran; with or without a trailing newline.
+    skip(one, "the common case", empty);
+    skip(`${one}\n`, "the common case with a trailing newline", empty);
+    // A huge single-line tool response (1 MB) takes the same builtin path.
+    const huge = JSON.stringify({ session_id: "s1", cwd: "/", tool_response: { stdout: "y".repeat(1 << 20) } });
+    skip(huge, "1 MB JSON with session_id first", empty);
+    runs(huge.replace('"s1"', '"moved"'), "1 MB JSON whose marker moved");
+    // Not first, nested, not a string, bad characters: today's scanner decides.
+    skip(JSON.stringify({ cwd: "/", session_id: "s1" }), "a top-level session_id that is not first");
+    runs(JSON.stringify({ cwd: "/", tool_input: { session_id: "s1" } }), "a nested session_id only");
+    runs(`{"tool_input":{"session_id":"s1"},"session_id":"missing"}`, "a nested s1 before a top-level unknown id");
+    runs(JSON.stringify({ session_id: 123, cwd: "/" }), "a non-string session_id");
+    runs(JSON.stringify({ session_id: ["s1"], cwd: "/" }), "an array session_id");
+    runs(JSON.stringify({ session_id: "bad id!", cwd: "/" }), "an id with bad characters");
+    runs(`{"session_id":"s1\\"x","cwd":"/"}`, "an id with an escaped quote");
+    runs(`{"session_id":"`, "an id with no closing quote");
+    runs(`{"session_id":""}`, "an empty id");
+    runs("", "no input");
+    // Marker files: missing, moved, half missing, another shape.
+    runs(JSON.stringify({ session_id: "nomarker" }), "a missing marker");
+    pair("halfmissing", "100-0", null);
+    runs(JSON.stringify({ session_id: "halfmissing" }), "a missing last");
+    runs(JSON.stringify({ session_id: "moved" }), "a moved marker");
+    skip(JSON.stringify({ session_id: "nl" }), "a marker with a trailing newline equal after cat");
+    // Multi-line JSON: read to its end, scanned (or matched) as today, and handed to the full hook intact.
+    skip(`{\n  "cwd": "/",\n  "session_id": "other"\n}\n`, "multi-line JSON");
+    skip(`{"session_id":"other",\n"cwd":"/"}`, "multi-line JSON with session_id first");
+    runs(`{\n  "session_id": "moved",\n  "tool_response": "a\\nb"\n}\n\n`, "multi-line JSON whose marker moved");
+    runs(`{"session_id":"moved"}\n\n\n`, "one line followed by blank lines");
+  }
+});
+
 // Review medium 2: every other way a mailbox gains unread mail must also bump the marker.
 test("T342: rename and owner forward bump the fast-path markers", t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-t342-m2-"));
