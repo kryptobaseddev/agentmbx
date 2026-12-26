@@ -167,7 +167,7 @@ export function withHookIdentity<T>(node: MbxNode, cli: string, session: string 
       const rotated = cli === "claude" && claudeSessionId(process.ppid) === session;
       // Hermes: every alias of the one holder differs only in session_id (the canonical check below), so a real id left by an
       // earlier conversation of this process is replaced, never mistaken for a second holder.
-      if (!allowBootstrap || ![...REBINDING_CLIS, "kimi"].includes(cli) || (cli === "kimi" && kimiInstances().some(instance => instance.pid === process.ppid)) || new Set(all.map(d => d.control_key)).size !== 1
+      if (!allowBootstrap || !(REBINDING_CLIS.includes(cli) || cli === "kimi") || (cli === "kimi" && kimiInstances().some(instance => instance.pid === process.ppid)) || new Set(all.map(d => d.control_key)).size !== 1
         || all.some(d => (!d.lease_session_id.startsWith("mcp-") && !rotated) || (!rebinds && !d.session_id.startsWith("mcp-"))
           || !matches(d, rowFor(node, d.agent)) || canonical({ ...d, session_id: "" }) !== canonical({ ...all[0], session_id: "" })))
         throw refused("hook session has no exact current MCP binding");
