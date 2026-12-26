@@ -13,6 +13,7 @@ import { relayFor } from "./relay-client.js";
 import { relayState } from "./relay-v2.js";
 import { cleoSessionOf, resolveStatusIdentity } from "./status-identity.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
+import { hudLine } from "./status-render.js";
 import { sweepPostToolMarkers } from "./posttool.js";
 import { procStart } from "./proc.js";
 import { updateAvailable } from "./update.js";
@@ -33,6 +34,22 @@ export const hudPidV2Path = (home, cli, pid, start) => hudPidPath(home, cli, pid
 export const hudSessionLinePath = (home, cli, sessionId) => join(hudDir(home), `${cli}-${sessionId}.line`);
 export const hudPidLinePath = (home, cli, pid, start) => join(hudDir(home), `${cli}-pid-${pid}-${start.replaceAll(/[^0-9A-Za-z_-]/g, "")}.line`);
 export const hudAlivePath = (home) => join(hudDir(home), ".alive");
+/** T1046: this session's persona as one line, so a custom statusline shows it with a shell `read`, no process spawn. */
+export const hudSessionNamePath = (home, cli, sessionId) => join(hudDir(home), `${cli}-${sessionId}.name`);
+export const HUD_NAME_UNKNOWN = "(unknown)";
+/** T1046: the persona line, from an mbx.status/v2 snapshot only: the name when bound (`mailbox` when the snapshot
+ *  carries it), `(unbound: <reason>)` when the daemon says unbound, else `(unknown)`. Never "unbound" for unknown.
+ *  Names cannot hold parentheses, so the two non-name states can never read as a mailbox. */
+export function hudNameText(v2) {
+    const id = v2.identity;
+    if (id.state === "bound") {
+        const name = typeof v2.mailbox === "string" && v2.mailbox ? v2.mailbox : id.name;
+        return name ? name : HUD_NAME_UNKNOWN;
+    }
+    if (id.state === "unbound")
+        return `(unbound: ${id.lost_to ? `${id.lost_to.name} is held by ${id.lost_to.cli} ${id.lost_to.session}` : "no identity"})`;
+    return HUD_NAME_UNKNOWN;
+}
 const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export const THREADS_BY_TASK_MAX = 10;
@@ -131,29 +148,9 @@ export function hudStatus(node, o) {
 /** New (unread, not yet read) mail; a snapshot from before T650 only has the unacked total. */
 export const newCount = (snap) => snap.new ?? snap.unread;
 /** The pre-rendered statusline segment: the daemon writes it next to each snapshot so the adapter
- *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget). */
-export function hudLine(snap) {
-    const tag = snap.identity.name + (snap.identity.role ? `(${snap.identity.role})` : "");
-    const seg = [tag];
-    // T650: the headline is new mail only; read-but-unacked mail is its own segment, so mail already read (and perhaps
-    // replied to) without an ack no longer looks like it came back after a restart. A pre-T650 snapshot has neither field.
-    const fresh = newCount(snap), read = snap.read ?? 0;
-    if (fresh)
-        seg.push(`${fresh}↑`);
-    if (read)
-        seg.push(`${read} read`);
-    if (snap.needs_reply)
-        seg.push(`${snap.needs_reply}↺`);
-    if (snap.from_owner)
-        seg.push(`owner:${snap.from_owner}`);
-    if (snap.forwarded)
-        seg.push(`${snap.forwarded} fwd`);
-    if (snap.outbox_unsent)
-        seg.push(`${snap.outbox_unsent} unsent`);
-    if (snap.update_available)
-        seg.push(`*v${snap.update_available}`);
-    return `mbx ${seg.join(" ")}`;
-}
+ *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget).
+ *  T1051: rendered by the shared status renderer, so it names the persona as the mod and the sidebar do. */
+export { hudLine };
 // T366: Kimi's `[status_line].command` REPLACES the built-in footer (the T347 premise that `items`
 // and `command` compose was wrong), so every kimi-rendered line is alert-only: with nothing to show
 // (unread == 0) the line is EMPTY and Kimi renders its own footer items untouched; with unread mail
@@ -226,22 +223,37 @@ export function writeHud(node, now = Date.now()) {
             if (row.pid_start && liveStart && liveStart !== row.pid_start)
                 continue;
             const resolved = resolveStatusIdentity(node, row.cli, { sessionId: row.session_id, pid: row.pid });
-            if (resolved.state !== "bound" || !resolved.name)
-                continue; // never render unbound or ambiguous (review low 9)
+            const namePath = hudSessionNamePath(node.home, row.cli, row.session_id);
+            if (resolved.state !== "bound" || !resolved.name) {
+                // never render unbound or ambiguous mail (review low 9); T1046: the persona line still says which state it is
+                let text = HUD_NAME_UNKNOWN;
+                try {
+                    text = hudNameText(hudStatusV2(node, { cli: row.cli, sessionId: row.session_id, agent: null, state: resolved.state,
+                        resolvedBy: "none", candidates: resolved.candidates, lostTo: resolved.lost_to }));
+                }
+                catch { /* no v2 snapshot: unknown */ }
+                wanted.add(namePath);
+                writeIfChanged(namePath, `${text}\n`);
+                continue;
+            }
             const resolvedBy = resolved.resolved_by ?? "none";
             const snapshot = snapshotFor(resolved.name, resolvedBy);
             const sessionPath = hudSessionPath(node.home, row.cli, row.session_id);
             wanted.add(sessionPath);
             writeIfChanged(sessionPath, JSON.stringify(snapshot));
             const v2Path = hudSessionV2Path(node.home, row.cli, row.session_id);
+            let nameText = HUD_NAME_UNKNOWN; // T1046: no v2 snapshot means the persona is unknown, never a guess
             try {
                 const v2 = hudStatusV2(node, {
                     cli: row.cli, sessionId: row.session_id, agent: resolved.name, state: "bound", resolvedBy,
                 }, { v1: snapshot, processes: evidence, now });
                 writeIfChanged(v2Path, JSON.stringify(v2));
                 wanted.add(v2Path);
+                nameText = hudNameText(v2);
             }
             catch { /* v2 metadata failure must not suppress legacy statuslines; stale v2 prunes */ }
+            wanted.add(namePath);
+            writeIfChanged(namePath, `${nameText}\n`);
             const line = cliLine(row.cli, snapshot);
             wanted.add(hudSessionLinePath(node.home, row.cli, row.session_id));
             writeSeg(hudSessionLinePath(node.home, row.cli, row.session_id), line);

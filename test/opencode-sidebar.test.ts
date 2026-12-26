@@ -96,7 +96,7 @@ test("formatStatusV2 renders the bound fixture line-for-line", async () => {
   const { mod, dir } = await loadPlugin();
   try {
     assert.equal(mod.formatStatusV2(FIXTURE_BOUND), "mbx agentmbx-claude(claude) 2↑ 1↺");
-    assert.equal(mod.formatStatusV2(FIXTURE_UNBOUND), "mbx unbound — claim or register a persona", "unbound suppresses any stale counts");
+    assert.equal(mod.formatStatusV2(FIXTURE_UNBOUND), "mbx unbound: no persona — claim or register a persona", "unbound suppresses any stale counts");
     assert.equal(mod.formatStatusV2(null), "mbx disconnected — check agentmbx doctor", "a dead daemon has an actionable state");
     const leaseUnverified = { ...FIXTURE_BOUND, registration: { registered: true, lease: { holder_cli: "claude", holder_session: "s", verified: false } } };
     assert.equal(mod.formatStatusV2(leaseUnverified), "mbx agentmbx-claude(claude) 2↑ 1↺ lease-unverified");
@@ -321,7 +321,7 @@ test("T723: a conversation whose mailbox another conversation now holds shows th
   const { mod, dir } = await loadPlugin();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const lost = { ...FIXTURE_UNBOUND, identity: { name: null, role: null, state: "unbound", lost_to: { name: "axiom-lab-dev", cli: "opencode", session: "ses_eb054f813ffeln2D4EWV1oNkeu" } } };
-  assert.equal(mod.formatStatusV2(lost), "mbx lost axiom-lab-dev — held by opencode ses_eb054f813ffe");
+  assert.equal(mod.formatStatusV2(lost), "mbx unbound: axiom-lab-dev held by opencode ses_eb054f813ffe");
   const [section] = mod.statusSections(lost);
   assert.equal(section?.title, "Mailbox lost");
   assert.match(section?.lines[0] ?? "", /axiom-lab-dev is held by opencode session ses_eb054f813ffeln2D4EWV1oNkeu, not this session/);
