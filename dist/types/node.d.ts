@@ -334,10 +334,12 @@ export declare class MbxNode {
     consumePairToken(id: string, by: string): boolean;
     /** Record a failed join against every live token; burn those that reach the limit. */
     pairTokenFailure(ids: string[]): void;
-    /** Agents whose live session row records this CLEO task (T497). A dead row of a live agent does not count. */
-    taskAgents(task: string): Set<string>;
+    /** T1084: bind task addresses before signing. A host process's cwd is not a persona binding. */
+    private taskDraft;
+    /** Live task presence needs a unique explicit membership. Two checkouts of one CLEO project count once. */
+    taskAgents(task: string, key: string, candidates?: Set<string>, paired?: boolean): Set<string>;
     /** Split recipients into local agent names and remote hosts that must receive the envelope. */
-    route(to: string[], forReceive?: boolean, senderLocal?: ReadonlySet<string>): {
+    route(to: string[], forReceive?: boolean, senderLocal?: ReadonlySet<string>, scope?: Pick<Draft, "project" | "project_key">): {
         local: Set<string>;
         remote: Set<string>;
         warnings: string[];

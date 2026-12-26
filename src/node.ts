@@ -6,7 +6,7 @@ import { kimiHostedCheck } from "./wake-check.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { hostname, homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256, type KeyPair } from "./crypto.ts";
 import { generateEncKeyPair, openBody } from "./body-encryption.ts";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys, type RetiredKeys, type SignedRotation } from "./key-rotation.ts";
@@ -26,7 +26,7 @@ import { bumpWake } from "./wake-bump.ts";
 import { privatePath } from "./private-files.ts";
 import { TASK_RE } from "./presence.ts";
 import { backfillProjectKeys, backfillRegistry, projectOf, resolveProject } from "./registry.ts";
-import { ensureRepoTable, recordRepoAssociation } from "./repo-association.ts";
+import { ensureRepoTable, recordRepoAssociation, repoAssociation } from "./repo-association.ts";
 import { resolveLeadRecipients } from "./lead-record.ts";
 import { isSlotName } from "./project-slot.ts";
 import { autoAckRead } from "./unanswered.ts";
@@ -745,20 +745,46 @@ export class MbxNode {
     }
   }
 
-  /** Agents whose live session row records this CLEO task (T497). A dead row of a live agent does not count. */
-  taskAgents(task: string): Set<string> {
+  /** T1084: bind task addresses before signing. A host process's cwd is not a persona binding. */
+  private taskDraft(d: Draft, sender: string): Draft {
+    if (!d.to.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)))) return d;
+    let project = d.project, key: string | undefined;
+    if (!project) {
+      const projects = projectKeysOf(this.store, sender);
+      if (projects.length !== 1) throw Object.assign(new Error(`task address needs one project for ${sender}. Candidates: ${projects.join(", ") || "none"}`),
+        { code: projects.length ? "TASK_PROJECT_AMBIGUOUS" : "TASK_PROJECT_REQUIRED", projects });
+      if (isAbsolute(projects[0])) project = projects[0];
+      else key = projects[0];
+    }
+    if (project) key = resolveProject(project).cleoId ?? repoAssociation(project).remote_key ?? undefined;
+    if ((d.project_key && key !== d.project_key) || (project && project.length > 300))
+      throw Object.assign(new Error("task address has conflicting or truncated project identity"), { code: "TASK_PROJECT_MISMATCH" });
+    return { ...d, project, project_key: key };
+  }
+
+  /** Live task presence needs a unique explicit membership. Two checkouts of one CLEO project count once. */
+  taskAgents(task: string, key: string, candidates = new Set<string>(), paired = false): Set<string> {
     const out = new Set<string>();
-    const rows = this.store.db.prepare("SELECT agent, pid, pid_start, updated_at FROM sessions WHERE task=?").all(task) as
-      { agent: string; pid: number | null; pid_start: string | null; updated_at: string }[];
-    for (const r of rows) if (r.pid && this.sameSession(r.pid, r)) out.add(r.agent);
+    const rows = this.store.db.prepare(`SELECT s.agent, s.pid, s.pid_start, s.updated_at,
+      json_group_array(DISTINCT coalesce(p.project_key, r.remote_key, p.project)) projects
+      FROM sessions s JOIN identity_projects p ON p.name=s.agent LEFT JOIN project_repos r ON ? AND r.dir=p.project
+      WHERE s.task=? GROUP BY s.cli,s.session_id`).all(Number(paired), task) as
+      { agent: string; pid: number | null; pid_start: string | null; updated_at: string; projects: string }[];
+    for (const r of rows) {
+      if (!r.pid || !this.sameSession(r.pid, r)) continue;
+      const projects: string[] = JSON.parse(r.projects);
+      for (const project of projects) candidates.add(project);
+      if (projects.length === 1 && projects[0] === key) out.add(r.agent);
+    }
     return out;
   }
 
   // ---- addressing --------------------------------------------------------------------------
   /** Split recipients into local agent names and remote hosts that must receive the envelope. */
-  route(to: string[], forReceive = false, senderLocal?: ReadonlySet<string>): { local: Set<string>; remote: Set<string>; warnings: string[]; targets: RouteTarget[] } {
+  route(to: string[], forReceive = false, senderLocal?: ReadonlySet<string>, scope?: Pick<Draft, "project" | "project_key">): { local: Set<string>; remote: Set<string>; warnings: string[]; targets: RouteTarget[] } {
     const local = new Set<string>(), remote = new Set<string>(), warnings: string[] = [], targets: RouteTarget[] = [];
-    const localAgents = new Set(this.agents().filter((a) => a.host === this.host).map((a) => a.name));
+    const agents = this.agents();
+    const localAgents = new Set(agents.filter((a) => a.host === this.host).map((a) => a.name));
     // Broadcasts reach tracked sessions only; shell senders get mail addressed by name. T969: read only for `*` and `role:`, so a
     // named send (often inside a lease's write transaction) never judges session liveness from the process table.
     let liveAgents: Set<string> | null = null;
@@ -779,8 +805,36 @@ export class MbxNode {
       if (t.startsWith("task:")) {
         const id = t.slice(5);
         if (!TASK_RE.test(id)) { warnings.push(`${t}: not a CLEO task id`); continue; }
-        this.taskAgents(id).forEach((a) => { local.add(a); targets.push({ to: t, name: a }); });
-        if (!forReceive) approved.forEach((h) => { remote.add(h); targets.push({ to: t, host: h }); });
+        if (!scope && !forReceive) continue; // assertKnownRecipients checks names before send has a project.
+        const key = !forReceive && scope?.project ? resolveProject(scope.project).key : scope?.project_key;
+        if (!key || (forReceive && isAbsolute(key))) {
+          if (forReceive) { warnings.push("TASK_PROJECT_REQUIRED"); continue; }
+          throw Object.assign(new Error(`${t} requires a project`), { code: "TASK_PROJECT_REQUIRED" });
+        }
+        const candidates = new Set<string>();
+        const matching = this.taskAgents(id, key, candidates, forReceive);
+        matching.forEach((a) => { local.add(a); targets.push({ to: t, name: a }); });
+        if (forReceive) { if (!matching.size) warnings.push("TASK_PROJECT_NO_MATCH"); continue; }
+        // Signed peer directories currently advertise git origins. The receiver still requires the exact signed project key.
+        const hosts = new Set<string>();
+        if (scope?.project_key && approved.length) {
+          const keys = new Set([scope.project_key]);
+          if (scope.project) {
+            const origin = repoAssociation(scope.project).remote_key;
+            if (origin) keys.add(origin);
+          } else {
+            const rows = this.store.db.prepare(`SELECT DISTINCT r.remote_key FROM identity_projects p
+              JOIN project_repos r ON r.dir=p.project WHERE p.project_key=? AND r.remote_key IS NOT NULL`).all(key);
+            for (const row of rows) keys.add(String(row.remote_key));
+          }
+          for (const a of agents) if (approved.includes(a.host) && a.project_keys?.some(k => keys.has(k))) hosts.add(a.host);
+        }
+        if (!matching.size && !hosts.size) {
+          const projects = [...candidates].sort();
+          throw Object.assign(new Error(`${t} has no unique live binding in ${key}. Candidates: ${projects.join(", ") || "none"}`),
+            { code: candidates.has(key) ? "TASK_PROJECT_AMBIGUOUS" : "TASK_PROJECT_NO_MATCH", projects });
+        }
+        hosts.forEach(h => { remote.add(h); targets.push({ to: t, host: h }); });
         continue;
       }
       if (t === "owner") { local.add("owner"); targets.push({ to: t, name: "owner" }); continue; }
@@ -878,7 +932,7 @@ export class MbxNode {
     const pub = this.ownerPub;
     if (!pub) throw new Error("no owner key on this machine: run 'agentmbx owner init'");
     const to = rewriteProjectAliases(this, resolveLeadRecipients(this, "owner", d.to, d.project).to, d.project).to; // before the owner signs, like the lead tokens
-    const req = ownerSignRequest(buildEnvelope({ ...d, to, from: `owner@${this.host}` }), pub);
+    const req = ownerSignRequest(buildEnvelope({ ...this.taskDraft(d, "owner"), to, from: `owner@${this.host}` }), pub);
     return this.send({ ...d, to, from: "owner" }, undefined, undefined, withOwnerSig(req.envelope, (await sign(req.payload)).sig));
   }
 
@@ -902,7 +956,7 @@ export class MbxNode {
     if (!prebuilt && d.reply_to) try { replySender = this.message(d.reply_to, fromName)?.from_addr ?? null; } catch { /* unknown or ambiguous parent: no exemption */ }
     const project = prebuilt ? { to: lead.to, notes: [] as string[] } : rewriteProjectAliases(this, lead.to, d.project, replySender);
     const to = project.to;
-    let e = prebuilt ?? buildEnvelope({ ...d, to, from: `${fromName}@${this.host}`, known_projects: d.known_projects ?? this.knownProjects() });
+    let e = prebuilt ?? buildEnvelope({ ...this.taskDraft(d, fromName), to, from: `${fromName}@${this.host}`, known_projects: d.known_projects ?? this.knownProjects() });
     stage("send: lead and project aliases, build envelope");
     // Positive host attestation comes from the current lease operation, never a draft flag.
     // A prebuilt owner-signed envelope is immutable: changing metadata would invalidate its approval.
@@ -921,7 +975,7 @@ export class MbxNode {
       }
     }
     stage("send: sender attestation and provenance");
-    const r = this.route(e.to);
+    const r = this.route(e.to, false, undefined, e.meta);
     stage("send: route recipients (fan-out)");
     // T583: an urgent send mentions the agents its recipients resolved to (lead, role:, task: and project aliases included),
     // before signing, so wantsWake treats message and reply mail as wake-worthy for them. A nameless remote target can't be named.
@@ -1010,7 +1064,9 @@ export class MbxNode {
     // a pruned message is a duplicate too: a relay restore or a late retry must not deliver acked, pruned mail again (T167)
     if (this.store.hasMessage(e.id) || this.store.wasPruned(e.id)) return "duplicate";
     const auth = storedEnv.authority ? checkAuthority(storedEnv, peer.owner_pubkey, this.revoked()) : null;
-    const r = this.route(e.to, true, new Set(e.meta.local_names ?? []));
+    const r = this.route(e.to, true, new Set(e.meta.local_names ?? []), e.meta);
+    const refusal = r.warnings.find(w => w.startsWith("TASK_PROJECT_"));
+    if (refusal && !r.local.size) return `rejected:${refusal}`;
     // T493: a peer reaches a project mailbox only by its allocated slot. Any other slot-shaped name is not a mailbox here, and delivering
     // to it would only mint a phantom delivery nobody can read.
     for (const a of [...r.local]) if (isSlotName(a) && !projectMailboxBySlot(this.store, a)) {

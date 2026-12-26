@@ -2869,8 +2869,8 @@
   },
   "module:src/node.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Imported by about 60 src modules; MbxNode, the mailbox core (send, read, ack, identities). Central; read header and exports only (1693 lines).",
+   "review": "source-reviewed",
+   "reason": "Keep one mailbox core for session binding, transactional delivery, lease-bound replay, per-copy acknowledgement and wake decisions (src/node.ts:272–387, 944–1118, 1501–1531, 1608–1673). Task routing now checks project membership on send and paired receive (748–840, 978, 1067). Task threads still load all matching threads before slicing a page (1710–1734).",
    "tests": [
     "ack-survives-restart.test.ts",
     "ack.test.ts",

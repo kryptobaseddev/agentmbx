@@ -17,6 +17,7 @@ import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { loopSeams } from "../src/proc.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
+import { noteProject } from "../src/registry.ts";
 
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
 
@@ -87,6 +88,7 @@ test("T1062: role: and task: audiences judge a separate session process from the
   const kid = spawn("sleep", ["60"], { stdio: "ignore" });
   t.after(() => { kid.kill(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   n.registerAgent("mcp-user"); n.registerAgent("worker", { role: "builder" });
+  noteProject(n.store, "worker", project, true);
   // The audience's session is neither the server nor its parent: only a table read answers whether it is live.
   bindWakeLease(n, { agent: "worker", cli: "claude", session_id: "worker-session", pid: kid.pid!, cwd: project });
   n.store.db.prepare("UPDATE sessions SET task='T42' WHERE agent='worker'").run();
