@@ -571,7 +571,9 @@ export function claudeSessionId(pid: number, start?: string | null): string | nu
     if (typeof id !== "string" || !id.trim()) return null;
     // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
     // this one: a file an earlier process with this pid left behind names another conversation, and an unknown birth proves nothing.
-    if (start !== undefined && typeof file.procStart === "string" && file.procStart && (!start || !recordedStartMatches(file.procStart, start))) return null;
+    // Claude writes procStart as a UTC lstart with no prefix ("Sat Dec 26 05:03:22 2026"), so it is read as ps-utc.
+    const recorded = typeof file.procStart === "string" && file.procStart ? (/^[A-Z]/.test(file.procStart) ? `ps-utc:${file.procStart}` : file.procStart) : null;
+    if (start !== undefined && recorded && (!start || !recordedStartMatches(recorded, start))) return null;
     return id;
   } catch { return null; }
 }

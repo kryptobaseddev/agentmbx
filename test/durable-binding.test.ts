@@ -5,13 +5,15 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
 import { registerIdentity } from "../src/registry.ts";
+import { heldByResumedConversation } from "../src/identity-control.ts";
+import { claudeSessionId } from "../src/proc.ts";
 
 const bin = resolve("bin/agentmbx.js");
 const DEAD = 2 ** 22 + 7531;
@@ -24,7 +26,8 @@ const fs = require("fs"), path = require("path"), cp = require("child_process");
 const [cli, sid, birth, entry] = process.argv.slice(1);
 if (cli === "claude") {
   const dir = path.join(process.env.HOME, ".claude/sessions"); fs.mkdirSync(dir, { recursive: true });
-  const lstart = cp.execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8" }).trim();
+  // Claude records its birth as a UTC lstart with no prefix, whatever the host's zone.
+  const lstart = cp.execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC" } }).trim();
   fs.writeFileSync(path.join(dir, process.pid + ".json"), JSON.stringify({ pid: process.pid, sessionId: sid,
     procStart: birth === "wrong" ? "Thu Jan  1 00:00:00 2026" : lstart }));
 }
@@ -50,7 +53,8 @@ function setup(t: TestContext, cli: string) {
     for (const d of [home, fakeHome]) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const env: Record<string, string> = { ...process.env, HOME: fakeHome, MBX_HOME: home, MBX_CLI: cli, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1",
-    MBX_GROK_SESSIONS_FILE: join(fakeHome, "grok-sessions.json") } as Record<string, string>;
+    MBX_GROK_SESSIONS_FILE: join(fakeHome, "grok-sessions.json"),
+    TZ: "America/Los_Angeles" } as Record<string, string>; // a non-UTC host: Claude's UTC procStart must still match
   for (const k of ["MBX_AGENT", "MBX_ROLE", "CLAUDE_CONFIG_DIR"]) delete env[k];
   /** A conversation that held `name` before the crash: its binding, its session row and its lease, whose holder is gone. */
   const crashed = (name: string, sid: string, o: { released?: boolean } = {}) => {
@@ -167,4 +171,22 @@ test("a mailbox the recorded conversation explicitly released is no longer held 
   n.store.db.prepare("DELETE FROM kv WHERE k='name:claude:conv-old'").run(); // an explicit release deletes the binding
   n.keepName("claude", "conv-new", "orbit-dev");
   assert.equal((await (await provider("conv-new"))()).agent, "orbit-dev");
+});
+
+test("a lease's own id is never held against it, and Claude's UTC procStart matches on a non-UTC host (T1075)", t => {
+  const { n, crashed } = setup(t, "claude");
+  crashed("orbit-dev", "mcp-4242"); // a server restarted with its carried key, still on its provisional id
+  n.keepName("claude", "mcp-4242", "orbit-dev");
+  assert.equal(heldByResumedConversation(n.store, "orbit-dev", "claude", "mcp-4242"), null);
+  // Claude's writer format: a UTC lstart, no prefix. The live start here is a local-zone lstart of the same moment.
+  const dir = mkdtempSync(join(tmpdir(), "mbx-durable-cfg-")), prior = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, TZ: process.env.TZ };
+  t.after(() => { for (const [k, v] of Object.entries(prior)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } rmSync(dir, { recursive: true, force: true }); });
+  process.env.CLAUDE_CONFIG_DIR = dir; process.env.TZ = "America/Los_Angeles"; // a non-UTC host, as CI's UTC runner is not
+  mkdirSync(join(dir, "sessions"));
+  const at = new Date(Date.UTC(2026, 11, 26, 5, 3, 22));
+  writeFileSync(join(dir, "sessions/777.json"), JSON.stringify({ pid: 777, sessionId: "ddc09244", procStart: "Sat Dec 26 05:03:22 2026" }));
+  const local = `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.getDay()]} Dec ${String(at.getDate()).padStart(2)} ${[at.getHours(), at.getMinutes(), at.getSeconds()].map(v => String(v).padStart(2, "0")).join(":")} ${at.getFullYear()}`;
+  assert.equal(claudeSessionId(777, local), "ddc09244");
+  assert.equal(claudeSessionId(777, "ps-utc:Sat Dec 26 05:03:23 2026"), null, "another birth names nothing");
+  assert.equal(claudeSessionId(777, null), null, "an unknown birth proves nothing");
 });

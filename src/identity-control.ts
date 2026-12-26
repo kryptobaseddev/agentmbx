@@ -49,9 +49,9 @@ export type RecordedConversation = { cli: string; session_id: string };
  * Null when there is no lease, the conversation forgot the mailbox, or a provisional lease names no single real id:
  * nothing then is recorded, and nothing is guessed.
  */
-export function recordedConversation(store: Store, name: string): RecordedConversation | null {
+export function recordedConversation(store: Store, name: string, exempt?: { cli: string; sid: string }): RecordedConversation | null {
   const lease = store.db.prepare("SELECT cli,session_id,key_fp FROM identity_leases WHERE name=?").get(name) as { cli: string; session_id: string; key_fp: string } | undefined;
-  if (!lease) return null;
+  if (!lease || (exempt && lease.cli === exempt.cli && lease.session_id === exempt.sid)) return null;
   let sid = lease.session_id;
   if (sid.startsWith("mcp-")) {
     const ids = new Set((store.db.prepare("SELECT session_id,session_key FROM sessions WHERE agent=? AND cli=? AND session_key IS NOT NULL AND session_id NOT GLOB 'mcp-*'")
@@ -64,7 +64,8 @@ export function recordedConversation(store: Store, name: string): RecordedConver
 
 /** T1075: the other conversation an automatic resume of `name` by (cli, sid) must leave the mailbox to, or null when it may resume. */
 export function heldByResumedConversation(store: Store, name: string, cli: string, sid: string, rootSid?: string): RecordedConversation | null {
-  const rec = recordedConversation(store, name);
+  // The lease's own id (a provisional `mcp-*` one too, e.g. a server restarted with its carried key) is this conversation's.
+  const rec = recordedConversation(store, name, { cli, sid });
   return rec && !(rec.cli === cli && (rec.session_id === sid || rec.session_id === rootSid)) ? rec : null;
 }
 

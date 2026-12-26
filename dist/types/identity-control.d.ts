@@ -52,7 +52,10 @@ export type RecordedConversation = {
  * Null when there is no lease, the conversation forgot the mailbox, or a provisional lease names no single real id:
  * nothing then is recorded, and nothing is guessed.
  */
-export declare function recordedConversation(store: Store, name: string): RecordedConversation | null;
+export declare function recordedConversation(store: Store, name: string, exempt?: {
+    cli: string;
+    sid: string;
+}): RecordedConversation | null;
 /** T1075: the other conversation an automatic resume of `name` by (cli, sid) must leave the mailbox to, or null when it may resume. */
 export declare function heldByResumedConversation(store: Store, name: string, cli: string, sid: string, rootSid?: string): RecordedConversation | null;
 export declare const heldByResumedMessage: (name: string, rec: RecordedConversation) => string;
