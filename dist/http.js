@@ -844,7 +844,7 @@ function directoryAgents(node) {
         }
         return {
             name: a.name, role: a.role, cli: a.cli, description: a.description, last_seen: a.last_seen,
-            state, harness, project_keys: [...keys].sort(),
+            state, harness, project_keys: [...keys].sort(), task_scope: 1,
         };
     });
 }
@@ -923,14 +923,17 @@ function verifiedColumns(a) {
  * so a name that left the list cannot stay live. An unsigned directory writes the five legacy fields and
  * leaves the verified columns null.
  */
-function storeDirectory(node, host, agents, signed) {
+function storeDirectory(node, host, agents, signed, signer) {
     node.store.tx(() => {
-        noteDirectory(node, host, agents.slice(0, 500).flatMap((a) => directoryFive(a)?.name ?? []), signed); // T775: roster age and membership
+        // Project keys predate scoped task routing. Only a verified, sequenced roster can opt in.
+        const rows = agents.slice(0, 500);
+        const scoped = signer && rows.some(a => a?.task_scope === 1 && verifiedColumns(a));
+        noteDirectory(node, host, rows.flatMap(a => directoryFive(a)?.name ?? []), signed, Date.now(), scoped ? signer : undefined);
         node.store.db.prepare("UPDATE agents SET state=NULL, harness=NULL, project_keys=NULL WHERE host=?").run(host);
         const upsert = node.store.db.prepare(`INSERT INTO agents (name,host,role,cli,description,last_seen,state,harness,project_keys) VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(name,host) DO UPDATE SET role=excluded.role, cli=excluded.cli, description=excluded.description, last_seen=excluded.last_seen,
       state=excluded.state, harness=excluded.harness, project_keys=excluded.project_keys`);
-        for (const raw of agents.slice(0, 500)) {
+        for (const raw of rows) {
             const row = directoryFive(raw);
             if (!row)
                 continue;
@@ -973,7 +976,7 @@ export async function refreshDirectory(node, f = fetch) {
                     node.store.audit("directory.stale", { host: p.host, seq: j.seq, reason: "an older roster than the one already stored" });
                     continue;
                 }
-                storeDirectory(node, p.host, j.agents, true);
+                storeDirectory(node, p.host, j.agents, true, seq === null ? undefined : p.pubkey);
                 if (seq !== null)
                     node.store.set(PEER_DIRECTORY_SEQ_PREFIX + p.host, String(seq));
                 acceptPeerProjects(node, p, j); // T493: the project mailboxes it hosts, checked under the same pinned key

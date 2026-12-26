@@ -17,6 +17,7 @@ import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { loopSeams } from "../src/proc.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
+import { noteProject } from "../src/registry.ts";
 
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
 
@@ -87,6 +88,7 @@ test("T1062: role: and task: audiences judge a separate session process from the
   const kid = spawn("sleep", ["60"], { stdio: "ignore" });
   t.after(() => { kid.kill(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   n.registerAgent("mcp-user"); n.registerAgent("worker", { role: "builder" });
+  noteProject(n.store, "worker", project, true);
   // The audience's session is neither the server nor its parent: only a table read answers whether it is live.
   bindWakeLease(n, { agent: "worker", cli: "claude", session_id: "worker-session", pid: kid.pid!, cwd: project });
   n.store.db.prepare("UPDATE sessions SET task='T42' WHERE agent='worker'").run();
@@ -106,6 +108,11 @@ test("T1062: role: and task: audiences judge a separate session process from the
     cwd: project, env: { PATH: process.env.PATH!, MBX_HOME: n.home, HOME: root, MBX_NO_DESKTOP: "1", AGENTMBX_DEV: "1", MBX_AGENT: "mcp-user", MBX_CLI: "claude" } }));
   try {
     assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true);
+    const unbound = await client.callTool({ name: "mbx_send", arguments: { to: ["task:T42"], subject: "unbound", body: "x" } });
+    assert.equal(unbound.isError, true);
+    assert.match(JSON.stringify(unbound.content), /--project/);
+    assert.equal(n.inbox("worker").length, 0);
+    noteProject(n.store, "mcp-user", project, true);
     for (const to of ["role:builder", "task:T42"]) {
       await delay(2_100); // the process table aged out: the send's own prefetch must read it for the audience
       const r = await client.callTool({ name: "mbx_send", arguments: { to: [to], subject: `to ${to}`, body: "x" } });
