@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A daemon restart no longer unbinds every session (T1063).** Stopping the daemon (an upgrade's `launchctl kickstart -k`) retired each relayed session's MCP server as if the session had ended, releasing its lease and deleting its binding, so every live identity on the host went unbound until reclaimed by hand. A lost daemon connection now detaches instead: the lease, binding and identity control stay, the session keys are left for the same shim pid, and when the shim registers with the restarted daemon its server re-claims the same lease idempotently (same token, no release then claim). A build handover by exec does the same. Only a session end releases: the shim's stdin EOF, an explicit release, or a proven-dead holder. A daemon that crashed without stopping leaves no keys and keeps the previous release-and-resume path.
+- **A daemon restart no longer unbinds every session (T1063).** Stopping the daemon (an upgrade's `launchctl kickstart -k`) retired each relayed session's MCP server as if the session had ended, releasing its lease and deleting its binding, so every live identity on the host went unbound until reclaimed by hand. A lost daemon connection now detaches instead: the lease, binding and identity control stay, the session keys are left for the same shim pid, and when the shim registers with the restarted daemon its server re-claims the same lease idempotently (same token, no release then claim). A build handover to a fresh generation still retires the old one, as before. Only a session end releases: the shim's stdin EOF, an explicit release, or a proven-dead holder. A daemon that crashed without stopping leaves no keys and keeps the previous release-and-resume path.
 
 ## 0.5.113
 

@@ -848,8 +848,8 @@ async function configureMcp(server, node, startupClosed, p) {
     // One MCP process serving many conversations: the Codex/OpenCode transports and hosted Kimi (desktop app, kimi web).
     const hosted = env.cli === "kimi" && kimiMultiHost(env.ppid);
     // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
-    // T1063: so does a daemon restart (the shim registers again, resumed) and a build handover (exec, same pid and birth).
-    const carried = p.env[REEXEC_ENV] || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
+    // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
+    const carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
     const base = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
     if (detached?.base?.released) {
         base.agent = detached.base.agent ?? "";
@@ -1819,7 +1819,7 @@ async function configureMcp(server, node, startupClosed, p) {
                     // provably spawned: a failure here leaves this server fully serving (T441).
                     const detached = detachedReloadSchema.parse(detachedForReload());
                     // Subsequent requests belong to the replacement's reader, as on a build-only handover.
-                    handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, handoverRetire());
+                    handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire);
                 }
                 throw e;
             }
@@ -1856,7 +1856,7 @@ async function configureMcp(server, node, startupClosed, p) {
                         }
                         catch { /* already closed */ }
                     };
-                    if (!handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, handoverRetire(), abortHandover))
+                    if (!handOverToFreshProcess(true, bound(base) ? base.agent : undefined, handoverProvider(node, env.ppid), detached, retire, abortHandover))
                         abortHandover();
                 };
             }
@@ -2854,11 +2854,10 @@ async function configureMcp(server, node, startupClosed, p) {
         }
     };
     /**
-     * T1063: losing the transport without the session ending (a daemon stop, a build handover by exec) is not a release. Every lease,
+     * T1063: losing the daemon connection without the session ending (a daemon stop) is not a release. Every lease,
      * binding and control stays, and the session keys are left for this pid's next server, whose claim is then the idempotent
      * same-holder claim (same token). With no process birth to bind the keys to, it retires as before.
      */
-    let carriedAway = false;
     const detach = () => {
         if (closed)
             return;
@@ -2866,7 +2865,7 @@ async function configureMcp(server, node, startupClosed, p) {
         if (!start)
             return retire();
         carryKeys(node.home, { pid: p.pid, start, base: base.key, sessions: Object.fromEntries([...states].map(([sid, s]) => [sid, s.key])) });
-        closed = carriedAway = true;
+        closed = true;
         localRpc?.stop();
         for (const timer of timers)
             clearInterval(timer);
@@ -2874,21 +2873,12 @@ async function configureMcp(server, node, startupClosed, p) {
             dispose();
         process.off("exit", retire);
     };
-    // A build handover by exec keeps this pid and birth, so it passes the leases on; the legacy spawn child is another process.
-    const handoverRetire = () => typeof process.execve === "function" ? detach : retire;
-    // This process exiting after a detach (its exec failed) is the session's end after all: nothing will re-claim the keys.
-    lc?.onShutdown(() => {
-        try {
-            if (carriedAway) {
-                carriedAway = closed = false;
-                dropCarriedKeys(node.home, p.pid);
-            }
-            retire();
-        }
-        finally {
-            node.close();
-        }
-    });
+    lc?.onShutdown(() => { try {
+        retire();
+    }
+    finally {
+        node.close();
+    } });
     server.server.onclose = () => lc ? lc.shutdown() : retire();
     // Only a session end (the shim's EOF, its harness gone) releases; a daemon stop detaches and the shim registers again.
     if (p.relay)
