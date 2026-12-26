@@ -8,12 +8,14 @@ import { claudeSessionId } from "./proc.js";
 import { inspectLeaseProcess } from "./identity-leases.js";
 import { sessionHint, sessionHintKey } from "./registry.js";
 /**
- * T1045: the provider pids whose own hooks reported `sid` (a session hint naming it) when no binding row names it: a
+ * T1045: the Claude pids whose own hooks reported `sid` (a session hint naming it) when no binding row names it: a
  * provider that continued under a new id (`claude --resume`) while its MCP server holds the old one. Reads no process,
  * so the daemon can read these pids' births off its loop first. Hint freshness and birth are checked by the resolver.
  */
 export function statusHintPids(node, cli, sid) {
-    if (!/^[a-z][a-z0-9-]*$/.test(cli) || node.store.db.prepare("SELECT 1 FROM sessions WHERE cli=? AND session_id=?").get(cli, sid))
+    // Claude only: its server follows the same hint (mcp.ts), so a new id under that process is the same conversation. A Kimi
+    // or Grok process's other session id is another conversation, which must still read unbound.
+    if (cli !== "claude" || node.store.db.prepare("SELECT 1 FROM sessions WHERE cli=? AND session_id=?").get(cli, sid))
         return [];
     const prefix = sessionHintKey(cli, 0).slice(0, -1);
     return node.store.db.prepare("SELECT k FROM kv WHERE k GLOB ? AND json_valid(v) AND json_extract(v,'$.session_id')=?").all(`${prefix}*`, sid)

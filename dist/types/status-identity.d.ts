@@ -18,7 +18,7 @@ export type StatusBirth = (pid: number) => {
     start: string | null;
 };
 /**
- * T1045: the provider pids whose own hooks reported `sid` (a session hint naming it) when no binding row names it: a
+ * T1045: the Claude pids whose own hooks reported `sid` (a session hint naming it) when no binding row names it: a
  * provider that continued under a new id (`claude --resume`) while its MCP server holds the old one. Reads no process,
  * so the daemon can read these pids' births off its loop first. Hint freshness and birth are checked by the resolver.
  */

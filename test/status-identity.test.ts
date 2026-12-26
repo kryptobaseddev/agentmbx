@@ -61,6 +61,10 @@ test("T1045 AC1: a live session hint naming the reported id resolves through tha
   assert.deepEqual(resolveStatusIdentity(n, "claude", { sessionId: "68c3e237-old", birth }), { name: "agentmbx-lead", state: "bound", resolved_by: "session_id" });
   assert.equal(resolveStatusIdentity(n, "codex", { sessionId: "2406427c-new", birth }).state, "unbound", "a claude hint never answers another provider");
   assert.equal(resolveStatusIdentity(n, "claude", { sessionId: "someone-else", birth }).state, "unbound", "an id no hint names stays unbound");
+  // A Kimi process's other session id is another conversation: its hint never resolves the process's binding.
+  n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,cwd,pid,session_key,channel,updated_at) VALUES ('agentmbx-lead','kimi','k-old','/p',72410,NULL,0,?)").run(new Date().toISOString());
+  recordSessionHint(n.store, "kimi", 72410, "ps-utc:Fri Dec 25 16:23:03 2026", "k-new");
+  assert.equal(resolveStatusIdentity(n, "kimi", { sessionId: "k-new", birth }).state, "unbound");
 });
 
 test("T1045 AC3: a dead or reborn pid, an expired hint, or two live bindings never resolve a name", (t) => {
