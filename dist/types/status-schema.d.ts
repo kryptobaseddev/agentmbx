@@ -65,6 +65,16 @@ export interface StatusV2 {
     devices: StatusV2Device[];
     project: StatusV2Project | null;
     resolved_by: StatusV2ResolvedBy;
+    mailbox?: string | null;
+    harness_session_id?: string | null;
+    cleo_session_id?: string | null;
+    unread?: number;
+    threads_by_task?: {
+        task: string;
+        unread: number;
+        threads: number;
+        last_activity: string;
+    }[];
 }
 export declare const AGENTS_V1_SCHEMA: "mbx.agents/v1";
 /** live: a verified session holds it. idle: held by a shared-process conversation quiet for 10 min (claimable).

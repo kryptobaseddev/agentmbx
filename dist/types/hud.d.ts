@@ -42,6 +42,30 @@ export declare const hudPidV2Path: (home: string, cli: string, pid: number, star
 export declare const hudSessionLinePath: (home: string, cli: string, sessionId: string) => string;
 export declare const hudPidLinePath: (home: string, cli: string, pid: number, start: string) => string;
 export declare const hudAlivePath: (home: string) => string;
+/** T1046: this session's persona as one line, so a custom statusline shows it with a shell `read`, no process spawn. */
+export declare const hudSessionNamePath: (home: string, cli: string, sessionId: string) => string;
+export declare const HUD_NAME_UNKNOWN = "(unknown)";
+/** T1046: the persona line, from an mbx.status/v2 snapshot only: the name when bound (`mailbox` when the snapshot
+ *  carries it), `(unbound: <reason>)` when the daemon says unbound, else `(unknown)`. Never "unbound" for unknown.
+ *  Names cannot hold parentheses, so the two non-name states can never read as a mailbox. */
+export declare function hudNameText(v2: {
+    identity: {
+        name: string | null;
+        state: string;
+        lost_to?: StatusLostTo;
+    };
+    mailbox?: unknown;
+}): string;
+/** T1066: the mailbox's unread copies grouped by the CLEO task ids their envelopes reference, bounded to THREADS_BY_TASK_MAX. */
+export interface TaskThreadCount {
+    task: string;
+    unread: number;
+    threads: number;
+    last_activity: string;
+}
+export declare const THREADS_BY_TASK_MAX = 10;
+/** T1066: `name`'s own unread copies by task: the top THREADS_BY_TASK_MAX tasks by unread count, then latest activity. */
+export declare const unreadByTask: (node: MbxNode, name: string) => TaskThreadCount[];
 /** Build one mbx.status/v1 snapshot. `from_owner` re-checks authority now, so a revoked grant drops out. */
 export declare function hudStatus(node: MbxNode, o: {
     agent: string | null;
