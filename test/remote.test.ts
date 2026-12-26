@@ -393,6 +393,133 @@ test("remote watch: polls at the interval and prints each unread message once", 
   } finally { h.cleanup(); }
 });
 
+test("remote inbox: continue an empty unread page in the same scope without an ack", async () => {
+  const calls: unknown[] = [];
+  const h = harness({ mcp: mcpHub((name, args) => {
+    calls.push([name, args]);
+    return args.cursor ? { messages: [{ id: "last" }], next_cursor: null, truncated: false }
+      : { messages: [], next_cursor: "2000", truncated: true };
+  }) });
+  try {
+    h.seed({});
+    const args = ["inbox", "--project", "demo", "--limit", "5"];
+    assert.equal(await remoteMain(args, h.deps), 0);
+    assert.match(h.out.join("\n"), /--cursor 2000/);
+    assert.doesNotMatch(h.out.join("\n"), /No unread mail|read and ack|--all/);
+    assert.equal(await remoteMain([...args, "--cursor", "2000", "--json"], h.deps), 0);
+    assert.deepEqual(JSON.parse(h.out.at(-1)!).messages, [{ id: "last" }]);
+    assert.deepEqual(calls, [["mbx_catchup", { project: "demo", limit: 5 }], ["mbx_catchup", { project: "demo", limit: 5, cursor: "2000" }]]);
+  } finally { h.cleanup(); }
+});
+
+test("remote watch: continue through a filtered page, then read only the tail for the next arrival", async () => {
+  const ids = Array.from({ length: 206 }, (_, i) => ({ id: "mail-" + i }));
+  const cursors: unknown[] = [];
+  const h = harness({ mcp: mcpHub((name, args) => {
+    assert.equal(name, "mbx_catchup");
+    assert.equal(args.project, "demo");
+    assert.equal(args.limit, 100);
+    cursors.push(args.cursor);
+    assert.ok(cursors.length <= 8);
+    if (!args.cursor) return { messages: ids.slice(0, 100), next_cursor: "100", truncated: true };
+    if (args.cursor === "100") return { messages: [], next_cursor: "2100", truncated: true };
+    if (args.cursor === "2100") return { messages: ids.slice(100, 200), next_cursor: "2200", truncated: true };
+    return { messages: ids.slice(200, cursors.length === 4 ? 205 : 206), next_cursor: null, truncated: false };
+  }) });
+  try {
+    h.seed({});
+    let polls = 0;
+    h.deps.sleep = async () => {
+      assert.equal(h.out.length, 205 + polls);
+      if (++polls === 2) h.abort();
+    };
+    assert.equal(await remoteMain(["watch", "--project", "demo", "--json"], h.deps), 0, h.err.join("\n"));
+    assert.deepEqual(cursors, [undefined, "100", "2100", "2200", "2200"]);
+    assert.deepEqual(h.out.map(l => JSON.parse(l)), ids);
+  } finally { h.cleanup(); }
+});
+
+test("remote watch: yield after a bounded run of empty pages, carry the cursor and stop promptly", async () => {
+  let pages = 0;
+  let firstPause = 0;
+  const h = harness({ mcp: mcpHub((_, args) => {
+    assert.equal(args.cursor, pages ? String(pages) : undefined);
+    assert.ok(++pages <= 11);
+    if (firstPause) h.abort();
+    return { messages: [], truncated: true, next_cursor: String(pages) };
+  }) });
+  try {
+    h.seed({});
+    h.deps.sleep = async () => { firstPause = pages; };
+    assert.equal(await remoteMain(["watch"], h.deps), 0, h.err.join("\n"));
+    assert.equal(firstPause, 10);
+    assert.equal(pages, 11);
+  } finally { h.cleanup(); }
+});
+
+test("remote watch: fail visibly on stalled, backward, absent or malformed continuation", async () => {
+  for (const cursor of ["10", "9", null, "junk"]) {
+    let calls = 0;
+    const h = harness({ mcp: mcpHub(() => {
+      assert.ok(++calls <= 2);
+      return { messages: [], truncated: true, next_cursor: calls === 1 ? "10" : cursor };
+    }) });
+    try {
+      h.seed({});
+      h.deps.sleep = async () => { h.abort(); };
+      assert.equal(await remoteMain(["watch", "--json"], h.deps), REMOTE_EXIT.ERROR);
+      assert.equal(JSON.parse(h.err.at(-1)!).error.code, "bad-cursor");
+      assert.equal(calls, 2);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("remote watch: an older hub can omit cursors without receiving one", async () => {
+  let calls = 0;
+  const h = harness({ mcp: mcpHub((_, args) => {
+    assert.deepEqual(args, { limit: 100 });
+    return { messages: [{ id: "one" }], truncated: ++calls === 1 };
+  }) });
+  try {
+    h.seed({});
+    h.deps.sleep = async () => { if (calls === 2) h.abort(); };
+    assert.equal(await remoteMain(["watch", "--json"], h.deps), 0);
+    assert.deepEqual(h.out.map(l => JSON.parse(l).id), ["one"]);
+  } finally { h.cleanup(); }
+});
+
+test("remote watch: a cursor cannot follow a sign-in to another mailbox", async () => {
+  let calls = 0;
+  const h = harness({ mcp: mcpHub(() => ++calls === 1
+    ? { mailbox: "a", messages: [], truncated: true, next_cursor: "9" }
+    : { mailbox: "b", messages: [{ id: "other" }], next_cursor: null }) });
+  try {
+    h.seed({});
+    h.deps.sleep = async () => { h.abort(); };
+    assert.equal(await remoteMain(["watch", "--json"], h.deps), REMOTE_EXIT.ERROR);
+    assert.equal(JSON.parse(h.err.at(-1)!).error.code, "mailbox-changed");
+    assert.deepEqual(h.out, []);
+  } finally { h.cleanup(); }
+});
+
+test("remote watch: use the terminal watch cursor only after sleeping, even across idle polls", async () => {
+  const cursors: unknown[] = [];
+  const h = harness({ mcp: mcpHub((_, args) => {
+    cursors.push(args.cursor);
+    assert.ok(cursors.length <= 3);
+    if (cursors.length === 2) return { messages: [], truncated: false, next_cursor: null };
+    const id = String(cursors.length);
+    return { messages: [{ id }], truncated: false, next_cursor: null, watch_cursor: id };
+  }) });
+  try {
+    h.seed({});
+    h.deps.sleep = async () => { if (cursors.length === 3) h.abort(); };
+    assert.equal(await remoteMain(["watch", "--json"], h.deps), 0);
+    assert.deepEqual(cursors, [undefined, "1", "1"]);
+    assert.deepEqual(h.out.map(l => JSON.parse(l).id), ["1", "3"]);
+  } finally { h.cleanup(); }
+});
+
 test("remote logout: removes the tokens and keeps the registered client", async () => {
   const h = harness();
   try {

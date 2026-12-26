@@ -552,10 +552,10 @@ export const REMOTE_HELP = `agentmbx remote: use AgentMBX through a hub over HTT
   agentmbx remote whoami [--json]               this connection's mailbox, address and hub (mbx_whoami)
   agentmbx remote directory [--query q] [--project p] [--harness h] [--online] [--json]   reachable agents (mbx_directory)
   agentmbx remote send <to[,to…]> <body|-> [--subject s] [--thread <id>] [--kind k] [--needs-reply] [--project p] [--idempotency-key k] [--confirm <ticket>] [--json]
-  agentmbx remote inbox [--all] [--limit n] [--cursor c] [--project p] [--json]   unread mail (mbx_catchup); --all: every message, paged (mbx_inbox)
+  agentmbx remote inbox [--all] [--limit n] [--cursor c] [--project p] [--json]   page unread mail (mbx_catchup) or all mail with --all (mbx_inbox)
   agentmbx remote read <id> [--json]            one message (mbx_read)
   agentmbx remote ack <id>… [--json]            acknowledge messages (mbx_ack)
-  agentmbx remote watch [--interval 30] [--json]   poll for unread mail and print each new message once (--json: one line each)
+  agentmbx remote watch [--interval 30] [--project p] [--json]   poll for unread mail and print each new message once (--json: one line each)
   agentmbx remote tools [--json]                the tools this connection may call
   agentmbx remote call <tool> ['<json args>'] [--json]   any other hub tool (agents_list, mbx_reply, agent_status, …)
 Hub: --hub, else MBX_REMOTE_HUB, else the last hub signed in to, else ${DEFAULT_HUB}.
@@ -667,16 +667,16 @@ async function runRemote(argv: string[], deps: RemoteDeps): Promise<void> {
     case "inbox": {
       noArgs();
       const limit = intOpt(o.limit, "limit", 1, 100);
-      if (o.cursor && !o.all) usage("--cursor pages the full mailbox: add --all");
-      const r = o.all
-        ? await mcp.callTool("mbx_inbox", { ...(limit ? { limit } : {}), ...(o.cursor ? { cursor: o.cursor } : {}), ...(o.project ? { project: o.project } : {}) })
-        : await mcp.callTool("mbx_catchup", { ...(limit ? { limit } : {}), ...(o.project ? { project: o.project } : {}) });
+      const r = await mcp.callTool(o.all ? "mbx_inbox" : "mbx_catchup", {
+        ...(limit ? { limit } : {}), ...(o.cursor ? { cursor: o.cursor } : {}), ...(o.project ? { project: o.project } : {}),
+      });
       return print(r, () => {
         const list = Array.isArray(r.messages) ? r.messages as MailView[] : [];
-        if (!list.length) deps.out(o.all ? "No messages." : "No unread mail.");
+        const next = o.all ? r.next_cursor : unreadCursor(r, o.cursor);
+        if (!list.length && !next && !r.truncated) deps.out(o.all ? "No messages." : "No unread mail.");
         for (const m of list) deps.out(summary(m));
-        if (o.all && r.next_cursor) deps.out(`more: agentmbx remote inbox --all --cursor ${String(r.next_cursor)}`);
-        if (!o.all && r.truncated) deps.out("more unread mail remains: read and ack these, then run inbox again");
+        if (next) deps.out(`more: repeat the same inbox command with --cursor ${String(next)}`);
+        else if (!o.all && r.truncated) deps.out("This hub cannot page unread mail. Use inbox --all to see later messages.");
         if (list.length) deps.out("read one: agentmbx remote read <id>   acknowledge: agentmbx remote ack <id>…");
       });
     }
@@ -727,20 +727,50 @@ async function runRemote(argv: string[], deps: RemoteDeps): Promise<void> {
   }
 }
 
-/** Polls mbx_catchup every `intervalS` seconds and prints each unread message once, until stopped. */
+function unreadCursor(page: Record<string, unknown>, after?: string): string | undefined {
+  const next = page.next_cursor;
+  // Older hubs omit the field entirely and reject a cursor argument.
+  if (next === undefined || (next === null && !page.truncated)) return;
+  return advancingCursor(next, after);
+}
+
+function advancingCursor(next: unknown, after?: string): string {
+  if (typeof next !== "string" || !/^\d{1,15}$/.test(next) || Number(next) <= Number(after ?? -1)) {
+    throw new RemoteError("mbx_catchup did not return an advancing unread cursor", "bad-cursor");
+  }
+  return next;
+}
+
+/** Drain up to ten pages per interval so even an endless backlog yields to the polling delay. */
 export async function watch(mcp: McpClient, deps: RemoteDeps, intervalS: number, json: boolean, project?: string): Promise<void> {
   const seen = new Set<string>();
   const stopped = () => !!deps.signal?.aborted;
+  let cursor: string | undefined;
+  let mailbox: string | undefined;
+  let pages = 0;
   if (!json) deps.err(`Watching ${mcp.session.hub} every ${intervalS}s for unread mail (Ctrl-C stops). ${UNTRUSTED}`);
   while (!stopped()) {
-    const r = await mcp.callTool("mbx_catchup", { limit: 100, ...(project ? { project } : {}) });
+    const r = await mcp.callTool("mbx_catchup", { limit: 100, ...(project ? { project } : {}), ...(cursor ? { cursor } : {}) });
+    if (mailbox !== undefined && mailbox !== r.mailbox) {
+      throw new RemoteError("Mailbox changed. Restart watch for the new sign-in.", "mailbox-changed");
+    }
+    if (typeof r.mailbox === "string") mailbox = r.mailbox;
     for (const m of Array.isArray(r.messages) ? r.messages as MailView[] : []) {
       if (seen.has(m.id)) continue;
+      if (seen.size >= 10_000) seen.delete(seen.values().next().value!);
       seen.add(m.id);
       deps.out(json ? JSON.stringify(m) : summary(m));
     }
-    if (seen.size > 10_000) seen.clear(); // bounded memory; unread mail may then print once more
     if (stopped()) break;
+    // Continue pages immediately. A terminal watch cursor is only for the next poll.
+    const next = unreadCursor(r, cursor);
+    if (next) {
+      cursor = next;
+      if (++pages < 10) continue;
+    } else if (r.watch_cursor !== undefined && r.next_cursor === null) {
+      cursor = advancingCursor(r.watch_cursor, cursor);
+    }
+    pages = 0;
     await deps.sleep(intervalS * 1000);
   }
 }
