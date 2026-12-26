@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **A stale heartbeat never costs a running lead its seat or mail (T1031).** The daemon's succession pass, the reassign rung and `lead inbox` moves now need proof that the holder is gone: its process exited (or it released) and no session of it runs, the rule `mbx_identity claim` already used. A lead that only missed heartbeats stays designated and shows as `stale` with evidence `unknown` ("heartbeat stale, not proven gone"), no longer `lease-lost`; the owner is still told at 3600 s. A reassign rung held for that reason forwards the work once the holder is proven gone.
 
 ## 0.5.115
 - **An idle daemon is back to 0.5.104's memory (T1088).** Since 0.5.108 (T1003) the daemon started its MBXRPC1 worker thread, with its own V8 isolate and store connection, as soon as it started: about 27 MB more RSS on a daemon nobody had called yet (222 → 250 MB in `bench/integration.ts --seed 10000`). The worker now starts with the first MBXRPC1 request that needs it, during that request's caller proof, or the first project backlog read, which still waits for its start before its own 3000 ms deadline begins. Idle daemon: 222.5 MB (0.5.104: 223.0 MB).
