@@ -337,9 +337,9 @@ export declare class MbxNode {
     /** T1084: bind task addresses before signing. A host process's cwd is not a persona binding. */
     private taskDraft;
     /** Live task presence needs a unique explicit membership. Two checkouts of one CLEO project count once. */
-    taskAgents(task: string, key: string, candidates?: Set<string>, paired?: boolean): Set<string>;
+    taskAgents(task: string, key: string | null, candidates?: Set<string>, paired?: boolean): Set<string>;
     /** Split recipients into local agent names and remote hosts that must receive the envelope. */
-    route(to: string[], forReceive?: boolean, senderLocal?: ReadonlySet<string>, scope?: Pick<Draft, "project" | "project_key">): {
+    route(to: string[], forReceive?: boolean, senderLocal?: ReadonlySet<string>, scope?: Pick<Envelope["meta"], "project" | "project_key" | "sender_verification">): {
         local: Set<string>;
         remote: Set<string>;
         warnings: string[];

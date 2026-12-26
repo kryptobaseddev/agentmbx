@@ -2872,7 +2872,7 @@
   "module:src/node.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Keep one mailbox core for session binding, transactional delivery, lease-bound replay, per-copy acknowledgement and wake decisions (src/node.ts:274–389, 959–1133, 1516–1546, 1623–1688). Task routing checks project membership and paired capability before delivery (750–852, 993, 1082, src/http.ts:817–867). Task threads still load all matching threads before slicing a page (1725–1749).",
+   "reason": "Keep one mailbox core for session binding, transactional delivery, lease-bound replay, per-copy acknowledgement and wake decisions (src/node.ts:275–390, 967–1152, 1535–1565, 1642–1707). Task routing checks project membership and paired capability before delivery. Cloud mail without project_key requires one live project or replay-safe refusal on ambiguity (751–860, 1001, 1089–1103, src/http.ts:817–867). Task threads still load all matching threads before slicing a page (1744–1768).",
    "tests": [
     "ack-survives-restart.test.ts",
     "ack.test.ts",

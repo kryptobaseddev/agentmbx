@@ -811,9 +811,11 @@ export class MbxNode {
             const projects = JSON.parse(r.projects);
             for (const project of projects)
                 candidates.add(project);
-            if (projects.length === 1 && projects[0] === key)
+            if (projects.length === 1 && (key === null || projects[0] === key))
                 out.add(r.agent);
         }
+        if (key === null && (!paired || candidates.size !== 1))
+            out.clear();
         return out;
     }
     // ---- addressing --------------------------------------------------------------------------
@@ -829,6 +831,9 @@ export class MbxNode {
         const peers = this.peers().filter((p) => p.state === "approved");
         const approved = peers.map(p => p.host);
         let scoped;
+        // Nexus sends a deployment slug in project. Only project_key identifies the project across hosts.
+        const infer = forReceive && scope?.sender_verification === "cloud-delegated" && scope.project_key === undefined;
+        const cloudProjects = infer ? new Set() : undefined;
         for (const t of to) {
             if (t === "*") {
                 localAgents.forEach((a) => { if (live().has(a)) {
@@ -854,16 +859,19 @@ export class MbxNode {
                 }
                 if (!scope && !forReceive)
                     continue; // assertKnownRecipients checks names before send has a project.
-                const key = !forReceive && scope?.project ? resolveProject(scope.project).key : scope?.project_key;
-                if (!key || (forReceive && isAbsolute(key))) {
+                const key = !forReceive && scope?.project ? resolveProject(scope.project).key : scope?.project_key ?? "";
+                if (!infer && (!key || (forReceive && isAbsolute(key)))) {
                     if (forReceive) {
                         warnings.push("TASK_PROJECT_REQUIRED");
                         continue;
                     }
                     throw Object.assign(new Error(`${t} requires a project. Pass --project <dir|key> or address the persona by name.`), { code: "TASK_PROJECT_REQUIRED" });
                 }
-                const candidates = new Set();
-                const matching = this.taskAgents(id, key, candidates, forReceive);
+                const candidates = cloudProjects ?? new Set();
+                const matching = this.taskAgents(id, infer ? null : key, candidates, forReceive);
+                // One envelope cannot infer different projects for different task selectors.
+                if (cloudProjects && cloudProjects.size > 1)
+                    return { local: new Set(), remote, targets: [], warnings: ["TASK_PROJECT_AMBIGUOUS"] };
                 matching.forEach((a) => { local.add(a); targets.push({ to: t, name: a }); });
                 if (forReceive) {
                     if (!matching.size)
@@ -1202,9 +1210,21 @@ export class MbxNode {
         // a pruned message is a duplicate too: a relay restore or a late retry must not deliver acked, pruned mail again (T167)
         if (this.store.hasMessage(e.id) || this.store.wasPruned(e.id))
             return "duplicate";
+        // A retry after one project goes offline cannot turn a refused cloud send into a delivery to the other.
+        const refusalKey = e.meta.sender_verification === "cloud-delegated" && e.meta.project_key === undefined && e.to.some(t => t.startsWith("task:"))
+            ? `task-refused:${sha256(e.from + ":" + e.id)}` : null;
+        if (refusalKey && this.store.get(idempotencyKvKey("mbx", refusalKey)))
+            return "rejected:TASK_PROJECT_AMBIGUOUS";
         const auth = storedEnv.authority ? checkAuthority(storedEnv, peer.owner_pubkey, this.revoked()) : null;
         const r = this.route(e.to, true, new Set(e.meta.local_names ?? []), e.meta);
         const refusal = r.warnings.find(w => w.startsWith("TASK_PROJECT_"));
+        if (refusalKey && refusal === "TASK_PROJECT_AMBIGUOUS") {
+            // Relay acceptance precedes routing, so return the refusal to the verified sender once, even after replay.
+            this.send({
+                from: "mbx", to: [e.from], kind: "alert", subject: refusal,
+                body: `Message ${e.id} was not delivered. Multiple projects match. Resend with project_key or address a persona by name@host.`,
+            }, undefined, undefined, undefined, undefined, { key: refusalKey });
+        }
         if (refusal && !r.local.size)
             return `rejected:${refusal}`;
         // T493: a peer reaches a project mailbox only by its allocated slot. Any other slot-shaped name is not a mailbox here, and delivering

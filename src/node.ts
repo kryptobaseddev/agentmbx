@@ -769,7 +769,7 @@ export class MbxNode {
   }
 
   /** Live task presence needs a unique explicit membership. Two checkouts of one CLEO project count once. */
-  taskAgents(task: string, key: string, candidates = new Set<string>(), paired = false): Set<string> {
+  taskAgents(task: string, key: string | null, candidates = new Set<string>(), paired = false): Set<string> {
     const out = new Set<string>();
     const rows = this.store.db.prepare(`SELECT s.agent, s.pid, s.pid_start, s.updated_at,
       json_group_array(DISTINCT coalesce(p.project_key, r.remote_key, p.project)) projects
@@ -780,14 +780,15 @@ export class MbxNode {
       if (!r.pid || !this.sameSession(r.pid, r)) continue;
       const projects: string[] = JSON.parse(r.projects);
       for (const project of projects) candidates.add(project);
-      if (projects.length === 1 && projects[0] === key) out.add(r.agent);
+      if (projects.length === 1 && (key === null || projects[0] === key)) out.add(r.agent);
     }
+    if (key === null && (!paired || candidates.size !== 1)) out.clear();
     return out;
   }
 
   // ---- addressing --------------------------------------------------------------------------
   /** Split recipients into local agent names and remote hosts that must receive the envelope. */
-  route(to: string[], forReceive = false, senderLocal?: ReadonlySet<string>, scope?: Pick<Draft, "project" | "project_key">): { local: Set<string>; remote: Set<string>; warnings: string[]; targets: RouteTarget[] } {
+  route(to: string[], forReceive = false, senderLocal?: ReadonlySet<string>, scope?: Pick<Envelope["meta"], "project" | "project_key" | "sender_verification">): { local: Set<string>; remote: Set<string>; warnings: string[]; targets: RouteTarget[] } {
     const local = new Set<string>(), remote = new Set<string>(), warnings: string[] = [], targets: RouteTarget[] = [];
     const agents = this.agents();
     const localAgents = new Set(agents.filter((a) => a.host === this.host).map((a) => a.name));
@@ -798,6 +799,9 @@ export class MbxNode {
     const peers = this.peers().filter((p) => p.state === "approved");
     const approved = peers.map(p => p.host);
     let scoped: Set<string> | undefined;
+    // Nexus sends a deployment slug in project. Only project_key identifies the project across hosts.
+    const infer = forReceive && scope?.sender_verification === "cloud-delegated" && scope.project_key === undefined;
+    const cloudProjects = infer ? new Set<string>() : undefined;
     for (const t of to) {
       if (t === "*") {
         localAgents.forEach((a) => { if (live().has(a)) { local.add(a); targets.push({ to: t, name: a }); } });
@@ -814,13 +818,16 @@ export class MbxNode {
         const id = t.slice(5);
         if (!TASK_RE.test(id)) { warnings.push(`${t}: not a CLEO task id`); continue; }
         if (!scope && !forReceive) continue; // assertKnownRecipients checks names before send has a project.
-        const key = !forReceive && scope?.project ? resolveProject(scope.project).key : scope?.project_key;
-        if (!key || (forReceive && isAbsolute(key))) {
+        const key = !forReceive && scope?.project ? resolveProject(scope.project).key : scope?.project_key ?? "";
+        if (!infer && (!key || (forReceive && isAbsolute(key)))) {
           if (forReceive) { warnings.push("TASK_PROJECT_REQUIRED"); continue; }
           throw Object.assign(new Error(`${t} requires a project. Pass --project <dir|key> or address the persona by name.`), { code: "TASK_PROJECT_REQUIRED" });
         }
-        const candidates = new Set<string>();
-        const matching = this.taskAgents(id, key, candidates, forReceive);
+        const candidates = cloudProjects ?? new Set<string>();
+        const matching = this.taskAgents(id, infer ? null : key, candidates, forReceive);
+        // One envelope cannot infer different projects for different task selectors.
+        if (cloudProjects && cloudProjects.size > 1)
+          return { local: new Set(), remote, targets: [], warnings: ["TASK_PROJECT_AMBIGUOUS"] };
         matching.forEach((a) => { local.add(a); targets.push({ to: t, name: a }); });
         if (forReceive) { if (!matching.size) warnings.push("TASK_PROJECT_NO_MATCH"); continue; }
         // Signed peer directories currently advertise git origins. The receiver still requires the exact signed project key.
@@ -1078,9 +1085,20 @@ export class MbxNode {
     }
     // a pruned message is a duplicate too: a relay restore or a late retry must not deliver acked, pruned mail again (T167)
     if (this.store.hasMessage(e.id) || this.store.wasPruned(e.id)) return "duplicate";
+    // A retry after one project goes offline cannot turn a refused cloud send into a delivery to the other.
+    const refusalKey = e.meta.sender_verification === "cloud-delegated" && e.meta.project_key === undefined && e.to.some(t => t.startsWith("task:"))
+      ? `task-refused:${sha256(e.from + ":" + e.id)}` : null;
+    if (refusalKey && this.store.get(idempotencyKvKey("mbx", refusalKey))) return "rejected:TASK_PROJECT_AMBIGUOUS";
     const auth = storedEnv.authority ? checkAuthority(storedEnv, peer.owner_pubkey, this.revoked()) : null;
     const r = this.route(e.to, true, new Set(e.meta.local_names ?? []), e.meta);
     const refusal = r.warnings.find(w => w.startsWith("TASK_PROJECT_"));
+    if (refusalKey && refusal === "TASK_PROJECT_AMBIGUOUS") {
+      // Relay acceptance precedes routing, so return the refusal to the verified sender once, even after replay.
+      this.send({
+        from: "mbx", to: [e.from], kind: "alert", subject: refusal,
+        body: `Message ${e.id} was not delivered. Multiple projects match. Resend with project_key or address a persona by name@host.`,
+      }, undefined, undefined, undefined, undefined, { key: refusalKey });
+    }
     if (refusal && !r.local.size) return `rejected:${refusal}`;
     // T493: a peer reaches a project mailbox only by its allocated slot. Any other slot-shaped name is not a mailbox here, and delivering
     // to it would only mint a phantom delivery nobody can read.
