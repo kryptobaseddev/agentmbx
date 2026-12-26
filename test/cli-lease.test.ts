@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { verifyEnvelope } from "../src/envelope.ts";
 import { MbxNode, trustLabel } from "../src/node.ts";
+import type { OwnDelivery } from "../src/receipts.ts";
 
 const cliCommand = (home: string, ...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], {
   encoding: "utf8", timeout: 10_000, env: { ...process.env, MBX_HOME: home, AGENTMBX_DEV: "1" },
@@ -80,10 +81,10 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI guar
     return r.stdout.trim();
   };
   const latest = node.send({ from: me.agent, to: ["sender", "other"], subject: "private", body: "never show this" }).envelope.id;
-  const recent = JSON.parse(receipts("recent", "--limit", "1", "--json"));
+  const recent: OwnDelivery = JSON.parse(receipts("recent", "--limit", "1", "--json"));
   assert.deepEqual(recent, (await call("mbx_delivery", { limit: 1 })).structuredContent);
   assert.equal(recent.truncated, true);
-  assert.deepEqual(recent.items.map((r: { id: string }) => r.id), [latest, latest]);
+  assert.deepEqual(recent.items.map(r => r.id), [latest, latest]);
   assert.equal(recent.task_completion, "not-reported");
   assert.doesNotMatch(JSON.stringify(recent), /private|never show this/);
   assert.notEqual(cliCommand(home, "receipts", "recent", "--cli", cli, "--session", sid, "--as", "sender").status, 0);
