@@ -192,7 +192,7 @@ export declare const _resetProcCache: () => void;
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export declare function claudeSessionId(pid: number): string | null;
+export declare function claudeSessionId(pid: number, start?: string | null): string | null;
 /** Epoch ms for any recorded start format: `linux:boot:ticks`, `ps-utc:` (UTC lstart), or procTable's
  *  raw local-zone lstart. Null when the string is none of those — unparseable is never proof of reuse. */
 export declare function recordedStartEpochMs(start: string): number | null;
@@ -213,5 +213,5 @@ export declare function grokSessionTracker(pid: number): () => string | null;
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export declare function claudeSessionTracker(pid: number): () => string | null;
+export declare function claudeSessionTracker(pid: number, birth?: () => string | null): () => string | null;
 export {};

@@ -666,10 +666,16 @@ export const _resetProcCache = () => { cache = null; psEvidence = null; probes =
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export function claudeSessionId(pid) {
+export function claudeSessionId(pid, start) {
     try {
-        const id = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8"))?.sessionId;
-        return typeof id === "string" && id.trim() ? id : null;
+        const file = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8")), id = file?.sessionId;
+        if (typeof id !== "string" || !id.trim())
+            return null;
+        // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
+        // this one: a file an earlier process with this pid left behind names another conversation, and an unknown birth proves nothing.
+        if (start !== undefined && typeof file.procStart === "string" && file.procStart && (!start || !recordedStartMatches(file.procStart, start)))
+            return null;
+        return id;
     }
     catch {
         return null;
@@ -762,7 +768,7 @@ export function grokSessionTracker(pid) {
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export function claudeSessionTracker(pid) {
+export function claudeSessionTracker(pid, birth) {
     let stamp = null, id = null;
     return () => {
         let next = null;
@@ -776,8 +782,10 @@ export function claudeSessionTracker(pid) {
             return id = null;
         }
         if (next !== stamp) {
-            stamp = next;
-            id = claudeSessionId(pid);
+            // T1075: an unknown birth leaves the file unread for now (re-read on the next call), never trusted.
+            const start = birth ? birth() : undefined;
+            id = claudeSessionId(pid, start);
+            stamp = start === null ? null : next;
         }
         return id;
     };
