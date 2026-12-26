@@ -13,6 +13,7 @@ import { relayFor } from "./relay-client.ts";
 import { relayState } from "./relay-v2.ts";
 import { cleoSessionOf, resolveStatusIdentity, type StatusLostTo } from "./status-identity.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
+import { hudLine } from "./status-render.ts";
 import type { StatusV2WithInbox } from "./status-inbox.ts";
 import { sweepPostToolMarkers } from "./posttool.ts";
 import { procStart } from "./proc.ts";
@@ -174,22 +175,9 @@ export function hudStatus(node: MbxNode, o: { agent: string | null; state: HudSt
 export const newCount = (snap: Pick<HudStatus, "unread" | "new">): number => snap.new ?? snap.unread;
 
 /** The pre-rendered statusline segment: the daemon writes it next to each snapshot so the adapter
- *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget). */
-export function hudLine(snap: HudStatus): string {
-  const tag = snap.identity.name + (snap.identity.role ? `(${snap.identity.role})` : "");
-  const seg = [tag];
-  // T650: the headline is new mail only; read-but-unacked mail is its own segment, so mail already read (and perhaps
-  // replied to) without an ack no longer looks like it came back after a restart. A pre-T650 snapshot has neither field.
-  const fresh = newCount(snap), read = snap.read ?? 0;
-  if (fresh) seg.push(`${fresh}↑`);
-  if (read) seg.push(`${read} read`);
-  if (snap.needs_reply) seg.push(`${snap.needs_reply}↺`);
-  if (snap.from_owner) seg.push(`owner:${snap.from_owner}`);
-  if (snap.forwarded) seg.push(`${snap.forwarded} fwd`);
-  if (snap.outbox_unsent) seg.push(`${snap.outbox_unsent} unsent`);
-  if (snap.update_available) seg.push(`*v${snap.update_available}`);
-  return `mbx ${seg.join(" ")}`;
-}
+ *  is one `cat` with no JSON parsing (review: node startup already dominates the render budget).
+ *  T1051: rendered by the shared status renderer, so it names the persona as the mod and the sidebar do. */
+export { hudLine };
 
 // T366: Kimi's `[status_line].command` REPLACES the built-in footer (the T347 premise that `items`
 // and `command` compose was wrong), so every kimi-rendered line is alert-only: with nothing to show

@@ -7,7 +7,7 @@
  * `${CLAUDE_SESSION_ID}`. T542: `$.session.id()` is read first; those two names are the
  * fallback, read with `$.env.get` (a string
  * literal, which `claude plugin validate` can see). If both are missing or
- * blank, the band says "unbound" and does not call status.
+ * blank, the band says "mbx unknown: no session id" and does not call status.
  *
  * Status: `$.http.fetch` against the local daemon, keyed by cli and session, asking for
  * `mbx.status/v2` — the same snapshot the OpenCode sidebar reads. A daemon older than v0.5.17
@@ -58,72 +58,125 @@ export function statusRequestUrl(sessionId) {
   return url.toString();
 }
 
+// The shared status renderer (T1051): generated from src/status-render.ts by `node scripts/sync-status-render.ts`.
+// Do not edit between the markers; test/status-render.test.ts fails when this copy drifts.
+// <status-render>
+/** The object itself, or null. */
+function statusRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
+}
+
+/** An mbx.status/v2 (or v1) snapshot, or null for anything else. */
+function statusRow(value) {
+  const row = statusRecord(value);
+  return row && (row.schema === "mbx.status/v2" || row.schema === "mbx.status/v1") ? row : null;
+}
+
+/** Display-safe text: control characters cannot reach a terminal or a sidebar. */
+function statusClean(value, max) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, max);
+}
+
+/** A count from `inbox` (v2) or the top level (v1); anything that is not a finite number is 0. */
+function statusCount(row, key) {
+  const value = (statusRecord(row.inbox) ?? row)[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** The mailbox this session holds: `mailbox` when the daemon sends it (T1066), else the bound identity's name. */
+function statusName(row) {
+  const identity = statusRecord(row.identity);
+  if (identity?.state !== "bound") return "";
+  const name = typeof row.mailbox === "string" && row.mailbox.trim() ? row.mailbox : identity.name;
+  return typeof name === "string" ? statusClean(name, 80) : "";
+}
+
+/** v1 carries policy at the top, v2 on harness. */
+function statusPolicy(row) {
+  for (const value of [row.policy, statusRecord(row.harness)?.policy]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (Array.isArray(value)) {
+      const text = value.filter((item) => typeof item === "string" && item.trim()).join(", ");
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+/** New mail: `new` when the daemon sends it (T650), else every unacked copy. */
+function statusFresh(row) {
+  const inbox = statusRecord(row.inbox) ?? row;
+  return typeof inbox.new === "number" ? statusCount(row, "new") : statusCount(row, "unread");
+}
+
 /**
- * Render one snapshot. This function does not fetch or derive counts.
- * A missing session id is "unbound". Anything that is not a v1 or v2
- * snapshot is "mbx: unavailable".
- * @param {string | null} sessionId
- * @param {unknown} snapshot
- * @returns {string}
+ * The persona text every surface shows, in one of three states: bound is the mailbox name with its role;
+ * unbound is "unbound: <reason>" only when the daemon says unbound; anything else, ambiguous included, is
+ * "unknown". Never "unbound" for a state the daemon did not report.
+ */
+export function identityText(snapshot) {
+  const row = statusRow(snapshot);
+  const identity = statusRecord(row?.identity);
+  const name = row ? statusName(row) : "";
+  if (name) {
+    const role = typeof identity?.role === "string" ? statusClean(identity.role, 40) : "";
+    return role ? name + "(" + role + ")" : name;
+  }
+  if (identity?.state === "unbound") {
+    const lost = statusRecord(identity.lost_to);
+    return "unbound: " + (lost
+      ? statusClean(lost.name, 80) + " held by " + statusClean(lost.cli, 40) + " " + statusClean(lost.session, 16)
+      : "no persona");
+  }
+  return identity?.state === "ambiguous" ? "unknown: ambiguous" : "unknown";
+}
+
+/**
+ * The Claude mod's compact status: the identity line, then the inbox counts and policy while bound.
+ * No session id means the daemon was never asked. Anything that is not a snapshot is "mbx: unavailable".
  */
 export function renderStatus(sessionId, snapshot) {
-  if (!sessionId) return "unbound";
-  if (!snapshot || typeof snapshot !== "object") return "mbx: unavailable";
-  const row = /** @type {Record<string, unknown>} */ (snapshot);
-  if (row.schema !== "mbx.status/v1" && row.schema !== "mbx.status/v2") return "mbx: unavailable";
-  const identity = row.identity && typeof row.identity === "object"
-    ? /** @type {Record<string, unknown>} */ (row.identity)
-    : null;
-  if (!identity || identity.state === "unbound" || (identity.state !== "bound" && identity.state !== "ambiguous")) return "unbound";
-  if (identity.state === "ambiguous") return "ambiguous";
-  if (typeof identity.name !== "string" || !identity.name.trim()) return "unbound";
-  const role = typeof identity.role === "string" && identity.role ? ` (${identity.role})` : "";
-  const source = row.inbox && typeof row.inbox === "object"
-    ? /** @type {Record<string, unknown>} */ (row.inbox)
-    : row;
-  const lines = [
-    `mbx ${identity.name.trim()}${role}`,
-    `unread ${count(source.unread)}`,
-    `needs_reply ${count(source.needs_reply)}`,
-    `from_owner ${count(source.from_owner)}`,
-    `outbox_unsent ${count(source.outbox_unsent)}`,
-  ];
-  const policy = policyText(row);
-  if (policy) lines.push(`policy ${policy}`);
+  if (!sessionId) return "mbx unknown: no session id";
+  const row = statusRow(snapshot);
+  if (!row) return "mbx: unavailable";
+  if (!statusName(row)) return "mbx " + identityText(row);
+  const lines = ["mbx " + identityText(row)];
+  for (const key of ["unread", "needs_reply", "from_owner", "outbox_unsent"]) lines.push(key + " " + statusCount(row, key));
+  const policy = statusPolicy(row);
+  if (policy) lines.push("policy " + policy);
   return lines.join("\n");
 }
 
-/**
- * v1 carries policy at the top. v2 carries it on harness. Never pick a name from either.
- * @param {Record<string, unknown>} row
- * @returns {string}
- */
-function policyText(row) {
-  const direct = joinPolicy(row.policy);
-  if (direct) return direct;
-  const harness = row.harness && typeof row.harness === "object"
-    ? /** @type {Record<string, unknown>} */ (row.harness)
-    : null;
-  return harness ? joinPolicy(harness.policy) : "";
+/** The mod band: renderStatus with a `●` marker while a bound session has mail waiting (T415 AC2). */
+export function bandText(sessionId, snapshot) {
+  const text = renderStatus(sessionId, snapshot);
+  const row = sessionId ? statusRow(snapshot) : null;
+  if (!row || !statusName(row)) return text;
+  const read = typeof (statusRecord(row.inbox) ?? row).new === "number" ? statusCount(row, "read") : 0;
+  const waiting = statusFresh(row) + read + statusCount(row, "needs_reply") + statusCount(row, "from_owner");
+  return waiting ? "● " + text : text;
 }
 
 /**
- * @param {unknown} value
- * @returns {string}
+ * The statusline segment: the identity, then new mail (T650), read-but-unacked, needs-reply, owner mail,
+ * forwarded backlog (T913), unsent copies and an available update, each only when non-zero.
  */
-function joinPolicy(value) {
-  if (typeof value === "string" && value.trim()) return value.trim();
-  if (!Array.isArray(value)) return "";
-  return value.filter((item) => typeof item === "string" && item.trim()).join(", ");
+export function hudLine(snapshot) {
+  const row = statusRow(snapshot);
+  if (!row || !statusName(row)) return "mbx " + identityText(snapshot);
+  const seg = [identityText(row)];
+  const fresh = statusFresh(row), read = statusCount(row, "read"), needsReply = statusCount(row, "needs_reply");
+  const fromOwner = statusCount(row, "from_owner"), forwarded = statusCount(row, "forwarded"), unsent = statusCount(row, "outbox_unsent");
+  if (fresh) seg.push(fresh + "↑");
+  if (read) seg.push(read + " read");
+  if (needsReply) seg.push(needsReply + "↺");
+  if (fromOwner) seg.push("owner:" + fromOwner);
+  if (forwarded) seg.push(forwarded + " fwd");
+  if (unsent) seg.push(unsent + " unsent");
+  if (typeof row.update_available === "string" && row.update_available) seg.push("*v" + statusClean(row.update_available, 40));
+  return "mbx " + seg.join(" ");
 }
-
-/**
- * @param {unknown} value
- * @returns {string}
- */
-function count(value) {
-  return typeof value === "number" && Number.isFinite(value) ? String(value) : "0";
-}
+// </status-render>
 
 /**
  * The one-line under-prompt indicator (`$.ui.status`). Null when there is
@@ -157,19 +210,6 @@ export function statusLineText(snapshot) {
 }
 
 /**
- * The compact band line, with the unread marker T415 AC2 asks for: a `●`
- * prefix while the fetched snapshot has unread mail. Pure.
- * @param {string | null} sessionId
- * @param {unknown} snapshot
- * @returns {string}
- */
-export function bandText(sessionId, snapshot) {
-  const text = renderStatus(sessionId, snapshot);
-  if (text.startsWith("mbx ") && statusLineText(snapshot)) return `● ${text}`;
-  return text;
-}
-
-/**
  * One line per v2 section: identity, registration + lease, inbox, harness,
  * cloud, devices, project (T415 AC1). The renderer is pure and derives
  * nothing — every value is read from the one fetched snapshot. Returns null
@@ -182,18 +222,9 @@ export function renderSections(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return null;
   const row = /** @type {Record<string, unknown>} */ (snapshot);
   if (row.schema !== "mbx.status/v2") return null;
-  const identity = row.identity && typeof row.identity === "object"
-    ? /** @type {Record<string, unknown>} */ (row.identity)
-    : null;
-  const state = identity?.state;
-  if (!identity || state === "unbound") return ["mbx unbound"];
-  if (state === "ambiguous") {
-    const candidates = Array.isArray(identity.candidates) ? identity.candidates.length : 0;
-    return [`mbx ambiguous (${candidates} candidates)`];
-  }
-  if (state !== "bound" || typeof identity.name !== "string" || !identity.name.trim()) return ["mbx unbound"];
-  const role = typeof identity.role === "string" && identity.role ? `(${identity.role})` : "";
-  const lines = [`identity ${identity.name.trim()}${role}`];
+  // T1051: the identity line is the shared renderer's, so the pane, band, sidebar and statusline agree.
+  if (!statusName(row)) return [`mbx ${identityText(row)}`];
+  const lines = [`identity ${identityText(row)}`];
 
   const registration = row.registration && typeof row.registration === "object"
     ? /** @type {Record<string, unknown>} */ (row.registration)
@@ -205,16 +236,13 @@ export function renderSections(snapshot) {
     ? `registration ${registration?.registered === true ? "registered" : "unregistered"} · lease ${String(lease.holder_cli)}/${String(lease.holder_session)}${lease.verified === true ? " verified" : " unverified"}`
     : `registration ${registration?.registered === true ? "registered" : "not registered"} · no lease`);
 
-  const inbox = row.inbox && typeof row.inbox === "object"
-    ? /** @type {Record<string, unknown>} */ (row.inbox)
-    : {};
-  lines.push(`inbox ${count(inbox.unread)} unread · ${count(inbox.needs_reply)} needs reply · ${count(inbox.from_owner)} from owner · ${count(inbox.outbox_unsent)} unsent`);
+  lines.push(`inbox ${statusCount(row, "unread")} unread · ${statusCount(row, "needs_reply")} needs reply · ${statusCount(row, "from_owner")} from owner · ${statusCount(row, "outbox_unsent")} unsent`);
 
   const harness = row.harness && typeof row.harness === "object"
     ? /** @type {Record<string, unknown>} */ (row.harness)
     : null;
   if (harness) {
-    const policy = joinPolicy(harness.policy);
+    const policy = statusPolicy(row);
     const wake = typeof harness.wake_path === "string" ? harness.wake_path : "none";
     lines.push(`harness ${String(harness.cli)} ${String(harness.session_id ?? "—")} · wake ${wake}${policy ? ` · policy ${policy}` : ""}`);
   }
@@ -307,7 +335,7 @@ export async function readStatus(opts) {
   const sessionId = opts.sessionId;
   if (!sessionId) {
     lastStatus = null;
-    return { text: "unbound", snapshot: null, raw: null };
+    return { text: renderStatus(null, null), snapshot: null, raw: null };
   }
   if (!opts.fetchImpl) {
     lastStatus = null;
@@ -332,7 +360,7 @@ let cache = null;
  */
 export async function statusText(env, deps = {}) {
   const sessionId = resolveSessionId(env);
-  if (!sessionId) return "unbound";
+  if (!sessionId) return renderStatus(null, null);
   const now = deps.now ?? 0;
   if (cache && cache.sessionId === sessionId && now - cache.at < CACHE_MS) {
     try {

@@ -34,7 +34,7 @@ test("T414: a missing session id is unbound and does not call status", async () 
   assert.equal(resolveSessionId({ OTHER_SESSION: "sess-other" }), null);
   assert.equal(resolveSessionId({ CLAUDE_CODE_SESSION_ID: " sess-mine " }), "sess-mine");
   assert.equal(resolveSessionId({ CLAUDE_SESSION_ID: "sess-alias" }), "sess-alias");
-  assert.equal(renderStatus(null, THEIRS), "unbound");
+  assert.equal(renderStatus(null, THEIRS), "mbx unknown: no session id", "T1051: never asked, so unknown, not unbound");
   let called = false;
   const result = await readStatus({
     sessionId: null,
@@ -44,7 +44,7 @@ test("T414: a missing session id is unbound and does not call status", async () 
     },
   });
   assert.equal(called, false);
-  assert.equal(result.text, "unbound");
+  assert.equal(result.text, "mbx unknown: no session id");
   const skipped = await statusText({}, {
     fetchImpl: async () => {
       called = true;
@@ -52,13 +52,13 @@ test("T414: a missing session id is unbound and does not call status", async () 
     },
     now: 1,
   });
-  assert.equal(skipped, "unbound");
+  assert.equal(skipped, "mbx unknown: no session id");
   assert.equal(called, false);
 });
 
 test("T414: the band renders only the snapshot for the given session id", () => {
   const text = renderStatus("sess-mine", MINE);
-  assert.match(text, /agentmbx-claude \(claude\)/);
+  assert.match(text, /agentmbx-claude\(claude\)/);
   assert.match(text, /unread 2/);
   assert.match(text, /needs_reply 1/);
   assert.match(text, /from_owner 0/);
@@ -147,13 +147,13 @@ test("T417: fixture v1 and v2 snapshots render only that snapshot's identity", (
   const read = (name: string): unknown => JSON.parse(readFileSync(new URL(name, dir), "utf8"));
 
   const v1 = renderStatus("sess-mine", read("v1-bound.json"));
-  assert.match(v1, /^mbx agentmbx-claude \(claude\)/);
+  assert.match(v1, /^mbx agentmbx-claude\(claude\)/);
   assert.match(v1, /unread 2/);
   assert.match(v1, /needs_reply 1/);
   assert.match(v1, /policy autonomous/);
 
   const v2 = renderStatus("sess-mine", read("v2-bound.json"));
-  assert.match(v2, /^mbx agentmbx-kimi \(builder\)/);
+  assert.match(v2, /^mbx agentmbx-kimi\(builder\)/);
   assert.match(v2, /unread 2/);
   assert.match(v2, /needs_reply 1/);
   assert.match(v2, /from_owner 0/);
@@ -161,10 +161,10 @@ test("T417: fixture v1 and v2 snapshots render only that snapshot's identity", (
   assert.match(v2, /policy autonomous/);
   assert.equal(v2.includes("someone-else"), false);
 
-  assert.equal(renderStatus("sess-mine", read("v1-unbound.json")), "unbound");
-  assert.equal(renderStatus("sess-mine", read("v2-unbound.json")), "unbound");
+  assert.equal(renderStatus("sess-mine", read("v1-unbound.json")), "mbx unbound: no persona");
+  assert.equal(renderStatus("sess-mine", read("v2-unbound.json")), "mbx unbound: no persona");
   const ambiguous = renderStatus("sess-mine", read("v1-ambiguous.json"));
-  assert.equal(ambiguous, "ambiguous");
+  assert.equal(ambiguous, "mbx unknown: ambiguous");
   assert.equal(ambiguous.includes("agentmbx-claude"), false);
   assert.equal(ambiguous.includes("someone-else"), false);
   assert.equal(ambiguous.includes("unread"), false);
@@ -173,7 +173,7 @@ test("T417: fixture v1 and v2 snapshots render only that snapshot's identity", (
 test("T414: the band renders the shared v2 contract fixture (the same snapshot the OpenCode sidebar reads)", () => {
   const shared = JSON.parse(readFileSync(new URL("./fixtures/status-v2-bound.json", import.meta.url), "utf8"));
   const text = renderStatus("sess-fixture", shared);
-  assert.match(text, /^mbx agentmbx-kimi \(builder\)/);
+  assert.match(text, /^mbx agentmbx-kimi\(builder\)/);
   assert.match(text, /unread 2/);
   assert.match(text, /needs_reply 1/);
   // the mod's local v2-bound fixture is the shared fixture byte for byte: one shape, two paths
@@ -240,7 +240,7 @@ test("T415: populated cloud, devices and project render one line each", () => {
   assert.equal(renderSections(MINE), null, "v1 has no sections: the pane is a v2 surface");
   assert.equal(renderSections(null), null);
   assert.equal(renderSections({ service: "agentmbx" }), null);
-  assert.deepEqual(renderSections({ ...SHARED_V2, identity: { name: null, role: null, state: "unbound" } }), ["mbx unbound"]);
+  assert.deepEqual(renderSections({ ...SHARED_V2, identity: { name: null, role: null, state: "unbound" } }), ["mbx unbound: no persona"]);
 });
 
 test("T415: the unread indicator — band marker and the persistent status line", () => {
@@ -369,10 +369,10 @@ test("T542: the session id comes from $.session.id(), with the env vars only as 
   };
   resetStatusState();
   const viaSession = await loadStatus({ ...base, session: { id: async () => "sess-engine" }, env: { get: async () => undefined } });
-  assert.notEqual(viaSession.band, "unbound", "an empty env no longer means unbound");
+  assert.notEqual(viaSession.band, "mbx unknown: no session id", "an empty env no longer means unbound");
   assert.deepEqual(fetched, ["sess-engine"]);
   resetStatusState();
   const fallback = await loadStatus({ ...base, session: { id: async () => { throw new Error("no session noun"); } }, env: { get: async (n: string) => (n === "CLAUDE_CODE_SESSION_ID" ? "sess-env" : undefined) } });
-  assert.notEqual(fallback.band, "unbound");
+  assert.notEqual(fallback.band, "mbx unknown: no session id");
   assert.equal(fetched.at(-1), "sess-env");
 });
