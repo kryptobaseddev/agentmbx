@@ -73,8 +73,8 @@ esac
 # T1086: the read builtin settles the steady state when each file is one line with no newline (what posttool.ts writes) and
 # the two are equal and not empty. Any other shape, a missing file included, takes the cat comparison below unchanged.
 m=""; l=""
-if ! IFS= read -r m <"$dir/claude-$sid.marker" 2>/dev/null && [ -n "$m" ] \
-  && ! IFS= read -r l <"$dir/claude-$sid.last" 2>/dev/null && [ "$m" = "$l" ]; then exit 0; fi
+if ! IFS= read -r m 2>/dev/null <"$dir/claude-$sid.marker" && [ -n "$m" ] \
+  && ! IFS= read -r l 2>/dev/null <"$dir/claude-$sid.last" && [ "$m" = "$l" ]; then exit 0; fi
 m=$(cat "$dir/claude-$sid.marker" 2>/dev/null) || run_full "$@"
 l=$(cat "$dir/claude-$sid.last" 2>/dev/null) || run_full "$@"
 [ -n "$m" ] && [ "$m" = "$l" ] && exit 0

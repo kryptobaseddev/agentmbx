@@ -297,6 +297,7 @@ test("T1086: the post-tool wrapper runs no external process in steady state; eve
         env: { HOME: root, MBX_HOME: home, MBX_HOOK_RELAY: "0", PATH: path } });
       assert.equal(r.status, 0, `${sh}: ${r.stderr}`);
       assert.equal(r.stdout, "");
+      assert.equal(r.stderr, "", `${sh}: the wrapper writes nothing to stderr`);
       return existsSync(args) ? { full: true, args: readFileSync(args, "utf8"), stdin: readFileSync(got, "utf8") } : { full: false };
     };
     const skip = (input: string, why: string, path?: string) => assert.equal(wrap(input, path).full, false, `${sh}: ${why} is skipped`);
