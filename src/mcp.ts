@@ -62,7 +62,7 @@ import { isSlotName } from "./project-slot.ts";
 import { recordMcpStartupError } from "./logs.ts";
 import { recordCodexHome } from "./codex-home.ts";
 import { rosterWarnings } from "./peer-directory.ts";
-import { detectCli } from "./harness/registry.ts";
+import { detectCli, mcpMetaSessionIds } from "./harness/registry.ts";
 
 let lifecycle: ReturnType<typeof startMcpLifecycle> | undefined;
 
@@ -1356,16 +1356,14 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return state;
   };
   const contextFor = (extra: unknown): State => {
-    if (env.cli !== "opencode" && env.cli !== "codex" && env.cli !== "agy") return base;
+    // T1050: the _meta keys and the valid-id pattern come from the harness registry (SESSION_IDS).
+    const source = mcpMetaSessionIds(env.cli);
+    if (!source) return base;
     const meta = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta;
-    // OpenCode 2.0.15 uses the namespaced key; current docs also describe sessionID.
-    const namespaced = meta?.["ai.opencode/sessionID"], documented = meta?.sessionID;
-    if (env.cli === "opencode" && namespaced !== undefined && documented !== undefined && namespaced !== documented)
-      throw new Error("Conflicting OpenCode sessionID metadata");
+    const given = source.keys.map(k => meta?.[k]).filter(v => v !== undefined);
+    if (given.some(v => v !== given[0])) throw new Error("Conflicting OpenCode sessionID metadata"); // only OpenCode has two keys
     // Only the per-call metadata names the conversation: the shared MCP process's own environment is every conversation's.
-    const agySid = env.cli === "agy" ? meta?.["antigravity.google/conversation_id"] : undefined;
-    // Codex threadId is the resumable thread. Its sessionId is a distinct execution ID.
-    const sid = env.cli === "codex" ? meta?.threadId : env.cli === "agy" ? agySid : namespaced !== undefined ? namespaced : documented;
+    const sid = given[0];
     if (sid === undefined) {
       if (env.cli === "opencode")
         throw Object.assign(new Error('OpenCode session metadata is required; this transport may serve multiple conversations. '
@@ -1375,11 +1373,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         throw Object.assign(new Error('Antigravity conversation metadata is required; this transport may serve multiple conversations. Pass _meta {"antigravity.google/conversation_id":"<uuid>"}.'), { code: "AGY_CONVERSATION_REQUIRED" });
       return base;
     }
-    const valid = env.cli === "codex" || env.cli === "agy" ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i : /^ses_[a-zA-Z0-9]{1,128}$/;
+    const valid = source.pattern;
     if (typeof sid !== "string" || !valid.test(sid)) throw new Error(`Invalid ${env.cli} session identity metadata`);
     if (env.cli === "codex" && !codexHomes.has(sid)) { codexHomes.add(sid); try { recordCodexHome(node.store, sid); } catch { /* retried on the next process */ } }
-    const rootSid = env.cli === "agy" && typeof meta?.["antigravity.google/root_conversation_id"] === "string" && valid.test(meta["antigravity.google/root_conversation_id"] as string)
-      ? (meta["antigravity.google/root_conversation_id"] as string) : undefined;
+    const root = source.root ? meta?.[source.root] : undefined;
+    const rootSid = typeof root === "string" && valid.test(root) ? root : undefined;
     // A hook-resumed base already represents this exact conversation; a second State would use a different key.
     if (sid === base.sessionId) {
       if (rootSid && !base.rootSessionId) base.rootSessionId = rootSid;

@@ -58,3 +58,24 @@ export function detectCli(comm: string, args: string): string {
   for (const d of DETECT) if (("comm" in d && d.comm.test(comm)) || ("args" in d && d.args.test(args))) return d.id;
   return "unknown";
 }
+
+/** T1050: where a harness's MCP tool calls name their conversation (design section 2, SessionIdSource "mcp-meta").
+ *  keys: the _meta keys, first defined wins; several defined must agree. pattern: a valid session id. root: the
+ *  _meta key of the root conversation (Antigravity subagents). Only the per-call metadata names the conversation on
+ *  these shared transports: the MCP process's own environment is every conversation's. */
+export interface McpMetaSessionIds { readonly kind: "mcp-meta"; readonly keys: readonly string[]; readonly pattern: RegExp; readonly root?: string }
+export type SessionIdSource = McpMetaSessionIds;
+
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+/** Each harness's session-id sources, ordered. Kept beside HARNESSES (not inline) until the open T1080 entry edits land. */
+export const SESSION_IDS: { readonly [K in Harness["id"]]?: readonly SessionIdSource[] } = {
+  // Codex threadId is the resumable thread. Its sessionId is a distinct execution ID.
+  codex: [{ kind: "mcp-meta", keys: ["threadId"], pattern: UUID }],
+  // OpenCode 2.0.15 uses the namespaced key; current docs also describe sessionID.
+  opencode: [{ kind: "mcp-meta", keys: ["ai.opencode/sessionID", "sessionID"], pattern: /^ses_[a-zA-Z0-9]{1,128}$/ }],
+  agy: [{ kind: "mcp-meta", keys: ["antigravity.google/conversation_id"], pattern: UUID, root: "antigravity.google/root_conversation_id" }],
+};
+
+/** The harness's MCP _meta session-id source, if its tool calls carry one. */
+export const mcpMetaSessionIds = (cli: string): McpMetaSessionIds | undefined =>
+  SESSION_IDS[cli as Harness["id"]]?.find((s): s is McpMetaSessionIds => s.kind === "mcp-meta");
