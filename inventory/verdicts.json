@@ -3887,7 +3887,9 @@
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "MBXRPC1 session.join (T1065): identity.claim's caller proof, the T1045 resolver with its own-lease rule, and the recorded CLEO session id.",
-   "tests": []
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
   },
   "module:src/status-inbox.ts": {
    "verdict": "consolidate",
@@ -3895,6 +3897,26 @@
    "reason": "16 lines of types only (StatusInboxMessage, StatusV2WithInbox), imported only by hud.ts; it extends status-schema's StatusV2. Merge into status-schema.ts as the optional inbox.recent field type.",
    "tests": [
     "opencode-sidebar.test.ts"
+   ]
+  },
+  "module:src/status-render-source.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1051: generated TypeScript copy of the status-render.ts marked block; opencode-sidebar.ts writes it into the sidebar tui.ts. status-render.test.ts fails when it drifts.",
+   "tests": [
+    "opencode-sidebar.test.ts",
+    "status-render.test.ts"
+   ]
+  },
+  "module:src/status-render.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1051: the one status renderer (identityText, renderStatus, bandText, hudLine), pure functions of mbx.status/v2; hud.ts uses hudLine, and the Claude mod and OpenCode sidebar carry inlined copies.",
+   "tests": [
+    "claude-mod.test.ts",
+    "hud-new-vs-read.test.ts",
+    "status-render.test.ts",
+    "status-surface.test.ts"
    ]
   },
   "module:src/status-schema.ts": {

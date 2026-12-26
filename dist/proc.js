@@ -666,10 +666,25 @@ export const _resetProcCache = () => { cache = null; psEvidence = null; probes =
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export function claudeSessionId(pid) {
+export function claudeSessionId(pid, start) {
     try {
-        const id = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8"))?.sessionId;
-        return typeof id === "string" && id.trim() ? id : null;
+        const file = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8")), id = file?.sessionId;
+        if (typeof id !== "string" || !id.trim())
+            return null;
+        // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
+        // this one: a file an earlier process with this pid left behind names another conversation, and an unknown birth proves nothing.
+        // Claude writes procStart as a UTC lstart with no prefix ("Sat Dec 26 05:03:22 2026"), so it is read as ps-utc. That is
+        // whole seconds, while a Linux start (boot time plus ticks) has sub-second precision and a rounded boot time: one
+        // process differs by under 2 s, and a pid is never reused within that.
+        const recorded = typeof file.procStart === "string" && file.procStart ? (/^[A-Z]/.test(file.procStart) ? `ps-utc:${file.procStart}` : file.procStart) : null;
+        if (start !== undefined && recorded) {
+            if (!start)
+                return null;
+            const a = recordedStartEpochMs(recorded), b = recordedStartEpochMs(start);
+            if (a === null || b === null ? !recordedStartMatches(recorded, start) : Math.abs(a - b) >= 2_000)
+                return null; // unparseable: exact match only
+        }
+        return id;
     }
     catch {
         return null;
@@ -762,7 +777,7 @@ export function grokSessionTracker(pid) {
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export function claudeSessionTracker(pid) {
+export function claudeSessionTracker(pid, birth) {
     let stamp = null, id = null;
     return () => {
         let next = null;
@@ -776,8 +791,10 @@ export function claudeSessionTracker(pid) {
             return id = null;
         }
         if (next !== stamp) {
-            stamp = next;
-            id = claudeSessionId(pid);
+            // T1075: an unknown birth leaves the file unread for now (re-read on the next call), never trusted.
+            const start = birth ? birth() : undefined;
+            id = claudeSessionId(pid, start);
+            stamp = start === null ? null : next;
         }
         return id;
     };

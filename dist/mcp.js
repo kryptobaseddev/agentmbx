@@ -24,7 +24,7 @@ import { opencodeProviderPid } from "./opencode-provider.js";
 import { sharedConversationCli } from "./cli-identity.js";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.js";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.js";
-import { agyAdoptionKey, consumeIdentityControl, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
+import { agyAdoptionKey, consumeIdentityControl, heldByResumedConversation, heldByResumedMessage, HELD_BY_RESUMED, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS } from "./node.js";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.js";
 import { setSessionPresence } from "./presence.js";
@@ -497,7 +497,7 @@ export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = p
     // (tests, scripts) inherits the variables but must never push into that unrelated session. Sockets are named <pid>.sock.
     const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
     const socket = cli === "claude" && !channel && !!sock && process.env.MBX_SESSION_SOCKET !== "0" && basename(sock) === `${ppid}.sock`;
-    const sessionId = (cli === "claude" ? claudeSessionId(ppid) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
+    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid)) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
     return { cli, channel, socket, sessionId, ppid, harnessProvider };
 }
 /** Queue a no-body wake hint into this Claude session through its inbox socket (NDJSON: auth line, then a user line). */
@@ -1203,7 +1203,12 @@ async function configureMcp(server, node, startupClosed, p) {
     // follows that file rather than the id it started with. Only this process's own binding moves, and only to that id.
     // T1045: with no readable file, the id this Claude process's own hooks reported (its session hint, birth-verified) is
     // the current one: `--resume <id>` continues under a new id, and the hooks see that id while this server held the old one.
-    const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid) : null;
+    const claudeFile = env.cli === "claude" && !hosted ? claudeSessionTracker(env.ppid, () => { try {
+        return leases.processEvidence(env.ppid).start;
+    }
+    catch {
+        return null;
+    } }) : null;
     const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
         : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
     /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */
@@ -1289,6 +1294,19 @@ async function configureMcp(server, node, startupClosed, p) {
     const resume = (state, name, o = {}) => {
         if (subagentMayNotClaim(state, name, !!o.explicit))
             return false;
+        // T1075: an automatic resume (a remembered name, never an explicit claim, a launch name or a handover) takes a mailbox only
+        // when its binding records this conversation's durable id, or records none. After a crash two resumed conversations may
+        // both remember one seat: the recorded one wins whichever starts first; the other is told who holds it and never takes it.
+        const heldBy = o.explicit || o.launch || name === parentAgent ? null : heldByResumedConversation(node.store, name, env.cli, state.sessionId, state.rootSessionId);
+        state.heldBy = heldBy ?? undefined;
+        if (heldBy) {
+            if (!bound(state)) {
+                state.agent = "";
+                state.pending = name;
+                state.pendingReason = heldByResumedMessage(name, heldBy);
+            }
+            return false;
+        }
         const before = { agent: state.agent, leaseToken: state.leaseToken, coUse: state.coUse };
         state.agent = name;
         state.leaseToken = undefined;
@@ -1702,6 +1720,8 @@ async function configureMcp(server, node, startupClosed, p) {
             return `This session lost its identity lease for ${state.pending}: ${state.lostTo} claimed it. It is not taken back automatically: call mbx_identity {"action":"list"} and claim another identity, or ask your user.`;
         if (state.released)
             return `This session released its identity${state.agent ? ` ${state.agent}` : ""}. Claim one with mbx_identity {"action":"claim","name":"<name>"} (see {"action":"list"}).`;
+        if (state.pending && state.heldBy)
+            return `${state.pendingReason}. Claim or register another identity with mbx_identity (see {"action":"list"}), or ask your user.`;
         if (state.pending)
             return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends. Check with mbx_identity {"action":"list"}.`;
         return formatUnboundStart(node.home, project, rows);
@@ -2212,6 +2232,7 @@ async function configureMcp(server, node, startupClosed, p) {
             const leadView = projectLeadView(node, project);
             const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
                 lead: leadView.address && leadView.exp ? { address: leadView.address, exp: leadView.exp } : null, lead_state: leadStateBrief(node, project, whoamiLeadProbe), lead_signal: leadSignalBrief(node, project, whoamiLeadProbe), seat_epoch: seatEpoch(), pending: state.pending ?? null,
+                ...(state.heldBy ? { code: HELD_BY_RESUMED, held_by: { cli: state.heldBy.cli, session: state.heldBy.session_id } } : {}),
                 // T1026: the step is the text (no rows: project_identities carries at most five, claimable first); next only points there.
                 reason: state.lostTo ? `claimed by ${state.lostTo}` : state.pendingReason ?? null, next: NEXT_IN_TEXT,
                 project_identities: [...list.identities].sort((a, b) => Number(b.claimable) - Number(a.claimable)).slice(0, 5).map(i => ({ name: i.name, claimable: i.claimable })),

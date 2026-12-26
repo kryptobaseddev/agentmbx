@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "./vendor/zod.js";
-import { canonical, sha256 } from "./crypto.js";
+import { canonical, fingerprint, sha256 } from "./crypto.js";
 import { NAME_RE } from "./envelope.js";
 import { ROLE_RE } from "./registry.js";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
@@ -26,6 +26,36 @@ const fail = (message) => Object.assign(new Error(message), { code: "IDENTITY_CO
 export const identityControlKey = (cli, sessionId) => `identity-control:${sha256(canonical([cli, sessionId]))}`;
 export const identityRequestKey = (id) => `identity-request:${z.string().uuid().parse(id)}`;
 export const identityGeneration = (token) => token ? sha256(token) : null;
+/** T1075: an automatic resume refused because another conversation's durable id is the one a mailbox's binding records. */
+export const HELD_BY_RESUMED = "MAILBOX_HELD_BY_RESUMED_CONVERSATION";
+/**
+ * T1075: the conversation a mailbox's lease records (live, crashed or retired), by its durable id, while that conversation
+ * still remembers the mailbox (`name:<cli>:<sid>`; an explicit release or takeover deletes that binding). A lease taken
+ * under a provisional `mcp-*` id names its conversation through the one real session row bound with the lease's key.
+ * Null when there is no lease, the conversation forgot the mailbox, or a provisional lease names no single real id:
+ * nothing then is recorded, and nothing is guessed.
+ */
+export function recordedConversation(store, name, exempt) {
+    const lease = store.db.prepare("SELECT cli,session_id,key_fp FROM identity_leases WHERE name=?").get(name);
+    if (!lease || (exempt && lease.cli === exempt.cli && lease.session_id === exempt.sid))
+        return null;
+    let sid = lease.session_id;
+    if (sid.startsWith("mcp-")) {
+        const ids = new Set(store.db.prepare("SELECT session_id,session_key FROM sessions WHERE agent=? AND cli=? AND session_key IS NOT NULL AND session_id NOT GLOB 'mcp-*'")
+            .all(name, lease.cli).filter(r => fingerprint(r.session_key) === lease.key_fp).map(r => r.session_id));
+        if (ids.size !== 1)
+            return null;
+        sid = [...ids][0];
+    }
+    return store.get(`name:${lease.cli}:${sid}`) === name ? { cli: lease.cli, session_id: sid } : null;
+}
+/** T1075: the other conversation an automatic resume of `name` by (cli, sid) must leave the mailbox to, or null when it may resume. */
+export function heldByResumedConversation(store, name, cli, sid, rootSid) {
+    // The lease's own id (a provisional `mcp-*` one too, e.g. a server restarted with its carried key) is this conversation's.
+    const rec = recordedConversation(store, name, { cli, sid });
+    return rec && !(rec.cli === cli && (rec.session_id === sid || rec.session_id === rootSid)) ? rec : null;
+}
+export const heldByResumedMessage = (name, rec) => `${HELD_BY_RESUMED}: ${name} follows its recorded conversation (${rec.cli} session ${rec.session_id}), not this one, so it is not resumed here`;
 /** T1033. One local record per name, written only when a new lease is minted. */
 export function rememberIdentityClaim(store, name, token, cli, session, project, epoch) {
     store.set(`identity-claim:${name}`, JSON.stringify({ name, cli, session, project, generation: identityGeneration(token), seat_epoch: epoch }));

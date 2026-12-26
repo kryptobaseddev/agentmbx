@@ -39,6 +39,26 @@ export type IdentityControlReceipt = Omit<IdentityControlRequest, "status"> & {
 export declare const identityControlKey: (cli: string, sessionId: string) => string;
 export declare const identityRequestKey: (id: string) => string;
 export declare const identityGeneration: (token?: string) => string | null;
+/** T1075: an automatic resume refused because another conversation's durable id is the one a mailbox's binding records. */
+export declare const HELD_BY_RESUMED = "MAILBOX_HELD_BY_RESUMED_CONVERSATION";
+export type RecordedConversation = {
+    cli: string;
+    session_id: string;
+};
+/**
+ * T1075: the conversation a mailbox's lease records (live, crashed or retired), by its durable id, while that conversation
+ * still remembers the mailbox (`name:<cli>:<sid>`; an explicit release or takeover deletes that binding). A lease taken
+ * under a provisional `mcp-*` id names its conversation through the one real session row bound with the lease's key.
+ * Null when there is no lease, the conversation forgot the mailbox, or a provisional lease names no single real id:
+ * nothing then is recorded, and nothing is guessed.
+ */
+export declare function recordedConversation(store: Store, name: string, exempt?: {
+    cli: string;
+    sid: string;
+}): RecordedConversation | null;
+/** T1075: the other conversation an automatic resume of `name` by (cli, sid) must leave the mailbox to, or null when it may resume. */
+export declare function heldByResumedConversation(store: Store, name: string, cli: string, sid: string, rootSid?: string): RecordedConversation | null;
+export declare const heldByResumedMessage: (name: string, rec: RecordedConversation) => string;
 /** T1033. One local record per name, written only when a new lease is minted. */
 export declare function rememberIdentityClaim(store: Store, name: string, token: string, cli: string, session: string, project: string, epoch: number): void;
 /** Read the original issue, never today's seat. A missing or displaced binding has no release proof. */
