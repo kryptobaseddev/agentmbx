@@ -45,7 +45,7 @@ test("whoami's harness_session feeds the statusline and renders the bound segmen
   assert.match(own.stdout, /^mbx t548-staff/, "whoami's harness_session renders this session's segment");
   assert.ok(own.stdout.includes("1↑"), "the segment carries this identity's counts");
   const unknown = statusline(home, "opencode", "ses_nope");
-  assert.equal(unknown.stdout.trim(), "", "an unknown session still renders nothing (T308 AC2)");
+  assert.equal(unknown.stdout.trim(), "mbx unbound: no persona", "an unknown session has no binding, never another segment (T308 AC2, T1083)");
 });
 
 // T571 AC3: after an in-place upgrade a server's lease keeps the provisional `mcp-<pid>` id while the
@@ -86,5 +86,5 @@ for (const cli of ["kimi", "hermes"] as const) test(`a provisional mcp-<pid> lea
   assert.match(own.stdout, /^mbx t571-staff/, "whoami's harness_session renders this session's segment");
   assert.ok(own.stdout.includes("1↑"), "the segment carries this identity's counts");
   const stale = statusline(home, "kimi", before.harness_session);
-  assert.equal(stale.stdout.trim(), "", "the retired provisional id renders nothing");
+  assert.equal(stale.stdout.trim(), "mbx unbound: no persona", "the retired provisional id has no binding (T1083)");
 });

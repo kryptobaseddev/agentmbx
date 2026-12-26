@@ -88,8 +88,9 @@ for (const cli of STATUSLINE_CLIS.filter((c) => c !== "codex")) {
       assert.match(render(sid("s-bound")), /^mbx drum 1↑\n$/, `${label}: bound`);
       assert.equal(render(sid("s-unbound")), UNBOUND_LINE, `${label}: unbound with its reason`);
       assert.equal(render(sid("s-none")), `${HUD_LINE_NO_BINDING}\n`, `${label}: a session with no binding`);
-      // Claude alone may fall back to its parent pid's file (here: this test process, bound as drum)
-      if (label === "agentmbx statusline claude") assert.match(render("{}"), /^mbx drum/, `${label}: the pid fallback`);
+      // Claude alone may fall back to its parent pid's file (here: this test process, bound as drum); where the
+      // pid file's birth key differs from ps (Linux kernel ticks) it cannot say, so unknown, never blank
+      if (label === "agentmbx statusline claude") assert.match(render("{}"), /^mbx (drum 1↑|unknown)\n$/, `${label}: the pid fallback`);
       else assert.equal(render("{}"), `${HUD_LINE_NO_SESSION}\n`, `${label}: no session id is unknown`);
       writeFileSync(hudAlivePath(h), String(Date.now() - 60_000));
       assert.equal(render(sid("s-bound")), `${HUD_LINE_DAEMON_DOWN}\n`, `${label}: a stale daemon`);
