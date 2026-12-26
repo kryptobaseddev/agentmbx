@@ -270,7 +270,7 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
  * claiming (T1024, mbx_identity claim with expected_epoch): the caller binds `agent`'s lease in its own enclosing transaction, so
  * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there).
- * Every caller replaces a stale holder only when provenDead (T1031).
+ * Every caller replaces a stale holder only when provenDead (T1031); a claiming lead also reclaims its own seat at once after a proven crash (T1101).
  */
 export declare function appointLead(node: MbxNode, o: {
     project: string;
