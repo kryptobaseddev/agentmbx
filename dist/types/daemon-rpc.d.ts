@@ -1,11 +1,12 @@
 import { type MbxNode } from "./node.ts";
 import type { ProjectBacklog } from "./project-backlog.ts";
+import { RPC_PROTOCOL, RPC_REVISION } from "./version.ts";
 export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join"];
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
  *  Revision 3 (T1067) adds task.threads; revision 4 (T1065) adds session.join; revision 5 (T1084) scopes send by project. */
-export declare const RPC_PROTOCOL = 1, RPC_REVISION = 5;
+export { RPC_PROTOCOL, RPC_REVISION };
 export declare const RPC_METHOD_VERSIONS: Record<RpcVerb, number>;
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export declare const RPC_DEADLINE_MAX_MS = 8000, RPC_DEADLINE_DEFAULT_MS = 3000;

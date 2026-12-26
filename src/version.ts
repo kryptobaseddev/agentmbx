@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 
 declare const __AGENTMBX_VERSION__: string | undefined;
 
+export const RPC_PROTOCOL = 1, RPC_REVISION = 5;
+/** Revision 5 enforces project-scoped task delivery. Advertise the same capability on LAN and Nexus. */
+export const TASK_SCOPE = 1;
+
 let cached: string | undefined;
 export function version(): string {
   if (typeof __AGENTMBX_VERSION__ !== "undefined") return __AGENTMBX_VERSION__;

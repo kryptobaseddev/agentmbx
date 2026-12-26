@@ -15,8 +15,11 @@ import { signData } from "./crypto.js";
 import { notSlot } from "./project-slot.js";
 import { privatePath } from "./private-files.js";
 import { tolerateBusy } from "./daemon-guard.js";
+import { TASK_SCOPE } from "./version.js";
 export const NEXUS_LINK_FILE = "nexus.json";
 export const PRESENCE_PATH = "/v1/host/presence";
+// Only the request target is signed. Older Nexus releases ignore this query.
+const PRESENCE_TARGET = `${PRESENCE_PATH}?task_scope=${TASK_SCOPE}`;
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
 export const PROJECT_IDS_FIELD = "project_ids";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */
@@ -184,9 +187,9 @@ export async function postPresence(node, link, agents, deps = {}) {
         batches.push([]);
     const send = async (batch, ids) => {
         const body = { agents: batch.map(({ project_ids, ...a }) => (ids ? { ...a, [PROJECT_IDS_FIELD]: project_ids } : a)) };
-        const headers = { "content-type": "application/json", ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method: "POST", target: PRESENCE_PATH, nowMs: Date.now() }) /* the real clock: Nexus checks it */ };
+        const headers = { "content-type": "application/json", ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method: "POST", target: PRESENCE_TARGET, nowMs: Date.now() }) /* the real clock: Nexus checks it */ };
         posts++;
-        const res = await f(link.api_url + PRESENCE_PATH, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual", signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
+        const res = await f(link.api_url + PRESENCE_TARGET, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual", signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
         return { status: res.status, text: (await res.text().catch(() => "")).slice(0, 4096) };
     };
     try {
