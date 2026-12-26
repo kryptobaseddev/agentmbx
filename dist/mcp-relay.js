@@ -26,6 +26,7 @@ import { delegationNote } from "./policy.js";
 import { logHookSkip } from "./hook-entry.js";
 import { stopDecision } from "./stop-hook.js";
 import { startRpcHost } from "./daemon-rpc.js";
+import { hasCarriedKeys } from "./mcp-handover.js";
 export const relayControlPath = (home) => join(home, "mcp.sock");
 export const relaySessionPath = (home, pid) => join(relaySessionDir(home), `${pid}.sock`);
 const HEADER_MAX = 1 << 20;
@@ -492,7 +493,7 @@ export function startMcpRelay(node, opts = {}) {
             sessions.delete(s.pid);
         for (const c of s.closers.splice(0))
             try {
-                c();
+                c(over);
             }
             catch (e) {
                 process.stderr.write(`[agentmbx] relay session ${s.pid}: ${e.message}\n`);
@@ -514,7 +515,8 @@ export function startMcpRelay(node, opts = {}) {
         const path = relaySessionPath(home, h.pid);
         // A previous daemon died holding this shim's lease: the same pid and birth claim it again below, so free it first.
         // Only a shim whose session file the previous daemon left behind is resuming.
-        if (h.resumed && existsSync(path))
+        // T1063: a daemon that stopped cleanly left the session's keys instead, and its next server re-claims the same leases.
+        if (h.resumed && existsSync(path) && !hasCarriedKeys(home, h.pid))
             releaseStaleLeases(node, h.pid);
         try {
             unlinkSync(path);
@@ -570,7 +572,7 @@ export function startMcpRelay(node, opts = {}) {
             s.sock = sock;
             const p = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
                 relay: { backlog: rpc.backlog, onClose: (cb) => { if (s.ended)
-                        cb();
+                        cb(true);
                     else
                         s.closers.push(cb); }, close: () => end(s, true) } };
             sock.on("error", () => end(s, true));
