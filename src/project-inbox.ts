@@ -24,7 +24,7 @@ import { identityGeneration } from "./identity-control.ts";
 import { hasHeldIdentity } from "./identity-leases.ts";
 import { isRetired, moveUnread, retireMailbox } from "./identity-cleanup.ts";
 import { trustedOwners } from "./lead-record.ts";
-import { effectiveMode, leadLiveness, leadState, modeDecision, type LivenessProbe, type ModeDecision } from "./lead-seat.ts";
+import { effectiveMode, leadLiveness, leadState, livenessEvidence, modeDecision, type LivenessProbe, type ModeDecision } from "./lead-seat.ts";
 import type { MbxNode } from "./node.ts";
 import { bumpPostToolMarkersForAgent } from "./posttool.ts";
 import { inLedger } from "./project-ledger.ts";
@@ -114,7 +114,8 @@ function boundaries(node: MbxNode, o: { project: string; key: string; box: Proje
   let outside = 0;
   const live = leadLiveness(node, { agent: source, host: node.host, key, now: o.now.getTime(), ...o.probe });
   // T593: only positive evidence the holder is gone lets a mailbox move or close. Live, idle and unknown stay with their holder.
-  const gone = live.state === "stale" || live.state === "dead" || live.state === "pid-reused" || (live.state === "released" && !live.session_running);
+  // T1031: a stale heartbeat alone is not that evidence.
+  const gone = livenessEvidence(live) === "lease-lost";
   if (source === "owner" || isSlotName(source)) blocked.push(`${source} is ${source === "owner" ? "the owner" : "a project mailbox"}, not a member inbox`);
   else if (!node.knownLocalName(source) && op !== "member-remove") blocked.push(`${source} is not a mailbox on ${node.host}`);
   if (op === "member-add") {

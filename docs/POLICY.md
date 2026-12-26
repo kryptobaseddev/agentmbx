@@ -213,7 +213,7 @@ An **automatic appointment** (`appointLead`, called by succession below) is a v2
 - the project's home is this host;
 - the candidate has verified live native liveness here (`active` or `idle`, below; T593), not just an unexpired lease row;
 - the seat is still at the expected epoch;
-- the head is vacant (none, expired or revoked), or stale on positive evidence that its lead is gone (evidence `lease-lost`). A lead whose liveness is `unknown` (another host, unverifiable process or harness, a quiet shared conversation; refused with `LEAD_SEAT_UNKNOWN`) or a head that failed verification (`unverified`, `LEAD_SEAT_FAULT`) is never replaced automatically: only the owner's `lead set` replaces it;
+- the head is vacant (none, expired or revoked), or stale on positive evidence that its lead is gone (evidence `lease-lost`). A lead whose liveness is `unknown` (a stale heartbeat whose holder is not proven gone, another host, unverifiable process or harness, a quiet shared conversation; refused with `LEAD_SEAT_UNKNOWN`, or `LEAD_HOLDER_NOT_DEAD` when the holder may still run) or a head that failed verification (`unverified`, `LEAD_SEAT_FAULT`) is never replaced automatically: only the owner's `lead set` replaces it;
 - the effective mode is a verified balanced or yolo record.
 
 An appointed lead carries no grants and never inherits an earlier record's. The owner revokes it with `lead revoke` like any lead. That revocation is appended to the seat at the next epoch.
@@ -221,7 +221,7 @@ An appointed lead carries no grants and never inherits an earlier record's. The 
 **Lead state.** `agentmbx lead state [--project <dir>] [--json]` and the `lead_state` field of `mbx_whoami` report the ADR-100 lease states:
 
 - `live`: a valid head whose holder is verified alive (liveness `active` or `idle`);
-- `stale`, with `evidence` naming what the verdict rests on: `lease-lost` (positive evidence the lead is gone), `unknown` (no usable evidence) or `unverified` (the head failed verification; never treated as vacant);
+- `stale`, with `evidence` naming what the verdict rests on: `lease-lost` (positive evidence the lead is gone), `unknown` (no proof the lead is gone) or `unverified` (the head failed verification; never treated as vacant);
 - `expired` or `revoked`;
 - `none`: never designated.
 
@@ -233,9 +233,9 @@ Each also reports the epoch and the effective mode.
 |---|---|---|
 | `active` | verified holder, heartbeat under 600 s, mbx activity under 600 s | `live` |
 | `idle` | verified holder, heartbeat under 600 s, quiet for 600 s or more | `live` |
-| `stale` | heartbeat 600 s old or more (ten missed beats), or the lease expired idle | `stale`, `lease-lost` |
-| `dead` | the holder process exited | `stale`, `lease-lost` |
-| `pid-reused` | the holder pid is now another process | `stale`, `lease-lost` |
+| `stale` | heartbeat 600 s old or more (ten missed beats), or the lease expired idle, and the holder process is not proven gone (T1031) | `stale`, `unknown` |
+| `dead` | the holder process exited and its session is not running (`unknown` while the session runs) | `stale`, `lease-lost` |
+| `pid-reused` | the holder pid is now another process and its session is not running (`unknown` while the session runs) | `stale`, `lease-lost` |
 | `released` | no current lease and the session is not running (or never held one here) | `stale`, `lease-lost` |
 | `released` + `session_running` | released, but the same native session still runs (an evicted MCP, T699) | `stale`, `unknown` |
 | `unknown` | a paired-host head (scope `peer`; native evidence does not cross hosts), an unreadable process, a harness with no native session id, a shared MCP renewing a conversation quiet for 600 s (connector health, not proof the conversation is open), or a clock step back | `stale`, `unknown` |
@@ -246,7 +246,7 @@ Only the shared MCP heartbeat renews liveness; mbx activity alone does not. The 
 
 - **Who is eligible.** An explicit project member (its identity is bound to the project, never by cwd or name) holding its own lease with verified live native liveness here (`active` or `idle`). A name such as `<project>-lead`, a `lead` role label or a heartbeat without a verified session gives nothing.
 - **Vacancy.** When the seat is confirmed vacant (`none`, `expired` or `revoked`), the pass fills it at once (`lead.fill-vacancy`). A revoked head's own agent is not re-appointed automatically; that is the owner's call.
-- **Stale lead.** A lead that is stale on `lease-lost` evidence is replaced once its last usable heartbeat reaches the reassign rung of the project's escalation list (T596; default 1800 s, `LEAD_REPLACE_STALE_MS`), by a fresh appointment at the next epoch (`lead.replace-stale`). It never falls back to an older stacked record. A lead whose evidence is `unknown` or `unverified` is held for the owner.
+- **Stale lead.** A lead that is stale on `lease-lost` evidence is replaced once its last usable heartbeat reaches the reassign rung of the project's escalation list (T596; default 1800 s, `LEAD_REPLACE_STALE_MS`), by a fresh appointment at the next epoch (`lead.replace-stale`). It never falls back to an older stacked record. A stale heartbeat alone never replaces a lead (T1031): the holder process must be gone and its session ended. A lead whose evidence is `unknown` or `unverified` is held for the owner.
 - **Ranking.** First the signed order (`lead mode set <mode> --order claude,role:lead`: harness names and `role:<role>`, best first; unmatched candidates after matched ones; no order means a tie), then the oldest verified native run (the start of the harness session process, checked against the live process; an MCP reload or a lease renewal does not reset it; an unverified start sorts after every verified one), then the lowest normalized name.
 - **Mode.** Strict (or an unsigned or invalid mode) appoints nothing: the pass records once per epoch and candidate that the owner's approval is needed (`lead.succession` audit, `approval-needed`). Balanced appoints and records a digest entry (`lead.succession`, `notify: digest`). Yolo appoints and audits (`notify: audit`).
 - **The office is a facade.** The appointed agent keeps its persona, lease, session, task and its own inbox. It now also reads the project office. Nothing is moved and no lease changes hands.
@@ -278,7 +278,7 @@ The preview names the source and destination, their projects, the members, unrea
 From a plain shell, or when the mode needs the owner, the CLI asks for the owner's signature instead.
 
 These boundaries hold in every mode:
-- **No stealing.** Only a source with positive evidence its holder is gone (`stale`, `dead`, `pid-reused`, or released with its session ended) may move or close. Live, idle and `unknown` holders keep their inbox.
+- **No stealing.** Only a source with positive evidence its holder is gone (`dead`, `pid-reused` or released, with its session ended) may move or close. Live, idle, stale-heartbeat and `unknown` holders keep their inbox.
 - **No copied secrets.** Plans and the journal carry lease generations (sha256), never lease tokens or keys.
 - **No grant changes.** No policy grant is touched.
 - **No crossing projects.** The project must be homed here. Sources and destinations must belong to this project only. A mixed-project source is refused. A destination in another project, or whose name is both this project and a persona, is refused. So is a route back to the source.

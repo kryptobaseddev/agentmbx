@@ -15,8 +15,9 @@ import { dirname, join } from "node:path";
 import { defaultHome, MbxNode } from "./node.js";
 import { resolveStatusIdentity } from "./status-identity.js";
 import { detect, edits, resolveCommand, shJoin, statuslineCommand, statuslineConfiguredCommand, statuslineForms, statuslineState, timestamp } from "./setup.js";
+import { SUGGEST_CLIS } from "./harness/registry.js";
 export const SUGGEST_SCHEMA = "mbx.statusline-suggest/v1";
-export const SUGGEST_CLIS = ["claude", "kimi", "grok"];
+export { SUGGEST_CLIS }; // T1080: the registry's suggest flag
 const CONFIG_PATH = (ctx, cli) => edits(ctx, cli).find((e) => e.kind === "statusline").path;
 const WRAPPER_PATH = (home, cli) => join(home, ".config/agentmbx/statusline", `${cli}-statusline-wrapper.sh`);
 const shSingleQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`;

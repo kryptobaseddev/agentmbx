@@ -81,16 +81,21 @@ test("T593 AC2: an idle-but-alive lead (fresh heartbeat, no mbx activity) is liv
   assert.deepEqual(verdict(w.state(w.T0 + 600 * S)), ["live", null, "idle"]);
 });
 
-test("T593 AC2/AC4: the 600 s boundary: 599 s is live, 600 s and 601 s are stale on lease-lost evidence", t => {
+test("T593 AC2/AC4: the 600 s boundary: 599 s is live, 600 s and 601 s are stale, unproven while the holder runs (T1031)", t => {
   const w = world(t);
   w.lead();
   w.claim("first-lead", LEAD_PID); // heartbeat_at = T0
   assert.deepEqual(verdict(w.state(w.T0 + 599 * S)), ["live", null, "idle"]);
-  assert.deepEqual(verdict(w.state(w.T0 + 600 * S)), ["stale", "lease-lost", "stale"]);
+  assert.deepEqual(verdict(w.state(w.T0 + 600 * S)), ["stale", "unknown", "stale"]);
   const late = w.state(w.T0 + 601 * S);
-  assert.deepEqual(verdict(late), ["stale", "lease-lost", "stale"]);
+  assert.deepEqual(verdict(late), ["stale", "unknown", "stale"]);
   assert.equal(late.liveness?.heartbeat_age_s, 601);
   assert.match(late.reason!, /not heartbeated for 601 s/);
+  // T1031: a lease the sweep expired for the missing heartbeat is judged by its process too, not by the expiry.
+  w.n.store.db.prepare("UPDATE identity_leases SET released_at=?, release_reason='idle'").run(w.T0 + 601 * S);
+  assert.deepEqual(verdict(w.state(w.T0 + 700 * S)), ["stale", "unknown", "stale"]);
+  w.procs.set(LEAD_PID, { alive: false, start: null });
+  assert.deepEqual(verdict(w.state(w.T0 + 700 * S)), ["stale", "lease-lost", "dead"]);
 });
 
 test("T593 AC4: only the shared MCP heartbeat renews; reading liveness and mbx activity never do", t => {
@@ -107,7 +112,7 @@ test("T593 AC4: only the shared MCP heartbeat renews; reading liveness and mbx a
   assert.equal(snap(), before);
   // mbx activity alone (a hook, a tool call) is not a heartbeat: the beat stopped at 1200 s, so 1800 s is stale.
   w.n.store.set(activityKey("first-lead"), JSON.stringify({ at: w.T0 + 1_790 * S, shared: false }));
-  assert.deepEqual(verdict(w.state(w.T0 + 1_800 * S)), ["stale", "lease-lost", "stale"]);
+  assert.deepEqual(verdict(w.state(w.T0 + 1_800 * S)), ["stale", "unknown", "stale"]);
 });
 
 test("T593 AC2/AC4: a shared MCP renewing a quiet conversation is connector health, unknown, and never replaced", t => {
@@ -143,6 +148,8 @@ test("T593 AC2: released, dead and reused-PID holders are lease-lost; a released
   assert.deepEqual([...verdict(s), s.liveness?.session_running], ["stale", "unknown", "released", true]);
   // A lease the sweep expired for its own reason keeps that reason.
   w.n.store.db.prepare("UPDATE identity_leases SET release_reason='pid-reused'").run();
+  assert.deepEqual(verdict(w.state(w.T0 + 30 * S)), ["stale", "unknown", "pid-reused"], "T1031: its session still runs");
+  w.n.store.db.prepare("DELETE FROM sessions WHERE agent='first-lead'").run();
   assert.deepEqual(verdict(w.state(w.T0 + 30 * S)), ["stale", "lease-lost", "pid-reused"]);
 });
 
@@ -239,6 +246,7 @@ test("T593 AC2/AC4: stale lease-lost evidence allows replacement; a candidate wi
   w.procs.set(CAND_PID, { alive: null, start: null });
   assert.throws(() => appointLead(w.n, { project: w.project, agent: "candidate", expectedEpoch: 1, now: at, inspect: w.inspect }), code("LEAD_CANDIDATE"), "unknown candidate evidence fails closed");
   w.procs.set(CAND_PID, { alive: true, start: "cand-birth" });
+  w.procs.set(LEAD_PID, { alive: false, start: null });
   const { appointment } = appointLead(w.n, { project: w.project, agent: "candidate", expectedEpoch: 1, now: at, inspect: w.inspect });
   assert.deepEqual([appointment.epoch, appointment.control, appointment.agent], [2, "lead.replace-stale", "candidate"]);
   // Liveness took no lease: the old lead's lease row is untouched by the appointment.
@@ -262,10 +270,10 @@ test("T976 AC3: a fresh heartbeat whose liveness cannot be verified is labeled u
   w.n.store.db.prepare("UPDATE identity_leases SET session_id='s-first-lead'").run();
   w.procs.set(LEAD_PID, { alive: null, start: null });
   assert.equal(w.state(fresh).liveness?.unverified?.reason, "process-unverified");
-  // Real stale detection is not weakened: 600 s is stale on lease-lost evidence, and a dead or reused pid says so.
+  // Real stale detection is not weakened: 600 s is stale (unproven while its process runs, T1031), and a dead or reused pid says so.
   w.procs.set(LEAD_PID, { alive: true, start: "lead-birth" });
   const old = w.state(w.T0 + 600 * S);
-  assert.deepEqual([...verdict(old), leadSeatLabel(old), old.liveness?.unverified], ["stale", "lease-lost", "stale", "stale", undefined]);
+  assert.deepEqual([...verdict(old), leadSeatLabel(old), old.liveness?.unverified], ["stale", "unknown", "stale", "stale", undefined]);
   assert.equal(projectLeadSignal(w.n, w.project, new Date(w.T0 + 600 * S), { inspect: w.inspect }, old).signal, "stale");
   w.procs.set(LEAD_PID, { alive: false, start: null });
   assert.deepEqual([...verdict(w.state(fresh)), leadSeatLabel(w.state(fresh))], ["stale", "lease-lost", "dead", "stale"]);
