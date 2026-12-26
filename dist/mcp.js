@@ -842,7 +842,8 @@ async function configureMcp(server, node, startupClosed, p) {
     // One MCP process serving many conversations: the Codex/OpenCode transports and hosted Kimi (desktop app, kimi web).
     const hosted = env.cli === "kimi" && kimiMultiHost(env.ppid);
     // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
-    const carried = !p.env[REEXEC_ENV] || !p.env[HANDOVER_AT_ENV] ? null : takeCarriedKeys(node.home, p.pid, holderStart());
+    // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
+    const carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
     const base = { agent: "", sessionId: env.sessionId, key: carried?.base ?? generateKeyPair(), parent: null };
     if (detached?.base?.released) {
         base.agent = detached.base.agent ?? "";
@@ -1467,7 +1468,12 @@ async function configureMcp(server, node, startupClosed, p) {
         if (real?.length === 1)
             base.sessionId = env.sessionId = real[0];
     }
-    const initial = parentAgent ?? launch ?? rememberedName(base);
+    // T1063: the lease this pid still holds with the carried key is this session's own: re-claim it under its session (same token).
+    const own = carried ? node.store.db.prepare("SELECT name,session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND key_fp=? AND cli=? AND released_at IS NULL")
+        .get(p.pid, holderStart(), fingerprint(base.key.publicKey), env.cli) : undefined;
+    if (own && !base.released)
+        base.sessionId = env.sessionId = own.session_id;
+    const initial = (base.released ? undefined : own?.name) ?? parentAgent ?? launch ?? rememberedName(base);
     for (;;) {
         try {
             if (base.released)
@@ -2841,6 +2847,26 @@ async function configureMcp(server, node, startupClosed, p) {
             process.stderr.write(`[mbx] session cleanup failed: ${e.message}\n`);
         }
     };
+    /**
+     * T1063: losing the daemon connection without the session ending (a daemon stop) is not a release. Every lease,
+     * binding and control stays, and the session keys are left for this pid's next server, whose claim is then the idempotent
+     * same-holder claim (same token). With no process birth to bind the keys to, it retires as before.
+     */
+    const detach = () => {
+        if (closed)
+            return;
+        const start = holderStart();
+        if (!start)
+            return retire();
+        carryKeys(node.home, { pid: p.pid, start, base: base.key, sessions: Object.fromEntries([...states].map(([sid, s]) => [sid, s.key])) });
+        closed = true;
+        localRpc?.stop();
+        for (const timer of timers)
+            clearInterval(timer);
+        for (const dispose of disposers)
+            dispose();
+        process.off("exit", retire);
+    };
     lc?.onShutdown(() => { try {
         retire();
     }
@@ -2848,8 +2874,12 @@ async function configureMcp(server, node, startupClosed, p) {
         node.close();
     } });
     server.server.onclose = () => lc ? lc.shutdown() : retire();
+    // Only a session end (the shim's EOF, its harness gone) releases; a daemon stop detaches and the shim registers again.
     if (p.relay)
-        p.relay.onClose(() => { void server.close().catch(() => { }); retire(); });
+        p.relay.onClose((over) => { if (over)
+            retire();
+        else
+            detach(); void server.close().catch(() => { }); });
     else
         process.once("exit", retire);
     // SIGTERM/SIGHUP and EOF remain owned by the lifecycle controller across mailbox retirement.

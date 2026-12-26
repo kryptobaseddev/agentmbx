@@ -27,6 +27,7 @@ import { delegationNote } from "./policy.ts";
 import { logHookSkip } from "./hook-entry.ts";
 import { stopDecision } from "./stop-hook.ts";
 import { startRpcHost } from "./daemon-rpc.ts";
+import { hasCarriedKeys } from "./mcp-handover.ts";
 
 export const relayControlPath = (home: string): string => join(home, "mcp.sock");
 export const relaySessionPath = (home: string, pid: number): string => join(relaySessionDir(home), `${pid}.sock`);
@@ -381,7 +382,7 @@ export async function shimPeer(sock: Socket, pid: number, table: () => Table = (
   }
 }
 
-interface Session { pid: number; ppid: number; server: Server; closers: (() => void)[]; ended: boolean; sock?: Socket }
+interface Session { pid: number; ppid: number; server: Server; closers: ((over: boolean) => void)[]; ended: boolean; sock?: Socket }
 
 /** Listen for shims; returns the live sessions and a stop that ends them without telling the shims the sessions are over. */
 export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?: () => Table; peer?: (sock: Socket, pid: number) => Promise<boolean> } = {}) {
@@ -410,7 +411,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     if (s.ended) return;
     s.ended = true;
     if (sessions.get(s.pid) === s) sessions.delete(s.pid);
-    for (const c of s.closers.splice(0)) try { c(); } catch (e) { process.stderr.write(`[agentmbx] relay session ${s.pid}: ${(e as Error).message}\n`); }
+    for (const c of s.closers.splice(0)) try { c(over); } catch (e) { process.stderr.write(`[agentmbx] relay session ${s.pid}: ${(e as Error).message}\n`); }
     // Closing the listener removes the file: that tells the shim the session is over. A daemon stop keeps it.
     // T937: an empty line makes the shim's wake listener check that the shim is alive, so a killed shim leaves no nc behind.
     // T967: the connection goes too, so the shim's nc exits (closing the listener alone left it holding the harness's stdout).
@@ -421,7 +422,8 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
     const path = relaySessionPath(home, h.pid);
     // A previous daemon died holding this shim's lease: the same pid and birth claim it again below, so free it first.
     // Only a shim whose session file the previous daemon left behind is resuming.
-    if (h.resumed && existsSync(path)) releaseStaleLeases(node, h.pid);
+    // T1063: a daemon that stopped cleanly left the session's keys instead, and its next server re-claims the same leases.
+    if (h.resumed && existsSync(path) && !hasCarriedKeys(home, h.pid)) releaseStaleLeases(node, h.pid);
     try { unlinkSync(path); } catch { /* absent */ }
     // T967: half-open, so the client's EOF (the shim's stdin closed) ends the session, and removes its file, before nc sees the
     // connection end: otherwise the shim could find the file still there, take it for a daemon restart and register again.
@@ -457,7 +459,7 @@ export function startMcpRelay(node: MbxNode, opts: { run?: typeof runMcp; table?
       taken = true;
       s.sock = sock;
       const p: McpProc = { pid: h.pid, ppid: h.ppid, env: h.env, cwd: h.cwd, input: sock, output: sock, resumed: h.resumed,
-        relay: { backlog: rpc.backlog, onClose: (cb) => { if (s.ended) cb(); else s.closers.push(cb); }, close: () => end(s, true) } };
+        relay: { backlog: rpc.backlog, onClose: (cb) => { if (s.ended) cb(true); else s.closers.push(cb); }, close: () => end(s, true) } };
       sock.on("error", () => end(s, true));
       sock.on("end", () => end(s, true));
       sock.on("close", () => end(s, true));
