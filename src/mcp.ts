@@ -723,7 +723,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   // Chosen identities only (T204): the launch config (MBX_AGENT) or the identity this provider session held before. A
   // re-exec child reclaims the name its parent released at handover. Nothing else ever names a session.
   const launch = p.env.MBX_AGENT ? agentName(p.cwd, p.env) : null;
-  const parentAgent = p.env[REEXEC_PARENT_AGENT] || null;
+  let parentAgent = p.env[REEXEC_PARENT_AGENT] || null; // T1090: a resumed shim's may be superseded below
   const leases = new IdentityLeases(node.store, { idleTtlMs: p.env.MBX_IDENTITY_IDLE_TTL_MS === undefined ? undefined : Number(p.env.MBX_IDENTITY_IDLE_TTL_MS) });
   const codexActivity = env.cli === "codex" ? new CodexActivity(p.env.CODEX_HOME || undefined) : null;
   // T434: the birth time is a fixed property of this process — only the READ can fail (a ps starved
@@ -1251,6 +1251,16 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     state.leaseToken = undefined;
     resume(state, name);
   };
+  // T1090: a relay shim sends its exec-time env on every daemon reconnect, so its handover snapshot (the name it held, or the
+  // name it had released) can predate later releases and claims of this conversation. A claim writes the conversation's name
+  // binding and a release deletes it, so where the store knows this conversation, its latest claim wins over the snapshot.
+  if (p.resumed && (parentAgent || base.released)) {
+    const latest = rememberedName(base);
+    if (latest || !base.sessionId.startsWith("mcp-")) {
+      if (base.released && latest) { base.agent = ""; base.released = false; } // claimed again after that release
+      if (parentAgent !== latest) parentAgent = null; // released since, or another name claimed since (resumed from its binding)
+    }
+  }
   // T665: exec keeps the holder's pid and birth; its released lease identifies the exact thread even without a hook.
   if (env.cli === "codex" && parentAgent && !base.released && base.sessionId.startsWith("mcp-")) {
     const prior = node.store.db.prepare("SELECT session_id FROM identity_leases WHERE name=? AND cli=? AND holder_pid=? AND holder_start=? AND released_at IS NOT NULL")
@@ -1318,7 +1328,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const conversationState = (sid: string, rootSid?: string): State => {
     let state = states.get(sid);
     if (!state) {
-      const priorRelease = detached?.sessions.find(s => s.sessionId === sid);
+      // T1090: on a daemon reconnect a conversation that claimed again since the snapshot resumes that claim instead.
+      const priorRelease = detached?.sessions.find(s => s.sessionId === sid && !(p.resumed && node.store.get(`name:${env.cli}:${sid}`)));
       if (priorRelease) {
         state = { agent: priorRelease.agent, sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
         prepareState(state, undefined, () => publishControl(state!));
@@ -1480,7 +1491,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (state.lostTo) return `This session lost its identity lease for ${state.pending}: ${state.lostTo} claimed it. It is not taken back automatically: call mbx_identity {"action":"list"} and claim another identity, or ask your user.`;
     if (state.released) return `This session released its identity${state.agent ? ` ${state.agent}` : ""}. Claim one with mbx_identity {"action":"claim","name":"<name>"} (see {"action":"list"}).`;
     if (state.pending && state.heldBy) return `${state.pendingReason}. Claim or register another identity with mbx_identity (see {"action":"list"}), or ask your user.`;
-    if (state.pending) return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends. Check with mbx_identity {"action":"list"}.`;
+    if (state.pending) return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends, or reclaim it with mbx_identity {"action":"claim","name":"${state.pending}"}. Check with mbx_identity {"action":"list"}.`;
     return formatUnboundStart(node.home, project, rows);
   };
 
