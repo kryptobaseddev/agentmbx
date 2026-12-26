@@ -1399,6 +1399,14 @@
     "daemon-rpc.test.ts"
    ]
   },
+  "daemon-rpc:task.threads": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Lists a task's mail threads the proven caller may see, paged by cursor, for cleo show.",
+   "tests": [
+    "daemon-rpc.test.ts"
+   ]
+  },
   "daemon-rpc:send": {
    "verdict": "keep",
    "review": "source-reviewed",

@@ -69,7 +69,7 @@ test("T1068: rpc.methods lists the protocol and each method's version with no pe
   const m = await call("rpc.methods");
   assert.equal(m.ok, true, JSON.stringify(m.error));
   assert.equal(m.id, "rpc.methods");
-  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 2]);
+  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 3]);
   assert.deepEqual(m.data!.methods.map((x) => x.name), [...RPC_VERBS]);
   assert.ok(m.data!.methods.every((x) => Number.isSafeInteger(x.version) && x.version >= 1));
   assert.ok(m.data!.methods.some((x) => x.name === "rpc.methods"));
@@ -156,7 +156,7 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   // version
   const v = data(await rpc("version")) as { agentmbx: string; rpc: number[]; verbs: string[] };
   assert.deepEqual(v.rpc, [1]);
-  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 11);
+  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 12);
   const m = data(await rpc("rpc.methods")) as { agentmbx: string; methods: { name: string }[] };
   assert.deepEqual([m.agentmbx, m.methods.map((x) => x.name)], [v.agentmbx, v.verbs]);
   assert.match((await cli("--version")).stdout, new RegExp(`agentmbx ${v.agentmbx.replace(/\./g, "\\.")} `));
@@ -186,6 +186,13 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.equal(data(await rpc("agents")), (await cli("agents")).stdout);
   assert.deepEqual(data(await rpc("search.tasks", { as: "relayed", tasks: "T7,T8", project })),
     await cliJson("search", "--as", "relayed", "--tasks", "T7,T8", "--project", project, "--json"));
+  // T1067: task.threads, for the same proven caller: its own T7 thread, never another agent's private one.
+  const hidden = node.send({ from: "peer", to: ["stranger"], subject: "T7 private", body: "about T7", kind: "message" } as unknown as Parameters<MbxNode["send"]>[0]).envelope;
+  const threads = data(await rpc("task.threads", { as: "relayed", task: "T7", limit: 5 })) as { task: string; threads: { id: string; subject: string; messages: number; unread: number; last_activity: string }[]; next_cursor: string | null };
+  assert.deepEqual([threads.task, threads.threads.map((x) => [x.subject, x.messages, x.unread]), threads.next_cursor], ["T7", [["T7 for you", 1, 1]], null]);
+  assert.ok(!threads.threads.some((x) => x.id === hidden.thread));
+  assert.equal((await rpc("task.threads", { as: "relayed", task: "T7", limit: 500 })).error?.code, "USAGE_ERROR");
+  assert.equal((await rpc("task.threads", { as: "peer", task: "T7" })).ok, false, "another mailbox without its lease is refused");
 
   // identity release / claim through the session's MCP holder: same receipt both ways (ids and times aside).
   const receipt = (o: unknown) => { const r = o as Record<string, unknown>; return JSON.stringify({ action: r.action, name: r.name, status: r.status, outcome: r.outcome, keys: Object.keys(r).sort() }); };
@@ -228,7 +235,13 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   // A busy store: E_BUSY with outcome none, and nothing written.
   const locker = spawn(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]);
     db.exec("BEGIN IMMEDIATE"); process.stdout.write("locked\\n"); setTimeout(() => { db.exec("COMMIT"); db.close(); }, 6000);`, join(home, "mbx.db")]);
-  await new Promise<void>((res) => locker.stdout.once("data", () => res()));
+  // The exit promise exists from the spawn, so an exit during the RPC rounds below is never missed (a late once("exit") hung the file).
+  const lockerExited = new Promise<void>((res) => { locker.once("exit", () => res()); locker.once("error", () => res()); });
+  t.after(() => { if (locker.exitCode === null && locker.signalCode === null) locker.kill("SIGKILL"); });
+  await new Promise<void>((res, rej) => {
+    locker.stdout.once("data", () => res());
+    void lockerExited.then(() => rej(new Error(`the store locker exited before it held the lock (code ${locker.exitCode})`)));
+  });
   // Repeated calls, and calls queued behind one another, each answer E_BUSY/none inside their own 1000 ms deadline. The daemon
   // answers RPC_ANSWER_MARGIN_MS before the deadline from its receipt; the time measured here also carries the caller process's
   // relay and connect, so it gets a bounded slack (T960: 1019 ms on a loaded macOS runner); a call that waited out the one before
@@ -236,7 +249,10 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   const BUSY_SLACK_MS = 400;
   const timed = async (key: string) => { const t0 = Date.now(), r = await rpc("send", { ...sendArgs, idempotency_key: key }, { deadline_ms: 1000 }); return { r, ms: Date.now() - t0 }; };
   const busyCalls = [await timed("k-busy"), await timed("k-busy-2"), await timed("k-busy-3"), ...await Promise.all([timed("k-busy-4"), timed("k-busy-5")])];
-  await new Promise((res) => locker.once("exit", res));
+  // Bounded teardown: the locker commits after 6 s; past 15 s it is killed by its own handle.
+  const killAt = setTimeout(() => locker.kill("SIGKILL"), 15_000);
+  await lockerExited;
+  clearTimeout(killAt);
   for (const { r, ms } of busyCalls) {
     assert.equal(r.ok, false, JSON.stringify(r));
     assert.deepEqual([r.error!.code, r.error!.outcome], ["E_BUSY", "none"], JSON.stringify(r.error));
@@ -553,11 +569,15 @@ async function rpcFixture(t: import("node:test").TestContext, lineMax = 1 << 20)
   node.registerAgent("peer");
   const f = { lookups: 0, lookup: async (): Promise<number | null> => process.pid };
   const host = startRpcHost(node, () => { f.lookups++; return f.lookup(); }, { inline: true });
-  const srv = createServer({ allowHalfOpen: true }, (c) => { let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); host.serve(c, b, lineMax); } }); });
+  // Every client and accepted connection is destroyed in t.after: srv.close() leaves open connections, which kept the file alive.
+  const conns = new Set<Socket>();
+  const srv = createServer({ allowHalfOpen: true }, (c) => { conns.add(c); let b = ""; c.on("data", (d) => { b += d; if (b.includes("\n")) { c.pause(); host.serve(c, b, lineMax); } }); });
   await new Promise<void>((r) => srv.listen(sock, r));
-  t.after(() => { rpcSeams.afterVerb = null; srv.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  t.after(() => { rpcSeams.afterVerb = null; for (const c of conns) c.destroy(); srv.close(); host.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const open = () => {
-    const c = connectTo(sock), got = new Map<unknown, Ans>(), waiters: (() => void)[] = []; let buf = "", ended = false;
+    const c = connectTo(sock);
+    conns.add(c);
+    const got = new Map<unknown, Ans>(), waiters: (() => void)[] = []; let buf = "", ended = false;
     c.on("data", (d) => { buf += d; for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) { const r = JSON.parse(Buffer.from(buf.slice(0, nl), "base64").toString("utf8")) as Ans; got.set(r.id, r); buf = buf.slice(nl + 1); waiters.splice(0).forEach((w) => w()); } });
     c.on("end", () => { ended = true; waiters.splice(0).forEach((w) => w()); });
     const wait = async (ok: () => boolean) => { while (!ok() && !ended) await new Promise<void>((r) => waiters.push(r)); };
