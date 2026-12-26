@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Check recent sends without paging through history (T1098).** `agentmbx receipts recent --limit 7` returns the same delivery summary as `mbx_delivery` for the current sender. The limit counts messages and keeps every recipient. `mbx_sent` still pages from the oldest send and now points to the recent view.
 
 ## 0.5.115
 - **An idle daemon is back to 0.5.104's memory (T1088).** Since 0.5.108 (T1003) the daemon started its MBXRPC1 worker thread, with its own V8 isolate and store connection, as soon as it started: about 27 MB more RSS on a daemon nobody had called yet (222 → 250 MB in `bench/integration.ts --seed 10000`). The worker now starts with the first MBXRPC1 request that needs it, during that request's caller proof, or the first project backlog read, which still waits for its start before its own 3000 ms deadline begins. Idle daemon: 222.5 MB (0.5.104: 223.0 MB).

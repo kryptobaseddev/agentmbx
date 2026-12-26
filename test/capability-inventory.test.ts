@@ -25,7 +25,7 @@ test("T934: the daemon inventory includes both envelope versions exactly once", 
 test("T859: grouped CLI actions have separate verdicts without treating flag values as commands", () => {
   const rows = surfaces({ discoverTests: false }) as { id: string }[];
   const family = (name: string) => rows.filter(r => r.id.startsWith("cli:" + name + " ")).map(r => r.id);
-  assert.deepEqual(family("receipts"), ["cli:receipts subscribe", "cli:receipts subscription", "cli:receipts unsubscribe"]);
+  assert.deepEqual(family("receipts"), ["cli:receipts recent", "cli:receipts subscribe", "cli:receipts subscription", "cli:receipts unsubscribe"]);
   assert.deepEqual(family("agent-lease"), ["cli:agent-lease renew", "cli:agent-lease show"]);
   assert.ok(family("owner").includes("cli:owner attest"));
   assert.deepEqual(family("archive"), []);

@@ -716,6 +716,14 @@
     "cross-device-wake.test.ts"
    ]
   },
+  "cli:receipts recent": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The bound sender can check its newest sends with all recipients. Uses the read-only CLI identity check and the same bounded ownDelivery summary as mbx_delivery. A receipt token cannot list other messages.",
+   "tests": [
+    "cli-lease.test.ts"
+   ]
+  },
   "cli:receipts subscribe": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -1765,8 +1773,9 @@
   "mcp-tool:mbx_sent": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Paged sender receipts for everything this identity sent (sentPage, src/mcp.ts:2067); proposed merge target for mbx_delivery and mbx_receipts.",
+   "reason": "sentPage preserves oldest-first cursor history with recipient detail. The tool description points to mbx_delivery for the newest sends. Preserve both access patterns if consolidating receipts.",
    "tests": [
+    "mcp.test.ts",
     "delivery-guidance.test.ts",
     "sender-receipts.test.ts",
     "cross-device-wake.test.ts"
