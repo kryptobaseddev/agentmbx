@@ -125,7 +125,7 @@ export declare const HERMES_WATCHER_REMINDER = "[mbx] No mbx watcher is running,
 export declare const KIMI_WATCHER_REMINDER = "[mbx] No mbx watcher is running, so mail cannot wake this session. Start it: shell command \"agentmbx watch\", run_in_background true, disable_timeout true, description \"mbx watcher\".";
 /** Match the exact local server in Claude's variadic channel options, before `--`. */
 export declare function hasMbxChannel(args: string): boolean;
-export declare function detectHost(ppid?: number, envIn?: NodeJS.ProcessEnv, selfPid?: number): {
+export declare function detectHost(ppid?: number, envIn?: NodeJS.ProcessEnv, selfPid?: number, cwd?: string): {
     cli: string;
     channel: boolean;
     socket: boolean;
