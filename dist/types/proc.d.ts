@@ -68,9 +68,10 @@ export declare function probedProc(pid: number): Proc | "gone" | undefined;
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export declare function residentStartOf(pid: number | null | undefined): string | null;
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export declare function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean;
-/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
-export declare function processUnread(pid: number): boolean;
+export declare const sameProcess: (pid: number | null | undefined, start: string | null | undefined) => boolean;
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export declare function sameProcessState(pid: number | null | undefined, start: string | null | undefined): boolean | null;
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
  *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
 export declare function provenProcess(pid: number | null | undefined, start: string | null | undefined): boolean;

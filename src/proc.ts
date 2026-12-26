@@ -226,7 +226,11 @@ export function residentStartOf(pid: number | null | undefined): string | null {
 }
 
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean {
+export const sameProcess = (pid: number | null | undefined, start: string | null | undefined): boolean => sameProcessState(pid, start) === true;
+
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export function sameProcessState(pid: number | null | undefined, start: string | null | undefined): boolean | null {
   if (!pid) return false;
   const known = start ? residentStartOf(pid) : null;
   if (known) return known === start;
@@ -241,15 +245,8 @@ export function sameProcess(pid: number | null | undefined, start: string | null
   }
   const t = view ? new Map<number, Proc>() : procTable();
   if (t.size) { const p = t.get(pid); return !!p && (!start || p.start === start); }
-  if (start) return false; // can't inspect processes: a recorded start time can't be confirmed, so it isn't
+  if (start) return null; // can't inspect processes: a recorded start time can't be confirmed
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
-}
-
-/** T1101: no evidence source answers for this pid now, so sameProcess's false means "not confirmed", never "gone". */
-export function processUnread(pid: number): boolean {
-  if (residentStartOf(pid) || probedProc(pid) !== undefined) return false;
-  const view = currentProcView();
-  return view ? !view.lookup(pid) : procTable().size === 0;
 }
 
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.

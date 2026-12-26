@@ -247,7 +247,7 @@ test("T1101: an unreadable process table never proves the lead's harness session
   assert.throws(claim, code("LEAD_HOLDER_NOT_DEAD"));
 });
 
-test("T1104: a process table read that fails just before one that succeeds never reads as an ended session", t => {
+for (const fails of [1, 2]) test(`T1104: a failed process table read among successful ones never reads as an ended session (read ${fails} fails)`, t => {
   const w = world(t);
   w.lead();
   w.procs.set(LEAD_PID, { alive: true, start: "ps-utc:Fri Dec 25 10:00:00 2026" });
@@ -262,11 +262,11 @@ test("T1104: a process table read that fails just before one that succeeds never
   _resetProcCache();
   procSeams.platform = "darwin"; // Linux reads /proc, never ps
   let reads = 0, clock = Date.now();
-  procSeams.ps = () => { if (++reads === 1) throw new Error("ETIMEDOUT"); return `${child.pid} 1 ${start}\n`; };
+  procSeams.ps = () => { if (++reads === fails) throw new Error("ETIMEDOUT"); return `${child.pid} 1 ${start}\n`; };
   t.mock.method(Date, "now", () => clock += 3000); // the cached table has always expired by the next read
   const running = w.state(w.T0 + 5 * S).liveness?.session_running;
-  assert.ok(reads >= 2, "a failed read, then a successful one");
-  assert.notEqual(running, false);
+  assert.equal(reads, 1, "one read decides, so no other read can hide its failure");
+  assert.equal(running, fails === 1 ? undefined : true);
 });
 
 for (const [what, leaseId] of [["a provisional lease id", `mcp-${LEAD_PID}`], ["an id from before /clear", "native-0"]] as const)

@@ -11,8 +11,8 @@ import { activityKey, MCP_HEARTBEAT_MS, parseActivity, SHARED_IDLE_MS } from "./
 import { identityGeneration } from "./identity-control.js";
 import { inspectLeaseProcesses, processGone, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { livenessOf } from "./liveness.js";
-import { alive, LIVE_AGENT_MS, sessionRowLive } from "./node.js";
-import { processUnread, recordedStartEpochMs } from "./proc.js";
+import { alive, LIVE_AGENT_MS, SESSION_FRESH_MS } from "./node.js";
+import { recordedStartEpochMs, sameProcessState } from "./proc.js";
 import { allocateProjectMailbox, projectMailboxByKey } from "./project-mailbox.js";
 import { resolveProject } from "./project-key.js";
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -279,15 +279,16 @@ export function leadLiveness(node, o) {
     // undefined: a recorded session's process could not be read now, so its end is not proven.
     const sessionRunning = (anyId = row.session_id.startsWith("mcp-")) => {
         const rows = node.store.db.prepare("SELECT pid,pid_start,updated_at FROM sessions WHERE agent=? AND cli=? AND (? OR session_id=?)").all(o.agent, row.cli, anyId ? 1 : 0, row.session_id);
-        // T1104: checked on both sides of the live check. The cached table can expire between two reads, and one that failed must not be
-        // forgotten because the other answered.
-        const unproven = (r) => !!r.pid && o.now - Date.parse(r.updated_at) <= LIVE_AGENT_MS && (r.pid_start ? processUnread(r.pid) : alive(r.pid));
         let unread = false;
         for (const r of rows) {
-            const before = unproven(r);
-            if (sessionRowLive(r, o.now))
+            const age = o.now - Date.parse(r.updated_at);
+            if (!r.pid || !Number.isSafeInteger(r.pid) || r.pid <= 0 || age > LIVE_AGENT_MS)
+                continue;
+            // T1104: one read decides each row, as sessionRowLive would. A row with no recorded birth proves a live session only while fresh.
+            const same = r.pid_start ? sameProcessState(r.pid, r.pid_start) : alive(r.pid) ? (age < SESSION_FRESH_MS || null) : false;
+            if (same)
                 return true;
-            unread ||= before || unproven(r);
+            unread ||= same === null;
         }
         return unread ? undefined : false;
     };
