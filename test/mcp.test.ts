@@ -73,15 +73,15 @@ test("T1113: MCP tool hints match delivery changes on single messages and thread
   const { c } = await client(home, "reader");
   t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true }); });
   const { tools } = await c.listTools();
-  const hint = (name: string) => tools.find(tool => tool.name === name)!.annotations?.readOnlyHint;
-  for (const name of ["mbx_inbox", "mbx_search", "mbx_replay", "mbx_delivery", "mbx_receipts"]) assert.equal(hint(name), true, name);
+  const hints = (name: string) => tools.find(tool => tool.name === name)!.annotations;
+  for (const name of ["mbx_inbox", "mbx_search", "mbx_replay", "mbx_delivery", "mbx_receipts"]) assert.equal(hints(name)?.readOnlyHint, true, name);
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await c.callTool({ name, arguments: args });
     assert.notEqual(result.isError, true, textOf(result));
   };
   const receipt = n.store.db.prepare("SELECT state, note FROM deliveries WHERE msg_id=? AND agent='reader'");
   for (const name of ["mbx_read", "mbx_thread"]) {
-    assert.equal(hint(name), false, name);
+    assert.deepEqual(hints(name), { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, name);
     const send = (needs_reply: boolean) => n.send({ from: "sender", to: ["reader"], kind: "status", needs_reply, subject: "progress", body: "update" }).envelope.id;
     const args = (id: string) => name === "mbx_read" ? { ids: [id] } : { id };
     const id = send(false);
