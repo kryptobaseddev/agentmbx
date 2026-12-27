@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.122
+
+0.5.121 was tagged but never published, because its macOS build failed (T1124). Its changes, listed below, ship in this version.
 
 - **Doctor reports when two live AgentMBX connectors share one conversation (T1078).** It checks the current lease and both process start times. It never changes registrations or ends a session.
 - **Disconnected OpenCode sessions stop waiting for a wake immediately (T875).** A disconnected session could stay eligible for the next wake for up to 20 seconds.
