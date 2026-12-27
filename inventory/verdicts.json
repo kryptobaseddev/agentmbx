@@ -1104,7 +1104,7 @@
   "daemon-http:/v1/opencode-wake": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Loopback long-poll + receipt queue that wakes standalone OpenCode serves (src/http.ts:437); the plugin polls it (T519/T642/T672).",
+   "reason": "Standalone OpenCode serves poll and send receipts over loopback (src/http.ts). T875 checks that disconnecting before an offer frees only that serve's slot.",
    "tests": [
     "opencode-plugin-wake.test.ts",
     "opencode-wake-receipt.test.ts",
@@ -1117,7 +1117,7 @@
   "daemon-http:/v1/opencode-wake/waiters": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Loopback list of unoffered OpenCode pollers (src/http.ts:432) read by doctor (src/doctor.ts:517, 601). Heuristic missed its tests.",
+   "reason": "The loopback waiter list in src/http.ts lets doctor check active OpenCode pollers. T875 checks the list after one of two serves disconnects.",
    "tests": [
     "opencode-plugin-wake.test.ts",
     "opencode-plugin-doctor.test.ts"
@@ -3310,7 +3310,7 @@
   "module:src/opencode-wake-queue.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by wake.ts, http.ts, opencode-poller.ts; the per-(session, pid) loopback wake queue: poll, offer, msg_ receipt, busy/idle receipts.",
+   "reason": "wake.ts, http.ts and opencode-poller.ts share this per-session and process queue. opencode-plugin-wake.test.ts covers the 20-second deadline and replacement poll (T875), plus refresh and eviction at 512 idle sessions (T876).",
    "tests": [
     "connector-skew.test.ts",
     "liveness-agreement.test.ts",
@@ -4631,14 +4631,6 @@
   {
    "id": "cli-identity-agy-env-select",
    "detail": "T873. agy-cli-fallback.test.ts:32–96 already checks environment-only reads with two live conversations, wrong-mailbox refusal and mismatched explicit session selection. A lone valid candidate with a different environment ID and no explicit session still needs a direct refusal assertion (src/cli-identity.ts:224–228)."
-  },
-  {
-   "id": "opencode-wake-poll-cancel",
-   "detail": "Nothing asserts that the plugin's long poll closing before an offer (http.ts onClose -> cancelOpencodeWake) frees the slot, or that waitForOpencodeWake's 20 s timeout resolves null and removes it. opencode-poll-liveness.test.ts aborts a poll, but it checks only the activity record."
-  },
-  {
-   "id": "opencode-wake-idle-eviction",
-   "detail": "completeOpencodeWake's idle receipts are capped at 512 sessions (IDLE_MAX), dropping the oldest. No test covers the cap or eviction. Only opencodeIdleAt's basic post-turn behaviour is tested (opencode-post-turn.test.ts)."
   },
   {
    "id": "project-mailbox-test-static-scan",
