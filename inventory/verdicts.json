@@ -92,6 +92,14 @@
     "update.test.ts"
    ]
   },
+  "cli:daemon uninstall": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts daemon dispatch calls uninstallService to undo installation of the user service.",
+   "tests": [
+    "update.test.ts"
+   ]
+  },
   "cli:diagnostics": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -133,6 +141,14 @@
     "fleet.test.ts"
    ]
   },
+  "cli:help": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "run prints HELP for help, -h, --help or no arguments before opening a mailbox. commandHelp selects the matching command lines.",
+   "tests": [
+    "cli-ergonomics.test.ts"
+   ]
+  },
   "cli:hook permission": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -171,6 +187,15 @@
    "reason": "hook() session-start binds the running session, self-heals the skill (cli.ts:2141) and emits SessionStart guidance.",
    "tests": [
     "codex-hooks.test.ts"
+   ]
+  },
+  "cli:hook stop": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook handles the end of a turn, checking delegation and outstanding deliveries before requesting continuation.",
+   "tests": [
+    "hook-stop-read.test.ts",
+    "stop-hook.test.ts"
    ]
   },
   "cli:host rotate": {
@@ -751,10 +776,8 @@
   "cli:relay": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "relayServerCommand (cli.ts:331-417) serve: lock, relay key, optional restore at start, startRelayServer.",
-   "tests": [
-    "relay-crash-drills.test.ts"
-   ]
+   "reason": "Bare relay is the existing default for relay serve in relayServerCommand. Preserve the operator entry point.",
+   "tests": []
   },
   "cli:relay backup": {
    "verdict": "keep",
@@ -767,10 +790,16 @@
   "cli:relay grant": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1268-1292 stores relay_grant {file, relay} in config.json and reports resolveRelayGrant status (T796).",
+   "reason": "The relay grant family groups set, unset and status. The handler stores a scoped file reference or reports grant resolution without printing the grant.",
    "tests": [
     "relay-grant.test.ts"
    ]
+  },
+  "cli:relay keygen": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand emits a new relay secret on stdout and its fingerprint on stderr for separate provisioning.",
+   "tests": []
   },
   "cli:relay log": {
    "verdict": "keep",
@@ -780,12 +809,34 @@
     "relay-recovery.test.ts"
    ]
   },
+  "cli:relay quarantine": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The local relay handler lists up to 200 rejected items with reasons for diagnosis and omits wire payloads.",
+   "tests": []
+  },
   "cli:relay restore": {
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "cli.ts:353-359 restoreStore with rollback copy and new epoch.",
    "tests": [
     "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay rotate-epoch": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand calls rotateEpochOp after an external restore so peers can replay from the beginning.",
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay serve": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand locks the store and starts the relay. The crash drills start a real server via this explicit path.",
+   "tests": [
+    "relay-crash-drills.test.ts"
    ]
   },
   "cli:relay set": {
@@ -817,10 +868,26 @@
   "cli:retention": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1384-1396 shows or sets config retention_days that the daemon's maintain pass uses (cli.ts:1371-1375).",
+   "reason": "Bare retention reports the configured age or disabled state.",
    "tests": [
     "retention.test.ts",
     "prune-lock-time.test.ts"
+   ]
+  },
+  "cli:retention off": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Clears retention_days in host config to disable age-based pruning.",
+   "tests": [
+    "retention.test.ts"
+   ]
+  },
+  "cli:retention set": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Validates the retention age and saves retention_days for daemon maintenance.",
+   "tests": [
+    "retention.test.ts"
    ]
   },
   "cli:search": {
@@ -875,6 +942,14 @@
     "statusline-suggest.test.ts"
    ]
   },
+  "cli:statusline suggest": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "runStatuslineSuggest previews placement and applies supported changes only with --apply.",
+   "tests": [
+    "statusline-suggest.test.ts"
+   ]
+  },
   "cli:thread": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -894,7 +969,7 @@
   "cli:version": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:465-479 version line, --check, --json agentmbx.version/v1 (T804).",
+   "reason": "cli.ts:465-479 version line, --check, --json agentmbx.version/v1 (T804). The -v and --version aliases use the same handler.",
    "tests": [
     "version-json.test.ts",
     "npm-pack.test.ts"
