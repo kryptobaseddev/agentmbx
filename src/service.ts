@@ -9,12 +9,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { activeLauncher, stableNodePath } from "./launcher.ts";
-import { compareSemver, downloadAsset, fetchManifest, updateBase } from "./update.ts";
+import { compareSemver, downloadAsset, fetchManifest, serviceLabel, updateBase } from "./update.ts";
 import { version } from "./version.ts";
 
 export const APP_BUNDLE_ID = "com.agentmbx.app";
 export const APP_NAME = "AgentMBX.app";
-export const serviceLabel = (env = process.env) => env.MBX_SERVICE_LABEL || "com.agentmbx.daemon";
+export { serviceLabel };
 
 /** Installed app location (per user, no admin rights needed). */
 export const installedAppPath = (home = homedir()) => join(home, "Applications", APP_NAME);
