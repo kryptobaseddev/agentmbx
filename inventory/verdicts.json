@@ -968,7 +968,7 @@
   "cli:update": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "CLI update --check leaves the executable alone. A disposable SEA and signed local release exercise update --yes, refusal on a checksum mismatch and successful replacement.",
+   "reason": "CLI update --check leaves the executable alone. A disposable SEA and signed local release exercise update --yes, refusal on a checksum mismatch and successful replacement. T883 checks the service manager restart after a successful update.",
    "tests": [
     "update.test.ts"
    ]
@@ -3919,7 +3919,7 @@
   "module:src/service.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "launchd/systemd service install, app bundle install/refresh (installService, refreshAppBundle, serviceLabel); imported by cli.ts, doctor.ts, owner.ts.",
+   "reason": "launchd/systemd service install, app bundle install/refresh (installService, refreshAppBundle, serviceLabel); imported by cli.ts, doctor.ts, owner.ts. T883: re-exports the shared serviceLabel used by the updater.",
    "tests": [
     "app-refresh.test.ts",
     "desktop.test.ts",
@@ -4179,9 +4179,9 @@
    ]
   },
   "module:src/update.ts": {
-   "verdict": "consolidate",
+   "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Signed self-update (verifyManifest, checkForUpdate, updateCommand), imported by cli.ts, mcp.ts, hud.ts, service.ts; keep the module but its SERVICE_LABEL constant duplicates service.ts serviceLabel() and ignores MBX_SERVICE_LABEL, so restartDaemon kickstarts the default job even when a custom label is installed. Use serviceLabel and service.ts's plist/unit path helper.",
+   "reason": "Signed self-update (verifyManifest, checkForUpdate, updateCommand). T883: install, removal and restart resolve the same launchd label via serviceLabel. The update test records kickstart for a custom label and leaves the default job and other installations alone.",
    "tests": [
     "update.test.ts"
    ]
@@ -4651,10 +4651,6 @@
   {
    "id": "wake-contract-capabilities-unenforced",
    "detail": "wake-contract.test checks CURRENT_CAPABILITIES and retryAdvice as data, but nothing in src uses them, so no test proves each real adapter in wake.ts (codex exit-status, opencode, kimi, desktop notice-only) emits outcomes and receipt strengths consistent with its declared capabilities."
-  },
-  {
-   "id": "update-restart-custom-service-label",
-   "detail": "update.ts restartDaemon uses the hardcoded SERVICE_LABEL com.agentmbx.daemon while service.ts installs under serviceLabel() (MBX_SERVICE_LABEL). No test covers restart after self-update for a non-default label, so an update could restart nothing or the wrong job."
   }
  ]
 }
