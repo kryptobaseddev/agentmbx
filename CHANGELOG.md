@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A large backlog no longer stalls the daemon while it decides whom to wake (T1123).** Every pass read all waiting messages in one query, and every call that arrived meanwhile waited. It now reads them 200 at a time and answers calls in between. With 5,000 waiting messages the longest hold fell from 330-1,100 ms to under 100 ms.
+
 ## 0.5.120
 
 - **Sessions no longer fail with "process status is unknown" on a busy Mac (T1077).** Each heartbeat and mail call checked its session's process with a full `ps -A`, which outlives its one-second limit under load, so every session sharing that read was refused at once. The kernel now answers for just the processes needed; `ps` is read only for what it cannot decide.
