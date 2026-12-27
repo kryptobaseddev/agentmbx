@@ -8,7 +8,7 @@ import { fingerprint, signData } from "./crypto.ts";
 import type { MbxNode } from "./node.ts";
 import { storedPolicies } from "./policy.ts";
 import { activeLead } from "./lead-record.ts";
-import { projectKey } from "./registry.ts";
+import { projectKey, projectKeyAsync } from "./project-key.ts";
 import { storedRepoAssociations, repoAssociation } from "./repo-association.ts";
 import { relayFor } from "./relay-client.ts";
 import { relayState } from "./relay-v2.ts";
@@ -34,7 +34,7 @@ export type SyncSource = Omit<SyncSnapshot, "now" | "seq" | "full" | "contract" 
 export interface SyncTickDeps {
   fetch?: typeof fetch;
   now?: number;
-  /** Tests pass a pure key function. Production uses registry.projectKey. */
+  /** Tests pass a pure key function. Production shares the daemon's async origin cache. */
   projectKeyOf?: (project: string) => string | undefined;
   audit?: SyncDeps["audit"];
 }
@@ -273,7 +273,7 @@ function syncSigner(home: string, nowMs: number): SyncSigner | undefined {
 }
 
 export async function syncTick(node: MbxNode, deps: SyncTickDeps = {}): Promise<SyncResult> {
-  const projectKeyOf = deps.projectKeyOf ?? projectKey;
+  const projectKeyOf = deps.projectKeyOf ?? projectKeyAsync;
   const now = deps.now ?? Date.now();
   try {
     if (ensureLink(node.store, readCloudEnrolment(node.home))) node.store.audit("sync.linked", {});
@@ -287,7 +287,29 @@ export async function syncTick(node: MbxNode, deps: SyncTickDeps = {}): Promise<
       try { node.store.audit(event, detail); } catch { /* the batch already moved; a busy audit is not a retry */ }
       deps.audit?.(event, detail);
     },
-    source: (ctx) => loadSyncSnapshot(node, ctx, projectKeyOf),
+    source: async (ctx) => {
+      // Only fresh batches need Git. Resolve one folder at a time, then re-read the rows and
+      // path consent together. A folder added during lookup can wait until the next tick.
+      const db = node.store.db;
+      const repos = storedRepoAssociations(db);
+      const folders = new Set<string>();
+      for (const { project } of db.prepare("SELECT DISTINCT project FROM identity_projects").all() as { project: string }[]) {
+        if (!repos.get(project)?.remote_key) folders.add(project);
+      }
+      if (ctx.contractAllowsProjectLeads) {
+        for (const { project } of db.prepare("SELECT DISTINCT project FROM project_leads").all() as { project: string }[]) {
+          if (activeLead(node, project)) folders.add(project);
+        }
+      }
+      const keys = new Map<string, string>();
+      for (const project of folders) {
+        try {
+          const key = await projectKeyOf(project);
+          if (key) keys.set(project, key);
+        } catch { /* one unreadable origin does not discard the batch */ }
+      }
+      return loadSyncSnapshot(node, ctx, project => keys.get(project));
+    },
   });
 }
 

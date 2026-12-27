@@ -7,7 +7,7 @@ import { readCloudEnrolment, readCloudKey } from "./cloud-key.js";
 import { fingerprint, signData } from "./crypto.js";
 import { storedPolicies } from "./policy.js";
 import { activeLead } from "./lead-record.js";
-import { projectKey } from "./registry.js";
+import { projectKey, projectKeyAsync } from "./project-key.js";
 import { storedRepoAssociations, repoAssociation } from "./repo-association.js";
 import { relayFor } from "./relay-client.js";
 import { relayState } from "./relay-v2.js";
@@ -290,7 +290,7 @@ function syncSigner(home, nowMs) {
     };
 }
 export async function syncTick(node, deps = {}) {
-    const projectKeyOf = deps.projectKeyOf ?? projectKey;
+    const projectKeyOf = deps.projectKeyOf ?? projectKeyAsync;
     const now = deps.now ?? Date.now();
     try {
         if (ensureLink(node.store, readCloudEnrolment(node.home)))
@@ -309,7 +309,33 @@ export async function syncTick(node, deps = {}) {
             catch { /* the batch already moved; a busy audit is not a retry */ }
             deps.audit?.(event, detail);
         },
-        source: (ctx) => loadSyncSnapshot(node, ctx, projectKeyOf),
+        source: async (ctx) => {
+            // Only fresh batches need Git. Resolve one folder at a time, then re-read the rows and
+            // path consent together. A folder added during lookup can wait until the next tick.
+            const db = node.store.db;
+            const repos = storedRepoAssociations(db);
+            const folders = new Set();
+            for (const { project } of db.prepare("SELECT DISTINCT project FROM identity_projects").all()) {
+                if (!repos.get(project)?.remote_key)
+                    folders.add(project);
+            }
+            if (ctx.contractAllowsProjectLeads) {
+                for (const { project } of db.prepare("SELECT DISTINCT project FROM project_leads").all()) {
+                    if (activeLead(node, project))
+                        folders.add(project);
+                }
+            }
+            const keys = new Map();
+            for (const project of folders) {
+                try {
+                    const key = await projectKeyOf(project);
+                    if (key)
+                        keys.set(project, key);
+                }
+                catch { /* one unreadable origin does not discard the batch */ }
+            }
+            return loadSyncSnapshot(node, ctx, project => keys.get(project));
+        },
     });
 }
 /** One unref'd 15s tick, plus a short first delay. The cli daemon case calls this once. */
