@@ -20,7 +20,7 @@ export function createDigestFixture(count = 10_000) {
     kind: "message",
     subject: `history ${i}`,
     body: `required-fact-${i}:${"x".repeat(1024)}`,
-    meta: { facts: [`required-fact-${i}`] },
+    metadata: { facts: [`required-fact-${i}`] },
   }));
 }
 
@@ -37,7 +37,7 @@ export function validateFactDeclaration(facts) {
 
 /** Return the unchanged full-replay rows. */
 export function fullReplay(messages) {
-  return messages.map(({ meta, ...row }) => row);
+  return messages.map(({ metadata, ...row }) => row);
 }
 
 /** Return the additive digest view, or the full thread when a declaration is absent. */
@@ -46,15 +46,15 @@ export function threadDigest(messages, view = DIGEST) {
   if (view === FULL) return full;
   if (view !== DIGEST) throw new Error("cursor scope mismatch");
   const latest = new Set(messages.slice(-LATEST).map((message) => message.id));
-  if (messages.some((message) => !latest.has(message.id) && message.meta.facts === undefined)) return full;
+  if (messages.some((message) => !latest.has(message.id) && message.metadata.facts === undefined)) return full;
   return messages.map((message) => {
     if (latest.has(message.id)) {
-      const { meta, ...row } = message;
-      return { ...row, facts: [...message.meta.facts] };
+      const { metadata, ...row } = message;
+      return { ...row, facts: [...message.metadata.facts] };
     }
-    validateFactDeclaration(message.meta.facts);
-    const { body, meta, ...row } = message;
-    return { ...row, facts: [...message.meta.facts], content_omitted: true, reason: "THREAD_DIGEST_V1" };
+    validateFactDeclaration(message.metadata.facts);
+    const { body, metadata, ...row } = message;
+    return { ...row, facts: [...message.metadata.facts], content_omitted: true, reason: "THREAD_DIGEST_V1" };
   });
 }
 
@@ -99,9 +99,9 @@ export async function verifyDigestFixture(messages = createDigestFixture()) {
   }
   const fullTokens = await tokens(pages(full), encoding), digestTokens = await tokens(pages(digest), encoding);
   if (digestTokens > fullTokens * 0.5) throw new Error(`token budget failed: ${digestTokens}/${fullTokens}`);
-  const fallback = threadDigest(messages.map((message, i) => i === 42 ? { ...message, meta: {} } : message));
+  const fallback = threadDigest(messages.map((message, i) => i === 42 ? { ...message, metadata: {} } : message));
   if (fallback.some((row) => row.content_omitted)) throw new Error("absent declaration did not force full replay");
-  const empty = threadDigest(messages.slice(0, 11).map((message, i) => i === 0 ? { ...message, meta: { facts: [] } } : message));
+  const empty = threadDigest(messages.slice(0, 11).map((message, i) => i === 0 ? { ...message, metadata: { facts: [] } } : message));
   if (empty[0].facts.length !== 0 || empty[0].content_omitted !== true) throw new Error("explicit empty facts were not preserved");
   if (fullCatchupCommitAllowed(DIGEST) || !fullCatchupCommitAllowed(FULL)) throw new Error("digest committed full checkpoint");
   const secondHarness = threadDigest(messages);
