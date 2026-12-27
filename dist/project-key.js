@@ -65,9 +65,21 @@ export function projectKey(project, now = Date.now()) {
     const hit = keys.get(project);
     if (hit && (hit.key !== undefined || now - hit.at < NO_KEY_TTL_MS))
         return hit.key;
+    // Removed worktrees recur on sync ticks. Skip impossible git -C calls, but let git decide on ambiguous errors.
+    let lookup = true;
+    if (isAbsolute(project)) {
+        try {
+            lookup = statSync(project).isDirectory();
+        }
+        catch (err) {
+            const code = err.code;
+            lookup = code !== "ENOENT" && code !== "ENOTDIR";
+        }
+    }
     let key;
     try {
-        key = normalizeRemote(execFileSync("git", ["-C", project, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] }));
+        if (lookup)
+            key = normalizeRemote(execFileSync("git", ["-C", project, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] }));
     }
     catch {
         key = undefined;
