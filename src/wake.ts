@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { kimiHostedServer, type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, kimiDesktop, RpcError, type KimiDesktop } from "./kimi-desktop.ts";
-import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_LIMITS } from "./node.ts";
+import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_KINDS, WAKE_LIMITS } from "./node.ts";
 import { captureWakeIdentity } from "./wake-identity.ts";
 import { taskRefSuffix } from "./envelope.ts";
 import { fingerprint } from "./crypto.ts";
@@ -628,12 +628,21 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
 
 /** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
 export const READ_PAGE = 200;
-/** `f` over `items` in order, with an event-loop turn after every READ_PAGE of them. */
-async function inPages<T>(items: T[], f: (item: T) => void): Promise<void> {
-  for (const [i, item] of items.entries()) {
-    if (i && i % READ_PAGE === 0) await new Promise<void>((r) => setImmediate(r));
-    f(item);
+/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one. Anything else, a field that is
+ *  missing included, is left to wantsWake, which reads the message. */
+export const MAY_WAKE_SQL = `(m.kind IN (${[...WAKE_KINDS].map((k) => `'${k}'`).join(",")}) OR m.envelope->>'$.needs_reply' IS NOT 0
+  OR json_array_length(m.envelope, '$.meta.mentions') IS NOT 0)`;
+type Waiting = { id: string; agent: string; may_wake: number };
+/** The `columns` of the listed copies that are still delivered and live, in the listed order, with an event-loop turn after every READ_PAGE of
+ *  them. T1060: one query per page; a query per message took about five times as long over a backlog of thousands. */
+async function readWaiting<T>(node: MbxNode, copies: { id: string; agent: string }[], columns: string, keep: (r: T) => boolean = () => true): Promise<T[]> {
+  const page = node.store.db.prepare(`SELECT ${columns} FROM json_each(?) w CROSS JOIN deliveries d ON d.msg_id=w.value->>0 AND d.agent=w.value->>1
+    CROSS JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY w.key`), out: T[] = [];
+  for (let i = 0; i < copies.length; i += READ_PAGE) {
+    if (i) await new Promise<void>((r) => setImmediate(r));
+    for (const r of page.all(JSON.stringify(copies.slice(i, i + READ_PAGE).map((c) => [c.id, c.agent])))) if (keep(r as T)) out.push(r as T);
   }
+  return out;
 }
 
 /** T966: delivered rows marked notified per transaction by a wake pass. T1060: each commit makes the next status answer count the
@@ -655,11 +664,10 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
   // T1123: the ids first, then the messages in pages. Read in one query, 5,000 waiting messages held the daemon's event loop 250 ms, and
   // every call that arrived meanwhile. A row that was read, acked or archived since the ids were listed is no longer pending.
-  const waiting = node.store.db.prepare(`SELECT d.agent, d.msg_id FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as { agent: string; msg_id: string }[];
-  const read = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.msg_id=? AND d.agent=? AND d.state='delivered' AND ${LIVE_DELIVERY_SQL}`);
-  const pending: PendingRow[] = [];
-  await inPages(waiting, (w) => { const r = read.get(w.msg_id, w.agent) as unknown as PendingRow | undefined; if (r) pending.push(r); });
-  const byAgent = new Map<string, PendingRow[]>(), leaders = new Map<string, string | null>();
+  // T1060: of most mail a pass needs only the id, to mark it; a whole message is read below, only when it may wake someone.
+  const waiting = node.store.db.prepare(`SELECT d.agent, d.msg_id AS id FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as { agent: string; id: string }[];
+  const pending = await readWaiting<Waiting>(node, waiting, `d.agent, d.msg_id AS id, ${MAY_WAKE_SQL} AS may_wake`);
+  const byAgent = new Map<string, Waiting[]>(), leaders = new Map<string, string | null>();
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));
     const subject = isSlotName(r.agent) ? leaders.get(r.agent)! : r.agent;
@@ -683,8 +691,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     // Only the current leased channel may suppress daemon delivery.
     if (held.some(g => g.session.channel)) continue;
     if (liveWatcher(node, agent, now)) continue; // its own watcher reports the mail and marks it notified
-    const wanted: PendingRow[] = [];
-    await inPages(rows, (r) => { if (node.wantsWake(agent, r)) wanted.push(r); });
+    const wanted = await readWaiting<PendingRow>(node, rows.filter((r) => r.may_wake), "d.agent, m.*", (r) => node.wantsWake(agent, r));
     // T966: one transaction per MARK_BATCH rows, not one commit per row (10k delivered rows held the event loop 1.4 s).
     // T1060: the event loop and other writers get a turn between batches, so a backlog no longer stalls the sends that arrive
     // meanwhile. markNotified only advances a state, so a message read or acked in between keeps it.

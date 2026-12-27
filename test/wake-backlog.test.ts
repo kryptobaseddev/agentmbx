@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type Kind } from "../src/envelope.ts";
 import { MbxNode } from "../src/node.ts";
-import { dispatchWakes, MARK_BATCH, READ_PAGE } from "../src/wake.ts";
+import { dispatchWakes, MARK_BATCH, MAY_WAKE_SQL, READ_PAGE } from "../src/wake.ts";
 
 test("T966: a backlog larger than one batch is all marked notified, one transaction per batch", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-wake-backlog-")); t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -72,7 +73,8 @@ test("T1123: the event loop gets a turn after every page of waiting mail, and ma
   const node = new MbxNode(home, { host: "bench" }); t.after(() => node.close());
   for (const a of ["pg-sender", "pg-sink"]) node.registerAgent(a);
   const n = READ_PAGE * 3 + 7, ids: string[] = [];
-  for (let i = 0; i < n; i++) ids.push(node.send({ from: "pg-sender", to: ["pg-sink"], subject: `m${i}`, body: "b", kind: "message", needs_reply: false, refs: [] }).envelope.id);
+  for (let i = 0; i < n; i++) ids.push(node.send({ from: "pg-sender", to: ["pg-sink"], subject: `m${i}`, body: "b @someone-else", // a mention, so the pass has to read the message
+    kind: "message", needs_reply: false, refs: [] }).envelope.id);
   const last = ids.at(-1)!;
   let rows = 0, worst = 0, checked = 0, done = false, acked = false;
   const count = (k: number) => { rows += k; worst = Math.max(worst, rows); };
@@ -95,4 +97,20 @@ test("T1123: the event loop gets a turn after every page of waiting mail, and ma
   assert.equal(checked, n - 1, "the message acked during the pass was not considered for a wake");
   const state = prepare("SELECT state, count(*) n FROM deliveries WHERE agent='pg-sink' GROUP BY state ORDER BY state").all().map((r) => ({ ...r }));
   assert.deepEqual(state, [{ state: "acked", n: 1 }, { state: "notified", n: n - 1 }]);
+});
+
+test("T1060: a pass never skips a message that wantsWake would wake for, and reads no ordinary mail", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-wake-may-")); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const node = new MbxNode(home, { host: "bench" }); t.after(() => node.close());
+  for (const a of ["mw-sender", "mw-sink"]) node.registerAgent(a);
+  const db = node.store.db, kinds: Kind[] = ["message", "reply", "status", "request", "task", "decision", "alert"];
+  for (const kind of kinds) for (const needs_reply of [false, true]) for (const body of ["plain", "for @mw-sink", "for @someone-else"])
+    node.send({ from: "mw-sender", to: ["mw-sink"], subject: `${kind} ${needs_reply} ${body}`, body, kind, needs_reply, refs: [] });
+  // Envelopes without the fields the filter looks at are left to wantsWake.
+  for (const strip of ["$.needs_reply", "$.meta.mentions", "$.meta"]) { const { envelope } = node.send({ from: "mw-sender", to: ["mw-sink"], subject: `no ${strip}`, body: "plain", kind: "message", needs_reply: false, refs: [] });
+    db.prepare("UPDATE messages SET envelope=json_remove(envelope,?) WHERE id=?").run(strip, envelope.id); }
+  const rows = db.prepare(`SELECT m.*, ${MAY_WAKE_SQL} AS may_wake FROM messages m`).all() as unknown as (Parameters<MbxNode["wantsWake"]>[1] & { may_wake: number })[];
+  const skipped = rows.filter((r) => !r.may_wake);
+  assert.deepEqual(skipped.filter((r) => node.wantsWake("mw-sink", r)).map((r) => r.subject), []);
+  assert.deepEqual(skipped.map((r) => r.subject).sort(), ["message false plain", "reply false plain", "status false plain"]);
 });
