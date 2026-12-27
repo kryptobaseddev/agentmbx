@@ -450,7 +450,8 @@
    "tests": [
     "mcp.test.ts",
     "catchup.test.ts",
-    "cli-ergonomics.test.ts"
+    "cli-ergonomics.test.ts",
+    "bench-integration.test.ts"
    ]
   },
   "cli:nexus link": {
@@ -2759,7 +2760,8 @@
    "reason": "Imported by cli.ts, setup.ts, service.ts and doctor.ts; owns the stable ~/.local/share/agentmbx/bin/agentmbx launcher (install, read, heal) so a Node upgrade does not break harness configs. No other module writes it.",
    "tests": [
     "launcher.test.ts",
-    "mcp-relay-daemon.test.ts"
+    "mcp-relay-daemon.test.ts",
+    "bench-integration.test.ts"
    ]
   },
   "module:src/lead-context.ts": {
@@ -2918,10 +2920,11 @@
   "module:src/mcp-relay.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader). T929: also answers MBXRPC1 (daemon-rpc.ts) with peerPid.",
+   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader). T929: also answers MBXRPC1 (daemon-rpc.ts) with peerPid. T869 tests forced MCP on a running Linux daemon. With no control socket, the launcher serves MCP in-process and no relay or RPC times are credited.",
    "tests": [
     "mcp-relay-daemon.test.ts",
-    "daemon-rpc.test.ts"
+    "daemon-rpc.test.ts",
+    "bench-integration.test.ts"
    ]
   },
   "module:src/mcp-startup.ts": {
@@ -4605,7 +4608,7 @@
   },
   {
    "id": "mcp-relay-non-macos",
-   "detail": "T869. src/cli.ts:1434–1436 starts the daemon MCP relay only on macOS. src/launcher.ts:41–53 defaults it off elsewhere. daemon-rpc.test.ts:116 covers Linux kernel peer proof without lsof, and mcp-relay-daemon.test.ts:161 forces the no-daemon fallback. Its live shim and restart case at line 37 is macOS-only. Off-macOS MCP round trips and nc -U variants remain unverified."
+   "detail": "T869. bench-integration.test.ts exercises the Linux daemon with forced MCP fallback for initialize, inbox and send. The daemon starts its control socket only on macOS. On Linux the launcher skips nc -U when the socket is absent. No Linux hosted relay, restart, lsof peer check or nc variant interoperability is certified by this test."
   },
   {
    "id": "daemon-loop-untested",
