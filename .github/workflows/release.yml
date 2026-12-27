@@ -146,6 +146,10 @@ jobs:
 
   release:
     needs: build
+    # One tag at a time, so checking what is published and publishing never interleave. queue: max keeps every waiting tag.
+    concurrency:
+      group: release-github
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -192,6 +196,10 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # One tag at a time, so checking what is published and publishing never interleave. queue: max keeps every waiting tag.
+    concurrency:
+      group: release-npm
+      queue: max
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -25,4 +25,5 @@ test("T1119: the release workflow takes both channels from the script", () => {
   assert.equal(yml.match(/node scripts\/release-channel\.mjs "\$GITHUB_REF_NAME"/g)?.length, 2);
   assert.match(yml, /gh release create .*--latest=/);
   assert.doesNotMatch(yml, /tag=latest;/);
+  for (const group of ["release-github", "release-npm"]) assert.match(yml, new RegExp(`concurrency:\\n      group: ${group}\\n      queue: max\\n`), `${group}: tags publish one at a time and none is dropped`);
 });
