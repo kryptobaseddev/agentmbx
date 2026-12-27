@@ -119,9 +119,13 @@ jobs:
         run: |
           # T1124: --force, because checkout stores an annotated version tag as a lightweight one and git refuses to replace it.
           git fetch --force --tags --unshallow 2>/dev/null || git fetch --force --tags
-          prev="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          # The newest earlier release that has the app. A tag whose release failed has none.
+          prev="" tag=""
+          for t in $(git tag --merged HEAD^ --sort=-v:refname --list 'v*' | head -n 10); do
+            if gh release download "$t" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then prev="$t"; break; fi
+          done
           tag="$(bash scripts/reuse-auth-helper.sh "$prev")"
-          if [ -n "$tag" ] && gh release download "$tag" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then
+          if [ -n "$tag" ]; then
             ditto -x -k "$RUNNER_TEMP/prev/AgentMBX-macos.zip" "$RUNNER_TEMP/prev"
             echo "MBX_REUSE_AUTH=$RUNNER_TEMP/prev/AgentMBX.app/Contents/MacOS/agentmbx-auth" >> "$GITHUB_ENV"
             echo "reusing the agentmbx-auth of $tag"
