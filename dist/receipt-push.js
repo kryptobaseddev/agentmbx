@@ -10,24 +10,14 @@
 import { createHash } from "node:crypto";
 import { ulid } from "./crypto.js";
 import { sendOnce, takeBudget } from "./lead-escalation.js";
-import { deliveryReceipts } from "./receipts.js";
+import { deliveryReceipts, receiptRank as rank, receiptTruth } from "./receipts.js";
+export { receiptTruth, TRUTH_ORDER } from "./receipts.js";
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 export const PUSH_STATES = ["delivered", "read", "acked"];
-/** The truth ladder a push reports. inspected and returned sit below read and acked: they are never reported as either. */
-export const TRUTH_ORDER = ["queued", "handed-over", "delivered", "notified", "inspected", "returned", "read", "acked"];
-const rank = (s) => TRUTH_ORDER.indexOf(s);
 /** How many of a subscriber's newest sent messages one pass looks at, and how many changes one push lists. */
 export const PUSH_SCAN = 100;
 export const PUSH_LINES = 50;
 const subKey = (agent) => `receipt-sub:${agent}`;
-/** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
-export function receiptTruth(r) {
-    if (r.state === "read" && r.note === "metadata")
-        return "inspected";
-    if (r.state === "acked" && /^(returned|stranded|phantom)/.test(r.note ?? ""))
-        return "returned";
-    return TRUTH_ORDER.includes(r.state) ? r.state : "queued";
-}
 export function receiptSubscription(node, agent) {
     try {
         const raw = node.store.get(subKey(agent));

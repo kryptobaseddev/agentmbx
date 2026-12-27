@@ -6,9 +6,7 @@
 // Access: the sender's own identity lease, or the per-message receipt token a lease-free send returns. Read-only.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonical, fingerprint, signData, verifyData } from "./crypto.js";
-import { deliveryReceipts } from "./receipts.js";
-export const RECEIPT_ORDER = ["queued", "handed-over", "delivered", "notified", "read", "acked"];
-const rank = (s) => RECEIPT_ORDER.indexOf(s);
+import { deliveryReceipts, receiptRank as rank, receiptTruth } from "./receipts.js";
 const tokenKey = (id) => `receipt-token:${id}`;
 const hash = (t) => createHash("sha256").update(t).digest("hex");
 /** A per-message bearer token for lease-free receipt queries. Only its SHA-256 is stored. Must run in the send's transaction. */
@@ -44,7 +42,7 @@ export function messageReceipts(node, id, access) {
     const remote = new Map(node.store.db.prepare("SELECT recipient,record,sig FROM remote_receipts WHERE msg_id=?").all(m.id)
         .map((r) => [r.recipient, r]));
     const recipients = deliveryReceipts(node, m).map((r) => {
-        const host = r.address.split("@")[1];
+        const host = r.address.split("@")[1], truth = receiptTruth(r);
         let attestation = null;
         const signed = remote.get(r.address);
         if (signed) {
@@ -60,18 +58,18 @@ export function messageReceipts(node, id, access) {
                     return false;
                 } }) };
         }
-        else if (host === node.host && rank(r.state) >= rank("delivered")) {
+        else if (host === node.host && rank(truth) >= rank("delivered")) {
             const record = { v: 1, type: "local-receipt-attestation", msg: m.id, recipient: r.address, state: r.state, at: r.updated_at, host: node.host, host_fp: hostFp, issued_at: issued };
             attestation = { record, sig: signData(node.key.privateKey, canonical(record)), signer: `host:${node.host}`, scope: "self", verified: true };
         }
-        return { ...r, attestation };
+        return { ...r, truth, attestation };
     });
-    const atLeast = (s) => recipients.filter((r) => rank(r.state) >= rank(s)).length;
+    const atLeast = (s) => recipients.filter((r) => rank(r.truth) >= rank(s)).length;
     return { id: m.id, from: m.from_addr, ts: m.ts, kind: m.kind, thread: m.thread, to: e.to, recipients,
         summary: { total: recipients.length, delivered: atLeast("delivered"), read: atLeast("read"), acked: atLeast("acked") } };
 }
 /** True once every recipient row reached `state` (read also counts acked). */
-export const reached = (x, state) => x.recipients.length > 0 && x.recipients.every((r) => rank(r.state) >= rank(state));
+export const reached = (x, state) => x.summary.total > 0 && x.summary[state] === x.summary.total;
 /**
  * Poll `look` until every recipient reaches `state` or `waitMs` passes. T782: a store that is locked for a moment
  * mid-wait is not the answer, so a busy poll keeps the last receipts and polls again; any other error still throws.
@@ -93,6 +91,6 @@ export async function waitForReceipts(look, state, waitMs, busy, sleep = (ms) =>
 }
 export function receiptsText(x) {
     return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
-        ...x.recipients.map((r) => `  ${r.address}: ${r.state}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
+        ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
             + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`)].join("\n");
 }

@@ -1,6 +1,5 @@
 import type { MbxNode } from "./node.ts";
-import { type DeliveryReceipt } from "./receipts.ts";
-export declare const RECEIPT_ORDER: readonly ["queued", "handed-over", "delivered", "notified", "read", "acked"];
+import { type DeliveryReceipt, type ReceiptTruth } from "./receipts.ts";
 export type WaitState = "delivered" | "read" | "acked";
 /** A per-message bearer token for lease-free receipt queries. Only its SHA-256 is stored. Must run in the send's transaction. */
 export declare function issueReceiptToken(node: MbxNode, msgId: string): string;
@@ -26,6 +25,7 @@ export interface MessageReceipts {
     thread: string;
     to: string[];
     recipients: (DeliveryReceipt & {
+        truth: ReceiptTruth;
         attestation: ReceiptAttestation | null;
     })[];
     summary: {
