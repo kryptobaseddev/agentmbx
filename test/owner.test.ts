@@ -379,7 +379,7 @@ test("owner init (CLI) defaults to the keychain when the helper exists; show and
   assert.equal(ownerInfo(home)?.backend, "keychain");
   assert.match((await cli(env, ["owner", "show"])).out, /macOS Keychain, Touch ID/);
   assert.notEqual((await cli(env, ["owner", "init"])).code, 0); // already exists
-  assert.deepEqual(await keychainOwnerStatus(home, fake.path), { ok: true, detail: fake.path });
+  assert.deepEqual(await keychainOwnerStatus(home, fake.path), { ok: true, detail: fake.path, trusted: true });
   writeFileSync(join(fake.dir, "key.json"), JSON.stringify(generateKeyPair())); // Keychain now holds a different key
   assert.match((await keychainOwnerStatus(home, fake.path)).detail, /holds owner key/);
   assert.match((await keychainOwnerStatus(home, null)).detail, /missing/);
