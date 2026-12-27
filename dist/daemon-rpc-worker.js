@@ -4,11 +4,13 @@ import { parentPort, workerData } from "node:worker_threads";
 import { encodeOnWorker, runRpcVerb, WRITE_VERBS } from "./daemon-rpc.js";
 import { IdentityLeases } from "./identity-leases.js";
 import { projectBacklog } from "./project-backlog.js";
+import { deferCheckpoints } from "./store.js";
 import { version } from "./version.js";
 import { MbxNode } from "./node.js";
 import { procParallel } from "./proc.js";
 const { home, host } = workerData;
-let node = null;
+let node = null, wrote = () => { };
+const open = () => { const n = new MbxNode(home, { host }); wrote = deferCheckpoints(n.store); return n; }; // T1060
 // T935: a re-check of several pids reads them in parallel on the daemon thread (one ps -p each) while this thread waits. A read
 // that has not answered within its timeout is unknown for every pid, never retried from here.
 procParallel.readSync = (pids, ms) => {
@@ -28,7 +30,7 @@ parentPort.on("message", (m) => {
             // Keep lease validation, lead authority and every count in the same synchronous read snapshot.
             const { agent, token, project } = m.req;
             try {
-                const n = node ??= new MbxNode(home, { host });
+                const n = node ??= open();
                 n.store.assertCurrent(version());
                 const data = new IdentityLeases(n.store).withHeldRead(agent, token, () => projectBacklog(n, agent, project));
                 res = { v: 1, id: null, ok: true, data };
@@ -41,7 +43,7 @@ parentPort.on("message", (m) => {
             return;
         }
         try {
-            node ??= new MbxNode(home, { host });
+            node ??= open();
             res = await runRpcVerb(node, m.req, m.pid, m.deadlineAt, m.peer);
         }
         catch (e) {
@@ -56,11 +58,13 @@ parentPort.on("message", (m) => {
             out = encodeOnWorker({ v: 1, id: m.req.id, ok: false, error: { code: "E_RPC_WORKER", message: `the answer could not be encoded: ${e.message}`, outcome: res.ok && WRITE_VERBS.has(m.req.verb) ? "unknown" : "none" } });
         }
         parentPort.postMessage({ seq: m.seq, res: out, peer: m.peer });
+        if (WRITE_VERBS.has(m.req.verb))
+            wrote();
     })();
 });
 // T1003: the store opens now, before any job's deadline; a failed open is retried, and reported, by the first job.
 try {
-    node = new MbxNode(home, { host });
+    node = open();
 }
 catch { /* the first job opens it again */ }
 parentPort.postMessage({ ready: true });

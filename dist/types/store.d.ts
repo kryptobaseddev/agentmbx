@@ -76,6 +76,20 @@ export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetr
 export declare function afterCommit(db: DatabaseSync, fn: () => void): void;
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export declare const STATEMENT_CACHE_MAX = 256;
+/** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), how long
+ *  after the write the checkpoint runs, and the WAL size at which a commit checkpoints anyway if none ran. */
+export declare const DEFERRED_CHECKPOINT: {
+    writes: number;
+    delayMs: number;
+    backstopPages: number;
+};
+/**
+ * T1060: move this connection's WAL checkpoint out of its commits. SQLite checkpoints inside whichever commit passes 1000 WAL
+ * pages, so about one send in 40 also copied and synced the backlog while its caller waited. Call the returned function once a
+ * write has been answered: every DEFERRED_CHECKPOINT.writes of them, a PASSIVE checkpoint (it waits for no reader or writer) runs
+ * shortly after. Each commit still syncs the WAL exactly as before (synchronous is untouched), so durability does not depend on it.
+ */
+export declare function deferCheckpoints(store: Store): () => void;
 export declare class Store {
     #private;
     db: DatabaseSync;

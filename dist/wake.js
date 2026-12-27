@@ -719,8 +719,11 @@ function noticeAllowed(node, agent, now) {
     node.store.set("desktop-notices", JSON.stringify([...recent, now]));
     return true;
 }
-/** T966: delivered rows marked notified per transaction by a wake pass. */
-export const MARK_BATCH = 500;
+/** T966: delivered rows marked notified per transaction by a wake pass. T1060: 50 hold the write lock a few ms (500 held it 60-130). */
+export const MARK_BATCH = 50;
+/** T1060: the pause between them. Another connection waiting for the write lock sleeps 1, 2, then 5 ms between tries, so a bare
+ *  event-loop turn let the next batch retake the lock before it looked again. */
+const MARK_PAUSE_MS = 5;
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export async function dispatchWakes(node, now = Date.now()) {
     const codexBlocked = await reconcileCodexQueue(node.store, CODEX(), p => keepCodexNotice(node, p));
@@ -768,13 +771,19 @@ export async function dispatchWakes(node, now = Date.now()) {
         if (liveWatcher(node, agent, now))
             continue; // its own watcher reports the mail and marks it notified
         const wanted = rows.filter((r) => node.wantsWake(agent, r));
-        // T966: one transaction per MARK_BATCH rows, not one commit per row: a backlog of 10k delivered rows held the daemon's
-        // event loop 1.4 s (every MBXRPC1 answer waited), and now takes one commit per batch, each a short hold of the write lock.
-        const markAll = () => { for (let i = 0; i < rows.length; i += MARK_BATCH)
-            node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH))
-                node.setDelivery(r.id, r.agent, "notified"); }); };
+        // T966: one transaction per MARK_BATCH rows, not one commit per row (10k delivered rows held the event loop 1.4 s).
+        // T1060: the event loop and other writers get a turn between batches, so a backlog no longer stalls the sends that arrive
+        // meanwhile. setDelivery only advances a state, so a message read or acked in between keeps it.
+        const markAll = async () => {
+            for (let i = 0; i < rows.length; i += MARK_BATCH) {
+                if (i)
+                    await new Promise((r) => setTimeout(r, MARK_PAUSE_MS));
+                node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH))
+                    node.setDelivery(r.id, r.agent, "notified"); });
+            }
+        };
         if (!wanted.length) {
-            markAll();
+            await markAll();
             continue;
         }
         if (wakeMutedUntil(node, agent, now))
@@ -805,7 +814,7 @@ export async function dispatchWakes(node, now = Date.now()) {
         if (brake?.startsWith("batched"))
             continue; // try again next pass, messages accumulate into one wake
         if (brake) {
-            markAll();
+            await markAll();
             out.push({ agent, result: { ok: false, via: "brake", error: brake } });
             node.store.audit("wake.brake", { agent, brake });
             continue;

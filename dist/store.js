@@ -41,6 +41,9 @@ CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr, id);
 -- T961: the inbox pages by (ts, id) over a mailbox's deliveries; this covers that sort and the --from and --since filters, so the
 -- page is chosen without reading each message's row. Additive: an older reader ignores it (no version change).
 CREATE INDEX IF NOT EXISTS messages_page ON messages(id, ts, from_addr);
+-- T1060: the daemon looks for relay-move notices (decision messages) every 2 s; without this it read every message each time, on
+-- the thread that receives sends. Additive: an older reader ignores it (no version change).
+CREATE INDEX IF NOT EXISTS messages_decision ON messages(ts) WHERE kind='decision';
 CREATE TRIGGER IF NOT EXISTS messages_writer_version BEFORE INSERT ON messages BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, body, content='messages', content_rowid='rowid');
@@ -333,6 +336,32 @@ export function afterCommit(db, fn) {
 }
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export const STATEMENT_CACHE_MAX = 256;
+/** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), how long
+ *  after the write the checkpoint runs, and the WAL size at which a commit checkpoints anyway if none ran. */
+export const DEFERRED_CHECKPOINT = { writes: 25, delayMs: 10, backstopPages: 4000 };
+/**
+ * T1060: move this connection's WAL checkpoint out of its commits. SQLite checkpoints inside whichever commit passes 1000 WAL
+ * pages, so about one send in 40 also copied and synced the backlog while its caller waited. Call the returned function once a
+ * write has been answered: every DEFERRED_CHECKPOINT.writes of them, a PASSIVE checkpoint (it waits for no reader or writer) runs
+ * shortly after. Each commit still syncs the WAL exactly as before (synchronous is untouched), so durability does not depend on it.
+ */
+export function deferCheckpoints(store) {
+    store.db.exec(`PRAGMA wal_autocheckpoint=${DEFERRED_CHECKPOINT.backstopPages}`);
+    let writes = 0, timer = null;
+    return () => {
+        if (++writes < DEFERRED_CHECKPOINT.writes || timer)
+            return;
+        timer = setTimeout(() => {
+            timer = null;
+            writes = 0;
+            try {
+                store.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+            }
+            catch { /* busy or closed: a later pass, or the backstop, does it */ }
+        }, DEFERRED_CHECKPOINT.delayMs);
+        timer.unref();
+    };
+}
 export class Store {
     db;
     #rawDb;
@@ -618,7 +647,10 @@ export class Store {
         const threshold = slowTxMs();
         if (!threshold || heldMs < threshold)
             return;
-        const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs) };
+        // T1060: the functions that ran the transaction (still on the stack here, nearest first), so a slow one names its code.
+        const at = [...(new Error().stack ?? "").matchAll(/^\s+at (?:async )?([\w.$#]+) \(.*?([\w.-]+):\d+:\d+\)$/gm)]
+            .filter((m) => !/^(store\.[jt]s|async_context_frame|async_hooks)$/.test(m[2])).slice(0, 4).map((m) => m[1]).join(" < ");
+        const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs), ...(at ? { at } : {}) };
         try {
             process.stderr.write(`[mbx] slow write transaction: held the store write lock ${detail.held_ms} ms (pid ${detail.pid}, ${detail.command})\n`);
         }

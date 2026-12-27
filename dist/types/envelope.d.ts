@@ -238,8 +238,10 @@ export declare function validContentRoot(x: unknown, now: number): x is ContentR
  * Verify signed body, exact parent/root union and first-hand source membership without changing v1 policy.
  * Old envelopes and unknown versions remain unknown here; their existing origin/expiry readers are untouched.
  * Sealed messages must be opened first: the signed digest also detects substituted local plaintext.
+ * `signedHere` (T1060): `input` is the envelope the caller itself just signed, so that one signature is not checked again; its
+ * parents' signatures always are.
  */
-export declare function readContentProvenance(input: unknown, sources: ProvenanceSources, now?: number): ContentProvenanceRead;
+export declare function readContentProvenance(input: unknown, sources: ProvenanceSources, now?: number, signedHere?: boolean): ContentProvenanceRead;
 /** Build signed metadata from daemon-selected inputs, never from caller-supplied root bytes. No authority is granted. */
 export declare function createContentProvenance(e: Envelope, inputIds: string[], sources: ProvenanceSources, declared?: "agent" | "firsthand-outside" | "derived-outside", unknownInputs?: boolean): {
     record: ContentProvenance;

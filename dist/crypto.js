@@ -21,8 +21,23 @@ export function generateKeyPair() {
     const priv = privateKey.export({ format: "der", type: "pkcs8" }).subarray(PKCS8_PREFIX.length);
     return { publicKey: pub.toString("base64"), privateKey: priv.toString("base64") };
 }
-const pubObj = (b64) => createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "spki" });
-const privObj = (b64) => createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "pkcs8" });
+/** T1060: a key parsed once (20-50 us each) serves later signatures. Bounded: peers name public keys, so a full map starts over. */
+const KEY_OBJECTS_MAX = 64;
+const parsedOnce = (parse) => {
+    const seen = new Map();
+    return (b64) => {
+        let k = seen.get(b64);
+        if (!k) {
+            k = parse(b64);
+            if (seen.size >= KEY_OBJECTS_MAX)
+                seen.clear();
+            seen.set(b64, k);
+        }
+        return k;
+    };
+};
+const pubObj = parsedOnce((b64) => createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "spki" }));
+const privObj = parsedOnce((b64) => createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "pkcs8" }));
 const bytes = (data) => (typeof data === "string" ? Buffer.from(data) : data);
 // The key pair for a 32-byte Ed25519 private seed (base64), e.g. a relay key injected as a secret.
 export function keyPairFromPrivate(privateKey) {

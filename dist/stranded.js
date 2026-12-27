@@ -113,14 +113,16 @@ const escalatedKey = (id, mailbox) => `escalated:${id}:${mailbox}`;
  *  still record the escalation. Returns the copies escalated by this pass. */
 export function escalateUnheldMail(node, now = Date.now(), notify) {
     const rows = node.store.db.prepare(`SELECT d.agent mailbox, m.id id, m.from_addr sender, m.subject subject, m.kind kind, m.envelope envelope
-    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND ${LIVE_DELIVERY_SQL} ORDER BY m.id`).all(); // T927: archived and imported mail never escalates
+    FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state <> 'acked' AND d.agent <> 'owner' AND ${LIVE_DELIVERY_SQL}
+      AND (m.kind='alert' OR json_extract(m.envelope,'$.needs_reply')=1) ORDER BY m.id`).all(); // T927: archived and imported mail never escalates
     const out = [];
-    const live = new Map();
+    const live = new Map(), skipped = new Map(); // T1060: decided once per mailbox, not per message
     for (const r of rows) {
-        if (!node.establishedLocalName(r.mailbox))
-            continue; // phantoms and never-claimed names have their own paths
-        if (node.store.get(`inbox-closed:${r.mailbox}`) !== undefined)
-            continue; // T841: its project closed it after showing the lead
+        // Phantoms and never-claimed names have their own paths; T841: a closed one's project closed it after showing the lead.
+        if (!skipped.has(r.mailbox))
+            skipped.set(r.mailbox, !node.establishedLocalName(r.mailbox) || node.store.get(`inbox-closed:${r.mailbox}`) !== undefined);
+        if (skipped.get(r.mailbox))
+            continue;
         if (!live.has(r.mailbox))
             live.set(r.mailbox, mailboxLiveness(node, r.mailbox, now).live);
         if (live.get(r.mailbox))
