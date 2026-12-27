@@ -1,0 +1,45 @@
+{
+  "schema": "agentmbx.real-mailbox-estimate/v1",
+  "source": {
+    "sha256": "500f916993f7d6cb01002335717f80782df12d0cc2112f675d1892541f339ce7",
+    "messages": 32781,
+    "threads": 16327
+  },
+  "messageBodyBytes": {
+    "median": 661,
+    "p90": 1669
+  },
+  "fullReplayTokens": 12453234,
+  "olderThanNewest10PerThread": {
+    "tokenSharePct": 5.348,
+    "tokens": 666022
+  },
+  "model": {
+    "latestFullRowsPerThread": 10,
+    "factBytesPerOlderMessage": 64,
+    "note": "Illustrative token model, not a semantic-coverage proof. Every older message in an eligible thread carries one 64-byte declared fact. Fixed cursor/page framing is excluded.",
+    "eligibleThreadRule": "A thread is digest-eligible only when every sender in that thread has adopted declarations. Any older message without a declaration forces full replay for the whole thread."
+  },
+  "scenarios": [
+    {
+      "senderAdoptionPct": 10,
+      "eligibleThreads": 1680,
+      "estimatedTokens": 12430454,
+      "reductionPct": 0.183
+    },
+    {
+      "senderAdoptionPct": 50,
+      "eligibleThreads": 13372,
+      "estimatedTokens": 12386327,
+      "reductionPct": 0.537
+    },
+    {
+      "senderAdoptionPct": 100,
+      "eligibleThreads": 16327,
+      "estimatedTokens": 12316561,
+      "reductionPct": 1.097
+    }
+  ],
+  "authors": "Each sender or its harness writes signed metadata.facts. A sender that declares facts incompletely leaves its whole thread on full replay.",
+  "privacy": "Aggregate counts only: no message IDs, subjects, bodies, envelope text, sender addresses, or thread IDs are included in this report."
+}
