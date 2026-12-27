@@ -138,8 +138,12 @@ test("T1060: a recount after a commit reads only the messages it has not seen, a
   const prepare = n.store.db.prepare.bind(n.store.db);
   let messageReads = 0;
   t.mock.method(n.store.db, "prepare", (sql: string) => {
-    if (/FROM messages WHERE id/.test(sql)) messageReads++;
-    return prepare(sql);
+    const st = prepare(sql);
+    if (/FROM messages WHERE id/.test(sql)) { // the store compiles a statement once, so count its reads, not its prepares
+      const get = st.get.bind(st);
+      st.get = ((...args: Parameters<typeof get>) => { messageReads++; return get(...args); }) as typeof st.get;
+    }
+    return st;
   });
   const view = (x: MbxNode) => ({ status: hudStatus(x, { agent: "drum", state: "bound", resolvedBy: "session_id" }), tasks: unreadByTask(x, "drum") });
   const check = (reads: number, what: string) => {
@@ -151,10 +155,10 @@ test("T1060: a recount after a commit reads only the messages it has not seen, a
     return got;
   };
   const send = (i: number, more: { kind?: "request"; needs_reply?: boolean } = {}) =>
-    writer.send({ from: "boss", to: ["drum"], subject: `m${i}`, body: i % 5 ? "plain" : "about T7", kind: "request", ...more }).envelope.id;
+    writer.send({ from: "boss", to: ["drum"], subject: `m${i}`, body: i % 5 ? "plain" : "about T123", kind: "request", ...more }).envelope.id;
   const ids = Array.from({ length: 20 }, (_, i) => send(i, { needs_reply: i % 4 === 0 }));
   const first = check(20, "the first count reads each message");
-  assert.equal(first.status.needs_reply, 5); assert.equal(first.tasks[0]?.task, "T7"); assert.equal(first.tasks[0]?.unread, 4);
+  assert.equal(first.status.needs_reply, 5); assert.equal(first.tasks[0]?.task, "T123"); assert.equal(first.tasks[0]?.unread, 4);
   writer.store.set("unrelated", "1");
   check(0, "an unrelated commit");
   writer.markRead([{ id: ids[1]! }], "drum"); writer.ack(ids[0]!, "drum");

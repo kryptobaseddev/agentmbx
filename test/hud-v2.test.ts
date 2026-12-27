@@ -93,7 +93,7 @@ test("T405: multiple sessions and PID output reuse a single mailbox count pass p
   const prepare = f.node.store.db.prepare.bind(f.node.store.db);
   let mailboxReads = 0;
   t.mock.method(f.node.store.db, "prepare", (sql: string) => {
-    if (sql.includes("FROM deliveries d JOIN messages m")) mailboxReads++;
+    if (sql.includes("AS delivery_state")) mailboxReads++;
     return prepare(sql);
   });
   writeHud(f.node);
