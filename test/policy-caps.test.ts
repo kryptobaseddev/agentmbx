@@ -145,7 +145,7 @@ function policyCli(t: TestContext) {
   const { n, owner } = fixture(t), helper = join(n.home, "test-auth.mjs");
   writeFileSync(helper, `#!${process.execPath}\nimport {readFileSync} from 'node:fs'; import {signData} from ${JSON.stringify(resolve("src/crypto.ts"))};
     const [cmd,file]=process.argv.slice(2); if(cmd==='pubkey') console.log(${JSON.stringify(owner.publicKey)});
-    else if(cmd==='sign') console.log(signData(${JSON.stringify(owner.privateKey)},readFileSync(file))); else if(cmd==='check') console.log('ok'); else process.exit(2);\n`, { mode: 0o700 });
+    else if(cmd==='sign') console.log(signData(${JSON.stringify(owner.privateKey)},readFileSync(file))); else if(cmd==='check') console.log('ok'); else if(cmd==='trusted') console.log('yes'); else process.exit(2);\n`, { mode: 0o700 });
   chmodSync(helper, 0o700);
   const cli = (...args: string[]) => {
     const result = spawnSync(process.execPath, ["bin/agentmbx.js", ...args], { encoding: "utf8", timeout: 20000,

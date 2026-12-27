@@ -8,7 +8,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fingerprint, generateKeyPair, signData, verifyData, type KeyPair } from "./crypto.ts";
 import { installedAppPath } from "./service.ts";
 import type { SessionClearance } from "./session-taint.ts";
@@ -127,21 +127,12 @@ export async function keychainOwnerStatus(home: string, helper = authHelperPath(
 async function keychainSign(home: string, pub: string, canonicalJson: string, summary: string): Promise<string> {
   const helper = authHelperPath();
   if (!helper) throw new Error("the owner key is in the macOS Keychain, but AgentMBX.app's agentmbx-auth helper was not found (reinstall the app: agentmbx daemon install)");
+  await requireTrustedKey(helper, "nothing was signed");
   const dir = mkdtempSync(join(tmpdir(), "agentmbx-sign-"));
   try {
     const file = join(dir, "payload.json");
     writeFileSync(file, canonicalJson, { mode: 0o600 });
     process.stderr.write(`${summary}\nIf a Touch ID / password prompt appears, approve it to sign this (the prompt describes the same request).\n`);
-    // T903: a key that does not trust the helper makes macOS ask "agentmbx-auth wants to access key" with no context.
-    // Say, before that dialog, what is signing and who asked, and how to stop the dialogs for good.
-    if (await ownerKeyTrust("check", helper) === false) {
-      const why = `${summary.split("\n")[0].slice(0, 160)} Requested by ${signRequester()}.`;
-      process.stderr.write(`[mbx] macOS will ask to let agentmbx-auth read your owner key: ${why} Choose "Always Allow", or run: agentmbx owner trust\n`);
-      try {
-        const { notifyDesktop } = await import("./wake.ts");
-        await notifyDesktop({ title: "AgentMBX is signing as you", subtitle: "macOS will ask for your owner key", body: `${signNotice(canonicalJson)} Choose "Always Allow" so it stops asking.`, id: "agentmbx-owner-key" });
-      } catch { /* the stderr line above still says it */ }
-    }
     const r = await runAuthHelper(helper, ["sign", file]);
     if (r.code !== 0) throw helperError("owner signature not made", r);
     // T760: the helper reports a signature made under, or a session started by, the owner session; pass it on.
@@ -157,7 +148,8 @@ async function keychainSign(home: string, pub: string, canonicalJson: string, su
 export async function ownerSession(action: "start" | "end" | "status"): Promise<{ until: string | null }> {
   const helper = authHelperPath();
   if (!helper) throw new Error("owner sessions need AgentMBX.app's agentmbx-auth helper (macOS Keychain owner key)");
-  const r = await runAuthHelper(helper, [`session-${action}`]);
+  if (action === "status") await requireTrustedKey(helper, "cannot tell whether an owner session is active");
+  const r = await runAuthHelper(helper, [`session-${action}`], action === "status" ? 10_000 : undefined);
   if (r.code !== 0) throw helperError(`owner session ${action} failed`, r);
   const out = r.stdout.trim();
   return { until: /^\d+$/.test(out) ? new Date(Number(out) * 1000).toISOString() : null };
@@ -167,7 +159,8 @@ export async function ownerSession(action: "start" | "end" | "status"): Promise<
 export async function ownerAutonomy(action: "on" | "off" | "status"): Promise<{ on: boolean; trusted?: boolean | null }> {
   const helper = authHelperPath();
   if (!helper) throw new Error("owner autonomy needs AgentMBX.app's agentmbx-auth helper (macOS Keychain owner key)");
-  const r = await runAuthHelper(helper, [`autonomy-${action === "on" ? "start" : action === "off" ? "end" : "status"}`]);
+  if (action === "status") await requireTrustedKey(helper, "cannot tell whether owner autonomy is on");
+  const r = await runAuthHelper(helper, [`autonomy-${action === "on" ? "start" : action === "off" ? "end" : "status"}`], action === "status" ? 10_000 : undefined);
   if (r.code !== 0) throw helperError(`owner autonomy ${action} failed`, r);
   const on = r.stdout.trim() === "on";
   // T903: autonomy removes the Touch ID step, but each signature still reads the key. Make the key trust the helper now,
@@ -193,20 +186,15 @@ export async function ownerKeyTrust(action: "check" | "set", helper = authHelper
   return action === "set" && result === true ? ownerKeyTrust("check", helper) : result;
 }
 
-/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. T1117: the CLI's command word only; its
- *  arguments can hold private values, and the request's own summary already says what is signed. */
-export function signRequester(): string {
-  const [, entry = "", word = ""] = process.argv;
-  const command = /^agentmbx(\.js)?$/.test(basename(entry)) && /^[a-z][a-z-]{0,30}$/.test(word) ? word : "(library call)";
-  return `agentmbx ${command} (pid ${process.pid}, parent ${process.ppid})`;
-}
-
-/** T1117: the desktop notice's text. A notice outlives the terminal and can show on a locked screen, so it names the kind of
- *  request only; the full summary (recipients, subject) stays in the terminal and the helper's own prompt. */
-export function signNotice(canonicalJson: string): string {
-  let type: unknown;
-  try { type = (JSON.parse(canonicalJson) as { type?: unknown }).type; } catch { /* unnamed below */ }
-  return `Signing: ${typeof type === "string" && /^[a-z][a-z-]{0,40}$/.test(type) ? type : "owner message"}. Requested by ${signRequester()}.`;
+/** T1134: go on only when the helper proves it can read the owner key items with no macOS dialog. A failed, garbled or
+ *  unsupported probe stops here too. Dialogs open only in the commands made for them: `owner init`, `owner trust`,
+ *  `owner autonomy on` and `owner session start`. The helper itself also reads with dialogs off (quietRead). */
+async function requireTrustedKey(helper: string, effect: string): Promise<void> {
+  const trusted = await ownerKeyTrust("check", helper);
+  if (trusted === true) return;
+  throw new Error(trusted === false
+    ? `${effect}: macOS no longer lets agentmbx-auth read your owner key without asking (a new helper build, or a locked login Keychain). At the Mac, run once: agentmbx owner trust, and choose "Always Allow"`
+    : `${effect}: agentmbx-auth did not confirm that it can read your owner key without a macOS dialog. Run: agentmbx setup, then agentmbx doctor`);
 }
 
 // ---- file backend -----------------------------------------------------------------------------------------------

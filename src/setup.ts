@@ -19,7 +19,7 @@ import { claudePluginStep, execCli, type CliRunner } from "./claude-plugin.ts";
 import { version } from "./version.ts";
 import { activeLauncher } from "./launcher.ts";
 import { opencodeSidebarPackageJson, opencodeSidebarSchemaSource, opencodeSidebarServerSource, opencodeSidebarSource, OPENCODE_SIDEBAR_MARKER } from "./opencode-sidebar.ts";
-import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo } from "./owner.ts";
+import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo, ownerKeyTrust } from "./owner.ts";
 
 import { SETUP_CLIS, type CliId } from "./harness/registry.ts";
 
@@ -2816,9 +2816,14 @@ export interface OwnerStepOpts {
  */
 export async function ownerStep(o: OwnerStepOpts): Promise<"present" | "created" | "manual" | "failed" | "dry-run"> {
   const log = o.log ?? ((l: string) => console.log(l));
-  const info = ownerInfo(o.mbxHome);
-  if (info) { log(`owner: key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"})`); return "present"; }
-  const helper = o.helper === undefined ? authHelperPath() : o.helper;
+  const info = ownerInfo(o.mbxHome), helper = o.helper === undefined ? authHelperPath() : o.helper;
+  if (info) {
+    log(`owner: key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"})`);
+    // T1134: an update that changed the helper loses macOS's "Always Allow"; say so now, not at the next signature.
+    if (info.backend === "keychain" && helper && await ownerKeyTrust("check", helper) === false)
+      log(`owner: macOS would ask before AgentMBX signs as you, so signing is stopped. At the Mac, run once: ${shJoin(o.cmd)} owner trust`);
+    return "present";
+  }
   const cmd = `${shJoin(o.cmd)} owner init`;
   if (!helper) {
     log(`owner: no owner key yet. It is how you (not an agent) approve grants and policies. Run this yourself in a terminal;\n  it asks for a new passphrase (an agent can't type it for you):\n    ${cmd}`);

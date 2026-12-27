@@ -62,8 +62,13 @@ else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSyn
 else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
 else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
 else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
-else if (cmd === "trusted" && existsSync(dir + "/trusted")) console.log(readFileSync(dir + "/trusted", "utf8"));
-else if (cmd === "trust" && existsSync(dir + "/trusted")) { // T908: only "Always Allow" on the macOS dialog trusts the build
+else if (cmd === "trusted") { // no file: a trusted build. "legacy" predates the command, "fail" is a Keychain error, anything else is printed as is
+  const t = existsSync(dir + "/trusted") ? readFileSync(dir + "/trusted", "utf8") : "yes";
+  if (t === "legacy") { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
+  if (t === "fail") { console.error("agentmbx-auth: Keychain: error"); process.exit(7); }
+  console.log(t);
+}
+else if (cmd === "trust") { // T908: only "Always Allow" on the macOS dialog trusts the build
   const choice = existsSync(dir + "/choice") ? readFileSync(dir + "/choice", "utf8") : "always";
   if (choice === "always") writeFileSync(dir + "/trusted", "yes");
   // "old": a 0.5.86/0.5.87 helper rewrote only the access list and printed "trusted" regardless
@@ -374,7 +379,7 @@ test("owner init (CLI) defaults to the keychain when the helper exists; show and
   assert.equal(ownerInfo(home)?.backend, "keychain");
   assert.match((await cli(env, ["owner", "show"])).out, /macOS Keychain, Touch ID/);
   assert.notEqual((await cli(env, ["owner", "init"])).code, 0); // already exists
-  assert.deepEqual(await keychainOwnerStatus(home, fake.path), { ok: true, detail: fake.path });
+  assert.deepEqual(await keychainOwnerStatus(home, fake.path), { ok: true, detail: fake.path, trusted: true });
   writeFileSync(join(fake.dir, "key.json"), JSON.stringify(generateKeyPair())); // Keychain now holds a different key
   assert.match((await keychainOwnerStatus(home, fake.path)).detail, /holds owner key/);
   assert.match((await keychainOwnerStatus(home, null)).detail, /missing/);
@@ -589,17 +594,27 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
 });
 
-test("T903: an untrusted owner key is named before the macOS dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
+test("T903, T1134: an untrusted owner key signs nothing and opens no dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
   const fake = fakeHelper(), h = tmp();
   await createKeychainOwner(h, fake.path);
   const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path, MBX_NO_DESKTOP: "1" };
-  // A helper from before T903 (no trusted/trust): nothing changes, no notice.
-  const old = await cli(env, ["lead", "mode", "set", "balanced"]);
-  assert.equal(old.code, 0, old.err); assert.doesNotMatch(old.err, /Always Allow/);
+  // Only the commands made for it may open a macOS dialog. Without a clear "yes", signing and the status reads stop at the
+  // no-dialog check: a plain no, a helper that predates the check, a Keychain error, and an answer nobody knows.
+  for (const [answer, fix] of [["no", /run once: agentmbx owner trust/], ["legacy", /Run: agentmbx setup/], ["fail", /Run: agentmbx setup/], ["garbled", /Run: agentmbx setup/]] as [string, RegExp][]) {
+    writeFileSync(join(fake.dir, "trusted"), answer);
+    const before = fake.calls().length;
+    for (const [argv, says] of [[["lead", "mode", "set", "yolo"], /nothing was signed/], [["owner", "autonomy", "status"], /cannot tell whether owner autonomy is on/],
+      [["owner", "session", "status"], /cannot tell whether an owner session is active/]] as [string[], RegExp][]) {
+      const r = await cli(env, argv);
+      assert.notEqual(r.code, 0, `${answer}: ${argv.join(" ")}`); assert.match(r.err, says); assert.match(r.err, fix);
+    }
+    assert.deepEqual([...new Set(fake.calls().slice(before).map((c) => c.args[0]))], ["trusted"], `${answer}: no call that could open a dialog`);
+  }
   writeFileSync(join(fake.dir, "trusted"), "no");
-  const signed = await cli(env, ["lead", "mode", "set", "yolo"]);
-  assert.equal(signed.code, 0, signed.err);
-  assert.match(signed.err, /macOS will ask to let agentmbx-auth read your owner key: .*Requested by agentmbx .*\(pid \d+, parent \d+\)\. Choose "Always Allow", or run: agentmbx owner trust/);
+  const told: string[] = [];
+  assert.equal(await ownerStep({ mbxHome: h, cmd: ["agentmbx"], helper: fake.path, log: (l) => told.push(l) }), "present");
+  assert.match(told.join("\n"), /run once: agentmbx owner trust/, "setup reports the lost trust");
+  assert.equal((await keychainOwnerStatus(h, fake.path)).trusted, false, "doctor's owner-key-trust warning reads this");
   const on = await cli(env, ["owner", "autonomy", "on"]);
   assert.equal(on.code, 0, on.err);
   assert.equal(readFileSync(join(fake.dir, "trusted"), "utf8"), "yes", "autonomy on makes the key trust the helper");
@@ -668,19 +683,4 @@ test("T760: owner session start/status/end go through the Keychain helper and ar
     const events = (n.store.db.prepare("SELECT event FROM audit WHERE event LIKE 'owner.session_%' ORDER BY rowid").all() as { event: string }[]).map((r) => r.event);
     assert.deepEqual(events, ["owner.session_status", "owner.session_start", "owner.session_status", "owner.session_end"]);
   } finally { n.close(); }
-});
-
-test("T1117: the notice shown before a macOS key dialog names the command, never its arguments", async () => {
-  const { signNotice, signRequester } = await import("../src/owner.ts"), argv = process.argv;
-  try {
-    process.argv = ["node", "/x/bin/agentmbx.js", "owner", "send", "--to", "canary-to", "--subject", "canary subject"];
-    assert.match(signNotice(canonical({ v: 3, subject: "canary subject", to: ["canary-to"], body: "canary body" })), /^Signing: owner message\. Requested by agentmbx owner \(pid \d+, parent \d+\)\.$/);
-    assert.match(signNotice(canonical({ v: 1, type: "lead-mode", mode: "yolo" })), /^Signing: lead-mode\. /);
-    process.argv = ["node", "/x/bin/agentmbx.js", "lead", "set", "private-name", "--reason", "private text"];
-    assert.match(signRequester(), /^agentmbx lead \(pid \d+, parent \d+\)$/);
-    for (const other of [["node", "report.mjs", "--ticket", "private-name"], ["node", "report.mjs", "private-name"], ["node", "/x/bin/agentmbx.js", "--to", "private-name"], ["node", "/x/bin/agentmbx-report.mjs", "private-name"], ["node"]]) {
-      process.argv = other;
-      assert.match(signRequester(), /^agentmbx \(library call\) \(pid \d+, parent \d+\)$/, other.join(" "));
-    }
-  } finally { process.argv = argv; }
 });

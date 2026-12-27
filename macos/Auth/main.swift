@@ -24,7 +24,7 @@
 // record or revocation, a read/edit policy, a session clearance) sign without a prompt until it expires. Everything else
 // (YOLO, permissions or outward policies, revocations, devices, members, takeovers, unknown types) always prompts. The
 // session record is a second Keychain item whose content is signed by the owner key itself, so a record another
-// process wrote cannot open a session: an unreadable, unsigned or expired record is simply no session.
+// process wrote cannot open a session: an unsigned or expired record is simply no session.
 //
 // Owner autonomy (T831, owner decision 2026-12-17: "fully autonomous, no owner gate"): after one approval, every
 // payload summarize() accepts signs with no prompt, on headless sessions too, until autonomy-end. Like the session, the
@@ -426,6 +426,28 @@ func keychainDie(_ st: OSStatus) -> Never {
   die("Keychain: \(keychainError(st))", .keychain)
 }
 
+/** T1134: read an item's secret with user interaction off, so macOS fails the read instead of opening a dialog. nil: no such
+ *  item. Anything else that is not a clean read stops the command: unreadable is never reported as absent. */
+func quietRead(_ q: [String: Any]) -> Data? {
+  let (st, data) = quietStatus(q)
+  if st == errSecItemNotFound { return nil }
+  guard st == errSecSuccess, let data else {
+    die("macOS would ask before agentmbx-auth reads the owner key items (a new helper build, or a locked login Keychain): \(keychainError(st)). At the Mac, run: agentmbx owner trust", .noGUI)
+  }
+  return data
+}
+func quietStatus(_ q: [String: Any]) -> (OSStatus, Data?) {
+  var query = q
+  query[kSecReturnData as String] = true
+  query[kSecMatchLimit as String] = kSecMatchLimitOne
+  query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+  SecKeychainSetUserInteractionAllowed(false)
+  defer { SecKeychainSetUserInteractionAllowed(true) }
+  var out: CFTypeRef?
+  let st = SecItemCopyMatching(query as CFDictionary, &out)
+  return (st, out as? Data)
+}
+
 /** The owner public key from the item's attributes (no secret access, no prompt). */
 func storedPublicKey() -> Data? {
   var q = baseQuery()
@@ -439,14 +461,13 @@ func storedPublicKey() -> Data? {
   return pub
 }
 
-func privateKey() -> Curve25519.Signing.PrivateKey {
-  var q = baseQuery()
-  q[kSecReturnData as String] = true
-  q[kSecMatchLimit as String] = kSecMatchLimitOne
-  var out: CFTypeRef?
-  let st = SecItemCopyMatching(q as CFDictionary, &out)
-  if st == errSecItemNotFound { die("no owner key in the Keychain", .noKey) }
-  guard st == errSecSuccess, let raw = out as? Data else { keychainDie(st) }
+/** mayAsk: only for the commands a person runs to grant something (session-start, autonomy-start). `sign` never asks here. */
+func privateKey(mayAsk: Bool = false) -> Curve25519.Signing.PrivateKey {
+  if mayAsk {
+    let st = askAlwaysAllow(baseQuery())
+    guard st == errSecSuccess || st == errSecItemNotFound else { keychainDie(st) }
+  }
+  guard let raw = quietRead(baseQuery()) else { die("no owner key in the Keychain", .noKey) }
   guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) else { die("Keychain item \(service) is not an Ed25519 key", .keychain) }
   return key
 }
@@ -468,15 +489,7 @@ func itemRef(_ q: [String: Any]) -> SecKeychainItem? {
 /** Can this helper read the item without a dialog? Reads with user interaction disabled: macOS then fails the read with
  *  errSecInteractionNotAllowed instead of asking. nil when the item is missing. The bytes read are discarded. */
 func trustsSelf(_ q: [String: Any]) -> Bool? {
-  var query = q
-  query[kSecReturnData as String] = true
-  query[kSecMatchLimit as String] = kSecMatchLimitOne
-  query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
-  SecKeychainSetUserInteractionAllowed(false)
-  defer { SecKeychainSetUserInteractionAllowed(true) }
-  var out: CFTypeRef?
-  let st = SecItemCopyMatching(query as CFDictionary, &out)
-  out = nil
+  let (st, _) = quietStatus(q)
   if st == errSecItemNotFound { return nil }
   return st == errSecSuccess
 }
@@ -511,13 +524,9 @@ func sessionQuery() -> [String: Any] {
 }
 func sessionMessage(_ pub: Data, _ exp: Int) -> Data { "agentmbx-owner-session/v1:\(pub.base64EncodedString()):\(exp)".data(using: .utf8)! }
 
-/** The live session's expiry for this owner key, or nil: missing, unreadable, malformed, unsigned or expired is no session. */
+/** The live session's expiry for this owner key, or nil: missing, malformed, unsigned or expired is no session. */
 func liveSession(_ pub: Data) -> Int? {
-  var q = sessionQuery()
-  q[kSecReturnData as String] = true
-  q[kSecMatchLimit as String] = kSecMatchLimitOne
-  var out: CFTypeRef?
-  guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let raw = out as? Data,
+  guard let raw = quietRead(sessionQuery()),
     let o = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
     let exp = o["exp"] as? Int, let sigB64 = o["sig"] as? String, let sig = Data(base64Encoded: sigB64),
     let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pub),
@@ -545,13 +554,9 @@ func autonomyQuery() -> [String: Any] {
 }
 func autonomyMessage(_ pub: Data) -> Data { "agentmbx-owner-autonomy/v1:\(pub.base64EncodedString())".data(using: .utf8)! }
 
-/** True only for an autonomy record signed by this owner key: missing, unreadable or unsigned is off. */
+/** True only for an autonomy record signed by this owner key: missing or unsigned is off. */
 func autonomyOn(_ pub: Data) -> Bool {
-  var q = autonomyQuery()
-  q[kSecReturnData as String] = true
-  q[kSecMatchLimit as String] = kSecMatchLimitOne
-  var out: CFTypeRef?
-  guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let raw = out as? Data,
+  guard let raw = quietRead(autonomyQuery()),
     let o = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
     let sigB64 = o["sig"] as? String, let sig = Data(base64Encoded: sigB64),
     let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pub) else { return false }
@@ -635,7 +640,7 @@ case "session-start":
   guard argv.count == 1 else { die("usage: agentmbx-auth session-start", .usage) }
   guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
   approve("unlock routine AgentMBX owner requests (forward, project lead, read/edit policy, clearance) for 8 hours on this Mac")
-  let key = privateKey()
+  let key = privateKey(mayAsk: true)
   guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
   guard let exp = startSession(key) else { die("could not store the owner session", .keychain) }
   print(exp)
@@ -655,7 +660,7 @@ case "autonomy-start":
   guard argv.count == 1 else { die("usage: agentmbx-auth autonomy-start", .usage) }
   guard let pub = storedPublicKey() else { die("no owner key in the Keychain", .noKey) }
   approve("!!! FULL AUTONOMY !!! Agents on this Mac sign EVERY AgentMBX owner request (YOLO and outward policies, devices, members, revocations, takeovers, lead mode) with no further prompt, until you run: agentmbx owner autonomy off")
-  let key = privateKey()
+  let key = privateKey(mayAsk: true)
   guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
   guard let sig = try? key.signature(for: autonomyMessage(pub)),
     let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "sig": sig.base64EncodedString()]) else { die("signing failed", .error) }
