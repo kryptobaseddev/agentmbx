@@ -589,7 +589,7 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
 });
 
-test("T903: an untrusted owner key is named before the macOS dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
+test("T903, T1134: an untrusted owner key signs nothing and opens no dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
   const fake = fakeHelper(), h = tmp();
   await createKeychainOwner(h, fake.path);
   const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path, MBX_NO_DESKTOP: "1" };
@@ -597,9 +597,17 @@ test("T903: an untrusted owner key is named before the macOS dialog; autonomy on
   const old = await cli(env, ["lead", "mode", "set", "balanced"]);
   assert.equal(old.code, 0, old.err); assert.doesNotMatch(old.err, /Always Allow/);
   writeFileSync(join(fake.dir, "trusted"), "no");
-  const signed = await cli(env, ["lead", "mode", "set", "yolo"]);
-  assert.equal(signed.code, 0, signed.err);
-  assert.match(signed.err, /macOS will ask to let agentmbx-auth read your owner key: .*Requested by agentmbx .*\(pid \d+, parent \d+\)\. Choose "Always Allow", or run: agentmbx owner trust/);
+  // Only the commands made for it may open a macOS dialog: signing and the status reads stop at the no-dialog check.
+  const before = fake.calls().length;
+  for (const [argv, says] of [[["lead", "mode", "set", "yolo"], /nothing was signed/], [["owner", "autonomy", "status"], /cannot tell whether owner autonomy is on/],
+    [["owner", "session", "status"], /cannot tell whether an owner session is active/]] as [string[], RegExp][]) {
+    const r = await cli(env, argv);
+    assert.notEqual(r.code, 0, argv.join(" ")); assert.match(r.err, says); assert.match(r.err, /run once: agentmbx owner trust/);
+  }
+  assert.deepEqual([...new Set(fake.calls().slice(before).map((c) => c.args[0]))], ["trusted"], "no call that could open a dialog");
+  const told: string[] = [];
+  assert.equal(await ownerStep({ mbxHome: h, cmd: ["agentmbx"], helper: fake.path, log: (l) => told.push(l) }), "present");
+  assert.match(told.join("\n"), /run once: agentmbx owner trust/, "setup reports the lost trust");
   const on = await cli(env, ["owner", "autonomy", "on"]);
   assert.equal(on.code, 0, on.err);
   assert.equal(readFileSync(join(fake.dir, "trusted"), "utf8"), "yes", "autonomy on makes the key trust the helper");
@@ -668,19 +676,4 @@ test("T760: owner session start/status/end go through the Keychain helper and ar
     const events = (n.store.db.prepare("SELECT event FROM audit WHERE event LIKE 'owner.session_%' ORDER BY rowid").all() as { event: string }[]).map((r) => r.event);
     assert.deepEqual(events, ["owner.session_status", "owner.session_start", "owner.session_status", "owner.session_end"]);
   } finally { n.close(); }
-});
-
-test("T1117: the notice shown before a macOS key dialog names the command, never its arguments", async () => {
-  const { signNotice, signRequester } = await import("../src/owner.ts"), argv = process.argv;
-  try {
-    process.argv = ["node", "/x/bin/agentmbx.js", "owner", "send", "--to", "canary-to", "--subject", "canary subject"];
-    assert.match(signNotice(canonical({ v: 3, subject: "canary subject", to: ["canary-to"], body: "canary body" })), /^Signing: owner message\. Requested by agentmbx owner \(pid \d+, parent \d+\)\.$/);
-    assert.match(signNotice(canonical({ v: 1, type: "lead-mode", mode: "yolo" })), /^Signing: lead-mode\. /);
-    process.argv = ["node", "/x/bin/agentmbx.js", "lead", "set", "private-name", "--reason", "private text"];
-    assert.match(signRequester(), /^agentmbx lead \(pid \d+, parent \d+\)$/);
-    for (const other of [["node", "report.mjs", "--ticket", "private-name"], ["node", "report.mjs", "private-name"], ["node", "/x/bin/agentmbx.js", "--to", "private-name"], ["node", "/x/bin/agentmbx-report.mjs", "private-name"], ["node"]]) {
-      process.argv = other;
-      assert.match(signRequester(), /^agentmbx \(library call\) \(pid \d+, parent \d+\)$/, other.join(" "));
-    }
-  } finally { process.argv = argv; }
 });

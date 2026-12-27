@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.123
+
+- **No more surprise macOS dialogs when AgentMBX signs or reads its status (T1134).** Release 0.5.120 changed the signing helper, so macOS dropped its "Always Allow", and every signature, even `agentmbx owner autonomy status`, opened a dialog and waited up to five minutes. These commands now stop at once and name the one command that fixes it, `agentmbx owner trust`. Setup and doctor report it too. **Run `agentmbx owner trust` once at each Mac that updated past 0.5.118 and choose "Always Allow".**
+- **The daemon no longer stops answering while it asks git which project a folder belongs to (T1126, T1128, T1129, T1130, T1131, T1132).** One slow or missing folder held up every call for up to two seconds at a time. The cloud sync and the peer directory now look folders up without blocking, share one lookup per folder, skip folders that are gone, and recheck the link before sending.
+- **A lead read works while another process holds the store's write lock (T1135).** Opening the store wrote to it even when nothing had changed.
+- **A stuck RPC worker is retired and replaced (T1006).** Before, each retry waited ten seconds again and later calls were refused as busy.
+- **Updating restarts the daemon you configured (T883).** With a custom `MBX_SERVICE_LABEL` the updater looked for the default job.
+- **Lead notices no longer go to a project mailbox through an old member name (T1125).**
+- `mbx_read` and `mbx_thread` no longer claim to be read-only, because they mark mail read; they are declared non-destructive (T1113).
+
 ## 0.5.122
 
 0.5.121 was tagged but never published, because its macOS build failed (T1124). Its changes, listed below, ship in this version.
