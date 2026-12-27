@@ -626,6 +626,16 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
+/** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
+export const READ_PAGE = 200;
+/** `f` over `items` in order, with an event-loop turn after every READ_PAGE of them. */
+async function inPages<T>(items: T[], f: (item: T) => void): Promise<void> {
+  for (const [i, item] of items.entries()) {
+    if (i && i % READ_PAGE === 0) await new Promise<void>((r) => setImmediate(r));
+    f(item);
+  }
+}
+
 /** T966: delivered rows marked notified per transaction by a wake pass. T1060: each commit makes the next status answer count the
  *  mailbox again, so few large batches: one statement marks 1,000 rows in the time 500 took one by one. */
 export const MARK_BATCH = 1000;
@@ -643,7 +653,12 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
   // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
   // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
-  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as unknown as PendingRow[];
+  // T1123: the ids first, then the messages in pages. Read in one query, 5,000 waiting messages held the daemon's event loop 250 ms, and
+  // every call that arrived meanwhile. A row that was read, acked or archived since the ids were listed is no longer pending.
+  const waiting = node.store.db.prepare(`SELECT d.agent, d.msg_id FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as { agent: string; msg_id: string }[];
+  const read = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.msg_id=? AND d.agent=? AND d.state='delivered' AND ${LIVE_DELIVERY_SQL}`);
+  const pending: PendingRow[] = [];
+  await inPages(waiting, (w) => { const r = read.get(w.msg_id, w.agent) as unknown as PendingRow | undefined; if (r) pending.push(r); });
   const byAgent = new Map<string, PendingRow[]>(), leaders = new Map<string, string | null>();
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));
@@ -668,10 +683,11 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     // Only the current leased channel may suppress daemon delivery.
     if (held.some(g => g.session.channel)) continue;
     if (liveWatcher(node, agent, now)) continue; // its own watcher reports the mail and marks it notified
-    const wanted = rows.filter((r) => node.wantsWake(agent, r));
+    const wanted: PendingRow[] = [];
+    await inPages(rows, (r) => { if (node.wantsWake(agent, r)) wanted.push(r); });
     // T966: one transaction per MARK_BATCH rows, not one commit per row (10k delivered rows held the event loop 1.4 s).
     // T1060: the event loop and other writers get a turn between batches, so a backlog no longer stalls the sends that arrive
-    // meanwhile. setDelivery only advances a state, so a message read or acked in between keeps it.
+    // meanwhile. markNotified only advances a state, so a message read or acked in between keeps it.
     const markAll = async () => {
       for (let i = 0; i < rows.length; i += MARK_BATCH) {
         if (i) await new Promise<void>((r) => setTimeout(r, MARK_PAUSE_MS));

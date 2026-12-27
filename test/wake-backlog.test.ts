@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
-import { dispatchWakes, MARK_BATCH } from "../src/wake.ts";
+import { dispatchWakes, MARK_BATCH, READ_PAGE } from "../src/wake.ts";
 
 test("T966: a backlog larger than one batch is all marked notified, one transaction per batch", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-wake-backlog-")); t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -65,4 +65,34 @@ test("T1060: marking a batch in one statement does what setDelivery does to each
   assert.deepEqual(rows("st-set").map((r) => r.state), ["notified", "notified", "notified", "notified", "read", "read", "acked", "delivered"]);
   assert.equal(receipts("st-one").length, 3, "one receipt per advanced row");
   assert.deepEqual(receipts("st-set"), receipts("st-one"));
+});
+
+test("T1123: the event loop gets a turn after every page of waiting mail, and mail read meanwhile is left alone", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-wake-pages-")); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const node = new MbxNode(home, { host: "bench" }); t.after(() => node.close());
+  for (const a of ["pg-sender", "pg-sink"]) node.registerAgent(a);
+  const n = READ_PAGE * 3 + 7, ids: string[] = [];
+  for (let i = 0; i < n; i++) ids.push(node.send({ from: "pg-sender", to: ["pg-sink"], subject: `m${i}`, body: "b", kind: "message", needs_reply: false, refs: [] }).envelope.id);
+  const last = ids.at(-1)!;
+  let rows = 0, worst = 0, checked = 0, done = false, acked = false;
+  const count = (k: number) => { rows += k; worst = Math.max(worst, rows); };
+  const wants = node.wantsWake.bind(node);
+  node.wantsWake = (agent, m) => { checked++; count(1); return wants(agent, m); };
+  // Full messages (rows with an envelope) read by any statement, counted between two turns of the event loop.
+  const prepare = node.store.db.prepare.bind(node.store.db);
+  node.store.db.prepare = ((sql: string) => {
+    const s = prepare(sql);
+    return new Proxy(s, { get: (o, p) => { const v = Reflect.get(o, p, o) as unknown;
+      if (typeof v !== "function") return v;
+      return (...a: unknown[]) => { const r = (v as (...x: unknown[]) => unknown).apply(o, a);
+        count((Array.isArray(r) ? r : [r]).filter((x) => x && typeof x === "object" && "envelope" in x).length); return r; }; } });
+  }) as typeof node.store.db.prepare;
+  const turn = () => { rows = 0; if (!acked) { acked = true; node.setDelivery(last, "pg-sink", "acked"); } if (!done) setImmediate(turn); };
+  setImmediate(turn);
+  await dispatchWakes(node); done = true;
+  assert.ok(acked, "the event loop ran during the pass");
+  assert.ok(worst <= READ_PAGE * 2, `${worst} messages were handled without a turn`);
+  assert.equal(checked, n - 1, "the message acked during the pass was not considered for a wake");
+  const state = prepare("SELECT state, count(*) n FROM deliveries WHERE agent='pg-sink' GROUP BY state ORDER BY state").all().map((r) => ({ ...r }));
+  assert.deepEqual(state, [{ state: "acked", n: 1 }, { state: "notified", n: n - 1 }]);
 });
