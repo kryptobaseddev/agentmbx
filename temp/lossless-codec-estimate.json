@@ -1,0 +1,22 @@
+{
+  "schema": "agentmbx.lossless-codec-estimate/v1",
+  "source": {
+    "sha256": "fb40cf004cb033eb12c8b3b462a6a7d828d34b8221c62f64d255f42db62ec658",
+    "messages": 32776
+  },
+  "rawReplayTokens": 12426889,
+  "codecs": {
+    "gzipBase64": {
+      "tokens": 13088229,
+      "reductionPct": -5.322,
+      "decodeVerified": true
+    },
+    "brotliBase64": {
+      "tokens": 11078116,
+      "reductionPct": 10.854,
+      "decodeVerified": true
+    }
+  },
+  "pageCount": 656,
+  "note": "Every compressed page decodes byte-for-byte to the identical raw replay page. No message text, IDs, subjects, bodies, sender addresses, or thread IDs are included in this report."
+}
