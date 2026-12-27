@@ -1,5 +1,5 @@
 // Canonical JSON, Ed25519 keys and signatures, fingerprints, pairing codes and ULIDs. node:crypto only.
-import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, scryptSync, sign, timingSafeEqual, verify } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, scryptSync, sign, timingSafeEqual, verify, type KeyObject } from "node:crypto";
 
 /** RFC 8785-style canonical JSON: sorted keys, no whitespace, `undefined` fields dropped. */
 export function canonical(value: unknown): string {
@@ -25,8 +25,18 @@ export function generateKeyPair(): KeyPair {
   return { publicKey: pub.toString("base64"), privateKey: priv.toString("base64") };
 }
 
-const pubObj = (b64: string) => createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "spki" });
-const privObj = (b64: string) => createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "pkcs8" });
+/** T1060: a key parsed once (20-50 us each) serves later signatures. Bounded: peers name public keys, so a full map starts over. */
+const KEY_OBJECTS_MAX = 64;
+const parsedOnce = (parse: (b64: string) => KeyObject) => {
+  const seen = new Map<string, KeyObject>();
+  return (b64: string): KeyObject => {
+    let k = seen.get(b64);
+    if (!k) { k = parse(b64); if (seen.size >= KEY_OBJECTS_MAX) seen.clear(); seen.set(b64, k); }
+    return k;
+  };
+};
+const pubObj = parsedOnce((b64) => createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "spki" }));
+const privObj = parsedOnce((b64) => createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.from(b64, "base64")]), format: "der", type: "pkcs8" }));
 
 const bytes = (data: string | Uint8Array) => (typeof data === "string" ? Buffer.from(data) : data);
 

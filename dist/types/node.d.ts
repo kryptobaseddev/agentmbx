@@ -494,7 +494,7 @@ export declare class MbxNode {
         context_id: string | null;
     };
     /** Shared observation for send/read/whoami. Caution may expire; payload roots and v1 restrictions do not disappear. */
-    provenanceStatus(input: unknown, scope?: Pick<SendProvenanceScope, "cli" | "session_id">, now?: number): {
+    provenanceStatus(input: unknown, scope?: Pick<SendProvenanceScope, "cli" | "session_id">, now?: number, signedHere?: boolean): {
         activation: string;
         context_id?: string | null | undefined;
         payload: {

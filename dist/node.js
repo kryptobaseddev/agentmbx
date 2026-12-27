@@ -1172,7 +1172,7 @@ export class MbxNode {
         if (auth && !auth.ok)
             r.warnings.push(`owner authority not attached: ${auth.reason}`);
         return { envelope: e, local: [...r.local], remote: [...r.remote], warnings: r.warnings, targets: r.targets,
-            ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope), context_id: provenance.context_id } } : {}) };
+            ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope, undefined, true), context_id: provenance.context_id } } : {}) };
     }
     /** Accept an envelope that arrived over the LAN from paired host `via`. */
     receive(x, via) {
@@ -1635,8 +1635,8 @@ export class MbxNode {
         return { ...built, context_id: context?.id ?? null };
     }
     /** Shared observation for send/read/whoami. Caution may expire; payload roots and v1 restrictions do not disappear. */
-    provenanceStatus(input, scope, now = Date.now()) {
-        let p = readContentProvenance(input, this.provenanceSources(input), now), contextId = null;
+    provenanceStatus(input, scope, now = Date.now(), signedHere = false) {
+        let p = readContentProvenance(input, this.provenanceSources(input), now, signedHere), contextId = null;
         if (input === undefined && scope) {
             const prefix = this.inputContextPrefix(scope.cli, scope.session_id), id = this.store.get(prefix + "active");
             let context = null, unknown = this.store.get(prefix + "overflow") !== undefined || this.store.get(prefix + "incomplete") !== undefined;

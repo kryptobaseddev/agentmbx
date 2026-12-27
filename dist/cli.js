@@ -12,7 +12,7 @@ import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { relayTick } from "./relay-pace.js";
-import { tolerateBusy } from "./daemon-guard.js";
+import { tolerateBusy, inTurns } from "./daemon-guard.js";
 import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
@@ -1778,38 +1778,12 @@ If the codes differ, do not approve: someone is in the middle.`);
             const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
             setInterval(beacon, 10_000).unref();
             setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
-            // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
-            setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); try {
-                node.pruneDeadSessions();
-            }
-            catch { /* db busy: next minute */ } try {
-                node.sweepStaleRows();
-            }
-            catch { /* db busy: next minute */ } try {
-                node.expirePendingPeers();
-            }
-            catch { /* db busy: next minute */ } try {
-                surfaceStrandedToLead(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                closeIdlePersonas(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body }));
-            }
-            catch { /* db busy: next minute */ } try {
-                sweepUnanswered(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) });
-            }
-            catch { /* db busy: next minute */ } try {
-                runLeadSuccession(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                runReceiptPush(node);
-            }
-            catch { /* db busy: next minute */ } }, 60_000);
+            // T1060: one sweep per event-loop turn; run back to back they held every arriving send for up to half a second.
+            // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
+            setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
+                () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
+                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
+            setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); }, 60_000);
             void refreshDir(node);
             void pullPol(node);
             void refreshEnc(node);

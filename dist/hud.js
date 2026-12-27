@@ -20,6 +20,7 @@ import { updateAvailable } from "./update.js";
 import { version } from "./version.js";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { taskHintFields } from "./envelope.js";
+import { PRUNED_KEY } from "./retention.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 export const HUD_SCHEMA = "mbx.status/v1";
 export const HUD_ALIVE_MAX_MS = 10_000;
@@ -54,6 +55,10 @@ const CLI_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export const THREADS_BY_TASK_MAX = 10;
 const mailCounts = new WeakMap();
+/** T1060: per mailbox, the facts of its live unacked messages. A stored message never changes, so these outlive the counts above, which
+ *  any commit on the host invalidates: a recount then reads delivery states, not every unread body and envelope again. Only a prune
+ *  frees an id for other content, so `pruned` (PRUNED_KEY) is what they were read under. */
+const mailFacts = new WeakMap();
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
 // total_changes observes this connection, data_version observes commits by other connections.
 // Never read or populate the memo inside a transaction, which may roll back. Only counts
@@ -80,8 +85,11 @@ function deliveryCounts(node, name) {
         }
     }
     // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
-    const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d JOIN messages m ON m.id = d.msg_id
+    const rows = db.prepare(`SELECT d.msg_id AS id, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived,
+        (SELECT v FROM kv WHERE k = '${PRUNED_KEY}') AS pruned FROM deliveries d
         WHERE d.agent = ? AND d.state <> 'acked'`).all(name);
+    const pruned = rows[0]?.pruned ?? null, kept = agents && mailFacts.get(node)?.get(name);
+    const known = kept?.pruned === pruned ? kept.facts : undefined, facts = new Map(); // rebuilt each time: acked and pruned mail drops out
     let hasAuthority = false;
     let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
     const byTask = new Map();
@@ -96,23 +104,40 @@ function deliveryCounts(node, name) {
             read += 1;
         else
             fresh += 1;
-        const e = JSON.parse(row.envelope);
-        if (e.needs_reply)
+        let f = known?.get(row.id);
+        if (f === undefined) {
+            const m = db.prepare("SELECT thread, ts, envelope FROM messages WHERE id = ?").get(row.id);
+            const e = JSON.parse(m.envelope);
+            const tasks = taskHintFields(e.meta?.task_refs).task_refs ?? [], authority = e.authority != null;
+            f = e.needs_reply || authority || tasks.length ? { needs_reply: !!e.needs_reply, authority, tasks, thread: m.thread, ts: m.ts } : null;
+        }
+        facts.set(row.id, f);
+        if (!f)
+            continue;
+        if (f.needs_reply)
             needs_reply += 1;
-        const m = row;
-        for (const task of taskHintFields(e.meta?.task_refs).task_refs ?? []) {
+        for (const task of f.tasks) {
             const t = byTask.get(task) ?? { unread: 0, threads: new Set(), last: "" };
             t.unread += 1;
-            t.threads.add(m.thread);
-            if (m.ts > t.last)
-                t.last = m.ts;
+            t.threads.add(f.thread);
+            if (f.ts > t.last)
+                t.last = f.ts;
             byTask.set(task, t);
         }
-        if (e.authority != null) {
+        if (f.authority) {
             hasAuthority = true;
-            if (node.authorityFor(row)?.ok)
+            if (node.authorityFor(db.prepare("SELECT * FROM messages WHERE id = ?").get(row.id))?.ok)
                 from_owner += 1;
         }
+    }
+    if (agents) {
+        let byName = mailFacts.get(node);
+        if (!byName)
+            mailFacts.set(node, byName = new Map());
+        if (facts.size)
+            byName.set(name, { pruned, facts });
+        else
+            byName.delete(name);
     }
     const counts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
     const tasks = [...byTask].map(([task, t]) => ({ task, unread: t.unread, threads: t.threads.size, last_activity: t.last }))

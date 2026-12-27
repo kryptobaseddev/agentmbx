@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import type { Envelope } from "./envelope.ts";
 import { privatePath } from "./private-files.ts";
 import { stage } from "./rpc-stages.ts";
@@ -53,6 +54,9 @@ CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr, id);
 -- T961: the inbox pages by (ts, id) over a mailbox's deliveries; this covers that sort and the --from and --since filters, so the
 -- page is chosen without reading each message's row. Additive: an older reader ignores it (no version change).
 CREATE INDEX IF NOT EXISTS messages_page ON messages(id, ts, from_addr);
+-- T1060: the daemon looks for relay-move notices (decision messages) every 2 s; without this it read every message each time, on
+-- the thread that receives sends. Additive: an older reader ignores it (no version change).
+CREATE INDEX IF NOT EXISTS messages_decision ON messages(ts) WHERE kind='decision';
 CREATE TRIGGER IF NOT EXISTS messages_writer_version BEFORE INSERT ON messages BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, body, content='messages', content_rowid='rowid');
@@ -341,6 +345,40 @@ export function afterCommit(db: DatabaseSync, fn: () => void): void {
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export const STATEMENT_CACHE_MAX = 256;
 
+/** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), and the
+ *  WAL size at which a commit checkpoints anyway if none ran. */
+export const DEFERRED_CHECKPOINT = { writes: 25, backstopPages: 4000 };
+
+/** The checkpoint thread: its own connection, one PASSIVE checkpoint per message. Plain source, so no build ships another file. A
+ *  failed one is dropped: a later message, or the backstop, does it. */
+const CHECKPOINTER = `const { parentPort, workerData } = require("node:worker_threads"), { DatabaseSync } = require("node:sqlite");
+let db;
+parentPort.on("message", () => { try { db ??= new DatabaseSync(workerData); db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get(); } catch {} });`;
+
+/**
+ * T1060: move this connection's WAL checkpoint off its thread. SQLite checkpoints inside whichever commit passes 1000 WAL pages, so
+ * about one send in 30 also copied and synced the backlog while its caller waited; run later on the same thread, it held the next
+ * send instead. Call the returned function once a write has been answered: every DEFERRED_CHECKPOINT.writes of them, a PASSIVE
+ * checkpoint (it waits for no reader or writer, and holds up neither) runs on a thread of its own, started on first use. Each
+ * commit still syncs the WAL exactly as before (synchronous is untouched), so durability does not depend on it.
+ */
+export function deferCheckpoints(store: Store): () => void {
+  store.db.exec(`PRAGMA wal_autocheckpoint=${DEFERRED_CHECKPOINT.backstopPages}`);
+  let writes = 0, thread: Worker | null = null;
+  return () => {
+    if (++writes < DEFERRED_CHECKPOINT.writes) return;
+    writes = 0;
+    try {
+      if (!thread) {
+        const w = thread = new Worker(CHECKPOINTER, { eval: true, workerData: store.db.location() });
+        w.unref();
+        w.on("error", () => { /* its exit follows */ }).on("exit", () => { if (thread === w) thread = null; });
+      }
+      thread.postMessage(null);
+    } catch { /* no thread now: a later write, or the backstop, does it */ }
+  };
+}
+
 export class Store {
   db: DatabaseSync;
   #rawDb: DatabaseSync;
@@ -567,7 +605,10 @@ export class Store {
   private noteSlowTransaction(waitedMs: number, heldMs: number) {
     const threshold = slowTxMs();
     if (!threshold || heldMs < threshold) return;
-    const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs) };
+    // T1060: the functions that ran the transaction (still on the stack here, nearest first), so a slow one names its code.
+    const at = [...(new Error().stack ?? "").matchAll(/^\s+at (?:async )?([\w.$#]+) \(.*?([\w.-]+):\d+:\d+\)$/gm)]
+      .filter((m) => !/^(store\.[jt]s|async_context_frame|async_hooks)$/.test(m[2]!)).slice(0, 4).map((m) => m[1]).join(" < ");
+    const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs), ...(at ? { at } : {}) };
     try { process.stderr.write(`[mbx] slow write transaction: held the store write lock ${detail.held_ms} ms (pid ${detail.pid}, ${detail.command})\n`); } catch { /* closed stderr */ }
     let fd: number | undefined;
     try {
@@ -658,6 +699,13 @@ export class Store {
       if (count) this.audit("mailbox.unarchived", { agent, batch, count });
       return count;
     });
+  }
+
+  /** T1060: `setDelivery(id, agent, "notified")` for many of one mailbox's messages in a single statement: it only advances a queued or
+   *  delivered copy, keeps its note, and fires the same receipt trigger. One row at a time, a batch held the write lock twice as long. */
+  markNotified(agent: string, msgIds: readonly string[]) {
+    this.db.prepare(`UPDATE deliveries SET state='notified', updated_at=? WHERE agent=? AND state IN ('queued','delivered')
+      AND msg_id IN (SELECT value FROM json_each(?))`).run(new Date().toISOString(), agent, JSON.stringify(msgIds));
   }
 
   setDelivery(msgId: string, agent: string, state: DeliveryState, note: string | null = null) {
