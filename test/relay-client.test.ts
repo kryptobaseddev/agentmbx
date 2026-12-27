@@ -76,6 +76,30 @@ test("an offline paired peer receives sealed mail purely over the relay", async 
   assert.equal(b.inbox("bob").length, 1, "duplicate ids never re-deliver");
 });
 
+test("T879: v1 leaves multi-host mail intact for LAN and delivers later mail for either host", async (t) => {
+  const { a, b, relay, core } = await pairedRelay(t);
+  const home = mkdtempSync(join(tmpdir(), "mbx-rc-c-"));
+  const c = new MbxNode(home, { host: "gamma" });
+  t.after(() => { c.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  pair(a, c, "127.0.0.1:1");
+  assert.equal(await relayEnrol(c, relay), true);
+  const to = ["bob@beta", "cam@gamma"];
+  const { envelope: { id } } = a.send({ from: "alice", to, subject: "both", body: "shared" });
+  const remaining = () => a.store.db.prepare("SELECT host FROM outbox WHERE msg_id=? ORDER BY host").all(id).map(r => r.host);
+  assert.deepEqual(await relayDrainOutbox(a, relay), { pushed: 0, failed: 2 });
+  assert.deepEqual(remaining(), ["beta", "gamma"]);
+  for (const peer of [b, c]) assert.equal(core.inspect(peer.key.publicKey).length, 0);
+  a.send({ from: "alice", to: ["cam@gamma"], subject: "later", body: "later" });
+  a.send({ from: "alice", to: ["bob@beta", "bev@beta"], subject: "same host", body: "beta" });
+  assert.deepEqual(await relayDrainOutbox(a, relay), { pushed: 2, failed: 2 });
+  assert.deepEqual(remaining(), ["beta", "gamma"]);
+  assert.deepEqual(JSON.parse(String(a.store.db.prepare("SELECT envelope FROM messages WHERE id=?").get(id)?.envelope)).to, to);
+  assert.equal(await relayPull(c, relay), 1);
+  assert.equal(c.inbox("cam")[0].body, "later");
+  assert.equal(await relayPull(b, relay), 1);
+  for (const name of ["bob", "bev"]) assert.equal(b.inbox(name)[0].body, "beta");
+});
+
 test("T879: a v1 200 must confirm storage, and losing a response retries the same ID", async (t) => {
   const { a, b, relay, send, queued } = await pairedRelay(t);
   send("retry");

@@ -77,12 +77,17 @@ export async function relayDrainOutbox(node, relay, f = fetch, dueAt) {
         .all(dueAt ?? null, RELAY_AFTER_ATTEMPTS, dueAt === undefined ? null : new Date(dueAt).toISOString());
     let pushed = 0, failed = 0;
     for (const row of due) {
+        const e = JSON.parse(row.envelope);
+        // V1 fans one ciphertext out to the entire signed audience. Only LAN and v2 can target a single host.
+        if (!e.to.length || e.to.some(to => to.split("@")[1] !== row.host)) {
+            failed++;
+            continue;
+        }
         const peerEnc = await relayPeerEnc(node, relay, row.host, f);
         if (!peerEnc) {
             failed++;
             continue;
         } // never push plaintext bodies to the relay (ADR-035)
-        const e = JSON.parse(row.envelope);
         const wire = sealEnvelope(e, peerEnc, node.host, node.key.publicKey, node.key.privateKey);
         const r = await call(node, "POST", url(relay, "/v1/relay/messages"), { envelopes: [wire] }, f);
         if (r.status === 200 && r.json.stored === 1 && r.json.error === undefined) {

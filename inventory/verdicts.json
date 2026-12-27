@@ -4366,7 +4366,7 @@
   "relay-http:/v1/relay/messages": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy v1 push and pull queue. T879: relayTick can reach this on a v2 info 404 without a pinned key. relayDrainOutbox checks the stored count and retries by ID. Migrate to /v2/relay/items for signed accepts, epochs and sender lists.",
+   "reason": "Legacy v1 push and pull queue. T879: relayTick can reach this on a v2 info 404 without a pinned key. relayDrainOutbox requires a single target host, checks the stored count and retries by ID. Multi-host mail stays queued for direct delivery. Migrate to /v2/relay/items for per-host targeting, signed accepts, epochs and sender lists.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts",
