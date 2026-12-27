@@ -20,7 +20,7 @@ import { procStart } from "./proc.ts";
 import { updateAvailable } from "./update.ts";
 import { version } from "./version.ts";
 import type { MbxNode } from "./node.ts";
-import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL, type MessageRow } from "./store.ts";
 import { taskHintFields } from "./envelope.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 
@@ -92,6 +92,11 @@ export interface TaskThreadCount { task: string; unread: number; threads: number
 export const THREADS_BY_TASK_MAX = 10;
 type Tally = { counts: MailCounts; tasks: TaskThreadCount[] };
 const mailCounts = new WeakMap<MbxNode, { local: number; external: number; agents: Map<string, Tally> }>();
+/** T1060: what one unacked message adds to its mailbox's tally; null when it only counts as unread (most mail). */
+type MailFacts = { needs_reply: boolean; authority: boolean; tasks: string[]; thread: string; ts: string } | null;
+/** T1060: per mailbox, the facts of its live unacked messages. A stored message never changes, so these outlive the counts above, which
+ *  any commit on the host invalidates: a recount then reads delivery states, not every unread body and envelope again. */
+const mailFacts = new WeakMap<MbxNode, Map<string, Map<string, MailFacts>>>();
 
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
 // total_changes observes this connection, data_version observes commits by other connections.
@@ -116,8 +121,9 @@ function deliveryCounts(node: MbxNode, name: string | null): Tally {
     }
   }
   // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
-  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d JOIN messages m ON m.id = d.msg_id
-        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number; archived: number } & Parameters<MbxNode["authorityFor"]>[0])[];
+  const rows = db.prepare(`SELECT d.msg_id AS id, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d
+        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as { id: string; delivery_state: string; live: number; archived: number }[];
+  const known = agents && mailFacts.get(node)?.get(name), facts = new Map<string, MailFacts>(); // rebuilt each time: acked and pruned mail drops out
   let hasAuthority = false;
   let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
   const byTask = new Map<string, { unread: number; threads: Set<string>; last: string }>();
@@ -125,18 +131,30 @@ function deliveryCounts(node: MbxNode, name: string | null): Tally {
     if (!row.live) { if (!row.archived && row.delivery_state !== "read") forwarded += 1; continue; } // T927: archived counts nowhere
     unread += 1;
     if (row.delivery_state === "read") read += 1; else fresh += 1;
-    const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown; meta?: { task_refs?: unknown } };
-    if (e.needs_reply) needs_reply += 1;
-    const m = row as unknown as { thread: string; ts: string };
-    for (const task of taskHintFields(e.meta?.task_refs).task_refs ?? []) {
+    let f = known?.get(row.id);
+    if (f === undefined) {
+      const m = db.prepare("SELECT thread, ts, envelope FROM messages WHERE id = ?").get(row.id) as { thread: string; ts: string; envelope: string };
+      const e = JSON.parse(m.envelope) as { needs_reply?: boolean; authority?: unknown; meta?: { task_refs?: unknown } };
+      const tasks = taskHintFields(e.meta?.task_refs).task_refs ?? [], authority = e.authority != null;
+      f = e.needs_reply || authority || tasks.length ? { needs_reply: !!e.needs_reply, authority, tasks, thread: m.thread, ts: m.ts } : null;
+    }
+    facts.set(row.id, f);
+    if (!f) continue;
+    if (f.needs_reply) needs_reply += 1;
+    for (const task of f.tasks) {
       const t = byTask.get(task) ?? { unread: 0, threads: new Set<string>(), last: "" };
-      t.unread += 1; t.threads.add(m.thread); if (m.ts > t.last) t.last = m.ts;
+      t.unread += 1; t.threads.add(f.thread); if (f.ts > t.last) t.last = f.ts;
       byTask.set(task, t);
     }
-    if (e.authority != null) {
+    if (f.authority) {
       hasAuthority = true;
-      if (node.authorityFor(row)?.ok) from_owner += 1;
+      if (node.authorityFor(db.prepare("SELECT * FROM messages WHERE id = ?").get(row.id) as unknown as MessageRow)?.ok) from_owner += 1;
     }
+  }
+  if (agents) {
+    let byName = mailFacts.get(node);
+    if (!byName) mailFacts.set(node, byName = new Map());
+    if (facts.size) byName.set(name, facts); else byName.delete(name);
   }
   const counts: MailCounts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
   const tasks = [...byTask].map(([task, t]) => ({ task, unread: t.unread, threads: t.threads.size, last_activity: t.last }))

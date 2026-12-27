@@ -12,7 +12,7 @@ import { makeGrant } from "../src/envelope.ts";
 import { acceptSigned, makePolicy } from "../src/policy.ts";
 import { Store } from "../src/store.ts";
 import { MbxNode } from "../src/node.ts";
-import { hudLine, hudSessionLinePath, hudSessionPath, hudSessionV2Path, hudStatus, newCount, writeHud, type HudStatus } from "../src/hud.ts";
+import { hudLine, hudSessionLinePath, hudSessionPath, hudSessionV2Path, hudStatus, newCount, unreadByTask, writeHud, type HudStatus } from "../src/hud.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { opencodeSidebarSchemaSource, opencodeSidebarSource } from "../src/opencode-sidebar.ts";
 import { version } from "../src/version.ts";
@@ -103,7 +103,7 @@ test("HUD reuses unchanged counts but sees local and other-connection commits an
   const prepare = n.store.db.prepare.bind(n.store.db);
   let scans = 0;
   t.mock.method(n.store.db, "prepare", (sql: string) => {
-    if (sql.includes("FROM deliveries d JOIN messages m")) scans++;
+    if (sql.includes("AS delivery_state")) scans++;
     return prepare(sql);
   });
   const snapshot = (agent = "drum") => hudStatus(n, { agent, state: "bound", resolvedBy: "session_id" });
@@ -129,6 +129,38 @@ test("HUD reuses unchanged counts but sees local and other-connection commits an
   assert.equal(snapshot().needs_reply, 0);
   n.send({ from: "boss", to: ["drum"], subject: "second", body: "new", kind: "request" });
   assert.equal(snapshot().new, 1);
+});
+
+// T1060: any commit on the host invalidates the counts, so a recount must not read every unread message again.
+test("T1060: a recount after a commit reads only the messages it has not seen, and equals a fresh reader's count", t => {
+  const h = home(), n = new MbxNode(h, { host: "alpha" }), writer = new MbxNode(h, { host: "alpha" });
+  t.after(() => { writer.close(); n.close(); rmSync(h, { recursive: true, force: true }); });
+  const prepare = n.store.db.prepare.bind(n.store.db);
+  let messageReads = 0;
+  t.mock.method(n.store.db, "prepare", (sql: string) => {
+    if (/FROM messages WHERE id/.test(sql)) messageReads++;
+    return prepare(sql);
+  });
+  const view = (x: MbxNode) => ({ status: hudStatus(x, { agent: "drum", state: "bound", resolvedBy: "session_id" }), tasks: unreadByTask(x, "drum") });
+  const check = (reads: number, what: string) => {
+    messageReads = 0;
+    const got = view(n);
+    assert.equal(messageReads, reads, what);
+    const fresh = new MbxNode(h, { host: "alpha" });
+    try { assert.deepEqual(got, view(fresh), `${what}: same as a reader with nothing cached`); } finally { fresh.close(); }
+    return got;
+  };
+  const send = (i: number, more: { kind?: "request"; needs_reply?: boolean } = {}) =>
+    writer.send({ from: "boss", to: ["drum"], subject: `m${i}`, body: i % 5 ? "plain" : "about T7", kind: "request", ...more }).envelope.id;
+  const ids = Array.from({ length: 20 }, (_, i) => send(i, { needs_reply: i % 4 === 0 }));
+  const first = check(20, "the first count reads each message");
+  assert.equal(first.status.needs_reply, 5); assert.equal(first.tasks[0]?.task, "T7"); assert.equal(first.tasks[0]?.unread, 4);
+  writer.store.set("unrelated", "1");
+  check(0, "an unrelated commit");
+  writer.markRead([{ id: ids[1]! }], "drum"); writer.ack(ids[0]!, "drum");
+  assert.deepEqual((({ unread, read, needs_reply }) => ({ unread, read, needs_reply }))(check(0, "a read and an ack").status), { unread: 19, read: 1, needs_reply: 4 });
+  send(20, { needs_reply: true });
+  assert.equal(check(1, "one new message").status.needs_reply, 5);
 });
 
 test("HUD rechecks policy and owner expiry even when no database record changes", t => {
