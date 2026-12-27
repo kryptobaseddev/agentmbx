@@ -1465,11 +1465,11 @@ If the codes differ, do not approve: someone is in the middle.`);
       const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
       setInterval(beacon, 10_000).unref(); setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
       // T1060: one sweep per event-loop turn; run back to back they held every arriving send for up to half a second.
-      const sweeps = inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
+      // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
+      setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
         () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
-        () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]);
-      // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
-      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); void sweeps(); }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
+        () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
+      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
       // a policy about to lapse: one desktop reminder, 48 h ahead, with the renew command (only where the owner key is)
       const remind = () => { try { if (!node.ownerPub) return; for (const p of dueReminders(node.store.db)) void notifyDesktop({ subtitle: "Policy expires soon",
         body: `${policySummary(p)} expires ${p.exp.slice(0, 16).replace("T", " ")}Z. Renew: agentmbx policy renew ${p.id.slice(-6)}` }); } catch { /* db busy */ } };

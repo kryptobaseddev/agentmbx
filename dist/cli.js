@@ -1779,11 +1779,11 @@ If the codes differ, do not approve: someone is in the middle.`);
             setInterval(beacon, 10_000).unref();
             setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
             // T1060: one sweep per event-loop turn; run back to back they held every arriving send for up to half a second.
-            const sweeps = inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
+            // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
+            setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
                 () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
-                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]);
-            // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
-            setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); void sweeps(); }, 60_000);
+                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
+            setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); }, 60_000);
             void refreshDir(node);
             void pullPol(node);
             void refreshEnc(node);
