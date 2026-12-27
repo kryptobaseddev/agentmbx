@@ -42,34 +42,71 @@ export interface ConnectorObservation {
 }
 
 type Inspect = (pids: number[]) => Map<number, ProcessEvidence>;
-type ConnectorRow = { v?: unknown; pid?: unknown; start?: unknown; version?: unknown; cli?: unknown };
+type ConnectorRow = { v?: unknown; pid?: unknown; start?: unknown; version?: unknown; cli?: unknown; coUses?: unknown; at?: unknown };
 
 /** Every connector whose self-report names a process that is alive with that same birth. A report from a dead or reused pid
  *  is not a running build, and neither is a malformed one. */
 export function liveConnectors(node: MbxNode, opts: { installed?: string; inspect?: Inspect } = {}): ConnectorObservation[] {
+  return connectorCensus(node, opts).live;
+}
+
+const overlapUnknown: Check = { id: "connector-overlap-unknown", level: "info", label: "connector overlap unknown: process or connector evidence incomplete" };
+
+function connectorCensus(node: MbxNode, opts: { installed?: string; inspect?: Inspect }) {
   const installed = opts.installed ?? version();
-  const rows = node.store.db.prepare("SELECT k, v FROM kv WHERE k GLOB 'connector:*' ORDER BY k LIMIT 500").all() as { k: string; v: string }[];
-  const parsed: { pid: number; start: string; version: unknown; cli: unknown }[] = [];
+  const rows = node.store.db.prepare("SELECT k, v FROM kv WHERE k GLOB 'connector:*' ORDER BY k LIMIT 501").all() as { k: string; v: string }[];
+  const parsed: (ConnectorRow & { pid: number; start: string })[] = [];
   for (const { k, v } of rows) {
     let r: ConnectorRow;
     try { r = JSON.parse(v) as ConnectorRow; } catch { continue; }
     if (!r || r.v !== 1 || typeof r.pid !== "number" || !Number.isSafeInteger(r.pid) || r.pid <= 1 || k !== connectorKey(r.pid) || typeof r.start !== "string") continue;
-    parsed.push({ pid: r.pid, start: r.start, version: r.version, cli: r.cli });
+    parsed.push({ ...r, pid: r.pid, start: r.start });
   }
-  if (!parsed.length) return [];
+  const live: ConnectorObservation[] = [], checks: Check[] = [];
+  if (!parsed.length) return { live, checks };
   const evidence = (opts.inspect ?? inspectLeaseProcesses)(parsed.map(p => p.pid));
-  const lease = node.store.db.prepare("SELECT name, cli, session_id FROM identity_leases WHERE holder_pid=? AND holder_start=? AND released_at IS NULL LIMIT 1");
-  const out: ConnectorObservation[] = [];
+  const active = [], sharedBy = new Map<string, Set<number>>();
+  const now = Date.now();
+  let incomplete = rows.length > 500;
   for (const p of parsed) {
     const e = evidence.get(p.pid);
+    if (!e || e.alive === null || (e.alive && !e.start)) incomplete = true;
     if (e?.alive !== true || !e.start || !recordedStartMatches(p.start, e.start)) continue;
-    const held = lease.get(p.pid, p.start) as { name: string; cli: string; session_id: string } | undefined;
+    active.push(p);
+    if (!Array.isArray(p.coUses) || !p.coUses.length) continue;
+    const age = now - Date.parse(typeof p.at === "string" ? p.at : "");
+    if (!Number.isFinite(age) || age < -60_000 || age > 5 * 60_000) { incomplete = true; continue; }
+    for (const h of p.coUses) {
+      if (!Number.isSafeInteger(h?.pid) || h.pid === p.pid || typeof h.session !== "string") continue;
+      const key = JSON.stringify([h.pid, h.start, h.claimed, p.cli, h.session]);
+      const siblings = sharedBy.get(key) ?? new Set<number>();
+      sharedBy.set(key, siblings.add(p.pid));
+    }
+  }
+  const byPid = Map.groupBy(node.store.db.prepare(`SELECT name, cli, session_id, holder_pid, holder_start, claimed_at,
+    heartbeat_at + idle_ttl AS expires FROM identity_leases WHERE released_at IS NULL`).all() as {
+      name: string; cli: string; session_id: string; holder_pid: number; holder_start: string; claimed_at: number; expires: number;
+    }[], l => l.holder_pid);
+  for (const p of active) {
+    const leases = (byPid.get(p.pid) ?? []).filter(l => l.holder_start === p.start);
+    const held = leases[0];
     const ver = typeof p.version === "string" && VERSION_RE.test(p.version) ? p.version : null;
     const c = compareVersions(ver, installed);
-    out.push({ pid: p.pid, cli: held?.cli ?? (typeof p.cli === "string" && /^[a-z0-9-]{1,32}$/.test(p.cli) ? p.cli : null), version: ver, installed,
+    live.push({ pid: p.pid, cli: held?.cli ?? (typeof p.cli === "string" && /^[a-z0-9-]{1,32}$/.test(p.cli) ? p.cli : null), version: ver, installed,
       relation: c === null ? "unknown" : c < 0 ? "behind" : c > 0 ? "ahead" : "equal", agent: held?.name ?? null, session_id: held?.session_id ?? null });
+    // A shared provider process is insufficient. Match the exact live lease, including its generation.
+    if (sharedBy.size) for (const l of leases) {
+      if (l.expires <= now) continue;
+      const others = sharedBy.get(JSON.stringify([p.pid, p.start, l.claimed_at, l.cli, l.session_id]));
+      if (!others) continue;
+      checks.push({ id: "connector-overlap", level: "info", subject: l.session_id,
+        label: `${l.cli} conversation ${l.session_id}: AgentMBX holder pid ${p.pid}, sharing pid(s) ${[...others].join(", ")}`,
+        fix: "Match each server name to its connector_pid with mbx_whoami." + aliasHint(l.cli)
+          + " Compare registrations before the next launch. Keep distinct endpoints and credentials. Leave live connectors running." });
+    }
   }
-  return out;
+  if (incomplete) checks.push(overlapUnknown);
+  return { live, checks };
 }
 
 export interface OpencodePluginState {
@@ -131,20 +168,24 @@ export function opencodePluginStep(plugin: OpencodePluginState, serveStart: stri
 const DOCTOR_LIMIT = 20;
 
 /** MCP aliases belong to the client. Verify the holder instead of guessing which alias owns the lease. */
+function aliasHint(cli: string | null): string {
+  return cli === "claude" || cli === "codex"
+    ? " In Orca check mcp__agentmbx__mbx_whoami and mcp__mbx__mbx_whoami if present." : "";
+}
+
 export function holderUpgradeGuidance(pid: number, cli: string | null): string {
-  const aliases = cli === "claude" ? " In Orca try mcp__agentmbx__mbx_whoami or the plugin's mcp__mbx__mbx_whoami." : "";
-  return `Call mbx_whoami twice on holder pid ${pid} to upgrade and verify.${aliases} If co_use appears, try the other alias. The holder upgrades in place, with no restart.`;
+  return `Call mbx_whoami twice on holder pid ${pid} to upgrade and verify.${aliasHint(cli)} If co_use appears, try the other alias. The holder upgrades in place, with no restart.`;
 }
 
 /** Doctor rows: one warn per live connector behind the installed build, naming its session and both versions. */
 export function connectorSkewChecks(node: MbxNode, opts: { installed?: string; inspect?: Inspect; ctx?: SetupCtx; plugin?: OpencodePluginState } = {}): Check[] {
-  let live: ConnectorObservation[] = [];
-  try { live = liveConnectors(node, opts); } catch (error) { return [{ id: "connector-skew", level: "info", label: `connectors: version skew not assessed (${(error as Error).message.slice(0, 120)})` }]; }
+  let census;
+  try { census = connectorCensus(node, opts); } catch { return [overlapUnknown, { id: "connector-skew", level: "info", label: "connectors: version skew not assessed" }]; }
+  const { live, checks } = census;
   const installed = opts.installed ?? version();
   const behind = live.filter(c => c.relation === "behind" && c.session_id), unknown = live.filter(c => c.relation === "unknown");
   // An unbound connector names no session; many old idle ones would bury the sessions, so they share one row.
   const unbound = live.filter(c => c.relation === "behind" && !c.session_id);
-  const checks: Check[] = [];
   let plugin: OpencodePluginState | null = null;
   const pluginOf = () => (plugin ??= opts.plugin ?? opencodePluginState(opts.ctx));
   const serveStart = node.store.db.prepare("SELECT pid_start FROM sessions WHERE cli='opencode' AND session_id=? AND pid IS NOT NULL ORDER BY updated_at DESC LIMIT 1");

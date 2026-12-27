@@ -1155,9 +1155,11 @@ async function configureMcp(server, node, startupClosed, p) {
         if (record.root > (state.parent.external?.root ?? -Infinity))
             state.parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
     };
+    let connectorChanged = false;
     const adoptCoUse = (state, co) => {
         const holder = node.store.db.prepare("SELECT holder_pid,holder_start,claimed_at FROM identity_leases WHERE name=? AND token=?").get(co.agent, co.token);
         Object.assign(state, { coUseHolder: holder, agent: co.agent, leaseToken: co.token, coUse: true, released: false, pending: undefined, pendingReason: undefined, lostTo: undefined });
+        connectorChanged = true;
         touch(state, true);
         restoreSessionTaint(state);
     };
@@ -1287,8 +1289,10 @@ async function configureMcp(server, node, startupClosed, p) {
         // holder's. It never adopts an id the co-used lease does not name, and it writes nothing.
         if (state.coUse) {
             if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=? AND released_at IS NULL AND cli=? AND session_id=?")
-                .get(state.agent, state.leaseToken, env.cli, id))
+                .get(state.agent, state.leaseToken, env.cli, id)) {
                 state.sessionId = env.sessionId = id;
+                connectorChanged = true;
+            }
             return;
         }
         try {
@@ -1812,9 +1816,16 @@ async function configureMcp(server, node, startupClosed, p) {
     /** What this running connector actually serves (T183): version, loaded build and tool catalog, keyed by its own
      *  process birth so diagnostics can tell it apart from the installed CLI and from a reused PID. */
     const publishConnector = () => {
+        // T1078: report only the existing co-use decision. Never copy a lease token or the client's environment.
+        connectorChanged = false;
+        const coUses = [base, ...states.values()].flatMap(s => {
+            const h = s.coUseHolder;
+            return h && s.coUse && bound(s) && !isSubagent(s)
+                ? [{ pid: h.holder_pid, start: h.holder_start, claimed: h.claimed_at, session: s.sessionId }] : [];
+        });
         try {
             node.store.set(connectorKey(p.pid), JSON.stringify({ v: 1, pid: p.pid, start: holderStart(), version: version(), build: boot,
-                tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString() }));
+                tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString(), ...(coUses.length ? { coUses } : {}) }));
         }
         catch { /* best effort: diagnostics then reports no observation */ }
     };
@@ -1861,7 +1872,9 @@ async function configureMcp(server, node, startupClosed, p) {
                 .then((x) => x.r && typeof x.r === "object" && receiptResult in x.r
                 ? prefetchProcEvidence(holderPids, evidenceSettled).then((since) => ({ r: onEventLoop(since, () => withProcSnapshot(x.r[receiptResult])) }))
                 : x);
-            calls = turn.then(() => { }, () => { });
+            const refresh = () => { if (connectorChanged && !closed)
+                publishConnector(); };
+            calls = turn.then(refresh, refresh);
             // A build handover this call started runs once its whole turn (receipts included) has settled, so its result is written first.
             const handover = () => { const h = pendingHandover; pendingHandover = null; if (h)
                 setImmediate(h); };
@@ -2065,6 +2078,7 @@ async function configureMcp(server, node, startupClosed, p) {
             // binding belong to the session's live server and are left untouched.
             const agent = state.agent;
             Object.assign(state, { leaseToken: undefined, coUse: undefined, released: true, parent: null, pending: undefined, pendingReason: undefined, lostTo: undefined });
+            connectorChanged = true;
             restoreSessionTaint(state);
             return text(`This server stopped co-using ${agent}; the live MCP server of this session still holds it. Mail is preserved.`, { agent, released: false, detached: true, co_use: true, seat_epoch: seatEpoch() });
         }
