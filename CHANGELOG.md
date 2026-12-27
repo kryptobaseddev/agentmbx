@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Doctor reports when two live AgentMBX connectors share one conversation (T1078).** It checks the current lease and both process start times. It never changes registrations or ends a session.
+- **Disconnected OpenCode sessions stop waiting for a wake immediately (T875).** A disconnected session could stay eligible for the next wake for up to 20 seconds.
+
 ## 0.5.121
 
 - **Sends no longer wait for the daemon's own housekeeping (T1060).** A session that bound with a large unread backlog made the daemon mark it all in back-to-back transactions of 500 rows, blocking every send for up to a second; it now marks 1,000 with one short statement, serves requests in between, and reads in full only the messages that could wake someone. The minute sweeps, which ran back to back, now each take their own turn, and the urgent-mail sweep reads only urgent mail. The 2 s relay-move check reads decision messages through a new index (`messages_decision`) instead of every stored message. A session's unread counts, recounted after every commit on the host, now read each waiting message once instead of every time (34 ms to 6 ms with 5,000 waiting). The MBXRPC1 worker's WAL checkpoint runs on a thread of its own instead of inside about one send in 30; every commit is still synced to disk as before. Each send also signs with an already parsed key and no longer re-checks the signature it just made. A slow write lock's line in `slow-tx.log` now names the functions that held it (`at`).

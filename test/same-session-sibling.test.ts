@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { connectorSkewChecks } from "../src/connector-skew.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { detectHost } from "../src/mcp.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
@@ -113,6 +114,8 @@ test(`T1078/T1105: two relayed ${cli} connectors follow their own profile with a
   const before = lease();
   assert.equal(before?.session_id, "session-one");
   assert.match(String((await who(sibling)).co_use), /co-using/);
+  const sharing = () => connectorSkewChecks(node).filter(c => c.id === "connector-overlap").map(c => c.subject);
+  assert.deepEqual(sharing(), ["session-one"]);
   assert.deepEqual(lease(), before);
   select("resumed-session");
   assert.equal((await who(holder)).agent, "profile-reader");
@@ -128,6 +131,7 @@ test(`T1078/T1105: two relayed ${cli} connectors follow their own profile with a
   }
   assert.match(String((await who(sibling)).co_use), /co-using/);
   assert.deepEqual(node.sessionsFor("profile-reader").map(row => row.session_id), ["resumed-session"]);
+  assert.deepEqual(sharing(), ["resumed-session"]);
   await sibling.close();
   assert.deepEqual(lease(), after, "the sibling neither renewed nor released the holder's lease");
 });
@@ -144,6 +148,7 @@ for (const cli of ["opencode", "codex"] as const) {
     const me = json(await call(sibling, "mbx_whoami"));
     assert.equal(me.agent, "sib-reader", JSON.stringify(me));
     assert.match(String(me.co_use), /co-using this session's identity/);
+    assert.deepEqual(connectorSkewChecks(node).filter(c => c.id === "connector-overlap").map(c => c.subject), [held.session_id]);
     const inbox = await call(sibling, "mbx_inbox");
     assert.notEqual(inbox.isError, true, textOf(inbox));
     assert.match(textOf(inbox), new RegExp(mail.slice(0, 8)));

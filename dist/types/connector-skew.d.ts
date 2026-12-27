@@ -39,7 +39,6 @@ export declare function opencodePluginState(ctx?: SetupCtx, read?: (path: string
 export declare function servedOlderPlugin(serveStart: string | null | undefined, plugin: OpencodePluginState): boolean;
 /** The exact step for a session's OpenCode plugin, or null when the plugin it loaded is current. */
 export declare function opencodePluginStep(plugin: OpencodePluginState, serveStart: string | null | undefined): string | null;
-/** MCP aliases belong to the client. Verify the holder instead of guessing which alias owns the lease. */
 export declare function holderUpgradeGuidance(pid: number, cli: string | null): string;
 /** Doctor rows: one warn per live connector behind the installed build, naming its session and both versions. */
 export declare function connectorSkewChecks(node: MbxNode, opts?: {
