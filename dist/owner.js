@@ -8,7 +8,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fingerprint, generateKeyPair, signData, verifyData } from "./crypto.js";
 import { installedAppPath } from "./service.js";
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
@@ -203,11 +203,12 @@ export async function ownerKeyTrust(action, helper = authHelperPath()) {
     // T908: a 0.5.86/0.5.87 helper prints "trusted" after rewriting only the access list; believe only a no-dialog read.
     return action === "set" && result === true ? ownerKeyTrust("check", helper) : result;
 }
-/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. T1117: the command word only; its
+/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. T1117: the CLI's command word only; its
  *  arguments can hold private values, and the request's own summary already says what is signed. */
 export function signRequester() {
-    const command = process.argv.slice(2).find((a) => /^[a-z][a-z-]{0,30}$/.test(a));
-    return `agentmbx ${command ?? "(library call)"} (pid ${process.pid}, parent ${process.ppid})`;
+    const [, entry = "", word = ""] = process.argv;
+    const command = /^agentmbx/.test(basename(entry)) && /^[a-z][a-z-]{0,30}$/.test(word) ? word : "(library call)";
+    return `agentmbx ${command} (pid ${process.pid}, parent ${process.ppid})`;
 }
 // ---- file backend -----------------------------------------------------------------------------------------------
 export function createOwnerKey(home, passphrase) {

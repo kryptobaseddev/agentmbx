@@ -673,7 +673,11 @@ test("T760: owner session start/status/end go through the Keychain helper and ar
 test("T1117: the notice shown before a macOS key dialog names the command, never its arguments", async () => {
   const { signRequester } = await import("../src/owner.ts"), argv = process.argv;
   try {
-    process.argv = ["node", "agentmbx", "--json", "lead", "set", "private-name", "--reason", "private text"];
+    process.argv = ["node", "/x/bin/agentmbx.js", "lead", "set", "private-name", "--reason", "private text"];
     assert.match(signRequester(), /^agentmbx lead \(pid \d+, parent \d+\)$/);
+    for (const other of [["node", "report.mjs", "--ticket", "private-name"], ["node", "report.mjs", "private-name"], ["node", "/x/bin/agentmbx.js", "--to", "private-name"], ["node"]]) {
+      process.argv = other;
+      assert.match(signRequester(), /^agentmbx \(library call\) \(pid \d+, parent \d+\)$/, other.join(" "));
+    }
   } finally { process.argv = argv; }
 });

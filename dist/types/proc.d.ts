@@ -33,6 +33,7 @@ export declare const loopSeams: {
     sinceWall: number;
     sinceMono: number;
     sinceTable: number;
+    sinceCall: number;
     fresh: boolean;
     guard: boolean;
     violations: string[];
@@ -118,6 +119,7 @@ export declare function prefetchProcEvidence(pids?: () => number[], settled?: (p
     wall: number;
     mono: number;
     table: number;
+    call: number;
 }>;
 /** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
 export declare const leaseEvidenceSink: {
@@ -133,6 +135,7 @@ export declare function onEventLoop<T>(since: {
     wall: number;
     mono: number;
     table?: number;
+    call?: number;
 }, fn: () => T): T;
 /** One process from a targeted read: its parent, and its birth in lease format (`ps-utc:` lstart, or Linux `linux:` ticks). */
 export type FreshProc = {

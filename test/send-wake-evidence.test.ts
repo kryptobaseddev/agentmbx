@@ -15,7 +15,8 @@ import { fingerprint, generateKeyPair } from "../src/crypto.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
-import { loopSeams } from "../src/proc.ts";
+import { loopSeams, procSeams } from "../src/proc.ts";
+import { _stopKernelReader, kernelReaderSeams } from "../src/proc-reader.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 import { noteProject } from "../src/registry.ts";
 
@@ -146,6 +147,33 @@ test("T1062: a relayed sender, whose lease holder is the shim, commits on the sh
   const sent = await client.callTool({ name: "mbx_send", arguments: { to: ["peer"], subject: "via relay", body: "x" } });
   assert.notEqual(sent.isError, true, JSON.stringify(sent.content));
   assert.deepEqual(loopSeams.violations, [], "the relayed send's lease check answered from its prefetch");
+});
+
+test("T1077: relayed mbx_inbox and mbx_send succeed while every ps read times out; with no evidence at all they still refuse", { skip: process.platform !== "darwin" }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-ps-timeout-"))), home = join(root, "mail"), launcher = join(root, "agentmbx");
+  writeFileSync(launcher, launcherScript({ node: process.execPath, entry: join(import.meta.dirname, "../bin/agentmbx.js") }), { mode: 0o755 });
+  const n = new MbxNode(home, { host: "alpha" });
+  n.registerAgent("peer");
+  const relay = startMcpRelay(n), client = new Client({ name: "ps-timeout", version: "1" }), psAsync = procSeams.psAsync, perl = kernelReaderSeams.perl;
+  t.after(async () => { procSeams.psAsync = psAsync; kernelReaderSeams.perl = perl; _stopKernelReader(); await client.close().catch(() => {}); relay.stop(); n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const env = { ...process.env, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_AGENT: "relayed", MBX_CLI: "claude", MBX_NO_DESKTOP: "1" } as Record<string, string>;
+  delete env.AGENTMBX_DEV;
+  await client.connect(new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], env, stderr: "ignore" }));
+  assert.notEqual((await client.callTool({ name: "mbx_whoami", arguments: {} })).isError, true);
+  procSeams.psAsync = async () => { throw Object.assign(new Error("timed out"), { killed: true, signal: "SIGTERM" }); };
+  const calls = [{ name: "mbx_inbox", arguments: {} }, { name: "mbx_send", arguments: { to: ["peer"], subject: "ps is slow", body: "x" } }];
+  for (const call of calls) {
+    await delay(2_100); // every cached reading of the shim, this lease's holder, has aged out
+    const r = await client.callTool(call);
+    assert.notEqual(r.isError, true, `${call.name}: ${JSON.stringify(r.content)}`);
+  }
+  kernelReaderSeams.perl = null; _stopKernelReader(); // now nothing can read the holder: a real unknown
+  for (const call of calls) {
+    await delay(2_100);
+    const r = await client.callTool(call);
+    assert.equal(r.isError, true, call.name);
+    assert.match(JSON.stringify(r.content), /process status is unknown/, "the refusal gives the reason");
+  }
 });
 
 // T1071: with other agents' sessions live (the normal host), the send judges them from per-pid kernel probes, not a full ps table:

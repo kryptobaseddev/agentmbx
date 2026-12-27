@@ -179,6 +179,14 @@ function psInspectBatch(requestedPids) {
     }
     return { at: Math.min(read?.at ?? at, at), found };
 }
+/** T1077: proven gone now. A cached "alive" never outlives its process: this costs one signal-0 call, not a read. */
+const exited = (pid) => { try {
+    process.kill(pid, 0);
+    return false;
+}
+catch (e) {
+    return e.code === "ESRCH";
+} };
 /** T997: true when `pid`'s lease evidence answers from a cache now, with no read (this process, its parent, or a fresh entry). */
 export function evidenceSettled(pid) {
     if (pid === process.pid)
@@ -207,9 +215,10 @@ export function inspectLeaseProcesses(pids) {
             continue;
         }
         const cached = evidenceCache.get(pid);
-        // On the MCP loop, what this call's prefetch read answers however long the call then waited, as the ps table does (T1030).
-        if (cached && (now - cached.at <= EVIDENCE_CACHE_MS || (onProcLoop() && cached.at >= loopSeams.sinceMono)))
-            out.set(pid, cached.value);
+        // On the MCP loop, what the kernel answered during this call holds however long the call then waited (T1077). sinceCall, not
+        // sinceMono: that one can be a shared ps table's older read time, which says nothing about this pid's own answer.
+        if (cached && (now - cached.at <= EVIDENCE_CACHE_MS || (onProcLoop() && cached.at >= loopSeams.sinceCall)))
+            out.set(pid, cached.value.alive === true && exited(pid) ? { alive: false, start: null } : cached.value);
         else
             missing.push(pid);
     }
