@@ -1132,7 +1132,12 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         add("host-initialized", "fail", `host not initialized (${mbxHome})`, "agentmbx setup   (or: agentmbx init --host <name>)");
     else {
         try {
-            node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => new MbxNode(mbxHome));
+            node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => {
+                const opened = new MbxNode(mbxHome);
+                // A warm open can read through a writer. Probe write availability only in doctor.
+                opened.store.tx(() => undefined);
+                return opened;
+            });
         }
         catch (error) {
             if (!looksBusy(error))
