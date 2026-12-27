@@ -18,6 +18,7 @@ import { inspectLeaseProcess, _resetEvidenceCacheForTests, type IdentityLease } 
 import { refuseSelfTakeover } from "../src/identity-takeover.ts";
 import type { IdentityControlDescriptor } from "../src/identity-control.ts";
 import { _resetProcCache, loopSeams, onEventLoop, prefetchProcEvidence, procSeams, procStart, procTable } from "../src/proc.ts";
+import { kernelReaderSeams } from "../src/proc-reader.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
@@ -156,6 +157,9 @@ test("T997: on the loop a failed or timed-out prefetch answers unknown, never li
   const prior = { ...procSeams };
   t.after(() => { Object.assign(procSeams, prior); _resetProcCache(); _resetEvidenceCacheForTests(); });
   _resetProcCache(); _resetEvidenceCacheForTests();
+  const perl = kernelReaderSeams.perl;
+  kernelReaderSeams.perl = null; // no kernel reader either (T1077): nothing answers
+  t.after(() => { kernelReaderSeams.perl = perl; });
   let syncReads = 0;
   procSeams.platform = "darwin";
   procSeams.ps = () => { syncReads += 1; return ""; };

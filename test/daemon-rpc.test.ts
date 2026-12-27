@@ -60,6 +60,18 @@ test("T966: an answer the worker serialized is the same line, byte for byte, as 
   }
 });
 
+test("T1117: a worker that cannot be started answers E_RPC_WORKER; the request never rejects or hangs", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-nostart-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // workerData that cannot be cloned makes the Worker constructor throw synchronously.
+  const broken = new Proxy(node, { get: (o, k) => k === "host" ? () => "alpha" : Reflect.get(o, k, o) });
+  const host = startRpcHost(broken, async () => process.pid);
+  t.after(() => host.stop());
+  const r = JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: "a", verb: "agents" }), {} as Socket), "base64").toString("utf8"));
+  assert.deepEqual([r.id, r.ok, r.error.code, r.error.outcome], ["a", false, "E_RPC_WORKER", "none"]);
+  await assert.rejects(host.backlog("a", "t", "p"), /could not be cloned/);
+});
+
 test("T1068: rpc.methods lists the protocol and each method's version with no peer lookup; an unknown method is E_RPC_METHOD naming the daemon version", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-methods-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
   t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });

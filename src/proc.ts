@@ -48,7 +48,7 @@ export const procSeams: { platform: NodeJS.Platform; ps: (args: string[], option
  * a cache still fresh) and a miss is unknown, never a synchronous read. Linux reads /proc files, no spawn, so it is exempt.
  * `guard` (MBX_TEST_PROC_LOOP=1, or set in a test) records each miss in `violations`; `fresh` (tests) makes every prefetch read.
  */
-export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
+export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, sinceCall: Infinity, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
 /** True while an MCP tool handler runs on the event loop (see loopSeams). */
 export const onProcLoop = (): boolean => loopSeams.depth > 0 && procSeams.platform !== "linux";
 /** Called where a read on the loop answers unknown because the call's prefetch left nothing fresh. */
@@ -329,8 +329,8 @@ let tableRead: Promise<void> | null = null, evidenceRead: Promise<number | null>
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
 export async function prefetchProcEvidence(pids: () => number[] = () => [], settled: (pid: number) => boolean = () => false,
-  opts: { argv?: boolean; probe?: boolean } = {}): Promise<{ wall: number; mono: number; table: number }> {
-  const fresh = loopSeams.fresh, wall = Date.now(), since = { wall, mono: performance.now(), table: wall };
+  opts: { argv?: boolean; probe?: boolean } = {}): Promise<{ wall: number; mono: number; table: number; call: number }> {
+  const fresh = loopSeams.fresh, wall = Date.now(), call = performance.now(), since = { wall, mono: call, table: wall, call };
   if (procSeams.platform === "linux") return since;
   const asked = validPids([process.pid, process.ppid, ...pids()]), live = asked.filter((pid) => !probeGone(pid));
   const reads: Promise<unknown>[] = [];
@@ -347,7 +347,13 @@ export async function prefetchProcEvidence(pids: () => number[] = () => [], sett
       keepProcTable(Date.now(), parseProcTable(out));
     })().finally(() => { tableRead = null; }));
   } else if (needsTable && cache) since.table = Math.min(wall, cache.at); // judged fresh: it answers even if the handler runs past its window
-  const open = live.filter((pid) => !settled(pid)), kept = psEvidence, table = kept?.table;
+  // A cached answer may age out while this call waits for the table, so the kernel reads those pids again too.
+  let open = reads.length ? live : live.filter((pid) => !settled(pid));
+  // T1077: the kernel reader decides just these pids; one `ps -A` of a loaded host outlives its timeout, and every session sharing
+  // it was then told "process status is unknown". What the kernel leaves undecided still reads the table.
+  if (!fresh && open.length) open = await kernelEvidence(open);
+  open = open.filter((pid) => !settled(pid));
+  const kept = psEvidence, table = kept?.table;
   let evidenceAt: Promise<number | null> | number | null = null;
   if (fresh || (open.length && (!table || performance.now() - kept!.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
     reads.push(evidenceAt = evidenceRead ??= (async () => {
@@ -376,14 +382,23 @@ export async function prefetchProcEvidence(pids: () => number[] = () => [], sett
   if (at !== null) since.mono = Math.min(since.mono, at);
   return since;
 }
+/** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
+export const leaseEvidenceSink: { keep: ((pid: number, at: number, p: { start: string } | "gone") => boolean) | null } = { keep: null };
+/** Read `pids` from the kernel into the lease evidence cache; returns the ones still undecided. This process's own birth stays with ps. */
+async function kernelEvidence(pids: number[]): Promise<number[]> {
+  const keep = leaseEvidenceSink.keep, want = pids.filter((pid) => pid !== process.pid);
+  if (!keep || !want.length || want.length > PROBE_MAX || !kernelReaderOn()) return pids;
+  const at = performance.now(), read = await readKernelProcs(want, KERNEL_READ_MAX_MS);
+  return pids.filter((pid) => { const p = read?.get(pid); return !p || !keep(pid, at, p); });
+}
 let argv0: { at: number; map: Map<number, string> } | null = null;
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
  *  read none or the read failed, which callers treat as unknown. */
 export const loopArgv0 = (): Map<number, string> | null => argv0 && argv0.at >= loopSeams.sinceWall ? argv0.map : null;
 /** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
-export function onEventLoop<T>(since: { wall: number; mono: number; table?: number }, fn: () => T): T {
-  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable };
-  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall });
+export function onEventLoop<T>(since: { wall: number; mono: number; table?: number; call?: number }, fn: () => T): T {
+  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable, sinceCall: loopSeams.sinceCall };
+  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall, sinceCall: since.call ?? Infinity });
   try { return fn(); } finally { Object.assign(loopSeams, prior); }
 }
 

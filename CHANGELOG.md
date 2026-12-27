@@ -3,6 +3,11 @@
 ## Unreleased
 
 - **Sends no longer wait for the daemon's own housekeeping (T1060).** A session that bound with a large unread backlog made the daemon mark it all in back-to-back transactions of 500 rows, blocking every send for up to a second; it now marks 50 at a time and serves requests in between. The 2 s relay-move check reads decision messages through a new index (`messages_decision`) instead of every stored message. The MBXRPC1 worker runs its WAL checkpoint shortly after it has answered instead of inside a send's commit; every commit is still synced to disk as before. Each send also signs with an already parsed key and no longer re-checks the signature it just made. A slow write lock's line in `slow-tx.log` now names the functions that held it (`at`).
+## 0.5.120
+
+- **Sessions no longer fail with "process status is unknown" on a busy Mac (T1077).** Each heartbeat and mail call checked its session's process with a full `ps -A`, which outlives its one-second limit under load, so every session sharing that read was refused at once. The kernel now answers for just the processes needed; `ps` is read only for what it cannot decide.
+- **A lead reminder whose send fails is sent on the next pass (T1117).** It was marked as sent first, so one failure lost that stage for good.
+- The signing helper refuses a project cutover whose destination is not text, the notice before a macOS key dialog no longer shows command arguments, and an RPC worker that cannot start answers an error at once instead of leaving the caller waiting (T1117).
 
 ## 0.5.119
 
