@@ -14,6 +14,7 @@ import { writeLockSeams } from "./write-lock.ts";
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
 /** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
 export type DeliverySource = "direct" | "routed" | "forwarded" | "owner-transferred" | "unknown";
+type DeliveryWrite = { agent: string; state?: DeliveryState; source?: { source: Exclude<DeliverySource, "unknown">; origin?: string | null } | null };
 export const isImportedSource = (s: string | null | undefined): boolean => s === "forwarded" || s === "owner-transferred";
 /**
  * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
@@ -655,6 +656,31 @@ export class Store {
     const at = new Date().toISOString();
     const r = this.db.prepare("INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,NULL)").run(msgId, agent, state, at);
     if (r.changes > 0 && source) this.setDeliverySource(msgId, agent, source.source, source.origin ?? null, at);
+  }
+
+  /** Batch local deliveries in the caller's transaction; source rows are written only for newly inserted deliveries. */
+  addDeliveries(msgId: string, entries: readonly DeliveryWrite[]) {
+    const byAgent = new Map<string, DeliveryWrite>();
+    for (const entry of entries) if (!byAgent.has(entry.agent)) byAgent.set(entry.agent, entry);
+    const writes = [...byAgent.values()];
+    if (!writes.length) return;
+    if (writes.length === 1) {
+      const entry = writes[0]!;
+      this.addDelivery(msgId, entry.agent, entry.state, entry.source);
+      return;
+    }
+    const at = new Date().toISOString();
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note)
+      VALUES ${writes.map(() => "(?,?,?,?,NULL)").join(",")} RETURNING agent`)
+      .all(...writes.flatMap((entry) => [msgId, entry.agent, entry.state ?? "delivered", at])) as { agent: string }[];
+    const sources = inserted.flatMap(({ agent }) => {
+      const configured = byAgent.get(agent)!.source;
+      const source = configured === undefined ? { source: "direct" as const } : configured;
+      return source ? [{ agent, source: source.source, origin: source.origin ?? null }] : [];
+    });
+    if (sources.length) this.db.prepare(`INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at)
+      VALUES ${sources.map(() => "(?,?,?,?,?)").join(",")}`)
+      .run(...sources.flatMap((entry) => [msgId, entry.agent, entry.source, entry.origin, at]));
   }
 
   setDeliverySource(msgId: string, agent: string, source: Exclude<DeliverySource, "unknown">, origin: string | null, at = new Date().toISOString()) {

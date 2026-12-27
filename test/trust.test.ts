@@ -62,6 +62,19 @@ test("council 2: an envelope retried after 11 minutes and after 3 days is stored
   assert.equal(b.inbox("worker").length, 1);
 });
 
+test("a replayed group envelope stores one delivery and source per recipient", () => {
+  const { a, b } = twoHosts();
+  b.registerAgent("worker-two");
+  const { envelope } = a.send({ from: "helper", to: ["worker@beta", "worker-two@beta"], subject: "group replay", body: "hi" });
+  assert.equal(b.receive(envelope, "alpha"), "accepted");
+  assert.equal(b.receive(envelope, "alpha"), "duplicate");
+  assert.equal(b.receive(envelope, "alpha"), "duplicate");
+  assert.equal(b.inbox("worker").length, 1);
+  assert.equal(b.inbox("worker-two").length, 1);
+  assert.equal(b.store.db.prepare("SELECT count(*) AS n FROM deliveries").get()!.n, 2);
+  assert.equal(b.store.db.prepare("SELECT count(*) AS n FROM delivery_sources").get()!.n, 2);
+});
+
 test("council 3: swapping either owner key (or a host key or name) changes the pairing code", () => {
   const h1 = generateKeyPair().publicKey, h2 = generateKeyPair().publicKey, o1 = generateKeyPair().publicKey, o2 = generateKeyPair().publicKey;
   const A = { host: "alpha", host_pubkey: h1, owner_pubkey: o1, nonce: "na" }, B = { host: "beta", host_pubkey: h2, owner_pubkey: o2, nonce: "nb" };

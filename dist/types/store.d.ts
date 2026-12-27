@@ -3,6 +3,14 @@ import type { Envelope } from "./envelope.ts";
 export type DeliveryState = "queued" | "delivered" | "notified" | "read" | "acked";
 /** T913: a delivery's recorded source; "unknown" is a delivery with no delivery_sources row (legacy or an older writer). */
 export type DeliverySource = "direct" | "routed" | "forwarded" | "owner-transferred" | "unknown";
+type DeliveryWrite = {
+    agent: string;
+    state?: DeliveryState;
+    source?: {
+        source: Exclude<DeliverySource, "unknown">;
+        origin?: string | null;
+    } | null;
+};
 export declare const isImportedSource: (s: string | null | undefined) => boolean;
 /**
  * T913: the one predicate every count, hook notice, wake and reply obligation uses. True when the delivery aliased `d` is live
@@ -131,6 +139,8 @@ export declare class Store {
         source: Exclude<DeliverySource, "unknown">;
         origin?: string | null;
     } | null): void;
+    /** Batch local deliveries in the caller's transaction; source rows are written only for newly inserted deliveries. */
+    addDeliveries(msgId: string, entries: readonly DeliveryWrite[]): void;
     setDeliverySource(msgId: string, agent: string, source: Exclude<DeliverySource, "unknown">, origin: string | null, at?: string): void;
     /** T913: `agent`'s copy of `msgId` and where it came from; null when `agent` has no copy. */
     deliverySource(msgId: string, agent: string): {
@@ -178,3 +188,4 @@ export interface MessageRow {
     source?: DeliverySource;
     source_origin?: string | null;
 }
+export {};

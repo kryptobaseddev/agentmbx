@@ -714,6 +714,34 @@ export class Store {
         if (r.changes > 0 && source)
             this.setDeliverySource(msgId, agent, source.source, source.origin ?? null, at);
     }
+    /** Batch local deliveries in the caller's transaction; source rows are written only for newly inserted deliveries. */
+    addDeliveries(msgId, entries) {
+        const byAgent = new Map();
+        for (const entry of entries)
+            if (!byAgent.has(entry.agent))
+                byAgent.set(entry.agent, entry);
+        const writes = [...byAgent.values()];
+        if (!writes.length)
+            return;
+        if (writes.length === 1) {
+            const entry = writes[0];
+            this.addDelivery(msgId, entry.agent, entry.state, entry.source);
+            return;
+        }
+        const at = new Date().toISOString();
+        const inserted = this.db.prepare(`INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note)
+      VALUES ${writes.map(() => "(?,?,?,?,NULL)").join(",")} RETURNING agent`)
+            .all(...writes.flatMap((entry) => [msgId, entry.agent, entry.state ?? "delivered", at]));
+        const sources = inserted.flatMap(({ agent }) => {
+            const configured = byAgent.get(agent).source;
+            const source = configured === undefined ? { source: "direct" } : configured;
+            return source ? [{ agent, source: source.source, origin: source.origin ?? null }] : [];
+        });
+        if (sources.length)
+            this.db.prepare(`INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at)
+      VALUES ${sources.map(() => "(?,?,?,?,?)").join(",")}`)
+                .run(...sources.flatMap((entry) => [msgId, entry.agent, entry.source, entry.origin, at]));
+    }
     setDeliverySource(msgId, agent, source, origin, at = new Date().toISOString()) {
         this.db.prepare("INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(msgId, agent, source, origin, at);
     }

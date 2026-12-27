@@ -1052,7 +1052,7 @@ export class MbxNode {
       if (scope && provenance && (provenance.record.kind === "firsthand-outside" || (provenance.record.kind === "unknown"
         && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
         this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
-      for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
+      this.store.addDeliveries(e.id, [...r.local].map((agent) => ({ agent, source: routedSource(r.targets, agent) })));
       for (const h of r.remote) this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
         .run(e.id, h, new Date().toISOString(), new Date().toISOString());
       stage("send: recipient rows");
@@ -1113,7 +1113,7 @@ export class MbxNode {
     if (!r.local.size && closed.length) return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
     const stored = this.store.tx(() => {
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
-      for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
+      this.store.addDeliveries(e.id, [...r.local].map((agent) => ({ agent, source: routedSource(r.targets, agent) })));
       return true;
     });
     // T342: the post-tool hook's fast path must notice this delivery without starting node.
