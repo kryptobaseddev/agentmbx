@@ -447,12 +447,14 @@ export function startServer(node: MbxNode, port = node.config.port, bind = node.
           const pidRaw = url.searchParams.get("pid") ?? "";
           if (!sessionID || sessionID.length > 256 || !/^[1-9]\d{0,9}$/.test(pidRaw)) return send(400, { error: "bad session or pid" });
           const pid = Number(pidRaw);
+          if (res.destroyed) return;
           recordPollActivity(node, sessionID, pid); // T676
           let gone = false;
           const onClose = () => { if (!res.writableEnded) { gone = true; cancelOpencodeWake(sessionID, pid); } };
-          req.on("close", onClose);
+          // The GET body has already ended. The response tracks the long poll's connection.
+          res.on("close", onClose);
           const text = await waitForOpencodeWake(sessionID, pid);
-          req.off("close", onClose);
+          res.off("close", onClose);
           if (gone || res.writableEnded) return;
           if (!text) { res.writeHead(204); return res.end(); }
           return send(200, { text });

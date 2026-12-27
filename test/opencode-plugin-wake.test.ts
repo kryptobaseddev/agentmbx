@@ -141,7 +141,7 @@ test("GET/POST /v1/opencode-wake holds on loopback and completes only a msg_ rec
     const release = pushOpencodeWake("ses_w", 77, "release", 2_000);
     assert.equal((await held).status, 200);
     await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionID: "ses_w", id: "msg_listed" }) });
-    await release;
+    assert.deepEqual(await release, { ok: true, id: "msg_listed", turnSince: null });
     assert.deepEqual(await (await fetch(waitersUrl)).json(), { waiters: [] });
   } finally {
     await closeServer(server);
