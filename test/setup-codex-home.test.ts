@@ -43,6 +43,28 @@ test("T874: Codex setup preserves other forwarded names when adding CODEX_HOME",
   assert.equal(readFileSync(file, "utf8"), pinned);
 });
 
+for (const [label, settings] of [
+  ["pinned profile", 'env_vars = ["LANG"] # keep\n\n[mcp_servers.mbx.env]\nCODEX_HOME = "/custom"\n'],
+  ["structured env_vars", 'env_vars = [{ name = "LANG" }] # keep\n'],
+  ["inline pin", 'env = { CODEX_HOME = "/custom" }\nenv_vars = [\n  "LANG",\n]\n'],
+] as const) test(`T874: repair a stale Codex launcher without changing ${label}`, t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-codex-repair-")), file = join(home, ".codex", "config.toml");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".codex"));
+  writeFileSync(file, '[mcp_servers.mbx]\ncommand = "/gone/old/agentmbx"\nargs = [\n  "old",\n]\n' + settings);
+  assert.equal(setup(home, {}).status, 0);
+  const repaired = readFileSync(file, "utf8");
+  assert.doesNotMatch(repaired, /\/gone\/old|"old"/);
+  assert.match(repaired, /^command = ".+"$/m);
+  assert.match(repaired, /^args = \[.*"mcp"\]$/m);
+  assert.match(repaired, /^default_tools_approval_mode = "approve"$/m);
+  assert.match(repaired, /^startup_timeout_sec = 30$/m);
+  assert.ok(repaired.endsWith(settings));
+  assert.equal(repaired.includes('["CODEX_HOME"]'), false);
+  assert.equal(setup(home, {}).status, 0);
+  assert.equal(readFileSync(file, "utf8"), repaired);
+});
+
 test("T921: without CODEX_HOME, or with a relative one, setup keeps using ~/.codex", t => {
   const cases: Record<string, string>[] = [{}, { CODEX_HOME: "relative/codex" }];
   for (const env of cases) {

@@ -1149,18 +1149,24 @@ function codexServer(cmd: string[]) {
       // T533: wired by another shell's node + this install's entry, node still there: leave the bytes alone.
       const t = tryParseToml(cur ?? "");
       const e = t ? (t.mcp_servers as Record<string, unknown> | undefined)?.mbx as { command?: unknown; args?: unknown; env_vars?: unknown; env?: Record<string, unknown> } | undefined : undefined;
-      if (e && mcpNodeScriptCurrent(e, cmd)) return cur;
-      // Codex filters CODEX_HOME by default. Preserve a configured value and any extra forwarded names.
-      if (e?.env?.CODEX_HOME !== undefined) return cur;
+      if (!t || (e && mcpNodeScriptCurrent(e, cmd))) return cur;
+      // A pinned profile or structured env_vars only rules out editing env_vars, not repairing the launcher.
       const names = e?.env_vars ?? [];
-      if (!Array.isArray(names) || !names.every(s => typeof s === "string")) return cur;
-      const next = [...block.slice(0, -1), "env_vars = " + JSON.stringify([...new Set([...names, "CODEX_HOME"])])];
-      // main table body only (sub-tables such as [mcp_servers.mbx.env] are kept)
-      let mainEnd = r[0] + 1;
-      while (mainEnd < r[1] && !lines[mainEnd].trim().startsWith("[")) mainEnd++;
-      let bodyEnd = mainEnd; while (bodyEnd > r[0] + 1 && lines[bodyEnd - 1].trim() === "") bodyEnd--;
-      if (same(lines.slice(r[0], bodyEnd), next)) return cur;
-      lines.splice(r[0], bodyEnd - r[0], ...next);
+      const forward = e?.env?.CODEX_HOME === undefined && Array.isArray(names)
+        && names.every(s => typeof s === "string") && !names.includes("CODEX_HOME");
+      const next = block.slice(0, -1);
+      if (forward) next.push("env_vars = " + JSON.stringify([...names, "CODEX_HOME"]));
+      // Keep user assignments byte-for-byte, including multiline arrays and inline tables.
+      const managed = new Set(next.slice(1).map(line => line.split(" ")[0]));
+      let end = r[0] + 1;
+      while (end < r[1] && !lines[end].trim().startsWith("[")) {
+        const start = end;
+        let entry = tryParseToml(lines[end++]);
+        while (!entry && end < r[1]) entry = tryParseToml(lines.slice(start, ++end).join("\n"));
+        if (!entry) return cur;
+        if (!managed.has(Object.keys(entry)[0])) next.push(...lines.slice(start, end));
+      }
+      lines.splice(r[0], end - r[0], ...next);
       return lines.join("\n");
     },
     uninstall: (cur: string | null) => {
