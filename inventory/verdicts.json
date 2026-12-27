@@ -777,7 +777,9 @@
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "Bare relay is the existing default for relay serve in relayServerCommand. Preserve the operator entry point.",
-   "tests": []
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
   },
   "cli:relay backup": {
    "verdict": "keep",
@@ -799,7 +801,9 @@
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "relayServerCommand emits a new relay secret on stdout and its fingerprint on stderr for separate provisioning.",
-   "tests": []
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
   },
   "cli:relay log": {
    "verdict": "keep",
@@ -813,7 +817,9 @@
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "The local relay handler lists up to 200 rejected items with reasons for diagnosis and omits wire payloads.",
-   "tests": []
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
   },
   "cli:relay restore": {
    "verdict": "keep",
