@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData, type KeyPair } from "./crypto.ts";
 import { buildGrant, CAPS, grantPayload, NAME_RE, type Envelope, type Grant } from "./envelope.ts";
-import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.ts";
+import { relayFor } from "./relay-client.ts";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.ts";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.ts";
 import type { RelayMoveNotice } from "./relay-move.ts";
@@ -1422,12 +1422,11 @@ If the codes differ, do not approve: someone is in the middle.`);
         try {
           if (node.reloadKeys()) process.stderr.write("[mbx] host keys rotated; using the new keys\n");
           await announceRotations(node);
-          // T166: a v2 relay takes rows the LAN failed twice before the LAN pass (one shared backoff); receive and settle after
+          // Both relay protocols take due rows before the LAN pass advances their shared backoff.
           // H1: the relay pass runs at the relay's advertised poll floor (backing off while idle), or at once for due outbound work
           const relay = relayFor(node);
-          const pass = relay ? await relayTick(node, relay) : null;
+          if (relay) await relayTick(node, relay);
           await flushOutbox(node); await flushReceipts(node); await dispatchWakes(node); await opencodePermissionPass(node, permissionLookup(node), opencodeService);
-          if (relay && pass?.ran && pass.mode === "v1") { await relayDrainOutbox(node, relay); await relayPull(node, relay); } // a relay that only speaks v1
           relaySettle(node); // the sender-side deadline runs whatever the relay's state
           // 0.5.64: an owner-signed relay move delivered here switches the relay (config backed up, written atomically, no restart)
           try {

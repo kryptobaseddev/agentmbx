@@ -115,7 +115,7 @@ async function fetchInfo(relay, f, node, grant) {
 export async function relayInfo(relay, f = fetch) { return (await fetchInfo(relay, f)).info; }
 /**
  * How to use this relay this tick. v1 is allowed only for a relay that answers 404 to /v2/relay/info and never spoke v2
- * to us (no pinned key): v1 senders drop a row on any 200, so falling back after a key change, an enrolment failure
+ * to us (no pinned key): v1 has no signed storage receipt, so falling back after a key change, an enrolment failure
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
 export async function relayRoute(node, relay, f = fetch) {
@@ -651,7 +651,7 @@ function setPosition(node, relay, epoch, through) {
     ON CONFLICT(relay) DO UPDATE SET epoch=excluded.epoch, received_through=excluded.received_through, updated_at=excluded.updated_at`).run(relay, epoch, through, new Date().toISOString());
 }
 /** The host an envelope says it comes from: the host receive() checks the pairing of. */
-const envelopeHost = (e) => typeof e?.from === "string" ? e.from.split("@")[1] ?? "" : "";
+export const envelopeHost = (e) => typeof e?.from === "string" ? e.from.split("@")[1] ?? "" : "";
 /**
  * A relay duplicate means its sender pushed it again, so it is still waiting for our delivery receipt: after a relay
  * restore, the receipt the relay accepted after its backup is gone with it (T167). Queue the current state of each local
@@ -686,12 +686,14 @@ function processItem(node, relay, epoch, it) {
     catch {
         result = "rejected:unreadable item";
     }
-    if (result.startsWith("rejected")) {
-        node.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at) VALUES (?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(relay,epoch,seq) DO NOTHING`).run(relay, epoch, it.seq, String(it.kind).slice(0, 20), String(it.item_id).slice(0, 300), String(it.sender_pubkey).slice(0, 64), result.slice(0, 300), wire, new Date().toISOString());
-        node.store.audit("relay.quarantined", { relay, seq: it.seq, item: String(it.item_id).slice(0, 80), reason: result.slice(0, 200) });
-    }
+    if (result.startsWith("rejected"))
+        quarantineRelayItem(node, relay, epoch, it, wire, result);
     return result;
+}
+export function quarantineRelayItem(node, relay, epoch, it, wire, result) {
+    node.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at) VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(relay,epoch,seq) DO NOTHING`).run(relay, epoch, it.seq, String(it.kind).slice(0, 20), String(it.item_id).slice(0, 300), String(it.sender_pubkey).slice(0, 64), result.slice(0, 300), wire, new Date().toISOString());
+    node.store.audit("relay.quarantined", { relay, seq: it.seq, item: String(it.item_id).slice(0, 80), reason: result.slice(0, 200) });
 }
 const DELIVERED = "('delivered','notified','read','acked')";
 /** The target host already reported this message delivered (a receipt over the LAN or the relay). */

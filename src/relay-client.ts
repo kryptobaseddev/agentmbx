@@ -3,9 +3,9 @@
 // and poll for incoming relay mail through the normal node.receive path (signature-verified, decrypted).
 import { canonical, signData } from "./crypto.ts";
 import { encFromRelayAnswer, signEncAd } from "./enc-ad.ts";
-import { sealEnvelope, type Envelope } from "./envelope.ts";
+import { checkShape, sealEnvelope, type Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
-import { RELAY_LAST_PULL_KEY, relayEncVerdict } from "./relay-v2.ts";
+import { envelopeHost, quarantineRelayItem, RELAY_AFTER_ATTEMPTS, RELAY_LAST_PULL_KEY, relayEncVerdict } from "./relay-v2.ts";
 
 export interface RelayRef { url: string }
 /** Where the daemon learns the relay address: MBX_RELAY_URL wins, then config.json's relay field. */
@@ -24,7 +24,7 @@ const call = async (node: MbxNode, method: string, path: string, obj: unknown, f
   if (!res) return { status: 0, json: { error: "relay unreachable" } };
   // the relay no longer knows this key (a restart of a v1 relay loses everything): the enrolled flag is only a cache (G6)
   if (res.status === 401) node.store.db.prepare("DELETE FROM kv WHERE k LIKE ?").run(`relay-enrolled:%:${node.key.publicKey}`);
-  return { status: res.status, json: await res.json().catch(() => ({})) as Record<string, unknown> };
+  return { status: res.status, json: (await res.json().catch(() => null) ?? {}) as Record<string, unknown> };
 };
 const url = (relay: string, path: string) => `${relay.replace(/\/$/, "")}${path}`;
 
@@ -72,11 +72,12 @@ export async function relayPeerEnc(node: MbxNode, relay: string, peerHost: strin
   return relayEncVerdict(node, p, r.status, got);
 }
 
-/** Seal an outbox envelope for a peer and push it to the relay; the local outbox row is dropped on success. */
-export async function relayDrainOutbox(node: MbxNode, relay: string, f: typeof fetch = fetch): Promise<{ pushed: number; failed: number }> {
+/** The daemon supplies dueAt to share the LAN retry schedule. Explicit drains stay eager. */
+export async function relayDrainOutbox(node: MbxNode, relay: string, f: typeof fetch = fetch, dueAt?: number): Promise<{ pushed: number; failed: number }> {
   if (!await relayEnrol(node, relay, f)) return { pushed: 0, failed: 0 };
-  const due = node.store.db.prepare(`SELECT o.msg_id, o.host, m.envelope FROM outbox o JOIN messages m ON m.id=o.msg_id ORDER BY o.created_at LIMIT 200`)
-    .all() as { msg_id: string; host: string; envelope: string }[];
+  const due = node.store.db.prepare(`SELECT o.msg_id, o.host, m.envelope FROM outbox o JOIN messages m ON m.id=o.msg_id
+    WHERE ? IS NULL OR (o.attempts >= ? AND o.next_at <= ?) ORDER BY o.created_at LIMIT 200`)
+    .all(dueAt ?? null, RELAY_AFTER_ATTEMPTS, dueAt === undefined ? null : new Date(dueAt).toISOString()) as { msg_id: string; host: string; envelope: string }[];
   let pushed = 0, failed = 0;
   for (const row of due) {
     const peerEnc = await relayPeerEnc(node, relay, row.host, f);
@@ -84,31 +85,66 @@ export async function relayDrainOutbox(node: MbxNode, relay: string, f: typeof f
     const e = JSON.parse(row.envelope) as Envelope;
     const wire = sealEnvelope(e, peerEnc, node.host, node.key.publicKey, node.key.privateKey);
     const r = await call(node, "POST", url(relay, "/v1/relay/messages"), { envelopes: [wire] }, f);
-    if (r.status === 200) { node.store.db.prepare("DELETE FROM outbox WHERE msg_id=? AND host=?").run(row.msg_id, row.host); pushed++; }
-    else failed++;
+    if (r.status === 200 && r.json.stored === 1 && r.json.error === undefined) {
+      node.store.db.prepare("DELETE FROM outbox WHERE msg_id=? AND host=?").run(row.msg_id, row.host);
+      pushed++;
+    } else {
+      failed++;
+      if (r.status === 429 || !r.status) break;
+    }
   }
   return { pushed, failed };
 }
 
-/** Poll the relay, feed envelopes through the normal signature-verified receive path, then ack the cursor. */
-export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = fetch): Promise<number> {
+export function v1Retry(node: MbxNode, relay: string) {
+  try { return JSON.parse(node.store.get(`relay-v1-retry:${relay}`) ?? "null") as { seq: number; attempts: number; next_at: string; reason: string } | null; }
+  catch { return null; }
+}
+
+/** Ack only the prefix stored, already delivered or durably quarantined. */
+export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = fetch, now = Date.now()): Promise<number> {
+  const retry = v1Retry(node, relay);
+  if (retry && Date.parse(retry.next_at) > now) return 0;
   if (!await relayEnrol(node, relay, f)) return 0;
   const cursorKey = `relay-cursor:${relay}`;
   const after = Number(node.store.get(cursorKey) ?? 0);
-  const path = "/v1/relay/messages";
-  const r = await f(url(relay, `${path}?after=${after}`), { headers: hop(node, "GET", path, ""), signal: AbortSignal.timeout(10_000) }).catch(() => null);
-  if (!r || !r.ok) return 0;
-  node.store.set(RELAY_LAST_PULL_KEY, new Date().toISOString());
-  const { items, cursor } = await r.json() as { items: { seq: number; envelope: Envelope; from: string }[]; cursor: number };
-  let received = 0;
-  for (const item of items) {
-    const fromHost = item.envelope.from.split("@")[1] ?? item.from;
-    const res = node.receive(item.envelope, fromHost);
-    if (res === "accepted" || res === "duplicate") received++;
+  const retryKey = `relay-v1-retry:${relay}`;
+  const pause = (seq: number, reason: string) => {
+    const attempts = retry?.seq === seq ? retry.attempts + 1 : 1;
+    const next_at = new Date(now + Math.min(5_000 * 2 ** (attempts - 1), 3_600_000)).toISOString();
+    node.store.set(retryKey, JSON.stringify({ seq, attempts, reason, next_at }));
+  };
+  const r = await call(node, "GET", url(relay, `/v1/relay/messages?after=${after}`), undefined, f);
+  if (r.status !== 200) return 0;
+  const { items, cursor } = r.json as { items: { seq: number; envelope: Envelope }[]; cursor: number };
+  if (r.json.error !== undefined || !Array.isArray(items) || !Number.isSafeInteger(cursor) || cursor < after ||
+      items.some((it, i) => !Number.isSafeInteger(it?.seq) || it.seq <= (i ? items[i - 1].seq : after) || it.seq > cursor || !("envelope" in it))) {
+    pause(after, "invalid page");
+    return 0;
   }
-  if (typeof cursor === "number" && cursor > after) {
-    await call(node, "POST", url(relay, "/v1/relay/ack"), { cursor }, f);
-    node.store.set(cursorKey, String(cursor));
+  node.store.set(RELAY_LAST_PULL_KEY, new Date(now).toISOString());
+  let received = 0, through = after;
+  for (const { seq, envelope } of items) {
+    try {
+      const result = node.receive(envelope, envelopeHost(envelope));
+      if (result === "accepted" || result === "duplicate") received++;
+      else if (checkShape(envelope) || ["rejected:bad signature", "rejected:bad sender address", "rejected:sender host mismatch"].includes(result)
+          || result.startsWith("rejected:envelope cannot be canonicalized")) {
+        const item_id = typeof envelope?.id === "string" ? envelope.id : "";
+        const wire = Buffer.from(JSON.stringify(envelope ?? null));
+        node.store.tx(() => quarantineRelayItem(node, relay, "v1", { seq, kind: "envelope", item_id, sender_pubkey: "" }, wire, result));
+      } else { pause(seq, result === "rejected:host not paired" ? "host not paired" : "receive refused"); break; }
+    } catch { pause(seq, "local receive failed"); break; }
+    through = seq;
+  }
+  if (through > after) {
+    const ack = await call(node, "POST", url(relay, "/v1/relay/ack"), { cursor: through }, f);
+    if (ack.status === 200 && ack.json.ok === true && ack.json.error === undefined) node.store.set(cursorKey, String(through));
+    else { pause(through, "ack unconfirmed"); return received; }
+  }
+  // An ack can succeed remotely and lose its response. Clear the warning on a clean empty poll, never infer a cursor.
+  if (retry && (items.length ? through === items.at(-1)?.seq : cursor >= retry.seq)) {
+    node.store.db.prepare("DELETE FROM kv WHERE k=?").run(retryKey);
   }
   return received;
 }

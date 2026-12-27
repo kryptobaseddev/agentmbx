@@ -10,7 +10,8 @@ import { homedir } from "node:os";
 import { parse as parseToml } from "./vendor/smol-toml.js";
 import { fingerprint } from "./crypto.js";
 import { signHop } from "./http.js";
-import { relayState, ROLLBACK_REASON } from "./relay-v2.js";
+import { v1Retry } from "./relay-client.js";
+import { RELAY_AFTER_ATTEMPTS, relayState, ROLLBACK_REASON } from "./relay-v2.js";
 import { resolveRelayGrant } from "./relay-grant.js";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.js";
 import { expiringDevices, storedPolicies, policySummary } from "./policy.js";
@@ -1375,6 +1376,14 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 add("relay-key-mismatch", "fail", `relay ${relay} now serves a different key than the one ${mismatch.how === "expected" ? "relay set --key named" : "pinned"}: relay use is stopped (${mismatch.how} ${mismatch.pinned}, served ${mismatch.served}, since ${mismatch.at})`, `confirm with the relay operator that it rotated its key, then: agentmbx relay set ${relay} --key ${mismatch.served}`);
             // T168: what the daemon's last relay pass found. Every failure keeps mail queued; say so, with the reason.
             const st = relayState(node, relay), queued = n("SELECT COUNT(*) c FROM outbox");
+            if (!pinned) {
+                const retry = v1Retry(node, relay);
+                if (retry)
+                    add("relay-v1-retry", "warn", `v1 relay pull paused at sequence ${retry.seq} (${retry.reason}, attempt ${retry.attempts}), retry at ${retry.next_at}`, "check pairing, local storage and relay health before retrying");
+                const waiting = enrolled && queued && db.prepare("SELECT msg_id, next_at FROM outbox WHERE attempts>=? ORDER BY created_at LIMIT 1").get(RELAY_AFTER_ATTEMPTS);
+                if (waiting)
+                    add("relay-v1-queued", "warn", `v1 relay mail still queued after LAN retries, oldest ${waiting.msg_id}, next attempt at ${waiting.next_at}`, `check the relay and peer keys. Undelivered mail alerts its sender after ${RETRY_HOURS} h`);
+            }
             const held = queued ? `; ${queued} message(s) wait in the outbox (the LAN keeps trying; after ${RETRY_HOURS} h undelivered mail alerts its sender)` : "";
             if (st?.state === "enrol-failed")
                 add("relay-state", st.status === 401 || st.status === 403 ? "fail" : "warn", `relay ${relay} refused this host's enrolment since ${st.at} (${st.detail}): relay mail is paused${held}`, st.status === 403 ? "this host key is revoked or not authorized on that relay: ask its operator (the daemon retries every pass)" : "the daemon re-enrols every pass; check the relay is reachable and runs a current agentmbx");
