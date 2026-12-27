@@ -76,13 +76,18 @@ test("an offline paired peer receives sealed mail purely over the relay", async 
   assert.equal(b.inbox("bob").length, 1, "duplicate ids never re-deliver");
 });
 
-test("T879: v1 leaves multi-host mail intact for LAN and delivers later mail for either host", async (t) => {
-  const { a, b, relay, core } = await pairedRelay(t);
+async function gamma(t: import("node:test").TestContext, relay: string) {
   const home = mkdtempSync(join(tmpdir(), "mbx-rc-c-"));
   const c = new MbxNode(home, { host: "gamma" });
   t.after(() => { c.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
-  pair(a, c, "127.0.0.1:1");
   assert.equal(await relayEnrol(c, relay), true);
+  return c;
+}
+
+test("T879: v1 leaves multi-host mail intact for LAN and delivers later mail for either host", async (t) => {
+  const { a, b, relay, core } = await pairedRelay(t);
+  const c = await gamma(t, relay);
+  pair(a, c, "127.0.0.1:1");
   const to = ["bob@beta", "cam@gamma"];
   const { envelope: { id } } = a.send({ from: "alice", to, subject: "both", body: "shared" });
   const remaining = () => a.store.db.prepare("SELECT host FROM outbox WHERE msg_id=? ORDER BY host").all(id).map(r => r.host);
@@ -166,18 +171,52 @@ test("T879: an unpinned 404 reaches v1 and shares the LAN retry schedule and Ret
   assert.doesNotMatch(await warnings(a, relay), /v1 relay mail still queued/);
 });
 
-test("T879: a temporary v1 rejection stops the cursor, a lost ack replays only duplicates", async (t) => {
+test("T879: an unpaired v1 sender cannot block later mail and pairing verifies and delivers it once", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  const c = await gamma(t, relay);
+  c.addApprovedPeer({ host: b.host, pubkey: b.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  const first = c.send({ from: "cam", to: ["bob@beta"], subject: "held", body: "held" });
+  c.send({ from: "cam", to: ["bob@beta"], subject: "forged", body: "forged" });
+  assert.equal((await relayDrainOutbox(c, relay)).pushed, 2);
+  send("good");
+  await relayDrainOutbox(a, relay);
+  const tamper: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init);
+    if (!String(input).includes("/messages?")) return response;
+    const page = await response.json() as { items: { envelope: { subject: string } }[] };
+    page.items[1].envelope.subject += "!";
+    return Response.json(page);
+  };
+  assert.equal(await relayPull(b, relay, tamper), 1);
+  assert.equal(queued().length, 0);
+  assert.deepEqual(b.inbox("bob").map(m => m.subject), ["good"]);
+  const reasons = () => b.store.db.prepare("SELECT reason FROM relay_quarantine ORDER BY seq").all().map(r => r.reason);
+  assert.deepEqual(reasons(), ["rejected:host not paired", "rejected:host not paired"]);
+  assert.equal(await relayPull(b, relay), 0);
+  b.addApprovedPeer({ host: c.host, pubkey: c.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  b.store.db.exec("CREATE TEMP TRIGGER fail_replay BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  assert.equal(await relayPull(b, relay), 0);
+  assert.deepEqual(reasons(), ["rejected:host not paired", "rejected:bad signature"]);
+  b.store.db.exec("DROP TRIGGER fail_replay");
+  assert.equal(await relayPull(b, relay), 1);
+  assert.equal(await relayPull(b, relay), 0);
+  assert.deepEqual(reasons(), ["rejected:bad signature"]);
+  assert.equal(b.inbox("bob").filter(m => m.id === first.envelope.id).length, 1);
+  assert.equal(b.inbox("bob").length, 2);
+});
+
+test("T879: a local write failure stops the v1 cursor, a lost ack replays only duplicates", async (t) => {
   const { a, b, relay, send, queued } = await pairedRelay(t);
   for (const name of ["first", "second", "third"]) send(name);
   await relayDrainOutbox(a, relay);
-  const receive = b.receive.bind(b);
   const ids = queued().map(r => r.envelope.id);
-  b.receive = (env, via) => (env as { id: string }).id === ids[1] ? "rejected:host not paired" : receive(env, via);
+  b.store.db.exec(`CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON messages WHEN NEW.id='${ids[1]}'
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
   const now = Date.now();
   assert.equal(await relayPull(b, relay, fetch, now), 1);
   assert.deepEqual(queued().map(r => r.envelope.id), ids.slice(1));
-  assert.match(await warnings(b, relay), /v1 relay pull paused.*host not paired/);
-  b.receive = receive;
+  assert.match(await warnings(b, relay), /v1 relay pull paused.*local receive failed/);
+  b.store.db.exec("DROP TRIGGER fail_insert");
   assert.equal(await relayPull(b, relay, fetch, now + 1), 0, "wait for backoff");
   const lost: typeof fetch = (input, init) => String(input).endsWith("/ack")
     ? Promise.resolve(new Response("", { status: 503 })) : fetch(input, init);

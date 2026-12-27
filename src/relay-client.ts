@@ -3,9 +3,9 @@
 // and poll for incoming relay mail through the normal node.receive path (signature-verified, decrypted).
 import { canonical, signData } from "./crypto.ts";
 import { encFromRelayAnswer, signEncAd } from "./enc-ad.ts";
-import { checkShape, sealEnvelope, type Envelope } from "./envelope.ts";
+import { sealEnvelope, type Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
-import { envelopeHost, quarantineRelayItem, RELAY_AFTER_ATTEMPTS, RELAY_LAST_PULL_KEY, relayEncVerdict } from "./relay-v2.ts";
+import { envelopeHost, quarantineRelayItem, RELAY_AFTER_ATTEMPTS, RELAY_LAST_PULL_KEY, relayEncVerdict, retryUnpairedQuarantine } from "./relay-v2.ts";
 
 export interface RelayRef { url: string }
 /** Where the daemon learns the relay address: MBX_RELAY_URL wins, then config.json's relay field. */
@@ -106,8 +106,9 @@ export function v1Retry(node: MbxNode, relay: string) {
 /** Ack only the prefix stored, already delivered or durably quarantined. */
 export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = fetch, now = Date.now()): Promise<number> {
   const retry = v1Retry(node, relay);
-  if (retry && Date.parse(retry.next_at) > now) return 0;
-  if (!await relayEnrol(node, relay, f)) return 0;
+  let received = retryUnpairedQuarantine(node, relay);
+  if (retry && Date.parse(retry.next_at) > now) return received;
+  if (!await relayEnrol(node, relay, f)) return received;
   const cursorKey = `relay-cursor:${relay}`;
   const after = Number(node.store.get(cursorKey) ?? 0);
   const retryKey = `relay-v1-retry:${relay}`;
@@ -117,25 +118,24 @@ export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = 
     node.store.set(retryKey, JSON.stringify({ seq, attempts, reason, next_at }));
   };
   const r = await call(node, "GET", url(relay, `/v1/relay/messages?after=${after}`), undefined, f);
-  if (r.status !== 200) return 0;
+  if (r.status !== 200) return received;
   const { items, cursor } = r.json as { items: { seq: number; envelope: Envelope }[]; cursor: number };
   if (r.json.error !== undefined || !Array.isArray(items) || !Number.isSafeInteger(cursor) || cursor < after ||
       items.some((it, i) => !Number.isSafeInteger(it?.seq) || it.seq <= (i ? items[i - 1].seq : after) || it.seq > cursor || !("envelope" in it))) {
     pause(after, "invalid page");
-    return 0;
+    return received;
   }
   node.store.set(RELAY_LAST_PULL_KEY, new Date(now).toISOString());
-  let received = 0, through = after;
+  let through = after;
   for (const { seq, envelope } of items) {
     try {
       const result = node.receive(envelope, envelopeHost(envelope));
       if (result === "accepted" || result === "duplicate") received++;
-      else if (checkShape(envelope) || ["rejected:bad signature", "rejected:bad sender address", "rejected:sender host mismatch"].includes(result)
-          || result.startsWith("rejected:envelope cannot be canonicalized")) {
+      else {
         const item_id = typeof envelope?.id === "string" ? envelope.id : "";
         const wire = Buffer.from(JSON.stringify(envelope ?? null));
         node.store.tx(() => quarantineRelayItem(node, relay, "v1", { seq, kind: "envelope", item_id, sender_pubkey: "" }, wire, result));
-      } else { pause(seq, result === "rejected:host not paired" ? "host not paired" : "receive refused"); break; }
+      }
     } catch { pause(seq, "local receive failed"); break; }
     through = seq;
   }

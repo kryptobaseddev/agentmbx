@@ -149,6 +149,15 @@ export declare function quarantineRelayItem(node: MbxNode, relay: string, epoch:
  * raced the sweep), the row settles instead and nobody is alarmed. A row already final makes the notice a duplicate.
  */
 export declare function applyExpiryNotice(node: MbxNode, relay: string, v: unknown, from: string, now?: number): string;
+/**
+ * Items quarantined only because their sender was not paired yet get another chance once it is: once the host the
+ * envelope names is paired with the key that pushed it (T333). The sender key being paired is not enough. receive()
+ * checks the envelope's host, so a key paired under another host name (the published allowlist lets it push, but the
+ * envelope names a host we never paired) failed again and was re-quarantined, and audited, on every tick. Now a retried
+ * item either lands or fails for another reason, and is never retried again. V1 has no relay sender key.
+ * The named host must be paired and receive() verifies its signature against that pin before delivery.
+ */
+export declare function retryUnpairedQuarantine(node: MbxNode, relay: string): number;
 /** Pull, process in seq order, checkpoint, then ack (spec §4). Returns how many items were accepted. */
 export declare function relayReceive(node: MbxNode, s: RelaySession): Promise<number>;
 /**

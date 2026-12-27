@@ -4327,7 +4327,7 @@
   "relay-http:/v1/relay/ack": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy cursor ack (relay.ts, relay-client.ts). T879: only accepted, duplicate or durably quarantined items advance the prefix. A failed ack leaves the local cursor for replay. Consolidate under /v2/relay/ack once legacy clients retire.",
+   "reason": "Legacy cursor ack (relay.ts, relay-client.ts). T879: only accepted, duplicate or durably quarantined items advance the prefix. Local failures stop it. Unpaired mail waits off the queue for signature verification against the later pin. A failed ack leaves the local cursor for replay. Consolidate under /v2/relay/ack once legacy clients retire.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts"
