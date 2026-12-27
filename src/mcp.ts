@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fingerprint, generateKeyPair } from "./crypto.ts";
@@ -913,7 +913,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   const availabilityFor = (state: State, prior: IdentityLease, recorded: ReturnType<typeof parseProviderRecord>) => {
     const recordedEvidence = recorded ? leases.processEvidence(recorded.pid) : null;
-    return identityAvailability({ lease: prior, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(prior.name))),
+    return identityAvailability({ lease: prior, homes: { codexStore: node.store }, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(prior.name))),
       now: Date.now(), caller: { cli: env.cli, sessionId: state.sessionId, rootSessionId: state.rootSessionId, providerPid: env.ppid,
         ...holderProviderView(procTable(), prior.holder_pid, env.ppid, recorded, recordedEvidence, !!env.harnessProvider) } });
   };
@@ -1331,7 +1331,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   if (!bound(base) && !base.released) try { prepareState(base, undefined, () => publishControl(base)); } catch { /* evidence unavailable: retried by later binds */ }
   // T722: the daemon's Codex queue helper must open each thread's own CODEX_HOME (Orca runs Codex with its own).
   const codexHomes = new Set<string>();
-  if (env.cli === "codex" && !base.sessionId.startsWith("mcp-")) { codexHomes.add(base.sessionId); try { recordCodexHome(node.store, base.sessionId); } catch { /* best effort */ } }
+  const rememberCodexHome = (sid: string) => {
+    if (!codexActivity || sid.startsWith("mcp-") || codexHomes.has(sid)) return;
+    try {
+      if (recordCodexHome(node.store, sid, p.env.CODEX_HOME, p.env.HOME)) codexHomes.add(sid);
+    } catch { /* retry on the next call or heartbeat */ }
+  };
+  rememberCodexHome(base.sessionId);
   /** One conversation's own State on this shared transport (OpenCode, Codex, agy): its own key, lease and remembered name. */
   const conversationState = (sid: string, rootSid?: string): State => {
     let state = states.get(sid);
@@ -1383,7 +1389,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     }
     const valid = source.pattern;
     if (typeof sid !== "string" || !valid.test(sid)) throw new Error(`Invalid ${env.cli} session identity metadata`);
-    if (env.cli === "codex" && !codexHomes.has(sid)) { codexHomes.add(sid); try { recordCodexHome(node.store, sid); } catch { /* retried on the next process */ } }
+    rememberCodexHome(sid);
     const root = source.root ? meta?.[source.root] : undefined;
     const rootSid = typeof root === "string" && valid.test(root) ? root : undefined;
     // A hook-resumed base already represents this exact conversation; a second State would use a different key. A conversation
@@ -2737,6 +2743,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       if (state.coUse) continue; // T439: the holder heartbeats its own lease; each co-used call re-checks it (ensureLease)
       try {
         bind(state);
+        rememberCodexHome(state.sessionId);
         codexActivity?.record(node.store, leases, { name: state.agent, token: state.leaseToken,
           holder_pid: p.pid, holder_start: holderStart() ?? "", session_id: state.sessionId, shared: sharedState(state) });
       } catch (e) {

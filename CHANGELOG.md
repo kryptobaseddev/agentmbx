@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Codex conversations keep their own profile through the daemon relay (T874).** Codex setup now forwards `CODEX_HOME`. Older connectors can find the thread in its Orca account even when they receive only `HOME`. Activity and queued notices use the same profile.
 - **A large backlog no longer stalls the daemon while it decides whom to wake (T1123).** Every pass read all waiting messages in one query, and every call that arrived meanwhile waited. It now reads them 200 at a time and answers calls in between. With 5,000 waiting messages the longest hold fell from 330-1,100 ms to under 100 ms.
 
 ## 0.5.120
