@@ -968,7 +968,14 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
   let node: MbxNode | null = null;
   if (!initialized) add("host-initialized", "fail", `host not initialized (${mbxHome})`, "agentmbx setup   (or: agentmbx init --host <name>)");
   else {
-    try { node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => new MbxNode(mbxHome)); }
+    try {
+      node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => {
+        const opened = new MbxNode(mbxHome);
+        // A warm open can read through a writer. Probe write availability only in doctor.
+        opened.store.tx(() => undefined);
+        return opened;
+      });
+    }
     catch (error) { if (!looksBusy(error)) throw error; out.push(...storeBusyChecks(mbxHome, error)); }
     if (node) {
       add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);

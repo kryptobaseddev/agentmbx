@@ -14,6 +14,7 @@ import {
   modeDecision, storeLeadMode, type EffectiveMode, type LeadMode,
 } from "../src/lead-seat.ts";
 import { MbxNode } from "../src/node.ts";
+import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 
 const H = 3_600_000;
 
@@ -254,6 +255,34 @@ test("T592 AC4: a rolled-back runtime cannot write lead records behind the seat,
   assert.throws(() => w.n.store.db.prepare("UPDATE lead_seats SET epoch=0").run(), /append-only/);
   assert.throws(() => w.n.store.db.prepare("DELETE FROM lead_seats").run(), /append-only/);
   assert.equal(activeLead(w.n, w.project)?.agent, "first-lead");
+});
+
+test("T1135: a warm CLI lead read needs no write lock, but an open still repairs missing state", t => {
+  const w = world(t), { store, home } = w.n;
+  const pass = "lead-read-fixture";
+  const pub = createOwnerKey(home, pass);
+  store.set("ident:old", "previous");
+  store.db.exec("DELETE FROM kv WHERE k='replay:epoch'");
+  const node = w.reopen();
+  const epoch = node.store.get("replay:epoch");
+  assert.ok(epoch);
+  assert.equal(node.store.get("ident:old"), undefined);
+  assert.deepEqual(store.db.prepare("SELECT pub FROM principals WHERE role='owner'").all().map(r => r.pub), [pub]);
+  w.live("first-lead");
+  const rec = makeLead({ project: w.project, agent: "first-lead", host: node.host, ownerPub: pub });
+  storeLead(node, rec, signData(unlockOwnerKey(home, pass).privateKey, canonical(rec)));
+  const before = leadState(node, w.project);
+  assert.equal(before.head?.agent, "first-lead");
+  const result = store.tx(() => spawnSync(process.execPath,
+    [join(process.cwd(), "bin/agentmbx.js"), "lead", "state", "--project", w.project, "--json"], {
+      encoding: "utf8", timeout: 20_000,
+      env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_BUSY_TIMEOUT_MS: "40", MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" },
+    }));
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const after = JSON.parse(result.stdout);
+  assert.deepEqual(after.head, before.head);
+  assert.equal(after.epoch, before.epoch);
+  assert.equal(store.get("replay:epoch"), epoch);
 });
 
 test("T592: lead state and lead mode show are queryable from the CLI", t => {

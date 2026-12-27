@@ -143,15 +143,16 @@ test("every public core call throws MbxError with the original code, cause and t
   const sel = { cli: "claude", session: sid, as: me.agent };
   const missing = run(home, "const m = core.openMailbox(arg); try { return m.read('01NOSUCHMESSAGE0000000000'); } finally { m.close(); }", sel);
   assert.ok(missing.error, "reading a missing message fails"); assert.equal(missing.error.mbx, true);
-  // busy store: hold the write lock from another connection past a short retry deadline -> STORE_BUSY, exit 5, retryable
+  // Use the held lease so the send reaches the write lock even when opening the store needs no writes.
   const busy = run(home, [
     "const { DatabaseSync } = await import('node:sqlite');",
     "process.env.MBX_BUSY_DEADLINE_MS = '300';",
     "const other = new DatabaseSync(arg.home + '/mbx.db'); other.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');",
     "const n = core.openNode();",
-    "try { return core.sendMessage(n, { as: 'sender', to: 'reader', subject: 'busy', body: 'x' }); } finally { n.close(); other.exec('ROLLBACK'); other.close(); }",
-  ].join("\n"), { home });
+    "try { return core.sendMessage(n, { ...arg.sel, to: 'sender', subject: 'busy', body: 'x' }); } finally { n.close(); other.exec('ROLLBACK'); other.close(); }",
+  ].join("\n"), { home, sel });
   check(busy, "STORE_BUSY", 5); assert.equal(busy.error.retryable, true); assert.equal(typeof busy.error.attempts, "number");
+  assert.equal(node.store.db.prepare("SELECT count(*) n FROM messages WHERE subject='busy'").get()!.n, 0);
   // IDEMPOTENT_DUPLICATE is answered as a duplicate result, never thrown; the mapping still gives the CLI's exit 1
   const map = run(home, [
     "return { dup: core.exitCodeFor(Object.assign(new Error('d'), { code: 'IDEMPOTENT_DUPLICATE' })), ident: core.exitCodeFor(Object.assign(new Error('i'), { code: 'IDENTITY_NO_CALLER_LEASE' })),",

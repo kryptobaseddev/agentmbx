@@ -160,7 +160,9 @@ export class MbxNode {
         this.encKey = JSON.parse(readFileSync(encPath, "utf8"));
         this.#retired = retiredKeys(home);
         this.store = new Store(home, { host: this.host });
-        initializeReplay(this.store);
+        // A warm open must not queue behind another writer just to observe the lead.
+        if (this.store.get("replay:epoch") === undefined)
+            initializeReplay(this.store);
         this.retireIdentityLinks();
         this.syncOwner();
         if (!this.store.get("registry-backfill:v1"))
@@ -181,8 +183,11 @@ export class MbxNode {
         const pub = this.ownerPub;
         if (!pub)
             return;
-        this.store.db.prepare("DELETE FROM principals WHERE role='owner' AND via<>'local' AND fp<>?").run(fingerprint(pub)); // a local owner key wins
-        this.store.db.prepare("INSERT OR IGNORE INTO principals (fp,pub,role,label,via,added_at,peer) VALUES (?,?,'owner',NULL,'local',?,NULL)").run(fingerprint(pub), pub, new Date().toISOString());
+        const fp = fingerprint(pub);
+        if (this.store.db.prepare("SELECT 1 FROM principals WHERE fp=? AND role='owner' AND via='local' AND NOT EXISTS (SELECT 1 FROM principals WHERE role='owner' AND via<>'local')").get(fp))
+            return;
+        this.store.db.prepare("DELETE FROM principals WHERE role='owner' AND via<>'local' AND fp<>?").run(fp); // a local owner key wins
+        this.store.db.prepare("INSERT OR IGNORE INTO principals (fp,pub,role,label,via,added_at,peer) VALUES (?,?,'owner',NULL,'local',?,NULL)").run(fp, pub, new Date().toISOString());
     }
     /** A paired host's owner key is recorded as a peer-owner: it gets no authority here until adopted explicitly. */
     notePeerOwner(host, ownerPub) {
@@ -435,6 +440,8 @@ export class MbxNode {
     }
     /** Legacy implicit links never establish ownership. Preserve their mappings in audit only. */
     retireIdentityLinks() {
+        if (!this.store.db.prepare("SELECT 1 FROM kv WHERE k GLOB 'ident:*' LIMIT 1").get())
+            return;
         this.store.tx(() => {
             const links = this.store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'ident:*'").all();
             for (const link of links) {
