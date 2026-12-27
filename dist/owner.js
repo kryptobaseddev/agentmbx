@@ -157,7 +157,7 @@ export async function ownerSession(action) {
         throw new Error("owner sessions need AgentMBX.app's agentmbx-auth helper (macOS Keychain owner key)");
     if (action === "status")
         await requireTrustedKey(helper, "cannot tell whether an owner session is active");
-    const r = await runAuthHelper(helper, [`session-${action}`]);
+    const r = await runAuthHelper(helper, [`session-${action}`], action === "status" ? 10_000 : undefined);
     if (r.code !== 0)
         throw helperError(`owner session ${action} failed`, r);
     const out = r.stdout.trim();
@@ -170,7 +170,7 @@ export async function ownerAutonomy(action) {
         throw new Error("owner autonomy needs AgentMBX.app's agentmbx-auth helper (macOS Keychain owner key)");
     if (action === "status")
         await requireTrustedKey(helper, "cannot tell whether owner autonomy is on");
-    const r = await runAuthHelper(helper, [`autonomy-${action === "on" ? "start" : action === "off" ? "end" : "status"}`]);
+    const r = await runAuthHelper(helper, [`autonomy-${action === "on" ? "start" : action === "off" ? "end" : "status"}`], action === "status" ? 10_000 : undefined);
     if (r.code !== 0)
         throw helperError(`owner autonomy ${action} failed`, r);
     const on = r.stdout.trim() === "on";
@@ -197,12 +197,16 @@ export async function ownerKeyTrust(action, helper = authHelperPath()) {
     // T908: a 0.5.86/0.5.87 helper prints "trusted" after rewriting only the access list; believe only a no-dialog read.
     return action === "set" && result === true ? ownerKeyTrust("check", helper) : result;
 }
-/** T1134: an untrusted helper makes macOS open a dialog on every Keychain read, for as long as nobody answers. Only
- *  `owner trust` and `owner autonomy on` may open one; everything else stops here. A helper that predates T903 (null) goes on. */
+/** T1134: go on only when the helper proves it can read the owner key items with no macOS dialog. A failed, garbled or
+ *  unsupported probe stops here too. Dialogs open only in the commands made for them: `owner init`, `owner trust`,
+ *  `owner autonomy on` and `owner session start`. The helper itself also reads with dialogs off (quietRead). */
 async function requireTrustedKey(helper, effect) {
-    if (await ownerKeyTrust("check", helper) !== false)
+    const trusted = await ownerKeyTrust("check", helper);
+    if (trusted === true)
         return;
-    throw new Error(`${effect}: macOS no longer lets agentmbx-auth read your owner key without asking (a new helper build, or a locked login Keychain). At the Mac, run once: agentmbx owner trust, and choose "Always Allow"`);
+    throw new Error(trusted === false
+        ? `${effect}: macOS no longer lets agentmbx-auth read your owner key without asking (a new helper build, or a locked login Keychain). At the Mac, run once: agentmbx owner trust, and choose "Always Allow"`
+        : `${effect}: agentmbx-auth did not confirm that it can read your owner key without a macOS dialog. Run: agentmbx setup, then agentmbx doctor`);
 }
 // ---- file backend -----------------------------------------------------------------------------------------------
 export function createOwnerKey(home, passphrase) {
