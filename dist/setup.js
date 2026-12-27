@@ -16,7 +16,7 @@ import { claudePluginStep, execCli } from "./claude-plugin.js";
 import { version } from "./version.js";
 import { activeLauncher } from "./launcher.js";
 import { opencodeSidebarPackageJson, opencodeSidebarSchemaSource, opencodeSidebarServerSource, opencodeSidebarSource, OPENCODE_SIDEBAR_MARKER } from "./opencode-sidebar.js";
-import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo } from "./owner.js";
+import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo, ownerKeyTrust } from "./owner.js";
 import { SETUP_CLIS } from "./harness/registry.js";
 export const CLIS = SETUP_CLIS;
 // T502: the explicit MCP startup timeout setup writes. Measured cold starts sit close to the harness
@@ -3236,12 +3236,14 @@ export const MANUAL_HINTS = {
  */
 export async function ownerStep(o) {
     const log = o.log ?? ((l) => console.log(l));
-    const info = ownerInfo(o.mbxHome);
+    const info = ownerInfo(o.mbxHome), helper = o.helper === undefined ? authHelperPath() : o.helper;
     if (info) {
         log(`owner: key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"})`);
+        // T1134: an update that changed the helper loses macOS's "Always Allow"; say so now, not at the next signature.
+        if (info.backend === "keychain" && helper && await ownerKeyTrust("check", helper) === false)
+            log(`owner: macOS would ask before AgentMBX signs as you, so signing is stopped. At the Mac, run once: ${shJoin(o.cmd)} owner trust`);
         return "present";
     }
-    const helper = o.helper === undefined ? authHelperPath() : o.helper;
     const cmd = `${shJoin(o.cmd)} owner init`;
     if (!helper) {
         log(`owner: no owner key yet. It is how you (not an agent) approve grants and policies. Run this yourself in a terminal;\n  it asks for a new passphrase (an agent can't type it for you):\n    ${cmd}`);
