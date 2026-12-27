@@ -236,8 +236,8 @@ export function resolveLeadRecipients(node, fromName, to, project) {
 export const LEAD_REMINDER_STAGES = [{ stage: "7d", ms: 7 * 86_400_000 }, { stage: "48h", ms: 2 * 86_400_000 }];
 /**
  * T892 (axiom-app: a 30-day record lapsed with no warning): the owner-signed lead records still current for their project whose
- * expiry falls inside a reminder stage not yet sent. Each (record, stage) is returned once (kv marker); only the latest stage
- * due is sent, so a daemon that was down does not send both. A superseded or revoked record is never reminded.
+ * expiry falls inside a reminder stage not yet sent (sendLeadReminders); only the latest stage due is returned, so a daemon that
+ * was down does not send both. A superseded or revoked record is never reminded.
  */
 export function dueLeadReminders(node, now = new Date()) {
     const t = now.getTime(), out = [];
@@ -267,14 +267,22 @@ export function dueLeadReminders(node, now = new Date()) {
         }
         if (!current || current.id !== rec.id)
             continue;
-        const marker = `lead-reminded:${rec.id}:${due.stage}`;
-        if (node.store.db.prepare("SELECT 1 FROM kv WHERE k=?").get(marker))
+        if (node.store.db.prepare("SELECT 1 FROM kv WHERE k=?").get(`lead-reminded:${rec.id}:${due.stage}`))
             continue;
-        // A later stage covers the earlier one: mark every stage up to it as sent.
-        for (const s of LEAD_REMINDER_STAGES)
-            if (s.ms >= due.ms)
-                node.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?) ON CONFLICT(k) DO NOTHING").run(`lead-reminded:${rec.id}:${s.stage}`, now.toISOString());
         out.push({ record: rec, stage: due.stage });
     }
     return out;
+}
+/** Send each due reminder with `send`, then mark it sent. T1117: one whose send throws stays due for the next pass, and never
+ *  stops the others. A later stage covers the earlier one, so every stage up to it is marked. */
+export function sendLeadReminders(node, send, now = new Date()) {
+    for (const due of dueLeadReminders(node, now))
+        try {
+            send(due);
+            const ms = LEAD_REMINDER_STAGES.find((s) => s.stage === due.stage).ms;
+            for (const s of LEAD_REMINDER_STAGES)
+                if (s.ms >= ms)
+                    node.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?) ON CONFLICT(k) DO NOTHING").run(`lead-reminded:${due.record.id}:${s.stage}`, now.toISOString());
+        }
+        catch { /* still due: the next pass sends it */ }
 }

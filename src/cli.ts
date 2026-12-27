@@ -35,7 +35,7 @@ import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
 import { stopDecision, freshStopMail } from "./stop-hook.ts";
 import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
-import { dueLeadReminders, leadHistory } from "./lead-record.ts";
+import { leadHistory, sendLeadReminders } from "./lead-record.ts";
 import { backlogLine, projectBacklog } from "./project-backlog.ts";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode, type LeadState } from "./lead-seat.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, type SendProvenanceScope } from "./node.ts";
@@ -1470,13 +1470,14 @@ If the codes differ, do not approve: someone is in the middle.`);
       const remind = () => { try { if (!node.ownerPub) return; for (const p of dueReminders(node.store.db)) void notifyDesktop({ subtitle: "Policy expires soon",
         body: `${policySummary(p)} expires ${p.exp.slice(0, 16).replace("T", " ")}Z. Renew: agentmbx policy renew ${p.id.slice(-6)}` }); } catch { /* db busy */ } };
       // T892: owner lead records too, 7 days and 48 h ahead: the desktop (owner-key host) and the lead itself, which can ask the owner.
-      const remindLeads = () => { try { for (const { record: r, stage } of dueLeadReminders(node)) {
+      const remindLeads = () => { try { sendLeadReminders(node, ({ record: r, stage }) => {
         const when = r.exp.slice(0, 16).replace("T", " ") + "Z", renew = `agentmbx lead set ${r.agent} --project ${r.project} --ttl 180d`;
-        if (node.ownerPub) void notifyDesktop({ subtitle: "Project lead expires soon", body: `${r.agent} leads ${r.project} until ${when}. Renew: ${renew}` });
+        // The mail first: it can fail and be sent again (one key per stage), and a retry must not repeat the desktop notice.
         if (node.knownLocalName(r.agent)) node.send({ from: "mbx", to: [r.agent], kind: "alert", subject: `Your lead designation of ${r.project} lapses ${when} (${stage} notice)`,
           body: `The owner-signed record ${r.id} that makes you the lead of ${r.project} expires ${when}. Ask the owner (ask tool) to renew it: ${renew}. A lapse keeps you as lead only while you stay live; otherwise the owner is asked.` },
           undefined, undefined, undefined, undefined, { key: `lead-reminder:${r.id}:${stage}` });
-      } } catch { /* db busy: next hour */ } };
+        if (node.ownerPub) void notifyDesktop({ subtitle: "Project lead expires soon", body: `${r.agent} leads ${r.project} until ${when}. Renew: ${renew}` });
+      }); } catch { /* db busy: next hour */ } };
       setInterval(remind, 3600_000).unref(); remind();
       setInterval(remindLeads, 3600_000).unref(); remindLeads();
       // S2: mail that waited too long in a mailbox no session ever held goes back to its sender

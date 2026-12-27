@@ -314,7 +314,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       new Error(`the RPC worker did not start within ${RPC_WORKER_START_MS} ms`), { code: "E_RPC_WORKER" })), RPC_WORKER_START_MS); });
     try { await Promise.race([ready, slow]); } finally { clearTimeout(timer); }
   };
-  const run = (req: WorkerJob, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcAnswer> => {
+  const run = async (req: WorkerJob, pid: number, deadlineAt: number, peer?: PeerBinding): Promise<RpcAnswer> => {
     const flag = new Int32Array(new SharedArrayBuffer(4)), id = ++seq;
     if (hasWorker) worker ??= spawn();
     return new Promise((resolve) => {
@@ -404,7 +404,8 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       if (req.verb === "rpc.methods") return answer({ v: 1, id: req.id, ok: true, data: methodsData() });
       // T1003/T1088: the one worker starts with the first request that needs it, so its start overlaps that request's caller proof.
       // A daemon nobody calls holds no worker (its own isolate and store connection, about 27 MB RSS).
-      if (hasWorker) worker ??= spawn();
+      // T1117: a worker that cannot start is this request's answer, never a rejection that leaves the caller waiting.
+      if (hasWorker) try { worker ??= spawn(); } catch (e) { return answer(failure(req.id, "E_RPC_WORKER", (e as Error).message, "none")); }
       const deadlineAt = at + req.deadline_ms;
       let pid = 0, peer: PeerBinding | undefined;
       if (CALLER_VERBS.has(req.verb)) {

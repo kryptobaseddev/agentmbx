@@ -8,7 +8,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fingerprint, generateKeyPair, signData, verifyData } from "./crypto.js";
 import { installedAppPath } from "./service.js";
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
@@ -140,7 +140,7 @@ async function keychainSign(home, pub, canonicalJson, summary) {
             process.stderr.write(`[mbx] macOS will ask to let agentmbx-auth read your owner key: ${why} Choose "Always Allow", or run: agentmbx owner trust\n`);
             try {
                 const { notifyDesktop } = await import("./wake.js");
-                await notifyDesktop({ title: "AgentMBX is signing as you", subtitle: "macOS will ask for your owner key", body: `${why} Choose "Always Allow" so it stops asking.`, id: "agentmbx-owner-key" });
+                await notifyDesktop({ title: "AgentMBX is signing as you", subtitle: "macOS will ask for your owner key", body: `${signNotice(canonicalJson)} Choose "Always Allow" so it stops asking.`, id: "agentmbx-owner-key" });
             }
             catch { /* the stderr line above still says it */ }
         }
@@ -203,10 +203,22 @@ export async function ownerKeyTrust(action, helper = authHelperPath()) {
     // T908: a 0.5.86/0.5.87 helper prints "trusted" after rewriting only the access list; believe only a no-dialog read.
     return action === "set" && result === true ? ownerKeyTrust("check", helper) : result;
 }
-/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. */
+/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. T1117: the CLI's command word only; its
+ *  arguments can hold private values, and the request's own summary already says what is signed. */
 export function signRequester() {
-    const args = process.argv.slice(2).filter((a) => !/^--?(json|yes)$/.test(a)).join(" ").slice(0, 120);
-    return `agentmbx ${args || "(library call)"} (pid ${process.pid}, parent ${process.ppid})`;
+    const [, entry = "", word = ""] = process.argv;
+    const command = /^agentmbx(\.js)?$/.test(basename(entry)) && /^[a-z][a-z-]{0,30}$/.test(word) ? word : "(library call)";
+    return `agentmbx ${command} (pid ${process.pid}, parent ${process.ppid})`;
+}
+/** T1117: the desktop notice's text. A notice outlives the terminal and can show on a locked screen, so it names the kind of
+ *  request only; the full summary (recipients, subject) stays in the terminal and the helper's own prompt. */
+export function signNotice(canonicalJson) {
+    let type;
+    try {
+        type = JSON.parse(canonicalJson).type;
+    }
+    catch { /* unnamed below */ }
+    return `Signing: ${typeof type === "string" && /^[a-z][a-z-]{0,40}$/.test(type) ? type : "owner message"}. Requested by ${signRequester()}.`;
 }
 // ---- file backend -----------------------------------------------------------------------------------------------
 export function createOwnerKey(home, passphrase) {

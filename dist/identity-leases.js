@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NAME_RE } from "./envelope.js";
 import { noteLockedMiss, underWriteLock } from "./write-lock.js";
-import { _resetPsEvidenceCache, currentProcView, onProcLoop, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.js";
+import { _resetPsEvidenceCache, currentProcView, leaseEvidenceSink, loopSeams, onProcLoop, procSeams, psEvidenceTable, readLinuxProcess, readProcsFresh, recordedStartMatches, sleepSync, warmPsEvidenceTable } from "./proc.js";
 const callerContext = new AsyncLocalStorage();
 export const currentCaller = () => callerContext.getStore() ?? { pid: process.pid, invoker: process.ppid, env: process.env };
 /** Run fn (and everything it awaits) for another caller: every lease check inside proves that caller, never this process. */
@@ -66,6 +66,18 @@ export function inspectLeaseProcess(pid) {
 const EVIDENCE_CACHE_MS = 1_000;
 const EVIDENCE_CACHE_STALE_MS = 10 * EVIDENCE_CACHE_MS;
 const evidenceCache = new Map();
+/** T1077: a prefetch's kernel answers. A process we may not signal is not kept: the ps path judges it. */
+leaseEvidenceSink.keep = (pid, at, p) => {
+    if (p !== "gone")
+        try {
+            process.kill(pid, 0);
+        }
+        catch {
+            return false;
+        }
+    evidenceCache.set(pid, { value: p === "gone" ? { alive: false, start: null } : { alive: true, start: p.start }, at });
+    return true;
+};
 /**
  * Only an answer can be cached: a live process with its birth time, or a pid proven gone. An unknown answer (ps failed or
  * timed out, a pid missing from the table while it still answers signals, a process we may not signal) is returned but never
@@ -167,6 +179,17 @@ function psInspectBatch(requestedPids) {
     }
     return { at: Math.min(read?.at ?? at, at), found };
 }
+/** T1077: a cached "alive" is asked again with one signal 0 (not a read): gone is dead, and a process we may no longer signal is
+ *  unknown, as a cold lookup answers. */
+const probed = (pid, start) => {
+    try {
+        process.kill(pid, 0);
+        return { alive: true, start };
+    }
+    catch (e) {
+        return e.code === "ESRCH" ? { alive: false, start: null } : { alive: null, start };
+    }
+};
 /** T997: true when `pid`'s lease evidence answers from a cache now, with no read (this process, its parent, or a fresh entry). */
 export function evidenceSettled(pid) {
     if (pid === process.pid)
@@ -195,8 +218,10 @@ export function inspectLeaseProcesses(pids) {
             continue;
         }
         const cached = evidenceCache.get(pid);
-        if (cached && now - cached.at <= EVIDENCE_CACHE_MS)
-            out.set(pid, cached.value);
+        // On the MCP loop, what the kernel answered during this call holds however long the call then waited (T1077). sinceCall, not
+        // sinceMono: that one can be a shared ps table's older read time, which says nothing about this pid's own answer.
+        if (cached && (now - cached.at <= EVIDENCE_CACHE_MS || (onProcLoop() && cached.at >= loopSeams.sinceCall)))
+            out.set(pid, cached.value.alive === true ? probed(pid, cached.value.start) : cached.value);
         else
             missing.push(pid);
     }
