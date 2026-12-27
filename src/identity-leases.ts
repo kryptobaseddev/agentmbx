@@ -176,8 +176,12 @@ function psInspectBatch(requestedPids: number[]): { at: number; found: Map<numbe
   return { at: Math.min(read?.at ?? at, at), found };
 }
 
-/** T1077: proven gone now. A cached "alive" never outlives its process: this costs one signal-0 call, not a read. */
-const exited = (pid: number): boolean => { try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; } };
+/** T1077: a cached "alive" is asked again with one signal 0 (not a read): gone is dead, and a process we may no longer signal is
+ *  unknown, as a cold lookup answers. */
+const probed = (pid: number, start: string | null): ProcessEvidence => {
+  try { process.kill(pid, 0); return { alive: true, start }; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH" ? { alive: false, start: null } : { alive: null, start }; }
+};
 
 /** T997: true when `pid`'s lease evidence answers from a cache now, with no read (this process, its parent, or a fresh entry). */
 export function evidenceSettled(pid: number): boolean {
@@ -202,7 +206,7 @@ export function inspectLeaseProcesses(pids: number[]): Map<number, ProcessEviden
     // On the MCP loop, what the kernel answered during this call holds however long the call then waited (T1077). sinceCall, not
     // sinceMono: that one can be a shared ps table's older read time, which says nothing about this pid's own answer.
     if (cached && (now - cached.at <= EVIDENCE_CACHE_MS || (onProcLoop() && cached.at >= loopSeams.sinceCall)))
-      out.set(pid, cached.value.alive === true && exited(pid) ? { alive: false, start: null } : cached.value);
+      out.set(pid, cached.value.alive === true ? probed(pid, cached.value.start) : cached.value);
     else missing.push(pid);
   }
   // T968: under the store write lock only the caches answer; a miss is unknown, never a read (unknown still refuses).

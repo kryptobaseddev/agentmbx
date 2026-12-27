@@ -671,11 +671,14 @@ test("T760: owner session start/status/end go through the Keychain helper and ar
 });
 
 test("T1117: the notice shown before a macOS key dialog names the command, never its arguments", async () => {
-  const { signRequester } = await import("../src/owner.ts"), argv = process.argv;
+  const { signNotice, signRequester } = await import("../src/owner.ts"), argv = process.argv;
   try {
+    process.argv = ["node", "/x/bin/agentmbx.js", "owner", "send", "--to", "canary-to", "--subject", "canary subject"];
+    assert.match(signNotice(canonical({ v: 3, subject: "canary subject", to: ["canary-to"], body: "canary body" })), /^Signing: owner message\. Requested by agentmbx owner \(pid \d+, parent \d+\)\.$/);
+    assert.match(signNotice(canonical({ v: 1, type: "lead-mode", mode: "yolo" })), /^Signing: lead-mode\. /);
     process.argv = ["node", "/x/bin/agentmbx.js", "lead", "set", "private-name", "--reason", "private text"];
     assert.match(signRequester(), /^agentmbx lead \(pid \d+, parent \d+\)$/);
-    for (const other of [["node", "report.mjs", "--ticket", "private-name"], ["node", "report.mjs", "private-name"], ["node", "/x/bin/agentmbx.js", "--to", "private-name"], ["node"]]) {
+    for (const other of [["node", "report.mjs", "--ticket", "private-name"], ["node", "report.mjs", "private-name"], ["node", "/x/bin/agentmbx.js", "--to", "private-name"], ["node", "/x/bin/agentmbx-report.mjs", "private-name"], ["node"]]) {
       process.argv = other;
       assert.match(signRequester(), /^agentmbx \(library call\) \(pid \d+, parent \d+\)$/, other.join(" "));
     }

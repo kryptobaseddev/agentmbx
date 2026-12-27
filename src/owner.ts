@@ -139,7 +139,7 @@ async function keychainSign(home: string, pub: string, canonicalJson: string, su
       process.stderr.write(`[mbx] macOS will ask to let agentmbx-auth read your owner key: ${why} Choose "Always Allow", or run: agentmbx owner trust\n`);
       try {
         const { notifyDesktop } = await import("./wake.ts");
-        await notifyDesktop({ title: "AgentMBX is signing as you", subtitle: "macOS will ask for your owner key", body: `${why} Choose "Always Allow" so it stops asking.`, id: "agentmbx-owner-key" });
+        await notifyDesktop({ title: "AgentMBX is signing as you", subtitle: "macOS will ask for your owner key", body: `${signNotice(canonicalJson)} Choose "Always Allow" so it stops asking.`, id: "agentmbx-owner-key" });
       } catch { /* the stderr line above still says it */ }
     }
     const r = await runAuthHelper(helper, ["sign", file]);
@@ -197,8 +197,16 @@ export async function ownerKeyTrust(action: "check" | "set", helper = authHelper
  *  arguments can hold private values, and the request's own summary already says what is signed. */
 export function signRequester(): string {
   const [, entry = "", word = ""] = process.argv;
-  const command = /^agentmbx/.test(basename(entry)) && /^[a-z][a-z-]{0,30}$/.test(word) ? word : "(library call)";
+  const command = /^agentmbx(\.js)?$/.test(basename(entry)) && /^[a-z][a-z-]{0,30}$/.test(word) ? word : "(library call)";
   return `agentmbx ${command} (pid ${process.pid}, parent ${process.ppid})`;
+}
+
+/** T1117: the desktop notice's text. A notice outlives the terminal and can show on a locked screen, so it names the kind of
+ *  request only; the full summary (recipients, subject) stays in the terminal and the helper's own prompt. */
+export function signNotice(canonicalJson: string): string {
+  let type: unknown;
+  try { type = (JSON.parse(canonicalJson) as { type?: unknown }).type; } catch { /* unnamed below */ }
+  return `Signing: ${typeof type === "string" && /^[a-z][a-z-]{0,40}$/.test(type) ? type : "owner message"}. Requested by ${signRequester()}.`;
 }
 
 // ---- file backend -----------------------------------------------------------------------------------------------

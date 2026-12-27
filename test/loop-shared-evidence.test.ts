@@ -180,3 +180,14 @@ test("T1077: a running holder renews when its cached reading ages out during a s
   procSeams.psAsync = async (args, o) => { if (args.join(" ").includes("stat=")) throw new Error("timed out"); return slow(args, o); };
   assert.equal(await f.beat(0), "live");
 });
+
+test("T1077: a holder we may no longer signal is unknown on a cached reading too: not renewed, not expired", async t => {
+  const f = await fixture(t, 1, {}), kill = process.kill.bind(process);
+  assert.equal(await f.beat(0), "live");
+  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === f.pids[0] && signal === 0) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+  assert.equal(await f.beat(0), "IDENTITY_STATUS_UNKNOWN");
+  assert.equal(f.released(0), null);
+});
