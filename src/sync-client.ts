@@ -78,12 +78,14 @@ export function newSyncNonce(): string {
   return randomBytes(32).toString("base64url");
 }
 
+export type SyncSource = Omit<SyncSnapshot, "now" | "seq" | "full" | "contract" | "contractAllowsProjectPaths" | "contractAllowsProjectLeads" | "contractAllowsRepo" | "sentReceipts">;
+
 export interface SyncDeps {
   kv: Kv;
   fetch: typeof fetch;
   now: number;
   /** Called only when a new batch will be sent. Not called when unlinked, waiting, or resending. */
-  source: (ctx: { now: string; seq: number; full: boolean; contract: number; contractAllowsProjectPaths: boolean; contractAllowsProjectLeads: boolean; contractAllowsRepo: boolean; sentReceipts: string[]; lastAck?: string | null }) => Omit<SyncSnapshot, "now" | "seq" | "full" | "contract" | "contractAllowsProjectPaths" | "contractAllowsProjectLeads" | "contractAllowsRepo" | "sentReceipts">;
+  source: (ctx: { now: string; seq: number; full: boolean; contract: number; contractAllowsProjectPaths: boolean; contractAllowsProjectLeads: boolean; contractAllowsRepo: boolean; sentReceipts: string[]; lastAck?: string | null }) => SyncSource | Promise<SyncSource>;
   signer?: SyncSigner;
   audit?: (event: string, detail: Record<string, string | number | boolean>) => void;
 }
@@ -211,14 +213,16 @@ function clampSeconds(n: unknown, fallback: number): number {
 }
 
 export async function syncOnce(o: SyncDeps): Promise<SyncResult> {
-  const link = readLink(o.kv.get.bind(o.kv));
+  const linkRaw = o.kv.get(LINK_KEY);
+  const link = readLink(() => linkRaw);
   if (!link) return { outcome: "unlinked" };
   const contract = spoken(link);
   if (contract === null) {
     o.audit?.("sync.contract", { code: "sync.contract" });
     return { outcome: "sync.contract" };
   }
-  const state = readState(o.kv.get.bind(o.kv));
+  const stateRaw = o.kv.get(STATE_KEY);
+  const state = readState(() => stateRaw);
   if (o.now < state.next_at) return { outcome: "wait", next_at: state.next_at };
   let pending = state.pending;
   if (pending && !(typeof pending.built_at === "number" && o.now - pending.built_at <= PENDING_STALE_MS)) {
@@ -235,7 +239,11 @@ export async function syncOnce(o: SyncDeps): Promise<SyncResult> {
     const allowsLeads = contract >= PROJECT_LEADS_SINCE && link.project_leads === true;
     const allowsRepo = contract >= REPO_SINCE;
     const sentAt = new Date(o.now).toISOString();
-    const snap = o.source({ now: sentAt, seq, full: true, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, lastAck: state.acked_at ?? null });
+    const source = o.source({ now: sentAt, seq, full: true, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, lastAck: state.acked_at ?? null });
+    const snap = source instanceof Promise ? await source : source;
+    // Consent or a competing sync may have changed during asynchronous origin resolution.
+    if (source instanceof Promise && (o.kv.get(LINK_KEY) !== linkRaw || o.kv.get(STATE_KEY) !== stateRaw))
+      return { outcome: "wait", next_at: o.now };
     const common = { ...snap, now: sentAt, seq, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, fleetDigestSeen: state.fleet_digest ?? null };
     const fullTry: Projection = projectSync({ ...common, full: true });
     if (!fullTry.ok) {

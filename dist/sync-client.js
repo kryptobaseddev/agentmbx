@@ -163,7 +163,8 @@ function clampSeconds(n, fallback) {
     return Math.min(300, Math.max(5, Math.floor(v)));
 }
 export async function syncOnce(o) {
-    const link = readLink(o.kv.get.bind(o.kv));
+    const linkRaw = o.kv.get(LINK_KEY);
+    const link = readLink(() => linkRaw);
     if (!link)
         return { outcome: "unlinked" };
     const contract = spoken(link);
@@ -171,7 +172,8 @@ export async function syncOnce(o) {
         o.audit?.("sync.contract", { code: "sync.contract" });
         return { outcome: "sync.contract" };
     }
-    const state = readState(o.kv.get.bind(o.kv));
+    const stateRaw = o.kv.get(STATE_KEY);
+    const state = readState(() => stateRaw);
     if (o.now < state.next_at)
         return { outcome: "wait", next_at: state.next_at };
     let pending = state.pending;
@@ -189,7 +191,11 @@ export async function syncOnce(o) {
         const allowsLeads = contract >= PROJECT_LEADS_SINCE && link.project_leads === true;
         const allowsRepo = contract >= REPO_SINCE;
         const sentAt = new Date(o.now).toISOString();
-        const snap = o.source({ now: sentAt, seq, full: true, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, lastAck: state.acked_at ?? null });
+        const source = o.source({ now: sentAt, seq, full: true, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, lastAck: state.acked_at ?? null });
+        const snap = source instanceof Promise ? await source : source;
+        // Consent or a competing sync may have changed during asynchronous origin resolution.
+        if (source instanceof Promise && (o.kv.get(LINK_KEY) !== linkRaw || o.kv.get(STATE_KEY) !== stateRaw))
+            return { outcome: "wait", next_at: o.now };
         const common = { ...snap, now: sentAt, seq, contract, contractAllowsProjectPaths: allowsPaths, contractAllowsProjectLeads: allowsLeads, contractAllowsRepo: allowsRepo, sentReceipts: state.sent_receipts, fleetDigestSeen: state.fleet_digest ?? null };
         const fullTry = projectSync({ ...common, full: true });
         if (!fullTry.ok) {

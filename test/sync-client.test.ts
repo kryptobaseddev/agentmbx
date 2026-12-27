@@ -83,6 +83,46 @@ test("no link means no fetch and no source call", async () => {
   assert.equal(sources, 0);
 });
 
+test("T1131: a yielded snapshot cannot publish over a changed link or a newer pending batch", async () => {
+  for (const change of ["unlink", "consent", "pending", "unchanged"]) {
+    const kv = mem();
+    kv.set(LINK_KEY, JSON.stringify(link({ project_paths: true })));
+    const gate = Promise.withResolvers<void>();
+    let reads = 0, posts = 0;
+    const attempt = syncOnce({ kv, now: 100, signer: pop,
+      source: async () => { reads++; await gate.promise; return body(); },
+      fetch: async () => { posts++; return ok(1); },
+    });
+    assert.equal(reads, 1);
+    if (change === "unlink") kv.raw.delete(LINK_KEY);
+    if (change === "consent") kv.set(LINK_KEY, JSON.stringify(link({ project_paths: false })));
+    if (change === "pending") kv.set(STATE_KEY, JSON.stringify({ pending: { seq: 2, body: "newer", built_at: 100 } }));
+    const before = kv.get(STATE_KEY);
+    gate.resolve();
+    const result = await attempt;
+    if (change === "unchanged") {
+      assert.equal(result.outcome, "acked");
+      assert.equal(posts, 1);
+    } else {
+      assert.equal(result.outcome, "wait");
+      assert.equal(posts, 0);
+      assert.equal(kv.get(STATE_KEY), before);
+    }
+  }
+});
+
+test("T1131: waiting and resending never start an async lookup", async () => {
+  const kv = mem();
+  kv.set(LINK_KEY, JSON.stringify(link()));
+  kv.set(STATE_KEY, JSON.stringify({ next_at: 100, pending: { seq: 1, body: "{}", built_at: 0 } }));
+  let reads = 0;
+  const run = (now: number) => syncOnce({ kv, now, signer: pop,
+    source: async () => { reads++; return body(); }, fetch: async () => ok(1) });
+  assert.equal((await run(99)).outcome, "wait");
+  assert.equal((await run(100)).outcome, "acked");
+  assert.equal(reads, 0);
+});
+
 test("a strict 400 retries once without the status snapshot (T423)", async () => {
   const kv = mem();
   kv.set(LINK_KEY, JSON.stringify(link()));
