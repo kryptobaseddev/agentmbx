@@ -122,7 +122,8 @@
    "reason": "cli.ts:482-524: checklist via doctor(), --processes (processChecks), --json (agentmbx.doctor/v1, exit 0/2/1), --fix (retirePhantoms).",
    "tests": [
     "doctor-json.test.ts",
-    "doctor-processes.test.ts"
+    "doctor-processes.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "cli:doctor wake": {
@@ -2042,7 +2043,7 @@
   "module:src/cli.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115). T874 supplies the holder's profile when a Claude hook checks a busy name.",
+   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115). T874 supplies the holder's profile when a Claude hook checks a busy name. T879 moves the legacy relay drain into relayTick.",
    "tests": [
     "agy-cli-fallback.test.ts",
     "claude-launcher.test.ts",
@@ -2062,7 +2063,8 @@
     "provenance-reads-clear.test.ts",
     "setup-daemon.test.ts",
     "setup.test.ts",
-    "update.test.ts"
+    "update.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/cloud-key.ts": {
@@ -2283,7 +2285,7 @@
   "module:src/doctor.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "doctor.ts:214-275 distinguishes a matching daemon and live session bindings from actual receipt. Lines 338-390 surface stranded mail and project lead state. Lines 939-1036 share process and harness observations within one check. Lines 1169-1185 distinguish pending receipts, retries and delivery failures. The CLI needs both machine contracts at 1192-1202 and 1257-1263.",
+   "reason": "doctor.ts:214-275 distinguishes a matching daemon and live session bindings from actual receipt. Lines 338-390 surface stranded mail and project lead state. Lines 939-1036 share process and harness observations within one check. Lines 1169-1185 distinguish pending receipts, retries and delivery failures. The CLI needs both machine contracts at 1192-1202 and 1257-1263. T879 exposes pending v1 retries and queued mail.",
    "tests": [
     "agy-harness.test.ts",
     "claude-plugin.test.ts",
@@ -2334,7 +2336,8 @@
     "skill-links.test.ts",
     "stale-lease-sweep.test.ts",
     "startup-logs.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/enc-ad.ts": {
@@ -3729,7 +3732,7 @@
   "module:src/relay-client.ts": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, core.ts, hud.ts, relay-move.ts, sync-daemon.ts, but mostly for the one-liner relayFor; the rest is the legacy v1 transport (relayEnrol, relayDrainOutbox, relayPull) used only when relayTick reports a v1-only relay (cli.ts:1319). It has its own third copy of hop signing (pathname only) and deletes the outbox row on any HTTP 200 with no signed accept. Move relayFor into relay-v2.ts (or config) and retire the v1 path once no v1 relay remains.",
+   "reason": "Legacy v1 transport plus relayFor, shared by the CLI, core, HUD, relay move and sync daemon. T879: an unpinned 404 still reaches it through relayTick. Require a stored count of one per sealed push and only ack a processed prefix. No signed storage receipt or epoch in v1. Retire this third hop signer with v1 when support ends.",
    "tests": [
     "relay-client.test.ts",
     "relay-move.test.ts"
@@ -3771,10 +3774,11 @@
   "module:src/relay-pace.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Daemon relay pass pacing (relayTick, relayDue, Retry-After, idle backoff); imported by cli.ts and relay-v2.ts (rememberMinPoll). It is the orchestrator of the v2 pass and small; could fold into relay-v2 but has a distinct, tested responsibility.",
+   "reason": "Daemon relay pacing (relayTick, relayDue, Retry-After, idle backoff). cli.ts calls it before the LAN pass. T879: both protocol versions now share the outbox retry schedule. relay-v2.ts uses rememberMinPoll.",
    "tests": [
     "relay-poll-interval.test.ts",
-    "cross-device-wake.test.ts"
+    "cross-device-wake.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/relay-stateless.ts": {
@@ -3803,14 +3807,15 @@
   "module:src/relay-v2.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer.",
+   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer. T879 shares quarantine and audit writes with v1.",
    "tests": [
     "relay-crash-drills.test.ts",
     "relay-enrolment.test.ts",
     "relay-grant.test.ts",
     "relay-recovery.test.ts",
     "relay-v2.test.ts",
-    "cross-device-wake.test.ts"
+    "cross-device-wake.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/relay.ts": {
@@ -4322,7 +4327,7 @@
   "relay-http:/v1/relay/ack": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy v1 cursor ack (src/relay.ts:599); the daemon calls it only when relayRoute reports a v1-only relay (src/cli.ts:1319 via relay-client.ts:110). Every relay in use runs this repo's `relay serve` (agentmbx-cloud apps/relay pins it, healthcheck /v2/relay/info), so fold into /v2/relay/ack and retire after old clients age out.",
+   "reason": "Legacy cursor ack (relay.ts, relay-client.ts). T879: only accepted, duplicate or durably quarantined items advance the prefix. Local failures stop it. Unpaired mail waits off the queue for signature verification against the later pin. A failed ack leaves the local cursor for replay. Consolidate under /v2/relay/ack once legacy clients retire.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts"
@@ -4361,7 +4366,7 @@
   "relay-http:/v1/relay/messages": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy v1 push/pull queue (src/relay.ts:592, 598) used only by relayDrainOutbox/relayPull for a v1-only relay (src/cli.ts:1319); /v2/relay/items supersedes it with epochs, accept receipts and sender lists. Merge into /v2/relay/items and retire with /v1/relay/ack.",
+   "reason": "Legacy v1 push and pull queue. T879: relayTick can reach this on a v2 info 404 without a pinned key. relayDrainOutbox requires a single target host, checks the stored count and retries by ID. Multi-host mail stays queued for direct delivery. Migrate to /v2/relay/items for per-host targeting, signed accepts, epochs and sender lists.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts",
@@ -4634,12 +4639,8 @@
    "detail": "Every daemon relay test (relay-v2, relay-crash-drills, relay-grant, relay-poll-interval) runs against the in-process reference RelayCore (src/relay.ts), not the production relay-cf. Only relay-stateless.test checks hop signing byte for byte against relay-cf, and relay-v2.ts signs hops with its own private hop() copy, so wire drift in the daemon's cross-device path would go unnoticed."
   },
   {
-   "id": "relay-v1-drain-deletes-on-200",
-   "detail": "relay-client.ts relayDrainOutbox drops the outbox row on any HTTP 200 with no signed relay accept, and relayPull acks the cursor regardless of receive outcome; relay-client.test covers only the happy path. No test proves mail is not lost when a v1 relay answers 200 without storing, or when receive rejects an item before the ack."
-  },
-  {
    "id": "daemon-relay-pass-composition",
-   "detail": "T880. src/cli.ts:1418–1429 runs relayTick, LAN delivery, receipts, wakes and permissions, conditional v1 drain and pull, settlement, relay move, then lease renewal. Loopback coverage in cross-device-wake.test.ts does not establish this order or recovery after mid-pass move or renewal failures."
+   "detail": "T880. src/cli.ts runs relayTick (v2 or legacy v1), LAN delivery, receipts, wakes and permissions, settlement, relay move, then lease renewal. Loopback coverage in cross-device-wake.test.ts and relay-client.test.ts does not establish the entire order or recovery after mid-pass move or renewal failures."
   },
   {
    "id": "wake-contract-capabilities-unenforced",

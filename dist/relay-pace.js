@@ -1,3 +1,4 @@
+import { relayDrainOutbox, relayPull } from "./relay-client.js";
 import { RELAY_AFTER_ATTEMPTS, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute } from "./relay-v2.js";
 export const DEFAULT_RELAY_POLL_MS = 2000;
 export const DEFAULT_RELAY_IDLE_FACTOR = 4;
@@ -91,8 +92,7 @@ export function retryAfterMs(v, now = Date.now()) {
     return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_POLL_MS) : null;
 }
 /**
- * One daemon tick's relay work (v2 push and receive), when due. A v1-only relay reports mode "v1" and the caller runs its
- * v1 drain after the LAN pass, as before. Every fetch of the pass is watched for 429 so Retry-After holds the next pass.
+ * Both protocols try due rows before the LAN pass advances their backoff. Watch every fetch for Retry-After.
  */
 export async function relayTick(node, relay, o = {}) {
     const now = o.now ?? Date.now(), env = o.env ?? process.env, f0 = o.f ?? fetch;
@@ -115,6 +115,11 @@ export async function relayTick(node, relay, o = {}) {
         const pushed = await relayPushOutbox(node, route.session, now);
         moved += pushed.accepted + pushed.rejected + await relayPushReceipts(node, route.session, now);
         moved += await relayReceive(node, route.session);
+    }
+    else if (route.mode === "v1") {
+        moved += (await relayDrainOutbox(node, relay, f, now)).pushed;
+        if (limited === null)
+            moved += await relayPull(node, relay, f, now);
     }
     if (limited !== null)
         p.retryAfter = now + limited;

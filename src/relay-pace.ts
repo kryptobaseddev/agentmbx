@@ -8,6 +8,7 @@
 //  - never before a 429's Retry-After (capped at 1 h), outbound work included.
 // relaySettle is local-only and stays on every tick (the caller runs it).
 import type { MbxNode } from "./node.ts";
+import { relayDrainOutbox, relayPull } from "./relay-client.ts";
 import { RELAY_AFTER_ATTEMPTS, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute } from "./relay-v2.ts";
 
 export const DEFAULT_RELAY_POLL_MS = 2000;
@@ -94,8 +95,7 @@ export function retryAfterMs(v: string | null, now = Date.now()): number | null 
 export type RelayTick = { ran: false; due: RelayDue } | { ran: true; due: RelayDue; mode: "v2" | "v1" | "skip"; why?: string; moved: number };
 
 /**
- * One daemon tick's relay work (v2 push and receive), when due. A v1-only relay reports mode "v1" and the caller runs its
- * v1 drain after the LAN pass, as before. Every fetch of the pass is watched for 429 so Retry-After holds the next pass.
+ * Both protocols try due rows before the LAN pass advances their backoff. Watch every fetch for Retry-After.
  */
 export async function relayTick(node: MbxNode, relay: string, o: { now?: number; f?: typeof fetch; env?: NodeJS.ProcessEnv } = {}): Promise<RelayTick> {
   const now = o.now ?? Date.now(), env = o.env ?? process.env, f0 = o.f ?? fetch;
@@ -116,6 +116,9 @@ export async function relayTick(node: MbxNode, relay: string, o: { now?: number;
     const pushed = await relayPushOutbox(node, route.session, now);
     moved += pushed.accepted + pushed.rejected + await relayPushReceipts(node, route.session, now);
     moved += await relayReceive(node, route.session);
+  } else if (route.mode === "v1") {
+    moved += (await relayDrainOutbox(node, relay, f, now)).pushed;
+    if (limited === null) moved += await relayPull(node, relay, f, now);
   }
   if (limited !== null) p.retryAfter = now + limited;
   // Idle backoff only for a pass that reached a v2 relay and found nothing; work, errors and v1 keep the base interval.

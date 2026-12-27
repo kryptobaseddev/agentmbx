@@ -9,10 +9,13 @@ import { openBody } from "../src/body-encryption.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import type { SqliteRelayStore } from "../src/relay-store.ts";
 import { relayDrainOutbox, relayEnrol, relayFor, relayPull } from "../src/relay-client.ts";
+import { relayTick } from "../src/relay-pace.ts";
+import { doctor } from "../src/doctor.ts";
+import { flushOutbox } from "../src/http.ts";
 
 const pair = (a: MbxNode, b: MbxNode, addr: string) => {
   a.addApprovedPeer({ host: b.host, pubkey: b.key.publicKey, owner_pubkey: null, addr }, "fixture");
-  b.addApprovedPeer({ host: a.host, pubkey: a.key.publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
+  b.addApprovedPeer({ host: a.host, pubkey: a.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
 };
 
 test("relayFor reads MBX_RELAY_URL first, then config.json", () => {
@@ -32,17 +35,24 @@ test("relayFor reads MBX_RELAY_URL first, then config.json", () => {
   }
 });
 
-test("an offline paired peer receives sealed mail purely over the relay", async (t) => {
+async function pairedRelay(t: import("node:test").TestContext) {
   const homes = [mkdtempSync(join(tmpdir(), "mbx-rc-a-")), mkdtempSync(join(tmpdir(), "mbx-rc-b-"))];
   const a = new MbxNode(homes[0], { host: "alpha" }), b = new MbxNode(homes[1], { host: "beta" });
   const core = new RelayCore();
   const server = await startRelayServer(core, 0, "127.0.0.1");
   t.after(() => { a.close(); b.close(); homes.forEach((h) => rmSync(h, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return new Promise<void>((r) => server.close(() => r())); });
   const relay = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  pair(a, b, "unused"); // LAN addr deliberately dead: the relay is the only path
+  pair(a, b, "127.0.0.1:1"); // LAN addr deliberately dead: the relay is the only path
   assert.equal(await relayEnrol(a, relay), true);
   assert.equal(await relayEnrol(b, relay), true);
   assert.equal(core.getEncAd("beta")?.enc_pub, b.encKey.publicKey, "enrolment publishes the enc key for sealing");
+  const send = (subject: string) => a.send({ from: "alice", to: ["bob@beta"], subject, body: "private" });
+  const queued = () => core.inspect(b.key.publicKey);
+  return { a, b, core, relay, send, queued };
+}
+
+test("an offline paired peer receives sealed mail purely over the relay", async (t) => {
+  const { a, b, core, relay } = await pairedRelay(t);
 
   a.send({ from: "alice", to: ["bob@beta"], subject: "via relay", body: "sealed for the offline peer" });
   assert.equal(a.store.db.prepare("SELECT COUNT(*) n FROM outbox").get()!.n, 1);
@@ -64,6 +74,227 @@ test("an offline paired peer receives sealed mail purely over the relay", async 
   const again = await relayPull(b, relay);
   assert.equal(again, 0);
   assert.equal(b.inbox("bob").length, 1, "duplicate ids never re-deliver");
+});
+
+async function gamma(t: import("node:test").TestContext, relay: string) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-rc-c-"));
+  const c = new MbxNode(home, { host: "gamma" });
+  t.after(() => { c.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  assert.equal(await relayEnrol(c, relay), true);
+  return c;
+}
+
+test("T879: v1 leaves multi-host mail intact for LAN and delivers later mail for either host", async (t) => {
+  const { a, b, relay, core } = await pairedRelay(t);
+  const c = await gamma(t, relay);
+  pair(a, c, "127.0.0.1:1");
+  const to = ["bob@beta", "cam@gamma"];
+  const { envelope: { id } } = a.send({ from: "alice", to, subject: "both", body: "shared" });
+  const remaining = () => a.store.db.prepare("SELECT host FROM outbox WHERE msg_id=? ORDER BY host").all(id).map(r => r.host);
+  assert.deepEqual(await relayDrainOutbox(a, relay), { pushed: 0, failed: 2 });
+  assert.deepEqual(remaining(), ["beta", "gamma"]);
+  for (const peer of [b, c]) assert.equal(core.inspect(peer.key.publicKey).length, 0);
+  a.send({ from: "alice", to: ["cam@gamma"], subject: "later", body: "later" });
+  a.send({ from: "alice", to: ["bob@beta", "bev@beta"], subject: "same host", body: "beta" });
+  assert.deepEqual(await relayDrainOutbox(a, relay), { pushed: 2, failed: 2 });
+  assert.deepEqual(remaining(), ["beta", "gamma"]);
+  assert.deepEqual(JSON.parse(String(a.store.db.prepare("SELECT envelope FROM messages WHERE id=?").get(id)?.envelope)).to, to);
+  assert.equal(await relayPull(c, relay), 1);
+  assert.equal(c.inbox("cam")[0].body, "later");
+  assert.equal(await relayPull(b, relay), 1);
+  for (const name of ["bob", "bev"]) assert.equal(b.inbox(name)[0].body, "beta");
+});
+
+test("T879: a v1 200 must confirm storage, and losing a response retries the same ID", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  send("retry");
+  const local = () => a.store.db.prepare("SELECT msg_id FROM outbox").get()?.msg_id;
+  const id = local();
+  for (const reply of [{}, null, { stored: 0 }, { stored: "1" }, { stored: 1, error: "full" }]) {
+    const result = await relayDrainOutbox(a, relay, async (input, init) =>
+      String(input).endsWith("/messages") ? Response.json(reply) : fetch(input, init));
+    assert.deepEqual(result, { pushed: 0, failed: 1 });
+    assert.equal(local(), id);
+    assert.equal(queued().length, 0);
+  }
+  await relayDrainOutbox(a, relay, async (input, init) => {
+    const r = await fetch(input, init);
+    if (!String(input).endsWith("/messages")) return r;
+    await r.text();
+    throw new Error("lost reply after storage");
+  });
+  assert.equal(local(), id);
+  assert.deepEqual(await relayDrainOutbox(a, relay), { pushed: 1, failed: 0 });
+  assert.equal(local(), undefined);
+  assert.deepEqual(queued().map(r => r.envelope.id), [id]);
+  assert.equal(await relayPull(b, relay), 1);
+  assert.equal(b.inbox("bob").length, 1);
+});
+
+async function warnings(node: MbxNode, relay: string) {
+  const old = process.env.MBX_RELAY_URL;
+  process.env.MBX_RELAY_URL = relay;
+  try {
+    const rows = await doctor({ home: node.home, cmd: ["agentmbx"], which: () => null, useClis: false } as never, node.home, { peerTimeoutMs: 10 });
+    return rows.filter(c => c.level === "warn").map(c => c.label).join("\n");
+  } finally { if (old === undefined) delete process.env.MBX_RELAY_URL; else process.env.MBX_RELAY_URL = old; }
+}
+
+test("T879: an unpinned 404 reaches v1 and shares the LAN retry schedule and Retry-After", async (t) => {
+  const { a, relay, send, queued } = await pairedRelay(t);
+  send("held");
+  const now = Date.now(), row = () => a.store.db.prepare("SELECT msg_id, next_at FROM outbox").get();
+  const id = String(row()!.msg_id);
+  let pushes = 0;
+  const f: typeof fetch = async (input, init) => {
+    if (String(input).endsWith("/v2/relay/info")) return new Response(null, { status: 404 });
+    if (String(input).endsWith("/messages") && ++pushes === 1) return new Response(null, { status: 429, headers: { "retry-after": "60" } });
+    return fetch(input, init);
+  };
+  const tick = (at: number) => relayTick(a, relay, { f, now: at, env: {} });
+  const first = await tick(now);
+  assert.ok(first.ran && first.mode === "v1");
+  await flushOutbox(a, now);
+  await tick(now + 5_000);
+  await flushOutbox(a, now + 5_000);
+  await tick(now + 9_000);
+  assert.equal(pushes, 0);
+  await tick(now + 15_000);
+  assert.equal(pushes, 1);
+  await flushOutbox(a, now + 15_000);
+  assert.match(await warnings(a, relay), new RegExp("v1 relay mail still queued.*" + id));
+  assert.equal((await tick(now + 36_000)).due.why, "retry-after");
+  await tick(now + 75_000);
+  assert.equal(pushes, 2);
+  assert.equal(row(), undefined);
+  assert.deepEqual(queued().map(r => r.envelope.id), [id]);
+  assert.doesNotMatch(await warnings(a, relay), /v1 relay mail still queued/);
+});
+
+test("T879: an unpaired v1 sender cannot block later mail and pairing verifies and delivers it once", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  const c = await gamma(t, relay);
+  c.addApprovedPeer({ host: b.host, pubkey: b.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  const first = c.send({ from: "cam", to: ["bob@beta"], subject: "held", body: "held" });
+  c.send({ from: "cam", to: ["bob@beta"], subject: "forged", body: "forged" });
+  assert.equal((await relayDrainOutbox(c, relay)).pushed, 2);
+  send("good");
+  await relayDrainOutbox(a, relay);
+  const tamper: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init);
+    if (!String(input).includes("/messages?")) return response;
+    const page = await response.json() as { items: { envelope: { subject: string } }[] };
+    page.items[1].envelope.subject += "!";
+    return Response.json(page);
+  };
+  assert.equal(await relayPull(b, relay, tamper), 1);
+  assert.equal(queued().length, 0);
+  assert.deepEqual(b.inbox("bob").map(m => m.subject), ["good"]);
+  const reasons = () => b.store.db.prepare("SELECT reason FROM relay_quarantine ORDER BY seq").all().map(r => r.reason);
+  assert.deepEqual(reasons(), ["rejected:host not paired", "rejected:host not paired"]);
+  assert.equal(await relayPull(b, relay), 0);
+  b.addApprovedPeer({ host: c.host, pubkey: c.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  b.store.db.exec("CREATE TEMP TRIGGER fail_replay BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  assert.equal(await relayPull(b, relay), 0);
+  assert.deepEqual(reasons(), ["rejected:host not paired", "rejected:bad signature"]);
+  b.store.db.exec("DROP TRIGGER fail_replay");
+  assert.equal(await relayPull(b, relay), 1);
+  assert.equal(await relayPull(b, relay), 0);
+  assert.deepEqual(reasons(), ["rejected:bad signature"]);
+  assert.equal(b.inbox("bob").filter(m => m.id === first.envelope.id).length, 1);
+  assert.equal(b.inbox("bob").length, 2);
+});
+
+test("T879: a local write failure stops the v1 cursor, a lost ack replays only duplicates", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  for (const name of ["first", "second", "third"]) send(name);
+  await relayDrainOutbox(a, relay);
+  const ids = queued().map(r => r.envelope.id);
+  b.store.db.exec(`CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON messages WHEN NEW.id='${ids[1]}'
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  const now = Date.now();
+  assert.equal(await relayPull(b, relay, fetch, now), 1);
+  assert.deepEqual(queued().map(r => r.envelope.id), ids.slice(1));
+  assert.match(await warnings(b, relay), /v1 relay pull paused.*local receive failed/);
+  b.store.db.exec("DROP TRIGGER fail_insert");
+  assert.equal(await relayPull(b, relay, fetch, now + 1), 0, "wait for backoff");
+  const lost: typeof fetch = (input, init) => String(input).endsWith("/ack")
+    ? Promise.resolve(new Response("", { status: 503 })) : fetch(input, init);
+  assert.equal(await relayPull(b, relay, lost, now + 60_000), 2);
+  assert.equal(queued().length, 2);
+  assert.equal(await relayPull(b, relay, fetch, now + 120_000), 2);
+  assert.equal(queued().length, 0);
+  assert.equal(b.inbox("bob").length, 3);
+  assert.doesNotMatch(await warnings(b, relay), /v1 relay pull paused/);
+});
+
+test("T879: lost response after remote ack clears on an empty retry without skipping new mail", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  send("one");
+  await relayDrainOutbox(a, relay);
+  const now = Date.now();
+  const lost: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init);
+    if (!String(input).endsWith("/ack")) return response;
+    await response.text();
+    return Response.json({});
+  };
+  assert.equal(await relayPull(b, relay, lost, now), 1);
+  assert.equal(queued().length, 0);
+  assert.equal(b.store.get(`relay-cursor:${relay}`) ?? null, null);
+  assert.match(await warnings(b, relay), /ack unconfirmed/);
+  assert.equal(await relayPull(b, relay, fetch, now + 5_000), 0);
+  assert.doesNotMatch(await warnings(b, relay), /ack unconfirmed/);
+  send("two");
+  await relayDrainOutbox(a, relay);
+  assert.equal(await relayPull(b, relay, fetch, now + 6_000), 1);
+  assert.equal(b.inbox("bob").length, 2);
+});
+
+test("T879: invalid sequence order and a throwing receiver cannot discard queued mail", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  send("one"); send("two");
+  await relayDrainOutbox(a, relay);
+  const now = Date.now(), receive = b.receive.bind(b);
+  const reordered: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init);
+    if (!String(input).includes("/messages?")) return response;
+    const page = await response.json() as { items: unknown[] };
+    page.items.reverse();
+    return Response.json(page);
+  };
+  assert.equal(await relayPull(b, relay, reordered, now), 0);
+  b.receive = () => { throw new Error("disk busy"); };
+  assert.equal(await relayPull(b, relay, fetch, now + 60_000), 0);
+  assert.equal(queued().length, 2);
+  b.receive = receive;
+  assert.equal(await relayPull(b, relay, fetch, now + 120_000), 2);
+  assert.equal(queued().length, 0);
+});
+
+test("T879: a permanently malformed item is recorded before ack and cannot block the next item", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  send("bad"); send("tampered"); send("good");
+  await relayDrainOutbox(a, relay);
+  const id = queued()[0].envelope.id;
+  const malformed: typeof fetch = async (input, init) => {
+    if (String(input).endsWith("/ack")) {
+      const row = b.store.db.prepare("SELECT item_id,reason FROM relay_quarantine WHERE relay=?").get(relay);
+      assert.equal(row?.item_id, id);
+      assert.match(String(row?.reason), /bad from/);
+      assert.equal(b.store.db.prepare("SELECT COUNT(*) n FROM relay_quarantine WHERE reason='rejected:bad signature'").get()?.n, 1);
+      assert.equal(b.store.db.prepare("SELECT COUNT(*) n FROM audit WHERE event='relay.quarantined'").get()?.n, 2);
+    }
+    const r = await fetch(input, init);
+    if (!String(input).includes("/messages?")) return r;
+    const page = await r.json() as { items: { envelope: { from: unknown; subject: string } }[] };
+    page.items[0].envelope.from = null;
+    page.items[1].envelope.subject += "!";
+    return Response.json(page);
+  };
+  assert.equal(await relayPull(b, relay, malformed), 1);
+  assert.equal(queued().length, 0);
+  assert.equal(b.inbox("bob").length, 1);
 });
 
 test("relayDrainOutbox refuses to push plaintext when the peer published no enc key", async (t) => {

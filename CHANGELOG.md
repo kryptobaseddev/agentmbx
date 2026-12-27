@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.124
+
+- **Safer mail delivery on older v1 relays (T879).** A successful HTTP response could erase outgoing mail before the relay confirmed storage. A message to several hosts could reach only the first one, and a receiver could discard mail it couldn't save. AgentMBX now waits for storage confirmation, keeps multi-host mail queued for direct delivery, and retries local write failures. It sets rejected mail aside so later messages can arrive. Once you pair a sender, AgentMBX checks its signature before delivering held mail. This update cannot recover copies already lost.
+
 ## 0.5.123
 
 - **No more surprise macOS dialogs when AgentMBX signs or reads its status (T1134).** Release 0.5.120 changed the signing helper, so macOS dropped its "Always Allow", and every signature, even `agentmbx owner autonomy status`, opened a dialog and waited up to five minutes. The helper now reads your owner key with dialogs off, so these commands stop at once and name the command that fixes it, `agentmbx owner trust`. Setup and doctor report it too. This release changes the helper once more: **run `agentmbx owner trust` once at each Mac that signs, and choose "Always Allow".** Later releases keep that approval until the helper changes again.
