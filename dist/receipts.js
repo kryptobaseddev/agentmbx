@@ -243,10 +243,24 @@ export function assertKnownRecipients(node, to) {
     const lines = unknown.map((n) => { const s = suggestNames(node, n); return `"${n}" is not an agent on ${node.host}${s.length ? `; did you mean ${s.join(", ")}?` : ""}`; });
     throw Object.assign(new Error(`not sent: ${lines.join("; ")}. List agents with mbx_agents; a mailbox exists once an agent has held it.`), { code: "UNKNOWN_RECIPIENT" });
 }
+/** The truth ladder for sender queries, waits and push. inspected and returned sit below read and acked: they are never reported as either. */
+export const TRUTH_ORDER = ["queued", "handed-over", "delivered", "notified", "inspected", "returned", "read", "acked"];
+export const receiptRank = (s) => TRUTH_ORDER.indexOf(s);
+/** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
+export function receiptTruth(r) {
+    if (r.state === "read" && r.note === "metadata")
+        return "inspected";
+    // Ack notes are free text. Only the complete notices written by stranded.ts denote returns.
+    if (r.state === "acked" && r.note && (r.note === "stranded: no sender to return it to" ||
+        /^returned to sender after \d+(?:\.\d+)?(?:e[+-]\d+)? days \(mailbox never established\)$/.test(r.note) ||
+        /^phantom mailbox retired: addressed to [^@\s]+@[^@\s]+, which received it there$/.test(r.note)))
+        return "returned";
+    return TRUTH_ORDER.includes(r.state) ? r.state : "queued";
+}
 /** The sender summary needs the recorded delivery, never the holder's current process or audit history. */
 function localDeliveryRows(node, id, summary = false) {
     const note = summary
-        ? `CASE WHEN d.state='notified' AND d.note='untaken' AND ${LIVE_DELIVERY_SQL} THEN 'untaken' END`
+        ? `CASE WHEN d.state='notified' AND d.note='untaken' AND ${LIVE_DELIVERY_SQL} THEN 'untaken' WHEN d.state IN ('read','acked') THEN d.note END`
         : "d.note";
     return node.store.db.prepare(`SELECT d.agent,d.state,d.updated_at,${note} AS note
     FROM deliveries d WHERE d.msg_id=? ORDER BY d.agent`).all(id);
@@ -262,7 +276,13 @@ export function deliveryReceipts(node, m, now = Date.now()) {
             liveness: `${live.state}: ${live.detail}`,
             ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}) };
     });
-    return [...local, ...remoteDeliveryReceipts(node, m)];
+    const rows = [...local, ...remoteDeliveryReceipts(node, m)];
+    for (const row of rows) {
+        const truth = receiptTruth(row);
+        if (truth !== row.state)
+            row.truth = truth;
+    }
+    return rows;
 }
 function remoteDeliveryReceipts(node, m) {
     // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
@@ -290,7 +310,7 @@ function remoteDeliveryReceipts(node, m) {
 // "notified" with note "desktop" means only the owner saw a desktop notice: no agent session was told.
 // Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice. "untaken" (T801) means a session
 // wake was accepted but the session has not read the mail for UNTAKEN_AFTER_MS.
-export const receiptLine = (r) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
+export const receiptLine = (r) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
     + `${r.wake ? ` · ${r.wake}` : ""}`
     + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 const DELIVERY_RANKS = new Set(["queued", "delivered", "notified", "read", "acked"]);
@@ -315,9 +335,9 @@ export function ownDelivery(node, agent, _now = Date.now(), limit = OWN_DELIVERY
     for (const m of page) {
         const local = localDeliveryRows(node, m.id, true).map((d) => ({ address: `${d.agent}@${node.host}`, state: d.state, note: d.note, outbox: undefined }));
         for (const r of [...local, ...remoteDeliveryReceipts(node, m)]) {
-            const state = r.state === "handed-over" ? "accepted" : DELIVERY_RANKS.has(r.state) ? r.state : null;
-            if (!state)
+            if (r.state !== "handed-over" && !DELIVERY_RANKS.has(r.state))
                 continue;
+            const truth = receiptTruth(r), state = truth === "handed-over" ? "accepted" : truth;
             items.push({
                 id: m.id, peer: r.address, state,
                 ...(state === "notified" && r.note === "untaken" ? { wake: "untaken" } : {}),

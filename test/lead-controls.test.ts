@@ -316,6 +316,9 @@ test("T597 AC2: inspection, administrative return and forwarding never become a 
   w.n.markRead([{ id: peek }], "bob", { mode: "metadata" });
   assert.equal(receiptTruth({ state: "read", note: "metadata" }), "inspected");
   assert.equal(receiptTruth({ state: "acked", note: "returned to sender after 14 days (mailbox never established)" }), "returned");
+  assert.equal(receiptTruth({ state: "acked", note: "returned to sender after 0.5 days (mailbox never established)" }), "returned");
+  assert.equal(receiptTruth({ state: "acked", note: "stranded: no sender to return it to" }), "returned");
+  assert.equal(receiptTruth({ state: "acked", note: "phantom mailbox retired: addressed to bob@alpha, which received it there" }), "returned");
   const fwd = w.mail("bob", { from: "sam", kind: "request" });
   w.member("dana");
   moveUnread(w.n, "bob", "dana", { authority: "owner", route: false });

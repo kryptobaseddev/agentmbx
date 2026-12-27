@@ -2780,7 +2780,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_delivery", {
         title: "Your own outgoing delivery",
-        description: "Recent sends, oldest first. Limit 1–100 (default 100) keeps all recipients per send. States include accepted, queued, delivered, notified, read and acked. On notified rows wake=untaken means the session was woken but mail stayed unread. Queued errors show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Next: mbx_sent for older history.",
+        description: "Recent sends, oldest first. Limit 1–100 (default 100) keeps all recipients per send. States include accepted, queued, delivered, notified, inspected, returned, read and acked. On notified rows wake=untaken means the session was woken but mail stayed unread. Queued errors show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Next: mbx_sent for older history.",
         inputSchema: { limit: z.number().int().min(1).max(OWN_DELIVERY_LIMIT).optional() },
         annotations: { readOnlyHint: true },
     }, ({ limit }) => {
@@ -2790,7 +2790,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_sent", {
         title: "What happened to mail you sent",
-        description: "Sent history on this host, oldest first. Save next_cursor to continue. Each recipient shows delivery, notification, read, ack, note, did, liveness and paired-host queue state. Next: mbx_delivery for recent sends (limit counts newest messages), mbx_thread for the conversation.",
+        description: "Sent history on this host, oldest first. Save next_cursor to continue. Use truth when present, else state. Includes note, did, liveness and paired-host queue state. Next: mbx_delivery for recent sends (limit counts newest messages), mbx_thread for the conversation.",
         inputSchema: { cursor: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).default(20) },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit }) => {
@@ -2801,7 +2801,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_receipts", {
         title: "Receipts for one message you sent",
-        description: "Sender receipts for one message id you sent from this host: per recipient delivered → notified → read → acked, the recipient's note and did line, and an attestation signed by the recipient's host (a paired host's own signed receipt, re-verified; for this host, signed now with its host key). summary counts recipients at each state. Next: mbx_thread for the conversation, or mbx_sent to page through everything you sent.",
+        description: "Receipts for one message you sent here. Use truth and summary for progress. Inspection and administrative return count only as delivery. Includes raw state, note, did and host attestation (re-verified on paired receipts, self-signed locally). Next: mbx_thread for replies or mbx_sent for history.",
         inputSchema: { id: z.string().min(6).max(40) },
         annotations: { readOnlyHint: true },
     }, ({ id }) => {

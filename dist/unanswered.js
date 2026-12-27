@@ -28,7 +28,7 @@ export function autoAckRead(store, ids, agent, now = Date.now()) {
 export function unansweredMail(node, agent, age, now = Date.now(), o = {}) {
     return node.store.db.prepare(`SELECT m.id id, m.kind kind, m.from_addr "from", d.updated_at read_at, d.note note
     FROM deliveries d JOIN messages m ON m.id=d.msg_id
-    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'')<>'unanswered'" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK} AND ${LIVE_DELIVERY_SQL}
+    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'') NOT IN ('unanswered','metadata')" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK} AND ${LIVE_DELIVERY_SQL}
       AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to=m.id AND r.from_addr=?)
     ORDER BY d.updated_at DESC LIMIT 20`).all(agent, iso(now - age), iso(now - LOOKBACK_MS), `${agent}@${node.host}`);
 }
@@ -56,7 +56,7 @@ export function leadToAlert(node, agent, now = Date.now()) {
 export function sweepUnanswered(node, now = Date.now()) {
     autoAckRead(node.store, undefined, undefined, now);
     // A project slot is read by its lead, who is the one this alert would go to: slots are never listed (T493).
-    const agents = node.store.db.prepare(`SELECT DISTINCT agent FROM deliveries WHERE state='read' AND coalesce(note,'')<>'unanswered'
+    const agents = node.store.db.prepare(`SELECT DISTINCT agent FROM deliveries WHERE state='read' AND coalesce(note,'') NOT IN ('unanswered','metadata')
     AND updated_at<=? AND updated_at>=? AND ${notSlot("agent")}`).all(iso(now - ALERT_AFTER_MS), iso(now - LOOKBACK_MS))
         .map((r) => r.agent);
     const out = [];

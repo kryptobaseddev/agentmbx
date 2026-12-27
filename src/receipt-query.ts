@@ -8,12 +8,10 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonical, fingerprint, signData, verifyData } from "./crypto.ts";
 import type { Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
-import { deliveryReceipts, type DeliveryReceipt } from "./receipts.ts";
+import { deliveryReceipts, type DeliveryReceipt, receiptRank as rank, receiptTruth, type ReceiptTruth } from "./receipts.ts";
 import type { MessageRow } from "./store.ts";
 
-export const RECEIPT_ORDER = ["queued", "handed-over", "delivered", "notified", "read", "acked"] as const;
 export type WaitState = "delivered" | "read" | "acked";
-const rank = (s: string) => RECEIPT_ORDER.indexOf(s as (typeof RECEIPT_ORDER)[number]);
 const tokenKey = (id: string) => `receipt-token:${id}`;
 const hash = (t: string) => createHash("sha256").update(t).digest("hex");
 
@@ -42,7 +40,7 @@ function tokenMatches(node: MbxNode, msgId: string, token: string): boolean {
 export interface ReceiptAttestation { record: Record<string, unknown>; sig: string; signer: string; verified: boolean; scope: "recipient-host" | "self" }
 export interface MessageReceipts {
   id: string; from: string; ts: string; kind: string; thread: string; to: string[];
-  recipients: (DeliveryReceipt & { attestation: ReceiptAttestation | null })[];
+  recipients: (DeliveryReceipt & { truth: ReceiptTruth; attestation: ReceiptAttestation | null })[];
   summary: { total: number; delivered: number; read: number; acked: number };
 }
 
@@ -62,26 +60,26 @@ export function messageReceipts(node: MbxNode, id: string, access: { sender: str
   const remote = new Map((node.store.db.prepare("SELECT recipient,record,sig FROM remote_receipts WHERE msg_id=?").all(m.id) as { recipient: string; record: string; sig: string }[])
     .map((r) => [r.recipient, r]));
   const recipients = deliveryReceipts(node, m).map((r) => {
-    const host = r.address.split("@")[1];
+    const host = r.address.split("@")[1], truth = receiptTruth(r);
     let attestation: ReceiptAttestation | null = null;
     const signed = remote.get(r.address);
     if (signed) {
       let record: Record<string, unknown> = {};
       try { record = JSON.parse(signed.record) as Record<string, unknown>; } catch { /* unverifiable below */ }
       attestation = { record, sig: signed.sig, signer: `host:${host}`, scope: "recipient-host", verified: node.hostKeys(host).some((k) => { try { return verifyData(k, canonical(record), signed.sig); } catch { return false; } }) };
-    } else if (host === node.host && rank(r.state) >= rank("delivered")) {
+    } else if (host === node.host && rank(truth) >= rank("delivered")) {
       const record = { v: 1, type: "local-receipt-attestation", msg: m.id, recipient: r.address, state: r.state, at: r.updated_at, host: node.host, host_fp: hostFp, issued_at: issued };
       attestation = { record, sig: signData(node.key.privateKey, canonical(record)), signer: `host:${node.host}`, scope: "self", verified: true };
     }
-    return { ...r, attestation };
+    return { ...r, truth, attestation };
   });
-  const atLeast = (s: string) => recipients.filter((r) => rank(r.state) >= rank(s)).length;
+  const atLeast = (s: WaitState) => recipients.filter((r) => rank(r.truth) >= rank(s)).length;
   return { id: m.id, from: m.from_addr, ts: m.ts, kind: m.kind, thread: m.thread, to: e.to, recipients,
     summary: { total: recipients.length, delivered: atLeast("delivered"), read: atLeast("read"), acked: atLeast("acked") } };
 }
 
 /** True once every recipient row reached `state` (read also counts acked). */
-export const reached = (x: MessageReceipts, state: WaitState) => x.recipients.length > 0 && x.recipients.every((r) => rank(r.state) >= rank(state));
+export const reached = (x: MessageReceipts, state: WaitState) => x.summary.total > 0 && x.summary[state] === x.summary.total;
 
 /**
  * Poll `look` until every recipient reaches `state` or `waitMs` passes. T782: a store that is locked for a moment
@@ -100,6 +98,6 @@ export async function waitForReceipts(look: () => MessageReceipts, state: WaitSt
 
 export function receiptsText(x: MessageReceipts): string {
   return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
-    ...x.recipients.map((r) => `  ${r.address}: ${r.state}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
+    ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
       + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`)].join("\n");
 }
