@@ -43,3 +43,26 @@ test("T1060: a send gets its turn between two batches, and a message acked meanw
   assert.equal(count("notified"), ids.length - 1);
   assert.equal((node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='bl-sink'").get(last) as { state: string }).state, "acked");
 });
+
+test("T1060: marking a batch in one statement does what setDelivery does to each row, receipts included", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-wake-set-")); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const node = new MbxNode(home, { host: "bench" }); t.after(() => node.close());
+  for (const a of ["st-sender", "st-one", "st-set"]) node.registerAgent(a);
+  const db = node.store.db, states = [["queued", null], ["delivered", null], ["delivered", "kept"], ["notified", "desktop"], ["read", null], ["read", "metadata"], ["acked", null], ["delivered", null]] as const;
+  const ids = states.map(([state, note], i) => {
+    const id = node.send({ from: "st-sender", to: ["st-one", "st-set"], subject: `m${i}`, body: "b", kind: "message", needs_reply: false, refs: [] }).envelope.id;
+    db.prepare("UPDATE messages SET origin='peer', from_addr='st-sender@peer' WHERE id=?").run(id);
+    db.prepare("UPDATE deliveries SET state=?, note=?, updated_at='2026-01-01' WHERE msg_id=?").run(state, note, id);
+    return id;
+  });
+  db.exec("DELETE FROM receipt_outbox");
+  const marked = ids.slice(0, -1); // the last one is not in the batch
+  for (const id of marked) node.setDelivery(id, "st-one", "notified");
+  node.store.markNotified("st-set", marked);
+  const rows = (agent: string) => db.prepare("SELECT msg_id, state, note, updated_at='2026-01-01' AS untouched FROM deliveries WHERE agent=? ORDER BY msg_id").all(agent).map((r) => ({ ...r }));
+  const receipts = (agent: string) => db.prepare("SELECT msg_id, host, state, note FROM receipt_outbox WHERE agent=? ORDER BY msg_id").all(agent).map((r) => ({ ...r }));
+  assert.deepEqual(rows("st-set"), rows("st-one"));
+  assert.deepEqual(rows("st-set").map((r) => r.state), ["notified", "notified", "notified", "notified", "read", "read", "acked", "delivered"]);
+  assert.equal(receipts("st-one").length, 3, "one receipt per advanced row");
+  assert.deepEqual(receipts("st-set"), receipts("st-one"));
+});

@@ -626,9 +626,9 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
-/** T966: delivered rows marked notified per transaction by a wake pass. T1060: 200 hold the write lock a few ms (500 held it 60-130);
- *  fewer rows mean more commits, and each one makes the next status answer count the mailbox again. */
-export const MARK_BATCH = 200;
+/** T966: delivered rows marked notified per transaction by a wake pass. T1060: each commit makes the next status answer count the
+ *  mailbox again, so few large batches: one statement marks 1,000 rows in the time 500 took one by one. */
+export const MARK_BATCH = 1000;
 /** T1060: the pause between them. Another connection waiting for the write lock sleeps 1, 2, then 5 ms between tries, so a bare
  *  event-loop turn let the next batch retake the lock before it looked again. */
 const MARK_PAUSE_MS = 5;
@@ -675,7 +675,9 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     const markAll = async () => {
       for (let i = 0; i < rows.length; i += MARK_BATCH) {
         if (i) await new Promise<void>((r) => setTimeout(r, MARK_PAUSE_MS));
-        node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); });
+        const byBox = new Map<string, string[]>(); // a lead's rows may be on its project's slot
+        for (const r of rows.slice(i, i + MARK_BATCH)) { const ids = byBox.get(r.agent); if (ids) ids.push(r.id); else byBox.set(r.agent, [r.id]); }
+        node.store.tx(() => { for (const [box, ids] of byBox) node.store.markNotified(box, ids); });
       }
     };
     if (!wanted.length) { await markAll(); continue; }

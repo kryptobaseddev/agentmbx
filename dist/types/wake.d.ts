@@ -185,9 +185,9 @@ export declare function flagUntakenWakes(node: MbxNode, now?: number): {
 export declare const watcherKey: (agent: string) => string;
 export declare const WATCHER_FRESH_MS = 15000;
 export declare function liveWatcher(node: MbxNode, agent: string, now?: number): boolean;
-/** T966: delivered rows marked notified per transaction by a wake pass. T1060: 200 hold the write lock a few ms (500 held it 60-130);
- *  fewer rows mean more commits, and each one makes the next status answer count the mailbox again. */
-export declare const MARK_BATCH = 200;
+/** T966: delivered rows marked notified per transaction by a wake pass. T1060: each commit makes the next status answer count the
+ *  mailbox again, so few large batches: one statement marks 1,000 rows in the time 500 took one by one. */
+export declare const MARK_BATCH = 1000;
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export declare function dispatchWakes(node: MbxNode, now?: number): Promise<{
     agent: string;

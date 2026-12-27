@@ -701,6 +701,13 @@ export class Store {
     });
   }
 
+  /** T1060: `setDelivery(id, agent, "notified")` for many of one mailbox's messages in a single statement: it only advances a queued or
+   *  delivered copy, keeps its note, and fires the same receipt trigger. One row at a time, a batch held the write lock twice as long. */
+  markNotified(agent: string, msgIds: readonly string[]) {
+    this.db.prepare(`UPDATE deliveries SET state='notified', updated_at=? WHERE agent=? AND state IN ('queued','delivered')
+      AND msg_id IN (SELECT value FROM json_each(?))`).run(new Date().toISOString(), agent, JSON.stringify(msgIds));
+  }
+
   setDelivery(msgId: string, agent: string, state: DeliveryState, note: string | null = null) {
     const order = ["queued", "delivered", "notified", "read", "acked"];
     const rank = order.indexOf(state);

@@ -154,6 +154,9 @@ export declare class Store {
     };
     /** T927: restore exactly one of `agent`'s archive batches; returns how many copies came back (0: no such batch for `agent`). */
     unarchive(agent: string, batch: string): number;
+    /** T1060: `setDelivery(id, agent, "notified")` for many of one mailbox's messages in a single statement: it only advances a queued or
+     *  delivered copy, keeps its note, and fires the same receipt trigger. One row at a time, a batch held the write lock twice as long. */
+    markNotified(agent: string, msgIds: readonly string[]): void;
     setDelivery(msgId: string, agent: string, state: DeliveryState, note?: string | null): boolean;
 }
 export interface MessageRow {
