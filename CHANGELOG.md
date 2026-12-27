@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Sends no longer wait for the daemon's own housekeeping (T1060).** A session that bound with a large unread backlog made the daemon mark it all in back-to-back transactions of 500 rows, blocking every send for up to a second; it now marks 50 at a time and serves requests in between. The 2 s relay-move check reads decision messages through a new index (`messages_decision`) instead of every stored message. The MBXRPC1 worker runs its WAL checkpoint shortly after it has answered instead of inside a send's commit; every commit is still synced to disk as before. Each send also signs with an already parsed key and no longer re-checks the signature it just made. A slow write lock's line in `slow-tx.log` now names the functions that held it (`at`).
+
 ## 0.5.119
 
 - Sending to a session that runs two AgentMBX connectors no longer reads every process on the host first: the wake check reads only the few processes it needs (T1110).

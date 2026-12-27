@@ -626,8 +626,8 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
-/** T966: delivered rows marked notified per transaction by a wake pass. */
-export const MARK_BATCH = 500;
+/** T966: delivered rows marked notified per transaction by a wake pass. T1060: 50 hold the write lock a few ms (500 held it 60-130). */
+export const MARK_BATCH = 50;
 
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[]> {
@@ -665,10 +665,16 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     if (held.some(g => g.session.channel)) continue;
     if (liveWatcher(node, agent, now)) continue; // its own watcher reports the mail and marks it notified
     const wanted = rows.filter((r) => node.wantsWake(agent, r));
-    // T966: one transaction per MARK_BATCH rows, not one commit per row: a backlog of 10k delivered rows held the daemon's
-    // event loop 1.4 s (every MBXRPC1 answer waited), and now takes one commit per batch, each a short hold of the write lock.
-    const markAll = () => { for (let i = 0; i < rows.length; i += MARK_BATCH) node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); }); };
-    if (!wanted.length) { markAll(); continue; }
+    // T966: one transaction per MARK_BATCH rows, not one commit per row (10k delivered rows held the event loop 1.4 s).
+    // T1060: the event loop and other writers get a turn between batches, so a backlog no longer stalls the sends that arrive
+    // meanwhile. setDelivery only advances a state, so a message read or acked in between keeps it.
+    const markAll = async () => {
+      for (let i = 0; i < rows.length; i += MARK_BATCH) {
+        if (i) await new Promise<void>((r) => setImmediate(r));
+        node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); });
+      }
+    };
+    if (!wanted.length) { await markAll(); continue; }
     if (wakeMutedUntil(node, agent, now)) continue; // muted: no hint and no notice; the mail stays delivered and unread
     const busy = JSON.parse(node.store.get(busyKey(agent)) ?? "null") as { n: number; next: number; at?: number } | null;
     // T675: an OpenCode session whose turn ended after the last busy answer is asked on this pass, not after the backoff. The idle
@@ -692,7 +698,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     const reservation = node.reserveWake(agent, wanted[0].thread);
     const brake = reservation.brake;
     if (brake?.startsWith("batched")) continue; // try again next pass, messages accumulate into one wake
-    if (brake) { markAll(); out.push({ agent, result: { ok: false, via: "brake", error: brake } }); node.store.audit("wake.brake", { agent, brake }); continue; }
+    if (brake) { await markAll(); out.push({ agent, result: { ok: false, via: "brake", error: brake } }); node.store.audit("wake.brake", { agent, brake }); continue; }
     const text = wakeTextFor(node, agent, automatic.length ? automatic : wanted); // lean: no policy recap in wakes
     let result: WakeResult = { ok: false, via: "none", error: "no bound session" };
     let attempts = 0;
