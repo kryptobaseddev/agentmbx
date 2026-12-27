@@ -91,6 +91,7 @@ import { sendMessage } from "./core.ts";
 const HELP = `agentmbx (AgentMBX) — signed messages between AI coding agents, on this machine and across paired machines
 
 Start here
+  agentmbx help                                     show this guide (-h, --help)
   agentmbx codex-hooks inspect   print a redacted native hook review manifest
   agentmbx codex-hooks enroll --manifest <file> --sha256 <digest>   enroll four reviewed AgentMBX hooks
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
@@ -141,6 +142,7 @@ Messages
   agentmbx status --cli <provider> [--session <id>] --json --schema mbx.status/v1   HUD snapshot for harnesses; no lease needed (T311)
   agentmbx status --cli <provider> [--session <id>] --json --schema mbx.status/v2   unified status model: registration, cloud, devices, project (T406)
   agentmbx statusline <claude|codex|kimi|opencode|grok|copilot|cursor|gemini>   render one MBX segment from the HUD snapshot (T313)
+  agentmbx statusline suggest [--cli <provider>] [--session <id>] [--json] [--apply]   preview a status line change, write only with --apply
   agentmbx probe [--project <dir>] [--deadline 120s] [--require-idle-wake] [--only a,b] [--exclude glob] [--plan] [--json]   autonomy probe: every live leased identity must answer the [mbx-probe] request with no human prompt (T388 gate; T392, T445)
   agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
@@ -177,8 +179,12 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx host rotate                              new host and encryption keys, announced to peers (pairings kept)
   agentmbx watch [--cli <cli> --session <id>]       wait for mail for this session, print the hint and exit (run in the background)
   agentmbx wake mute <agent> [--minutes 60]          pause wake hints and notices for an agent (mail keeps arriving)   agentmbx wake unmute <agent>
-  agentmbx daemon                                   agentmbx daemon install | uninstall   (launchd / systemd user service)
-  agentmbx relay [serve [--port N]]                 run an untrusted store-and-forward relay (ADR-035 reference)
+  agentmbx daemon                                   agentmbx daemon install|uninstall   (launchd / systemd user service)
+  agentmbx relay                                   default to relay serve
+  agentmbx relay serve [--port N] [--store-dir DIR] [--trust-proxy]   run an untrusted store-and-forward relay (ADR-035 reference)
+  agentmbx relay keygen                            print a new PRIVATE relay key to stdout and its fingerprint to stderr
+  agentmbx relay rotate-epoch [--store-dir DIR]     start a new epoch after restoring a snapshot outside the relay
+  agentmbx relay quarantine [--json]                show the last 200 items this host could not accept
   agentmbx relay set <url> [--key <fingerprint>]    point this daemon at a relay and pin its key (--key: only that key, never trust on first use)
   agentmbx relay unset                              stop using the relay (picked up on daemon start)
   agentmbx relay grant set <file> [--relay <url>]   send the Nexus grant in <file> (re-read as it is refreshed) to that relay project only; use this for a launchd/systemd daemon, which never sees the MBX_RELAY_GRANT* env vars | grant unset | grant status [--json]
@@ -191,7 +197,9 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   passphrase from the terminal, or MBX_IDENTITY_PASSPHRASE; a Keychain owner key is not exported
 
 Retention (default off: nothing is deleted until you set it)
-  agentmbx retention [set <days> | off]             the daemon prunes settled mail older than <days> every 10 min, online (bounded passes)
+  agentmbx retention                               show the current retention policy
+  agentmbx retention set <days>                    prune older settled mail every 10 min in bounded passes
+  agentmbx retention off                           stop scheduled pruning
   agentmbx prune [--older-than <days>] [--dry-run]  delete acked, settled mail older than the window, then VACUUM
                   never touches unacked mail or mail still held for delivery (outbox, relay); replay reports pruned history as history_pruned
   agentmbx maintenance [--dry-run] [--json] [--budget-ms <ms>]
@@ -242,6 +250,7 @@ Agent integration
   agentmbx hook session-end --cli claude         release the exact session on terminal exit (keeps /clear and /resume bindings)
   agentmbx hook prompt --cli <…>                adds "N unread mbx messages" to the next turn when there is mail
   agentmbx hook post-tool --cli claude          surfaces new unread mail between tool calls (bundled sh fast path: zero node starts in steady state, T342)
+  agentmbx hook stop --cli <provider>           check for actionable mail before the agent goes idle
   agentmbx hook permission --cli <claude|codex|kimi>   untainted signed-policy approval for bounded outward-reversible work; permissions enables YOLO
   agentmbx import-v2 <MAILBOX/v2 dir>           import this caller's leased mailbox as unsigned 'legacy' messages
 
