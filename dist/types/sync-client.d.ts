@@ -42,6 +42,7 @@ export declare function syncPopString(input: {
 }): string;
 /** 32 random bytes as base64url. A new value on every call. */
 export declare function newSyncNonce(): string;
+export type SyncSource = Omit<SyncSnapshot, "now" | "seq" | "full" | "contract" | "contractAllowsProjectPaths" | "contractAllowsProjectLeads" | "contractAllowsRepo" | "sentReceipts">;
 export interface SyncDeps {
     kv: Kv;
     fetch: typeof fetch;
@@ -57,7 +58,7 @@ export interface SyncDeps {
         contractAllowsRepo: boolean;
         sentReceipts: string[];
         lastAck?: string | null;
-    }) => Omit<SyncSnapshot, "now" | "seq" | "full" | "contract" | "contractAllowsProjectPaths" | "contractAllowsProjectLeads" | "contractAllowsRepo" | "sentReceipts">;
+    }) => SyncSource | Promise<SyncSource>;
     signer?: SyncSigner;
     audit?: (event: string, detail: Record<string, string | number | boolean>) => void;
 }
