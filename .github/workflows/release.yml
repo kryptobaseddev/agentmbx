@@ -175,8 +175,12 @@ jobs:
           cp install.sh release/install.sh
           chmod +x release/agentmbx-*
           (cd release && sha256sum -c SHA256SUMS)
-          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" $pre --verify-tag --generate-notes --title "AgentMBX $GITHUB_REF_NAME" \
+          # Runs can finish out of order: a release older than a published one never takes Latest (scripts/release-channel.mjs).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[]|select(.draft or .prerelease|not)|.tag_name' > /tmp/published
+          channel=$(node scripts/release-channel.mjs "$GITHUB_REF_NAME" < /tmp/published)
+          pre=""; [ "$channel" = next ] && pre="--prerelease"
+          newest=false; [ "$channel" = latest ] && newest=true
+          gh release create "$GITHUB_REF_NAME" $pre --latest=$newest --verify-tag --generate-notes --title "AgentMBX $GITHUB_REF_NAME" \
             release/agentmbx-* release/AgentMBX-macos.zip release/SHA256SUMS release/manifest.json release/manifest.json.sig release/install.sh
 
   npm:
@@ -195,8 +199,13 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - name: npm publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tag=latest; case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
+          # Runs can finish out of order: a release older than a published one never takes npm latest (scripts/release-channel.mjs).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[]|select(.draft or .prerelease|not)|.tag_name' > /tmp/published
+          channel=$(node scripts/release-channel.mjs "$GITHUB_REF_NAME" < /tmp/published)
+          tag=$channel
           # A re-run after a failed smoke check must not try to publish the same version again.
           if npm view "agentmbx@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then echo "already published"; exit 0; fi
           npm publish --provenance --access public --tag "$tag"
