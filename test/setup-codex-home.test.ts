@@ -1,7 +1,7 @@
 // T921: setup writes Codex's config and hooks where Codex reads them: $CODEX_HOME when set, else ~/.codex.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -20,11 +20,27 @@ test("T921: setup --only codex honours an absolute CODEX_HOME and finds its own 
   const first = setup(home, { CODEX_HOME: codex });
   assert.equal(first.status, 0, first.stderr + first.stdout);
   assert.match(readFileSync(join(codex, "config.toml"), "utf8"), /\[mcp_servers\.mbx\]/);
+  assert.match(readFileSync(join(codex, "config.toml"), "utf8"), /^env_vars = \["CODEX_HOME"\]$/m);
   assert.match(readFileSync(join(codex, "hooks.json"), "utf8"), /hook (prompt|stop)/);
   assert.equal(existsSync(join(home, ".codex")), false, "nothing is written to ~/.codex");
   const again = setup(home, { CODEX_HOME: codex });
   assert.equal(again.status, 0, again.stderr + again.stdout);
   assert.doesNotMatch(again.stdout, /codex\s+(added|updated)/, `second run finds the wiring in CODEX_HOME:\n${again.stdout}`);
+});
+
+test("T874: Codex setup preserves other forwarded names when adding CODEX_HOME", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-codex-env-")), file = join(home, ".codex", "config.toml");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, ".codex"));
+  writeFileSync(file, '[mcp_servers.mbx]\ncommand = "agentmbx"\nargs = ["mcp"]\nenv_vars = ["LANG"]\n');
+  for (let i = 0; i < 2; i++) {
+    assert.equal(setup(home, {}).status, 0);
+    assert.match(readFileSync(file, "utf8"), /^env_vars = \["LANG","CODEX_HOME"\]$/m);
+  }
+  const pinned = readFileSync(file, "utf8").replace('["LANG","CODEX_HOME"]', '["LANG"]') + '\n[mcp_servers.mbx.env]\nCODEX_HOME = "/custom"\n';
+  writeFileSync(file, pinned);
+  assert.equal(setup(home, {}).status, 0);
+  assert.equal(readFileSync(file, "utf8"), pinned);
 });
 
 test("T921: without CODEX_HOME, or with a relative one, setup keeps using ~/.codex", t => {

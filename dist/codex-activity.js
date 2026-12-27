@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { codexRolloutPath, defaultCodexHome } from "./codex-home.js";
+import { codexHomeFor, codexRolloutPath } from "./codex-home.js";
 import { activityKey, parseActivity } from "./identity-availability.js";
 const CHUNK_BYTES = 1 << 20;
 /** Exact-thread rollout activity for the existing MCP heartbeat; never starts a process. */
@@ -8,7 +8,7 @@ export class CodexActivity {
     paths = new Map();
     /** Per thread: the rollout as last observed, the byte offset just past its last complete line, and the turns open there. */
     turns = new Map();
-    constructor(home = defaultCodexHome()) { this.home = home; }
+    constructor(home) { this.home = home; }
     /** Apply one rollout line to the open-turn set; a malformed line makes the whole rollout non-evidence. */
     static apply(line, turns) {
         if (!line.trim())
@@ -88,7 +88,7 @@ export class CodexActivity {
         try {
             let path = this.paths.get(thread);
             if (!path) {
-                path = codexRolloutPath(this.home, thread);
+                path = codexRolloutPath(this.home ?? codexHomeFor(store, thread), thread);
                 if (!path)
                     return false;
                 this.paths.set(thread, path);

@@ -160,8 +160,10 @@ test("paged lookup deletes only the owned id beyond the first page", async t => 
   assert.equal(f.items().some(x => x.id === own.id), false); assert.equal(f.pending().length, 0);
 });
 
-test("T874: relayed Codex threads record the client home instead of the daemon home", { skip: process.platform !== "darwin" }, async t => {
-  const root = mkdtempSync(join(tmpdir(), "mbx-t874-")), mail = join(root, "mail"), shim = join(root, "Orca home"), launcher = join(root, "agentmbx");
+const orcaHome = (root: string) => join(root, "Library", "Application Support", "orca", "codex-accounts", "account one", "home");
+
+for (const explicit of [true, false]) test(`T874: relayed Codex threads use the client profile with ${explicit ? "CODEX_HOME" : "HOME only"}`, { skip: process.platform !== "darwin" }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-t874-")), mail = join(root, "mail"), shim = explicit ? join(root, "custom profile") : orcaHome(root), launcher = join(root, "agentmbx");
   const n = new MbxNode(mail, { host: "alpha" }), relay = startMcpRelay(n), client = new Client({ name: "mbx", version: "1" });
   const saved = process.env.CODEX_HOME;
   t.after(async () => {
@@ -170,12 +172,15 @@ test("T874: relayed Codex threads record the client home instead of the daemon h
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   process.env.CODEX_HOME = root;
-  mkdirSync(shim);
+  mkdirSync(join(root, ".codex"));
+  const dir = join(shim, "sessions", "2026", "12", "27");
+  mkdirSync(dir, { recursive: true });
   writeFileSync(launcher, launcherScript({ node: process.execPath, entry: join(import.meta.dirname, "../bin/agentmbx.js") }), { mode: 0o755 });
   await client.connect(new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"],
-    env: { HOME: root, MBX_HOME: mail, MBX_CLI: "codex", CODEX_HOME: shim, MBX_MCP_RELAY: "1", MBX_NO_DESKTOP: "1" } }));
+    env: { HOME: root, MBX_HOME: mail, MBX_CLI: "codex", ...(explicit ? { CODEX_HOME: shim } : {}), MBX_MCP_RELAY: "1", MBX_NO_DESKTOP: "1" } }));
   assert.equal(relay.sessions.size, 1);
   for (const threadId of ["01a2b6d9-234b-7444-8444-444444444444", "01a2b6d9-3783-7444-8444-444444444444"]) {
+    if (!explicit) writeFileSync(join(dir, `rollout-2026-12-27T00-00-00-${threadId}.jsonl`), "{}\n");
     const reply = await client.callTool({ name: "mbx_whoami", arguments: {}, _meta: { threadId } });
     assert.notEqual(reply.isError, true);
     assert.equal(n.store.get(codexHomeKey(threadId)), shim);
@@ -183,14 +188,14 @@ test("T874: relayed Codex threads record the client home instead of the daemon h
   }
 });
 
-test("T874: activity and availability honor the recorded Orca home even before the next heartbeat", t => {
+test("T874: HOME only, queue, activity and availability agree before the next heartbeat", t => {
   const thread = "01a2b6d9-234b-7444-8444-444444444444", f = fixture(t, {}, thread);
-  const shim = join(f.n.home, "Orca home"), dir = join(shim, "sessions", "2026", "12", "27");
+  const shim = orcaHome(f.n.home), dir = join(shim, "sessions", "2026", "12", "27");
+  mkdirSync(join(f.n.home, ".codex"));
   mkdirSync(dir, { recursive: true });
   const now = Date.now(), stale = now - SHARED_IDLE_MS - 1000;
   f.n.store.db.prepare("UPDATE identity_leases SET claimed_at=? WHERE name='reader'").run(stale);
   f.n.store.set(activityKey("reader"), JSON.stringify({ shared: true, at: stale }));
-  recordCodexHome(f.n.store, thread, shim);
   const status = () => listIdentityStatus(f.n.home, { now }).identities.find(x => x.name === "reader")!;
   const writeRollout = (id: string) => {
     const path = join(dir, `rollout-2026-12-27T00-00-00-${id}.jsonl`);
@@ -198,13 +203,17 @@ test("T874: activity and availability honor the recorded Orca home even before t
     utimesSync(path, (now - 1000) / 1000, (now - 1000) / 1000);
   };
   writeRollout("01a2b6d9-3783-7444-8444-444444444444");
+  recordCodexHome(f.n.store, thread, undefined, f.n.home);
+  assert.equal(f.n.store.get(codexHomeKey(thread)), undefined, "never pin a guess when the rollout has not appeared");
   assert.equal(status().claimable, true, "a sibling with the same short prefix cannot keep this thread alive");
   writeRollout(thread);
+  recordCodexHome(f.n.store, thread, undefined, f.n.home);
+  assert.equal(codexHomeFor(f.n.store, thread), shim);
   assert.equal(status().claimable, false);
   assert.equal(agentLiveness(f.n, "reader", { now }).claimable, false);
   assert.match(status().reason, /codex rollout/);
   const lease = f.n.store.db.prepare("SELECT * FROM identity_leases WHERE name='reader'").get() as unknown as IdentityLease;
-  const sampler = new CodexActivity(codexHomeFor(f.n.store, thread));
+  const sampler = new CodexActivity();
   assert.equal(sampler.record(f.n.store, new IdentityLeases(f.n.store), { ...lease, shared: true }), true);
 });
 

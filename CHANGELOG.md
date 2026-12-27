@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Codex conversations keep their own profile through the daemon relay (T874).** AgentMBX now checks the same thread in the same profile for activity and queued notices. This prevents an active Orca conversation from appearing idle when the daemon uses another account.
+- **Codex conversations keep their own profile through the daemon relay (T874).** Codex setup now forwards `CODEX_HOME`. Older connectors can find the thread in its Orca account even when they receive only `HOME`. Activity and queued notices use the same profile.
 
 ## 0.5.120
 

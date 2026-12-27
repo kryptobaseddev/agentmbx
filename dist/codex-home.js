@@ -1,7 +1,7 @@
 // T722: the CODEX_HOME a Codex thread lives in. Orca and other launchers run Codex with their own CODEX_HOME
 // (Orca: ~/Library/Application Support/orca/codex-accounts/<id>/home), and a queue helper started with the daemon's
 // default home answers "thread not found" for every such thread, so a pending notice could never be withdrawn.
-import { existsSync, globSync, statSync } from "node:fs";
+import { globSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 const THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -32,12 +32,31 @@ export function codexRolloutPath(home, thread) {
     const found = rollouts(home, thread);
     return found.length === 1 ? join(home, found[0]) : undefined;
 }
-/** The relay must pass the client's home. Writes only on change. */
-export function recordCodexHome(store, thread, home = process.env.CODEX_HOME) {
-    if (!THREAD.test(thread) || !isHome(home))
+/** A missing CODEX_HOME is common in MCP. Never pin a fallback without an exact rollout. */
+function discoverHome(thread, root, fallback) {
+    if (!THREAD.test(thread) || !isAbsolute(root))
         return;
+    if (rollouts(fallback, thread).length)
+        return fallback;
+    const orca = join(root, "Library", "Application Support", "orca", "codex-accounts");
+    try {
+        const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => rollouts(h, thread).length);
+        return found.length === 1 ? found[0] : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** The relay passes only client profile evidence. Retry a missing rollout after the first write. */
+export function recordCodexHome(store, thread, explicit, root = homedir()) {
+    if (!THREAD.test(thread))
+        return false;
+    const home = explicit || discoverHome(thread, root, join(root, ".codex"));
+    if (!isHome(home))
+        return false;
     if (store.get(codexHomeKey(thread)) !== home)
         store.set(codexHomeKey(thread), home);
+    return true;
 }
 /** Liveness checks must not scan every Orca account for each unregistered holder. */
 export function recordedCodexHome(store, thread) {
@@ -53,11 +72,5 @@ export function codexHomeFor(store, thread) {
     if (recorded)
         return recorded;
     const fallback = defaultCodexHome();
-    if (!THREAD.test(thread) || rollouts(fallback, thread).length)
-        return fallback;
-    const orca = join(homedir(), "Library", "Application Support", "orca", "codex-accounts");
-    if (!existsSync(orca))
-        return fallback;
-    const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => rollouts(h, thread).length);
-    return found.length === 1 ? found[0] : fallback;
+    return discoverHome(thread, homedir(), fallback) ?? fallback;
 }

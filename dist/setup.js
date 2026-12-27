@@ -1303,7 +1303,7 @@ function codexServer(cmd) {
     const mcpArgs = [...cmd.slice(1), "mcp"];
     // T502: codex aborts an MCP whose startup exceeds startup_timeout_sec (seconds); write 30 explicitly.
     const block = [`[mcp_servers.mbx]`, `command = ${JSON.stringify(cmd[0])}`, `args = ${JSON.stringify(mcpArgs).replace(/","/g, `", "`)}`,
-        `default_tools_approval_mode = "approve"`, `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_SEC}`];
+        `default_tools_approval_mode = "approve"`, `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_SEC}`, 'env_vars = ["CODEX_HOME"]'];
     return {
         // T502 back-compat: an entry an older setup wrote (no startup_timeout_sec) is still wired; doctor
         // warns about the missing timeout and the next setup run repairs the line.
@@ -1326,6 +1326,13 @@ function codexServer(cmd) {
             const e = t ? t.mcp_servers?.mbx : undefined;
             if (e && mcpNodeScriptCurrent(e, cmd))
                 return cur;
+            // Codex filters CODEX_HOME by default. Preserve a configured value and any extra forwarded names.
+            if (e?.env?.CODEX_HOME !== undefined)
+                return cur;
+            const names = e?.env_vars ?? [];
+            if (!Array.isArray(names) || !names.every(s => typeof s === "string"))
+                return cur;
+            const next = [...block.slice(0, -1), "env_vars = " + JSON.stringify([...new Set([...names, "CODEX_HOME"])])];
             // main table body only (sub-tables such as [mcp_servers.mbx.env] are kept)
             let mainEnd = r[0] + 1;
             while (mainEnd < r[1] && !lines[mainEnd].trim().startsWith("["))
@@ -1333,9 +1340,9 @@ function codexServer(cmd) {
             let bodyEnd = mainEnd;
             while (bodyEnd > r[0] + 1 && lines[bodyEnd - 1].trim() === "")
                 bodyEnd--;
-            if (same(lines.slice(r[0], bodyEnd), block))
+            if (same(lines.slice(r[0], bodyEnd), next))
                 return cur;
-            lines.splice(r[0], bodyEnd - r[0], ...block);
+            lines.splice(r[0], bodyEnd - r[0], ...next);
             return lines.join("\n");
         },
         uninstall: (cur) => {

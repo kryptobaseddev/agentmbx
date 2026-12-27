@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { z } from "./vendor/zod.js";
 import { fingerprint, generateKeyPair } from "./crypto.js";
 import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields } from "./envelope.js";
@@ -833,8 +833,7 @@ async function configureMcp(server, node, startupClosed, p) {
     const launch = p.env.MBX_AGENT ? agentName(p.cwd, p.env) : null;
     let parentAgent = p.env[REEXEC_PARENT_AGENT] || null; // T1090: a resumed shim's may be superseded below
     const leases = new IdentityLeases(node.store, { idleTtlMs: p.env.MBX_IDENTITY_IDLE_TTL_MS === undefined ? undefined : Number(p.env.MBX_IDENTITY_IDLE_TTL_MS) });
-    const codexHome = p.env.CODEX_HOME || (p.env.HOME ? join(p.env.HOME, ".codex") : undefined);
-    const codexActivity = env.cli === "codex" ? new CodexActivity(codexHome) : null;
+    const codexActivity = env.cli === "codex" ? new CodexActivity(p.env.CODEX_HOME || undefined) : null;
     // T434: the birth time is a fixed property of this process — only the READ can fail (a ps starved
     // at boot by dozens of concurrent starts, the x64 release runner). Caching a null here would poison
     // every later claim with IDENTITY_LEASE_CONFIG for the server's whole life, so re-read lazily.
@@ -1577,13 +1576,13 @@ async function configureMcp(server, node, startupClosed, p) {
     // T722: the daemon's Codex queue helper must open each thread's own CODEX_HOME (Orca runs Codex with its own).
     const codexHomes = new Set();
     const rememberCodexHome = (sid) => {
-        if (env.cli !== "codex" || !codexHome || sid.startsWith("mcp-") || codexHomes.has(sid))
+        if (!codexActivity || sid.startsWith("mcp-") || codexHomes.has(sid))
             return;
         try {
-            recordCodexHome(node.store, sid, codexHome);
-            codexHomes.add(sid);
+            if (recordCodexHome(node.store, sid, p.env.CODEX_HOME, p.env.HOME))
+                codexHomes.add(sid);
         }
-        catch { /* retry on the next call */ }
+        catch { /* retry on the next call or heartbeat */ }
     };
     rememberCodexHome(base.sessionId);
     /** One conversation's own State on this shared transport (OpenCode, Codex, agy): its own key, lease and remembered name. */
@@ -3189,6 +3188,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 continue; // T439: the holder heartbeats its own lease; each co-used call re-checks it (ensureLease)
             try {
                 bind(state);
+                rememberCodexHome(state.sessionId);
                 codexActivity?.record(node.store, leases, { name: state.agent, token: state.leaseToken,
                     holder_pid: p.pid, holder_start: holderStart() ?? "", session_id: state.sessionId, shared: sharedState(state) });
             }

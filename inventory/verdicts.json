@@ -2043,7 +2043,7 @@
   "module:src/cli.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115).",
+   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115). T874 supplies the holder's profile when a Claude hook checks a busy name.",
    "tests": [
     "agy-cli-fallback.test.ts",
     "claude-launcher.test.ts",
@@ -2079,7 +2079,7 @@
   "module:src/codex-activity.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The MCP heartbeat uses the client profile and the shared exact-thread lookup to sample mtime and open turns. T874 compares it with queue resolution and liveness in the same non-default profile.",
+   "reason": "The MCP heartbeat checks the exact thread in the explicit client home or the resolved queue profile. T874 covers a HOME-only launch and a sibling with the same short prefix.",
    "tests": [
     "codex-activity.test.ts",
     "codex-queue.test.ts"
@@ -2088,7 +2088,7 @@
   "module:src/codex-home.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T874 consolidates Codex thread validation and rollout lookup for the queue, activity sampler and availability. Active leases use the recorded client home. Queue discovery still supports unregistered legacy threads.",
+   "reason": "T874 shares rollout selection across queue, activity and availability. A relay can register an explicit client profile or discover an exact thread under the client's default or unique Orca account. A missing rollout never pins a guessed default.",
    "tests": [
     "codex-queue.test.ts"
    ]
@@ -2104,7 +2104,7 @@
   "module:src/codex-queue.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The Codex queue adds and withdraws notices under the recorded thread home. T722 checks recovery of a missing thread and T874 checks resolution when the client and daemon profiles differ.",
+   "reason": "The queue adds and withdraws notices under the thread home. T722 covers withdrawal after a missing thread. T874 covers explicit and HOME-only profiles.",
    "tests": [
     "codex-queue.test.ts",
     "wake-outcomes.test.ts",
@@ -2528,7 +2528,7 @@
   "module:src/identity-availability.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T874 checks the recorded profile for exact-thread activity before an idle takeover. Provider ancestry, birth, conflict, co-use and takeover checks remain shared by list and claim.",
+   "reason": "The same decision covers listing and claiming. T874 checks the recorded client profile before idle takeover and includes the busy-name and forwarding callers.",
    "tests": [
     "agy-harness.test.ts",
     "chosen-identity.test.ts",
@@ -2697,7 +2697,7 @@
   "module:src/identity-status.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The read-only inventory snapshots requested holders’ Codex home keys with their leases, then checks activity after closing the transaction. T874 covers an active thread and a sibling with the same prefix.",
+   "reason": "The read-only inventory snapshots requested holders' Codex homes with their leases, then checks activity after the transaction. T874 checks a HOME-only profile.",
    "tests": [
     "codex-queue.test.ts",
     "identity-cleanup.test.ts",
@@ -3948,7 +3948,7 @@
   "module:src/setup.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge.",
+   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge. T874 forwards CODEX_HOME to Codex MCP and preserves existing forwarded names.",
    "tests": [
     "agy-harness.test.ts",
     "claude-plugin.test.ts",
@@ -3986,7 +3986,8 @@
     "skill-selfheal.test.ts",
     "spawn-budget.test.ts",
     "statusline-suggest.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "setup-codex-home.test.ts"
    ]
   },
   "module:src/status-identity.ts": {

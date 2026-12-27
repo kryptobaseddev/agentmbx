@@ -5,7 +5,7 @@ type Holder = Pick<IdentityLease, "name" | "token" | "holder_pid" | "holder_star
 };
 /** Exact-thread rollout activity for the existing MCP heartbeat; never starts a process. */
 export declare class CodexActivity {
-    private home;
+    private home?;
     private paths;
     /** Per thread: the rollout as last observed, the byte offset just past its last complete line, and the turns open there. */
     private turns;

@@ -254,7 +254,8 @@ function heldReason(node, name, now = Date.now()) {
     const lease = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(name);
     if (!lease || lease.released_at !== null)
         return null;
-    const a = identityAvailability({ lease, evidence: inspectLeaseProcess(lease.holder_pid), activity: null, now });
+    const codexStore = { get: (k) => node.store.db.prepare("SELECT v FROM kv WHERE k=?").get(k)?.v };
+    const a = identityAvailability({ lease, evidence: inspectLeaseProcess(lease.holder_pid), activity: null, now, homes: { codexStore } });
     return a.claimable ? null : a.reason;
 }
 /** What the owner signs to move `from`'s unread mail to `to` (and route `from` to `to` from then on). */
