@@ -155,11 +155,12 @@ test("stale recovery cannot take over or release a successor, or erase its sessi
   assert.equal((await client.callTool({ name: "mbx_identity", arguments: { action: "takeover", name: "reader" } })).isError, true);
 });
 
-test("explicit OpenCode to Claude handoff transfers persona and mail without transferring session authority", async t => {
+// mbx.provider-handoff/v1: the same durable mailbox scenario must work across harnesses with no protocol change.
+for (const target of ["claude", "codex"] as const) test(`explicit OpenCode to ${target} handoff transfers persona and mail without transferring session authority`, async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-provider-handoff-")), node = new MbxNode(home, { host: "alpha" });
-  const old = new Client({ name: "opencode", version: "test" }), next = new Client({ name: "claude", version: "test" });
+  const old = new Client({ name: "opencode", version: "test" }), next = new Client({ name: target, version: "test" });
   t.after(async () => { await old.close(); await next.close(); node.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
-  for (const [client, cli, agent] of [[old, "opencode", "old-default"], [next, "claude", "new-default"]] as const) {
+  for (const [client, cli, agent] of [[old, "opencode", "old-default"], [next, target, "new-default"]] as const) {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(import.meta.dirname, "../bin/agentmbx.js"), "mcp"],
       env: { ...process.env, MBX_HOME: home, MBX_CLI: cli, MBX_AGENT: agent, AGENTMBX_DEV: "1" } as Record<string, string> }));
   }
