@@ -6,7 +6,6 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { generateKeyPair, sha256, signData, verifyData } from "../src/crypto.ts";
 import { buildEnvelope, readContentProvenance, signEnvelope } from "../src/envelope.ts";
 import { MbxNode } from "../src/node.ts";
@@ -24,18 +23,20 @@ function world(t: TestContext) {
   return { home, node, send, main, walPages };
 }
 
-test("T1060: a deferring connection checkpoints after the answered writes, not inside a send's commit", async (t) => {
+test("T1060: a deferring connection's checkpoint runs on another thread, neither inside a send's commit nor ahead of the next send", (t) => {
   const w = world(t), wrote = deferCheckpoints(w.node.store), before = w.main();
   assert.equal((w.node.store.db.prepare("PRAGMA synchronous").get() as { synchronous: number }).synchronous, 2, "every commit still syncs the WAL");
   let sent = 0;
-  while (w.walPages() <= 1100) { w.send(sent++); wrote(); }
-  assert.ok(sent >= DEFERRED_CHECKPOINT.writes, `enough writes to be due (${sent})`);
+  while (w.walPages() <= 1100) w.send(sent++);
   assert.equal(w.main(), before, "no commit checkpointed, though the WAL passed SQLite's own 1000 pages");
-  for (let i = 0; i < 200 && w.main() === before; i++) await sleep(10);
-  assert.notEqual(w.main(), before, "the checkpoint ran shortly after");
-  const pages = w.walPages();
-  w.send(sent++);
-  assert.equal(w.walPages(), pages, "the next commit starts the WAL over instead of growing it");
+  for (let i = 0; i < DEFERRED_CHECKPOINT.writes; i++) wrote();
+  // This thread never yields from here on, so a checkpoint that needed it could not run.
+  const held = new Int32Array(new SharedArrayBuffer(4)), hold = () => Atomics.wait(held, 0, 0, 10);
+  for (let i = 0; i < 1000 && w.main() === before; i++) hold();
+  assert.notEqual(w.main(), before, "the checkpoint ran while the sending thread was held");
+  let restarted = false;
+  for (let i = 0; i < 200 && !restarted; i++) { const pages = w.walPages(); w.send(sent++); restarted = w.walPages() === pages; hold(); }
+  assert.ok(restarted, "a later commit starts the WAL over instead of growing it");
   assert.equal((w.node.store.db.prepare("SELECT count(*) n FROM messages").get() as { n: number }).n, sent);
 });
 
