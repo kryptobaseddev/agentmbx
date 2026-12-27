@@ -115,16 +115,17 @@ function run(cmd: string, args: string[], env: Record<string, string>, cwd: stri
   }));
 }
 
-/** The build's real `agentmbx daemon`, isolated by its world; ready once its control socket accepts connections. */
+/** Only the macOS daemon starts the control socket. Other hosts still serve the local mailbox. */
 async function startDaemon(b: Build, w: World): Promise<ChildProcess> {
   const d = spawn(process.execPath, [join(b.pkg, "bin", "agentmbx.js"), "daemon"], { env: STAGES ? { ...w.env, MBX_RPC_STAGES: "1" } : w.env, cwd: w.proj, stdio: ["ignore", "pipe", "pipe"] });
   let log = ""; d.stdout!.on("data", (x) => { log += x; }); d.stderr!.on("data", (x) => { log += x; });
   const sock = join(w.home, "mcp.sock");
   for (let i = 0; i < 200; i++) {
-    if (d.exitCode !== null) throw new Error(`daemon exited: ${log}`);
-    if (existsSync(sock) && /listening/.test(log)) return d;
+    if (d.exitCode !== null || d.signalCode !== null) throw new Error(`daemon exited: ${log}`);
+    if (/listening/.test(log) && (process.platform !== "darwin" || existsSync(sock))) return d;
     await sleep(50);
   }
+  d.kill(); // The caller cannot add a failed start to its cleanup list.
   throw new Error(`daemon not ready: ${log}`);
 }
 
@@ -232,10 +233,12 @@ for (const f of [() => hook("prompt"), () => hook("prompt"), () => post(), () =>
 const rows = {}, proven = {};
 const time = async (name, f, check) => { if (check) { const r = await check(); proven[name] = r.code === 0; }
   const xs = []; for (let i = 0; i < N + WARM; i++) { const r = await f(); if (r.code !== 0) fail(name + " exited " + r.code + ": " + r.err.slice(0, 300)); if (i >= WARM) xs.push(r.ms); } rows[name] = xs; };
-await time("Claude prompt hook, fast path (MBXHOOK1 via the launcher)", () => hook("prompt"), () => hook("prompt", noNode));
+if (process.env.MBXB_CONTROL) await time("Claude prompt hook, fast path (MBXHOOK1 via the launcher)", () => hook("prompt"), () => hook("prompt", noNode));
 await time("Claude prompt hook, node path (MBX_HOOK_FASTPATH=0)", () => hook("prompt", launcher, { MBX_HOOK_FASTPATH: "0" }));
+// A full prompt can advance the marker. Consume that change before measuring the no-change path.
+if ((await post()).code !== 0) fail("post-tool marker priming failed");
 await time("Claude post-tool hook, claude-posttool.sh (nothing new)", () => post(), () => post(noNode));
-await time("Claude Stop hook, fast path (MBXSTOP1 via the launcher)", () => hook("stop"), () => hook("stop", noNode));
+if (process.env.MBXB_CONTROL) await time("Claude Stop hook, fast path (MBXSTOP1 via the launcher)", () => hook("stop"), () => hook("stop", noNode));
 mcp.stdin.end(); process.stdout.write(JSON.stringify({ rows, proven }) + "\n");
 await new Promise((r) => { mcp.once("close", r); setTimeout(r, 3000); }); process.exit(0);
 `;
@@ -267,6 +270,8 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
   try {
     await seed(b, w, await freePort(), others.map((o) => o.c.pid!));
     daemon = await startDaemon(b, w); children.push(daemon);
+    const control = existsSync(join(w.home, "mcp.sock"));
+    const via = control ? "relay shim" : "in-process fallback";
     if (ONLY.has("rss")) { await sleep(3000); out.set("RSS daemon idle at start (MB)", { mb: await rssMb(daemon.pid!) }); }
     const { launcherScript } = await import(pathToFileURL(join(b.lib, "launcher.js")).href) as { launcherScript: (t: { node: string; entry: string }) => string };
     const launcher = join(w.root, "agentmbx");
@@ -308,7 +313,7 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
     }
 
     if (ONLY.has("rpc")) {
-      if (!hasRpc) for (const v of ["version", "status", "inbox", "send"]) out.set(`MBXRPC1 ${v}`, { na: "no MBXRPC1" });
+      if (!control || !hasRpc) for (const v of ["version", "status", "inbox", "send"]) out.set(`MBXRPC1 ${v}`, { na: control ? "no MBXRPC1" : "no daemon control socket" });
       else {
         const r = rpcConnection(join(w.home, "mcp.sock")); await r.ready;
         const ok = async (verb: string, args: Record<string, unknown>, row?: string, i = -1) => {
@@ -353,6 +358,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
     }
 
     if (ONLY.has("hook")) {
+      if (!control) out.set("Claude relay hooks", { na: "no daemon control socket" });
       // The fast paths need the daemon's MBXHOOK1/MBXSTOP1 answers and the sh posttool marker check; each row is proven first (see HOOK_PROVIDER).
       const script = join(w.root, "hook-provider.mjs"), noNode = join(w.root, "agentmbx-no-node");
       writeFileSync(script, HOOK_PROVIDER);
@@ -360,7 +366,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
       if (cut < 0) throw new Error("launcher has no node section to cut");
       writeFileSync(noNode, `${text.slice(0, cut)}\nexit 97\n`, { mode: 0o755 });
       const r = JSON.parse((await run(process.execPath, [script, launcher, noNode, join(b.pkg, "skill", "scripts", "claude-posttool.sh"), String(N), String(WARMUP)],
-        { ...w.env, MBX_AGENT: "bench-hook", MBX_CLI: "claude" }, w.proj)).stdout.trim().split("\n").pop()!) as { rows?: Record<string, number[]>; proven?: Record<string, boolean>; error?: string };
+        { ...w.env, MBX_AGENT: "bench-hook", MBX_CLI: "claude", MBXB_CONTROL: control ? "1" : "" }, w.proj)).stdout.trim().split("\n").pop()!) as { rows?: Record<string, number[]>; proven?: Record<string, boolean>; error?: string };
       if (r.error) throw new Error(`hook rows: ${r.error}`);
       const unproven = Object.keys(r.rows!).filter((k) => r.proven![k] === false);
       if (unproven.length) throw new Error(`${b.version}: the fast path did not answer without node (the no-node launcher exited nonzero): ${unproven.join("; ")}`);
@@ -371,8 +377,8 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
       out.set("MCP mbx_inbox (in-process)", await timed(N, () => tool(a.client, "mbx_inbox", {})));
       out.set("MCP mbx_send (in-process)", await timed(N, (i) => tool(a.client, "mbx_send", { to: ["bench-sink"], subject: `mcp ${i}`, body: "body", kind: "message" })));
       const rel = await mcpSession(b, w, "bench-relay", {}, true, launcher); clients.push(rel.client);
-      out.set("MCP mbx_inbox (relay shim)", await timed(N, () => tool(rel.client, "mbx_inbox", {})));
-      out.set("MCP mbx_send (relay shim)", await timed(N, (i) => tool(rel.client, "mbx_send", { to: ["bench-sink"], subject: `relay ${i}`, body: "body", kind: "message" })));
+      out.set(`MCP mbx_inbox (${via})`, await timed(N, () => tool(rel.client, "mbx_inbox", {})));
+      out.set(`MCP mbx_send (${via})`, await timed(N, (i) => tool(rel.client, "mbx_send", { to: ["bench-sink"], subject: `relay ${i}`, body: "body", kind: "message" })));
     }
 
     if (ONLY.has("e2e")) {
@@ -403,7 +409,8 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
       out.set("E2E send to wake (in-process MCP)", await e2e("bench-b", "tok-b"));
       const cSess = await mcpSession(b, w, "bench-c", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-c" }, true, launcher); clients.push(cSess.client);
       await tool(cSess.client, "mbx_whoami", {});
-      try { out.set("E2E send to wake (relay shim)", await e2e("bench-c", "tok-c")); } catch (e) { out.set("E2E send to wake (relay shim)", { na: (e as Error).message }); }
+      const row = `E2E send to wake (${via})`;
+      try { out.set(row, await e2e("bench-c", "tok-c")); } catch (e) { out.set(row, { na: (e as Error).message }); }
       db.close();
     }
 
@@ -418,7 +425,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
         return stats(xs);
       };
       out.set("MCP cold start to initialize (in-process)", await cold(false));
-      out.set("MCP cold start to initialize (relay shim)", await cold(true));
+      out.set(`MCP cold start to initialize (${via})`, await cold(true));
     }
 
     if (ONLY.has("rss")) {
