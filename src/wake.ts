@@ -626,8 +626,9 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
-/** T966: delivered rows marked notified per transaction by a wake pass. T1060: 50 hold the write lock a few ms (500 held it 60-130). */
-export const MARK_BATCH = 50;
+/** T966: delivered rows marked notified per transaction by a wake pass. T1060: 200 hold the write lock a few ms (500 held it 60-130);
+ *  fewer rows mean more commits, and each one makes the next status answer count the mailbox again. */
+export const MARK_BATCH = 200;
 /** T1060: the pause between them. Another connection waiting for the write lock sleeps 1, 2, then 5 ms between tries, so a bare
  *  event-loop turn let the next batch retake the lock before it looked again. */
 const MARK_PAUSE_MS = 5;
