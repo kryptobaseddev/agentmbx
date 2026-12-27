@@ -90,11 +90,20 @@ export function surfaces({ discoverTests = true } = {}) {
     const exported = new RegExp(`export (?:async )?function ${name}\\b|export const ${name}\\b`);
     const owner = new RegExp(`node\\.${name}\\(`).test(daemon) ? "src/node.ts"
       : paths.find(f => exported.test(source[f])) ?? "src/cli.ts";
-    add("daemon-job", j, owner, testsMatching(new RegExp(`\\b${name}\\b`)));
+    add("daemon-job", j, owner, testsMatching(new RegExp(`\\b${name}\\s*\\(`)));
   }
 
-  // Modules: every src file and the test files that import it.
-  for (const f of srcFiles) { const base = f.replace(/\.ts$/, ""); add("module", `src/${f}`, `src/${f}`, testsMatching(new RegExp(`src/${esc(base)}\\.(?:ts|js)["']`))); }
+  // Index candidate imports once, including URLs used by child processes. Only reviewed links feed reports.
+  const imports = new Map();
+  // shortcut: literal paths only, extend when tests add new child-process import forms.
+  const modulePath = /\b(?:from\s+|import\s*(?:\(\s*)?|require\(\s*|pathToFileURL\((?:resolve|join)\((?:\w+,\s*)?|JSON\.stringify\(new URL\()["'](?:\.\.?\/)?(src\/[\w.-]+)\.(?:ts|js)["']/g;
+  for (const [i, text] of testText.entries()) {
+    for (const [, base] of text.matchAll(modulePath)) {
+      if (!imports.has(base)) imports.set(base, new Set());
+      imports.get(base).add(testFiles[i]);
+    }
+  }
+  for (const path of paths) add("module", path, path, [...(imports.get(path.slice(0, -3)) ?? [])]);
   return out;
 }
 

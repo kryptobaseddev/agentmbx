@@ -9,7 +9,7 @@ import { REMOTE_HELP } from "../src/remote.ts";
 import { surfaces, check } from "../scripts/capability-inventory.mjs";
 
 test("T846: the capability inventory reads every surface kind from source", () => {
-  const all = surfaces() as { kind: string; name: string }[];
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string }[];
   const kinds = new Set(all.map(s => s.kind));
   for (const k of ["cli", "mcp-tool", "mcp-resource", "mcp-prompt", "daemon-http", "relay-http", "cloud-endpoint", "daemon-job", "module"]) assert.ok(kinds.has(k), `no ${k} surfaces found`);
   const names = new Set(all.map(s => s.name));
@@ -77,6 +77,27 @@ function run(file: string, flag: string, status = 0) {
   assert.equal(result.status, status, result.stderr);
   return JSON.parse(result.stdout);
 }
+
+test("T877: the mailbox query classification table is not evidence of module imports or job calls", () => {
+  const file = "project-mailbox.test.ts";
+  type Row = { id: string; tests: string[] };
+  const report = run(script, "--json");
+  const candidates = surfaces() as Row[];
+  for (const rows of [candidates, report.surfaces as Row[]]) {
+    const links = new Map(rows.map(row => [row.id, row.tests]));
+    for (const name of ["cli", "mcp", "lead-controls", "lead-escalation", "loop-detector", "persona-gc",
+      "probe", "project-inbox", "prompt-hook", "diagnostics", "handoff", "hud"]) {
+      assert.equal(links.get("module:src/" + name + ".ts")?.includes(file), false, name);
+    }
+    assert.equal(links.get("daemon-job:surfaceStrandedToLead@60s")?.includes(file), false);
+    assert.ok(links.get("daemon-job:surfaceStrandedToLead@60s")?.includes("lead-escalation.test.ts"));
+    assert.ok(links.get("module:src/project-ledger.ts")?.includes(file));
+    assert.ok(links.get("module:src/project-mailbox.ts")?.includes(file));
+  }
+  assert.ok(candidates.find(r => r.id === "module:src/core.ts")?.tests.includes("inbox-backlog.test.ts"));
+  assert.ok(candidates.find(r => r.id === "module:src/persona-gc.ts")?.tests.includes("project-inbox.test.ts"));
+  assert.ok(!report.gaps.some((g: { id: string }) => g.id === "project-mailbox-test-static-scan"));
+});
 
 test("T1032: the public RPC verbs have individual verdicts and reviewed test links", () => {
   const rows: { kind: string; name: string; module: string; tests: string[]; coverage: string }[] = run(script, "--json").surfaces;
