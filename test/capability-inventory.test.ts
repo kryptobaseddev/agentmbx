@@ -32,6 +32,29 @@ test("T859: grouped CLI actions have separate verdicts without treating flag val
   assert.deepEqual(family("archive"), []);
 });
 
+test("T1115: local dispatch, HELP and reviewed rows stay in sync", () => {
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string; id: string }[];
+  const names = new Set(all.filter(s => s.kind === "cli").map(s => s.name));
+  for (const command of ["help", "daemon uninstall", "retention off", "retention set", "hook stop",
+    "statusline suggest", "relay serve", "relay keygen", "relay rotate-epoch", "relay quarantine"])
+    assert.ok(names.has(command), command);
+  for (const alias of ["-v", "--version", "-h", "--help", "statusline claude", "agent-lease --as"])
+    assert.ok(!names.has(alias), alias);
+
+  const source = readFileSync(join(import.meta.dirname, "../src/cli.ts"), "utf8");
+  const routed = JSON.parse(source.match(/^const RELAY_SERVER_COMMANDS = (\[.*\]);/m)![1]) as string[];
+  const server = source.match(/^async function relayServerCommand\([\s\S]*?^}/m)![0];
+  assert.deepEqual(new Set(routed), new Set([...server.matchAll(/\bsub [!=]== "([^"]+)"/g)].map(m => m[1])));
+
+  const changed = all.filter(s => s.name !== "hook stop" && s.name !== "help");
+  changed.push({ kind: "cli", name: "hook invented", id: "cli:hook invented" });
+  const drift = check(changed);
+  assert.ok(drift.includes("missing CLI help: hook stop"));
+  assert.ok(drift.includes("missing CLI help: help"));
+  assert.ok(drift.includes("missing CLI dispatch: hook invented"));
+  assert.ok(drift.includes("no verdict: cli:hook invented"));
+});
+
 test("T1093: remote help, dispatch and the inventory cover the same commands exactly once", () => {
   const source = readFileSync(join(import.meta.dirname, "../src/remote.ts"), "utf8");
   const dispatch = [...source.matchAll(/^ *(?:if \(sub === |case )"([^"]+)"/gm)].map(m => "remote " + m[1]).sort();

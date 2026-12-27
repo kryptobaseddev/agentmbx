@@ -101,8 +101,39 @@ export function surfaces({ discoverTests = true } = {}) {
 const verdictsPath = join(root, "inventory/verdicts.json");
 export const loadVerdicts = () => existsSync(verdictsPath) ? JSON.parse(readFileSync(verdictsPath, "utf8")) : { surfaces: {} };
 
+// The local CLI inventory uses at most two words. Deeper modes (lead inbox
+// journal, owner session end, relay grant set) belong to the family's row.
+// shortcut: follow cli.ts literal branches, extend here for new dispatch forms.
+function localCliDrift(all) {
+  const source = read("src/cli.ts");
+  const verbs = new Set(), actions = new Set(), problems = [];
+  for (const [body, fn] of source.matchAll(/^async function (run|lead|owner|policy|hook|relayServerCommand)\([\s\S]*?^}/gm)) {
+    let verb = fn === "relayServerCommand" ? "relay" : fn;
+    for (const line of body.split("\n")) {
+      if (fn === "run") {
+        for (const [, name] of line.matchAll(/(?:\bcmd === |^\s*case )"([a-z][a-z0-9-]*)"/g)) {
+          verbs.add(name);
+          verb = name;
+        }
+      }
+      for (const [, action] of line.matchAll(/\b(?:pos(?:itionals)?\[0\]|sub|event) [!=]== "([a-z][a-z0-9-]*)"/g))
+        actions.add(verb + " " + action);
+    }
+  }
+  const names = new Set(all.filter(s => s.kind === "cli").map(s => s.name));
+  const families = new Set([...names].map(name => name.split(" ")[0]));
+  for (const verb of verbs) if (!families.has(verb)) problems.push("missing CLI help: " + verb);
+  for (const name of actions) if (!names.has(name)) problems.push("missing CLI help: " + name);
+  for (const name of names) {
+    const [verb, action] = name.split(" ");
+    if (!verbs.has(verb) || (action && verb !== "remote" && !actions.has(name)))
+      problems.push("missing CLI dispatch: " + name);
+  }
+  return problems;
+}
+
 export function check(all = surfaces({ discoverTests: false }), v = loadVerdicts().surfaces) {
-  const ids = new Set(all.map(s => s.id)), problems = [];
+  const ids = new Set(all.map(s => s.id)), problems = localCliDrift(all);
   for (const s of all) if (!v[s.id]) problems.push(`no verdict: ${s.id}`);
   for (const id of Object.keys(v)) if (!ids.has(id)) problems.push(`verdict for a surface the source no longer has: ${id}`);
   for (const [id, x] of Object.entries(v)) {
