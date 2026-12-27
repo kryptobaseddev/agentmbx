@@ -3,8 +3,9 @@
 // the recipients' states from their hosts' signed receipts (T218).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import fs, { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, signData } from "../src/crypto.ts";
@@ -20,6 +21,30 @@ function repo(dir: string, origin: string) {
   execFileSync("git", ["-C", dir, "remote", "add", "origin", origin]);
   return realpathSync(dir);
 }
+
+test("T1128: skip git for vanished directories, retry restored paths and keep known origins", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-missing-")), folder = join(root, "repo");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = t.mock.method(childProcess, "execFileSync");
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(projectKey(folder, 0), undefined);
+  assert.equal(projectKey(import.meta.filename), undefined);
+  assert.equal(projectKey(join(import.meta.filename, "subdir")), undefined);
+  assert.equal(git.mock.callCount(), 0);
+  assert.equal(projectKey(root), undefined);
+  assert.equal(git.mock.callCount(), 1, "an existing directory still gets a git lookup");
+  repo(folder, "git@github.com:org/restored.git");
+  assert.equal(projectKey(folder, 59_999), undefined);
+  assert.equal(projectKey(folder, 60_000), "github.com/org/restored");
+  rmSync(folder, { recursive: true });
+  assert.equal(projectKey(folder, 120_000), "github.com/org/restored");
+  t.mock.method(fs, "statSync", () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); });
+  syncBuiltinESMExports();
+  const before = git.mock.callCount();
+  projectKey(join(root, "unreadable"));
+  assert.equal(git.mock.callCount(), before + 1, "a permission error is not proof of absence");
+});
 
 test("a repository's mail from a paired host's own folder joins this host's project ledger, with remote receipt states", (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-xledger-"));
