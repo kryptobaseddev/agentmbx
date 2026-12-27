@@ -1,16 +1,14 @@
-import { closeSync, fstatSync, globSync, lstatSync, openSync, readSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { codexHomeFor, codexRolloutPath } from "./codex-home.js";
 import { activityKey, parseActivity } from "./identity-availability.js";
 const CHUNK_BYTES = 1 << 20;
-const THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 /** Exact-thread rollout activity for the existing MCP heartbeat; never starts a process. */
 export class CodexActivity {
     home;
     paths = new Map();
     /** Per thread: the rollout as last observed, the byte offset just past its last complete line, and the turns open there. */
     turns = new Map();
-    constructor(home = process.env.CODEX_HOME || join(homedir(), ".codex")) { this.home = home; }
+    constructor(home) { this.home = home; }
     /** Apply one rollout line to the open-turn set; a malformed line makes the whole rollout non-evidence. */
     static apply(line, turns) {
         if (!line.trim())
@@ -86,16 +84,13 @@ export class CodexActivity {
         }
     }
     record(store, leases, holder) {
-        if (!THREAD.test(holder.session_id))
-            return false;
         const thread = holder.session_id.toLowerCase();
         try {
             let path = this.paths.get(thread);
             if (!path) {
-                const found = globSync(`sessions/*/*/*/rollout-*-${thread}.jsonl`, { cwd: this.home });
-                if (found.length !== 1)
+                path = codexRolloutPath(this.home ?? codexHomeFor(store, thread), thread);
+                if (!path)
                     return false;
-                path = join(this.home, found[0]);
                 this.paths.set(thread, path);
             }
             const stat = lstatSync(path), modified = Math.floor(stat.mtimeMs), now = Date.now();

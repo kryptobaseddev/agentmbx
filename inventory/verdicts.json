@@ -2043,7 +2043,7 @@
   "module:src/cli.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115).",
+   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115). T874 supplies the holder's profile when a Claude hook checks a busy name.",
    "tests": [
     "agy-cli-fallback.test.ts",
     "claude-launcher.test.ts",
@@ -2079,15 +2079,16 @@
   "module:src/codex-activity.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "CodexActivity derives open-turn evidence from a thread's rollout file for the MCP heartbeat; mcp.ts is the only importer. It shares the rollout lookup with codex-home.ts (see that entry).",
+   "reason": "The MCP heartbeat checks the exact thread in the explicit client home or the resolved queue profile. T874 covers a HOME-only launch and a sibling with the same short prefix.",
    "tests": [
-    "codex-activity.test.ts"
+    "codex-activity.test.ts",
+    "codex-queue.test.ts"
    ]
   },
   "module:src/codex-home.ts": {
-   "verdict": "consolidate",
+   "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "39 lines that record and resolve a Codex thread's CODEX_HOME; imported by mcp.ts and codex-queue.ts. The same THREAD regex and `sessions/*/*/*/rollout-*-<thread>.jsonl` glob are repeated in codex-activity.ts (CodexActivity.record) and identity-availability.ts (codexRolloutActivity). Merge them into one codex rollout module that codex-activity and identity-availability use, so Orca-home threads resolve the same way everywhere.",
+   "reason": "T874 shares rollout selection across queue, activity and availability. A relay can register an explicit client profile or discover an exact thread under the client's default or unique Orca account. A missing rollout never pins a guessed default.",
    "tests": [
     "codex-queue.test.ts"
    ]
@@ -2103,7 +2104,7 @@
   "module:src/codex-queue.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Codex experimental queue wake path (enqueue and reconcile pending notices with durable receipts); imported by wake.ts.",
+   "reason": "The queue adds and withdraws notices under the thread home. T722 covers withdrawal after a missing thread. T874 covers explicit and HOME-only profiles.",
    "tests": [
     "codex-queue.test.ts",
     "wake-outcomes.test.ts",
@@ -2527,11 +2528,12 @@
   "module:src/identity-availability.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "src/identity-availability.ts:126-173 checks provider birth and ancestry for the same list and claim decision. Lines 176-236 distinguish conflict, unknown, co-use and takeover. Keep the shared decision in src/mcp.ts:825-827 and src/cli.ts:2534 so a live provider does not lose its lease merely because another conversation knows the name. Same-name Orca binding still needs its own control.",
+   "reason": "The same decision covers listing and claiming. T874 checks the recorded client profile before idle takeover and includes the busy-name and forwarding callers.",
    "tests": [
     "agy-harness.test.ts",
     "chosen-identity.test.ts",
     "codex-activity.test.ts",
+    "codex-queue.test.ts",
     "identity-recovery.test.ts",
     "lead-controls.test.ts",
     "lead-escalation.test.ts",
@@ -2560,7 +2562,7 @@
   "module:src/identity-cleanup.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "src/identity-cleanup.ts:29-81 checks project membership and the ledger before migrating a legacy name. Lines 126-193 restrict pruning to inactive generated names. Lines 245-278 and 295-327 share the delivery mover but verify owner and project-lead authority separately. Keep the distinction for recovery. Basename migration preserves read and acked copies while general forwarding moves all unacknowledged copies with their original IDs.",
+   "reason": "src/identity-cleanup.ts:29-81 checks project membership and the ledger before migrating a legacy name. Lines 126-193 restrict pruning to inactive generated names. Lines 245-278 and 295-327 share the delivery mover but verify owner and project-lead authority separately. Keep the distinction for recovery. Basename migration preserves read and acked copies while general forwarding moves all unacknowledged copies with their original IDs. T874 passes the holder profile to the shared availability check.",
    "tests": [
     "handoff.test.ts",
     "hooks.test.ts",
@@ -2695,8 +2697,9 @@
   "module:src/identity-status.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Read-only identity inventory (listIdentityStatus), name suggestion and unbound session-start text; imported by mcp.ts, cli.ts, core.ts, http.ts, probe.ts and roster.ts.",
+   "reason": "The read-only inventory snapshots requested holders' Codex homes with their leases, then checks activity after the transaction. T874 checks a HOME-only profile.",
    "tests": [
+    "codex-queue.test.ts",
     "identity-cleanup.test.ts",
     "identity-name-suggest.test.ts",
     "identity-status.test.ts",
@@ -2834,7 +2837,7 @@
   "module:src/lead-seat.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by 11 modules (project-inbox, cli, mcp, lead-*, stranded, receipts); the epoch-fenced lead seat, owner-signed modes, escalation ladder and T593 lead liveness.",
+   "reason": "Imported by 11 modules (project-inbox, cli, mcp, lead-*, stranded, receipts); the epoch-fenced lead seat, owner-signed modes, escalation ladder and T593 lead liveness. T874 passes the holder profile to the shared availability check.",
    "tests": [
     "lead-controls.test.ts",
     "lead-escalation.test.ts",
@@ -2858,8 +2861,9 @@
   "module:src/liveness.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, receipts.ts, identity-status.ts, lead-seat.ts; the single T699 answer to whether a mailbox is served (live/idle/unknown/offline). Different question from lead-seat's lead liveness.",
+   "reason": "T699 gives agents, receipts and identity inventory a common live, idle, unknown or offline result. T874 checks that the direct read and inventory agree before a heartbeat.",
    "tests": [
+    "codex-queue.test.ts",
     "liveness-agreement.test.ts"
    ]
   },
@@ -2938,7 +2942,7 @@
   "module:src/mcp.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T1095, fdb56fca, src/mcp.ts:1–2805. Keep the server used by src/cli.ts:492 and src/mcp-relay.ts:388–389,462–467. It owns per-session leases and co-use (719–1398), disclosure and call fencing (1399–1862), 19 tools and the guide (1863–2518), then teardown and push. The probes at 666–668 are removed. Read and thread can change delivery state despite readOnlyHint (T1113).",
+   "reason": "T1095, fdb56fca, src/mcp.ts:1–2805. Keep the server used by src/cli.ts:492 and src/mcp-relay.ts:388–389,462–467. It owns per-session leases and co-use (719–1398), disclosure and call fencing (1399–1862), 19 tools and the guide (1863–2518), then teardown and push. The probes at 666–668 are removed. Read and thread can change delivery state despite readOnlyHint (T1113). T874 records the client profile on initial and multiplexed Codex sessions.",
    "tests": [
     "agy-cli-fallback.test.ts",
     "agy-harness.test.ts",
@@ -2946,6 +2950,7 @@
     "channel-detection.test.ts",
     "cli-identity-handover.test.ts",
     "cli-instruction-commands.test.ts",
+    "codex-queue.test.ts",
     "delivery-guidance.test.ts",
     "delivery-receipts.test.ts",
     "handover-rollback.test.ts",
@@ -3943,7 +3948,7 @@
   "module:src/setup.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge.",
+   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge. T874 forwards CODEX_HOME to Codex MCP and preserves existing forwarded names.",
    "tests": [
     "agy-harness.test.ts",
     "claude-plugin.test.ts",
@@ -3981,7 +3986,8 @@
     "skill-selfheal.test.ts",
     "spawn-budget.test.ts",
     "statusline-suggest.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "setup-codex-home.test.ts"
    ]
   },
   "module:src/status-identity.ts": {
@@ -4625,10 +4631,6 @@
   {
    "id": "cli-identity-agy-env-select",
    "detail": "T873. agy-cli-fallback.test.ts:32–96 already checks environment-only reads with two live conversations, wrong-mailbox refusal and mismatched explicit session selection. A lone valid candidate with a different environment ID and no explicit session still needs a direct refusal assertion (src/cli-identity.ts:224–228)."
-  },
-  {
-   "id": "codex-rollout-lookup-drift",
-   "detail": "T874. src/mcp.ts:728 uses the shim CODEX_HOME for activity, but 1334 and 1386 omit it when recording the thread home. src/codex-home.ts:21–40 can prefer an existing daemon home over the shim rollout. codex-queue.test.ts does not compare the queue, activity and identity-availability readers across distinct Orca homes."
   },
   {
    "id": "opencode-wake-poll-cancel",

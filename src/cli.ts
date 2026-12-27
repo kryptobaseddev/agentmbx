@@ -2593,6 +2593,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
       if (!lease || lease.released_at !== null || (lease.cli === cli && lease.session_id === sid)) return null;
       const availability = identityAvailability({
         lease, evidence: inspectLeaseProcess(lease.holder_pid),
+        homes: { codexStore: node.store },
         activity: parseActivity(node.store.get(activityKey(name))), now: Date.now(),
       });
       if (availability.claimable || availability.takeover || availability.coUse || !availability.reason.startsWith("held by live ")) return null;

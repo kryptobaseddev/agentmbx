@@ -1303,7 +1303,7 @@ function codexServer(cmd) {
     const mcpArgs = [...cmd.slice(1), "mcp"];
     // T502: codex aborts an MCP whose startup exceeds startup_timeout_sec (seconds); write 30 explicitly.
     const block = [`[mcp_servers.mbx]`, `command = ${JSON.stringify(cmd[0])}`, `args = ${JSON.stringify(mcpArgs).replace(/","/g, `", "`)}`,
-        `default_tools_approval_mode = "approve"`, `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_SEC}`];
+        `default_tools_approval_mode = "approve"`, `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_SEC}`, 'env_vars = ["CODEX_HOME"]'];
     return {
         // T502 back-compat: an entry an older setup wrote (no startup_timeout_sec) is still wired; doctor
         // warns about the missing timeout and the next setup run repairs the line.
@@ -1324,18 +1324,29 @@ function codexServer(cmd) {
             // T533: wired by another shell's node + this install's entry, node still there: leave the bytes alone.
             const t = tryParseToml(cur ?? "");
             const e = t ? t.mcp_servers?.mbx : undefined;
-            if (e && mcpNodeScriptCurrent(e, cmd))
+            if (!t || (e && mcpNodeScriptCurrent(e, cmd)))
                 return cur;
-            // main table body only (sub-tables such as [mcp_servers.mbx.env] are kept)
-            let mainEnd = r[0] + 1;
-            while (mainEnd < r[1] && !lines[mainEnd].trim().startsWith("["))
-                mainEnd++;
-            let bodyEnd = mainEnd;
-            while (bodyEnd > r[0] + 1 && lines[bodyEnd - 1].trim() === "")
-                bodyEnd--;
-            if (same(lines.slice(r[0], bodyEnd), block))
-                return cur;
-            lines.splice(r[0], bodyEnd - r[0], ...block);
+            // A pinned profile or structured env_vars only rules out editing env_vars, not repairing the launcher.
+            const names = e?.env_vars ?? [];
+            const forward = e?.env?.CODEX_HOME === undefined && Array.isArray(names)
+                && names.every(s => typeof s === "string") && !names.includes("CODEX_HOME");
+            const next = block.slice(0, -1);
+            if (forward)
+                next.push("env_vars = " + JSON.stringify([...names, "CODEX_HOME"]));
+            // Keep user assignments byte-for-byte, including multiline arrays and inline tables.
+            const managed = new Set(next.slice(1).map(line => line.split(" ")[0]));
+            let end = r[0] + 1;
+            while (end < r[1] && !lines[end].trim().startsWith("[")) {
+                const start = end;
+                let entry = tryParseToml(lines[end++]);
+                while (!entry && end < r[1])
+                    entry = tryParseToml(lines.slice(start, ++end).join("\n"));
+                if (!entry)
+                    return cur;
+                if (!managed.has(Object.keys(entry)[0]))
+                    next.push(...lines.slice(start, end));
+            }
+            lines.splice(r[0], end - r[0], ...next);
             return lines.join("\n");
         },
         uninstall: (cur) => {

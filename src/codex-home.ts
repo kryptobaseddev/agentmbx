@@ -1,7 +1,7 @@
 // T722: the CODEX_HOME a Codex thread lives in. Orca and other launchers run Codex with their own CODEX_HOME
 // (Orca: ~/Library/Application Support/orca/codex-accounts/<id>/home), and a queue helper started with the daemon's
 // default home answers "thread not found" for every such thread, so a pending notice could never be withdrawn.
-import { existsSync, globSync, statSync } from "node:fs";
+import { globSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { Store } from "./store.ts";
@@ -13,14 +13,41 @@ const isHome = (home: unknown): home is string => {
   if (typeof home !== "string" || !home || home.length > 1024 || /[\0\n\r]/.test(home) || !isAbsolute(home)) return false;
   try { return statSync(home).isDirectory(); } catch { return false; }
 };
-const holdsThread = (home: string, thread: string): boolean => {
-  try { return globSync(`sessions/*/*/*/rollout-*-${thread.toLowerCase()}.jsonl`, { cwd: home }).length > 0; } catch { return false; }
-};
+function rollouts(home: string, thread: string): string[] {
+  if (!THREAD.test(thread)) return [];
+  try { return globSync(`sessions/*/*/*/rollout-*-${thread.toLowerCase()}.jsonl`, { cwd: home }); } catch { return []; }
+}
 
-/** Called by the MCP server serving `thread`: its inherited CODEX_HOME is the thread's home. Writes only on change. */
-export function recordCodexHome(store: Store, thread: string, home = process.env.CODEX_HOME): void {
-  if (!THREAD.test(thread) || !isHome(home)) return;
+/** Activity evidence needs one exact file. Ambiguous or missing matches prove nothing. */
+export function codexRolloutPath(home: string, thread: string): string | undefined {
+  const found = rollouts(home, thread);
+  return found.length === 1 ? join(home, found[0]) : undefined;
+}
+
+/** A missing CODEX_HOME is common in MCP. Never pin a fallback without an exact rollout. */
+function discoverHome(thread: string, root: string, fallback: string): string | undefined {
+  if (!THREAD.test(thread) || !isAbsolute(root)) return;
+  if (rollouts(fallback, thread).length) return fallback;
+  const orca = join(root, "Library", "Application Support", "orca", "codex-accounts");
+  try {
+    const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => rollouts(h, thread).length);
+    return found.length === 1 ? found[0] : undefined;
+  } catch { return undefined; }
+}
+
+/** The relay passes only client profile evidence. Retry a missing rollout after the first write. */
+export function recordCodexHome(store: Store, thread: string, explicit?: string, root = homedir()): boolean {
+  if (!THREAD.test(thread)) return false;
+  const home = explicit || discoverHome(thread, root, join(root, ".codex"));
+  if (!isHome(home)) return false;
   if (store.get(codexHomeKey(thread)) !== home) store.set(codexHomeKey(thread), home);
+  return true;
+}
+
+/** Liveness checks must not scan every Orca account for each unregistered holder. */
+export function recordedCodexHome(store: Pick<Store, "get">, thread: string): string | undefined {
+  const recorded = store.get(codexHomeKey(thread));
+  return isHome(recorded) ? recorded : undefined;
 }
 
 /**
@@ -28,12 +55,8 @@ export function recordCodexHome(store: Store, thread: string, home = process.env
  * started before the record existed), else the default. Orca's account homes are the only extra place searched.
  */
 export function codexHomeFor(store: Store, thread: string): string {
-  const recorded = store.get(codexHomeKey(thread));
-  if (isHome(recorded)) return recorded;
+  const recorded = recordedCodexHome(store, thread);
+  if (recorded) return recorded;
   const fallback = defaultCodexHome();
-  if (!THREAD.test(thread) || holdsThread(fallback, thread)) return fallback;
-  const orca = join(homedir(), "Library", "Application Support", "orca", "codex-accounts");
-  if (!existsSync(orca)) return fallback;
-  const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => holdsThread(h, thread));
-  return found.length === 1 ? found[0] : fallback;
+  return discoverHome(thread, homedir(), fallback) ?? fallback;
 }

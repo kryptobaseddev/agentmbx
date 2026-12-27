@@ -3170,6 +3170,7 @@ async function hook(node, event, cli) {
                 return null;
             const availability = identityAvailability({
                 lease, evidence: inspectLeaseProcess(lease.holder_pid),
+                homes: { codexStore: node.store },
                 activity: parseActivity(node.store.get(activityKey(name))), now: Date.now(),
             });
             if (availability.claimable || availability.takeover || availability.coUse || !availability.reason.startsWith("held by live "))

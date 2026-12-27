@@ -97,7 +97,7 @@ test("setup wires every CLI, backs files up, leaves other hook groups alone, and
   assert.equal(s.hooks.SessionEnd[0].hooks[0].command, "/opt/bin/agentmbx hook session-end --cli claude");
 
   // Codex
-  assert.match(rd(home, ".codex/config.toml"), /\[mcp_servers\.mbx\]\ncommand = "\/opt\/bin\/agentmbx"\nargs = \["mcp"\]\ndefault_tools_approval_mode = "approve"\nstartup_timeout_sec = 30\n$/);
+  assert.match(rd(home, ".codex/config.toml"), /\[mcp_servers\.mbx\]\ncommand = "\/opt\/bin\/agentmbx"\nargs = \["mcp"\]\ndefault_tools_approval_mode = "approve"\nstartup_timeout_sec = 30\nenv_vars = \["CODEX_HOME"\]\n$/);
   const ch = JSON.parse(rd(home, ".codex/hooks.json")).hooks;
   assert.equal(ch.SessionStart.length, 2); assert.equal(ch.SessionStart[0].hooks[0].command, ORCA);
   assert.equal(ch.UserPromptSubmit[1].hooks[0].command, "/opt/bin/agentmbx hook prompt --cli codex");

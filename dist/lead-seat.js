@@ -336,7 +336,7 @@ export function leadLiveness(node, o) {
         return unverified("process-unverified", `the holder process of ${holder} could not be verified right now`);
     // The T583/T699 rule: a shared provider whose conversation was quiet for 600 s is renewed by its MCP alone (connector health).
     const activity = parseActivity(node.store.get(activityKey(o.agent)));
-    const l = livenessOf({ lease: row, evidence: p, activity, now: o.now, conflict: node.store.get(`identity-conflict:${o.agent}`) !== undefined });
+    const l = livenessOf({ lease: row, evidence: p, activity, now: o.now, homes: { codexStore: node.store }, conflict: node.store.get(`identity-conflict:${o.agent}`) !== undefined });
     if (l.state === "unknown")
         return unverified("process-unverified", l.reason);
     if (l.state !== "live")
