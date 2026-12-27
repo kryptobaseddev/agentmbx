@@ -12,7 +12,7 @@ import { startServer } from "../src/http.ts";
 import { opencodePluginSource } from "../src/setup.ts";
 import { OPENCODE_STANDALONE_NO_PUSH, wakeOpencode } from "../src/wake.ts";
 import {
-  completeOpencodeWake, listOpencodeWakeWaiters, opencodeWakeWaiting, pushOpencodeWake, resetOpencodeWakeQueue, waitForOpencodeWake,
+  completeOpencodeWake, listOpencodeWakeWaiters, OPENCODE_WAKE_IDLE, opencodeIdleAt, opencodeWakeWaiting, pushOpencodeWake, resetOpencodeWakeQueue, waitForOpencodeWake,
 } from "../src/opencode-wake-queue.ts";
 import { version } from "../src/version.ts";
 import { boundAtStart } from "./helpers/opencode-bound.ts";
@@ -65,6 +65,40 @@ test("queue: matching pid delivers once; wrong pid, bad id, and a missing receip
   } finally { resetOpencodeWakeQueue(); }
 });
 
+test("T875: an unoffered poll expires at 20 seconds without removing its replacement", async (t) => {
+  resetOpencodeWakeQueue();
+  t.after(resetOpencodeWakeQueue);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expired = waitForOpencodeWake("ses_timeout", 7);
+  const replaced = waitForOpencodeWake("ses_timeout", 8);
+  t.mock.timers.tick(19_999);
+  assert.equal(opencodeWakeWaiting("ses_timeout", 7), true);
+  const next = waitForOpencodeWake("ses_timeout", 8);
+  assert.equal(await replaced, null);
+  t.mock.timers.tick(1);
+  assert.equal(await expired, null);
+  assert.deepEqual(listOpencodeWakeWaiters(), [{ sessionID: "ses_timeout", pid: 8 }]);
+  t.mock.timers.tick(19_999);
+  assert.equal(await next, null);
+  assert.deepEqual(listOpencodeWakeWaiters(), []);
+});
+
+test("T876: idle receipts retain the 512 most recently updated sessions", (t) => {
+  resetOpencodeWakeQueue();
+  t.after(resetOpencodeWakeQueue);
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  for (let i = 0; i < 512; i++) assert.equal(completeOpencodeWake("ses_" + i, OPENCODE_WAKE_IDLE), true);
+  assert.equal(opencodeIdleAt("ses_0"), 1000);
+  t.mock.timers.tick(1);
+  completeOpencodeWake("ses_0", OPENCODE_WAKE_IDLE);
+  assert.equal(opencodeIdleAt("ses_1"), 1000, "a refresh consumes no extra slot");
+  completeOpencodeWake("ses_512", OPENCODE_WAKE_IDLE);
+  assert.equal(opencodeIdleAt("ses_1"), undefined);
+  assert.equal(opencodeIdleAt("ses_0"), 1001);
+  assert.equal(opencodeIdleAt("ses_512"), 1001);
+  for (let i = 2; i < 512; i++) assert.equal(opencodeIdleAt("ses_" + i), 1000);
+});
+
 test("GET/POST /v1/opencode-wake holds on loopback and completes only a msg_ receipt", async () => {
   resetOpencodeWakeQueue();
   const home = mkdtempSync(join(tmpdir(), "mbx-t519-http-"));
@@ -95,6 +129,15 @@ test("GET/POST /v1/opencode-wake holds on loopback and completes only a msg_ rec
     assert.equal(await until(() => opencodeWakeWaiting("ses_w", 77)), true);
     const listed = await (await fetch(waitersUrl)).json() as { waiters: { sessionID: string; pid: number }[] };
     assert.deepEqual(listed.waiters, [{ sessionID: "ses_w", pid: 77 }]);
+    // T875: a disconnected plugin must not take the next wake or cancel another serve.
+    const ctl = new AbortController();
+    const aborted = fetch(`${base}?session=ses_w&pid=78`, { signal: ctl.signal });
+    assert.ok(await until(() => opencodeWakeWaiting("ses_w", 78)));
+    ctl.abort();
+    await assert.rejects(aborted, { name: "AbortError" });
+    assert.ok(await until(() => !opencodeWakeWaiting("ses_w", 78)));
+    assert.deepEqual(await (await fetch(waitersUrl)).json(), listed);
+    assert.deepEqual(await pushOpencodeWake("ses_w", 78, "late"), { ok: false, handedOff: false });
     const release = pushOpencodeWake("ses_w", 77, "release", 2_000);
     assert.equal((await held).status, 200);
     await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionID: "ses_w", id: "msg_listed" }) });
