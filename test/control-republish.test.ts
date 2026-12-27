@@ -49,7 +49,7 @@ test("T648 current lease holder replaces a former holder's live control endpoint
   writeFileSync(join(f.home, "fixture-key.json"), JSON.stringify(owner), { mode: 0o600 });
   writeFileSync(helper, `#!/usr/bin/env node
 import {readFileSync} from 'node:fs'; import {signData} from ${JSON.stringify(new URL("../src/crypto.ts", import.meta.url).href)};
-const [cmd,file]=process.argv.slice(2); if(cmd!=='sign') process.exit(5);
+const [cmd,file]=process.argv.slice(2); if(cmd==='trusted') { console.log('yes'); process.exit(0); } if(cmd!=='sign') process.exit(5);
 const key=JSON.parse(readFileSync(new URL('./fixture-key.json',import.meta.url),'utf8'));
 console.log(signData(key.privateKey,readFileSync(file,'utf8')));`, { mode: 0o700 });
   const first = await f.start();
