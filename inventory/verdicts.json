@@ -1729,7 +1729,7 @@
   "mcp-tool:mbx_read": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Only full/metadata/quarantine message reader with current computed policy framing (src/mcp.ts:1939); required before acting on replayed mail.",
+   "reason": "Use mbx_read before acting on replayed mail for current policy framing. Every mode marks delivery read. Full reads can auto-ack informational mail (T1113, src/mcp.ts and MbxNode.markRead).",
    "tests": [
     "chosen-identity.test.ts",
     "codex-binding.test.ts",
@@ -1867,7 +1867,7 @@
   "mcp-tool:mbx_thread": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Whole-thread view with per-message delivery receipts (node.thread + deliveryReceipts, src/mcp.ts:1994); mbx_handoff tells agents to verify threads with it.",
+   "reason": "mbx_thread verifies a whole thread with per-message receipts. Viewing it updates visible deliveries through MbxNode.markRead, including eligible auto-acks on full reads (T1113).",
    "tests": [
     "external-taint.test.ts",
     "mcp-preflight.test.ts",
@@ -2942,7 +2942,7 @@
   "module:src/mcp.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T1095, fdb56fca, src/mcp.ts:1–2805. Keep the server used by src/cli.ts:492 and src/mcp-relay.ts:388–389,462–467. It owns per-session leases and co-use (719–1398), disclosure and call fencing (1399–1862), 19 tools and the guide (1863–2518), then teardown and push. The probes at 666–668 are removed. Read and thread can change delivery state despite readOnlyHint (T1113). T874 records the client profile on initial and multiplexed Codex sessions.",
+   "reason": "T1095, fdb56fca, src/mcp.ts:1–2805. Keep the server used by src/cli.ts:492 and src/mcp-relay.ts:388–389,462–467. It owns per-session leases and co-use (719–1398), disclosure and call fencing (1399–1862), 19 tools and the guide (1863–2518), then teardown and push. The probes at 666–668 are removed. T1113 marks read and thread as writes and checks their read and auto-ack receipts with an MCP client. T874 records the client profile on initial and multiplexed Codex sessions.",
    "tests": [
     "agy-cli-fallback.test.ts",
     "agy-harness.test.ts",
