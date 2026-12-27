@@ -17,35 +17,47 @@ const isHome = (home) => {
         return false;
     }
 };
-const holdsThread = (home, thread) => {
+function rollouts(home, thread) {
+    if (!THREAD.test(thread))
+        return [];
     try {
-        return globSync(`sessions/*/*/*/rollout-*-${thread.toLowerCase()}.jsonl`, { cwd: home }).length > 0;
+        return globSync(`sessions/*/*/*/rollout-*-${thread.toLowerCase()}.jsonl`, { cwd: home });
     }
     catch {
-        return false;
+        return [];
     }
-};
-/** Called by the MCP server serving `thread`: its inherited CODEX_HOME is the thread's home. Writes only on change. */
+}
+/** Activity evidence needs one exact file. Ambiguous or missing matches prove nothing. */
+export function codexRolloutPath(home, thread) {
+    const found = rollouts(home, thread);
+    return found.length === 1 ? join(home, found[0]) : undefined;
+}
+/** The relay must pass the client's home. Writes only on change. */
 export function recordCodexHome(store, thread, home = process.env.CODEX_HOME) {
     if (!THREAD.test(thread) || !isHome(home))
         return;
     if (store.get(codexHomeKey(thread)) !== home)
         store.set(codexHomeKey(thread), home);
 }
+/** Liveness checks must not scan every Orca account for each unregistered holder. */
+export function recordedCodexHome(store, thread) {
+    const recorded = store.get(codexHomeKey(thread));
+    return isHome(recorded) ? recorded : undefined;
+}
 /**
  * The home a helper must use for `thread`: the recorded one, else whichever known home holds its rollout (sessions
  * started before the record existed), else the default. Orca's account homes are the only extra place searched.
  */
 export function codexHomeFor(store, thread) {
-    const recorded = store.get(codexHomeKey(thread));
-    if (isHome(recorded))
+    const recorded = recordedCodexHome(store, thread);
+    if (recorded)
         return recorded;
     const fallback = defaultCodexHome();
-    if (!THREAD.test(thread) || holdsThread(fallback, thread))
+    if (!THREAD.test(thread) || rollouts(fallback, thread).length)
         return fallback;
     const orca = join(homedir(), "Library", "Application Support", "orca", "codex-accounts");
     if (!existsSync(orca))
         return fallback;
-    const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => holdsThread(h, thread));
+    const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => rollouts(h, thread).length);
     return found.length === 1 ? found[0] : fallback;
 }

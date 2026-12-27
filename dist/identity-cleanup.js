@@ -186,7 +186,7 @@ export function pruneCandidates(node, o = {}) {
         }
         const evidence = lease && lease.released_at === null ? inspect(lease.holder_pid) : { alive: null, start: null };
         const activity = node.store.get(activityKey(name));
-        const a = identityAvailability({ lease, evidence, activity: parseActivity(activity), now });
+        const a = identityAvailability({ lease, evidence, activity: parseActivity(activity), now, homes: { codexStore: node.store } });
         if (!a.claimable) {
             keep(a.reason);
             continue;

@@ -112,6 +112,7 @@ export interface LivenessOptions {
 
 /** Everything a liveness answer needs, already read. The identity inventory builds one from its own snapshot. */
 export interface LivenessSnapshot {
+  homes?: AvailabilityInput["homes"];
   /** Names the caller wants answered. */
   names: readonly string[];
   leases: readonly IdentityLease[];
@@ -179,7 +180,7 @@ export function livenessSnapshot(o: LivenessSnapshot): Map<string, AgentLiveness
     const lease = leases.get(name);
     out.set(name, livenessOf({
       lease, evidence: lease ? o.evidence(lease.holder_pid) : { alive: null, start: null },
-      activity: o.activity(name), conflict: o.conflicts.has(name), now: o.now,
+      activity: o.activity(name), conflict: o.conflicts.has(name), now: o.now, homes: o.homes,
       ...(o.caller ? { caller: o.caller } : {}),
       binding: bindings.get(name), serve: serves.get(name) ?? null,
     }));
@@ -200,7 +201,7 @@ export function agentLivenessBatch(node: MbxNode, names: readonly string[], o: L
   if (o.inspect) for (const pid of holders) evidence.set(pid, o.inspect(pid));
   else if (holders.length) for (const [pid, e] of inspectLeaseProcesses(holders)) evidence.set(pid, e);
   return livenessSnapshot({
-    names: unique, leases, sessions, now,
+    names: unique, leases, sessions, now, homes: { codexStore: node.store },
     activity: (name) => parseActivity(node.store.get(activityKey(name))),
     conflicts: new Set(unique.filter((name) => node.store.get(`identity-conflict:${name}`) !== undefined)),
     evidence: (pid) => evidence.get(pid) ?? { alive: null, start: null },

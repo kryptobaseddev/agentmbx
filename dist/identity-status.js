@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { codexHomeKey } from "./codex-home.js";
 import { inspectLeaseProcess } from "./identity-leases.js";
 import { activityKey, holderProviderView, parseActivity, parseProviderRecord } from "./identity-availability.js";
 import { livenessSnapshot } from "./liveness.js";
@@ -33,6 +34,7 @@ export function listIdentityStatus(home, options = {}) {
     const db = new DatabaseSync(path, { readOnly: true });
     const rows = new Map(), leases = [], conflicts = new Set(), activityByName = new Map();
     const sessionRows = [];
+    const codexStore = new Map();
     const providerByHolder = new Map();
     // T656: server process start by pid, and the server pids each (cli, real session) binding names — read in the tx below.
     const serverStartByPid = new Map();
@@ -148,6 +150,13 @@ export function listIdentityStatus(home, options = {}) {
         }
         if (schema >= 2)
             leases.push(...db.prepare(`SELECT * FROM identity_leases${byName}`).all(...args));
+        // Keep only the requested holders' homes. The rollout reads happen after closing this snapshot.
+        if (leases.some(l => l.cli === "codex" && l.released_at === null)) {
+            const homes = db.prepare(`SELECT k,v FROM kv JOIN identity_leases ON k=? || lower(session_id)
+        WHERE cli='codex' AND released_at IS NULL${releaseFor ? " AND name=?" : ""}`);
+            for (const r of homes.all(codexHomeKey(""), ...args))
+                codexStore.set(r.k, r.v);
+        }
         if (releaseFor && options.project && inProject.has(releaseFor)) {
             const lease = leases.find(l => l.name === releaseFor && l.released_at === null);
             if (lease)
@@ -215,7 +224,7 @@ export function listIdentityStatus(home, options = {}) {
     // so a steady-state tool call spawns nothing.
     const caller = options.caller ? { ...options.caller, ...(callerLease && !ownLease(callerLease) ? sameSessionProvider(callerLease, options.caller) : {}) } : undefined;
     const liveness = livenessSnapshot({
-        names: leases.map((l) => l.name), leases, sessions: sessionRows, now,
+        names: leases.map((l) => l.name), leases, sessions: sessionRows, now, homes: { codexStore },
         activity: (name) => activityByName.get(name) ?? null, conflicts, evidence: evidenceOf,
         ...(caller ? { caller } : {}), scope: home,
     });

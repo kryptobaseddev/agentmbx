@@ -166,7 +166,7 @@ export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number;
     if (last !== null && last > cutoff) { keep(`active within ${o.days ?? 7} days`); continue; }
     const evidence = lease && lease.released_at === null ? inspect(lease.holder_pid) : { alive: null, start: null };
     const activity = node.store.get(activityKey(name));
-    const a = identityAvailability({ lease, evidence, activity: parseActivity(activity), now });
+    const a = identityAvailability({ lease, evidence, activity: parseActivity(activity), now, homes: { codexStore: node.store } });
     if (!a.claimable) { keep(a.reason); continue; }
     const candidate = { ...row, reason: forward ? `generated name, unheld, inactive; its ${forward.unread} unread message(s) go to the project mailbox ${forward.label}` : "generated name, unheld, no unread mail, inactive", ...(forward ? { forward } : {}) };
     pruneChecks.set(candidate, pruneState(node, name, lease, activity));

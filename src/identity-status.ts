@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { codexHomeKey } from "./codex-home.ts";
 import { inspectLeaseProcess, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 import { activityKey, holderProviderView, parseActivity, parseProviderRecord, type LeaseActivity, type RecordedProvider } from "./identity-availability.ts";
 import { livenessSnapshot, type AgentLiveness, type SessionRow } from "./liveness.ts";
@@ -56,6 +57,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   const db = new DatabaseSync(path, { readOnly: true });
   const rows = new Map<string, IdentityStatus>(), leases: IdentityLease[] = [], conflicts = new Set<string>(), activityByName = new Map<string, LeaseActivity>();
   const sessionRows: SessionRow[] = [];
+  const codexStore = new Map<string, string>();
   const providerByHolder = new Map<number, RecordedProvider>();
   // T656: server process start by pid, and the server pids each (cli, real session) binding names — read in the tx below.
   const serverStartByPid = new Map<number, string>();
@@ -135,6 +137,12 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
       }
     }
     if (schema >= 2) leases.push(...db.prepare(`SELECT * FROM identity_leases${byName}`).all(...args) as unknown as IdentityLease[]);
+    // Keep only the requested holders' homes. The rollout reads happen after closing this snapshot.
+    if (leases.some(l => l.cli === "codex" && l.released_at === null)) {
+      const homes = db.prepare(`SELECT k,v FROM kv JOIN identity_leases ON k=? || lower(session_id)
+        WHERE cli='codex' AND released_at IS NULL${releaseFor ? " AND name=?" : ""}`);
+      for (const r of homes.all(codexHomeKey(""), ...args)) codexStore.set(r.k as string, r.v as string);
+    }
     if (releaseFor && options.project && inProject.has(releaseFor)) {
       const lease = leases.find(l => l.name === releaseFor && l.released_at === null);
       if (lease) proof = identityClaim(db, releaseFor, lease.token, lease.cli, lease.session_id, resolveProject(options.project).key);
@@ -184,7 +192,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   // so a steady-state tool call spawns nothing.
   const caller = options.caller ? { ...options.caller, ...(callerLease && !ownLease(callerLease) ? sameSessionProvider(callerLease, options.caller) : {}) } : undefined;
   const liveness = livenessSnapshot({
-    names: leases.map((l) => l.name), leases, sessions: sessionRows, now,
+    names: leases.map((l) => l.name), leases, sessions: sessionRows, now, homes: { codexStore },
     activity: (name) => activityByName.get(name) ?? null, conflicts, evidence: evidenceOf,
     ...(caller ? { caller } : {}), scope: home,
   });

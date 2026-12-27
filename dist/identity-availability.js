@@ -1,8 +1,7 @@
 // One answer to "can this identity be claimed now?", used by both mbx_identity list and the claim itself (T204, R4.3), so
 // a name the list calls available is never refused by the claim for a reason the list didn't show.
-import { globSync, lstatSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { codexRolloutPath, defaultCodexHome, recordedCodexHome } from "./codex-home.js";
 import { identityLeaseStatus } from "./identity-leases.js";
 import { procStartEpochMs } from "./proc.js";
 /**
@@ -26,7 +25,6 @@ export function parseActivity(raw) {
     }
 }
 const minutes = (ms) => `${Math.max(1, Math.round(ms / 60_000))} min`;
-const CODEX_THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 /** A stamp counts only when it is a real past moment from this holder's lease, never a future or pre-lease mtime. */
 function usableStamp(at, now, claimedAt) {
     return Number.isSafeInteger(at) && at >= 0 && at <= now && at > claimedAt ? at : null;
@@ -52,14 +50,13 @@ function pidAlive(pid) {
     }
 }
 /** Exact-thread rollout mtime. Metadata only: the same one-file rule as CodexActivity, and the body is never opened. */
-function codexRolloutActivity(sessionId, home, now, claimedAt) {
-    if (!CODEX_THREAD.test(sessionId))
-        return null;
+function codexRolloutActivity(sessionId, homes, now, claimedAt) {
     try {
-        const found = globSync(`sessions/*/*/*/rollout-*-${sessionId.toLowerCase()}.jsonl`, { cwd: home });
-        if (found.length !== 1)
+        const home = homes?.codexHome ?? (homes?.codexStore && recordedCodexHome(homes.codexStore, sessionId));
+        const path = codexRolloutPath(home ?? defaultCodexHome(), sessionId);
+        if (!path)
             return null;
-        const at = usableStamp(fileMtime(join(home, found[0])) ?? -1, now, claimedAt);
+        const at = usableStamp(fileMtime(path) ?? -1, now, claimedAt);
         return at === null ? null : { at, source: "codex rollout" };
     }
     catch {
@@ -95,7 +92,7 @@ export function trackGrokHolder(pid, holder) {
 }
 function harnessActivity(lease, now, homes) {
     if (lease.cli === "codex")
-        return codexRolloutActivity(lease.session_id, homes?.codexHome ?? (process.env.CODEX_HOME || join(homedir(), ".codex")), now, lease.claimed_at);
+        return codexRolloutActivity(lease.session_id, homes, now, lease.claimed_at);
     if (lease.cli === "grok") {
         if (homes?.grokSessionsFile)
             return grokSessionActivity(lease.session_id, homes.grokSessionsFile, now, lease.claimed_at);

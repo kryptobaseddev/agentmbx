@@ -1,13 +1,11 @@
-import { closeSync, fstatSync, globSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
+import { codexRolloutPath, defaultCodexHome } from "./codex-home.ts";
 import { activityKey, parseActivity } from "./identity-availability.ts";
 import type { IdentityLease, IdentityLeases } from "./identity-leases.ts";
 import type { Store } from "./store.ts";
 
 type Holder = Pick<IdentityLease, "name" | "token" | "holder_pid" | "holder_start" | "session_id"> & { shared: boolean };
 const CHUNK_BYTES = 1 << 20;
-const THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 /** Exact-thread rollout activity for the existing MCP heartbeat; never starts a process. */
 export class CodexActivity {
@@ -15,7 +13,7 @@ export class CodexActivity {
   private paths = new Map<string, string>();
   /** Per thread: the rollout as last observed, the byte offset just past its last complete line, and the turns open there. */
   private turns = new Map<string, { dev: number; ino: number; size: number; mtimeMs: number; open: boolean; offset: number; started: Set<string> }>();
-  constructor(home = process.env.CODEX_HOME || join(homedir(), ".codex")) { this.home = home; }
+  constructor(home = defaultCodexHome()) { this.home = home; }
 
   /** Apply one rollout line to the open-turn set; a malformed line makes the whole rollout non-evidence. */
   private static apply(line: string, turns: Set<string>): void {
@@ -77,14 +75,12 @@ export class CodexActivity {
   }
 
   record(store: Store, leases: IdentityLeases, holder: Holder): boolean {
-    if (!THREAD.test(holder.session_id)) return false;
     const thread = holder.session_id.toLowerCase();
     try {
       let path = this.paths.get(thread);
       if (!path) {
-        const found = globSync(`sessions/*/*/*/rollout-*-${thread}.jsonl`, { cwd: this.home });
-        if (found.length !== 1) return false;
-        path = join(this.home, found[0]);
+        path = codexRolloutPath(this.home, thread);
+        if (!path) return false;
         this.paths.set(thread, path);
       }
       const stat = lstatSync(path), modified = Math.floor(stat.mtimeMs), now = Date.now();

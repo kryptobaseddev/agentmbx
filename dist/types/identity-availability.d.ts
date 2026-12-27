@@ -1,3 +1,4 @@
+import { recordedCodexHome } from "./codex-home.ts";
 import { type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 /**
  * A conversation of a shared provider process (Codex or OpenCode transport, hosted Kimi) that made no mbx call and fired
@@ -28,6 +29,7 @@ export interface Availability {
     coUse?: true;
 }
 interface HarnessHomes {
+    codexStore?: Parameters<typeof recordedCodexHome>[0];
     codexHome?: string;
     grokSessionsFile?: string;
 }
@@ -93,7 +95,7 @@ export declare function identityAvailability(o: {
         holderProviderPid?: number | null;
         holderProviderAlive?: boolean | null;
     };
-    /** Explicit test locations. Grok otherwise requires the live holder’s tracker. */
+    /** Resolve Codex from the holder's recorded profile. Grok requires the live holder's tracker outside tests. */
     homes?: HarnessHomes;
 }): Availability;
 export {};

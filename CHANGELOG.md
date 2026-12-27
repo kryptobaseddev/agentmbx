@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Codex conversations keep their own profile through the daemon relay (T874).** AgentMBX now checks the same thread in the same profile for activity and queued notices. This prevents an active Orca conversation from appearing idle when the daemon uses another account.
+
 ## 0.5.120
 
 - **Sessions no longer fail with "process status is unknown" on a busy Mac (T1077).** Each heartbeat and mail call checked its session's process with a full `ps -A`, which outlives its one-second limit under load, so every session sharing that read was refused at once. The kernel now answers for just the processes needed; `ps` is read only for what it cannot decide.
