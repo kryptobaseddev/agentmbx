@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.120
+
+- **Sessions no longer fail with "process status is unknown" on a busy Mac (T1077).** Each heartbeat and mail call checked its session's process with a full `ps -A`, which outlives its one-second limit under load, so every session sharing that read was refused at once. The kernel now answers for just the processes needed; `ps` is read only for what it cannot decide.
+- **A lead reminder whose send fails is sent on the next pass (T1117).** It was marked as sent first, so one failure lost that stage for good.
+- The signing helper refuses a project cutover whose destination is not text, the notice before a macOS key dialog no longer shows command arguments, and an RPC worker that cannot start answers an error at once instead of leaving the caller waiting (T1117).
+
 ## 0.5.119
 
 - Sending to a session that runs two AgentMBX connectors no longer reads every process on the host first: the wake check reads only the few processes it needs (T1110).

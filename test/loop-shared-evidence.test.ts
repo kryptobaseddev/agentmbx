@@ -4,22 +4,25 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { IdentityLeases, evidenceSettled, _resetEvidenceCacheForTests } from "../src/identity-leases.ts";
-import { _resetProcCache, loopSeams, onEventLoop, prefetchProcEvidence, procSeams } from "../src/proc.ts";
+import { IdentityLeases, evidenceSettled, inspectLeaseProcess, _resetEvidenceCacheForTests } from "../src/identity-leases.ts";
+import { _resetProcCache, _resetPsEvidenceCache, leaseEvidenceSink, loopSeams, onEventLoop, prefetchProcEvidence, procSeams } from "../src/proc.ts";
 import { Store } from "../src/store.ts";
+import { _stopKernelReader, kernelReaderSeams } from "../src/proc-reader.ts";
 
 const BORN = "Tue Dec 22 17:41:37 2026";
 /** `n` idle holder processes, a store with one lease each, and a ps whose evidence (or table) read takes `slow` ms. */
 async function fixture(t: TestContext, n: number, slow: { evidence?: number; table?: number }, absent = new Set<number>(), clock = Date.now) {
   const kids = Array.from({ length: n }, () => spawn("sleep", ["60"], { stdio: "ignore" }));
   const home = mkdtempSync(join(tmpdir(), "mbx-loop-shared-")), store = new Store(home);
-  const prior = { ...procSeams }, guard = loopSeams.guard;
+  const prior = { ...procSeams }, reader = { ...kernelReaderSeams }, guard = loopSeams.guard;
+  kernelReaderSeams.perl = null; // these cases are about the shared ps read (T1077 turns the reader on itself)
   t.after(() => {
-    Object.assign(procSeams, prior); loopSeams.guard = guard; loopSeams.violations.length = 0;
+    Object.assign(procSeams, prior); Object.assign(kernelReaderSeams, reader); _stopKernelReader(); loopSeams.guard = guard; loopSeams.violations.length = 0;
     _resetProcCache(); _resetEvidenceCacheForTests(); store.close(); for (const k of kids) k.kill(); rmSync(home, { recursive: true, force: true });
   });
   _resetProcCache(); _resetEvidenceCacheForTests();
@@ -100,4 +103,91 @@ test("T1030: many relayed sessions in one process all renew under a slow shared 
   assert.equal(f.evidenceReads(), 11, "one read per round answers every session");
   assert.equal(f.syncReads(), 0, "no synchronous ps on the MCP loop");
   assert.deepEqual(loopSeams.violations, []);
+});
+
+/** T1077: a kernel reader that answers `answers` (pid -> token) and leaves every other pid undecided. */
+const fakeReader = (answers: [number, string][]) => {
+  Object.assign(kernelReaderSeams, { perl: "/usr/bin/perl", script: `$| = 1; my %a = (${answers.map(([pid, a]) => `${pid} => "${a}"`).join(", ")});
+    while (my $l = <STDIN>) { my ($q, @p) = split " ", $l; print join(" ", $q, map { $a{$_} // "u" } @p), "\\n"; }` });
+  _stopKernelReader();
+};
+const noPerl = existsSync("/usr/bin/perl") ? false : "no /usr/bin/perl";
+const born = Date.parse(`${BORN} UTC`) / 1000;
+
+test("T1077: when ps times out on a loaded host, the kernel's answer renews every session", { skip: noPerl }, async t => {
+  const f = await fixture(t, 12, {});
+  fakeReader(f.pids.map((pid) => [pid, `p:1:${born}`]));
+  procSeams.psAsync = async () => { throw Object.assign(new Error("timed out"), { killed: true }); };
+  // One call judging every holder at once, as a send's receipts do, then each session's own renewal.
+  await prefetchProcEvidence(() => f.pids, evidenceSettled);
+  assert.ok(f.pids.every((pid) => evidenceSettled(pid)), "every holder is decided without ps");
+  assert.deepEqual(await Promise.all(f.pids.map((_, i) => f.beat(i))), Array(12).fill("live"));
+  assert.equal(f.syncReads(), 0);
+  assert.deepEqual(loopSeams.violations, []);
+});
+
+test("T1077: a reused pid still loses its lease, and one the kernel cannot decide stays unknown", { skip: noPerl }, async t => {
+  const f = await fixture(t, 2, {});
+  fakeReader([[f.pids[0], `p:1:${born + 61}`]]);
+  procSeams.psAsync = async () => { throw Object.assign(new Error("timed out"), { killed: true }); };
+  const reused = await f.beat(0);
+  assert.ok(reused !== "live" && reused !== "IDENTITY_STATUS_UNKNOWN", `another birth is not this holder (${reused})`);
+  assert.equal(await f.beat(1), "IDENTITY_STATUS_UNKNOWN");
+  assert.equal(f.released(1), null, "unknown never expires the lease");
+});
+
+/** The process table is due and takes `ms` to read; its evidence read stays fast. */
+function slowTable(t: TestContext, ms: number) {
+  const wall = Date.now(), prior = procSeams.psAsync;
+  t.mock.method(Date, "now", () => wall + 2_000);
+  procSeams.psAsync = async (args, o) => { if (!args.join(" ").includes("stat=")) await delay(ms); return prior(args, o); };
+}
+const exit = async (kid: ReturnType<typeof spawn>) => { const gone = once(kid, "exit"); kid.kill(); await gone; };
+
+test("T1077: a holder that exited before the call is dead, whatever an older reading or a shared ps table's time says", async t => {
+  const f = await fixture(t, 1, {}), own = spawn("sleep", ["60"], { stdio: "ignore" });
+  t.after(() => { own.kill(); });
+  await once(own, "spawn");
+  await prefetchProcEvidence(() => f.pids);
+  assert.equal(leaseEvidenceSink.keep!(own.pid!, performance.now(), { start: `ps-utc:${BORN}` }), true);
+  assert.equal(inspectLeaseProcess(own.pid!).alive, true, "the cached reading answers while it runs");
+  await exit(own);
+  assert.equal(inspectLeaseProcess(own.pid!).alive, false, "and not once it has exited, even inside the cache window");
+  slowTable(t, 1_100);
+  const since = await prefetchProcEvidence(() => [own.pid!, ...f.pids], evidenceSettled);
+  assert.equal(onEventLoop(since, () => inspectLeaseProcess(own.pid!)).alive, false);
+});
+
+test("T1077: an older reading of a running process is not stretched by a shared ps table's time", async t => {
+  const f = await fixture(t, 1, {}), own = spawn("sleep", ["60"], { stdio: "ignore" });
+  t.after(() => { own.kill(); });
+  await once(own, "spawn");
+  await prefetchProcEvidence(() => f.pids);
+  leaseEvidenceSink.keep!(own.pid!, performance.now(), { start: `ps-utc:${BORN}` });
+  slowTable(t, 1_100);
+  const since = await prefetchProcEvidence(() => [own.pid!, ...f.pids], () => true);
+  assert.equal(onEventLoop(since, () => inspectLeaseProcess(own.pid!)).start, null, "its birth is unknown again: it was not read during this call");
+});
+
+test("T1077: a running holder renews when its cached reading ages out during a slow table read and ps fails", { skip: noPerl }, async t => {
+  const f = await fixture(t, 1, {});
+  fakeReader([[f.pids[0], `p:1:${born}`]]);
+  assert.equal(await f.beat(0), "live");
+  _resetPsEvidenceCache();
+  await delay(325);
+  slowTable(t, 850);
+  const slow = procSeams.psAsync;
+  procSeams.psAsync = async (args, o) => { if (args.join(" ").includes("stat=")) throw new Error("timed out"); return slow(args, o); };
+  assert.equal(await f.beat(0), "live");
+});
+
+test("T1077: a holder we may no longer signal is unknown on a cached reading too: not renewed, not expired", async t => {
+  const f = await fixture(t, 1, {}), kill = process.kill.bind(process);
+  assert.equal(await f.beat(0), "live");
+  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === f.pids[0] && signal === 0) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+  assert.equal(await f.beat(0), "IDENTITY_STATUS_UNKNOWN");
+  assert.equal(f.released(0), null);
 });

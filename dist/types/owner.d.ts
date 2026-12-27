@@ -64,8 +64,12 @@ export declare function ownerAutonomy(action: "on" | "off" | "status"): Promise<
  * which needs "Always Allow". null when the helper predates these commands or has no key.
  */
 export declare function ownerKeyTrust(action: "check" | "set", helper?: string | null): Promise<boolean | null>;
-/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. */
+/** T903: what is about to read the owner key, for the notice shown before a macOS dialog. T1117: the CLI's command word only; its
+ *  arguments can hold private values, and the request's own summary already says what is signed. */
 export declare function signRequester(): string;
+/** T1117: the desktop notice's text. A notice outlives the terminal and can show on a locked screen, so it names the kind of
+ *  request only; the full summary (recipients, subject) stays in the terminal and the helper's own prompt. */
+export declare function signNotice(canonicalJson: string): string;
 export declare function createOwnerKey(home: string, passphrase: string): string;
 export declare function unlockOwnerKey(home: string, passphrase: string): KeyPair;
 /** Read a passphrase from the controlling terminal with echo off. Throws when there is no terminal

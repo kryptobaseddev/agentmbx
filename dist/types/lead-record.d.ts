@@ -103,11 +103,17 @@ export declare const LEAD_REMINDER_STAGES: readonly [{
 }];
 /**
  * T892 (axiom-app: a 30-day record lapsed with no warning): the owner-signed lead records still current for their project whose
- * expiry falls inside a reminder stage not yet sent. Each (record, stage) is returned once (kv marker); only the latest stage
- * due is sent, so a daemon that was down does not send both. A superseded or revoked record is never reminded.
+ * expiry falls inside a reminder stage not yet sent (sendLeadReminders); only the latest stage due is returned, so a daemon that
+ * was down does not send both. A superseded or revoked record is never reminded.
  */
 export declare function dueLeadReminders(node: MbxNode, now?: Date): {
     record: LeadRecord;
     stage: string;
 }[];
+/** Send each due reminder with `send`, then mark it sent. T1117: one whose send throws stays due for the next pass, and never
+ *  stops the others. A later stage covers the earlier one, so every stage up to it is marked. */
+export declare function sendLeadReminders(node: MbxNode, send: (due: {
+    record: LeadRecord;
+    stage: string;
+}) => void, now?: Date): void;
 export {};

@@ -33,7 +33,7 @@ import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { stopDecision, freshStopMail } from "./stop-hook.js";
 import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
-import { dueLeadReminders, leadHistory } from "./lead-record.js";
+import { leadHistory, sendLeadReminders } from "./lead-record.js";
 import { backlogLine, projectBacklog } from "./project-backlog.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine } from "./node.js";
@@ -1818,14 +1818,15 @@ If the codes differ, do not approve: someone is in the middle.`);
             // T892: owner lead records too, 7 days and 48 h ahead: the desktop (owner-key host) and the lead itself, which can ask the owner.
             const remindLeads = () => {
                 try {
-                    for (const { record: r, stage } of dueLeadReminders(node)) {
+                    sendLeadReminders(node, ({ record: r, stage }) => {
                         const when = r.exp.slice(0, 16).replace("T", " ") + "Z", renew = `agentmbx lead set ${r.agent} --project ${r.project} --ttl 180d`;
-                        if (node.ownerPub)
-                            void notifyDesktop({ subtitle: "Project lead expires soon", body: `${r.agent} leads ${r.project} until ${when}. Renew: ${renew}` });
+                        // The mail first: it can fail and be sent again (one key per stage), and a retry must not repeat the desktop notice.
                         if (node.knownLocalName(r.agent))
                             node.send({ from: "mbx", to: [r.agent], kind: "alert", subject: `Your lead designation of ${r.project} lapses ${when} (${stage} notice)`,
                                 body: `The owner-signed record ${r.id} that makes you the lead of ${r.project} expires ${when}. Ask the owner (ask tool) to renew it: ${renew}. A lapse keeps you as lead only while you stay live; otherwise the owner is asked.` }, undefined, undefined, undefined, undefined, { key: `lead-reminder:${r.id}:${stage}` });
-                    }
+                        if (node.ownerPub)
+                            void notifyDesktop({ subtitle: "Project lead expires soon", body: `${r.agent} leads ${r.project} until ${when}. Renew: ${renew}` });
+                    });
                 }
                 catch { /* db busy: next hour */ }
             };
