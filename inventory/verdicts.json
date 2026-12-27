@@ -1382,8 +1382,7 @@
    "review": "source-reviewed",
    "reason": "T835 digest of unread mail in unheld member mailboxes to the project office (src/stranded.ts:177); merge target for escalateUnheldMail.",
    "tests": [
-    "lead-escalation.test.ts",
-    "project-mailbox.test.ts"
+    "lead-escalation.test.ts"
    ]
   },
   "daemon-job:sweepStaleRows@60s": {
@@ -2269,8 +2268,7 @@
    "tests": [
     "delivery-guidance.test.ts",
     "diagnostics.test.ts",
-    "mcp-connector-report.test.ts",
-    "project-mailbox.test.ts"
+    "mcp-connector-report.test.ts"
    ]
   },
   "module:src/discovery.ts": {
@@ -2417,7 +2415,6 @@
     "handoff.test.ts",
     "hook-unread-read.test.ts",
     "lead-controls.test.ts",
-    "project-mailbox.test.ts",
     "tool-shape.test.ts"
    ]
   },
@@ -2518,7 +2515,6 @@
     "hud.test.ts",
     "opencode-plugin-doctor.test.ts",
     "orca-same-name-binding.test.ts",
-    "project-mailbox.test.ts",
     "status-inbox.test.ts",
     "status-json.test.ts",
     "status-surface.test.ts",
@@ -3585,7 +3581,7 @@
   "module:src/project-ledger.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports.",
+   "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports. T877: project-mailbox.test.ts exercises officeView lease checks and bounded metadata via T970. Its query classification table alone does not establish behavior.",
    "tests": [
     "identity-forward-project.test.ts",
     "project-key-store.test.ts",
@@ -3593,6 +3589,7 @@
     "project-lead-mcp.test.ts",
     "project-ledger-crosshost.test.ts",
     "project-ledger.test.ts",
+    "project-mailbox.test.ts",
     "project-membership.test.ts",
     "sync-client.test.ts"
    ]
@@ -4631,10 +4628,6 @@
   {
    "id": "cli-identity-agy-env-select",
    "detail": "T873. agy-cli-fallback.test.ts:32–96 already checks environment-only reads with two live conversations, wrong-mailbox refusal and mismatched explicit session selection. A lone valid candidate with a different environment ID and no explicit session still needs a direct refusal assertion (src/cli-identity.ts:224–228)."
-  },
-  {
-   "id": "project-mailbox-test-static-scan",
-   "detail": "T877. The enumeration contract in project-mailbox.test.ts:414–525 scans source, including src/cli.ts and src/mcp.ts. A match alone cannot establish mailbox behavior. The CLI and MCP module verdicts exclude this scan and link behavioral fixtures such as project-backlog.test.ts and project-mailbox-mcp.test.ts. Recheck remaining links for lead-controls, lead-escalation, loop-detector, persona-gc, probe, project-inbox, project-ledger and prompt-hook separately."
   },
   {
    "id": "relay-v2-hop-signing-unchecked-against-relay-cf",
