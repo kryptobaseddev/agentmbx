@@ -95,6 +95,23 @@ test("TBD-RCPT AC3 --wait acked exits 7 on timeout and 0 once every recipient ac
   assert.equal(cli("receipts", s.id, "--token", s.receipt_token!, "--wait", "seen").status, 2);
 });
 
+test("T881 receipts --wait acked accepts free text that starts like a return", (t) => {
+  const { home, cli } = fixture(t);
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  for (const note of ["returned the signed form to legal", "stranded jobs moved", "phantom invoice removed"]) {
+    const { id } = n.send({ from: "orca-worker", to: ["drum"], kind: "request", subject: "check", body: "b" }).envelope;
+    n.markRead([{ id }], "drum");
+    n.ack(id, "drum", note);
+    const wait = cli("receipts", id, "--token", issueReceiptToken(n, id), "--wait", "acked", "--wait-ms", "0", "--json");
+    assert.equal(wait.status, 0, wait.stdout || wait.stderr);
+    const view = JSON.parse(wait.stdout);
+    assert.equal(view.wait.reached, true);
+    assert.equal(view.recipients[0].truth, "acked");
+    assert.deepEqual(view.summary, { total: 1, delivered: 1, read: 1, acked: 1 });
+  }
+});
+
 test("T881 receipts --wait ignores metadata inspection and administrative returns", (t) => {
   const { home, cli } = fixture(t);
   const mixed = sendFree(cli, "drum,bass");

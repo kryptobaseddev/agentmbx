@@ -273,7 +273,12 @@ export const receiptRank = (s: ReceiptTruth) => TRUTH_ORDER.indexOf(s);
 /** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
 export function receiptTruth(r: Pick<DeliveryReceipt, "state" | "note">): ReceiptTruth {
   if (r.state === "read" && r.note === "metadata") return "inspected";
-  if (r.state === "acked" && /^(returned|stranded|phantom)/.test(r.note ?? "")) return "returned";
+  // Ack notes are free text. Only the complete notices written by stranded.ts denote returns.
+  if (r.state === "acked" && r.note && (
+    r.note === "stranded: no sender to return it to" ||
+    /^returned to sender after \d+(?:\.\d+)?(?:e[+-]\d+)? days \(mailbox never established\)$/.test(r.note) ||
+    /^phantom mailbox retired: addressed to [^@\s]+@[^@\s]+, which received it there$/.test(r.note)
+  )) return "returned";
   return (TRUTH_ORDER as readonly string[]).includes(r.state) ? r.state as ReceiptTruth : "queued";
 }
 
