@@ -107,10 +107,14 @@ test("T1060: a pass never skips a message that wantsWake would wake for, and rea
   for (const kind of kinds) for (const needs_reply of [false, true]) for (const body of ["plain", "for @mw-sink", "for @someone-else"])
     node.send({ from: "mw-sender", to: ["mw-sink"], subject: `${kind} ${needs_reply} ${body}`, body, kind, needs_reply, refs: [] });
   // Envelopes without the fields the filter looks at are left to wantsWake.
-  for (const strip of ["$.needs_reply", "$.meta.mentions", "$.meta"]) { const { envelope } = node.send({ from: "mw-sender", to: ["mw-sink"], subject: `no ${strip}`, body: "plain", kind: "message", needs_reply: false, refs: [] });
+  for (const strip of ["$.kind", "$.needs_reply", "$.meta.mentions", "$.meta"]) { const { envelope } = node.send({ from: "mw-sender", to: ["mw-sink"], subject: `no ${strip}`, body: "plain", kind: "message", needs_reply: false, refs: [] });
     db.prepare("UPDATE messages SET envelope=json_remove(envelope,?) WHERE id=?").run(strip, envelope.id); }
+  // The envelope decides, not the kind column, should a stored row ever disagree with itself.
+  const { envelope: odd } = node.send({ from: "mw-sender", to: ["mw-sink"], subject: "column differs", body: "plain", kind: "request", needs_reply: false, refs: [] });
+  db.prepare("UPDATE messages SET kind='message' WHERE id=?").run(odd.id);
   const rows = db.prepare(`SELECT m.*, ${MAY_WAKE_SQL} AS may_wake FROM messages m`).all() as unknown as (Parameters<MbxNode["wantsWake"]>[1] & { may_wake: number })[];
   const skipped = rows.filter((r) => !r.may_wake);
   assert.deepEqual(skipped.filter((r) => node.wantsWake("mw-sink", r)).map((r) => r.subject), []);
+  assert.equal(rows.some((r) => r.subject === "column differs" && r.may_wake && node.wantsWake("mw-sink", r)), true);
   assert.deepEqual(skipped.map((r) => r.subject).sort(), ["message false plain", "reply false plain", "status false plain"]);
 });

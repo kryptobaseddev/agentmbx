@@ -187,8 +187,8 @@ export declare const WATCHER_FRESH_MS = 15000;
 export declare function liveWatcher(node: MbxNode, agent: string, now?: number): boolean;
 /** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
 export declare const READ_PAGE = 200;
-/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one. Anything else, a field that is
- *  missing included, is left to wantsWake, which reads the message. */
+/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one, by its envelope, as wantsWake
+ *  reads it. Anything else, a missing field or an unknown kind included, is left to wantsWake. */
 export declare const MAY_WAKE_SQL: string;
 /** T966: delivered rows marked notified per transaction by a wake pass. T1060: each commit makes the next status answer count the
  *  mailbox again, so few large batches: one statement marks 1,000 rows in the time 500 took one by one. */

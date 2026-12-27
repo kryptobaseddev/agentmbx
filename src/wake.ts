@@ -9,7 +9,7 @@ import { kimiHostedServer, type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, kimiDesktop, RpcError, type KimiDesktop } from "./kimi-desktop.ts";
 import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_KINDS, WAKE_LIMITS } from "./node.ts";
 import { captureWakeIdentity } from "./wake-identity.ts";
-import { taskRefSuffix } from "./envelope.ts";
+import { KINDS, taskRefSuffix } from "./envelope.ts";
 import { fingerprint } from "./crypto.ts";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { ulid } from "./crypto.ts";
@@ -628,9 +628,10 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
 
 /** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
 export const READ_PAGE = 200;
-/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one. Anything else, a field that is
- *  missing included, is left to wantsWake, which reads the message. */
-export const MAY_WAKE_SQL = `(m.kind IN (${[...WAKE_KINDS].map((k) => `'${k}'`).join(",")}) OR m.envelope->>'$.needs_reply' IS NOT 0
+/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one, by its envelope, as wantsWake
+ *  reads it. Anything else, a missing field or an unknown kind included, is left to wantsWake. */
+export const MAY_WAKE_SQL = `((m.envelope->>'$.kind' IN (${KINDS.filter((k) => !WAKE_KINDS.has(k)).map((k) => `'${k}'`).join(",")})) IS NOT 1
+  OR m.envelope->>'$.needs_reply' IS NOT 0
   OR json_array_length(m.envelope, '$.meta.mentions') IS NOT 0)`;
 type Waiting = { id: string; agent: string; may_wake: number };
 /** The `columns` of the listed copies that are still delivered and live, in the listed order, with an event-loop turn after every READ_PAGE of

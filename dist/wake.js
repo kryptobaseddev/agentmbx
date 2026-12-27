@@ -9,7 +9,7 @@ import { kimiHostedServer } from "./kimi-web.js";
 import { desktopRpc, kimiDesktop, RpcError } from "./kimi-desktop.js";
 import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_KINDS, WAKE_LIMITS } from "./node.js";
 import { captureWakeIdentity } from "./wake-identity.js";
-import { taskRefSuffix } from "./envelope.js";
+import { KINDS, taskRefSuffix } from "./envelope.js";
 import { fingerprint } from "./crypto.js";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.js";
 import { ulid } from "./crypto.js";
@@ -721,9 +721,10 @@ function noticeAllowed(node, agent, now) {
 }
 /** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
 export const READ_PAGE = 200;
-/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one. Anything else, a field that is
- *  missing included, is left to wantsWake, which reads the message. */
-export const MAY_WAKE_SQL = `(m.kind IN (${[...WAKE_KINDS].map((k) => `'${k}'`).join(",")}) OR m.envelope->>'$.needs_reply' IS NOT 0
+/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one, by its envelope, as wantsWake
+ *  reads it. Anything else, a missing field or an unknown kind included, is left to wantsWake. */
+export const MAY_WAKE_SQL = `((m.envelope->>'$.kind' IN (${KINDS.filter((k) => !WAKE_KINDS.has(k)).map((k) => `'${k}'`).join(",")})) IS NOT 1
+  OR m.envelope->>'$.needs_reply' IS NOT 0
   OR json_array_length(m.envelope, '$.meta.mentions') IS NOT 0)`;
 /** The `columns` of the listed copies that are still delivered and live, in the listed order, with an event-loop turn after every READ_PAGE of
  *  them. T1060: one query per page; a query per message took about five times as long over a backlog of thousands. */
