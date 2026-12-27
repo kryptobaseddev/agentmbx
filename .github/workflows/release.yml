@@ -117,7 +117,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          git fetch --quiet --tags --unshallow 2>/dev/null || git fetch --quiet --tags
+          # T1124: --force, because checkout stores an annotated version tag as a lightweight one and git refuses to replace it.
+          git fetch --force --tags --unshallow 2>/dev/null || git fetch --force --tags
           prev="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
           tag="$(bash scripts/reuse-auth-helper.sh "$prev")"
           if [ -n "$tag" ] && gh release download "$tag" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then
