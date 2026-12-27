@@ -8,7 +8,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, generateKeyPair, signData } from "../src/crypto.ts";
-import { makeGrant } from "../src/envelope.ts";
+import { buildEnvelope, makeGrant, signEnvelope } from "../src/envelope.ts";
+import { prune, pruneBatched } from "../src/retention.ts";
 import { acceptSigned, makePolicy } from "../src/policy.ts";
 import { Store } from "../src/store.ts";
 import { MbxNode } from "../src/node.ts";
@@ -166,6 +167,25 @@ test("T1060: a recount after a commit reads only the messages it has not seen, a
   send(20, { needs_reply: true });
   assert.equal(check(1, "one new message").status.needs_reply, 5);
 });
+
+// Review of #655: after a prune and the end of its tombstone, the same id can be stored again with other content.
+for (const [how, run] of [["prune", prune], ["pruneBatched", pruneBatched]] as const)
+  test(`T1060: an id stored again after ${how} on another connection is counted by its new content`, t => {
+    const h = home(), n = new MbxNode(h, { host: "alpha" }), other = new MbxNode(h, { host: "alpha" }), key = generateKeyPair();
+    t.after(() => { other.close(); n.close(); rmSync(h, { recursive: true, force: true }); });
+    n.registerAgent("drum");
+    n.addApprovedPeer({ host: "sender", pubkey: key.publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
+    const first = buildEnvelope({ from: "out@sender", to: ["drum@alpha"], subject: "one", body: "one", needs_reply: false });
+    const receive = (e: typeof first) => other.receive(signEnvelope(e, "sender", key.publicKey, key.privateKey), "sender");
+    const status = () => hudStatus(n, { agent: "drum", state: "bound", resolvedBy: "session_id" });
+    const later = (days: number) => ({ now: Date.now() + days * 86_400_000 });
+    assert.equal(receive(first), "accepted"); assert.equal(status().needs_reply, 0);
+    other.ack(first.id, "drum");
+    assert.equal(run(other.store, 1, later(2)).messages, 1);
+    prune(other.store, 1, later(25)); // only the tombstone goes: nothing is left to delete
+    assert.equal(receive({ ...first, subject: "two", needs_reply: true }), "accepted");
+    assert.equal(status().unread, 1); assert.equal(status().needs_reply, 1);
+  });
 
 test("HUD rechecks policy and owner expiry even when no database record changes", t => {
   const h = home(), owner = generateKeyPair(), session = generateKeyPair();

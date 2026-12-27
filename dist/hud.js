@@ -20,6 +20,7 @@ import { updateAvailable } from "./update.js";
 import { version } from "./version.js";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { taskHintFields } from "./envelope.js";
+import { PRUNED_KEY } from "./retention.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 export const HUD_SCHEMA = "mbx.status/v1";
 export const HUD_ALIVE_MAX_MS = 10_000;
@@ -55,7 +56,8 @@ const SID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export const THREADS_BY_TASK_MAX = 10;
 const mailCounts = new WeakMap();
 /** T1060: per mailbox, the facts of its live unacked messages. A stored message never changes, so these outlive the counts above, which
- *  any commit on the host invalidates: a recount then reads delivery states, not every unread body and envelope again. */
+ *  any commit on the host invalidates: a recount then reads delivery states, not every unread body and envelope again. Only a prune
+ *  frees an id for other content, so `pruned` (PRUNED_KEY) is what they were read under. */
 const mailFacts = new WeakMap();
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
 // total_changes observes this connection, data_version observes commits by other connections.
@@ -83,9 +85,11 @@ function deliveryCounts(node, name) {
         }
     }
     // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
-    const rows = db.prepare(`SELECT d.msg_id AS id, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d
+    const rows = db.prepare(`SELECT d.msg_id AS id, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived,
+        (SELECT v FROM kv WHERE k = '${PRUNED_KEY}') AS pruned FROM deliveries d
         WHERE d.agent = ? AND d.state <> 'acked'`).all(name);
-    const known = agents && mailFacts.get(node)?.get(name), facts = new Map(); // rebuilt each time: acked and pruned mail drops out
+    const pruned = rows[0]?.pruned ?? null, kept = agents && mailFacts.get(node)?.get(name);
+    const known = kept?.pruned === pruned ? kept.facts : undefined, facts = new Map(); // rebuilt each time: acked and pruned mail drops out
     let hasAuthority = false;
     let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
     const byTask = new Map();
@@ -131,7 +135,7 @@ function deliveryCounts(node, name) {
         if (!byName)
             mailFacts.set(node, byName = new Map());
         if (facts.size)
-            byName.set(name, facts);
+            byName.set(name, { pruned, facts });
         else
             byName.delete(name);
     }
