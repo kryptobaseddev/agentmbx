@@ -15,7 +15,7 @@ import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
 import { escalationLadder, leadState, LEAD_STALE_MS, provenDead, type EscalationLadder, type LeadState, type LivenessProbe } from "./lead-seat.ts";
 import { passProbe, successionCandidates } from "./lead-succession.ts";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.ts";
-import { projectLabel, projectMailboxByKey, type ProjectMailbox } from "./project-mailbox.ts";
+import { projectLabel, projectMailboxByKey, reservedByProjectMailbox, type ProjectMailbox } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
 import { isSlotName } from "./project-slot.ts";
 import { readControls, runAutoResponse } from "./lead-controls.ts";
@@ -260,8 +260,10 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
     // Members hear it as status (no wake, no storm); a live lead hears its own backlog as an alert. Never the office itself,
     // never the owner (that is the 60-minute rung), never another project's office: no notice can bounce between offices.
     const head = s.head && s.head.host === node.host ? s.head.agent : null;
+    // Send rewrites bare project names first, then follows mailbox renames.
     const to = ep.reason === "backlog" ? (head ? [head] : [])
-      : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && !isSlotName(m) && node.knownLocalName(m));
+      : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && node.knownLocalName(m)
+        && !reservedByProjectMailbox(node.store, m) && !isSlotName(node.resolveAlias(m)));
     if (!to.length) return "no recipients";
     // T597: inbox.pileup-alerts off silences the backlog alert to a live lead only; member and owner notices stay on.
     if (ep.reason === "backlog" && readControls(node, ep.key).pileup_alerts === "off") return "pile-up alerts off (lead control); the owner rung still runs";

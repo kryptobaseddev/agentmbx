@@ -14,7 +14,7 @@ import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { escalationLadder, leadState, LEAD_STALE_MS, provenDead } from "./lead-seat.js";
 import { passProbe, successionCandidates } from "./lead-succession.js";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.js";
-import { projectLabel, projectMailboxByKey } from "./project-mailbox.js";
+import { projectLabel, projectMailboxByKey, reservedByProjectMailbox } from "./project-mailbox.js";
 import { resolveProject } from "./project-key.js";
 import { isSlotName } from "./project-slot.js";
 import { readControls, runAutoResponse } from "./lead-controls.js";
@@ -265,8 +265,10 @@ function fire(node, a) {
         // Members hear it as status (no wake, no storm); a live lead hears its own backlog as an alert. Never the office itself,
         // never the owner (that is the 60-minute rung), never another project's office: no notice can bounce between offices.
         const head = s.head && s.head.host === node.host ? s.head.agent : null;
+        // Send rewrites bare project names first, then follows mailbox renames.
         const to = ep.reason === "backlog" ? (head ? [head] : [])
-            : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && !isSlotName(m) && node.knownLocalName(m));
+            : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && node.knownLocalName(m)
+                && !reservedByProjectMailbox(node.store, m) && !isSlotName(node.resolveAlias(m)));
         if (!to.length)
             return "no recipients";
         // T597: inbox.pileup-alerts off silences the backlog alert to a live lead only; member and owner notices stay on.

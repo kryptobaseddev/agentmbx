@@ -345,11 +345,15 @@ test("T596 AC4: outcome uncertainty and durable retry: a failed send stays due a
   assert.equal(w.fromMbx("owner").filter((m) => /blocked/.test(m.subject)).length, 1, "exactly one owner escalation");
 });
 
-test("T596 AC4: two leaderless offices never bounce or auto-answer each other; notices go to members and the owner only", (t) => {
+test("T596 AC4 / T1125: two leaderless offices never bounce or auto-answer each other, even through member aliases", (t) => {
   const w = world(t);
   w.mode("balanced");
   const B = w.checkout("other"), keyB = resolveProject(B).key, officeB = slotFor(keyB);
+  // A legacy member name became this office's alias, and a former member now forwards to the other office.
+  w.n.registerAgent("project"); noteProject(w.n.store, "project", w.project, true);
   w.lead("lead-a", 60 * S); w.lead("lead-b", 60 * S, B);
+  noteProject(w.n.store, "former", w.project, true);
+  w.n.store.set("alias:former", officeB);
   w.n.registerAgent("amy"); noteProject(w.n.store, "amy", w.project, true);
   w.n.registerAgent("bob"); noteProject(w.n.store, "bob", B, true);
   // Each office holds mail from the other project's member, urgent and needing replies.
