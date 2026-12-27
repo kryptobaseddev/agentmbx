@@ -719,6 +719,16 @@ function noticeAllowed(node, agent, now) {
     node.store.set("desktop-notices", JSON.stringify([...recent, now]));
     return true;
 }
+/** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
+export const READ_PAGE = 200;
+/** `f` over `items` in order, with an event-loop turn after every READ_PAGE of them. */
+async function inPages(items, f) {
+    for (const [i, item] of items.entries()) {
+        if (i && i % READ_PAGE === 0)
+            await new Promise((r) => setImmediate(r));
+        f(item);
+    }
+}
 /** T966: delivered rows marked notified per transaction by a wake pass. */
 export const MARK_BATCH = 500;
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
@@ -731,7 +741,13 @@ export async function dispatchWakes(node, now = Date.now()) {
     // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
     // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
     // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
-    const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all();
+    // T1123: the ids first, then the messages in pages. Read in one query, 5,000 waiting messages held the daemon's event loop 250 ms, and
+    // every call that arrived meanwhile. A row that was read, acked or archived since the ids were listed is no longer pending.
+    const waiting = node.store.db.prepare(`SELECT d.agent, d.msg_id FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all();
+    const read = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.msg_id=? AND d.agent=? AND d.state='delivered' AND ${LIVE_DELIVERY_SQL}`);
+    const pending = [];
+    await inPages(waiting, (w) => { const r = read.get(w.msg_id, w.agent); if (r)
+        pending.push(r); });
     const byAgent = new Map(), leaders = new Map();
     for (const r of pending) {
         if (isSlotName(r.agent) && !leaders.has(r.agent))
@@ -767,7 +783,9 @@ export async function dispatchWakes(node, now = Date.now()) {
             continue;
         if (liveWatcher(node, agent, now))
             continue; // its own watcher reports the mail and marks it notified
-        const wanted = rows.filter((r) => node.wantsWake(agent, r));
+        const wanted = [];
+        await inPages(rows, (r) => { if (node.wantsWake(agent, r))
+            wanted.push(r); });
         // T966: one transaction per MARK_BATCH rows, not one commit per row: a backlog of 10k delivered rows held the daemon's
         // event loop 1.4 s (every MBXRPC1 answer waited), and now takes one commit per batch, each a short hold of the write lock.
         const markAll = () => { for (let i = 0; i < rows.length; i += MARK_BATCH)
