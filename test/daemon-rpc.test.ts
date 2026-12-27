@@ -1,6 +1,8 @@
 // T929: MBXRPC1 on the daemon's control socket answers the CLI's --json data, for the caller its peer credentials name.
 import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
+import threads from "node:worker_threads";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +17,7 @@ import { setSessionPresence } from "../src/presence.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { version } from "../src/version.ts";
-import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, RPC_VERBS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
+import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, RPC_INFLIGHT_MAX, RPC_WORKER_START_MS, RPC_VERBS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
 import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
 import { kernelReaderSeams, kernelReaderStats, _stopKernelReader } from "../src/proc-reader.ts";
@@ -70,6 +72,49 @@ test("T1117: a worker that cannot be started answers E_RPC_WORKER; the request n
   const r = JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: "a", verb: "agents" }), {} as Socket), "base64").toString("utf8"));
   assert.deepEqual([r.id, r.ok, r.error.code, r.error.outcome], ["a", false, "E_RPC_WORKER", "none"]);
   await assert.rejects(host.backlog("a", "t", "p"), /could not be cloned/);
+});
+
+test("T1006: a stuck worker has one bounded startup, rejects overflow and yields to a fresh worker after backoff", { timeout: 20_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-hung-")), node = new MbxNode(root, { host: "alpha" });
+  const workers: threads.Worker[] = [];
+  t.mock.method(threads, "Worker", class extends threads.Worker {
+    constructor() { super("setInterval(() => {}, 1000)", { eval: true }); workers.push(this); }
+  });
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = startRpcHost(node, async () => null);
+  t.after(() => {
+    host.stop();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    node.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const backlog = () => host.backlog("reader", "token", root).catch(e => e.code);
+  const rpc = async (verb: string) => JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: 1, verb }), {} as Socket), "base64").toString());
+  const first = backlog();
+  const exited = new Promise<void>(resolve => workers[0].once("exit", () => resolve()));
+  t.mock.timers.tick(RPC_WORKER_START_MS - 1);
+  const late = Array.from({ length: RPC_INFLIGHT_MAX - 1 }, backlog);
+  assert.equal(await Promise.race([backlog(), new Promise(resolve => setImmediate(resolve))]), "E_BUSY");
+  const posted = t.mock.method(workers[0], "postMessage");
+  const queued = rpc("agents");
+  t.mock.timers.tick(1);
+  assert.deepEqual(await Promise.all([first, ...late]), Array(RPC_INFLIGHT_MAX).fill("E_RPC_WORKER"));
+  const { error } = await queued;
+  assert.deepEqual([error.code, error.outcome], ["E_RPC_WORKER", "none"]);
+  const job = posted.mock.calls[0].arguments[0] as { flag: SharedArrayBuffer };
+  assert.equal(Atomics.load(new Int32Array(job.flag), 0), 2, "queued work is cancelled before worker teardown");
+  await exited;
+  assert.equal(await backlog(), "E_RPC_WORKER");
+  assert.equal((await rpc("agents")).error.code, "E_RPC_WORKER");
+  assert.equal((await rpc("rpc.methods")).ok, true);
+  assert.equal(workers.length, 1);
+  t.mock.timers.tick(1000);
+  t.mock.timers.reset();
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal((await rpc("agents")).ok, true);
 });
 
 test("T1068: rpc.methods lists the protocol and each method's version with no peer lookup; an unknown method is E_RPC_METHOD naming the daemon version", async (t) => {
