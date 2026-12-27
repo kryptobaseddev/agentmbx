@@ -1730,8 +1730,10 @@ export class MbxNode {
       throw Object.assign(new Error("tasks must be 1 to 10 distinct IDs such as T123"), { code: "USAGE_ERROR" });
     if (!agent || !project?.trim() || project.length > 1024)
       throw Object.assign(new Error("task search requires a mailbox and project"), { code: "USAGE_ERROR" });
+    // T1126: share project names only for this batch. Each lookup still checks visibility.
+    const batch = {};
     const results = tasks.map(task => {
-      for (const row of this.taskHits(task, agent, project)) return { task, message: searchHit(this.withSource(row, agent)) };
+      for (const row of this.taskHits(task, agent, project, batch)) return { task, message: searchHit(this.withSource(row, agent)) };
       return { task, message: null };
     });
     return { schema: "mbx.task-search/v1" as const, results };
@@ -1769,19 +1771,20 @@ export class MbxNode {
   }
 
   /** The messages `agent` can see that reference `task`, newest first: scoped to `project` when given, else any task ref. */
-  private *taskHits(task: string, agent: string, project?: string): Generator<MessageRow> {
+  private *taskHits(task: string, agent: string, project?: string, batch: { known?: string[] } = {}): Generator<MessageRow> {
     const key = project === undefined ? undefined : resolveProject(project).key;
     const aliases = new Set([projectSlug(project), projectSlug(key)].filter(Boolean));
-    const known = this.knownProjects();
     // Iterate in time order, never just the first page of relevance-ranked hits.
     for (const row of this.searchRows(task, -1, agent, true)) {
       const meta = (JSON.parse(row.envelope) as Envelope).meta;
       const sender = meta.project_key ?? meta.project;
-      const ctx = { project: sender, known, searchTask: task };
       // Body scopes take precedence over a bare ID in the subject. Reconstruct pre-T894 scopes.
-      const recorded = meta.task_scopes?.filter(s => s.ref === task);
-      const body = recorded?.length ? recorded : taskScopes(row.body, ctx);
-      const refs = body.length ? body : taskScopes(row.subject, ctx);
+      let refs = meta.task_scopes?.filter(s => s.ref === task);
+      if (!refs?.length) {
+        const ctx = { project: sender, known: batch.known ??= this.knownProjects(), searchTask: task };
+        refs = taskScopes(row.body, ctx);
+        if (!refs.length) refs = taskScopes(row.subject, ctx);
+      }
       if (project === undefined ? refs.length > 0 : refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
         : s.project !== undefined && aliases.has(s.project))) yield row;
     }

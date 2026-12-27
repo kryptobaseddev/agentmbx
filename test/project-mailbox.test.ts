@@ -47,6 +47,36 @@ function world(t: TestContext, o: { folder?: string; cleo?: boolean } = {}) {
   return { n, owner, folder, sign, draft, lead, hold, deliveriesOf };
 }
 
+test("T1126: batched task search shares project names only within a lookup and rechecks the project lead", t => {
+  const w = world(t);
+  allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const lead = "agentmbx-lead";
+  const office = w.n.send(w.draft(["agentmbx"], { body: "T21", project_key: CLEO_ID })).envelope.id;
+  const direct = w.n.send(w.draft([lead], { body: "T22", project_key: CLEO_ID })).envelope.id;
+  w.n.send(w.draft([lead], { body: "T23", project_key: "other" }));
+  w.n.send(w.draft(["agentmbx-builder"], { body: "T24", project_key: CLEO_ID }));
+  const named = w.n.send(w.draft([lead], { subject: "late-team T31, late-team T32", project_key: "other" })).envelope.id;
+  const lease = w.hold(lead, "lead-search");
+  const ls = new IdentityLeases(w.n.store);
+  const search = (tasks: string[], project = w.folder) => ls.withHeldRead(lead, lease.token, () =>
+    w.n.searchTasks(tasks, lead, project).results.map(r => r.message?.id ?? null));
+  const names: string[] = [];
+  const scan = t.mock.method(w.n, "knownProjects", () => names.slice());
+  assert.deepEqual(search(["T21", "T22", "T23", "T24", "T25"]), [office, direct, null, null, null]);
+  assert.equal(scan.mock.callCount(), 0, "stored scopes and misses require no project scan");
+  w.lead("agentmbx-builder", new Date(Date.now() + 2000));
+  assert.deepEqual(search(["T21", "T22"]), [null, direct]);
+
+  const tasks = Array.from({ length: 10 }, (_, i) => "T" + (31 + i));
+  assert.deepEqual(search(tasks, "late-team"), Array(10).fill(null));
+  assert.equal(scan.mock.callCount(), 1);
+  names.push("late-team");
+  assert.deepEqual(search(tasks, "late-team"), [named, named, ...Array(8).fill(null)]);
+  assert.equal(scan.mock.callCount(), 2);
+  assert.equal(w.n.taskThreads("T31", lead, { project: "late-team" }).threads.length, 1);
+});
+
 // ── AC1 ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 test("T493 AC1: mail to the bare project name is one durable delivery to the project mailbox, not to the legacy alias target", async (t) => {
