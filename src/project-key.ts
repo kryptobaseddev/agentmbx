@@ -11,11 +11,13 @@
 // The CLEO id is `.cleo/project-id` (committed, write-once, ADR-094: `#` comment lines, then the id), or the `id` of
 // `.cleo/project.json` when that file is absent. It is searched upward from the folder, because a session's folder is
 // its cwd and not the repository root, and stops before $HOME, at a repository boundary (a `.git` entry), and at `/`.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+
+type CachedOrigin = { key: string | undefined; at: number };
 
 /**
  * The same repository has a different folder on every host, so a project's mail is matched across paired hosts by its
@@ -25,7 +27,10 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
  * set-url` shows after a restart); "no key" is cached for a minute only, so a `git` call that timed out on a loaded host
  * heals without a restart.
  */
-const keys = new Map<string, { key: string | undefined; at: number }>();
+const keys = new Map<string, CachedOrigin>();
+const pending = new Map<string, Promise<string | undefined>>();
+const originArgs = (project: string) => ["-C", project, "config", "--get", "remote.origin.url"];
+const gitOptions = { encoding: "utf8", timeout: 2_000 } as const;
 const NO_KEY_TTL_MS = 60_000;
 export function normalizeRemote(url: string): string | undefined {
   const u = url.trim();
@@ -46,10 +51,9 @@ export function normalizeRemote(url: string): string | undefined {
   return FORGES.has(host.toLowerCase()) ? key.slice(0, 300) : `h:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
 }
 const FORGES = new Set(["github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht", "dev.azure.com", "ssh.dev.azure.com", "gitee.com"]);
-export function projectKey(project: string | undefined, now = Date.now()): string | undefined {
-  if (!project) return undefined;
+function cachedOrigin(project: string, now: number): CachedOrigin | undefined {
   const hit = keys.get(project);
-  if (hit && (hit.key !== undefined || now - hit.at < NO_KEY_TTL_MS)) return hit.key;
+  if (hit && (hit.key !== undefined || now - hit.at < NO_KEY_TTL_MS)) return hit;
   // Removed worktrees recur on sync ticks. Skip impossible git -C calls, but let git decide on ambiguous errors.
   let lookup = true;
   if (isAbsolute(project)) {
@@ -58,12 +62,42 @@ export function projectKey(project: string | undefined, now = Date.now()): strin
       lookup = code !== "ENOENT" && code !== "ENOTDIR";
     }
   }
+  if (lookup) return undefined;
+  const miss = { key: undefined, at: now };
+  keys.set(project, miss);
+  return miss;
+}
+
+export function projectKey(project: string | undefined, now = Date.now()): string | undefined {
+  if (!project) return undefined;
+  const hit = cachedOrigin(project, now);
+  if (hit) return hit.key;
   let key: string | undefined;
   try {
-    if (lookup) key = normalizeRemote(execFileSync("git", ["-C", project, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] }));
+    key = normalizeRemote(execFileSync("git", originArgs(project), { ...gitOptions, stdio: ["ignore", "pipe", "ignore"] }));
   } catch { key = undefined; } // not a repository, no origin, no git, or a timeout under load
   keys.set(project, { key, at: now });
   return key;
+}
+
+/** Daemon reads share one in-flight Git process per folder and the cache used by local reads. */
+export async function projectKeyAsync(project: string, now = Date.now()): Promise<string | undefined> {
+  if (!project) return undefined;
+  const hit = cachedOrigin(project, now);
+  if (hit) return hit.key;
+  const active = pending.get(project);
+  if (active) return active;
+  const lookup = new Promise<string>((resolve, reject) => {
+    execFile("git", originArgs(project), gitOptions, (err, out) => err ? reject(err) : resolve(out));
+  }).then(normalizeRemote).catch(() => undefined).then(key => {
+    // A local lookup may have established a durable origin while Git was running.
+    const known = keys.get(project)?.key;
+    if (known !== undefined) return known;
+    keys.set(project, { key, at: now });
+    return key;
+  }).finally(() => pending.delete(project));
+  pending.set(project, lookup);
+  return lookup;
 }
 
 // ---- the CLEO project id (T543) --------------------------------------------------------------------------------------
