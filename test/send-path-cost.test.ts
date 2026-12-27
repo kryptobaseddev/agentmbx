@@ -49,26 +49,43 @@ test("T1060: with no deferred checkpoint at all, a commit past the backstop stil
   assert.notEqual(w.main(), before);
 });
 
-test("T1060: messages committed before any checkpoint survive the process being killed", (t) => {
+function crashAfterSends(t: TestContext, count: number) {
   const home = mkdtempSync(join(tmpdir(), "mbx-send-kill-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
+  const db = join(home, "mbx.db");
+  const beforeCheckpoint = count < DEFERRED_CHECKPOINT.writes;
   const src = new URL("../src/", import.meta.url).href;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", `
     const { MbxNode } = await import(${JSON.stringify(src + "node.ts")}); const { deferCheckpoints } = await import(${JSON.stringify(src + "store.ts")});
-    const { writeSync } = await import("node:fs");
+    const { copyFileSync, writeSync } = await import("node:fs");
     const n = new MbxNode(${JSON.stringify(home)}, { host: "alpha", bind: "127.0.0.1", port: 0 });
     n.registerAgent("me"); n.registerAgent("you"); const wrote = deferCheckpoints(n.store);
-    for (let i = 0; i < 60; i++) { const s = n.send({ from: "me", to: ["you"], subject: "k " + i, body: "z".repeat(1024), unverifiedSender: true }); writeSync(1, s.envelope.id + "\\n"); wrote(); }
+    if (${beforeCheckpoint}) {
+      n.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      copyFileSync(${JSON.stringify(db)}, ${JSON.stringify(db + ".before")});
+    }
+    for (let i = 0; i < ${count}; i++) { const s = n.send({ from: "me", to: ["you"], subject: "k " + i, body: "z".repeat(1024), unverifiedSender: true }); writeSync(1, s.envelope.id + "\\n"); wrote(); }
     process.kill(process.pid, "SIGKILL");`], { encoding: "utf8", env: { ...process.env, AGENTMBX_DEV: "1" } });
   assert.equal(r.signal, "SIGKILL", r.stderr);
   const ids = r.stdout.trim().split("\n");
-  assert.equal(ids.length, 60);
+  assert.equal(ids.length, count);
+  assert.equal(new Set(ids).size, count);
+  if (beforeCheckpoint) {
+    // Opening the database can itself recover the WAL. Check both files first.
+    assert.ok(statSync(db + "-wal").size > 32, "WAL contains more than its header");
+    assert.ok(readFileSync(db).equals(readFileSync(db + ".before")), "no send reached the main database");
+  }
   const n = new MbxNode(home, { host: "alpha", bind: "127.0.0.1", port: 0 });
   try {
     assert.equal((n.store.db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check, "ok");
     for (const id of ids) assert.ok(n.store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND agent='you'").get(id), `${id} is stored and delivered`);
   } finally { n.close(); }
-});
+}
+
+test("T1060: messages committed before the first checkpoint survive SIGKILL", (t) =>
+  crashAfterSends(t, DEFERRED_CHECKPOINT.writes - 1));
+test("T1060: messages survive SIGKILL after 60 sends", (t) =>
+  crashAfterSends(t, 60));
 
 test("T1060: only the envelope just signed here skips its own signature check; a parent's is always checked", () => {
   const key = generateKeyPair(), other = generateKeyPair(), at = new Date(Date.now() - 1000);
