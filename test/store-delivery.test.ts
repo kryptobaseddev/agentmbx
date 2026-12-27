@@ -93,6 +93,23 @@ test("batch delivery writes match the legacy loop through mixed-source replay", 
   } finally { legacy.close(); batch.close(); }
 });
 
+test("batch delivery writes chunk groups larger than SQLite's variable floor", () => {
+  const n = new MbxNode(mkdtempSync(join(tmpdir(), "mbx-delivery-chunks-")), { host: "alpha" });
+  try {
+    const e = signEnvelope(buildEnvelope({ from: "sender@alpha", to: ["aa"], subject: "chunks", body: "x" }),
+      "alpha", n.key.publicKey, n.key.privateKey);
+    n.store.insertMessage(e, "local", "local", null);
+    const entries = Array.from({ length: 250 }, (_, i) => ({ agent: `agent-${i}`, source: { source: "routed" as const, origin: `origin-${i}` } }));
+    n.store.addDeliveries(e.id, entries);
+    assert.equal(n.store.db.prepare("SELECT count(*) AS n FROM deliveries").get()!.n, 250);
+    assert.equal(n.store.db.prepare("SELECT count(*) AS n FROM delivery_sources").get()!.n, 250);
+    assert.equal(n.store.deliverySource(e.id, "agent-249")?.origin, "origin-249");
+    n.store.addDeliveries(e.id, entries);
+    assert.equal(n.store.db.prepare("SELECT count(*) AS n FROM deliveries").get()!.n, 250);
+    assert.equal(n.store.db.prepare("SELECT count(*) AS n FROM delivery_sources").get()!.n, 250);
+  } finally { n.close(); }
+});
+
 test("a duplicate group send adds no delivery or source rows", () => {
   const n = new MbxNode(mkdtempSync(join(tmpdir(), "mbx-delivery-duplicate-")), { host: "alpha" });
   try {

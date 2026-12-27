@@ -729,18 +729,22 @@ export class Store {
             return;
         }
         const at = new Date().toISOString();
-        const inserted = this.db.prepare(`INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note)
-      VALUES ${writes.map(() => "(?,?,?,?,NULL)").join(",")} RETURNING agent`)
-            .all(...writes.flatMap((entry) => [msgId, entry.agent, entry.state ?? "delivered", at]));
-        const sources = inserted.flatMap(({ agent }) => {
-            const configured = byAgent.get(agent).source;
-            const source = configured === undefined ? { source: "direct" } : configured;
-            return source ? [{ agent, source: source.source, origin: source.origin ?? null }] : [];
-        });
-        if (sources.length)
-            this.db.prepare(`INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at)
-      VALUES ${sources.map(() => "(?,?,?,?,?)").join(",")}`)
-                .run(...sources.flatMap((entry) => [msgId, entry.agent, entry.source, entry.origin, at]));
+        // One hundred recipients need at most 500 bound values, below SQLite's 999-variable floor on older builds.
+        for (let offset = 0; offset < writes.length; offset += 100) {
+            const chunk = writes.slice(offset, offset + 100);
+            const inserted = this.db.prepare(`INSERT OR IGNORE INTO deliveries (msg_id,agent,state,updated_at,note)
+        VALUES ${chunk.map(() => "(?,?,?,?,NULL)").join(",")} RETURNING agent`)
+                .all(...chunk.flatMap((entry) => [msgId, entry.agent, entry.state ?? "delivered", at]));
+            const sources = inserted.flatMap(({ agent }) => {
+                const configured = byAgent.get(agent).source;
+                const source = configured === undefined ? { source: "direct" } : configured;
+                return source ? [{ agent, source: source.source, origin: source.origin ?? null }] : [];
+            });
+            if (sources.length)
+                this.db.prepare(`INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at)
+        VALUES ${sources.map(() => "(?,?,?,?,?)").join(",")}`)
+                    .run(...sources.flatMap((entry) => [msgId, entry.agent, entry.source, entry.origin, at]));
+        }
     }
     setDeliverySource(msgId, agent, source, origin, at = new Date().toISOString()) {
         this.db.prepare("INSERT OR REPLACE INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(msgId, agent, source, origin, at);
