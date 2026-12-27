@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { canonical, signData } from "../src/crypto.ts";
 import { buildEnvelope, signEnvelope, checkShape } from "../src/envelope.ts";
 import { MbxNode } from "../src/node.ts";
+import { projectKeyAsync } from "../src/project-key.ts";
 import { ledgerPage } from "../src/project-ledger.ts";
 import { noteProject, normalizeRemote, projectKey, registerIdentity } from "../src/registry.ts";
 import { acceptReceipt } from "../src/remote-receipts.ts";
@@ -44,6 +45,30 @@ test("T1128: skip git for vanished directories, retry restored paths and keep kn
   const before = git.mock.callCount();
   projectKey(join(root, "unreadable"));
   assert.equal(git.mock.callCount(), before + 1, "a permission error is not proof of absence");
+});
+
+test("T1130: daemon origin reads yield, coalesce and share both cache outcomes with local reads", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-async-")), folder = join(root, "repo");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sync = t.mock.method(childProcess, "execFileSync"), git = t.mock.method(childProcess, "execFile");
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(await projectKeyAsync(folder, 0), undefined);
+  assert.equal(git.mock.callCount(), 0);
+  assert.equal(sync.mock.callCount(), 0);
+  repo(folder, "git@github.com:Org/Async.git");
+  const before = sync.mock.callCount();
+  assert.equal(projectKey(folder, 59_999), undefined);
+  const a = projectKeyAsync(folder, 60_000), b = projectKeyAsync(folder, 60_000);
+  assert.equal(git.mock.callCount(), 1, "concurrent callers started just one async process");
+  assert.deepEqual(await Promise.all([a, b]), ["github.com/org/async", "github.com/org/async"]);
+  assert.equal(projectKey(folder, 120_000), "github.com/org/async");
+  assert.equal(await projectKeyAsync(root, 0), undefined, "no origin");
+  assert.equal(await projectKeyAsync(root, 59_999), undefined);
+  assert.equal(git.mock.callCount(), 2);
+  assert.equal(await projectKeyAsync(root, 60_000), undefined);
+  assert.equal(git.mock.callCount(), 3, "negative result expires and the pending lookup was cleared");
+  assert.equal(sync.mock.callCount(), before, "no synchronous fallback");
 });
 
 test("a repository's mail from a paired host's own folder joins this host's project ledger, with remote receipt states", (t) => {
