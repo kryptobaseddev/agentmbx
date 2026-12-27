@@ -110,7 +110,7 @@ Messages
            your newest sends (default 100), oldest first, all recipients per send. JSON delivery states do not prove task completion.
   agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
-           sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
+           use truth and summary for progress. Inspection and administrative return count only as delivery. Hosts sign the raw state.
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]

@@ -53,6 +53,14 @@ test("T765: metadata reads never auto-ack", (t) => {
   assert.equal(state(id).state, "read", "nor does the sweep close a peeked-at copy");
 });
 
+test("T881: the unanswered sweep never upgrades metadata inspection to a read", (t) => {
+  const { n, send, state } = world(t);
+  const id = send("request");
+  n.markRead([{ id }], "alpha-worker", { mode: "metadata" });
+  assert.deepEqual(sweepUnanswered(n, Date.now() + ALERT_AFTER_MS + 1), []);
+  assert.equal(state(id).note, "metadata");
+});
+
 test("T765: the reminder names work read 30+ min ago once per window, and stops once replied to", (t) => {
   const { n, send, read } = world(t);
   const id = send("request");

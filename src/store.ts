@@ -33,6 +33,12 @@ export const LIVE_DELIVERY_ROW_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "delive
 /** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
 export const unreadPhrase = (live: number, forwarded: number): string => forwarded ? `${live} live / ${forwarded} forwarded unread` : `${live} unread`;
 
+const QUEUE_RECEIPT = `BEGIN
+  INSERT INTO receipt_outbox (msg_id,agent,host,state,note,at,next_at)
+    SELECT new.msg_id,new.agent,substr(m.from_addr,instr(m.from_addr,'@')+1),new.state,new.note,new.updated_at,new.updated_at
+    FROM messages m WHERE m.id=new.msg_id AND m.origin<>'local' AND instr(m.from_addr,'@')>0
+      AND new.state IN ('delivered','notified','read','acked'); END;`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, ts TEXT NOT NULL, from_addr TEXT NOT NULL, thread TEXT NOT NULL, reply_to TEXT,
@@ -146,16 +152,11 @@ CREATE TABLE IF NOT EXISTS receipt_outbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT NOT NULL, agent TEXT NOT NULL, host TEXT NOT NULL, state TEXT NOT NULL,
   note TEXT, at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT);
 CREATE INDEX IF NOT EXISTS receipt_outbox_due ON receipt_outbox(next_at);
-CREATE TRIGGER IF NOT EXISTS deliveries_receipt_insert AFTER INSERT ON deliveries BEGIN
-  INSERT INTO receipt_outbox (msg_id,agent,host,state,note,at,next_at)
-    SELECT new.msg_id,new.agent,substr(m.from_addr,instr(m.from_addr,'@')+1),new.state,new.note,new.updated_at,new.updated_at
-    FROM messages m WHERE m.id=new.msg_id AND m.origin<>'local' AND instr(m.from_addr,'@')>0
-      AND new.state IN ('delivered','notified','read','acked'); END;
-CREATE TRIGGER IF NOT EXISTS deliveries_receipt_update AFTER UPDATE OF state ON deliveries WHEN new.state<>old.state BEGIN
-  INSERT INTO receipt_outbox (msg_id,agent,host,state,note,at,next_at)
-    SELECT new.msg_id,new.agent,substr(m.from_addr,instr(m.from_addr,'@')+1),new.state,new.note,new.updated_at,new.updated_at
-    FROM messages m WHERE m.id=new.msg_id AND m.origin<>'local' AND instr(m.from_addr,'@')>0
-      AND new.state IN ('delivered','notified','read','acked'); END;
+CREATE TRIGGER IF NOT EXISTS deliveries_receipt_insert AFTER INSERT ON deliveries ${QUEUE_RECEIPT}
+CREATE TRIGGER IF NOT EXISTS deliveries_receipt_update AFTER UPDATE OF state ON deliveries WHEN new.state<>old.state ${QUEUE_RECEIPT}
+-- Same raw state, stronger evidence. Existing stores retain the original state-change trigger.
+CREATE TRIGGER IF NOT EXISTS deliveries_receipt_full_read AFTER UPDATE OF state ON deliveries
+  WHEN old.state='read' AND new.state='read' AND old.note='metadata' AND new.note IS NOT 'metadata' ${QUEUE_RECEIPT}
 CREATE TABLE IF NOT EXISTS remote_receipts (  -- what paired hosts reported for mail this host sent; signed record kept
   msg_id TEXT NOT NULL, recipient TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, note TEXT, did TEXT, seq INTEGER NOT NULL,
   record TEXT NOT NULL, sig TEXT NOT NULL, received_at TEXT NOT NULL, PRIMARY KEY (msg_id, recipient));
@@ -667,9 +668,10 @@ export class Store {
     // Check and advance in one statement: another MCP/daemon process may ack while a wake is in flight.
     // T781: "stalled" describes a wake that reached nobody. Once the mail is read or acked it is no longer true, and the
     // receipt_outbox trigger would otherwise sign "read, stalled" for the sender.
-    const cleared = state === "read" || state === "acked" ? "CASE WHEN note IN ('stalled','untaken') THEN NULL ELSE note END" : "note";
+    const fullRead = state === "read" && note !== "metadata";
+    const cleared = state === "read" || state === "acked" ? "CASE WHEN note IN ('stalled','untaken','metadata') THEN NULL ELSE note END" : "note";
     const result = this.db.prepare(`UPDATE deliveries SET state=?, updated_at=?, note=COALESCE(?,${cleared})
-      WHERE msg_id=? AND agent=? AND state IN (${earlier.map(() => "?").join(",")})`)
+      WHERE msg_id=? AND agent=? AND (state IN (${earlier.map(() => "?").join(",")})${fullRead ? " OR (state='read' AND note='metadata')" : ""})`)
       .run(state, new Date().toISOString(), note, msgId, agent, ...earlier);
     return result.changes > 0;
   }

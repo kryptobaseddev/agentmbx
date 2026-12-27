@@ -709,7 +709,7 @@
   "cli:receipts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1041-1059 messageReceipts by lease or receipt token, --wait with exit 7.",
+   "reason": "T881. Authenticated receipt lookup by lease or token. Waits use summary counts based on receiptTruth and exit 7 if any recipient has only inspected or returned mail.",
    "tests": [
     "delivery-receipts.test.ts",
     "pair-cli.test.ts",
@@ -719,7 +719,7 @@
   "cli:receipts recent": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The bound sender can check its newest sends with all recipients. Uses the read-only CLI identity check and the same bounded ownDelivery summary as mbx_delivery. A receipt token cannot list other messages.",
+   "reason": "The bound sender can check its newest sends with all recipients. Uses the read-only CLI identity check and the same bounded ownDelivery summary as mbx_delivery. A receipt token cannot list other messages. T881 uses inspected and returned for partial evidence.",
    "tests": [
     "cli-lease.test.ts"
    ]
@@ -1517,7 +1517,7 @@
   "mcp-tool:mbx_delivery": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Shares sender receipts with mbx_sent. Preserve the latest-message window, recipient fan-out and connector guidance when consolidating it with paged history. T940 exercises the window after more than 100 sends.",
+   "reason": "Shares sender receipts with mbx_sent. Preserve the latest-message window, recipient fan-out and connector guidance when consolidating it with paged history. T940 exercises the window after more than 100 sends. T881 shares the receipt classification and withholds arbitrary notes.",
    "tests": [
     "delivery-guidance.test.ts"
    ]
@@ -1681,7 +1681,7 @@
   "mcp-tool:mbx_receipts": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Per-message slice of the same receipts mbx_sent pages (messageReceipts, src/mcp.ts:2079) plus a host-signed attestation. Merge as mbx_sent {id} returning the attested single-message view.",
+   "reason": "Single-message view with raw state and host attestation. T881 shares receiptTruth with push and CLI waits. Preserve attestation and summary if merged into mbx_sent.",
    "tests": [
     "delivery-receipts.test.ts",
     "cross-device-wake.test.ts"
@@ -1773,12 +1773,13 @@
   "mcp-tool:mbx_sent": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "sentPage preserves oldest-first cursor history with recipient detail. The tool description points to mbx_delivery for the newest sends. Preserve both access patterns if consolidating receipts.",
+   "reason": "sentPage preserves oldest-first cursor history with recipient detail. The tool description points to mbx_delivery for the newest sends. Preserve both access patterns if consolidating receipts. T881 includes truth when it qualifies raw state.",
    "tests": [
     "mcp.test.ts",
     "delivery-guidance.test.ts",
     "sender-receipts.test.ts",
-    "cross-device-wake.test.ts"
+    "cross-device-wake.test.ts",
+    "delivery-receipts.test.ts"
    ]
   },
   "mcp-tool:mbx_thread": {
@@ -3550,15 +3551,15 @@
   "module:src/receipt-push.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts (daemon minute pass, receipts subscribe) and lead-context.ts; opt-in coalesced receipt push (subscribeReceipts, runReceiptPush, outstandingReceipts) built on receipts.ts deliveryReceipts. Its TRUTH_ORDER ladder (inspected, returned) is stricter than receipt-query's RECEIPT_ORDER; see receipt-query.",
+   "reason": "Opt-in coalesced sender updates. T881 shares receiptTruth and receiptRank with receipt-query via receipts.ts.",
    "tests": [
     "lead-controls.test.ts"
    ]
   },
   "module:src/receipt-query.ts": {
-   "verdict": "consolidate",
+   "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, mcp.ts, core.ts for `agentmbx receipts`/mbx_receipts (messageReceipts, waitForReceipts, receipt tokens). It keeps its own RECEIPT_ORDER rank ladder over the same deliveryReceipts rows that receipt-push ranks with TRUTH_ORDER, so `receipts --wait read` counts a metadata-only read or administrative return as read while receipt-push calls it inspected/returned; share one ladder (move receiptTruth/TRUTH_ORDER here or into receipts.ts).",
+   "reason": "Receipt tokens, host attestations and sender lookup for CLI and MCP. T881 derives counts and waits from the same evidence as push. The raw signed state is preserved.",
    "tests": [
     "delivery-receipts.test.ts",
     "duet-lessons.test.ts",
@@ -3568,7 +3569,7 @@
   "module:src/receipts.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts. Direct and project requests share the designated reader’s wake checks while delivery stays on the addressed mailbox (src/receipts.ts:120,276).",
+   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts. Direct and project requests share the designated reader’s wake checks while delivery stays on the addressed mailbox (src/receipts.ts:120,276). T881 defines receiptTruth and receiptRank for inspection and administrative return.",
    "tests": [
     "delivery-guidance.test.ts",
     "grok-wake.test.ts",
@@ -3592,7 +3593,8 @@
     "stall-alert.test.ts",
     "task-address.test.ts",
     "wake-dispatch.test.ts",
-    "wake-policy.test.ts"
+    "wake-policy.test.ts",
+    "delivery-receipts.test.ts"
    ]
   },
   "module:src/registry.ts": {
@@ -3995,7 +3997,7 @@
   "module:src/store.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The SQLite store every module uses (Store, MessageRow); 30+ importers incl. node.ts, wake.ts, mcp.ts, cli.ts.",
+   "reason": "The SQLite store every module uses (Store, MessageRow); 30+ importers incl. node.ts, wake.ts, mcp.ts, cli.ts. T881 queues the full read after a metadata inspection for paired hosts exactly once.",
    "tests": [
     "agents-directory.test.ts",
     "cli-diagnostics.test.ts",
@@ -4020,7 +4022,8 @@
     "store-delivery.test.ts",
     "store-version.test.ts",
     "task-address.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "delivery-receipts.test.ts"
    ]
   },
   "module:src/stranded.ts": {
@@ -4079,7 +4082,7 @@
   "module:src/unanswered.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Read-but-unanswered reminders and lead alerts (autoAckRead, unansweredReminder, leadToAlert, sweepUnanswered); imported by node.ts, wake.ts, cli.ts.",
+   "reason": "Read-but-unanswered reminders and lead alerts (autoAckRead, unansweredReminder, leadToAlert, sweepUnanswered); imported by node.ts, wake.ts, cli.ts. T881 prevents the sweep from overwriting metadata inspection with an unanswered read.",
    "tests": [
     "lead-escalation.test.ts",
     "unanswered.test.ts"
@@ -4566,10 +4569,6 @@
   {
    "id": "daemon-relay-pass-composition",
    "detail": "T880. src/cli.ts:1418–1429 runs relayTick, LAN delivery, receipts, wakes and permissions, conditional v1 drain and pull, settlement, relay move, then lease renewal. Loopback coverage in cross-device-wake.test.ts does not establish this order or recovery after mid-pass move or renewal failures."
-  },
-  {
-   "id": "receipt-ladders-disagree",
-   "detail": "receipt-query RECEIPT_ORDER and receipt-push TRUTH_ORDER rank the same delivery rows differently (metadata-only read, administrative return); no test pins what `agentmbx receipts --wait read` reports for a body-withheld read or a stranded-mail return."
   },
   {
    "id": "wake-contract-capabilities-unenforced",
