@@ -1682,8 +1682,6 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // its own generation check; ordinary tools still require the current holder's lease.
         if (name === "mbx_identity" || (identityTool && !bound(state)))
           return withProcSnapshot(() => prepareState(state, (a[0] as { name?: string })?.name, () => requests.run(state, () => cb(...a))));
-        // These handlers only query SQLite. mbx_read advances delivery state despite its
-        // readOnlyHint, and whoami can rename, so neither belongs in this snapshot set.
         // mbx_read and mbx_thread mark the reader's copies read (T207), so they take the write path.
         const backlog = name === "mbx_project" && (a[0] as { view?: string } | undefined)?.view === "backlog";
         // The backlog worker takes its own withHeldRead. Never hold a transaction across the worker hop.
@@ -2299,7 +2297,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     title: "Read mbx messages",
     description: "Read messages by id or unique prefix. mode=full (default): full content framed with current sender verification and computed policy: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. metadata: identifiers, times, sender, counts and policy/provenance only, no subject or body. quarantine: a labelled UNTRUSTED summary (first 512 code points) recorded as an untrusted read; it claims no sanitization or consent. Every mode marks your copy read; a full read also acks message/reply/status mail without needs_reply. Next: mbx_reply if needed, then mbx_ack.",
     inputSchema: { ids: z.array(z.string().min(6)).min(1).max(20), mode: z.enum(["full", "metadata", "quarantine"]).default("full") },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }, ({ ids, mode }) => {
     const { agent } = current(), rows = ids.map((id) => node.read(id, agent));
     noteRead(rows, { mode }); markRead(rows, agent, mode);
@@ -2361,9 +2359,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_thread", {
     title: "Show an mbx thread",
-    description: "Every visible message in a thread (thread id or any message id), oldest first. mode=full (default) includes full content and recipient receipts. metadata uses the sender-text-free mbx_read metadata view with no untrusted exposure; quarantine uses its labelled untrusted derived summary and records an untrusted read. Metadata/quarantine omit receipt notes. All modes mark your copies read. Next: mbx_reply if needed.",
+    description: "Every visible message in a thread (thread id or any message id), oldest first. mode=full (default) includes full content and recipient receipts. metadata uses the sender-text-free mbx_read metadata view with no untrusted exposure; quarantine uses its labelled untrusted derived summary and records an untrusted read. Metadata/quarantine omit receipt notes. All modes mark your copies read. Full reads also ack message/reply/status mail without needs_reply. Next: mbx_reply if needed.",
     inputSchema: { id: z.string().min(6), mode: z.enum(["full", "metadata", "quarantine"]).default("full") },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }, ({ id, mode }) => {
     const { agent } = current();
     const m = node.message(id, agent);
