@@ -13,7 +13,7 @@ import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { canonical, generateKeyPair, signData, verifyData, type KeyPair } from "../src/crypto.ts";
+import { canonical, fingerprint, generateKeyPair, signData, verifyData, type KeyPair } from "../src/crypto.ts";
 import { generateEncKeyPair } from "../src/body-encryption.ts";
 import { buildEnvelope, sealEnvelope } from "../src/envelope.ts";
 import { MbxNode } from "../src/node.ts";
@@ -340,19 +340,19 @@ test("no local expiry rule loses accepted mail: prune keeps relay-held mail, the
   assert.deepEqual([state(a, m2), count(a, "SELECT COUNT(*) c FROM outbox WHERE msg_id=?", m2)], ["settled", 0]);
 });
 
-test("CLI: backup while serving, restore refused while serving, restore after stop, MBX_RELAY_RESTORE_FROM once, receipts in the relay log", async (t) => {
+async function relayCli(t: { after: (fn: () => unknown) => void }) {
   const dir = mkdtempSync(join(tmpdir(), "mbx-rec-cli-")), home = mkdtempSync(join(tmpdir(), "mbx-rec-cli-home-"));
   t.after(() => [dir, home].forEach((d) => rmSync(d, { recursive: true, force: true })));
-  const env = { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" };
+  const env = { PATH: process.env.PATH, HOME: home, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" };
   const run = (args: string[], extra: Record<string, string> = {}) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const p = spawn(process.execPath, [BIN, "relay", ...args, "--store-dir", dir], { env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     p.stdout.on("data", (c: Buffer) => { stdout += c; }); p.stderr.on("data", (c: Buffer) => { stderr += c; });
-    p.on("exit", (code) => resolve({ code, stdout, stderr }));
+    p.on("close", (code) => resolve({ code, stdout, stderr }));
   });
   const port = await freePort(), url = `http://127.0.0.1:${port}`;
-  const serve = async (extra: Record<string, string> = {}) => {
-    const p = spawn(process.execPath, [BIN, "relay", "serve", "--port", String(port), "--bind", "127.0.0.1", "--store-dir", dir], { env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
+  const serve = async (extra: Record<string, string> = {}, command: ["serve"] | [] = ["serve"]) => {
+    const p = spawn(process.execPath, [BIN, "relay", ...command, "--port", String(port), "--bind", "127.0.0.1", "--store-dir", dir], { env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "";
     p.stdout.on("data", (c: Buffer) => { out += c; }); p.stderr.on("data", (c: Buffer) => { err += c; });
     const exited = new Promise<void>((r) => p.on("exit", () => r()));
@@ -362,6 +362,44 @@ test("CLI: backup while serving, restore refused while serving, restore after st
     return { stop: async () => { p.kill("SIGTERM"); await exited; }, stderr: () => err };
   };
   const info = async () => (await (await fetch(`${url}/v2/relay/info`)).json()) as { epoch: string; relay_pubkey: string };
+  return { dir, home, run, serve, info };
+}
+
+test("CLI: bare relay serves with the key from relay keygen and advertises its fingerprint", async (t) => {
+  const { run, serve, info } = await relayCli(t);
+  const generated = await run(["keygen"]);
+  assert.equal(generated.code, 0);
+  const key = /^MBX_RELAY_KEY=(\S+)\r?\n?$/.exec(generated.stdout)?.[1];
+  assert.ok(key && !generated.stderr.includes(key), "only stdout may contain the provisioning secret");
+  const relay = await serve({ MBX_RELAY_KEY: key }, []);
+  try {
+    const live = await info();
+    assert.ok(live.relay_pubkey && generated.stderr.includes(`relay key fingerprint ${fingerprint(live.relay_pubkey)}:`));
+  } finally { await relay.stop(); }
+});
+
+test("CLI: relay quarantine returns only the latest 200 public diagnostics in time order", async (t) => {
+  const { home, run } = await relayCli(t);
+  const host = new MbxNode(home, { host: "alpha" });
+  try {
+    const insert = host.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at)
+      VALUES ('loopback','test',?,'message',?,'private-sender','rejected',?,?)`);
+    for (let i = 0; i <= 200; i++) {
+      insert.run(201 - i, `id-${i}`, Buffer.from("private-wire"), new Date(i * 1000).toISOString());
+    }
+  } finally { host.close(); }
+  const result = await run(["quarantine", "--json"]);
+  assert.equal(result.code, 0, result.stderr);
+  const rows = JSON.parse(result.stdout) as { item_id: string; reason: string }[];
+  assert.deepEqual(rows.map(r => r.item_id), Array.from({ length: 200 }, (_, i) => `id-${200 - i}`));
+  for (const row of rows) {
+    assert.equal(row.reason, "rejected");
+    assert.deepEqual(Object.keys(row).sort(), ["at", "epoch", "item_id", "kind", "reason", "relay", "seq"]);
+  }
+});
+
+test("CLI: backup while serving, restore refused while serving, restore after stop, MBX_RELAY_RESTORE_FROM once, receipts in the relay log", async (t) => {
+  const { dir, run, serve, info } = await relayCli(t);
   let relay = await serve();
   t.after(() => relay.stop());
   const first = await info();
