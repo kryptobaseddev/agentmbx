@@ -13,7 +13,7 @@ import { relayTarget, resolveRelayGrant } from "./relay-grant.ts";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.ts";
 import type { RelayMoveNotice } from "./relay-move.ts";
 import { relayTick } from "./relay-pace.ts";
-import { tolerateBusy } from "./daemon-guard.ts";
+import { tolerateBusy, inTurns } from "./daemon-guard.ts";
 import type { Check } from "./doctor.ts";
 import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud, type HudStatus } from "./hud.ts";
 import { STATUS_V2_SCHEMA } from "./status-schema.ts";
@@ -1455,8 +1455,12 @@ If the codes differ, do not approve: someone is in the middle.`);
       // A busy store skips the tick (src/daemon-guard.ts): "database is locked" in a background task used to escape as an unhandled rejection and kill the daemon.
       const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
       setInterval(beacon, 10_000).unref(); setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
+      // T1060: one sweep per event-loop turn; run back to back they held every arriving send for up to half a second.
+      const sweeps = inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
+        () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
+        () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]);
       // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
-      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); try { node.pruneDeadSessions(); } catch { /* db busy: next minute */ } try { node.sweepStaleRows(); } catch { /* db busy: next minute */ } try { node.expirePendingPeers(); } catch { /* db busy: next minute */ } try { surfaceStrandedToLead(node); } catch { /* db busy: next minute */ } try { closeIdlePersonas(node); } catch { /* db busy: next minute */ } try { escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })); } catch { /* db busy: next minute */ } try { sweepUnanswered(node); } catch { /* db busy: next minute */ } try { runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }); } catch { /* db busy: next minute */ } try { runLeadSuccession(node); } catch { /* db busy: next minute */ } try { runReceiptPush(node); } catch { /* db busy: next minute */ } }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
+      setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); void sweeps(); }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
       // a policy about to lapse: one desktop reminder, 48 h ahead, with the renew command (only where the owner key is)
       const remind = () => { try { if (!node.ownerPub) return; for (const p of dueReminders(node.store.db)) void notifyDesktop({ subtitle: "Policy expires soon",
         body: `${policySummary(p)} expires ${p.exp.slice(0, 16).replace("T", " ")}Z. Renew: agentmbx policy renew ${p.id.slice(-6)}` }); } catch { /* db busy */ } };

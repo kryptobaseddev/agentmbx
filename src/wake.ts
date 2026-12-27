@@ -628,6 +628,9 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
 
 /** T966: delivered rows marked notified per transaction by a wake pass. T1060: 50 hold the write lock a few ms (500 held it 60-130). */
 export const MARK_BATCH = 50;
+/** T1060: the pause between them. Another connection waiting for the write lock sleeps 1, 2, then 5 ms between tries, so a bare
+ *  event-loop turn let the next batch retake the lock before it looked again. */
+const MARK_PAUSE_MS = 5;
 
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[]> {
@@ -670,7 +673,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     // meanwhile. setDelivery only advances a state, so a message read or acked in between keeps it.
     const markAll = async () => {
       for (let i = 0; i < rows.length; i += MARK_BATCH) {
-        if (i) await new Promise<void>((r) => setImmediate(r));
+        if (i) await new Promise<void>((r) => setTimeout(r, MARK_PAUSE_MS));
         node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); });
       }
     };
