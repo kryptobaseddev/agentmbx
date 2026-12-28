@@ -1,6 +1,7 @@
 // T16034 (cleocode): carry an owner approval over CLEO Nexus. This host posts its signed request, waits, and checks the
 // phone's answer itself (owner-approval.ts). It uses the link this host already has; there is no other setup.
-// Nexus can delay or lose an approval, never make one: anything unexpected from it ends in "nothing changed".
+// Nexus cannot sign for a phone, and anything unexpected from it ends in "nothing changed". It is trusted for one thing: the
+// list of approvers. Whoever controls the owner's account (or Nexus) can add a phone of their own.
 import { z } from "./vendor/zod.js";
 import { applyApproval, createApproval, requestHash } from "./owner-approval.js";
 import { readNexusLink, signHostRequest } from "./nexus-presence.js";

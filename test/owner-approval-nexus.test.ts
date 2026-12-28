@@ -1,4 +1,4 @@
-// T16034 (cleocode): ask over a stand-in Nexus on loopback, answer with a software passkey. Nexus can delay an approval, never make one.
+// T16034 (cleocode): ask over a stand-in Nexus on loopback, answer with a software passkey. Nexus cannot sign for a phone.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";

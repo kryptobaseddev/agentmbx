@@ -1024,7 +1024,7 @@
   "cloud-endpoint:/v1/host/owner-approvals": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "POST an owner approval request and GET its answer (cleocode T16034). Host-signed; agreed with cleo-nexus, in development there. The answer is checked by owner-approval.ts, so Nexus cannot make an approval.",
+   "reason": "POST an owner approval request and GET its answer (cleocode T16034). Host-signed; agreed with cleo-nexus, in development there. The answer is checked by owner-approval.ts, so Nexus cannot sign for a phone; it is trusted only for the list of approvers.",
    "tests": [
     "owner-approval-nexus.test.ts"
    ]
