@@ -3332,6 +3332,14 @@
     "outward-reversible.test.ts"
    ]
   },
+  "module:src/owner-approval.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Not imported yet: the request, passkey check and single use of an owner approval answered on the phone (cleocode T16034, spec owner-approval-v1). The daemon will call it once Nexus serves requests and approvers. It is meant to replace the Keychain prompt in owner.ts after a proof on a real phone; remove it if that path is dropped.",
+   "tests": [
+    "owner-approval.test.ts"
+   ]
+  },
   "module:src/owner-inbox.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
