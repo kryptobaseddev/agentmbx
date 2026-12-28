@@ -187,6 +187,11 @@ CREATE TABLE IF NOT EXISTS relay_receipt_wire (seq INTEGER PRIMARY KEY, item_id 
 CREATE TABLE IF NOT EXISTS relay_quarantine (
   relay TEXT NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
   sender_pubkey TEXT NOT NULL, reason TEXT NOT NULL, wire BLOB NOT NULL, at TEXT NOT NULL, PRIMARY KEY (relay, epoch, seq));
+-- owner_approvals: requests this host made to the owner's phone; each is answered and used at most once.
+CREATE TABLE IF NOT EXISTS owner_approvals (
+  id TEXT PRIMARY KEY, request TEXT NOT NULL, hash TEXT NOT NULL,
+  status TEXT NOT NULL,          -- 'pending' | 'used' | 'denied'
+  approver TEXT, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS peers (
   host TEXT PRIMARY KEY, pubkey TEXT NOT NULL, owner_pubkey TEXT, addr TEXT NOT NULL,
   state TEXT NOT NULL,           -- 'pending' | 'approved'
