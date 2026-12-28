@@ -4,7 +4,7 @@ import { initializeReplay, replayQuery } from "./replay.js";
 import { kimiHostedCheck } from "./wake-check.js";
 // One mbx host: its key, its store, and the rules for sending, receiving, verifying and delivering.
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256 } from "./crypto.js";
@@ -128,6 +128,30 @@ export function sourceLabel(m) {
     const from = m.source_origin ? ` ${m.source === "routed" ? "via" : "from"} ${m.source_origin}` : "";
     return m.source === "routed" || isImportedSource(m.source) ? `${m.source}${from}` : "";
 }
+// A peer can start between existsSync and creation. Publish complete bytes without replacing its file.
+function publishFirst(path, text) {
+    const tmp = `${path}.${randomBytes(12).toString("hex")}.tmp`;
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+        try {
+            writeFileSync(fd, text);
+        }
+        finally {
+            closeSync(fd);
+        }
+        try {
+            linkSync(tmp, path);
+        }
+        catch (e) {
+            if (e.code !== "EEXIST")
+                throw e;
+            privatePath(path, 0o600);
+        }
+    }
+    finally {
+        unlinkSync(tmp);
+    }
+}
 export class MbxNode {
     home;
     store;
@@ -148,15 +172,15 @@ export class MbxNode {
                 ...(init.loop_detector ? { loop_detector: init.loop_detector } : {}) };
             if (!NAME_RE.test(c.host))
                 throw new Error(`invalid host name "${c.host}" (use a-z, 0-9, -)`);
-            writeFileSync(cfgPath, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+            publishFirst(cfgPath, JSON.stringify(c, null, 2) + "\n");
         }
         this.config = JSON.parse(readFileSync(cfgPath, "utf8"));
         finishRotation(home); // a rotation interrupted after its record was logged completes before any key is used
         if (!existsSync(keyPath))
-            writeFileSync(keyPath, JSON.stringify(generateKeyPair()) + "\n", { mode: 0o600, flag: "wx" });
+            publishFirst(keyPath, JSON.stringify(generateKeyPair()) + "\n");
         this.key = JSON.parse(readFileSync(keyPath, "utf8"));
         if (!existsSync(encPath))
-            writeFileSync(encPath, JSON.stringify(generateEncKeyPair()) + "\n", { mode: 0o600, flag: "wx" });
+            publishFirst(encPath, JSON.stringify(generateEncKeyPair()) + "\n");
         this.encKey = JSON.parse(readFileSync(encPath, "utf8"));
         this.#retired = retiredKeys(home);
         this.store = new Store(home, { host: this.host });
