@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
@@ -8,6 +9,35 @@ import { Store } from "../src/store.ts";
 import { privatePath } from "../src/private-files.ts";
 
 const mode = (path: string) => statSync(path).mode & 0o7777;
+for (const file of ["config.json", "host.key", "enc.key"]) {
+  test(`concurrent first start keeps the first complete ${file} (T1140)`, (t) => {
+    const home = mkdtempSync(join(tmpdir(), "mbx-first-"));
+    const exists = fs.existsSync, path = join(home, file);
+    let raced = false;
+    let winner: string | undefined;
+    t.after(() => {
+      t.mock.restoreAll(); syncBuiltinESMExports();
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    });
+    // Let a peer finish initialization between the missing-file check and publication.
+    t.mock.method(fs, "existsSync", (p: fs.PathLike) => {
+      const found = exists(p);
+      if (p === path && !found && !raced) {
+        raced = true;
+        const peer = new MbxNode(home, { host: "peer" });
+        peer.close();
+        winner = readFileSync(path, "utf8");
+      }
+      return found;
+    });
+    syncBuiltinESMExports();
+    const node = new MbxNode(home, { host: "local" });
+    node.close();
+    assert.ok(winner && readFileSync(path, "utf8") === winner);
+    if (process.platform !== "win32") assert.equal(mode(path), 0o600);
+  });
+}
+
 test("startup repairs mailbox directory, keys, and store permission drift without losing mail", { skip: process.platform === "win32" }, (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-permissions-"));
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
