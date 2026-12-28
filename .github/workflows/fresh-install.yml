@@ -56,3 +56,52 @@ jobs:
           t cleo session end --note "Next: session expiry"
           t cleo briefing
           echo "RESULT total seconds=$(( $(date +%s) - start ))"
+  upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: a 2026.12.19 project keeps its records after the upgrade
+        shell: bash
+        env:
+          OLD: '2026.12.19'
+          NEW: '2026.12.20-canary.3'
+        run: |
+          set +e +o pipefail
+          t() { local s=$(date +%s); echo "::group::$*"; "$@"; local c=$?; echo "::endgroup::"; echo "RESULT exit=$c seconds=$(( $(date +%s) - s )) :: $(echo "$*" | cut -c1-90)"; return 0; }
+          records() { for i in T001 T002 T003 T004; do cleo show $i --full --field /data/task/title; cleo show $i --field /data/task/status; cleo show $i --full --field /data/task/acceptance; done; cleo memory fetch D001 --field /data/results/0/data/decision; }
+          t npm install -g "@cleocode/cleo@$OLD"
+          mkdir -p "$HOME/demo" && cd "$HOME/demo"
+          git init -q -b main . && git config user.email demo@example.com && git config user.name Demo
+          printf '{"name":"demo","version":"1.0.0","type":"module","scripts":{"test":"node --test"}}' > package.json
+          git add . && git commit -qm first
+          t cleo init
+          t cleo session start --scope global --name "before"
+          t cleo saga create --title "Ship the auth hardening" --acceptance "a|b|c"
+          t cleo add "Auth hardening" --type epic --parent T001 --description "Rate limiting and session expiry" --acceptance "a|b|c|d|e"
+          t cleo add "Rate-limit the login endpoint" --parent T002 --acceptance "returns 429|resets|tested"
+          t cleo add "Expire sessions" --parent T002 --acceptance "expires|documented|tested"
+          t cleo focus T003
+          t cleo memory decision-store --decision "Limit by account, not by address" --rationale "Shared networks"
+          t cleo memory observe "The limit resets by time" --title "Rate limit"
+          t cleo session end --note "Next: T003"
+          records > "$RUNNER_TEMP/before" 2>/dev/null; echo "RESULT lines before $(wc -l < "$RUNNER_TEMP/before")"
+          t npm install -g "@cleocode/cleo@$NEW"
+          t cleo --version
+          t cleo upgrade
+          t cleo briefing
+          t cleo resume
+          t cleo session start --scope global --name "after"
+          records > "$RUNNER_TEMP/after" 2>/dev/null; echo "RESULT lines after $(wc -l < "$RUNNER_TEMP/after")"
+          if diff "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"; then echo "RESULT records identical"; else echo "RESULT records DIFFER"; fi
+          cat "$RUNNER_TEMP/after"
+          t cleo next
+          t cleo add "Added after the upgrade" --parent T002 --acceptance "x|y|z"
+          t cleo memory find "rate limit"
+          t cleo doctor
