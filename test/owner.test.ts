@@ -50,14 +50,15 @@ function fakeHelper(dir = tmp("mbx-fakeauth-")): { path: string; dir: string; ca
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { generateKeyPair, signData } from ${JSON.stringify(CRYPTO)};
 const dir = ${JSON.stringify(dir)}, keyFile = dir + "/key.json", [cmd, file] = process.argv.slice(2);
-appendFileSync(dir + "/calls.jsonl", JSON.stringify({ args: process.argv.slice(2), payload: cmd === "sign" ? readFileSync(file, "utf8") : undefined }) + "\\n");
+appendFileSync(dir + "/calls.jsonl", JSON.stringify({ args: process.argv.slice(2), payload: cmd?.startsWith("sign") ? readFileSync(file, "utf8") : undefined }) + "\\n");
 const key = existsSync(keyFile) ? JSON.parse(readFileSync(keyFile, "utf8")) : null;
 if (cmd === "pubkey") { if (!key) { console.error("agentmbx-auth: no owner key in the Keychain"); process.exit(3); } console.log(key.publicKey); }
 else if (cmd === "check") { if (process.env.FAKE_AUTH_MODE === "nogui") { console.error("agentmbx-auth: no GUI session here (SSH or a background session), so the Touch ID / password prompt can't be shown. Run this at the Mac"); process.exit(9); } console.log("ok"); }
 else if (cmd === "init") { if (key) process.exit(4); const k = generateKeyPair(); writeFileSync(keyFile, JSON.stringify(k)); console.log(k.publicKey); }
-else if (cmd === "sign") {
+else if (cmd === "sign" || (cmd === "sign-quiet" && !existsSync(dir + "/noquiet"))) {
   if (!key) process.exit(3);
   if (existsSync(dir + "/autonomy") && readFileSync(dir + "/autonomy", "utf8") === "on") console.error("agentmbx-auth: signed under owner autonomy (no prompt)");
+  else if (cmd === "sign-quiet") { console.error("agentmbx-auth: owner autonomy is off, so signing would open a prompt at this Mac; nothing was signed"); process.exit(9); }
   else if (process.env.FAKE_AUTH_MODE === "cancel") { console.error("agentmbx-auth: not approved (Canceled by user.)"); process.exit(6); }
   const priv = process.env.FAKE_AUTH_MODE === "wrongkey" ? generateKeyPair().privateKey : key.privateKey;
   console.log(signData(priv, readFileSync(file)));
@@ -66,7 +67,10 @@ else if (cmd === "session-start") { writeFileSync(dir + "/session", "1893456000"
 else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSync(dir + "/session", "none"); console.log("ended"); }
 else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
 else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
-else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
+else if (cmd === "autonomy-status") {
+  console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
+  if (existsSync(dir + "/flip")) writeFileSync(dir + "/autonomy", "off"); // it is switched off right after this answer
+}
 else if (cmd === "trusted") { // no file: a trusted build. "legacy" predates the command, "fail" is a Keychain error, anything else is printed as is
   const t = existsSync(dir + "/trusted") ? readFileSync(dir + "/trusted", "utf8") : "yes";
   if (t === "legacy") { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
@@ -315,7 +319,7 @@ test("T16035 (cleocode): add-device --phone signs only after a yes from the owne
     return reply({ account_id: "acct-1", id: request.id, request_hash: hash, status: decision === "approve" ? "approved" : "denied", proof: p.answer({ id: request.id, hash }, { decision }) });
   }) as typeof fetch };
   const add = () => addDevice(a, "beta", { phone: true, deps });
-  const signed = () => fake.calls().filter((c) => c.args[0] === "sign").length;
+  const signed = () => fake.calls().filter((c) => c.args[0] === "sign-quiet").length;
   const stored = () => (a.store.db.prepare("SELECT count(*) n FROM devices").get() as { n: number }).n;
 
   await assert.rejects(add(), /needs owner autonomy on/);
@@ -332,9 +336,20 @@ test("T16035 (cleocode): add-device --phone signs only after a yes from the owne
   a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(b.key.publicKey);
   assert.deepEqual([signed(), stored()], [0, 0]);
 
+  // The helper itself refuses: autonomy ends between the last check and the signature, or the helper is an older one.
+  onAsk = () => writeFileSync(join(fake.dir, "flip"), "");
+  await assert.rejects(add(), /would open a prompt at this Mac; nothing was signed/);
+  rmSync(join(fake.dir, "flip"));
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  onAsk = () => writeFileSync(join(fake.dir, "noquiet"), "");
+  await assert.rejects(add(), /cannot sign without a prompt/);
+  rmSync(join(fake.dir, "noquiet"));
+  assert.deepEqual([signed(), stored()], [2, 0]);
+
   onAsk = () => {};
   const { rec } = await add();
-  assert.deepEqual([rec.host, rec.host_pub, signed(), stored()], ["beta", b.key.publicKey, 1, 1]);
+  assert.deepEqual([rec.host, rec.host_pub, signed(), stored()], ["beta", b.key.publicKey, 3, 1]);
+  assert.equal(fake.calls().some((c) => c.args[0] === "sign"), false, "the command that may prompt is never used");
   assert.deepEqual(sent!.request.action, { name: "device.add", params: { device: "beta", device_key: toB64u(b.key.publicKey) } });
 });
 

@@ -26,7 +26,7 @@ export async function addDevice(node: MbxNode, host: string, o: { phone?: boolea
     // T790 v2: re-running this renews the certificate (next seq); a changed host key is recorded as a rotation.
     const previous = latestDevice(node.store.db, key, fingerprint(ownerPub)) ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub));
     const rec = makeDevice(host, key, ownerPub, new Date(), { previous });
-    const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
+    const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec), o.phone);
     const err = issueSigned(node.store.db, { rec, sig }, node.host);
     if (err) throw new Error(err);
     const [applied] = await pushPolicy(node, [{ rec, sig }]);

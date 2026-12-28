@@ -124,7 +124,7 @@ export async function keychainOwnerStatus(home: string, helper = authHelperPath(
   return { ok: true, detail: helper, ...(trusted !== null ? { trusted } : {}) };
 }
 
-async function keychainSign(home: string, pub: string, canonicalJson: string, summary: string): Promise<string> {
+async function keychainSign(home: string, pub: string, canonicalJson: string, summary: string, quiet: boolean): Promise<string> {
   const helper = authHelperPath();
   if (!helper) throw new Error("the owner key is in the macOS Keychain, but AgentMBX.app's agentmbx-auth helper was not found (reinstall the app: agentmbx daemon install)");
   await requireTrustedKey(helper, "nothing was signed");
@@ -132,8 +132,9 @@ async function keychainSign(home: string, pub: string, canonicalJson: string, su
   try {
     const file = join(dir, "payload.json");
     writeFileSync(file, canonicalJson, { mode: 0o600 });
-    process.stderr.write(`${summary}\nIf a Touch ID / password prompt appears, approve it to sign this (the prompt describes the same request).\n`);
-    const r = await runAuthHelper(helper, ["sign", file]);
+    if (!quiet) process.stderr.write(`${summary}\nIf a Touch ID / password prompt appears, approve it to sign this (the prompt describes the same request).\n`);
+    const r = await runAuthHelper(helper, [quiet ? "sign-quiet" : "sign", file]);
+    if (quiet && r.code === 2) throw new Error("owner signature not made: this agentmbx-auth cannot sign without a prompt. Run: agentmbx setup");
     if (r.code !== 0) throw helperError("owner signature not made", r);
     // T760: the helper reports a signature made under, or a session started by, the owner session; pass it on.
     for (const line of r.stderr.split("\n")) if (/^agentmbx-auth: (signed under|owner session started)/.test(line)) process.stderr.write(`${line}\n`);
@@ -262,13 +263,15 @@ export function sessionClearanceSummary(r: SessionClearance): string {
  * The one way to get an owner signature: sign `canonicalJson` (the exact bytes receivers verify) after the human
  * approves. The file backend asks for the passphrase on /dev/tty; the macOS keychain backend shows a Touch ID / password
  * prompt whose text the helper derives from `canonicalJson` itself. `summary` is shown on the terminal so the human
- * knows what they are signing.
+ * knows what they are signing. `quiet`: the owner already answered elsewhere, so sign only if that opens no prompt here;
+ * the helper itself refuses otherwise.
  */
-export async function ownerSignCanonical(home: string, canonicalJson: string, summary: string): Promise<{ sig: string; pub: string; fp: string }> {
+export async function ownerSignCanonical(home: string, canonicalJson: string, summary: string, quiet = false): Promise<{ sig: string; pub: string; fp: string }> {
   const info = ownerInfo(home);
   if (!info) throw new Error("no owner key on this machine: run 'agentmbx owner init'");
   const pub = info.public_key;
-  if (info.backend === "keychain") return { sig: await keychainSign(home, pub, canonicalJson, summary), pub, fp: fingerprint(pub) };
+  if (info.backend === "keychain") return { sig: await keychainSign(home, pub, canonicalJson, summary, quiet), pub, fp: fingerprint(pub) };
+  if (quiet) throw new Error("this owner key needs its passphrase at this computer; nothing was signed");
   const kp = unlockOwnerKey(home, readPassphraseFromTTY(`${summary}\nOwner passphrase: `));
   return { sig: signData(kp.privateKey, canonicalJson), pub, fp: fingerprint(pub) };
 }
