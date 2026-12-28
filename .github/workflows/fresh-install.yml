@@ -1,0 +1,43 @@
+name: fresh install of Cleo
+on:
+  push:
+    branches: ['proof/T16050-fresh-install']
+permissions: {}
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: install, init, one task to done
+        shell: bash
+        env:
+          VERSION: '2026.12.19'
+        run: |
+          set -u
+          t() { local s=$(date +%s); echo "::group::$*"; "$@"; local c=$?; echo "::endgroup::"; echo "RESULT exit=$c seconds=$(( $(date +%s) - s )) :: $*"; return 0; }
+          node --version; npm --version
+          t npm install -g "@cleocode/cleo@$VERSION"
+          t cleo --version
+          mkdir -p "$HOME/demo" && cd "$HOME/demo"
+          git init -q -b main . && git config user.email demo@example.com && git config user.name Demo
+          echo '# demo' > README.md && git add . && git commit -qm 'first'
+          t cleo init
+          t cleo briefing
+          t cleo session start
+          t cleo add "Write a greeting" --type task --acceptance "hello.txt says hello"
+          id=$(cleo find "greeting" --output id | tail -1); echo "ID $id"
+          t cleo focus "$id"
+          echo hello > hello.txt && git add . && git commit -qm "$id: greeting"
+          t cleo done "$id" --plan
+          sha=$(git rev-parse HEAD)
+          t cleo verify "$id" --gate implemented --evidence "commit:$sha;files:hello.txt;satisfies:$id#AC1"
+          t cleo complete "$id"
+          t cleo show "$id"
+          t cleo doctor
