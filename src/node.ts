@@ -57,6 +57,8 @@ export const WAKE_KINDS = new Set(["request", "task", "decision", "alert"]);
 export const WAKE_LIMITS = { perAgentSeconds: 30 };
 
 export interface Config { host: string; port: number; bind: string;
+  /** T1154: false stops writing Orca pane titles and clears the ones written (pane-title.ts). */
+  pane_title?: boolean;
   /** Observational only; defaults to >50 automated messages in 10 minutes. */
   loop_detector?: { message_threshold?: number; window_minutes?: number };
   /** Nexus host grant for one relay project (relay-grant.ts, T796): the grant file the daemon re-reads, and the relay base URL it may be sent to. */
