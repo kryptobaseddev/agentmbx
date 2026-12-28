@@ -12,34 +12,46 @@ const FACT_BYTES = 64;
 const round = (value, digits = 3) => Number(value.toFixed(digits));
 const percentile = (sorted, p) => sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1)];
 const digest = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const removeCopy = () => {
+  for (const suffix of ["", "-shm", "-wal"]) rmSync(`${COPY}${suffix}`, { force: true });
+};
 
 async function tokenCounts(rows) {
   const texts = rows.map((row) => JSON.stringify(row));
   const size = Math.ceil(texts.length / 2);
   const chunks = [texts.slice(0, size), texts.slice(size)].filter((chunk) => chunk.length > 0);
-  const counts = await Promise.all(chunks.map((chunk) => new Promise((resolve, reject) => {
-    const worker = new Worker(new URL(import.meta.url), { workerData: { texts: chunk } });
-    worker.once("message", resolve);
-    worker.once("error", reject);
-  })));
+  const counts = [];
+  for (const chunk of chunks) {
+    counts.push(await new Promise((resolve, reject) => {
+      const worker = new Worker(new URL(import.meta.url), { workerData: { texts: chunk } });
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    }));
+  }
   return counts.flat();
 }
 
 async function analyze() {
   if (!existsSync(SOURCE)) throw new Error(`mailbox not found: ${SOURCE}`);
   mkdirSync(dirname(OUT), { recursive: true });
-  rmSync(COPY, { force: true });
+  removeCopy();
   const source = new DatabaseSync(SOURCE, { readOnly: true });
   await backup(source, COPY);
   source.close();
   const db = new DatabaseSync(COPY, { readOnly: true });
-  const rows = db.prepare(`SELECT id,ts,from_addr,thread,reply_to,kind,subject,body,origin,trust,authority,received_at
+  const rows = db.prepare(`SELECT id,ts,from_addr,thread,reply_to,kind,subject,body,origin,trust,authority,received_at,
+    EXISTS(SELECT 1 FROM deliveries d WHERE d.msg_id=messages.id AND d.state<>'acked') has_open_delivery
     FROM messages ORDER BY thread,ts,id`).all();
-  const fullTokens = await tokenCounts(rows);
-  const latestTokens = await tokenCounts(rows.map((row) => ({ ...row, facts: ["x".repeat(FACT_BYTES)] })));
-  const digestTokens = await tokenCounts(rows.map((row) => {
+  const comparableRows = rows.map(({ has_open_delivery, ...row }) => row);
+  const fullTokens = await tokenCounts(comparableRows);
+  const latestTokens = await tokenCounts(comparableRows.map((row) => ({ ...row, facts: ["x".repeat(FACT_BYTES)] })));
+  const digestTokens = await tokenCounts(comparableRows.map((row) => {
     const { body, authority, origin, trust, received_at, reply_to, ...rest } = row;
     return { ...rest, facts: ["x".repeat(FACT_BYTES)], content_omitted: true, reason: "THREAD_DIGEST_V1" };
+  }));
+  const outlineTokens = await tokenCounts(comparableRows.map((row) => {
+    const { body, authority, origin, trust, received_at, reply_to, ...rest } = row;
+    return { ...rest, content_omitted: true, reason: "THREAD_OUTLINE_V1" };
   }));
   const threads = new Map();
   for (let i = 0; i < rows.length; i++) {
@@ -67,6 +79,22 @@ async function analyze() {
       reductionPct: round((fullTokens.reduce((a, b) => a + b, 0) - total) / fullTokens.reduce((a, b) => a + b, 0) * 100) };
   });
   const totalTokens = fullTokens.reduce((a, b) => a + b, 0);
+  const outlineScenario = (latestFullRowsPerThread, preserveOpen) => {
+    let total = 0;
+    for (const thread of threads.values()) {
+      const latest = new Set(thread.rows.slice(thread.rows.length - latestFullRowsPerThread));
+      for (const index of thread.rows) {
+        const full = latest.has(index) || (preserveOpen && rows[index].has_open_delivery === 1);
+        total += full ? fullTokens[index] : outlineTokens[index];
+      }
+    }
+    return { latestFullRowsPerThread, estimatedTokens: total,
+      reductionPct: round((totalTokens - total) / totalTokens * 100) };
+  };
+  const outlineScenarios = [0, 1, 10].map((count) => outlineScenario(count, false));
+  const outlineOpenScenarios = [0, 1, 10].map((count) => outlineScenario(count, true));
+  const openMessages = rows.filter((row) => row.has_open_delivery === 1).length;
+  const openTokens = fullTokens.reduce((sum, tokens, index) => sum + (rows[index].has_open_delivery === 1 ? tokens : 0), 0);
   const olderTokens = [...threads.values()].reduce((sum, thread) => sum + thread.older, 0);
   const sizes = rows.map((row) => Buffer.byteLength(row.body)).sort((a, b) => a - b);
   const report = {
@@ -82,11 +110,21 @@ async function analyze() {
       eligibleThreadRule: "A thread is digest-eligible only when every sender in that thread has adopted declarations. Any older message without a declaration forces full replay for the whole thread."
     },
     scenarios,
+    outlineUpperBound: {
+      scenarios: outlineScenarios,
+      note: "Illustrative upper bound only, not semantic-coverage proof. Omitted bodies remain retrievable by stable ID; an agent must read every required body in full before recall can be claimed."
+    },
+    outlineWithOpenFull: {
+      openMessages,
+      openTokens,
+      scenarios: outlineOpenScenarios,
+      note: "Conservative model: every message with any unacknowledged delivery stays full, including archived deliveries. This preserves pending work but does not prove recall for historical outlines."
+    },
     authors: "Each sender or its harness writes signed metadata.facts. A sender that declares facts incompletely leaves its whole thread on full replay.",
     privacy: "Aggregate counts only: no message IDs, subjects, bodies, envelope text, sender addresses, or thread IDs are included in this report."
   };
   db.close();
-  rmSync(COPY, { force: true });
+  removeCopy();
   return report;
 }
 

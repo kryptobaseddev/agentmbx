@@ -1,18 +1,18 @@
 {
   "schema": "agentmbx.real-mailbox-estimate/v1",
   "source": {
-    "sha256": "500f916993f7d6cb01002335717f80782df12d0cc2112f675d1892541f339ce7",
-    "messages": 32781,
-    "threads": 16327
+    "sha256": "b1c1be9e3078d8c433bb33c54f8a5af68a30d462eec529ffb5b9dc8c1a539992",
+    "messages": 32930,
+    "threads": 16377
   },
   "messageBodyBytes": {
-    "median": 661,
-    "p90": 1669
+    "median": 660,
+    "p90": 1667
   },
-  "fullReplayTokens": 12453234,
+  "fullReplayTokens": 12495746,
   "olderThanNewest10PerThread": {
-    "tokenSharePct": 5.348,
-    "tokens": 666022
+    "tokenSharePct": 5.346,
+    "tokens": 668053
   },
   "model": {
     "latestFullRowsPerThread": 10,
@@ -23,23 +23,65 @@
   "scenarios": [
     {
       "senderAdoptionPct": 10,
-      "eligibleThreads": 1680,
-      "estimatedTokens": 12430454,
-      "reductionPct": 0.183
+      "eligibleThreads": 1711,
+      "estimatedTokens": 12473890,
+      "reductionPct": 0.175
     },
     {
       "senderAdoptionPct": 50,
-      "eligibleThreads": 13372,
-      "estimatedTokens": 12386327,
-      "reductionPct": 0.537
+      "eligibleThreads": 13377,
+      "estimatedTokens": 12429004,
+      "reductionPct": 0.534
     },
     {
       "senderAdoptionPct": 100,
-      "eligibleThreads": 16327,
-      "estimatedTokens": 12316561,
-      "reductionPct": 1.097
+      "eligibleThreads": 16377,
+      "estimatedTokens": 12358948,
+      "reductionPct": 1.095
     }
   ],
+  "outlineUpperBound": {
+    "scenarios": [
+      {
+        "latestFullRowsPerThread": 0,
+        "estimatedTokens": 3828036,
+        "reductionPct": 69.365
+      },
+      {
+        "latestFullRowsPerThread": 1,
+        "estimatedTokens": 7976323,
+        "reductionPct": 36.168
+      },
+      {
+        "latestFullRowsPerThread": 10,
+        "estimatedTokens": 11537989,
+        "reductionPct": 7.665
+      }
+    ],
+    "note": "Illustrative upper bound only, not semantic-coverage proof. Omitted bodies remain retrievable by stable ID; an agent must read every required body in full before recall can be claimed."
+  },
+  "outlineWithOpenFull": {
+    "openMessages": 2432,
+    "openTokens": 959699,
+    "scenarios": [
+      {
+        "latestFullRowsPerThread": 0,
+        "estimatedTokens": 4507441,
+        "reductionPct": 63.928
+      },
+      {
+        "latestFullRowsPerThread": 1,
+        "estimatedTokens": 8208788,
+        "reductionPct": 34.307
+      },
+      {
+        "latestFullRowsPerThread": 10,
+        "estimatedTokens": 11600333,
+        "reductionPct": 7.166
+      }
+    ],
+    "note": "Conservative model: every message with any unacknowledged delivery stays full, including archived deliveries. This preserves pending work but does not prove recall for historical outlines."
+  },
   "authors": "Each sender or its harness writes signed metadata.facts. A sender that declares facts incompletely leaves its whole thread on full replay.",
   "privacy": "Aggregate counts only: no message IDs, subjects, bodies, envelope text, sender addresses, or thread IDs are included in this report."
 }
