@@ -303,6 +303,7 @@ test("T16035 (cleocode): add-device --phone signs only after a yes from the owne
   const base = realpathSync(tmp()), { a, b, fake } = await keychainHosts(), p = phone(), api = "https://nexus.example.test";
   t.after(() => { a.close(); b.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
   t.after(setEnv({ MBX_AUTH_HELPER: fake.path }));
+  a.syncOwner(); // the fixture made the key after the host opened
   writeNexusLink(a.home, "0f0e0d0c-1111-4222-8333-000000000001", api);
   let decision: "approve" | "deny" = "approve", asked = 0, onAsk = () => {};
   let sent: { request: ApprovalRequest } | undefined;

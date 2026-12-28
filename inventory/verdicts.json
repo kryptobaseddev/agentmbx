@@ -3351,7 +3351,7 @@
   "module:src/owner-approval-nexus.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Not imported yet: carries an owner approval over the existing Nexus host link (post, poll, read approvers now) and hands the answer to owner-approval.ts to check. Kept apart from nexus-presence.ts, whose link and host signature it reuses.",
+   "reason": "Imported by owner-device.ts: carries an owner approval over the existing Nexus host link (post, poll, read approvers now) and hands the answer to owner-approval.ts to check. Kept apart from nexus-presence.ts, whose link and host signature it reuses.",
    "tests": [
     "owner-approval-nexus.test.ts"
    ]
@@ -3359,10 +3359,18 @@
   "module:src/owner-approval.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by owner-approval-nexus.ts: the request, passkey check and single use of an owner approval answered on the phone (cleocode T16034, spec owner-approval-v1). Nothing calls that path yet. It is meant to replace the Keychain prompt in owner.ts after a proof on a real phone; remove it if that path is dropped.",
+   "reason": "Imported by owner-approval-nexus.ts: the request, passkey check and single use of an owner approval answered on the phone (cleocode T16034, spec owner-approval-v1). Its one caller is `owner add-device --phone`. It is meant to replace the Keychain prompt in owner.ts after a proof on a real phone; remove it if that path is dropped.",
    "tests": [
     "owner-approval-nexus.test.ts",
     "owner-approval.test.ts"
+   ]
+  },
+  "module:src/owner-device.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts: certifies a paired machine as the owner's for `owner add-device`, approved at this computer or, with --phone, on the owner's phone (cleocode T16035).",
+   "tests": [
+    "owner.test.ts"
    ]
   },
   "module:src/owner-inbox.ts": {
