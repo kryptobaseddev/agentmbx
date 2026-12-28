@@ -1,17 +1,17 @@
 {
   "schema": "agentmbx.real-mailbox-estimate/v1",
   "source": {
-    "sha256": "b1c1be9e3078d8c433bb33c54f8a5af68a30d462eec529ffb5b9dc8c1a539992",
-    "messages": 32930,
-    "threads": 16377
+    "sha256": "ee94e8e501494116edadf180992c214a311c4a02cd31221b4595b7484b189bb9",
+    "messages": 32957,
+    "threads": 16391
   },
   "messageBodyBytes": {
     "median": 660,
-    "p90": 1667
+    "p90": 1666
   },
-  "fullReplayTokens": 12495746,
+  "fullReplayTokens": 12503101,
   "olderThanNewest10PerThread": {
-    "tokenSharePct": 5.346,
+    "tokenSharePct": 5.343,
     "tokens": 668053
   },
   "model": {
@@ -23,61 +23,61 @@
   "scenarios": [
     {
       "senderAdoptionPct": 10,
-      "eligibleThreads": 1711,
-      "estimatedTokens": 12473890,
-      "reductionPct": 0.175
+      "eligibleThreads": 1723,
+      "estimatedTokens": 12481432,
+      "reductionPct": 0.173
     },
     {
       "senderAdoptionPct": 50,
-      "eligibleThreads": 13377,
-      "estimatedTokens": 12429004,
-      "reductionPct": 0.534
+      "eligibleThreads": 13386,
+      "estimatedTokens": 12436480,
+      "reductionPct": 0.533
     },
     {
       "senderAdoptionPct": 100,
-      "eligibleThreads": 16377,
-      "estimatedTokens": 12358948,
-      "reductionPct": 1.095
+      "eligibleThreads": 16391,
+      "estimatedTokens": 12366600,
+      "reductionPct": 1.092
     }
   ],
   "outlineUpperBound": {
     "scenarios": [
       {
         "latestFullRowsPerThread": 0,
-        "estimatedTokens": 3828036,
-        "reductionPct": 69.365
+        "estimatedTokens": 1199444,
+        "reductionPct": 90.407
       },
       {
         "latestFullRowsPerThread": 1,
-        "estimatedTokens": 7976323,
-        "reductionPct": 36.168
+        "estimatedTokens": 6659685,
+        "reductionPct": 46.736
       },
       {
         "latestFullRowsPerThread": 10,
-        "estimatedTokens": 11537989,
-        "reductionPct": 7.665
+        "estimatedTokens": 11266838,
+        "reductionPct": 9.888
       }
     ],
     "note": "Illustrative upper bound only, not semantic-coverage proof. Omitted bodies remain retrievable by stable ID; an agent must read every required body in full before recall can be claimed."
   },
   "outlineWithOpenFull": {
-    "openMessages": 2432,
-    "openTokens": 959699,
+    "openMessages": 2436,
+    "openTokens": 960573,
     "scenarios": [
       {
         "latestFullRowsPerThread": 0,
-        "estimatedTokens": 4507441,
-        "reductionPct": 63.928
+        "estimatedTokens": 2071219,
+        "reductionPct": 83.434
       },
       {
         "latestFullRowsPerThread": 1,
-        "estimatedTokens": 8208788,
-        "reductionPct": 34.307
+        "estimatedTokens": 6958334,
+        "reductionPct": 44.347
       },
       {
         "latestFullRowsPerThread": 10,
-        "estimatedTokens": 11600333,
-        "reductionPct": 7.166
+        "estimatedTokens": 11347019,
+        "reductionPct": 9.246
       }
     ],
     "note": "Conservative model: every message with any unacknowledged delivery stays full, including archived deliveries. This preserves pending work but does not prove recall for historical outlines."

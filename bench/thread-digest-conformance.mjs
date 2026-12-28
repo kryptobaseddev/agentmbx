@@ -63,13 +63,15 @@ export function fullCatchupCommitAllowed(view) {
   return view === FULL;
 }
 
-function pages(rows) {
+/** Split replay rows into deterministic 50-item pages. */
+export function pages(rows) {
   const out = [];
   for (let i = 0; i < rows.length; i += 50) out.push({ messages: rows.slice(i, i + 50), next_cursor: "cursor", has_more: i + 50 < rows.length });
   return out;
 }
 
-async function tokens(pages, encoding) {
+/** Count cl100k tokens in replay pages, using at most two tokenizer workers. */
+export async function tokens(pages, encoding) {
   const texts = pages.map((page) => JSON.stringify(page));
   if (texts.length < 4) return texts.reduce((sum, text) => sum + encoding.encode(text).length, 0);
   const size = Math.ceil(texts.length / 2);
