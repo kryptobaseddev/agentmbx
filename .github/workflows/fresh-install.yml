@@ -4,7 +4,7 @@ on:
     branches: ['proof/T16050-fresh-install']
 permissions: {}
 jobs:
-  install:
+  readme:
     strategy:
       fail-fast: false
       matrix:
@@ -15,36 +15,39 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: install, init, one task to done
+      - name: README commands, one task to done without a pull request
         shell: bash
         env:
           VERSION: '2026.12.19'
         run: |
           set +e +o pipefail
-          t() { local s=$(date +%s); echo "::group::$*"; "$@"; local c=$?; echo "::endgroup::"; echo "RESULT exit=$c seconds=$(( $(date +%s) - s )) :: $*"; return 0; }
-          node --version; npm --version
+          t() { local s=$(date +%s); echo "::group::$*"; "$@"; local c=$?; echo "::endgroup::"; echo "RESULT exit=$c seconds=$(( $(date +%s) - s )) :: $(echo "$*" | cut -c1-90)"; return 0; }
+          start=$(date +%s)
           t npm install -g "@cleocode/cleo@$VERSION"
-          t cleo --version
           mkdir -p "$HOME/demo" && cd "$HOME/demo"
           git init -q -b main . && git config user.email demo@example.com && git config user.name Demo
-          echo '# demo' > README.md; printf '{"name":"demo","version":"1.0.0","type":"module","scripts":{"test":"node --test","lint":"node --check hello.js"}}' > package.json; git add . && git commit -qm 'first'
+          printf '{"name":"demo","version":"1.0.0","type":"module","scripts":{"test":"node --test","lint":"node --check limit.js"}}' > package.json
+          git add . && git commit -qm first
           t cleo init
+          git add -A && git commit -qm "cleo init"
+          t cleo session start --scope global --name "first session"
+          t cleo saga create --title "Ship the auth hardening" --acceptance "login is rate limited|sessions expire|both are documented"
+          t cleo add "Auth hardening" --type epic --parent T001 --description "Rate limiting and session expiry are live and tested" --acceptance "rate limit shipped|session expiry shipped|tests cover both|docs updated|no new lint errors"
+          t cleo add "Rate-limit the login endpoint" --parent T002 --acceptance "returns 429 after 5 failed attempts|the limit resets after 15 minutes|a test covers the limit"
+          t cleo next
+          t cleo focus T003
+          t git switch -c task/T003
+          printf 'export const status = (fails, minutes) => (fails >= 5 && minutes < 15 ? 429 : 200);\n' > limit.js
+          printf 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { status } from "./limit.js";\ntest("limits and resets", () => { assert.equal(status(5, 0), 429); assert.equal(status(5, 15), 200); });\n' > limit.test.js
+          git add . && git commit -qm "T003: rate limit"
+          sha=$(git rev-parse HEAD); ac="satisfies:T003#AC1;satisfies:T003#AC2;satisfies:T003#AC3"
+          t cleo done T003 --plan --satisfies AC1,AC2,AC3
+          t cleo verify T003 --gate implemented --evidence "commit:$sha;files:limit.js,limit.test.js;$ac"
+          t cleo verify T003 --gate testsPassed --evidence "tool:test;$ac"
+          t cleo verify T003 --gate qaPassed --evidence "tool:lint;$ac"
+          t cleo complete T003
+          t cleo show T003 --field /data/task/status
+          t cleo memory observe "The limit resets by time, not by a job" --title "Rate limit"
+          t cleo session end --note "Next: session expiry"
           t cleo briefing
-          t cleo session start
-          t cleo add "Write a greeting" --type task --acceptance "greet returns hello"
-          saga=$(cleo saga create --title "Demo project" --description "A first project" --acceptance "AC one|AC two|AC three|AC four|AC five" --field /data/created/0); echo "ID saga $saga"
-          epic=$(cleo add "First epic" --type epic --parent "$saga" --description "First piece of work" --acceptance "AC one|AC two|AC three|AC four|AC five" --field /data/created/0); echo "ID epic $epic"
-          id=$(cleo add "Write a greeting" --type task --parent "$epic" --acceptance "greet returns hello" --field /data/created/0); echo "ID task $id"
-          t cleo focus "$id"
-          t git switch -c "task/$id"
-          printf 'export const greet = () => "hello";\n' > hello.js
-          printf 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { greet } from "./hello.js";\ntest("says hello", () => assert.equal(greet(), "hello"));\n' > hello.test.js
-          git add . && git commit -qm "$id: greeting"
-          sha=$(git rev-parse HEAD)
-          t cleo done "$id" --plan --satisfies AC1
-          t cleo verify "$id" --gate implemented --evidence "commit:$sha;files:hello.js,hello.test.js;satisfies:$id#AC1"
-          t cleo verify "$id" --gate testsPassed --evidence "tool:test;satisfies:$id#AC1"
-          t cleo verify "$id" --gate qaPassed --evidence "tool:lint;tool:typecheck;satisfies:$id#AC1"
-          t cleo complete "$id"
-          t cleo show "$id"
-          t cleo doctor
+          echo "RESULT total seconds=$(( $(date +%s) - start ))"
