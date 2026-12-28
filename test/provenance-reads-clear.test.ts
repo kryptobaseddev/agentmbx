@@ -306,6 +306,7 @@ test("owner CLI fixture signer records clear/attest, revokes, and rechecks expos
 import { readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { signData } from ${JSON.stringify(new URL("../src/crypto.ts", import.meta.url).href)};
+if (process.argv[2] === "trusted") { console.log("yes"); process.exit(0); }
 if (process.argv[2] !== "sign") process.exit(2);
 const text = readFileSync(process.argv[3], "utf8"), key = JSON.parse(readFileSync(${JSON.stringify(join(f.home, "fixture-key.json"))}, "utf8"));
 writeFileSync(${JSON.stringify(payload)}, text, { mode: 0o600 });

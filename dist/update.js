@@ -13,6 +13,7 @@ import { RELEASE_KEY_PLACEHOLDER, RELEASE_PUBLIC_KEY } from "./release-key.js";
 import { installKind, version } from "./version.js";
 export const DEFAULT_UPDATE_BASE = "https://github.com/kryptobaseddev/agentmbx/releases/latest/download";
 export const SERVICE_LABEL = "com.agentmbx.daemon";
+export const serviceLabel = (env = process.env) => env.MBX_SERVICE_LABEL || SERVICE_LABEL;
 export const updateBase = () => (process.env.MBX_UPDATE_URL || DEFAULT_UPDATE_BASE).replace(/\/+$/, "");
 export class UpdateError extends Error {
     name = "UpdateError";
@@ -146,12 +147,13 @@ export function replaceExecutable(tmp, target) {
 /** Restart the installed daemon service so it runs the new binary. Only touches a service whose definition runs
  *  `target` (a daemon installed from another copy or from npm is left alone). Returns what was done, or null. */
 export function restartDaemon(target) {
-    const def = process.platform === "darwin" ? join(homedir(), "Library/LaunchAgents", `${SERVICE_LABEL}.plist`) : join(homedir(), ".config/systemd/user/agentmbx.service");
+    const label = serviceLabel();
+    const def = process.platform === "darwin" ? join(homedir(), "Library/LaunchAgents", `${label}.plist`) : join(homedir(), ".config/systemd/user/agentmbx.service");
     try {
         if (!existsSync(def) || !readFileSync(def, "utf8").includes(target))
             return null;
         if (process.platform === "darwin") {
-            execFileSync("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${SERVICE_LABEL}`], { stdio: "ignore" });
+            execFileSync("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${label}`], { stdio: "ignore" });
             return "restarted the launchd daemon";
         }
         execFileSync("systemctl", ["--user", "restart", "agentmbx"], { stdio: "ignore" });

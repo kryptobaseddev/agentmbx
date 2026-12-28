@@ -1,3 +1,4 @@
+import { recordedCodexHome } from "./codex-home.ts";
 import { type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 /**
  * A conversation of a shared provider process (Codex or OpenCode transport, hosted Kimi) that made no mbx call and fired
@@ -28,9 +29,16 @@ export interface Availability {
     coUse?: true;
 }
 interface HarnessHomes {
+    codexStore?: Parameters<typeof recordedCodexHome>[0];
     codexHome?: string;
     grokSessionsFile?: string;
 }
+interface GrokHolder {
+    start: () => string | null;
+    providerPid: number;
+    session: () => string | null;
+}
+export declare function trackGrokHolder(pid: number, holder: GrokHolder): () => void;
 /** The provider a holder recorded at claim (`mcp-provider:<mcpPid>`). Start is the lease-layer birth time, not a proc-table field. */
 export interface RecordedProvider {
     pid: number;
@@ -87,7 +95,7 @@ export declare function identityAvailability(o: {
         holderProviderPid?: number | null;
         holderProviderAlive?: boolean | null;
     };
-    /** Isolated Codex home or Grok session file. Omitted, the real harness locations are read. */
+    /** Resolve Codex from the holder's recorded profile. Grok requires the live holder's tracker outside tests. */
     homes?: HarnessHomes;
 }): Availability;
 export {};

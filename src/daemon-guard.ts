@@ -35,3 +35,19 @@ export function tolerateBusy<A extends unknown[]>(label: string, fn: (...args: A
     } catch (e) { onError(e); }
   };
 }
+
+/** T1060: run a timer's steps one per event-loop turn, in order, so requests that arrive meanwhile are answered between them
+ *  instead of after them all. A step that throws ends only itself (its next pass retries); a pass still running is not overlapped. */
+export function inTurns(steps: (() => void)[]): () => Promise<void> {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try {
+      for (const step of steps) {
+        try { step(); } catch { /* db busy: the next pass */ }
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    } finally { running = false; }
+  };
+}

@@ -92,6 +92,14 @@
     "update.test.ts"
    ]
   },
+  "cli:daemon uninstall": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts daemon dispatch calls uninstallService to undo installation of the user service.",
+   "tests": [
+    "update.test.ts"
+   ]
+  },
   "cli:diagnostics": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -114,7 +122,8 @@
    "reason": "cli.ts:482-524: checklist via doctor(), --processes (processChecks), --json (agentmbx.doctor/v1, exit 0/2/1), --fix (retirePhantoms).",
    "tests": [
     "doctor-json.test.ts",
-    "doctor-processes.test.ts"
+    "doctor-processes.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "cli:doctor wake": {
@@ -131,6 +140,14 @@
    "reason": "The CLI exposes the last cached owner cloud view. The test checks an empty cache, then verifies the source, observation time, host and agent rows against core.fleet.",
    "tests": [
     "fleet.test.ts"
+   ]
+  },
+  "cli:help": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "run prints HELP for help, -h, --help or no arguments before opening a mailbox. commandHelp selects the matching command lines.",
+   "tests": [
+    "cli-ergonomics.test.ts"
    ]
   },
   "cli:hook permission": {
@@ -171,6 +188,15 @@
    "reason": "hook() session-start binds the running session, self-heals the skill (cli.ts:2141) and emits SessionStart guidance.",
    "tests": [
     "codex-hooks.test.ts"
+   ]
+  },
+  "cli:hook stop": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "hook handles the end of a turn, checking delegation and outstanding deliveries before requesting continuation.",
+   "tests": [
+    "hook-stop-read.test.ts",
+    "stop-hook.test.ts"
    ]
   },
   "cli:host rotate": {
@@ -425,7 +451,16 @@
    "tests": [
     "mcp.test.ts",
     "catchup.test.ts",
-    "cli-ergonomics.test.ts"
+    "cli-ergonomics.test.ts",
+    "bench-integration.test.ts"
+   ]
+  },
+  "cli:nexus enrol-proof": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "src/cli.ts nexus enrol-proof signs only the fixed nexus-host-enrol/v1 text for cleo login. test/nexus-presence.test.ts verifies the signature, refuses malformed input before signing, and runs the CLI once.",
+   "tests": [
+    "nexus-presence.test.ts"
    ]
   },
   "cli:nexus link": {
@@ -709,11 +744,19 @@
   "cli:receipts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1041-1059 messageReceipts by lease or receipt token, --wait with exit 7.",
+   "reason": "T881. Authenticated receipt lookup by lease or token. Waits use summary counts based on receiptTruth and exit 7 if any recipient has only inspected or returned mail.",
    "tests": [
     "delivery-receipts.test.ts",
     "pair-cli.test.ts",
     "cross-device-wake.test.ts"
+   ]
+  },
+  "cli:receipts recent": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The bound sender can check its newest sends with all recipients. Uses the read-only CLI identity check and the same bounded ownDelivery summary as mbx_delivery. A receipt token cannot list other messages. T881 uses inspected and returned for partial evidence.",
+   "tests": [
+    "cli-lease.test.ts"
    ]
   },
   "cli:receipts subscribe": {
@@ -743,9 +786,9 @@
   "cli:relay": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "relayServerCommand (cli.ts:331-417) serve: lock, relay key, optional restore at start, startRelayServer.",
+   "reason": "Bare relay is the existing default for relay serve in relayServerCommand. Preserve the operator entry point.",
    "tests": [
-    "relay-crash-drills.test.ts"
+    "relay-recovery.test.ts"
    ]
   },
   "cli:relay backup": {
@@ -759,9 +802,17 @@
   "cli:relay grant": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1268-1292 stores relay_grant {file, relay} in config.json and reports resolveRelayGrant status (T796).",
+   "reason": "The relay grant family groups set, unset and status. The handler stores a scoped file reference or reports grant resolution without printing the grant.",
    "tests": [
     "relay-grant.test.ts"
+   ]
+  },
+  "cli:relay keygen": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand emits a new relay secret on stdout and its fingerprint on stderr for separate provisioning.",
+   "tests": [
+    "relay-recovery.test.ts"
    ]
   },
   "cli:relay log": {
@@ -772,12 +823,36 @@
     "relay-recovery.test.ts"
    ]
   },
+  "cli:relay quarantine": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The local relay handler lists up to 200 rejected items with reasons for diagnosis and omits wire payloads.",
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
+  },
   "cli:relay restore": {
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "cli.ts:353-359 restoreStore with rollback copy and new epoch.",
    "tests": [
     "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay rotate-epoch": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand calls rotateEpochOp after an external restore so peers can replay from the beginning.",
+   "tests": [
+    "relay-recovery.test.ts"
+   ]
+  },
+  "cli:relay serve": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "relayServerCommand locks the store and starts the relay. The crash drills start a real server via this explicit path.",
+   "tests": [
+    "relay-crash-drills.test.ts"
    ]
   },
   "cli:relay set": {
@@ -809,10 +884,26 @@
   "cli:retention": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:1384-1396 shows or sets config retention_days that the daemon's maintain pass uses (cli.ts:1371-1375).",
+   "reason": "Bare retention reports the configured age or disabled state.",
    "tests": [
     "retention.test.ts",
     "prune-lock-time.test.ts"
+   ]
+  },
+  "cli:retention off": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Clears retention_days in host config to disable age-based pruning.",
+   "tests": [
+    "retention.test.ts"
+   ]
+  },
+  "cli:retention set": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Validates the retention age and saves retention_days for daemon maintenance.",
+   "tests": [
+    "retention.test.ts"
    ]
   },
   "cli:search": {
@@ -867,6 +958,14 @@
     "statusline-suggest.test.ts"
    ]
   },
+  "cli:statusline suggest": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "runStatuslineSuggest previews placement and applies supported changes only with --apply.",
+   "tests": [
+    "statusline-suggest.test.ts"
+   ]
+  },
   "cli:thread": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -878,7 +977,7 @@
   "cli:update": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "CLI update --check leaves the executable alone. A disposable SEA and signed local release exercise update --yes, refusal on a checksum mismatch and successful replacement.",
+   "reason": "CLI update --check leaves the executable alone. A disposable SEA and signed local release exercise update --yes, refusal on a checksum mismatch and successful replacement. T883 checks the service manager restart after a successful update.",
    "tests": [
     "update.test.ts"
    ]
@@ -886,7 +985,7 @@
   "cli:version": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts:465-479 version line, --check, --json agentmbx.version/v1 (T804).",
+   "reason": "cli.ts:465-479 version line, --check, --json agentmbx.version/v1 (T804). The -v and --version aliases use the same handler.",
    "tests": [
     "version-json.test.ts",
     "npm-pack.test.ts"
@@ -928,6 +1027,22 @@
     "hook-unread-read.test.ts",
     "orca-same-name-binding.test.ts",
     "session-status.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/owner-approvals": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "POST an owner approval request and GET its answer (cleocode T16034). Host-signed; agreed with cleo-nexus, in development there. The answer is checked by owner-approval.ts, so Nexus cannot sign for a phone; it is trusted only for the list of approvers.",
+   "tests": [
+    "owner-approval-nexus.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/owner-authenticators": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "GET the account's current approvers (cleocode T16034, T16035). Host-signed and read at the moment of use, never cached.",
+   "tests": [
+    "owner-approval-nexus.test.ts"
    ]
   },
   "cloud-endpoint:/v1/host/enrolments": {
@@ -1014,7 +1129,7 @@
   "daemon-http:/v1/opencode-wake": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Loopback long-poll + receipt queue that wakes standalone OpenCode serves (src/http.ts:437); the plugin polls it (T519/T642/T672).",
+   "reason": "Standalone OpenCode serves poll and send receipts over loopback (src/http.ts). T875 checks that disconnecting before an offer frees only that serve's slot.",
    "tests": [
     "opencode-plugin-wake.test.ts",
     "opencode-wake-receipt.test.ts",
@@ -1027,7 +1142,7 @@
   "daemon-http:/v1/opencode-wake/waiters": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Loopback list of unoffered OpenCode pollers (src/http.ts:432) read by doctor (src/doctor.ts:517, 601). Heuristic missed its tests.",
+   "reason": "The loopback waiter list in src/http.ts lets doctor check active OpenCode pollers. T875 checks the list after one of two serves disconnects.",
    "tests": [
     "opencode-plugin-wake.test.ts",
     "opencode-plugin-doctor.test.ts"
@@ -1292,8 +1407,7 @@
    "review": "source-reviewed",
    "reason": "T835 digest of unread mail in unheld member mailboxes to the project office (src/stranded.ts:177); merge target for escalateUnheldMail.",
    "tests": [
-    "lead-escalation.test.ts",
-    "project-mailbox.test.ts"
+    "lead-escalation.test.ts"
    ]
   },
   "daemon-job:sweepStaleRows@60s": {
@@ -1509,7 +1623,7 @@
   "mcp-tool:mbx_delivery": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Shares sender receipts with mbx_sent. Preserve the latest-message window, recipient fan-out and connector guidance when consolidating it with paged history. T940 exercises the window after more than 100 sends.",
+   "reason": "Shares sender receipts with mbx_sent. Preserve the latest-message window, recipient fan-out and connector guidance when consolidating it with paged history. T940 exercises the window after more than 100 sends. T881 shares the receipt classification and withholds arbitrary notes.",
    "tests": [
     "delivery-guidance.test.ts"
    ]
@@ -1639,7 +1753,7 @@
   "mcp-tool:mbx_read": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Only full/metadata/quarantine message reader with current computed policy framing (src/mcp.ts:1939); required before acting on replayed mail.",
+   "reason": "Use mbx_read before acting on replayed mail for current policy framing. Every mode marks delivery read. Full reads can auto-ack informational mail (T1113, src/mcp.ts and MbxNode.markRead).",
    "tests": [
     "chosen-identity.test.ts",
     "codex-binding.test.ts",
@@ -1673,7 +1787,7 @@
   "mcp-tool:mbx_receipts": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Per-message slice of the same receipts mbx_sent pages (messageReceipts, src/mcp.ts:2079) plus a host-signed attestation. Merge as mbx_sent {id} returning the attested single-message view.",
+   "reason": "Single-message view with raw state and host attestation. T881 shares receiptTruth with push and CLI waits. Preserve attestation and summary if merged into mbx_sent.",
    "tests": [
     "delivery-receipts.test.ts",
     "cross-device-wake.test.ts"
@@ -1765,17 +1879,19 @@
   "mcp-tool:mbx_sent": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Paged sender receipts for everything this identity sent (sentPage, src/mcp.ts:2067); proposed merge target for mbx_delivery and mbx_receipts.",
+   "reason": "sentPage preserves oldest-first cursor history with recipient detail. The tool description points to mbx_delivery for the newest sends. Preserve both access patterns if consolidating receipts. T881 includes truth when it qualifies raw state.",
    "tests": [
+    "mcp.test.ts",
     "delivery-guidance.test.ts",
     "sender-receipts.test.ts",
-    "cross-device-wake.test.ts"
+    "cross-device-wake.test.ts",
+    "delivery-receipts.test.ts"
    ]
   },
   "mcp-tool:mbx_thread": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Whole-thread view with per-message delivery receipts (node.thread + deliveryReceipts, src/mcp.ts:1994); mbx_handoff tells agents to verify threads with it.",
+   "reason": "mbx_thread verifies a whole thread with per-message receipts. Viewing it updates visible deliveries through MbxNode.markRead, including eligible auto-acks on full reads (T1113).",
    "tests": [
     "external-taint.test.ts",
     "mcp-preflight.test.ts",
@@ -1950,24 +2066,29 @@
   },
   "module:src/cli.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "The command-line entry point (main) that bin/agentmbx.js loads; mcp.ts also imports it. At 2935 lines it is the largest module but has a distinct responsibility.",
+   "review": "source-reviewed",
+   "reason": "T1094, fdb56fca, src/cli.ts:1–3012. Keep the entry point loaded by bin/agentmbx.js:57–58 and scripts/build-sea.mjs:56–57. It validates and dispatches local commands, gates mailbox access (815–1183), schedules daemon jobs (1400–1493) and handles lead, owner, policy, hook, watch and setup flows. Remote dispatch belongs to src/remote.ts (456). src/mcp.ts:334–351 fingerprints the CLI file. Local help does not enumerate every action (T1115). T874 supplies the holder's profile when a Claude hook checks a busy name. T879 moves the legacy relay drain into relayTick.",
    "tests": [
+    "agy-cli-fallback.test.ts",
     "claude-launcher.test.ts",
+    "cli-diagnostics.test.ts",
     "cli-ergonomics.test.ts",
-    "cli-identity-handover.test.ts",
-    "handover-rollback.test.ts",
-    "launcher-src-guard.test.ts",
-    "lead-grants.test.ts",
+    "cli-lease.test.ts",
+    "cli-repeated-to.test.ts",
+    "cli-replay.test.ts",
+    "cli-send-busy.test.ts",
+    "cross-device-wake.test.ts",
     "load-resilience.test.ts",
     "login.test.ts",
     "owner.test.ts",
     "pair-cli.test.ts",
     "project-backlog.test.ts",
-    "project-mailbox.test.ts",
     "prompt-hook.test.ts",
+    "provenance-reads-clear.test.ts",
+    "setup-daemon.test.ts",
     "setup.test.ts",
-    "startup-logs.test.ts"
+    "update.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/cloud-key.ts": {
@@ -1983,15 +2104,16 @@
   "module:src/codex-activity.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "CodexActivity derives open-turn evidence from a thread's rollout file for the MCP heartbeat; mcp.ts is the only importer. It shares the rollout lookup with codex-home.ts (see that entry).",
+   "reason": "The MCP heartbeat checks the exact thread in the explicit client home or the resolved queue profile. T874 covers a HOME-only launch and a sibling with the same short prefix.",
    "tests": [
-    "codex-activity.test.ts"
+    "codex-activity.test.ts",
+    "codex-queue.test.ts"
    ]
   },
   "module:src/codex-home.ts": {
-   "verdict": "consolidate",
+   "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "39 lines that record and resolve a Codex thread's CODEX_HOME; imported by mcp.ts and codex-queue.ts. The same THREAD regex and `sessions/*/*/*/rollout-*-<thread>.jsonl` glob are repeated in codex-activity.ts (CodexActivity.record) and identity-availability.ts (codexRolloutActivity). Merge them into one codex rollout module that codex-activity and identity-availability use, so Orca-home threads resolve the same way everywhere.",
+   "reason": "T874 shares rollout selection across queue, activity and availability. A relay can register an explicit client profile or discover an exact thread under the client's default or unique Orca account. A missing rollout never pins a guessed default.",
    "tests": [
     "codex-queue.test.ts"
    ]
@@ -2007,7 +2129,7 @@
   "module:src/codex-queue.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Codex experimental queue wake path (enqueue and reconcile pending notices with durable receipts); imported by wake.ts.",
+   "reason": "The queue adds and withdraws notices under the thread home. T722 covers withdrawal after a missing thread. T874 covers explicit and HOME-only profiles.",
    "tests": [
     "codex-queue.test.ts",
     "wake-outcomes.test.ts",
@@ -2172,8 +2294,7 @@
    "tests": [
     "delivery-guidance.test.ts",
     "diagnostics.test.ts",
-    "mcp-connector-report.test.ts",
-    "project-mailbox.test.ts"
+    "mcp-connector-report.test.ts"
    ]
   },
   "module:src/discovery.ts": {
@@ -2188,7 +2309,7 @@
   "module:src/doctor.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "doctor.ts:214-275 distinguishes a matching daemon and live session bindings from actual receipt. Lines 338-390 surface stranded mail and project lead state. Lines 939-1036 share process and harness observations within one check. Lines 1169-1185 distinguish pending receipts, retries and delivery failures. The CLI needs both machine contracts at 1192-1202 and 1257-1263.",
+   "reason": "doctor.ts:214-275 distinguishes a matching daemon and live session bindings from actual receipt. Lines 338-390 surface stranded mail and project lead state. Lines 939-1036 share process and harness observations within one check. Lines 1169-1185 distinguish pending receipts, retries and delivery failures. The CLI needs both machine contracts at 1192-1202 and 1257-1263. T879 exposes pending v1 retries and queued mail.",
    "tests": [
     "agy-harness.test.ts",
     "claude-plugin.test.ts",
@@ -2239,7 +2360,8 @@
     "skill-links.test.ts",
     "stale-lease-sweep.test.ts",
     "startup-logs.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/enc-ad.ts": {
@@ -2320,7 +2442,6 @@
     "handoff.test.ts",
     "hook-unread-read.test.ts",
     "lead-controls.test.ts",
-    "project-mailbox.test.ts",
     "tool-shape.test.ts"
    ]
   },
@@ -2421,7 +2542,6 @@
     "hud.test.ts",
     "opencode-plugin-doctor.test.ts",
     "orca-same-name-binding.test.ts",
-    "project-mailbox.test.ts",
     "status-inbox.test.ts",
     "status-json.test.ts",
     "status-surface.test.ts",
@@ -2431,11 +2551,12 @@
   "module:src/identity-availability.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "src/identity-availability.ts:126-173 checks provider birth and ancestry for the same list and claim decision. Lines 176-236 distinguish conflict, unknown, co-use and takeover. Keep the shared decision in src/mcp.ts:825-827 and src/cli.ts:2534 so a live provider does not lose its lease merely because another conversation knows the name. Same-name Orca binding still needs its own control.",
+   "reason": "The same decision covers listing and claiming. T874 checks the recorded client profile before idle takeover and includes the busy-name and forwarding callers.",
    "tests": [
     "agy-harness.test.ts",
     "chosen-identity.test.ts",
     "codex-activity.test.ts",
+    "codex-queue.test.ts",
     "identity-recovery.test.ts",
     "lead-controls.test.ts",
     "lead-escalation.test.ts",
@@ -2464,7 +2585,7 @@
   "module:src/identity-cleanup.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "src/identity-cleanup.ts:29-81 checks project membership and the ledger before migrating a legacy name. Lines 126-193 restrict pruning to inactive generated names. Lines 245-278 and 295-327 share the delivery mover but verify owner and project-lead authority separately. Keep the distinction for recovery. Basename migration preserves read and acked copies while general forwarding moves all unacknowledged copies with their original IDs.",
+   "reason": "src/identity-cleanup.ts:29-81 checks project membership and the ledger before migrating a legacy name. Lines 126-193 restrict pruning to inactive generated names. Lines 245-278 and 295-327 share the delivery mover but verify owner and project-lead authority separately. Keep the distinction for recovery. Basename migration preserves read and acked copies while general forwarding moves all unacknowledged copies with their original IDs. T874 passes the holder profile to the shared availability check.",
    "tests": [
     "handoff.test.ts",
     "hooks.test.ts",
@@ -2599,8 +2720,9 @@
   "module:src/identity-status.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Read-only identity inventory (listIdentityStatus), name suggestion and unbound session-start text; imported by mcp.ts, cli.ts, core.ts, http.ts, probe.ts and roster.ts.",
+   "reason": "The read-only inventory snapshots requested holders' Codex homes with their leases, then checks activity after the transaction. T874 checks a HOME-only profile.",
    "tests": [
+    "codex-queue.test.ts",
     "identity-cleanup.test.ts",
     "identity-name-suggest.test.ts",
     "identity-status.test.ts",
@@ -2664,7 +2786,8 @@
    "reason": "Imported by cli.ts, setup.ts, service.ts and doctor.ts; owns the stable ~/.local/share/agentmbx/bin/agentmbx launcher (install, read, heal) so a Node upgrade does not break harness configs. No other module writes it.",
    "tests": [
     "launcher.test.ts",
-    "mcp-relay-daemon.test.ts"
+    "mcp-relay-daemon.test.ts",
+    "bench-integration.test.ts"
    ]
   },
   "module:src/lead-context.ts": {
@@ -2737,7 +2860,7 @@
   "module:src/lead-seat.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by 11 modules (project-inbox, cli, mcp, lead-*, stranded, receipts); the epoch-fenced lead seat, owner-signed modes, escalation ladder and T593 lead liveness.",
+   "reason": "Imported by 11 modules (project-inbox, cli, mcp, lead-*, stranded, receipts); the epoch-fenced lead seat, owner-signed modes, escalation ladder and T593 lead liveness. T874 passes the holder profile to the shared availability check.",
    "tests": [
     "lead-controls.test.ts",
     "lead-escalation.test.ts",
@@ -2761,8 +2884,9 @@
   "module:src/liveness.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, receipts.ts, identity-status.ts, lead-seat.ts; the single T699 answer to whether a mailbox is served (live/idle/unknown/offline). Different question from lead-seat's lead liveness.",
+   "reason": "T699 gives agents, receipts and identity inventory a common live, idle, unknown or offline result. T874 checks that the direct read and inventory agree before a heartbeat.",
    "tests": [
+    "codex-queue.test.ts",
     "liveness-agreement.test.ts"
    ]
   },
@@ -2823,10 +2947,11 @@
   "module:src/mcp-relay.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader). T929: also answers MBXRPC1 (daemon-rpc.ts) with peerPid.",
+   "reason": "Imported by cli.ts (daemon, darwin only); T836 daemon-hosted MCP sessions behind the sh+nc shim (startMcpRelay, peerUnder lsof proof, parseRelayHeader). T929: also answers MBXRPC1 (daemon-rpc.ts) with peerPid. T869 tests forced MCP on a running Linux daemon. With no control socket, the launcher serves MCP in-process and no relay or RPC times are credited.",
    "tests": [
     "mcp-relay-daemon.test.ts",
-    "daemon-rpc.test.ts"
+    "daemon-rpc.test.ts",
+    "bench-integration.test.ts"
    ]
   },
   "module:src/mcp-startup.ts": {
@@ -2839,20 +2964,33 @@
   },
   "module:src/mcp.ts": {
    "verdict": "keep",
-   "review": "inventoried",
-   "reason": "Imported by cli.ts, core.ts and mcp-relay.ts; the MCP server (runMcp and every mbx_* tool). Core surface; read header, imports and exports only (2261 lines).",
+   "review": "source-reviewed",
+   "reason": "T1095, fdb56fca, src/mcp.ts:1–2805. Keep the server used by src/cli.ts:492 and src/mcp-relay.ts:388–389,462–467. It owns per-session leases and co-use (719–1398), disclosure and call fencing (1399–1862), 19 tools and the guide (1863–2518), then teardown and push. The probes at 666–668 are removed. T1113 marks read and thread as writes and checks their read and auto-ack receipts with an MCP client. T874 records the client profile on initial and multiplexed Codex sessions.",
    "tests": [
+    "agy-cli-fallback.test.ts",
     "agy-harness.test.ts",
+    "catchup.test.ts",
     "channel-detection.test.ts",
+    "cli-identity-handover.test.ts",
     "cli-instruction-commands.test.ts",
+    "codex-queue.test.ts",
+    "delivery-guidance.test.ts",
+    "delivery-receipts.test.ts",
+    "handover-rollback.test.ts",
     "hermes-hooks.test.ts",
     "lead-liveness.test.ts",
     "lean-notices.test.ts",
+    "mcp-replay.test.ts",
+    "mcp.test.ts",
     "opencode-reconnect.test.ts",
     "project-backlog.test.ts",
+    "project-mailbox-mcp.test.ts",
     "project-names.test.ts",
+    "provenance-reads-clear.test.ts",
+    "same-session-sibling.test.ts",
     "same-session-takeover.test.ts",
     "send-urgent.test.ts",
+    "sender-receipts.test.ts",
     "session-socket.test.ts",
     "setup.test.ts",
     "startup-logs.test.ts",
@@ -3195,7 +3333,7 @@
   "module:src/opencode-wake-queue.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by wake.ts, http.ts, opencode-poller.ts; the per-(session, pid) loopback wake queue: poll, offer, msg_ receipt, busy/idle receipts.",
+   "reason": "wake.ts, http.ts and opencode-poller.ts share this per-session and process queue. opencode-plugin-wake.test.ts covers the 20-second deadline and replacement poll (T875), plus refresh and eviction at 512 idle sessions (T876).",
    "tests": [
     "connector-skew.test.ts",
     "liveness-agreement.test.ts",
@@ -3216,6 +3354,31 @@
    "reason": "Imported by permission.ts; parses and preflights the single-command branch-push/draft-PR grammar for the outward-reversible class.",
    "tests": [
     "outward-reversible.test.ts"
+   ]
+  },
+  "module:src/owner-approval-nexus.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by owner-device.ts: carries an owner approval over the existing Nexus host link (post, poll, read approvers now) and hands the answer to owner-approval.ts to check. Kept apart from nexus-presence.ts, whose link and host signature it reuses.",
+   "tests": [
+    "owner-approval-nexus.test.ts"
+   ]
+  },
+  "module:src/owner-approval.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by owner-approval-nexus.ts: the request, passkey check and single use of an owner approval answered on the phone (cleocode T16034, spec owner-approval-v1). Its one caller is `owner add-device --phone`. It is meant to replace the Keychain prompt in owner.ts after a proof on a real phone; remove it if that path is dropped.",
+   "tests": [
+    "owner-approval-nexus.test.ts",
+    "owner-approval.test.ts"
+   ]
+  },
+  "module:src/owner-device.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by cli.ts: certifies a paired machine as the owner's for `owner add-device`, approved at this computer or, with --phone, on the owner's phone (cleocode T16035).",
+   "tests": [
+    "owner.test.ts"
    ]
   },
   "module:src/owner-inbox.ts": {
@@ -3470,7 +3633,7 @@
   "module:src/project-ledger.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports.",
+   "reason": "Imported by cli.ts, mcp.ts, project-inbox.ts, identity-cleanup.ts; the project ledger and lead forwarding. Its re-export block of lead-record.ts symbols is a compatibility facade (cli.ts and 6 tests import lead functions through it) that could be dropped in favour of direct lead-record imports. T877: project-mailbox.test.ts exercises officeView lease checks and bounded metadata via T970. Its query classification table alone does not establish behavior.",
    "tests": [
     "identity-forward-project.test.ts",
     "project-key-store.test.ts",
@@ -3478,6 +3641,7 @@
     "project-lead-mcp.test.ts",
     "project-ledger-crosshost.test.ts",
     "project-ledger.test.ts",
+    "project-mailbox.test.ts",
     "project-membership.test.ts",
     "sync-client.test.ts"
    ]
@@ -3525,15 +3689,15 @@
   "module:src/receipt-push.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts (daemon minute pass, receipts subscribe) and lead-context.ts; opt-in coalesced receipt push (subscribeReceipts, runReceiptPush, outstandingReceipts) built on receipts.ts deliveryReceipts. Its TRUTH_ORDER ladder (inspected, returned) is stricter than receipt-query's RECEIPT_ORDER; see receipt-query.",
+   "reason": "Opt-in coalesced sender updates. T881 shares receiptTruth and receiptRank with receipt-query via receipts.ts.",
    "tests": [
     "lead-controls.test.ts"
    ]
   },
   "module:src/receipt-query.ts": {
-   "verdict": "consolidate",
+   "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, mcp.ts, core.ts for `agentmbx receipts`/mbx_receipts (messageReceipts, waitForReceipts, receipt tokens). It keeps its own RECEIPT_ORDER rank ladder over the same deliveryReceipts rows that receipt-push ranks with TRUTH_ORDER, so `receipts --wait read` counts a metadata-only read or administrative return as read while receipt-push calls it inspected/returned; share one ladder (move receiptTruth/TRUTH_ORDER here or into receipts.ts).",
+   "reason": "Receipt tokens, host attestations and sender lookup for CLI and MCP. T881 derives counts and waits from the same evidence as push. The raw signed state is preserved.",
    "tests": [
     "delivery-receipts.test.ts",
     "duet-lessons.test.ts",
@@ -3543,7 +3707,7 @@
   "module:src/receipts.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts. Direct and project requests share the designated reader’s wake checks while delivery stays on the addressed mailbox (src/receipts.ts:120,276).",
+   "reason": "Core send-time recipient truth (recipientReceipts, mailboxLiveness, deliveryReceipts, sentPage, ownDelivery); imported by core.ts, mcp.ts, doctor.ts, wake-explain.ts, receipt-query.ts, receipt-push.ts, sync-daemon.ts, stranded.ts, project-ledger.ts, peer-directory.ts. Direct and project requests share the designated reader’s wake checks while delivery stays on the addressed mailbox (src/receipts.ts:120,276). T881 defines receiptTruth and receiptRank for inspection and administrative return.",
    "tests": [
     "delivery-guidance.test.ts",
     "grok-wake.test.ts",
@@ -3567,7 +3731,8 @@
     "stall-alert.test.ts",
     "task-address.test.ts",
     "wake-dispatch.test.ts",
-    "wake-policy.test.ts"
+    "wake-policy.test.ts",
+    "delivery-receipts.test.ts"
    ]
   },
   "module:src/registry.ts": {
@@ -3616,7 +3781,7 @@
   "module:src/relay-client.ts": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Imported by cli.ts, core.ts, hud.ts, relay-move.ts, sync-daemon.ts, but mostly for the one-liner relayFor; the rest is the legacy v1 transport (relayEnrol, relayDrainOutbox, relayPull) used only when relayTick reports a v1-only relay (cli.ts:1319). It has its own third copy of hop signing (pathname only) and deletes the outbox row on any HTTP 200 with no signed accept. Move relayFor into relay-v2.ts (or config) and retire the v1 path once no v1 relay remains.",
+   "reason": "Legacy v1 transport plus relayFor, shared by the CLI, core, HUD, relay move and sync daemon. T879: an unpinned 404 still reaches it through relayTick. Require a stored count of one per sealed push and only ack a processed prefix. No signed storage receipt or epoch in v1. Retire this third hop signer with v1 when support ends.",
    "tests": [
     "relay-client.test.ts",
     "relay-move.test.ts"
@@ -3658,10 +3823,11 @@
   "module:src/relay-pace.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Daemon relay pass pacing (relayTick, relayDue, Retry-After, idle backoff); imported by cli.ts and relay-v2.ts (rememberMinPoll). It is the orchestrator of the v2 pass and small; could fold into relay-v2 but has a distinct, tested responsibility.",
+   "reason": "Daemon relay pacing (relayTick, relayDue, Retry-After, idle backoff). cli.ts calls it before the LAN pass. T879: both protocol versions now share the outbox retry schedule. relay-v2.ts uses rememberMinPoll.",
    "tests": [
     "relay-poll-interval.test.ts",
-    "cross-device-wake.test.ts"
+    "cross-device-wake.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/relay-stateless.ts": {
@@ -3690,14 +3856,15 @@
   "module:src/relay-v2.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer.",
+   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer. T879 shares quarantine and audit writes with v1. T1139 pages unpaired retries across restarts and distinguishes legacy wires with reused sequence numbers.",
    "tests": [
     "relay-crash-drills.test.ts",
     "relay-enrolment.test.ts",
     "relay-grant.test.ts",
     "relay-recovery.test.ts",
     "relay-v2.test.ts",
-    "cross-device-wake.test.ts"
+    "cross-device-wake.test.ts",
+    "relay-client.test.ts"
    ]
   },
   "module:src/relay.ts": {
@@ -3803,7 +3970,7 @@
   "module:src/service.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "launchd/systemd service install, app bundle install/refresh (installService, refreshAppBundle, serviceLabel); imported by cli.ts, doctor.ts, owner.ts.",
+   "reason": "launchd/systemd service install, app bundle install/refresh (installService, refreshAppBundle, serviceLabel); imported by cli.ts, doctor.ts, owner.ts. T883: re-exports the shared serviceLabel used by the updater.",
    "tests": [
     "app-refresh.test.ts",
     "desktop.test.ts",
@@ -3832,7 +3999,7 @@
   "module:src/setup.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge.",
+   "reason": "`agentmbx setup` text-transform wiring for every harness (2820 lines, 73 exports); imported by cli.ts, doctor.ts, mcp.ts, connector-skew.ts, codex-hook-trust.ts, statusline-suggest.ts. Large but single responsibility; a split by harness would help, not a merge. T874 forwards CODEX_HOME to Codex MCP and preserves existing forwarded names.",
    "tests": [
     "agy-harness.test.ts",
     "claude-plugin.test.ts",
@@ -3870,7 +4037,8 @@
     "skill-selfheal.test.ts",
     "spawn-budget.test.ts",
     "statusline-suggest.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "setup-codex-home.test.ts"
    ]
   },
   "module:src/status-identity.ts": {
@@ -3970,7 +4138,7 @@
   "module:src/store.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The SQLite store every module uses (Store, MessageRow); 30+ importers incl. node.ts, wake.ts, mcp.ts, cli.ts.",
+   "reason": "The SQLite store every module uses (Store, MessageRow); 30+ importers incl. node.ts, wake.ts, mcp.ts, cli.ts. T881 queues the full read after a metadata inspection for paired hosts exactly once.",
    "tests": [
     "agents-directory.test.ts",
     "cli-diagnostics.test.ts",
@@ -3995,7 +4163,8 @@
     "store-delivery.test.ts",
     "store-version.test.ts",
     "task-address.test.ts",
-    "version-json.test.ts"
+    "version-json.test.ts",
+    "delivery-receipts.test.ts"
    ]
   },
   "module:src/stranded.ts": {
@@ -4054,16 +4223,16 @@
   "module:src/unanswered.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Read-but-unanswered reminders and lead alerts (autoAckRead, unansweredReminder, leadToAlert, sweepUnanswered); imported by node.ts, wake.ts, cli.ts.",
+   "reason": "Read-but-unanswered reminders and lead alerts (autoAckRead, unansweredReminder, leadToAlert, sweepUnanswered); imported by node.ts, wake.ts, cli.ts. T881 prevents the sweep from overwriting metadata inspection with an unanswered read.",
    "tests": [
     "lead-escalation.test.ts",
     "unanswered.test.ts"
    ]
   },
   "module:src/update.ts": {
-   "verdict": "consolidate",
+   "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Signed self-update (verifyManifest, checkForUpdate, updateCommand), imported by cli.ts, mcp.ts, hud.ts, service.ts; keep the module but its SERVICE_LABEL constant duplicates service.ts serviceLabel() and ignores MBX_SERVICE_LABEL, so restartDaemon kickstarts the default job even when a custom label is installed. Use serviceLabel and service.ts's plist/unit path helper.",
+   "reason": "Signed self-update (verifyManifest, checkForUpdate, updateCommand). T883: install, removal and restart resolve the same launchd label via serviceLabel. The update test records kickstart for a custom label and leaves the default job and other installations alone.",
    "tests": [
     "update.test.ts"
    ]
@@ -4207,7 +4376,7 @@
   "relay-http:/v1/relay/ack": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy v1 cursor ack (src/relay.ts:599); the daemon calls it only when relayRoute reports a v1-only relay (src/cli.ts:1319 via relay-client.ts:110). Every relay in use runs this repo's `relay serve` (agentmbx-cloud apps/relay pins it, healthcheck /v2/relay/info), so fold into /v2/relay/ack and retire after old clients age out.",
+   "reason": "Legacy cursor ack (relay.ts, relay-client.ts). T879: only accepted, duplicate or durably quarantined items advance the prefix. Local failures stop it. Unpaired mail waits off the queue for signature verification against the later pin. T1139 reads the remaining queue from its head because v1 lacks epochs and a reset can reuse acknowledged numbers. Consolidate under /v2/relay/ack once legacy clients retire.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts"
@@ -4246,7 +4415,7 @@
   "relay-http:/v1/relay/messages": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy v1 push/pull queue (src/relay.ts:592, 598) used only by relayDrainOutbox/relayPull for a v1-only relay (src/cli.ts:1319); /v2/relay/items supersedes it with epochs, accept receipts and sender lists. Merge into /v2/relay/items and retire with /v1/relay/ack.",
+   "reason": "Legacy v1 push and pull queue. T879: relayTick can reach this on a v2 info 404 without a pinned key. relayDrainOutbox requires a single target host, checks the stored count and retries by ID. Multi-host mail stays queued for direct delivery. Migrate to /v2/relay/items for per-host targeting, signed accepts, epochs and sender lists.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts",
@@ -4345,7 +4514,7 @@
   "cli:remote": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "remote.ts remoteMain: the store-free hub client for sandboxes and other providers (Node 20+); bin/agentmbx.js and cli.ts hand `remote` to it before loading the store. Each subcommand is one MCP tools/call to the hub (Cleo Nexus by default).",
+   "reason": "T1093: src/remote.ts:549 exposes a hub client without a daemon or local store. The delegated help covers authentication, tool discovery, mail and polling.",
    "tests": [
     "remote.test.ts"
    ]
@@ -4353,7 +4522,7 @@
   "cli:remote login": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "remote.ts: OAuth discovery (RFC 9728/8414), cached public client registration (RFC 7591) and the device flow (RFC 8628, slow_down, expired_token/access_denied exit 3); tokens in a 0600 remote.json. No overlap with `login`, which enrols a local host.",
+   "reason": "T1093: src/remote.ts:604 starts the hub device flow and stores tokens in a private remote.json. Local login enrols a host.",
    "tests": [
     "remote.test.ts"
    ]
@@ -4361,7 +4530,79 @@
   "cli:remote whoami": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "remote.ts: calls the hub's mbx_whoami and prints the cloud mailbox, address and hub; the remote counterpart of `whoami`, which reads the local store.",
+   "reason": "T1093: src/remote.ts:619 calls mbx_whoami to identify the cloud mailbox, hub and scopes independently of the local identity.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote logout": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:611 removes the selected hub's tokens and retains the registered client for the next login.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote directory": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:632 filters mbx_directory by project, harness and online status so agents can locate a reachable mailbox.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote send": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:645 forwards recipients, thread, project and idempotency key to mbx_send. A required confirmation leaves the message unsent.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote inbox": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:667 separates unread mbx_catchup from paged mbx_inbox with --all, retaining project filters and cursors.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote read": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:683 retrieves one message with mbx_read and labels the body as untrusted in human output.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote ack": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:698 acknowledges up to 100 message IDs with mbx_ack and reports ignored IDs.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote watch": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:707 polls mbx_catchup without acknowledging. The bounded seen set at line 742 can repeat unread mail after it resets.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote tools": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:712 lists the tools available to this hub session using tools/list.",
+   "tests": [
+    "remote.test.ts"
+   ]
+  },
+  "cli:remote call": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1093: src/remote.ts:717 lets a provider invoke other hub tools with a JSON object, without a dedicated CLI verb per tool.",
    "tests": [
     "remote.test.ts"
    ]
@@ -4404,11 +4645,11 @@
  "gaps": [
   {
    "id": "provider-native-multi-device-wake",
-   "detail": "T851 in cross-device-wake.test.ts verifies OpenCode to Codex MCP delivery across paired daemon processes, a single wake and signed ACK recovery by a fresh Codex sender. Both devices use loopback with test clients and a recording Codex queue. Wake and resumption with installed provider applications on separate physical devices remain unverified."
+   "detail": "T851 in cross-device-wake.test.ts verifies OpenCode to Codex MCP delivery across paired daemon processes, a single wake and signed ACK recovery by a fresh Codex sender. Both devices use loopback with test clients and a recording Codex queue. Wake and resumption with installed provider applications on separate physical devices remain unverified. Follow-up T1112."
   },
   {
    "id": "daemon-install-service",
-   "detail": "T860 in update.test.ts checks service definitions and calls to recording launchctl and systemctl programs. Real service loading, startup and persistence across login remain unverified."
+   "detail": "T860 in update.test.ts checks service definitions and calls to recording launchctl and systemctl programs. Real service loading, startup and persistence across login remain unverified. Follow-up T1114."
   },
   {
    "id": "claude-channel-idle-wake",
@@ -4416,7 +4657,7 @@
   },
   {
    "id": "owner-clear-inert",
-   "detail": "owner clear/attest stores a signed clearance that no code reads (currentSessionClearance has no caller), so the help line's 'session-wide exposure snapshot' does nothing yet."
+   "detail": "T865. src/cli.ts:1943–1976 signs, records and revokes a session snapshot. provenance-reads-clear.test.ts:302 covers that CLI path. No production caller of currentSessionClearance (src/session-taint.ts:265) was found, so the snapshot has no demonstrated approval effect."
   },
   {
    "id": "per-provider-receipt-truth",
@@ -4424,11 +4665,11 @@
   },
   {
    "id": "mcp-relay-non-macos",
-   "detail": "The daemon starts startMcpRelay only on darwin (src/cli.ts:1332) and the launcher defaults MBX_MCP_RELAY to 1 only on darwin (src/launcher.ts:41). The only relay round-trip test is skipped off macOS (test/mcp-relay-daemon.test.ts:29), so required CI (ubuntu-24.04) never runs it. Untested off macOS: MBX_MCP_RELAY=1 forced on Linux (no mcp.sock, shim must fall back; only the no-daemon fallback test runs there), the lsof unix-socket peer check (mcp-relay.ts:51) on Linux lsof, and nc -U variants (OpenBSD, GNU, busybox). (The macOS shards of the release workflow do run test/mcp-relay-daemon.test.ts; only PR CI, which is Ubuntu, never does.)"
+   "detail": "T869. bench-integration.test.ts exercises the Linux daemon with forced MCP fallback for initialize, inbox and send. The daemon starts its control socket only on macOS. On Linux the launcher skips nc -U when the socket is absent. No Linux hosted relay, restart, lsof peer check or nc variant interoperability is certified by this test."
   },
   {
    "id": "daemon-loop-untested",
-   "detail": "The daemon tick, the 10 s beacon change detection, the 60 s pass ordering and the remind/updCheck notify wrappers are inline closures in src/cli.ts that no test runs; only the functions they call are tested."
+   "detail": "T870. pair-cli.test.ts (T850) and cross-device-wake.test.ts (T866) exercise live daemon delivery. They do not pin the full tick order, the address-change beacon, the minute pass or the reminder and update wrappers in src/cli.ts:1408–1492."
   },
   {
    "id": "kimi-desktop-plugin-install",
@@ -4440,47 +4681,19 @@
   },
   {
    "id": "cli-identity-agy-env-select",
-   "detail": "withCliIdentity's CLI-path choice of an agy candidate by ANTIGRAVITY_CONVERSATION_ID (and its refusal when it mismatches) is not exercised by the cli-identity test importers; only agy-mcp-conversations.test.ts sets that variable, at the MCP level."
-  },
-  {
-   "id": "codex-rollout-lookup-drift",
-   "detail": "The rollout-file lookup is implemented three times (codex-home.ts, codex-activity.ts, identity-availability.ts). No test proves they agree for a thread in a non-default (Orca) CODEX_HOME; codex-queue.test.ts covers only codexHomeFor."
-  },
-  {
-   "id": "opencode-wake-poll-cancel",
-   "detail": "Nothing asserts that the plugin's long poll closing before an offer (http.ts onClose -> cancelOpencodeWake) frees the slot, or that waitForOpencodeWake's 20 s timeout resolves null and removes it. opencode-poll-liveness.test.ts aborts a poll, but it checks only the activity record."
-  },
-  {
-   "id": "opencode-wake-idle-eviction",
-   "detail": "completeOpencodeWake's idle receipts are capped at 512 sessions (IDLE_MAX), dropping the oldest. No test covers the cap or eviction. Only opencodeIdleAt's basic post-turn behaviour is tested (opencode-post-turn.test.ts)."
-  },
-  {
-   "id": "project-mailbox-test-static-scan",
-   "detail": "project-mailbox.test.ts appears in the test lists of lead-controls, lead-escalation, loop-detector, mcp, persona-gc, probe, project-inbox, project-ledger and prompt-hook only because its enumeration contract greps their source text. It proves query shape, not behaviour, and is excluded from tests_verified for those modules."
+   "detail": "T873. agy-cli-fallback.test.ts:32–96 already checks environment-only reads with two live conversations, wrong-mailbox refusal and mismatched explicit session selection. A lone valid candidate with a different environment ID and no explicit session still needs a direct refusal assertion (src/cli-identity.ts:224–228)."
   },
   {
    "id": "relay-v2-hop-signing-unchecked-against-relay-cf",
    "detail": "Every daemon relay test (relay-v2, relay-crash-drills, relay-grant, relay-poll-interval) runs against the in-process reference RelayCore (src/relay.ts), not the production relay-cf. Only relay-stateless.test checks hop signing byte for byte against relay-cf, and relay-v2.ts signs hops with its own private hop() copy, so wire drift in the daemon's cross-device path would go unnoticed."
   },
   {
-   "id": "relay-v1-drain-deletes-on-200",
-   "detail": "relay-client.ts relayDrainOutbox drops the outbox row on any HTTP 200 with no signed relay accept, and relayPull acks the cursor regardless of receive outcome; relay-client.test covers only the happy path. No test proves mail is not lost when a v1 relay answers 200 without storing, or when receive rejects an item before the ack."
-  },
-  {
    "id": "daemon-relay-pass-composition",
-   "detail": "The daemon's composed relay pass in cli.ts (relayTick, then the v1 fallback, relaySettle, renewDueLeases, relayMovePass) is only exercised piecewise; no test drives one daemon tick end to end across two hosts to prove ordering (for example a relay move mid-pass, or lease renewal failure leaving mail queued)."
-  },
-  {
-   "id": "receipt-ladders-disagree",
-   "detail": "receipt-query RECEIPT_ORDER and receipt-push TRUTH_ORDER rank the same delivery rows differently (metadata-only read, administrative return); no test pins what `agentmbx receipts --wait read` reports for a body-withheld read or a stranded-mail return."
+   "detail": "T880. src/cli.ts runs relayTick (v2 or legacy v1), LAN delivery, receipts, wakes and permissions, settlement, relay move, then lease renewal. Loopback coverage in cross-device-wake.test.ts and relay-client.test.ts does not establish the entire order or recovery after mid-pass move or renewal failures."
   },
   {
    "id": "wake-contract-capabilities-unenforced",
    "detail": "wake-contract.test checks CURRENT_CAPABILITIES and retryAdvice as data, but nothing in src uses them, so no test proves each real adapter in wake.ts (codex exit-status, opencode, kimi, desktop notice-only) emits outcomes and receipt strengths consistent with its declared capabilities."
-  },
-  {
-   "id": "update-restart-custom-service-label",
-   "detail": "update.ts restartDaemon uses the hardcoded SERVICE_LABEL com.agentmbx.daemon while service.ts installs under serviceLabel() (MBX_SERVICE_LABEL). No test covers restart after self-update for a non-default label, so an update could restart nothing or the wrong job."
   }
  ]
 }

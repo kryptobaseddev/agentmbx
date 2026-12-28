@@ -43,6 +43,8 @@ export declare function suggestNames(node: MbxNode, name: string): string[];
  *  anything is stored; `name@otherhost` is the other host's business. */
 export declare function assertKnownRecipients(node: MbxNode, to: string[]): void;
 export interface DeliveryReceipt {
+    /** When present, qualifies the raw transport state without altering a signed receipt. */
+    truth?: ReceiptTruth;
     address: string;
     state: string;
     updated_at: string | null;
@@ -57,6 +59,12 @@ export interface DeliveryReceipt {
         next_at: string;
     };
 }
+/** The truth ladder for sender queries, waits and push. inspected and returned sit below read and acked: they are never reported as either. */
+export declare const TRUTH_ORDER: readonly ["queued", "handed-over", "delivered", "notified", "inspected", "returned", "read", "acked"];
+export type ReceiptTruth = (typeof TRUTH_ORDER)[number];
+export declare const receiptRank: (s: ReceiptTruth) => number;
+/** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
+export declare function receiptTruth(r: Pick<DeliveryReceipt, "state" | "note">): ReceiptTruth;
 export declare function deliveryReceipts(node: MbxNode, m: MessageRow, now?: number): DeliveryReceipt[];
 /** One line per recipient, for thread views. */
 export declare const receiptLine: (r: DeliveryReceipt) => string;
@@ -65,7 +73,7 @@ export declare const DELIVERY_GUIDANCE: string[];
 export interface OwnDeliveryItem {
     id: string;
     peer: string;
-    state: "accepted" | "queued" | "delivered" | "notified" | "read" | "acked";
+    state: "accepted" | Exclude<ReceiptTruth, "handed-over">;
     /** Receipt evidence only. Never copy arbitrary recipient notes into the summary. */
     wake?: "untaken";
     failure: {

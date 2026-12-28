@@ -2,12 +2,16 @@
 // session's identity under the live holder's lease: it acts as the identity without taking, renewing or releasing it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { connectorSkewChecks } from "../src/connector-skew.ts";
+import { launcherScript } from "../src/launcher.ts";
+import { detectHost } from "../src/mcp.ts";
+import { startMcpRelay } from "../src/mcp-relay.ts";
 import { readSessionTaint, writeSessionTaint } from "../src/session-taint.ts";
 import { identityAvailability, SHARED_IDLE_MS, type LeaseActivity } from "../src/identity-availability.ts";
 import type { IdentityLease, ProcessEvidence } from "../src/identity-leases.ts";
@@ -49,6 +53,89 @@ type Who = { agent: string | null; co_use?: string; pending?: string | null };
 const json = (r: unknown) => (r as { structuredContent?: unknown }).structuredContent as Who;
 const textOf = (r: unknown) => ((r as { content: { text: string }[] }).content ?? []).map(c => c.text).join("\n");
 
+test("T1078: Claude session selection is local to each shim and still rejects another process birth", t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-profiles-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const select = (dir: string, procStart?: string) => {
+    const sessions = join(root, dir, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, `${process.pid}.json`), JSON.stringify({ sessionId: dir, procStart }));
+  };
+  const id = (dir?: string) => detectHost(process.pid, { MBX_CLI: "claude", HOME: root, CLAUDE_CONFIG_DIR: dir }, 123, root).sessionId;
+  select(".claude");
+  select("private");
+  assert.equal(id("private"), "private");
+  assert.equal(id(), ".claude");
+  assert.equal(id("missing"), "mcp-123");
+  select("private", "Mon Jan  1 00:00:00 2001");
+  assert.equal(id("private"), "mcp-123");
+});
+
+test("T1105: Grok uses the shim's registry, including relative overrides and HOME", t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-grok-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of [".grok", "private", "override"]) {
+    mkdirSync(join(root, dir));
+    writeFileSync(join(root, dir, "active_sessions.json"), JSON.stringify([{ pid: process.pid, session_id: dir === ".grok" ? "default" : dir }]));
+  }
+  const id = (env: NodeJS.ProcessEnv) => detectHost(process.pid, { MBX_CLI: "grok", HOME: root, ...env }, 123, root).sessionId;
+  assert.equal(id({}), "default");
+  assert.equal(id({ GROK_HOME: "private" }), "private");
+  assert.equal(id({ GROK_HOME: "private", MBX_GROK_SESSIONS_FILE: "override/active_sessions.json" }), "override");
+  assert.equal(id({ GROK_HOME: "missing" }), "mcp-123");
+});
+
+// The relay and the two shims have different homes.
+for (const cli of ["claude", "grok"] as const)
+test(`T1078/T1105: two relayed ${cli} connectors follow their own profile with a single lease`, { skip: process.platform !== "darwin" }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-pair-")), home = join(root, "mail"), launcher = join(root, "agentmbx");
+  const profile = join(root, "profile"), sessions = join(profile, "sessions");
+  mkdirSync(sessions, { recursive: true });
+  const select = (sessionId: string) => cli === "claude"
+    ? writeFileSync(join(sessions, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId }))
+    : writeFileSync(join(profile, "active_sessions.json"), JSON.stringify([{ pid: process.pid, session_id: sessionId, opened_at: new Date().toISOString() }]));
+  select("session-one");
+  writeFileSync(launcher, launcherScript({ node: process.execPath, entry: bin }), { mode: 0o755 });
+  const node = new MbxNode(home, { host: "alpha" }), relay = startMcpRelay(node);
+  const holder = new Client({ name: "mbx", version: "1" }), sibling = new Client({ name: "agentmbx", version: "1" });
+  t.after(async () => {
+    await sibling.close(); await holder.close(); relay.stop(); node.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const env = { HOME: root, [cli === "claude" ? "CLAUDE_CONFIG_DIR" : "GROK_HOME"]: profile, MBX_HOME: home, MBX_MCP_RELAY: "1", MBX_CLI: cli, MBX_NO_DESKTOP: "1" };
+  const connect = (c: Client) => c.connect(new StdioClientTransport({ command: "/bin/sh", args: [launcher, "mcp"], env }));
+  const who = async (c: Client) => json(await c.callTool({ name: "mbx_whoami", arguments: {} }));
+  const lease = () => node.store.db.prepare("SELECT session_id,token,holder_pid,heartbeat_at FROM identity_leases WHERE name='profile-reader' AND released_at IS NULL").get();
+  await connect(holder);
+  const grant = await holder.callTool({ name: "mbx_identity", arguments: { action: "register", name: "profile-reader", role: "reader" } });
+  assert.notEqual(grant.isError, true, textOf(grant));
+  await connect(sibling);
+  assert.equal(relay.sessions.size, 2, "both connectors must actually use the relay");
+  const before = lease();
+  assert.equal(before?.session_id, "session-one");
+  assert.match(String((await who(sibling)).co_use), /co-using/);
+  const sharing = () => connectorSkewChecks(node).filter(c => c.id === "connector-overlap").map(c => c.subject);
+  assert.deepEqual(sharing(), ["session-one"]);
+  assert.deepEqual(lease(), before);
+  select("resumed-session");
+  assert.equal((await who(holder)).agent, "profile-reader");
+  const after = lease();
+  assert.equal(after?.session_id, "resumed-session");
+  assert.equal(after?.token, before?.token);
+  assert.equal(after?.holder_pid, before?.holder_pid);
+  if (cli === "grok") {
+    const row = node.store.db.prepare("SELECT * FROM identity_leases WHERE name='profile-reader'").get() as unknown as IdentityLease;
+    const now = Date.now() + 1;
+    const verdict = identityAvailability({ lease: row, evidence: { alive: true, start: row.holder_start }, now, activity: null });
+    assert.match(verdict.reason, /\(grok session\)/);
+  }
+  assert.match(String((await who(sibling)).co_use), /co-using/);
+  assert.deepEqual(node.sessionsFor("profile-reader").map(row => row.session_id), ["resumed-session"]);
+  assert.deepEqual(sharing(), ["resumed-session"]);
+  await sibling.close();
+  assert.deepEqual(lease(), after, "the sibling neither renewed nor released the holder's lease");
+});
+
 for (const cli of ["opencode", "codex"] as const) {
   test(`${cli}: a sibling server of the live session acts as its identity under the holder's lease, and leaves it untouched`, async t => {
     const { node, call, lease, audits, pair } = fixture(t, cli);
@@ -61,6 +148,7 @@ for (const cli of ["opencode", "codex"] as const) {
     const me = json(await call(sibling, "mbx_whoami"));
     assert.equal(me.agent, "sib-reader", JSON.stringify(me));
     assert.match(String(me.co_use), /co-using this session's identity/);
+    assert.deepEqual(connectorSkewChecks(node).filter(c => c.id === "connector-overlap").map(c => c.subject), [held.session_id]);
     const inbox = await call(sibling, "mbx_inbox");
     assert.notEqual(inbox.isError, true, textOf(inbox));
     assert.match(textOf(inbox), new RegExp(mail.slice(0, 8)));

@@ -1,6 +1,8 @@
 // T929: MBXRPC1 on the daemon's control socket answers the CLI's --json data, for the caller its peer credentials name.
 import "./helpers/write-lock-guard.ts"; // T968: no process read under the store write lock
 import { test } from "node:test";
+import threads from "node:worker_threads";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +17,7 @@ import { setSessionPresence } from "../src/presence.ts";
 import { launcherScript } from "../src/launcher.ts";
 import { startMcpRelay } from "../src/mcp-relay.ts";
 import { version } from "../src/version.ts";
-import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, RPC_VERBS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
+import { encodeAnswer, encodeOnWorker, parseRpcLine, RPC_DEADLINE_MAX_MS, RPC_INFLIGHT_MAX, RPC_WORKER_START_MS, RPC_VERBS, rpcSeams, startRpcHost, type RpcResponse } from "../src/daemon-rpc.ts";
 import { createConnection as connectTo, createServer, type Socket } from "node:net";
 import { procReadSeams, ProcView, withProcView, type FreshRead } from "../src/proc.ts";
 import { kernelReaderSeams, kernelReaderStats, _stopKernelReader } from "../src/proc-reader.ts";
@@ -58,6 +60,61 @@ test("T966: an answer the worker serialized is the same line, byte for byte, as 
     assert.equal(encodeAnswer(w, mono), encodeAnswer(r, mono), "the stages-mode marks land in the same place");
     assert.deepEqual(JSON.parse(Buffer.from(encodeAnswer(w, mono).trim(), "base64").toString("utf8")), { ...r, mono });
   }
+});
+
+test("T1117: a worker that cannot be started answers E_RPC_WORKER; the request never rejects or hangs", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-nostart-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
+  t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // workerData that cannot be cloned makes the Worker constructor throw synchronously.
+  const broken = new Proxy(node, { get: (o, k) => k === "host" ? () => "alpha" : Reflect.get(o, k, o) });
+  const host = startRpcHost(broken, async () => process.pid);
+  t.after(() => host.stop());
+  const r = JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: "a", verb: "agents" }), {} as Socket), "base64").toString("utf8"));
+  assert.deepEqual([r.id, r.ok, r.error.code, r.error.outcome], ["a", false, "E_RPC_WORKER", "none"]);
+  await assert.rejects(host.backlog("a", "t", "p"), /could not be cloned/);
+});
+
+test("T1006: a stuck worker has one bounded startup, rejects overflow and yields to a fresh worker after backoff", { timeout: 20_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "mbx-rpc-hung-")), node = new MbxNode(root, { host: "alpha" });
+  const workers: threads.Worker[] = [];
+  t.mock.method(threads, "Worker", class extends threads.Worker {
+    constructor() { super("setInterval(() => {}, 1000)", { eval: true }); workers.push(this); }
+  });
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = startRpcHost(node, async () => null);
+  t.after(() => {
+    host.stop();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    node.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const backlog = () => host.backlog("reader", "token", root).catch(e => e.code);
+  const rpc = async (verb: string) => JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: 1, verb }), {} as Socket), "base64").toString());
+  const first = backlog();
+  const exited = new Promise<void>(resolve => workers[0].once("exit", () => resolve()));
+  t.mock.timers.tick(RPC_WORKER_START_MS - 1);
+  const late = Array.from({ length: RPC_INFLIGHT_MAX - 1 }, backlog);
+  assert.equal(await Promise.race([backlog(), new Promise(resolve => setImmediate(resolve))]), "E_BUSY");
+  const posted = t.mock.method(workers[0], "postMessage");
+  const queued = rpc("agents");
+  t.mock.timers.tick(1);
+  assert.deepEqual(await Promise.all([first, ...late]), Array(RPC_INFLIGHT_MAX).fill("E_RPC_WORKER"));
+  const { error } = await queued;
+  assert.deepEqual([error.code, error.outcome], ["E_RPC_WORKER", "none"]);
+  const job = posted.mock.calls[0].arguments[0] as { flag: SharedArrayBuffer };
+  assert.equal(Atomics.load(new Int32Array(job.flag), 0), 2, "queued work is cancelled before worker teardown");
+  await exited;
+  assert.equal(await backlog(), "E_RPC_WORKER");
+  assert.equal((await rpc("agents")).error.code, "E_RPC_WORKER");
+  assert.equal((await rpc("rpc.methods")).ok, true);
+  assert.equal(workers.length, 1);
+  t.mock.timers.tick(1000);
+  t.mock.timers.reset();
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal((await rpc("agents")).ok, true);
 });
 
 test("T1068: rpc.methods lists the protocol and each method's version with no peer lookup; an unknown method is E_RPC_METHOD naming the daemon version", async (t) => {
@@ -751,6 +808,26 @@ test("review 6 and unknown-retry: a re-check reads its own fresh evidence; unkno
     assert.equal(proof.state, "valid");
     assert.equal(stats.reads - before, 3, "each attempt read: no failed read was reused");
   });
+});
+
+test("T1106: a read slower than the view's age limit answers the walk that waited for it, once", (t) => {
+  const me: FreshRead = { ppid: 4_000_002, start: "ps-utc:Mon Jan 1 00:00:00 2001" }, saved = { ...procReadSeams };
+  t.after(() => { Object.assign(procReadSeams, saved); });
+  const pause = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+  let reads = 0, slow = ProcView.VIEW_MAX_AGE_MS + 50;
+  procReadSeams.readSync = (pids) => { reads++; pause(slow); return new Map(pids.map((p): [number, FreshRead] => [p, me])); };
+  const view = new ProcView();
+  view.lookupMany([4_000_001, 4_000_002]);
+  view.lookup(4_000_001); view.lookup(4_000_002);
+  assert.equal(reads, 1, "the slow read is fresh when it arrives, so nothing reads again");
+  slow = 0;
+  pause(ProcView.VIEW_MAX_AGE_MS + 50);
+  view.lookup(4_000_001);
+  assert.equal(reads, 2, "past the limit after it arrived, it reads again");
+  const restore = view.since();
+  view.lookup(4_000_001);
+  assert.equal(reads, 3, "a re-check never takes a read that began before it");
+  restore();
 });
 
 test("T958: a re-check reads the parents its selection walked in the same fresh read, not one read per parent", async (t) => {

@@ -3,7 +3,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, fstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.js";
 import { noteLockedMiss, noteProcRead, underWriteLock } from "./write-lock.js";
@@ -44,7 +44,7 @@ export const procSeams = {
  * a cache still fresh) and a miss is unknown, never a synchronous read. Linux reads /proc files, no spawn, so it is exempt.
  * `guard` (MBX_TEST_PROC_LOOP=1, or set in a test) records each miss in `violations`; `fresh` (tests) makes every prefetch read.
  */
-export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] };
+export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, sinceCall: Infinity, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] };
 /** True while an MCP tool handler runs on the event loop (see loopSeams). */
 export const onProcLoop = () => loopSeams.depth > 0 && procSeams.platform !== "linux";
 /** Called where a read on the loop answers unknown because the call's prefetch left nothing fresh. */
@@ -261,7 +261,10 @@ export function residentStartOf(pid) {
     return residentStart.get(pid) ?? null;
 }
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export function sameProcess(pid, start) {
+export const sameProcess = (pid, start) => sameProcessState(pid, start) === true;
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export function sameProcessState(pid, start) {
     if (!pid)
         return false;
     const known = start ? residentStartOf(pid) : null;
@@ -285,7 +288,7 @@ export function sameProcess(pid, start) {
         return !!p && (!start || p.start === start);
     }
     if (start)
-        return false; // can't inspect processes: a recorded start time can't be confirmed, so it isn't
+        return null; // can't inspect processes: a recorded start time can't be confirmed
     try {
         process.kill(pid, 0);
         return true;
@@ -380,7 +383,7 @@ let tableRead = null, evidenceRead = null;
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
 export async function prefetchProcEvidence(pids = () => [], settled = () => false, opts = {}) {
-    const fresh = loopSeams.fresh, wall = Date.now(), since = { wall, mono: performance.now(), table: wall };
+    const fresh = loopSeams.fresh, wall = Date.now(), call = performance.now(), since = { wall, mono: call, table: wall, call };
     if (procSeams.platform === "linux")
         return since;
     const asked = validPids([process.pid, process.ppid, ...pids()]), live = asked.filter((pid) => !probeGone(pid));
@@ -400,7 +403,14 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
     }
     else if (needsTable && cache)
         since.table = Math.min(wall, cache.at); // judged fresh: it answers even if the handler runs past its window
-    const open = live.filter((pid) => !settled(pid)), kept = psEvidence, table = kept?.table;
+    // A cached answer may age out while this call waits for the table, so the kernel reads those pids again too.
+    let open = reads.length ? live : live.filter((pid) => !settled(pid));
+    // T1077: the kernel reader decides just these pids; one `ps -A` of a loaded host outlives its timeout, and every session sharing
+    // it was then told "process status is unknown". What the kernel leaves undecided still reads the table.
+    if (!fresh && open.length)
+        open = await kernelEvidence(open);
+    open = open.filter((pid) => !settled(pid));
+    const kept = psEvidence, table = kept?.table;
     let evidenceAt = null;
     if (fresh || (open.length && (!table || performance.now() - kept.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
         reads.push(evidenceAt = evidenceRead ??= (async () => {
@@ -434,14 +444,24 @@ export async function prefetchProcEvidence(pids = () => [], settled = () => fals
         since.mono = Math.min(since.mono, at);
     return since;
 }
+/** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
+export const leaseEvidenceSink = { keep: null };
+/** Read `pids` from the kernel into the lease evidence cache; returns the ones still undecided. This process's own birth stays with ps. */
+async function kernelEvidence(pids) {
+    const keep = leaseEvidenceSink.keep, want = pids.filter((pid) => pid !== process.pid);
+    if (!keep || !want.length || want.length > PROBE_MAX || !kernelReaderOn())
+        return pids;
+    const at = performance.now(), read = await readKernelProcs(want, KERNEL_READ_MAX_MS);
+    return pids.filter((pid) => { const p = read?.get(pid); return !p || !keep(pid, at, p); });
+}
 let argv0 = null;
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
  *  read none or the read failed, which callers treat as unknown. */
 export const loopArgv0 = () => argv0 && argv0.at >= loopSeams.sinceWall ? argv0.map : null;
 /** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
 export function onEventLoop(since, fn) {
-    const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable };
-    Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall });
+    const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable, sinceCall: loopSeams.sinceCall };
+    Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall, sinceCall: since.call ?? Infinity });
     try {
         return fn();
     }
@@ -572,7 +592,8 @@ export const procReadSeams = {
 };
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */
@@ -587,9 +608,10 @@ export class ProcView {
     constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
     left() { return Math.min(1000, this.deadlineAt - Date.now()); }
     keep(at, reads) {
+        const done = performance.now();
         for (const [pid, p] of reads) {
             if (p)
-                this.seen.set(pid, { at, p });
+                this.seen.set(pid, { at, done, p });
             else
                 this.seen.delete(pid);
         }
@@ -606,7 +628,7 @@ export class ProcView {
         for (const pid of validPids(pids)) {
             this.asked.add(pid);
             const s = this.seen.get(pid);
-            if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS)
+            if (s && s.at >= this.notBefore && now - s.done <= ProcView.VIEW_MAX_AGE_MS)
                 out.set(pid, s.p);
             else
                 missing.push(pid);
@@ -666,9 +688,9 @@ export const _resetProcCache = () => { cache = null; psEvidence = null; probes =
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export function claudeSessionId(pid, start) {
+export function claudeSessionId(pid, start, profile) {
     try {
-        const file = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8")), id = file?.sessionId;
+        const file = JSON.parse(readFileSync(claudeSessionFile(pid, profile), "utf8")), id = file?.sessionId;
         if (typeof id !== "string" || !id.trim())
             return null;
         // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
@@ -690,7 +712,11 @@ export function claudeSessionId(pid, start) {
         return null;
     }
 }
-const claudeSessionFile = (pid) => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions", `${pid}.json`);
+const claudeSessionFile = (pid, profile) => {
+    const env = profile?.env ?? process.env;
+    const dir = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+    return join(profile ? resolve(profile.cwd, dir) : dir, "sessions", `${pid}.json`);
+};
 const PS_LSTART_RE = /^[A-Z][a-z]{2} ([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 const PS_MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
 /** Epoch ms for any recorded start format: `linux:boot:ticks`, `ps-utc:` (UTC lstart), or procTable's
@@ -727,14 +753,23 @@ export function procStartEpochMs(pid) {
     const start = procStart(pid);
     return start ? recordedStartEpochMs(start) : null;
 }
-const grokSessionsFile = () => process.env.MBX_GROK_SESSIONS_FILE || join(process.env.GROK_HOME || join(homedir(), ".grok"), "active_sessions.json");
+/** Resolve a Grok registry in the calling shim's profile, never in the relay's home. */
+export function grokSessionsFile(env = process.env, cwd = process.cwd()) {
+    if (env.MBX_GROK_SESSIONS_FILE)
+        return resolve(cwd, env.MBX_GROK_SESSIONS_FILE);
+    const home = env.HOME || env.USERPROFILE || (env === process.env ? homedir() : undefined);
+    const dir = env.GROK_HOME || (home && join(home, ".grok"));
+    return dir ? resolve(cwd, dir, "active_sessions.json") : null;
+}
 /** The grok CLI tracks live sessions in active_sessions.json: [{session_id, pid, cwd, opened_at}].
  *  T337: this MCP server is that grok process's child, so a pid match names its session. Review:
  *  one process can host several sessions (forks, "+ New Agent") — never guess unless exactly one
  *  row matches; a row older than the process is a reused pid's leftover, never its session. */
-export function grokSessionId(pid) {
+export function grokSessionId(pid, file = grokSessionsFile()) {
+    if (!file)
+        return null;
     try {
-        const rows = JSON.parse(readFileSync(grokSessionsFile(), "utf8"));
+        const rows = JSON.parse(readFileSync(file, "utf8"));
         if (!Array.isArray(rows))
             return null;
         const matches = rows.filter((r) => !!r && typeof r === "object" && r.pid === pid
@@ -753,12 +788,14 @@ export function grokSessionId(pid) {
     } // malformed or half-written file: no session id
 }
 /** grok switches sessions in-process (/new, /clear, /resume): re-read the registry when it changes (review med 7). */
-export function grokSessionTracker(pid) {
+export function grokSessionTracker(pid, file = grokSessionsFile()) {
+    if (!file)
+        return () => null;
     let stamp = null, id = null;
     return () => {
         let next = null;
         try {
-            const s = statSync(grokSessionsFile());
+            const s = statSync(file);
             next = `${s.ino}:${s.size}:${s.mtimeMs}`;
         }
         catch { /* no file yet */ }
@@ -768,7 +805,7 @@ export function grokSessionTracker(pid) {
         }
         if (next !== stamp) {
             stamp = next;
-            id = grokSessionId(pid);
+            id = grokSessionId(pid, file);
         }
         return id;
     };
@@ -777,12 +814,12 @@ export function grokSessionTracker(pid) {
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export function claudeSessionTracker(pid, birth) {
+export function claudeSessionTracker(pid, birth, profile) {
     let stamp = null, id = null;
     return () => {
         let next = null;
         try {
-            const s = statSync(claudeSessionFile(pid));
+            const s = statSync(claudeSessionFile(pid, profile));
             next = `${s.ino}:${s.size}:${s.mtimeMs}`;
         }
         catch { /* no file yet */ }
@@ -793,7 +830,7 @@ export function claudeSessionTracker(pid, birth) {
         if (next !== stamp) {
             // T1075: an unknown birth leaves the file unread for now (re-read on the next call), never trusted.
             const start = birth ? birth() : undefined;
-            id = claudeSessionId(pid, start);
+            id = claudeSessionId(pid, start, profile);
             stamp = start === null ? null : next;
         }
         return id;

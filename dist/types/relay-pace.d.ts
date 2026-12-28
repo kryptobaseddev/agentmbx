@@ -31,8 +31,7 @@ export type RelayTick = {
     moved: number;
 };
 /**
- * One daemon tick's relay work (v2 push and receive), when due. A v1-only relay reports mode "v1" and the caller runs its
- * v1 drain after the LAN pass, as before. Every fetch of the pass is watched for 429 so Retry-After holds the next pass.
+ * Both protocols try due rows before the LAN pass advances their backoff. Watch every fetch for Retry-After.
  */
 export declare function relayTick(node: MbxNode, relay: string, o?: {
     now?: number;

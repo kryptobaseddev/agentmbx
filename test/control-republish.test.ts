@@ -49,7 +49,7 @@ test("T648 current lease holder replaces a former holder's live control endpoint
   writeFileSync(join(f.home, "fixture-key.json"), JSON.stringify(owner), { mode: 0o600 });
   writeFileSync(helper, `#!/usr/bin/env node
 import {readFileSync} from 'node:fs'; import {signData} from ${JSON.stringify(new URL("../src/crypto.ts", import.meta.url).href)};
-const [cmd,file]=process.argv.slice(2); if(cmd!=='sign') process.exit(5);
+const [cmd,file]=process.argv.slice(2); if(cmd==='trusted') { console.log('yes'); process.exit(0); } if(cmd!=='sign') process.exit(5);
 const key=JSON.parse(readFileSync(new URL('./fixture-key.json',import.meta.url),'utf8'));
 console.log(signData(key.privateKey,readFileSync(file,'utf8')));`, { mode: 0o700 });
   const first = await f.start();
@@ -102,6 +102,40 @@ test("T648 Codex hook resume and metadata share one key across release and re-cl
   const base = await current.client.callTool({ name: "mbx_whoami", arguments: {} });
   assert.equal((base.structuredContent as { agent: string }).agent, "reader");
   f.check();
+});
+
+test("T1108 a Codex transport's own state shares its conversation's lease and never replaces its key", async t => {
+  const f = fixture(t, "codex"), server = await f.start();
+  assert.notEqual((await server.call("mbx_identity", { action: "register", name: "reader", role: "reader" })).isError, true);
+  f.check();
+  const held = f.lease();
+  // A call without thread metadata acts as the transport's own state, which learns this one conversation from its binding.
+  const unscoped = () => server.client.callTool({ name: "mbx_whoami", arguments: {} });
+  assert.equal(((await unscoped()).structuredContent as { agent: string }).agent, "reader");
+  f.check();
+  assert.equal(f.lease().token, held.token);
+  assert.equal(f.lease().key_fp, held.key_fp);
+  // The conversation still owns the lease: it can release and claim again.
+  const released = await server.call("mbx_identity", { action: "release" });
+  assert.notEqual(released.isError, true, JSON.stringify(released));
+  assert.notEqual(f.lease().released_at, null);
+  assert.notEqual((await server.call("mbx_identity", { action: "claim", name: "reader" })).isError, true);
+  f.check();
+  await unscoped();
+  f.check();
+});
+
+test("T1108 a lease of this same process whose key no live state holds is re-keyed under the same token", async t => {
+  const f = fixture(t, "codex"), server = await f.start(), pid = server.transport.pid!;
+  f.node.registerAgent("reader");
+  f.node.keepName("codex", f.sid, "reader");
+  const lost = fingerprint(generateKeyPair().publicKey);
+  const held = new IdentityLeases(f.node.store).claim("reader", { pid, start: inspectLeaseProcess(pid).start!, keyFp: lost, cli: "codex", sessionId: f.sid });
+  const who = await server.call("mbx_whoami");
+  assert.equal((who.structuredContent as { agent: string }).agent, "reader", JSON.stringify(who));
+  f.check();
+  assert.equal(f.lease().token, held.token);
+  assert.notEqual(f.lease().key_fp, lost);
 });
 
 test("T648 a released holder's live null-generation endpoint does not block re-claim", async t => {

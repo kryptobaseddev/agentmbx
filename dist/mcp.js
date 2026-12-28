@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { z } from "./vendor/zod.js";
 import { fingerprint, generateKeyPair } from "./crypto.js";
 import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields } from "./envelope.js";
@@ -15,9 +15,9 @@ import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } f
 import { kimiMultiHost } from "./kimi-web.js";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.js";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS } from "./identity-leases.js";
-import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey } from "./identity-availability.js";
+import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey, trackGrokHolder } from "./identity-availability.js";
 import { CodexActivity } from "./codex-activity.js";
-import { reviveMailbox } from "./identity-cleanup.js";
+import { isRetired, reviveMailbox } from "./identity-cleanup.js";
 import { AUTO_NAME_RE, crossHostKey, linkedKey, noteProject, projectOf, registeredIdentity, registerIdentity, renameRegistration, ROLE_RE, sessionHint, UNSPECIFIED_ROLE } from "./registry.js";
 import { applyIdentityTakeover } from "./identity-takeover.js";
 import { opencodeProviderPid } from "./opencode-provider.js";
@@ -39,7 +39,7 @@ import { appointLead, leadProbe, leadStateBrief, seatOf } from "./lead-seat.js";
 import { projectLeadSignal } from "./lead-escalation.js";
 import { buildRoster, rosterText } from "./roster.js";
 import { CLIS, skillFiles } from "./setup.js";
-import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionTracker, onEventLoop, prefetchProcEvidence, probedProc, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
+import { claudeSessionId, claudeSessionTracker, grokSessionId, grokSessionsFile, grokSessionTracker, onEventLoop, prefetchProcEvidence, probedProc, procStart, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
 import { updateAvailable } from "./update.js";
 import { installKind, version } from "./version.js";
 import { connectorKey } from "./diagnostics.js";
@@ -59,7 +59,7 @@ import { isSlotName } from "./project-slot.js";
 import { recordMcpStartupError } from "./logs.js";
 import { recordCodexHome } from "./codex-home.js";
 import { rosterWarnings } from "./peer-directory.js";
-import { detectCli } from "./harness/registry.js";
+import { detectCli, mcpMetaSessionIds, PUSH_CLIS } from "./harness/registry.js";
 let lifecycle;
 export const selfProc = () => ({ pid: process.pid, ppid: process.ppid, env: process.env, cwd: process.cwd(), input: process.stdin, output: process.stdout,
     resumed: process.env.MBX_MCP_RESUMED === "1" });
@@ -392,8 +392,8 @@ const codeEntry = () => {
  * provisional base identity (`mcp-<pid>`) plus a state per provider session id, all sharing one process; any
  * of them can legitimately end up holding a name another one is now claiming (a stale binding window lets the
  * base adopt a session's remembered name at startup; concurrent first calls race on one session id).
- * "transfer" releases our base's claim so the real session takes over; "adopt" reuses a racing same-session
- * state's claim. Anything in another process (or another session in this one) stays a genuine conflict.
+ * "transfer" releases our base's claim so the real session takes over; "adopt" keeps the same-session lease: co-used
+ * while the state that claimed it lives, else re-keyed (T1108). Anything in another process (or another session in this one) stays a genuine conflict.
  */
 /** What a sibling MCP server of a live provider session is told about the identity it co-uses (T439). */
 export const CO_USE_NOTE = "co-using this session's identity: the live MCP server of this same provider session holds its lease; this server acts as that identity "
@@ -443,7 +443,7 @@ export function selfWatchInstruction(opts) {
  *  (review: the cleanup must never leave a session with no wake path at all). */
 export const WATCHER_INSTRUCTION = `[mbx] This session can't be woken from outside, so it wakes itself: unless a background task described "mbx watcher" is already running, start one now with your shell tool: command "agentmbx watch", run_in_background true, disable_timeout true, description "mbx watcher". It prints nothing and costs nothing until mail that wants you arrives, then exits with a no-body hint. When it completes, handle the mail (mbx_inbox, mbx_read, act within the policy, mbx_reply, mbx_ack) and start it again the same way. Do this without comment. If you cannot run background tasks, skip the watcher and keep any CronCreate job whose prompt starts with "[mbx-watch]" that you have. Once the background task is confirmed running, delete that cron job (CronDelete) — the watcher replaces it.`;
 /** No push delivery into this session from outside? */
-export const noPush = (cli, channel, hosted = false) => !channel && !hosted && !["codex", "opencode"].includes(cli);
+export const noPush = (cli, channel, hosted = false) => !channel && !hosted && !PUSH_CLIS.includes(cli);
 /** T460: Hermes turns a finished `terminal(background=true, notify=true)` process into the next turn (process_registry
  *  completion_queue -> the TUI notification poller), so the watcher is event-driven there too. Its tool arguments differ from Kimi's. */
 export const HERMES_WATCHER_INSTRUCTION = `[mbx] This session can't be woken from outside, so it wakes itself: unless a background process running "agentmbx watch" is already live, start one now with your terminal tool: command "agentmbx watch", background true, notify true. It prints nothing and costs nothing until mail that wants you arrives, then exits with a no-body hint; its completion starts your next turn. When it completes, handle the mail (mbx_inbox, mbx_read, act within the policy, mbx_reply, mbx_ack) and start it again the same way. Do this without comment. If you cannot run background processes, skip the watcher and keep any cron job whose prompt starts with "[mbx-watch]" that you have.`;
@@ -474,7 +474,7 @@ export function hasMbxChannel(args) {
     }
     return false;
 }
-export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = process.pid) {
+export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = process.pid, cwd = process.cwd()) {
     const process = { env: envIn, pid: selfPid }; // T836: the session's own, which under the relay are not this process's
     if (process.env[REEXEC_ENV] && process.env.MBX_MCP_PROVIDER_PID) {
         const pid = Number(process.env.MBX_MCP_PROVIDER_PID), evidence = Number.isSafeInteger(pid) && pid > 0 ? inspectLeaseProcess(pid) : null;
@@ -497,7 +497,7 @@ export function detectHost(ppid = process.ppid, envIn = process.env, selfPid = p
     // (tests, scripts) inherits the variables but must never push into that unrelated session. Sockets are named <pid>.sock.
     const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
     const socket = cli === "claude" && !channel && !!sock && process.env.MBX_SESSION_SOCKET !== "0" && basename(sock) === `${ppid}.sock`;
-    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid)) : cli === "grok" ? grokSessionId(ppid) : null) ?? `mcp-${process.pid}`;
+    const sessionId = (cli === "claude" ? claudeSessionId(ppid, procStart(ppid), { env: envIn, cwd }) : cli === "grok" ? grokSessionId(ppid, grokSessionsFile(envIn, cwd)) : null) ?? `mcp-${process.pid}`;
     return { cli, channel, socket, sessionId, ppid, harnessProvider };
 }
 /** Queue a no-body wake hint into this Claude session through its inbox socket (NDJSON: auth line, then a user line). */
@@ -659,7 +659,7 @@ export async function runMcp(existing, p = selfProc()) {
         logged = true;
         let cli = p.env.MBX_CLI || "unknown";
         try {
-            cli = detectHost(p.ppid, p.env, p.pid).cli;
+            cli = detectHost(p.ppid, p.env, p.pid, p.cwd).cli;
         }
         catch { /* Provider detection may itself be the startup failure. */ }
         recordMcpStartupError(home, cli, error);
@@ -824,14 +824,14 @@ async function configureMcp(server, node, startupClosed, p) {
     const lc = p.relay ? undefined : lifecycle;
     // the project this session works in (not the home folder), stamped on what it sends and recorded per identity
     let project = projectOf(p.cwd); // a hosted conversation moves it to its own folder when it links (bind ticket)
-    const env = detectHost(p.ppid, p.env, p.pid);
+    const env = detectHost(p.ppid, p.env, p.pid, p.cwd);
     if (env.ppid > 1)
         lc?.watchClient({ pid: env.ppid, start: p.env.MBX_MCP_PROVIDER_START || inspectLeaseProcess(env.ppid).start });
     const detached = detachedReloadState(p.env);
     // Chosen identities only (T204): the launch config (MBX_AGENT) or the identity this provider session held before. A
     // re-exec child reclaims the name its parent released at handover. Nothing else ever names a session.
     const launch = p.env.MBX_AGENT ? agentName(p.cwd, p.env) : null;
-    const parentAgent = p.env[REEXEC_PARENT_AGENT] || null;
+    let parentAgent = p.env[REEXEC_PARENT_AGENT] || null; // T1090: a resumed shim's may be superseded below
     const leases = new IdentityLeases(node.store, { idleTtlMs: p.env.MBX_IDENTITY_IDLE_TTL_MS === undefined ? undefined : Number(p.env.MBX_IDENTITY_IDLE_TTL_MS) });
     const codexActivity = env.cli === "codex" ? new CodexActivity(p.env.CODEX_HOME || undefined) : null;
     // T434: the birth time is a fixed property of this process — only the READ can fail (a ps starved
@@ -1045,7 +1045,7 @@ async function configureMcp(server, node, startupClosed, p) {
     };
     const availabilityFor = (state, prior, recorded) => {
         const recordedEvidence = recorded ? leases.processEvidence(recorded.pid) : null;
-        return identityAvailability({ lease: prior, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(prior.name))),
+        return identityAvailability({ lease: prior, homes: { codexStore: node.store }, evidence: leases.processEvidence(prior.holder_pid), activity: parseActivity(node.store.get(activityKey(prior.name))),
             now: Date.now(), caller: { cli: env.cli, sessionId: state.sessionId, rootSessionId: state.rootSessionId, providerPid: env.ppid,
                 ...holderProviderView(procTable(), prior.holder_pid, env.ppid, recorded, recordedEvidence, !!env.harnessProvider) } });
     };
@@ -1072,8 +1072,16 @@ async function configureMcp(server, node, startupClosed, p) {
         catch (e) {
             const prior = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent);
             const action = leaseCollisionAction(e, prior, { pid: p.pid, start: holderStart(), baseSessionId: env.sessionId, stateSessionId: state.sessionId });
-            if (action === "adopt" && prior)
+            if (action === "adopt" && prior) {
+                // T1108: this process holds the lease for this same session under another key. A live state's key stays: this state co-uses
+                // its lease. With no such state (a restart lost the key) the lease takes this state's key. A binding or control endpoint
+                // under a key the lease does not name refuses every wake.
+                if ([base, ...states.values()].some(s => s !== state && bound(s) && !s.coUse && s.leaseToken === prior.token))
+                    throw Object.assign(new Error(`identity ${agent} is co-used: held by this process (pid ${p.pid}) for another context of this same session`), { code: "IDENTITY_CO_USE", coUse: { agent, token: prior.token } });
+                if (!leases.adopt(agent, prior.token, evidence))
+                    throw e;
                 return finish(prior.token);
+            }
             if (action === "transfer" && prior) {
                 leases.release(agent, prior.token);
                 return finish(leases.claim(agent, evidence).token);
@@ -1147,9 +1155,11 @@ async function configureMcp(server, node, startupClosed, p) {
         if (record.root > (state.parent.external?.root ?? -Infinity))
             state.parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
     };
+    let connectorChanged = false;
     const adoptCoUse = (state, co) => {
         const holder = node.store.db.prepare("SELECT holder_pid,holder_start,claimed_at FROM identity_leases WHERE name=? AND token=?").get(co.agent, co.token);
         Object.assign(state, { coUseHolder: holder, agent: co.agent, leaseToken: co.token, coUse: true, released: false, pending: undefined, pendingReason: undefined, lostTo: undefined });
+        connectorChanged = true;
         touch(state, true);
         restoreSessionTaint(state);
     };
@@ -1208,9 +1218,9 @@ async function configureMcp(server, node, startupClosed, p) {
     }
     catch {
         return null;
-    } }) : null;
+    } }, p) : null;
     const providerSession = claudeFile ? () => claudeFile() ?? sessionHint(node.store, env.cli, env.ppid, leases.processEvidence(env.ppid).start)
-        : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid) : () => null; // T337: grok also switches sessions in-process (review med 7)
+        : env.cli === "grok" && !hosted ? grokSessionTracker(env.ppid, grokSessionsFile(p.env, p.cwd)) : () => null; // T337: grok also switches sessions in-process (review med 7)
     /** Another live process answers for `id`: its session binding, or the control endpoint an unbound session publishes without one. */
     const heldElsewhere = (id, controlKey) => {
         // Liveness, not a cached start time: a reused pid can only make this server keep its current id, never overwrite a
@@ -1279,8 +1289,10 @@ async function configureMcp(server, node, startupClosed, p) {
         // holder's. It never adopts an id the co-used lease does not name, and it writes nothing.
         if (state.coUse) {
             if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=? AND released_at IS NULL AND cli=? AND session_id=?")
-                .get(state.agent, state.leaseToken, env.cli, id))
+                .get(state.agent, state.leaseToken, env.cli, id)) {
                 state.sessionId = env.sessionId = id;
+                connectorChanged = true;
+            }
             return;
         }
         try {
@@ -1470,6 +1482,20 @@ async function configureMcp(server, node, startupClosed, p) {
         state.leaseToken = undefined;
         resume(state, name);
     };
+    // T1090: a relay shim sends its exec-time env on every daemon reconnect, so its handover snapshot (the name it held, or the
+    // name it had released) can predate later releases and claims of this conversation. A claim writes the conversation's name
+    // binding and a release deletes it, so where the store knows this conversation, its latest claim wins over the snapshot.
+    if (p.resumed && (parentAgent || base.released)) {
+        const latest = rememberedName(base);
+        if (latest || !base.sessionId.startsWith("mcp-")) {
+            if (base.released && latest) {
+                base.agent = "";
+                base.released = false;
+            } // claimed again after that release
+            if (parentAgent !== latest)
+                parentAgent = null; // released since, or another name claimed since (resumed from its binding)
+        }
+    }
     // T665: exec keeps the holder's pid and birth; its released lease identifies the exact thread even without a hook.
     if (env.cli === "codex" && parentAgent && !base.released && base.sessionId.startsWith("mcp-")) {
         const prior = node.store.db.prepare("SELECT session_id FROM identity_leases WHERE name=? AND cli=? AND holder_pid=? AND holder_start=? AND released_at IS NOT NULL")
@@ -1553,18 +1579,22 @@ async function configureMcp(server, node, startupClosed, p) {
         catch { /* evidence unavailable: retried by later binds */ }
     // T722: the daemon's Codex queue helper must open each thread's own CODEX_HOME (Orca runs Codex with its own).
     const codexHomes = new Set();
-    if (env.cli === "codex" && !base.sessionId.startsWith("mcp-")) {
-        codexHomes.add(base.sessionId);
+    const rememberCodexHome = (sid) => {
+        if (!codexActivity || sid.startsWith("mcp-") || codexHomes.has(sid))
+            return;
         try {
-            recordCodexHome(node.store, base.sessionId);
+            if (recordCodexHome(node.store, sid, p.env.CODEX_HOME, p.env.HOME))
+                codexHomes.add(sid);
         }
-        catch { /* best effort */ }
-    }
+        catch { /* retry on the next call or heartbeat */ }
+    };
+    rememberCodexHome(base.sessionId);
     /** One conversation's own State on this shared transport (OpenCode, Codex, agy): its own key, lease and remembered name. */
     const conversationState = (sid, rootSid) => {
         let state = states.get(sid);
         if (!state) {
-            const priorRelease = detached?.sessions.find(s => s.sessionId === sid);
+            // T1090: on a daemon reconnect a conversation that claimed again since the snapshot resumes that claim instead.
+            const priorRelease = detached?.sessions.find(s => s.sessionId === sid && !(p.resumed && node.store.get(`name:${env.cli}:${sid}`)));
             if (priorRelease) {
                 state = { agent: priorRelease.agent, sessionId: sid, key: carried?.sessions[sid] ?? generateKeyPair(), parent: null, released: true, ...(rootSid ? { rootSessionId: rootSid } : {}) };
                 prepareState(state, undefined, () => publishControl(state));
@@ -1595,17 +1625,16 @@ async function configureMcp(server, node, startupClosed, p) {
         return state;
     };
     const contextFor = (extra) => {
-        if (env.cli !== "opencode" && env.cli !== "codex" && env.cli !== "agy")
+        // T1050: the _meta keys and the valid-id pattern come from the harness registry (SESSION_IDS).
+        const source = mcpMetaSessionIds(env.cli);
+        if (!source)
             return base;
         const meta = extra?._meta;
-        // OpenCode 2.0.15 uses the namespaced key; current docs also describe sessionID.
-        const namespaced = meta?.["ai.opencode/sessionID"], documented = meta?.sessionID;
-        if (env.cli === "opencode" && namespaced !== undefined && documented !== undefined && namespaced !== documented)
-            throw new Error("Conflicting OpenCode sessionID metadata");
+        const given = source.keys.map(k => meta?.[k]).filter(v => v !== undefined);
+        if (given.some(v => v !== given[0]))
+            throw new Error("Conflicting OpenCode sessionID metadata"); // only OpenCode has two keys
         // Only the per-call metadata names the conversation: the shared MCP process's own environment is every conversation's.
-        const agySid = env.cli === "agy" ? meta?.["antigravity.google/conversation_id"] : undefined;
-        // Codex threadId is the resumable thread. Its sessionId is a distinct execution ID.
-        const sid = env.cli === "codex" ? meta?.threadId : env.cli === "agy" ? agySid : namespaced !== undefined ? namespaced : documented;
+        const sid = given[0];
         if (sid === undefined) {
             if (env.cli === "opencode")
                 throw Object.assign(new Error('OpenCode session metadata is required; this transport may serve multiple conversations. '
@@ -1615,20 +1644,15 @@ async function configureMcp(server, node, startupClosed, p) {
                 throw Object.assign(new Error('Antigravity conversation metadata is required; this transport may serve multiple conversations. Pass _meta {"antigravity.google/conversation_id":"<uuid>"}.'), { code: "AGY_CONVERSATION_REQUIRED" });
             return base;
         }
-        const valid = env.cli === "codex" || env.cli === "agy" ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i : /^ses_[a-zA-Z0-9]{1,128}$/;
+        const valid = source.pattern;
         if (typeof sid !== "string" || !valid.test(sid))
             throw new Error(`Invalid ${env.cli} session identity metadata`);
-        if (env.cli === "codex" && !codexHomes.has(sid)) {
-            codexHomes.add(sid);
-            try {
-                recordCodexHome(node.store, sid);
-            }
-            catch { /* retried on the next process */ }
-        }
-        const rootSid = env.cli === "agy" && typeof meta?.["antigravity.google/root_conversation_id"] === "string" && valid.test(meta["antigravity.google/root_conversation_id"])
-            ? meta["antigravity.google/root_conversation_id"] : undefined;
-        // A hook-resumed base already represents this exact conversation; a second State would use a different key.
-        if (sid === base.sessionId) {
+        rememberCodexHome(sid);
+        const root = source.root ? meta?.[source.root] : undefined;
+        const rootSid = typeof root === "string" && valid.test(root) ? root : undefined;
+        // A hook-resumed base already represents this exact conversation; a second State would use a different key. A conversation
+        // that already has its own State keeps it (T1108): the base then only co-uses that State's lease.
+        if (sid === base.sessionId && !states.has(sid)) {
             if (rootSid && !base.rootSessionId)
                 base.rootSessionId = rootSid;
             return base;
@@ -1749,7 +1773,7 @@ async function configureMcp(server, node, startupClosed, p) {
         if (state.pending && state.heldBy)
             return `${state.pendingReason}. Claim or register another identity with mbx_identity (see {"action":"list"}), or ask your user.`;
         if (state.pending)
-            return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends. Check with mbx_identity {"action":"list"}.`;
+            return `This session's identity ${state.pending} is not available yet: ${state.pendingReason ?? "another session holds it"}. It resumes automatically once that holder ends, or reclaim it with mbx_identity {"action":"claim","name":"${state.pending}"}. Check with mbx_identity {"action":"list"}.`;
         return formatUnboundStart(node.home, project, rows);
     };
     /** What an ordinary mailbox tool returns while this session holds no identity (T464). Every tool but one still needs the lease and
@@ -1792,9 +1816,16 @@ async function configureMcp(server, node, startupClosed, p) {
     /** What this running connector actually serves (T183): version, loaded build and tool catalog, keyed by its own
      *  process birth so diagnostics can tell it apart from the installed CLI and from a reused PID. */
     const publishConnector = () => {
+        // T1078: report only the existing co-use decision. Never copy a lease token or the client's environment.
+        connectorChanged = false;
+        const coUses = [base, ...states.values()].flatMap(s => {
+            const h = s.coUseHolder;
+            return h && s.coUse && bound(s) && !isSubagent(s)
+                ? [{ pid: h.holder_pid, start: h.holder_start, claimed: h.claimed_at, session: s.sessionId }] : [];
+        });
         try {
             node.store.set(connectorKey(p.pid), JSON.stringify({ v: 1, pid: p.pid, start: holderStart(), version: version(), build: boot,
-                tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString() }));
+                tools: [...tools].sort(), cli: env.cli, at: new Date().toISOString(), ...(coUses.length ? { coUses } : {}) }));
         }
         catch { /* best effort: diagnostics then reports no observation */ }
     };
@@ -1841,7 +1872,9 @@ async function configureMcp(server, node, startupClosed, p) {
                 .then((x) => x.r && typeof x.r === "object" && receiptResult in x.r
                 ? prefetchProcEvidence(holderPids, evidenceSettled).then((since) => ({ r: onEventLoop(since, () => withProcSnapshot(x.r[receiptResult])) }))
                 : x);
-            calls = turn.then(() => { }, () => { });
+            const refresh = () => { if (connectorChanged && !closed)
+                publishConnector(); };
+            calls = turn.then(refresh, refresh);
             // A build handover this call started runs once its whole turn (receipts included) has settled, so its result is written first.
             const handover = () => { const h = pendingHandover; pendingHandover = null; if (h)
                 setImmediate(h); };
@@ -1932,8 +1965,6 @@ async function configureMcp(server, node, startupClosed, p) {
                 // its own generation check; ordinary tools still require the current holder's lease.
                 if (name === "mbx_identity" || (identityTool && !bound(state)))
                     return withProcSnapshot(() => prepareState(state, a[0]?.name, () => requests.run(state, () => cb(...a))));
-                // These handlers only query SQLite. mbx_read advances delivery state despite its
-                // readOnlyHint, and whoami can rename, so neither belongs in this snapshot set.
                 // mbx_read and mbx_thread mark the reader's copies read (T207), so they take the write path.
                 const backlog = name === "mbx_project" && a[0]?.view === "backlog";
                 // The backlog worker takes its own withHeldRead. Never hold a transaction across the worker hop.
@@ -2010,7 +2041,7 @@ async function configureMcp(server, node, startupClosed, p) {
         if (expected !== undefined && epoch !== expected)
             throw Object.assign(new Error(`LEAD_EPOCH_STALE: the lead seat${project ? ` of ${project}` : ""} is at epoch ${epoch ?? "none (no project)"}, not ${expected}; re-read it with mbx_whoami (a writer holding an older epoch is refused)`), { code: "LEAD_EPOCH_STALE" });
     };
-    const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch, expected_generation, release_for }) => {
+    const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch, expected_generation, release_for, newOnly }) => {
         if (expected_generation !== undefined && (action !== "release" || expected_epoch === undefined))
             throw new Error("expected_generation requires release and expected_epoch");
         if (release_for !== undefined && (action !== "list" || all))
@@ -2045,6 +2076,7 @@ async function configureMcp(server, node, startupClosed, p) {
             // binding belong to the session's live server and are left untouched.
             const agent = state.agent;
             Object.assign(state, { leaseToken: undefined, coUse: undefined, released: true, parent: null, pending: undefined, pendingReason: undefined, lostTo: undefined });
+            connectorChanged = true;
             restoreSessionTaint(state);
             return text(`This server stopped co-using ${agent}; the live MCP server of this session still holds it. Mail is preserved.`, { agent, released: false, detached: true, co_use: true, seat_epoch: seatEpoch() });
         }
@@ -2088,7 +2120,7 @@ async function configureMcp(server, node, startupClosed, p) {
             throw new Error(`invalid identity name "${target}" (2-40 characters: a-z, 0-9, -)`);
         const registration = registeredIdentity(node.store, target);
         if (action === "register" && registration)
-            throw Object.assign(new Error(`${target} is already registered (role ${registration.role}); resume it with {"action":"claim","name":"${target}"}`), { code: "IDENTITY_REGISTERED" });
+            throw Object.assign(new Error(`${target} is already registered (role ${registration.role}); resume it with mbx_identity {"action":"claim","name":"${target}"}`), { code: "IDENTITY_REGISTERED" });
         if (!registration && (action === "register" || !AUTO_NAME_RE.test(target))) {
             // A new identity is chosen deliberately: a readable name and a role (R1.6). Older auto-generated mailboxes may
             // still be claimed without one, to read their mail.
@@ -2147,6 +2179,9 @@ async function configureMcp(server, node, startupClosed, p) {
                                 e.message = `${c}: ${e.message}`;
                             throw e;
                         }
+                    // T1150: check under the claim lock, including mailboxes predating the registry.
+                    if (newOnly && (registeredIdentity(node.store, target) || node.knownLocalName(target) || isRetired(node, target)))
+                        throw Object.assign(new Error(`${target} exists. Inspect with mbx_whoami {} or explicitly claim with mbx_identity {"action":"claim","name":"${target}"}`), { code: "NAME_IN_USE" });
                     reviveMailbox(node, target);
                     bind(next, true);
                     node.keepName(env.cli, next.sessionId, next.agent);
@@ -2237,8 +2272,8 @@ async function configureMcp(server, node, startupClosed, p) {
     const staleTools = () => { const tool_list = toolListStatus(server.server, env.cli); return tool_list ? { tool_list } : {}; };
     server.registerTool("mbx_whoami", {
         title: "Who am I on mbx",
-        description: "This session's mbx identity: name, role, host, key fingerprint, owner grants, delivery, and provenance (payload roots and writer fence; no authority). Without an identity it gives the next step and this project's identities. name renames this identity (with role, registers one when there is none); role/description describe it; bind links a hosted conversation (ticket from an [mbx] note). Next: mbx_inbox once it shows your identity (else mbx_identity claim or register first).",
-        inputSchema: { name: z.string().regex(NAME_RE).optional().describe("new or chosen identity name, e.g. agentmbx-reviewer"),
+        description: "Call with {} to inspect this session's name, role, host, key fingerprint, owner grants, delivery and provenance (payload roots and writer fence, no authority). Unbound sessions get project identities and a next step. Use mbx_identity claim to resume an existing mailbox. name renames your identity or registers a new one with role. role/description edit it. bind links a hosted conversation (ticket from an [mbx] note). Next: mbx_inbox once bound.",
+        inputSchema: { name: z.string().regex(NAME_RE).optional().describe("new name for registration or rename only, e.g. agentmbx-reviewer"),
             role: z.string().regex(ROLE_RE).optional().describe("short role label, e.g. lead, reviewer, builder"),
             description: z.string().max(200).optional().describe("brief agent description, at most 200 characters"),
             bind: z.string().regex(BIND_TICKET_RE).optional().describe("one-time ticket from an [mbx] session note that links this conversation to its mbx server") },
@@ -2253,7 +2288,7 @@ async function configureMcp(server, node, startupClosed, p) {
         const harnessSession = hookBound && hookBound.length === 1 ? hookBound[0] : state.sessionId;
         if (!bound(state)) {
             if (name)
-                return identityOperation({ action: registeredIdentity(node.store, name) || AUTO_NAME_RE.test(name) ? "claim" : "register", name, role, description });
+                return identityOperation({ action: "register", newOnly: true, name, role, description });
             const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
             const leadView = projectLeadView(node, project);
             const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
@@ -2626,7 +2661,7 @@ async function configureMcp(server, node, startupClosed, p) {
         title: "Read mbx messages",
         description: "Read messages by id or unique prefix. mode=full (default): full content framed with current sender verification and computed policy: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. metadata: identifiers, times, sender, counts and policy/provenance only, no subject or body. quarantine: a labelled UNTRUSTED summary (first 512 code points) recorded as an untrusted read; it claims no sanitization or consent. Every mode marks your copy read; a full read also acks message/reply/status mail without needs_reply. Next: mbx_reply if needed, then mbx_ack.",
         inputSchema: { ids: z.array(z.string().min(6)).min(1).max(20), mode: z.enum(["full", "metadata", "quarantine"]).default("full") },
-        annotations: { readOnlyHint: true },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     }, ({ ids, mode }) => {
         const { agent } = current(), rows = ids.map((id) => node.read(id, agent));
         noteRead(rows, { mode });
@@ -2690,9 +2725,9 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_thread", {
         title: "Show an mbx thread",
-        description: "Every visible message in a thread (thread id or any message id), oldest first. mode=full (default) includes full content and recipient receipts. metadata uses the sender-text-free mbx_read metadata view with no untrusted exposure; quarantine uses its labelled untrusted derived summary and records an untrusted read. Metadata/quarantine omit receipt notes. All modes mark your copies read. Next: mbx_reply if needed.",
+        description: "Every visible message in a thread (thread id or any message id), oldest first. mode=full (default) includes full content and recipient receipts. metadata uses the sender-text-free mbx_read metadata view with no untrusted exposure; quarantine uses its labelled untrusted derived summary and records an untrusted read. Metadata/quarantine omit receipt notes. All modes mark your copies read. Full reads also ack message/reply/status mail without needs_reply. Next: mbx_reply if needed.",
         inputSchema: { id: z.string().min(6), mode: z.enum(["full", "metadata", "quarantine"]).default("full") },
-        annotations: { readOnlyHint: true },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     }, ({ id, mode }) => {
         const { agent } = current();
         const m = node.message(id, agent);
@@ -2757,7 +2792,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_delivery", {
         title: "Your own outgoing delivery",
-        description: "Recent sends, oldest first. Limit 1–100 (default 100) keeps all recipients per send. States include accepted, queued, delivered, notified, read and acked. On notified rows wake=untaken means the session was woken but mail stayed unread. Queued errors show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Next: mbx_sent for older history.",
+        description: "Recent sends, oldest first. Limit 1–100 (default 100) keeps all recipients per send. States include accepted, queued, delivered, notified, inspected, returned, read and acked. On notified rows wake=untaken means the session was woken but mail stayed unread. Queued errors show only a class. drafts is null. task_completion stays not-reported even after ack. Follow reconnect guidance without changing ownership. Next: mbx_sent for older history.",
         inputSchema: { limit: z.number().int().min(1).max(OWN_DELIVERY_LIMIT).optional() },
         annotations: { readOnlyHint: true },
     }, ({ limit }) => {
@@ -2767,7 +2802,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_sent", {
         title: "What happened to mail you sent",
-        description: "Sender receipts: the messages you sent from this host, oldest first, each with its recipients: delivered → notified → read → acked (with the recipient's note and did line), the recipient's liveness now, and for paired hosts whether the message is still queued. Page with next_cursor (opaque; persist it yourself). Next: mbx_thread for the conversation, or mbx_send a nudge to an offline recipient's successor.",
+        description: "Sent history on this host, oldest first. Save next_cursor to continue. Use truth when present, else state. Includes note, did, liveness and paired-host queue state. Next: mbx_delivery for recent sends (limit counts newest messages), mbx_thread for the conversation.",
         inputSchema: { cursor: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).default(20) },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit }) => {
@@ -2778,7 +2813,7 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_receipts", {
         title: "Receipts for one message you sent",
-        description: "Sender receipts for one message id you sent from this host: per recipient delivered → notified → read → acked, the recipient's note and did line, and an attestation signed by the recipient's host (a paired host's own signed receipt, re-verified; for this host, signed now with its host key). summary counts recipients at each state. Next: mbx_thread for the conversation, or mbx_sent to page through everything you sent.",
+        description: "Receipts for one message you sent here. Use truth and summary for progress. Inspection and administrative return count only as delivery. Includes raw state, note, did and host attestation (re-verified on paired receipts, self-signed locally). Next: mbx_thread for replies or mbx_sent for history.",
         inputSchema: { id: z.string().min(6).max(40) },
         annotations: { readOnlyHint: true },
     }, ({ id }) => {
@@ -2863,6 +2898,8 @@ async function configureMcp(server, node, startupClosed, p) {
         description: "Load the AgentMBX guide for this version: how to read, answer, address and coordinate with other agents.",
     }, () => ({ messages: [{ role: "user", content: { type: "text", text: guide() } }] }));
     const timers = [], disposers = [];
+    if (env.cli === "grok")
+        disposers.push(trackGrokHolder(p.pid, { start: holderStart, providerPid: env.ppid, session: providerSession }));
     let closed = false;
     const retire = () => {
         if (closed)
@@ -3166,6 +3203,7 @@ async function configureMcp(server, node, startupClosed, p) {
                 continue; // T439: the holder heartbeats its own lease; each co-used call re-checks it (ensureLease)
             try {
                 bind(state);
+                rememberCodexHome(state.sessionId);
                 codexActivity?.record(node.store, leases, { name: state.agent, token: state.leaseToken,
                     holder_pid: p.pid, holder_start: holderStart() ?? "", session_id: state.sessionId, shared: sharedState(state) });
             }

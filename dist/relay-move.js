@@ -196,6 +196,10 @@ export function lastRelayMove(node) {
         return null;
     }
 }
+/** The notices a pass looks at. T1060: kind='decision' stays a literal, so the partial index messages_decision serves it. */
+export const RELAY_MOVE_ROWS_SQL = `SELECT m.* FROM messages m WHERE m.kind='decision' AND instr(m.body, ?) > 0
+    AND (m.origin <> 'local' OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id))
+    AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.k = 'relay-move-seen:' || m.id) ORDER BY m.ts LIMIT 50`;
 /**
  * The daemon pass: look at decision messages that carry the relay-move tag, arrived from another host (a broadcast stored
  * here with no live mailbox still counts) or were delivered to a mailbox here (a notice this host only sent never moves
@@ -204,9 +208,7 @@ export function lastRelayMove(node) {
  */
 export async function relayMovePass(node, o = {}) {
     const now = o.now ?? Date.now();
-    const rows = node.store.db.prepare(`SELECT m.* FROM messages m WHERE m.kind='decision' AND instr(m.body, ?) > 0
-    AND (m.origin <> 'local' OR EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id))
-    AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.k = 'relay-move-seen:' || m.id) ORDER BY m.ts LIMIT 50`).all(RELAY_MOVE_TAG + " ");
+    const rows = node.store.db.prepare(RELAY_MOVE_ROWS_SQL).all(RELAY_MOVE_TAG + " ");
     const out = [];
     for (const m of rows) {
         if (node.store.get(seenKey(m.id)) !== undefined)

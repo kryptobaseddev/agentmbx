@@ -58,6 +58,7 @@ export interface LivenessOptions {
 }
 /** Everything a liveness answer needs, already read. The identity inventory builds one from its own snapshot. */
 export interface LivenessSnapshot {
+    homes?: AvailabilityInput["homes"];
     /** Names the caller wants answered. */
     names: readonly string[];
     leases: readonly IdentityLease[];

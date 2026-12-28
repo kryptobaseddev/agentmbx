@@ -3,7 +3,7 @@
 // It never touches ~/.local/share/agentmbx or the live daemon: every child gets a built-from-scratch environment.
 //
 //   node bench/integration.ts [--n 30] [--baseline <dir of an installed agentmbx package>] [--only cli,rpc,mcp,hook,e2e,cold,rss] [--json <file>] [--seed 10000] [--stages]
-//     [--others 5] [--idle 2100]
+//     [--others 5] [--idle 2100] [--gap 300]
 //
 // --seed <n> (T958) pre-fills each store with n 1 KiB messages (direct mail both ways and a 4-recipient group) before the daemon
 // starts, so the rows show a lived-in store, as CLEO's replay of 10k messages does. MBXRPC1 send rows then send 1 KiB bodies.
@@ -38,6 +38,9 @@ const STAGES = process.argv.includes("--stages");
 const OTHERS = Math.max(0, Number(arg("others") ?? 0));
 /** --idle (T1071): each e2e trial first waits this many ms more, so the sender is idle past the process table's 2 s window. */
 const IDLE = Math.max(0, Number(arg("idle") ?? 0));
+/** --gap (T1092): this many ms of quiet before each pooled MBXRPC1 call, as CLEO's harness paces its sends (it reads a notification
+ *  and the delivery rows between them), so the daemon's caches age between calls as they do there. */
+const GAP = Math.max(0, Number(arg("gap") ?? 0));
 /** --stages: each MBXRPC1 send and inbox row's timed samples, stage by stage (ms). */
 const stageSamples = new Map<string, Map<string, number[]>>();
 function addStages(row: string, i: number, stages: Record<string, number> | undefined) {
@@ -112,16 +115,17 @@ function run(cmd: string, args: string[], env: Record<string, string>, cwd: stri
   }));
 }
 
-/** The build's real `agentmbx daemon`, isolated by its world; ready once its control socket accepts connections. */
+/** Only the macOS daemon starts the control socket. Other hosts still serve the local mailbox. */
 async function startDaemon(b: Build, w: World): Promise<ChildProcess> {
   const d = spawn(process.execPath, [join(b.pkg, "bin", "agentmbx.js"), "daemon"], { env: STAGES ? { ...w.env, MBX_RPC_STAGES: "1" } : w.env, cwd: w.proj, stdio: ["ignore", "pipe", "pipe"] });
   let log = ""; d.stdout!.on("data", (x) => { log += x; }); d.stderr!.on("data", (x) => { log += x; });
   const sock = join(w.home, "mcp.sock");
   for (let i = 0; i < 200; i++) {
-    if (d.exitCode !== null) throw new Error(`daemon exited: ${log}`);
-    if (existsSync(sock) && /listening/.test(log)) return d;
+    if (d.exitCode !== null || d.signalCode !== null) throw new Error(`daemon exited: ${log}`);
+    if (/listening/.test(log) && (process.platform !== "darwin" || existsSync(sock))) return d;
     await sleep(50);
   }
+  d.kill(); // The caller cannot add a failed start to its cleanup list.
   throw new Error(`daemon not ready: ${log}`);
 }
 
@@ -229,18 +233,21 @@ for (const f of [() => hook("prompt"), () => hook("prompt"), () => post(), () =>
 const rows = {}, proven = {};
 const time = async (name, f, check) => { if (check) { const r = await check(); proven[name] = r.code === 0; }
   const xs = []; for (let i = 0; i < N + WARM; i++) { const r = await f(); if (r.code !== 0) fail(name + " exited " + r.code + ": " + r.err.slice(0, 300)); if (i >= WARM) xs.push(r.ms); } rows[name] = xs; };
-await time("Claude prompt hook, fast path (MBXHOOK1 via the launcher)", () => hook("prompt"), () => hook("prompt", noNode));
+if (process.env.MBXB_CONTROL) await time("Claude prompt hook, fast path (MBXHOOK1 via the launcher)", () => hook("prompt"), () => hook("prompt", noNode));
 await time("Claude prompt hook, node path (MBX_HOOK_FASTPATH=0)", () => hook("prompt", launcher, { MBX_HOOK_FASTPATH: "0" }));
+// A full prompt can advance the marker. Consume that change before measuring the no-change path.
+if ((await post()).code !== 0) fail("post-tool marker priming failed");
 await time("Claude post-tool hook, claude-posttool.sh (nothing new)", () => post(), () => post(noNode));
-await time("Claude Stop hook, fast path (MBXSTOP1 via the launcher)", () => hook("stop"), () => hook("stop", noNode));
+if (process.env.MBXB_CONTROL) await time("Claude Stop hook, fast path (MBXSTOP1 via the launcher)", () => hook("stop"), () => hook("stop", noNode));
 mcp.stdin.end(); process.stdout.write(JSON.stringify({ rows, proven }) + "\n");
 await new Promise((r) => { mcp.once("close", r); setTimeout(r, 3000); }); process.exit(0);
 `;
 
-async function timed(n: number, f: (i: number) => Promise<unknown>): Promise<Stats> {
+/** `gap` (--gap): ms of quiet before each timed call, outside its time. */
+async function timed(n: number, f: (i: number) => Promise<unknown>, gap = 0): Promise<Stats> {
   for (let i = 0; i < WARMUP; i++) await f(-1 - i);
   const xs: number[] = [];
-  for (let i = 0; i < n; i++) { const t0 = now(); await f(i); xs.push(now() - t0); }
+  for (let i = 0; i < n; i++) { if (gap) await sleep(gap); const t0 = now(); await f(i); xs.push(now() - t0); }
   return stats(xs);
 }
 /** Resident set size in MB: the median of 5 ps samples 500 ms apart (one sample moves with the garbage collector). */
@@ -263,6 +270,8 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
   try {
     await seed(b, w, await freePort(), others.map((o) => o.c.pid!));
     daemon = await startDaemon(b, w); children.push(daemon);
+    const control = existsSync(join(w.home, "mcp.sock"));
+    const via = control ? "relay shim" : "in-process fallback";
     if (ONLY.has("rss")) { await sleep(3000); out.set("RSS daemon idle at start (MB)", { mb: await rssMb(daemon.pid!) }); }
     const { launcherScript } = await import(pathToFileURL(join(b.lib, "launcher.js")).href) as { launcherScript: (t: { node: string; entry: string }) => string };
     const launcher = join(w.root, "agentmbx");
@@ -304,25 +313,25 @@ async function measure(b: Build, hasRpc: boolean): Promise<Map<string, Result>> 
     }
 
     if (ONLY.has("rpc")) {
-      if (!hasRpc) for (const v of ["version", "status", "inbox", "send"]) out.set(`MBXRPC1 ${v}`, { na: "no MBXRPC1" });
+      if (!control || !hasRpc) for (const v of ["version", "status", "inbox", "send"]) out.set(`MBXRPC1 ${v}`, { na: control ? "no MBXRPC1" : "no daemon control socket" });
       else {
         const r = rpcConnection(join(w.home, "mcp.sock")); await r.ready;
         const ok = async (verb: string, args: Record<string, unknown>, row?: string, i = -1) => {
           const x = await r.call(verb, args); if (!x.ok) throw new Error(`rpc ${verb}: ${x.error?.code} ${x.error?.message}`);
           if (row) { addStages(`${b.label} ${b.version}: ${row}`, i, x.stages); addClient(`${b.label} ${b.version}: ${row}`, i, x); }
         };
-        const rsel = { as: "bench-a", cli: "claude", session: sid };
+        const rsel = { as: "bench-a", cli: "claude", session: sid }, paced = (n: number, f: (i: number) => Promise<unknown>) => timed(n, f, GAP);
         out.set("MBXRPC1 version", await timed(N, () => ok("version", {})));
-        out.set("MBXRPC1 status", await timed(N, (i) => ok("status", { cli: "claude", session: sid }, "MBXRPC1 status", i)));
+        out.set("MBXRPC1 status", await paced(N, (i) => ok("status", { cli: "claude", session: sid }, "MBXRPC1 status", i)));
         // T961: the inbox's default page (unread, up to 500), --all and --from, each split by stage.
         for (const [row, extra] of [["MBXRPC1 inbox", {}], ["MBXRPC1 inbox --all", { all: true }], ["MBXRPC1 inbox --from bench-sink", { from: "bench-sink" }]] as const)
-          out.set(row, await timed(N, (i) => ok("inbox", { ...rsel, ...extra }, row, i)));
+          out.set(row, await paced(N, (i) => ok("inbox", { ...rsel, ...extra }, row, i)));
         const body = SEED ? KIB : "body";
-        out.set("MBXRPC1 send", await timed(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body }, "MBXRPC1 send", i)));
-        out.set("MBXRPC1 send to a group of 4", await timed(N, (i) => ok("send", { ...rsel, to: GROUP, subject: `rpc group ${i}`, body }, "MBXRPC1 send to a group of 4", i)));
+        out.set("MBXRPC1 send", await paced(N, (i) => ok("send", { ...rsel, to: "bench-sink", subject: `rpc ${i}`, body }, "MBXRPC1 send", i)));
+        out.set("MBXRPC1 send to a group of 4", await paced(N, (i) => ok("send", { ...rsel, to: GROUP, subject: `rpc group ${i}`, body }, "MBXRPC1 send to a group of 4", i)));
         // T966: CLEO's recipients are live sessions, so its sends also wake them (the first one pushes; the rest batch).
         await liveB();
-        out.set("MBXRPC1 send to a live session (wake target)", await timed(N, (i) => ok("send", { ...rsel, to: "bench-b", subject: `rpc live ${i}`, body }, "MBXRPC1 send to a live session (wake target)", i)));
+        out.set("MBXRPC1 send to a live session (wake target)", await paced(N, (i) => ok("send", { ...rsel, to: "bench-b", subject: `rpc live ${i}`, body }, "MBXRPC1 send to a live session (wake target)", i)));
         r.close();
         // CLEO's shape (T958): the caller runs under two shells below the session's process, so its lease check walks parents.
         const nestedRow = "MBXRPC1 send from a nested shell", client = join(w.root, "rpc-client.mjs");
@@ -349,6 +358,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
     }
 
     if (ONLY.has("hook")) {
+      if (!control) out.set("Claude relay hooks", { na: "no daemon control socket" });
       // The fast paths need the daemon's MBXHOOK1/MBXSTOP1 answers and the sh posttool marker check; each row is proven first (see HOOK_PROVIDER).
       const script = join(w.root, "hook-provider.mjs"), noNode = join(w.root, "agentmbx-no-node");
       writeFileSync(script, HOOK_PROVIDER);
@@ -356,7 +366,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
       if (cut < 0) throw new Error("launcher has no node section to cut");
       writeFileSync(noNode, `${text.slice(0, cut)}\nexit 97\n`, { mode: 0o755 });
       const r = JSON.parse((await run(process.execPath, [script, launcher, noNode, join(b.pkg, "skill", "scripts", "claude-posttool.sh"), String(N), String(WARMUP)],
-        { ...w.env, MBX_AGENT: "bench-hook", MBX_CLI: "claude" }, w.proj)).stdout.trim().split("\n").pop()!) as { rows?: Record<string, number[]>; proven?: Record<string, boolean>; error?: string };
+        { ...w.env, MBX_AGENT: "bench-hook", MBX_CLI: "claude", MBXB_CONTROL: control ? "1" : "" }, w.proj)).stdout.trim().split("\n").pop()!) as { rows?: Record<string, number[]>; proven?: Record<string, boolean>; error?: string };
       if (r.error) throw new Error(`hook rows: ${r.error}`);
       const unproven = Object.keys(r.rows!).filter((k) => r.proven![k] === false);
       if (unproven.length) throw new Error(`${b.version}: the fast path did not answer without node (the no-node launcher exited nonzero): ${unproven.join("; ")}`);
@@ -367,8 +377,8 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
       out.set("MCP mbx_inbox (in-process)", await timed(N, () => tool(a.client, "mbx_inbox", {})));
       out.set("MCP mbx_send (in-process)", await timed(N, (i) => tool(a.client, "mbx_send", { to: ["bench-sink"], subject: `mcp ${i}`, body: "body", kind: "message" })));
       const rel = await mcpSession(b, w, "bench-relay", {}, true, launcher); clients.push(rel.client);
-      out.set("MCP mbx_inbox (relay shim)", await timed(N, () => tool(rel.client, "mbx_inbox", {})));
-      out.set("MCP mbx_send (relay shim)", await timed(N, (i) => tool(rel.client, "mbx_send", { to: ["bench-sink"], subject: `relay ${i}`, body: "body", kind: "message" })));
+      out.set(`MCP mbx_inbox (${via})`, await timed(N, () => tool(rel.client, "mbx_inbox", {})));
+      out.set(`MCP mbx_send (${via})`, await timed(N, (i) => tool(rel.client, "mbx_send", { to: ["bench-sink"], subject: `relay ${i}`, body: "body", kind: "message" })));
     }
 
     if (ONLY.has("e2e")) {
@@ -399,7 +409,8 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
       out.set("E2E send to wake (in-process MCP)", await e2e("bench-b", "tok-b"));
       const cSess = await mcpSession(b, w, "bench-c", { CLAUDE_CODE_MESSAGING_SOCKET: inbox.path, CLAUDE_CODE_MESSAGING_TOKEN: "tok-c" }, true, launcher); clients.push(cSess.client);
       await tool(cSess.client, "mbx_whoami", {});
-      try { out.set("E2E send to wake (relay shim)", await e2e("bench-c", "tok-c")); } catch (e) { out.set("E2E send to wake (relay shim)", { na: (e as Error).message }); }
+      const row = `E2E send to wake (${via})`;
+      try { out.set(row, await e2e("bench-c", "tok-c")); } catch (e) { out.set(row, { na: (e as Error).message }); }
       db.close();
     }
 
@@ -414,7 +425,7 @@ c.end(); process.stdout.write(JSON.stringify(out));`);
         return stats(xs);
       };
       out.set("MCP cold start to initialize (in-process)", await cold(false));
-      out.set("MCP cold start to initialize (relay shim)", await cold(true));
+      out.set(`MCP cold start to initialize (${via})`, await cold(true));
     }
 
     if (ONLY.has("rss")) {
@@ -452,7 +463,7 @@ async function main() {
   const baseRes = baseline ? await measure(baseline, existsSync(join(baseline.lib, "daemon-rpc.js"))) : new Map<string, Result>();
   const rows = [...new Set([...curRes.keys(), ...baseRes.keys()])];
   const lines = [
-    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z${SEED ? ` on a store seeded with ${SEED} 1 KiB messages` : ""}${OTHERS ? ` with ${OTHERS} other live sessions` : ""}${IDLE ? `, ${IDLE} ms idle before each e2e trial` : ""} on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
+    `Measured ${new Date().toISOString().slice(0, 16).replace("T", " ")}Z${SEED ? ` on a store seeded with ${SEED} 1 KiB messages` : ""}${OTHERS ? ` with ${OTHERS} other live sessions` : ""}${IDLE ? `, ${IDLE} ms idle before each e2e trial` : ""}${GAP ? `, ${GAP} ms quiet before each pooled MBXRPC1 call (outside its time)` : ""} on ${cpus()[0]?.model ?? "?"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${process.platform} ${process.arch}, node ${process.version}, load average ${loadavg().map((x) => x.toFixed(2)).join(" ")}; N=${N} timed runs per flow after ${WARMUP} warm-up runs. Times in ms.`,
     "",
     `| Flow | Baseline ${baseline?.version ?? "(none)"} p50 / p95 | Current ${current.version} p50 / p95 | Current p99 / max | Speedup (p50) |`,
     "|---|---|---|---|---|",
@@ -478,14 +489,19 @@ async function main() {
     for (const [row, segs] of clientSamples) {
       const totals = segs.get("client total") ?? [], st = stageSamples.get(row);
       const worst = totals.map((ms, i) => ({ ms, i })).filter((x) => x.ms !== undefined).sort((x, y) => y.ms - x.ms).slice(0, 3);
-      const parts = (i: number) => [...(st ?? new Map()), ...segs].filter(([k]) => k !== "client total" && k !== "daemon: line to answer")
-        .map(([k, xs]) => [k, xs[i] ?? 0] as const).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k, v]) => `${k} ${v.toFixed(2)}`).join("; ");
+      // T1092: the daemon's span less its stages is time no stage saw (a queue before the request ran, or after its answer).
+      const unstaged = (i: number) => Math.max(0, (segs.get("daemon: line to answer")?.[i] ?? 0) - [...(st ?? new Map<string, number[]>()).values()].reduce((a, xs) => a + (xs[i] ?? 0), 0));
+      const parts = (i: number) => [...[...(st ?? new Map()), ...segs].filter(([k]) => k !== "client total" && k !== "daemon: line to answer")
+        .map(([k, xs]) => [k, xs[i] ?? 0] as const), ...(segs.has("daemon: line to answer") ? [["daemon: outside its stages", unstaged(i)] as const] : [])].sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k, v]) => `${k} ${v.toFixed(2)}`).join("; ");
       lines.push(`- ${row}: ${worst.map((w) => `#${w.i} ${w.ms.toFixed(1)} (${parts(w.i)})`).join(" | ")}`);
     }
   }
   process.stdout.write(lines.join("\n") + "\n");
   const json = arg("json");
-  if (json) writeFileSync(json, JSON.stringify({ baseline: Object.fromEntries(baseRes), current: Object.fromEntries(curRes) }, null, 2));
+  // T1092: --stages also writes every timed call's stages and client segments, row by row, so one stalled call can be read whole.
+  const calls = Object.fromEntries([...new Set([...stageSamples.keys(), ...clientSamples.keys()])].map((row) => [row, Array.from({ length: N }, (_, i) =>
+    Object.fromEntries([...(stageSamples.get(row) ?? []), ...(clientSamples.get(row) ?? [])].filter(([, xs]) => xs[i] !== undefined).map(([k, xs]) => [k, xs[i]])))]));
+  if (json) writeFileSync(json, JSON.stringify({ baseline: Object.fromEntries(baseRes), current: Object.fromEntries(curRes), ...(STAGES ? { calls } : {}) }, null, 2));
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) await main();

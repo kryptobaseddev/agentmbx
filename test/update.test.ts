@@ -113,6 +113,28 @@ test("daemon check runs once per 24 h, notifies once per version, and feeds the 
   assert.equal(updateAvailable(store), null);
 });
 
+test("T883: a custom launchd update never kicks the default job or a different installation", async t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-custom-job-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, "Library/LaunchAgents"), label = "com.agentmbx.test", log = join(home, "calls");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(home, "launchctl"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n', { mode: 0o755 });
+  // Exercise the macOS path in a separate process on Linux CI too. Only the recorder is on its PATH.
+  const restart = () => promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { restartDaemon } from "./src/update.ts";
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    restartDaemon("/opt/agentmbx");
+  `], { env: { HOME: home, PATH: home, MBX_SERVICE_LABEL: label } });
+  writeFileSync(join(dir, "com.agentmbx.daemon.plist"), "<string>/opt/agentmbx</string>");
+  const unit = join(dir, label + ".plist");
+  writeFileSync(unit, "<string>/other/agentmbx</string>");
+  await restart();
+  assert.equal(existsSync(log), false);
+  writeFileSync(unit, "<string>/opt/agentmbx</string>");
+  await restart();
+  assert.equal(readFileSync(log, "utf8").trim(), `kickstart -k gui/${process.getuid!()}/${label}`);
+});
+
 // Build the real SEA under a throwaway root. Only the test managers are on the CLI's PATH.
 test("standalone CLI installs and removes its service, then checks and replaces only its own binary", async t => {
   const vars = process.config.variables;
@@ -151,6 +173,7 @@ test("standalone CLI installs and removes its service, then checks and replaces 
   const stopped = readFileSync(log, "utf8").trim().split("\n").at(-1);
   assert.equal(stopped, mac ? `launchctl bootout gui/${process.getuid!()}/${label}` : "systemctl --user disable --now agentmbx.service");
   if (mac) assert.equal(existsSync(unit), false);
+  if (mac) await cli("daemon", "install");
 
   const body = JSON.stringify(manifest);
   publish(body, signData(key.privateKey, body));
@@ -165,7 +188,8 @@ test("standalone CLI installs and removes its service, then checks and replaces 
     assert.match((await cli("version")).stdout, /1\.0\.0 \(sea,/);
   } finally { files.set(url, asset); }
   assert.match((await cli("update", "--yes")).stdout, /installed agentmbx 9\.9\.9/);
-  if (!mac) assert.equal(readFileSync(log, "utf8").trim().split("\n").at(-1), "systemctl --user restart agentmbx");
+  assert.equal(readFileSync(log, "utf8").trim().split("\n").at(-1),
+    mac ? `launchctl kickstart -k gui/${process.getuid!()}/${label}` : "systemctl --user restart agentmbx");
   assert.deepEqual(readFileSync(binary), asset);
   assert.equal((await cli("version")).stdout.trim(), "fake agentmbx 9.9.9");
 });

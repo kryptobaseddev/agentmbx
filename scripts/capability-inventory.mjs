@@ -32,9 +32,11 @@ export function surfaces({ discoverTests = true } = {}) {
   // CLI: the first one or two words of each "agentmbx …" line in HELP (a second word counts when it is a plain subcommand).
   const cli = source["src/cli.ts"];
   const help = cli.slice(cli.indexOf("const HELP = `"), cli.indexOf("`;", cli.indexOf("const HELP = `")));
+  // The top-level help abbreviates the delegated remote commands.
+  const remoteHelp = source["src/remote.ts"]?.match(/const REMOTE_HELP = `([^`]*)`/)?.[1] ?? "";
   // Expand "receipts subscribe [flags] | receipts unsubscribe" only for the
   // same verb. A pipe between options or argument values is not a command.
-  const usage = help.replace(/^ +agentmbx ([a-z][a-z0-9-]*) .*$/gm,
+  const usage = (help + "\n" + remoteHelp).replace(/^ +agentmbx ([a-z][a-z0-9-]*) .*$/gm,
     (line, verb) => line.replaceAll(" | " + verb + " ", " | agentmbx " + verb + " "));
   const cmds = uniq([...usage.matchAll(/agentmbx ([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)(?: (?!agentmbx)([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*))?/g)]
     .flatMap(([, verb, actions]) => {
@@ -45,7 +47,7 @@ export function surfaces({ discoverTests = true } = {}) {
   for (const c of cmds.sort()) {
     const words = c.split(" ");
     const re = new RegExp(`["'\`](?:${esc(words[0])})["'\`][^\\n]*${words[1] ? `["'\`]${esc(words[1])}["'\`]` : ""}|agentmbx ${esc(c)}\\b|bin/agentmbx\\.js"?\\)?,?\\s*\\[?[^\\n]*["']${esc(words[0])}["']${words[1] ? `,\\s*["']${esc(words[1])}["']` : ""}`);
-    add("cli", c, "src/cli.ts", testsMatching(re));
+    add("cli", c, words[0] === "remote" ? "src/remote.ts" : "src/cli.ts", testsMatching(re));
   }
 
   // MCP: tools, resources and prompts registered by the server (the probe registrations near the top are excluded by line).
@@ -88,19 +90,59 @@ export function surfaces({ discoverTests = true } = {}) {
     const exported = new RegExp(`export (?:async )?function ${name}\\b|export const ${name}\\b`);
     const owner = new RegExp(`node\\.${name}\\(`).test(daemon) ? "src/node.ts"
       : paths.find(f => exported.test(source[f])) ?? "src/cli.ts";
-    add("daemon-job", j, owner, testsMatching(new RegExp(`\\b${name}\\b`)));
+    add("daemon-job", j, owner, testsMatching(new RegExp(`\\b${name}\\s*\\(`)));
   }
 
-  // Modules: every src file and the test files that import it.
-  for (const f of srcFiles) { const base = f.replace(/\.ts$/, ""); add("module", `src/${f}`, `src/${f}`, testsMatching(new RegExp(`src/${esc(base)}\\.(?:ts|js)["']`))); }
+  // Index candidate imports once, including URLs used by child processes. Only reviewed links feed reports.
+  const imports = new Map();
+  // shortcut: literal paths only, extend when tests add new child-process import forms.
+  const modulePath = /\b(?:from\s+|import\s*(?:\(\s*)?|require\(\s*|pathToFileURL\((?:resolve|join)\((?:\w+,\s*)?|JSON\.stringify\(new URL\()["'](?:\.\.?\/)?(src\/[\w.-]+)\.(?:ts|js)["']/g;
+  for (const [i, text] of testText.entries()) {
+    for (const [, base] of text.matchAll(modulePath)) {
+      if (!imports.has(base)) imports.set(base, new Set());
+      imports.get(base).add(testFiles[i]);
+    }
+  }
+  for (const path of paths) add("module", path, path, [...(imports.get(path.slice(0, -3)) ?? [])]);
   return out;
 }
 
 const verdictsPath = join(root, "inventory/verdicts.json");
 export const loadVerdicts = () => existsSync(verdictsPath) ? JSON.parse(readFileSync(verdictsPath, "utf8")) : { surfaces: {} };
 
+// The local CLI inventory uses at most two words. Deeper modes (lead inbox
+// journal, owner session end, relay grant set) belong to the family's row.
+// shortcut: follow cli.ts literal branches, extend here for new dispatch forms.
+function localCliDrift(all) {
+  const source = read("src/cli.ts");
+  const verbs = new Set(), actions = new Set(), problems = [];
+  for (const [body, fn] of source.matchAll(/^async function (run|lead|owner|policy|hook|relayServerCommand)\([\s\S]*?^}/gm)) {
+    let verb = fn === "relayServerCommand" ? "relay" : fn;
+    for (const line of body.split("\n")) {
+      if (fn === "run") {
+        for (const [, name] of line.matchAll(/(?:\bcmd === |^\s*case )"([a-z][a-z0-9-]*)"/g)) {
+          verbs.add(name);
+          verb = name;
+        }
+      }
+      for (const [, action] of line.matchAll(/\b(?:pos(?:itionals)?\[0\]|sub|event) [!=]== "([a-z][a-z0-9-]*)"/g))
+        actions.add(verb + " " + action);
+    }
+  }
+  const names = new Set(all.filter(s => s.kind === "cli").map(s => s.name));
+  const families = new Set([...names].map(name => name.split(" ")[0]));
+  for (const verb of verbs) if (!families.has(verb)) problems.push("missing CLI help: " + verb);
+  for (const name of actions) if (!names.has(name)) problems.push("missing CLI help: " + name);
+  for (const name of names) {
+    const [verb, action] = name.split(" ");
+    if (!verbs.has(verb) || (action && verb !== "remote" && !actions.has(name)))
+      problems.push("missing CLI dispatch: " + name);
+  }
+  return problems;
+}
+
 export function check(all = surfaces({ discoverTests: false }), v = loadVerdicts().surfaces) {
-  const ids = new Set(all.map(s => s.id)), problems = [];
+  const ids = new Set(all.map(s => s.id)), problems = localCliDrift(all);
   for (const s of all) if (!v[s.id]) problems.push(`no verdict: ${s.id}`);
   for (const id of Object.keys(v)) if (!ids.has(id)) problems.push(`verdict for a surface the source no longer has: ${id}`);
   for (const [id, x] of Object.entries(v)) {

@@ -51,7 +51,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # the standalone test builds a darwin-x64 SEA; same pin and reason as the build job below (T1103)
+          node-version: 24.23.0
           cache: npm
       - run: npm ci
       - run: sh scripts/test-shard.sh
@@ -116,10 +117,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          git fetch --quiet --tags --unshallow 2>/dev/null || git fetch --quiet --tags
-          prev="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          # T1124: --force, because checkout stores an annotated version tag as a lightweight one and git refuses to replace it.
+          git fetch --force --tags --unshallow 2>/dev/null || git fetch --force --tags
+          # The newest earlier release that has the app. A tag whose release failed has none.
+          prev="" tag=""
+          for t in $(git tag --merged HEAD^ --sort=-v:refname --list 'v*' | head -n 10); do
+            if gh release download "$t" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then prev="$t"; break; fi
+          done
           tag="$(bash scripts/reuse-auth-helper.sh "$prev")"
-          if [ -n "$tag" ] && gh release download "$tag" -p AgentMBX-macos.zip -D "$RUNNER_TEMP/prev"; then
+          if [ -n "$tag" ]; then
             ditto -x -k "$RUNNER_TEMP/prev/AgentMBX-macos.zip" "$RUNNER_TEMP/prev"
             echo "MBX_REUSE_AUTH=$RUNNER_TEMP/prev/AgentMBX.app/Contents/MacOS/agentmbx-auth" >> "$GITHUB_ENV"
             echo "reusing the agentmbx-auth of $tag"
@@ -145,6 +151,10 @@ jobs:
 
   release:
     needs: build
+    # One tag at a time, so checking what is published and publishing never interleave. queue: max keeps every waiting tag.
+    concurrency:
+      group: release-github
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -174,8 +184,12 @@ jobs:
           cp install.sh release/install.sh
           chmod +x release/agentmbx-*
           (cd release && sha256sum -c SHA256SUMS)
-          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" $pre --verify-tag --generate-notes --title "AgentMBX $GITHUB_REF_NAME" \
+          # Runs can finish out of order: a release older than a published one never takes Latest (scripts/release-channel.mjs).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[]|select(.draft or .prerelease|not)|.tag_name' > /tmp/published
+          channel=$(node scripts/release-channel.mjs "$GITHUB_REF_NAME" < /tmp/published)
+          pre=""; [ "$channel" = next ] && pre="--prerelease"
+          newest=false; [ "$channel" = latest ] && newest=true
+          gh release create "$GITHUB_REF_NAME" $pre --latest=$newest --verify-tag --generate-notes --title "AgentMBX $GITHUB_REF_NAME" \
             release/agentmbx-* release/AgentMBX-macos.zip release/SHA256SUMS release/manifest.json release/manifest.json.sig release/install.sh
 
   npm:
@@ -187,6 +201,10 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # One tag at a time, so checking what is published and publishing never interleave. queue: max keeps every waiting tag.
+    concurrency:
+      group: release-npm
+      queue: max
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -194,8 +212,13 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - name: npm publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tag=latest; case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
+          # Runs can finish out of order: a release older than a published one never takes npm latest (scripts/release-channel.mjs).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[]|select(.draft or .prerelease|not)|.tag_name' > /tmp/published
+          channel=$(node scripts/release-channel.mjs "$GITHUB_REF_NAME" < /tmp/published)
+          tag=$channel
           # A re-run after a failed smoke check must not try to publish the same version again.
           if npm view "agentmbx@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then echo "already published"; exit 0; fi
           npm publish --provenance --access public --tag "$tag"

@@ -79,8 +79,8 @@ export declare const codeFingerprint: (entry?: string, stat?: (p: string) => {
  * provisional base identity (`mcp-<pid>`) plus a state per provider session id, all sharing one process; any
  * of them can legitimately end up holding a name another one is now claiming (a stale binding window lets the
  * base adopt a session's remembered name at startup; concurrent first calls race on one session id).
- * "transfer" releases our base's claim so the real session takes over; "adopt" reuses a racing same-session
- * state's claim. Anything in another process (or another session in this one) stays a genuine conflict.
+ * "transfer" releases our base's claim so the real session takes over; "adopt" keeps the same-session lease: co-used
+ * while the state that claimed it lives, else re-keyed (T1108). Anything in another process (or another session in this one) stays a genuine conflict.
  */
 /** What a sibling MCP server of a live provider session is told about the identity it co-uses (T439). */
 export declare const CO_USE_NOTE: string;
@@ -125,7 +125,7 @@ export declare const HERMES_WATCHER_REMINDER = "[mbx] No mbx watcher is running,
 export declare const KIMI_WATCHER_REMINDER = "[mbx] No mbx watcher is running, so mail cannot wake this session. Start it: shell command \"agentmbx watch\", run_in_background true, disable_timeout true, description \"mbx watcher\".";
 /** Match the exact local server in Claude's variadic channel options, before `--`. */
 export declare function hasMbxChannel(args: string): boolean;
-export declare function detectHost(ppid?: number, envIn?: NodeJS.ProcessEnv, selfPid?: number): {
+export declare function detectHost(ppid?: number, envIn?: NodeJS.ProcessEnv, selfPid?: number, cwd?: string): {
     cli: string;
     channel: boolean;
     socket: boolean;

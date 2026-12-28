@@ -76,6 +76,20 @@ export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetr
 export declare function afterCommit(db: DatabaseSync, fn: () => void): void;
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export declare const STATEMENT_CACHE_MAX = 256;
+/** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), and the
+ *  WAL size at which a commit checkpoints anyway if none ran. */
+export declare const DEFERRED_CHECKPOINT: {
+    writes: number;
+    backstopPages: number;
+};
+/**
+ * T1060: move this connection's WAL checkpoint off its thread. SQLite checkpoints inside whichever commit passes 1000 WAL pages, so
+ * about one send in 30 also copied and synced the backlog while its caller waited; run later on the same thread, it held the next
+ * send instead. Call the returned function once a write has been answered: every DEFERRED_CHECKPOINT.writes of them, a PASSIVE
+ * checkpoint (it waits for no reader or writer, and holds up neither) runs on a thread of its own, started on first use. Each
+ * commit still syncs the WAL exactly as before (synchronous is untouched), so durability does not depend on it.
+ */
+export declare function deferCheckpoints(store: Store): () => void;
 export declare class Store {
     #private;
     db: DatabaseSync;
@@ -140,6 +154,9 @@ export declare class Store {
     };
     /** T927: restore exactly one of `agent`'s archive batches; returns how many copies came back (0: no such batch for `agent`). */
     unarchive(agent: string, batch: string): number;
+    /** T1060: `setDelivery(id, agent, "notified")` for many of one mailbox's messages in a single statement: it only advances a queued or
+     *  delivered copy, keeps its note, and fires the same receipt trigger. One row at a time, a batch held the write lock twice as long. */
+    markNotified(agent: string, msgIds: readonly string[]): void;
     setDelivery(msgId: string, agent: string, state: DeliveryState, note?: string | null): boolean;
 }
 export interface MessageRow {

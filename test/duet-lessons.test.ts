@@ -108,7 +108,9 @@ test("T781 the receipt queued for a paired sender's host carries no 'stalled' no
 });
 
 test("T782 waitForReceipts keeps polling through a busy store and still throws other errors", async () => {
-  const receipts = (state: string): MessageReceipts => ({ recipients: [{ address: "grok@beta", state }] } as unknown as MessageReceipts);
+  const receipts = (state: string): MessageReceipts => ({
+    recipients: [{ address: "grok@beta", state }], summary: { total: 1, delivered: 1, read: Number(state === "read"), acked: 0 },
+  } as unknown as MessageReceipts);
   const busy = (e: unknown) => (e as { code?: string }).code === "STORE_BUSY";
   const noSleep = async () => {};
   let calls = 0;

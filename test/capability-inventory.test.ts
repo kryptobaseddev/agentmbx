@@ -1,14 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { REMOTE_HELP } from "../src/remote.ts";
 // @ts-expect-error plain ESM script without types
 import { surfaces, check } from "../scripts/capability-inventory.mjs";
 
 test("T846: the capability inventory reads every surface kind from source", () => {
-  const all = surfaces() as { kind: string; name: string }[];
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string }[];
   const kinds = new Set(all.map(s => s.kind));
   for (const k of ["cli", "mcp-tool", "mcp-resource", "mcp-prompt", "daemon-http", "relay-http", "cloud-endpoint", "daemon-job", "module"]) assert.ok(kinds.has(k), `no ${k} surfaces found`);
   const names = new Set(all.map(s => s.name));
@@ -25,10 +26,45 @@ test("T934: the daemon inventory includes both envelope versions exactly once", 
 test("T859: grouped CLI actions have separate verdicts without treating flag values as commands", () => {
   const rows = surfaces({ discoverTests: false }) as { id: string }[];
   const family = (name: string) => rows.filter(r => r.id.startsWith("cli:" + name + " ")).map(r => r.id);
-  assert.deepEqual(family("receipts"), ["cli:receipts subscribe", "cli:receipts subscription", "cli:receipts unsubscribe"]);
+  assert.deepEqual(family("receipts"), ["cli:receipts recent", "cli:receipts subscribe", "cli:receipts subscription", "cli:receipts unsubscribe"]);
   assert.deepEqual(family("agent-lease"), ["cli:agent-lease renew", "cli:agent-lease show"]);
   assert.ok(family("owner").includes("cli:owner attest"));
   assert.deepEqual(family("archive"), []);
+});
+
+test("T1115: local dispatch, HELP and reviewed rows stay in sync", () => {
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string; id: string }[];
+  const names = new Set(all.filter(s => s.kind === "cli").map(s => s.name));
+  for (const command of ["help", "daemon uninstall", "retention off", "retention set", "hook stop",
+    "statusline suggest", "relay serve", "relay keygen", "relay rotate-epoch", "relay quarantine"])
+    assert.ok(names.has(command), command);
+  for (const alias of ["-v", "--version", "-h", "--help", "statusline claude", "agent-lease --as"])
+    assert.ok(!names.has(alias), alias);
+
+  const source = readFileSync(join(import.meta.dirname, "../src/cli.ts"), "utf8");
+  const routed = JSON.parse(source.match(/^const RELAY_SERVER_COMMANDS = (\[.*\]);/m)![1]) as string[];
+  const server = source.match(/^async function relayServerCommand\([\s\S]*?^}/m)![0];
+  assert.deepEqual(new Set(routed), new Set([...server.matchAll(/\bsub [!=]== "([^"]+)"/g)].map(m => m[1])));
+
+  const changed = all.filter(s => s.name !== "hook stop" && s.name !== "help");
+  changed.push({ kind: "cli", name: "hook invented", id: "cli:hook invented" });
+  const drift = check(changed);
+  assert.ok(drift.includes("missing CLI help: hook stop"));
+  assert.ok(drift.includes("missing CLI help: help"));
+  assert.ok(drift.includes("missing CLI dispatch: hook invented"));
+  assert.ok(drift.includes("no verdict: cli:hook invented"));
+});
+
+test("T1093: remote help, dispatch and the inventory cover the same commands exactly once", () => {
+  const source = readFileSync(join(import.meta.dirname, "../src/remote.ts"), "utf8");
+  const dispatch = [...source.matchAll(/^ *(?:if \(sub === |case )"([^"]+)"/gm)].map(m => "remote " + m[1]).sort();
+  const help = [...REMOTE_HELP.matchAll(/^ +agentmbx (remote [a-z0-9-]+)/gm)].map(m => m[1]).sort();
+  assert.ok(dispatch.includes("remote send") && dispatch.includes("remote call"));
+  assert.deepEqual(help, dispatch);
+  const all = surfaces({ discoverTests: false }) as { kind: string; name: string; module: string }[];
+  const remote = all.filter(s => s.kind === "cli" && s.name.startsWith("remote "));
+  assert.deepEqual(remote.map(s => s.name).sort(), dispatch);
+  assert.ok(remote.every(s => s.module === "src/remote.ts"));
 });
 
 test("T846: every surface has a keep/consolidate/remove verdict with a reason, and no verdict outlives its surface", () => {
@@ -41,6 +77,27 @@ function run(file: string, flag: string, status = 0) {
   assert.equal(result.status, status, result.stderr);
   return JSON.parse(result.stdout);
 }
+
+test("T877: the mailbox query classification table is not evidence of module imports or job calls", () => {
+  const file = "project-mailbox.test.ts";
+  type Row = { id: string; tests: string[] };
+  const report = run(script, "--json");
+  const candidates = surfaces() as Row[];
+  for (const rows of [candidates, report.surfaces as Row[]]) {
+    const links = new Map(rows.map(row => [row.id, row.tests]));
+    for (const name of ["cli", "mcp", "lead-controls", "lead-escalation", "loop-detector", "persona-gc",
+      "probe", "project-inbox", "prompt-hook", "diagnostics", "handoff", "hud"]) {
+      assert.equal(links.get("module:src/" + name + ".ts")?.includes(file), false, name);
+    }
+    assert.equal(links.get("daemon-job:surfaceStrandedToLead@60s")?.includes(file), false);
+    assert.ok(links.get("daemon-job:surfaceStrandedToLead@60s")?.includes("lead-escalation.test.ts"));
+    assert.ok(links.get("module:src/project-ledger.ts")?.includes(file));
+    assert.ok(links.get("module:src/project-mailbox.ts")?.includes(file));
+  }
+  assert.ok(candidates.find(r => r.id === "module:src/core.ts")?.tests.includes("inbox-backlog.test.ts"));
+  assert.ok(candidates.find(r => r.id === "module:src/persona-gc.ts")?.tests.includes("project-inbox.test.ts"));
+  assert.ok(!report.gaps.some((g: { id: string }) => g.id === "project-mailbox-test-static-scan"));
+});
 
 test("T1032: the public RPC verbs have individual verdicts and reviewed test links", () => {
   const rows: { kind: string; name: string; module: string; tests: string[]; coverage: string }[] = run(script, "--json").surfaces;

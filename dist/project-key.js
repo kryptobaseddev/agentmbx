@@ -11,7 +11,7 @@
 // The CLEO id is `.cleo/project-id` (committed, write-once, ADR-094: `#` comment lines, then the id), or the `id` of
 // `.cleo/project.json` when that file is absent. It is searched upward from the folder, because a session's folder is
 // its cwd and not the repository root, and stops before $HOME, at a repository boundary (a `.git` entry), and at `/`.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -25,6 +25,9 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
  * heals without a restart.
  */
 const keys = new Map();
+const pending = new Map();
+const originArgs = (project) => ["-C", project, "config", "--get", "remote.origin.url"];
+const gitOptions = { encoding: "utf8", timeout: 2_000 };
 const NO_KEY_TTL_MS = 60_000;
 export function normalizeRemote(url) {
     const u = url.trim();
@@ -59,21 +62,65 @@ export function normalizeRemote(url) {
     return FORGES.has(host.toLowerCase()) ? key.slice(0, 300) : `h:${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
 }
 const FORGES = new Set(["github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht", "dev.azure.com", "ssh.dev.azure.com", "gitee.com"]);
+function cachedOrigin(project, now) {
+    const hit = keys.get(project);
+    if (hit && (hit.key !== undefined || now - hit.at < NO_KEY_TTL_MS))
+        return hit;
+    // Removed worktrees recur on sync ticks. Skip impossible git -C calls, but let git decide on ambiguous errors.
+    let lookup = true;
+    if (isAbsolute(project)) {
+        try {
+            lookup = statSync(project).isDirectory();
+        }
+        catch (err) {
+            const code = err.code;
+            lookup = code !== "ENOENT" && code !== "ENOTDIR";
+        }
+    }
+    if (lookup)
+        return undefined;
+    const miss = { key: undefined, at: now };
+    keys.set(project, miss);
+    return miss;
+}
 export function projectKey(project, now = Date.now()) {
     if (!project)
         return undefined;
-    const hit = keys.get(project);
-    if (hit && (hit.key !== undefined || now - hit.at < NO_KEY_TTL_MS))
+    const hit = cachedOrigin(project, now);
+    if (hit)
         return hit.key;
     let key;
     try {
-        key = normalizeRemote(execFileSync("git", ["-C", project, "config", "--get", "remote.origin.url"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] }));
+        key = normalizeRemote(execFileSync("git", originArgs(project), { ...gitOptions, stdio: ["ignore", "pipe", "ignore"] }));
     }
     catch {
         key = undefined;
     } // not a repository, no origin, no git, or a timeout under load
     keys.set(project, { key, at: now });
     return key;
+}
+/** @internal Daemon reads share one in-flight Git process per folder and the cache used by local reads. */
+export async function projectKeyAsync(project, now = Date.now()) {
+    if (!project)
+        return undefined;
+    const hit = cachedOrigin(project, now);
+    if (hit)
+        return hit.key;
+    const active = pending.get(project);
+    if (active)
+        return active;
+    const lookup = new Promise((resolve, reject) => {
+        execFile("git", originArgs(project), gitOptions, (err, out) => err ? reject(err) : resolve(out));
+    }).then(normalizeRemote).catch(() => undefined).then(key => {
+        // A local lookup may have established a durable origin while Git was running.
+        const known = keys.get(project)?.key;
+        if (known !== undefined)
+            return known;
+        keys.set(project, { key, at: now });
+        return key;
+    }).finally(() => pending.delete(project));
+    pending.set(project, lookup);
+    return lookup;
 }
 // ---- the CLEO project id (T543) --------------------------------------------------------------------------------------
 /** A CLEO project id is a UUID or a shorter hex handle (cleocode's is 12 hex characters). Anything that could be a path,

@@ -85,7 +85,67 @@ test("T661: equal versions give one ok row; unknown versions are never called be
   assert.equal(liveConnectors(n, { installed: "0.5.38", inspect }).some(c => c.pid === 605), false);
   const reused = (pids: number[]) => new Map(pids.map(p => [p, { alive: true, start: "ps-utc:Fri Oct 16 01:00:00 2026" }]));
   assert.deepEqual(liveConnectors(n, { installed: "0.5.38", inspect: reused }), [], "a reused pid (different birth) is not that connector");
-  assert.deepEqual(connectorSkewChecks(n, { installed: "0.5.38", inspect: () => new Map(), plugin: CURRENT_PLUGIN }), [], "no live connector: no row");
+  const missing = connectorSkewChecks(n, { installed: "0.5.38", inspect: () => new Map(), plugin: CURRENT_PLUGIN });
+  assert.deepEqual(missing.map(c => c.id), ["connector-overlap-unknown"]);
+  assert.match(missing[0]!.label, /unknown/);
+});
+
+test("T1078: doctor reports verified co-use, with no changes to the lease or connector records", t => {
+  const { n, connector, inspect, alive } = fixture(t);
+  const report = () => connectorSkewChecks(n, { installed: "0.5.38", inspect, plugin: CURRENT_PLUGIN })
+    .filter(c => c.id === "connector-overlap");
+  connector(611, "0.5.38", { agent: "lead", cli: "claude", session: "thread-a", servePid: 600 });
+  assert.deepEqual(report(), []);
+  connector(612, "0.5.38", { agent: "other", cli: "claude", session: "thread-b", servePid: 600 });
+  assert.deepEqual(report(), [], "two conversations under one parent");
+  connector(613, "0.5.38");
+  const lease = n.store.db.prepare("SELECT claimed_at FROM identity_leases WHERE holder_pid=611").get()!;
+  const publish = (session: string, start = START, claimed = lease.claimed_at, cli = "claude") => {
+    const row = JSON.parse(n.store.get("connector:613")!);
+    row.cli = cli;
+    row.coUses = [{ pid: 611, start, claimed, session }];
+    row.env = { TOKEN: "never-display-this" };
+    n.store.set("connector:613", JSON.stringify(row));
+  };
+  publish("thread-b");
+  assert.deepEqual(report(), [], "another conversation cannot establish overlap");
+  publish("thread-a", START, lease.claimed_at, "codex");
+  assert.deepEqual(report(), [], "different harness");
+  publish("thread-a", "other birth");
+  assert.deepEqual(report(), []);
+  publish("thread-a", START, 1);
+  assert.deepEqual(report(), [], "the same process has since reclaimed");
+  publish("thread-a");
+  const count = () => n.store.db.prepare("SELECT total_changes() AS n").get()!.n;
+  const before = count();
+  const found = report();
+  assert.equal(count(), before);
+  assert.equal(found.length, 1);
+  for (const field of ["claude", "thread-a", "611", "613"]) assert.ok(found[0]!.label.includes(field));
+  assert.match(found[0]!.fix!, /launch/);
+  assert.match(found[0]!.fix!, /connector_pid.*mcp__agentmbx__mbx_whoami.*mcp__mbx__mbx_whoami/);
+  assert.doesNotMatch(found[0]!.fix!, /plugin's/);
+  assert.equal(found[0]!.fixArgv, undefined);
+  assert.doesNotMatch(JSON.stringify(found), /never-display-this/);
+  alive.delete(613);
+  assert.deepEqual(report(), []);
+  alive.add(613);
+  alive.delete(611);
+  assert.deepEqual(report(), []);
+  alive.add(611);
+  n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=1 WHERE holder_pid=611").run();
+  assert.deepEqual(report(), [], "expired lease");
+  n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=? WHERE holder_pid=611").run(Date.now());
+  n.store.db.prepare("UPDATE identity_leases SET released_at=1 WHERE holder_pid=611").run();
+  assert.deepEqual(report(), [], "released lease");
+});
+
+test("T1078: a process read error reports unknown and never prints the command", t => {
+  const { n, connector } = fixture(t);
+  connector(621, "0.5.38");
+  const rows = connectorSkewChecks(n, { inspect: () => { throw new Error("TOKEN=private"); } });
+  assert.ok(rows.some(c => c.id === "connector-overlap-unknown"));
+  assert.doesNotMatch(JSON.stringify(rows), /private/);
 });
 
 test("T661: the fix names the plugin step: setup when the template is stale, reopen when the tab loaded an older file", (t) => {

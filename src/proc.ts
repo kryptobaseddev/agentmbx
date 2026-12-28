@@ -3,7 +3,7 @@
 import { execFile, execFileSync, type StdioOptions } from "node:child_process";
 import { existsSync, fstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { kernelReaderSeams, readKernelProcs } from "./proc-reader.ts";
 import { noteLockedMiss, noteProcRead, underWriteLock } from "./write-lock.ts";
@@ -48,7 +48,7 @@ export const procSeams: { platform: NodeJS.Platform; ps: (args: string[], option
  * a cache still fresh) and a miss is unknown, never a synchronous read. Linux reads /proc files, no spawn, so it is exempt.
  * `guard` (MBX_TEST_PROC_LOOP=1, or set in a test) records each miss in `violations`; `fresh` (tests) makes every prefetch read.
  */
-export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
+export const loopSeams = { depth: 0, sinceWall: 0, sinceMono: 0, sinceTable: 0, sinceCall: Infinity, fresh: false, guard: process.env.MBX_TEST_PROC_LOOP === "1", violations: [] as string[] };
 /** True while an MCP tool handler runs on the event loop (see loopSeams). */
 export const onProcLoop = (): boolean => loopSeams.depth > 0 && procSeams.platform !== "linux";
 /** Called where a read on the loop answers unknown because the call's prefetch left nothing fresh. */
@@ -226,7 +226,11 @@ export function residentStartOf(pid: number | null | undefined): string | null {
 }
 
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean {
+export const sameProcess = (pid: number | null | undefined, start: string | null | undefined): boolean => sameProcessState(pid, start) === true;
+
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export function sameProcessState(pid: number | null | undefined, start: string | null | undefined): boolean | null {
   if (!pid) return false;
   const known = start ? residentStartOf(pid) : null;
   if (known) return known === start;
@@ -241,7 +245,7 @@ export function sameProcess(pid: number | null | undefined, start: string | null
   }
   const t = view ? new Map<number, Proc>() : procTable();
   if (t.size) { const p = t.get(pid); return !!p && (!start || p.start === start); }
-  if (start) return false; // can't inspect processes: a recorded start time can't be confirmed, so it isn't
+  if (start) return null; // can't inspect processes: a recorded start time can't be confirmed
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
@@ -325,8 +329,8 @@ let tableRead: Promise<void> | null = null, evidenceRead: Promise<number | null>
  * provider walk) also reads every process's argv0 (loopArgv0) and a process table near the end of its window.
  */
 export async function prefetchProcEvidence(pids: () => number[] = () => [], settled: (pid: number) => boolean = () => false,
-  opts: { argv?: boolean; probe?: boolean } = {}): Promise<{ wall: number; mono: number; table: number }> {
-  const fresh = loopSeams.fresh, wall = Date.now(), since = { wall, mono: performance.now(), table: wall };
+  opts: { argv?: boolean; probe?: boolean } = {}): Promise<{ wall: number; mono: number; table: number; call: number }> {
+  const fresh = loopSeams.fresh, wall = Date.now(), call = performance.now(), since = { wall, mono: call, table: wall, call };
   if (procSeams.platform === "linux") return since;
   const asked = validPids([process.pid, process.ppid, ...pids()]), live = asked.filter((pid) => !probeGone(pid));
   const reads: Promise<unknown>[] = [];
@@ -343,7 +347,13 @@ export async function prefetchProcEvidence(pids: () => number[] = () => [], sett
       keepProcTable(Date.now(), parseProcTable(out));
     })().finally(() => { tableRead = null; }));
   } else if (needsTable && cache) since.table = Math.min(wall, cache.at); // judged fresh: it answers even if the handler runs past its window
-  const open = live.filter((pid) => !settled(pid)), kept = psEvidence, table = kept?.table;
+  // A cached answer may age out while this call waits for the table, so the kernel reads those pids again too.
+  let open = reads.length ? live : live.filter((pid) => !settled(pid));
+  // T1077: the kernel reader decides just these pids; one `ps -A` of a loaded host outlives its timeout, and every session sharing
+  // it was then told "process status is unknown". What the kernel leaves undecided still reads the table.
+  if (!fresh && open.length) open = await kernelEvidence(open);
+  open = open.filter((pid) => !settled(pid));
+  const kept = psEvidence, table = kept?.table;
   let evidenceAt: Promise<number | null> | number | null = null;
   if (fresh || (open.length && (!table || performance.now() - kept!.at > PS_EVIDENCE_MAX_AGE_MS - LOOP_REFRESH_MARGIN_MS || open.some((pid) => !table.has(pid))))) {
     reads.push(evidenceAt = evidenceRead ??= (async () => {
@@ -372,14 +382,23 @@ export async function prefetchProcEvidence(pids: () => number[] = () => [], sett
   if (at !== null) since.mono = Math.min(since.mono, at);
   return since;
 }
+/** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
+export const leaseEvidenceSink: { keep: ((pid: number, at: number, p: { start: string } | "gone") => boolean) | null } = { keep: null };
+/** Read `pids` from the kernel into the lease evidence cache; returns the ones still undecided. This process's own birth stays with ps. */
+async function kernelEvidence(pids: number[]): Promise<number[]> {
+  const keep = leaseEvidenceSink.keep, want = pids.filter((pid) => pid !== process.pid);
+  if (!keep || !want.length || want.length > PROBE_MAX || !kernelReaderOn()) return pids;
+  const at = performance.now(), read = await readKernelProcs(want, KERNEL_READ_MAX_MS);
+  return pids.filter((pid) => { const p = read?.get(pid); return !p || !keep(pid, at, p); });
+}
 let argv0: { at: number; map: Map<number, string> } | null = null;
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
  *  read none or the read failed, which callers treat as unknown. */
 export const loopArgv0 = (): Map<number, string> | null => argv0 && argv0.at >= loopSeams.sinceWall ? argv0.map : null;
 /** T997: run an MCP tool's synchronous handler on the loop: process reads answer from what was read since `since`, or unknown. */
-export function onEventLoop<T>(since: { wall: number; mono: number; table?: number }, fn: () => T): T {
-  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable };
-  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall });
+export function onEventLoop<T>(since: { wall: number; mono: number; table?: number; call?: number }, fn: () => T): T {
+  const prior = { depth: loopSeams.depth, sinceWall: loopSeams.sinceWall, sinceMono: loopSeams.sinceMono, sinceTable: loopSeams.sinceTable, sinceCall: loopSeams.sinceCall };
+  Object.assign(loopSeams, { depth: prior.depth + 1, sinceWall: since.wall, sinceMono: since.mono, sinceTable: since.table ?? since.wall, sinceCall: since.call ?? Infinity });
   try { return fn(); } finally { Object.assign(loopSeams, prior); }
 }
 
@@ -485,14 +504,15 @@ export const procReadSeams: { readSync: (pids: number[], timeoutMs: number) => M
 
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */
 export class ProcView {
   static readonly VIEW_MAX_AGE_MS = 250;
   readonly asked = new Set<number>();
-  private readonly seen = new Map<number, { at: number; p: FreshProc | "gone" }>();
+  private readonly seen = new Map<number, { at: number; done: number; p: FreshProc | "gone" }>();
   private readonly deadlineAt: number;
   /** Reads older than this (performance.now()) never answer: a re-check sets it to its own start (since). */
   private notBefore = -Infinity;
@@ -500,7 +520,8 @@ export class ProcView {
   constructor(deadlineAt = Infinity) { this.deadlineAt = deadlineAt; }
   private left() { return Math.min(1000, this.deadlineAt - Date.now()); }
   private keep(at: number, reads: Map<number, FreshRead>) {
-    for (const [pid, p] of reads) { if (p) this.seen.set(pid, { at, p }); else this.seen.delete(pid); }
+    const done = performance.now();
+    for (const [pid, p] of reads) { if (p) this.seen.set(pid, { at, done, p }); else this.seen.delete(pid); }
   }
   async prefetch(pids: Iterable<number>): Promise<void> {
     const at = performance.now(), ms = this.left();
@@ -513,7 +534,7 @@ export class ProcView {
     for (const pid of validPids(pids)) {
       this.asked.add(pid);
       const s = this.seen.get(pid);
-      if (s && s.at >= this.notBefore && now - s.at <= ProcView.VIEW_MAX_AGE_MS) out.set(pid, s.p); else missing.push(pid);
+      if (s && s.at >= this.notBefore && now - s.done <= ProcView.VIEW_MAX_AGE_MS) out.set(pid, s.p); else missing.push(pid);
     }
     const ms = this.left();
     if (missing.length && ms < 1) for (const pid of missing) out.set(pid, null); // past the deadline: unknown, nothing read
@@ -565,9 +586,9 @@ export const _resetProcCache = () => { cache = null; psEvidence = null; probes =
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export function claudeSessionId(pid: number, start?: string | null): string | null {
+export function claudeSessionId(pid: number, start?: string | null, profile?: ClaudeProfile): string | null {
   try {
-    const file = JSON.parse(readFileSync(claudeSessionFile(pid), "utf8")), id = file?.sessionId;
+    const file = JSON.parse(readFileSync(claudeSessionFile(pid, profile), "utf8")), id = file?.sessionId;
     if (typeof id !== "string" || !id.trim()) return null;
     // T1075: with `start` (the live process's birth; null when unknown), a file that records its process birth must record
     // this one: a file an earlier process with this pid left behind names another conversation, and an unknown birth proves nothing.
@@ -583,7 +604,13 @@ export function claudeSessionId(pid: number, start?: string | null): string | nu
     return id;
   } catch { return null; }
 }
-const claudeSessionFile = (pid: number) => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions", `${pid}.json`);
+// T1078: a relay serves shims with different profiles. Resolve relative paths from the shim's working directory.
+type ClaudeProfile = { env: NodeJS.ProcessEnv; cwd: string };
+const claudeSessionFile = (pid: number, profile?: ClaudeProfile) => {
+  const env = profile?.env ?? process.env;
+  const dir = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
+  return join(profile ? resolve(profile.cwd, dir) : dir, "sessions", `${pid}.json`);
+};
 
 const PS_LSTART_RE = /^[A-Z][a-z]{2} ([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 const PS_MONTHS: Record<string, number> = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
@@ -619,14 +646,21 @@ export function procStartEpochMs(pid: number): number | null {
   return start ? recordedStartEpochMs(start) : null;
 }
 
-const grokSessionsFile = () => process.env.MBX_GROK_SESSIONS_FILE || join(process.env.GROK_HOME || join(homedir(), ".grok"), "active_sessions.json");
+/** Resolve a Grok registry in the calling shim's profile, never in the relay's home. */
+export function grokSessionsFile(env = process.env, cwd = process.cwd()): string | null {
+  if (env.MBX_GROK_SESSIONS_FILE) return resolve(cwd, env.MBX_GROK_SESSIONS_FILE);
+  const home = env.HOME || env.USERPROFILE || (env === process.env ? homedir() : undefined);
+  const dir = env.GROK_HOME || (home && join(home, ".grok"));
+  return dir ? resolve(cwd, dir, "active_sessions.json") : null;
+}
 /** The grok CLI tracks live sessions in active_sessions.json: [{session_id, pid, cwd, opened_at}].
  *  T337: this MCP server is that grok process's child, so a pid match names its session. Review:
  *  one process can host several sessions (forks, "+ New Agent") — never guess unless exactly one
  *  row matches; a row older than the process is a reused pid's leftover, never its session. */
-export function grokSessionId(pid: number): string | null {
+export function grokSessionId(pid: number, file = grokSessionsFile()): string | null {
+  if (!file) return null;
   try {
-    const rows = JSON.parse(readFileSync(grokSessionsFile(), "utf8")) as unknown;
+    const rows = JSON.parse(readFileSync(file, "utf8")) as unknown;
     if (!Array.isArray(rows)) return null;
     const matches = rows.filter((r): r is { session_id: string; opened_at?: unknown } =>
       !!r && typeof r === "object" && (r as { pid?: unknown }).pid === pid
@@ -641,13 +675,14 @@ export function grokSessionId(pid: number): string | null {
 }
 
 /** grok switches sessions in-process (/new, /clear, /resume): re-read the registry when it changes (review med 7). */
-export function grokSessionTracker(pid: number): () => string | null {
+export function grokSessionTracker(pid: number, file = grokSessionsFile()): () => string | null {
+  if (!file) return () => null;
   let stamp: string | null = null, id: string | null = null;
   return () => {
     let next: string | null = null;
-    try { const s = statSync(grokSessionsFile()); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
+    try { const s = statSync(file); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
     if (next === null) { stamp = null; return id = null; }
-    if (next !== stamp) { stamp = next; id = grokSessionId(pid); }
+    if (next !== stamp) { stamp = next; id = grokSessionId(pid, file); }
     return id;
   };
 }
@@ -656,16 +691,16 @@ export function grokSessionTracker(pid: number): () => string | null {
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export function claudeSessionTracker(pid: number, birth?: () => string | null): () => string | null {
+export function claudeSessionTracker(pid: number, birth?: () => string | null, profile?: ClaudeProfile): () => string | null {
   let stamp: string | null = null, id: string | null = null;
   return () => {
     let next: string | null = null;
-    try { const s = statSync(claudeSessionFile(pid)); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
+    try { const s = statSync(claudeSessionFile(pid, profile)); next = `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { /* no file yet */ }
     if (next === null) { stamp = null; return id = null; }
     if (next !== stamp) {
       // T1075: an unknown birth leaves the file unread for now (re-read on the next call), never trusted.
       const start = birth ? birth() : undefined;
-      id = claudeSessionId(pid, start);
+      id = claudeSessionId(pid, start, profile);
       stamp = start === null ? null : next;
     }
     return id;

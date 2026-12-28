@@ -21,8 +21,8 @@ A certificate build signs each executable with the hardened runtime (`--options 
 ## The owner key and code signatures
 
 The owner key's login-Keychain item (service `com.agentmbx.owner`) is created by `agentmbx-auth`, so its access list trusts that binary by its **designated requirement**:
-- **Ad-hoc:** the requirement is the binary's hash (cdhash). Every rebuild or `agentmbx update` that replaces the app changes it, so the next owner signature first shows a Keychain dialog, "agentmbx-auth wants to use your confidential information stored in com.agentmbx.owner". Enter the login password and choose **Always Allow**, once per update. Denying it is treated as "not signed": the command stops with a one-line error and nothing is signed.
-- **Certificate (self-signed or Developer ID):** the requirement is `identifier "com.agentmbx.auth" and certificate leaf = H"…"`. Every release signed with the same certificate satisfies it, so updates are silent. Rotating the certificate brings the one-time dialog back.
+- **Ad-hoc:** the requirement is the binary's hash (cdhash). Every rebuild or `agentmbx update` that replaces the app changes it, and macOS would ask before every read. AgentMBX then signs nothing and opens no dialog until you run `agentmbx owner trust` at the Mac, enter the login password and choose **Always Allow**, once per update.
+- **Certificate (self-signed or Developer ID):** the requirement is `identifier "com.agentmbx.auth" and certificate leaf = H"…"`. macOS also remembers **Always Allow** per exact build for a self-signed certificate, so releases reuse the previous signed `agentmbx-auth` while `macos/Auth` and `scripts/build-macos-app.sh` are unchanged, and those updates are silent. A release that changes either file, or a new certificate, needs one `agentmbx owner trust` per Mac: say so in its changelog entry.
 
 Only a binary signed with that certificate can read the key without asking, so the certificate's private key must stay secret (a GitHub Actions secret, not the repo).
 

@@ -93,7 +93,7 @@ for (const cli of ["claude", "codex", "kimi", "opencode"]) test(`${cli} CLI owne
   const helper = join(home, "fake-owner-helper.mjs"), crypto = new URL("../src/crypto.ts", import.meta.url).href;
   writeFileSync(join(home, "fixture-key.json"), JSON.stringify(owner), { mode: 0o600 });
   writeFileSync(helper, `#!/usr/bin/env node\nimport {readFileSync} from 'node:fs'; import {signData} from ${JSON.stringify(crypto)};
-    const [cmd,file]=process.argv.slice(2); if(cmd!=='sign') process.exit(5);
+    const [cmd,file]=process.argv.slice(2); if(cmd==='trusted') { console.log('yes'); process.exit(0); } if(cmd!=='sign') process.exit(5);
     if(process.env.FIXTURE_OWNER_CANCEL==='1') process.exit(6);
     const key=JSON.parse(readFileSync(new URL('./fixture-key.json',import.meta.url),'utf8'));
     console.log(signData(key.privateKey,readFileSync(file,'utf8')));`, { mode: 0o700 });

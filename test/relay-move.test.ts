@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fingerprint, generateKeyPair, signData, type KeyPair } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
-import { applyRelayMove, lastRelayMove, parseRelayMove, relayMoveBody, relayMovePass, relayMoveTargetError, type RelayMoveNotice } from "../src/relay-move.ts";
+import { applyRelayMove, lastRelayMove, parseRelayMove, relayMoveBody, relayMovePass, RELAY_MOVE_ROWS_SQL, relayMoveTargetError, type RelayMoveNotice } from "../src/relay-move.ts";
 import { relayFor } from "../src/relay-client.ts";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -223,4 +223,11 @@ test("handled notices are excluded in the query, so 50 of them never hide a newe
   assert.equal(second[0]!.status, "moved", JSON.stringify(second));
   assert.equal(w.beta.store.get("relay-move-seen:" + good.id), "moved");
   assert.equal(relayFor(w.beta), TARGET);
+});
+
+test("T1060: the 2 s relay-move pass reads decision messages by index, never every message", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-move-plan-")), node = new MbxNode(home, { host: "alpha", bind: "127.0.0.1", port: 0 });
+  t.after(() => { node.close(); rmSync(home, { recursive: true, force: true }); });
+  const plan = (node.store.db.prepare(`EXPLAIN QUERY PLAN ${RELAY_MOVE_ROWS_SQL}`).all("x") as { detail: string }[]).map((r) => r.detail).join("; ");
+  assert.match(plan, /SCAN m USING INDEX messages_decision/);
 });

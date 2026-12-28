@@ -1,6 +1,7 @@
 import { type InstallKind } from "./version.ts";
 export declare const DEFAULT_UPDATE_BASE = "https://github.com/kryptobaseddev/agentmbx/releases/latest/download";
 export declare const SERVICE_LABEL = "com.agentmbx.daemon";
+export declare const serviceLabel: (env?: NodeJS.ProcessEnv) => string;
 export declare const updateBase: () => string;
 export interface Asset {
     file: string;

@@ -47,6 +47,36 @@ function world(t: TestContext, o: { folder?: string; cleo?: boolean } = {}) {
   return { n, owner, folder, sign, draft, lead, hold, deliveriesOf };
 }
 
+test("T1126: batched task search shares project names only within a lookup and rechecks the project lead", t => {
+  const w = world(t);
+  allocateProjectMailbox(w.n, w.folder);
+  w.lead();
+  const lead = "agentmbx-lead";
+  const office = w.n.send(w.draft(["agentmbx"], { body: "T21", project_key: CLEO_ID })).envelope.id;
+  const direct = w.n.send(w.draft([lead], { body: "T22", project_key: CLEO_ID })).envelope.id;
+  w.n.send(w.draft([lead], { body: "T23", project_key: "other" }));
+  w.n.send(w.draft(["agentmbx-builder"], { body: "T24", project_key: CLEO_ID }));
+  const named = w.n.send(w.draft([lead], { subject: "late-team T31, late-team T32", project_key: "other" })).envelope.id;
+  const lease = w.hold(lead, "lead-search");
+  const ls = new IdentityLeases(w.n.store);
+  const search = (tasks: string[], project = w.folder) => ls.withHeldRead(lead, lease.token, () =>
+    w.n.searchTasks(tasks, lead, project).results.map(r => r.message?.id ?? null));
+  const names: string[] = [];
+  const scan = t.mock.method(w.n, "knownProjects", () => names.slice());
+  assert.deepEqual(search(["T21", "T22", "T23", "T24", "T25"]), [office, direct, null, null, null]);
+  assert.equal(scan.mock.callCount(), 0, "stored scopes and misses require no project scan");
+  w.lead("agentmbx-builder", new Date(Date.now() + 2000));
+  assert.deepEqual(search(["T21", "T22"]), [null, direct]);
+
+  const tasks = Array.from({ length: 10 }, (_, i) => "T" + (31 + i));
+  assert.deepEqual(search(tasks, "late-team"), Array(10).fill(null));
+  assert.equal(scan.mock.callCount(), 1);
+  names.push("late-team");
+  assert.deepEqual(search(tasks, "late-team"), [named, named, ...Array(8).fill(null)]);
+  assert.equal(scan.mock.callCount(), 2);
+  assert.equal(w.n.taskThreads("T31", lead, { project: "late-team" }).threads.length, 1);
+});
+
 // ── AC1 ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 test("T493 AC1: mail to the bare project name is one durable delivery to the project mailbox, not to the legacy alias target", async (t) => {
@@ -535,13 +565,13 @@ const RATCHET: Record<string, { max: number; category: Category; why: string }> 
   "src/liveness.ts": { max: 1, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T1004: one shared untaken count query for CLI and MCP roster rows, with notSlot(); matched only against local identity names" },
   "src/resume-notice.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T189: the resume notice's open-thread count for the bound agent (d.agent=?); counts only, lists no names" },
   "src/retention.ts": { max: 7, category: "per message", why: "an unacked slot delivery keeps its message from being pruned; the 7th is pruneBatched's DELETE FROM deliveries for the ids in temp.prune_ids, the same per-message delete as prune() (PR #409)" },
-  "src/store.ts": { max: 5, category: "schema", why: "triggers and the legacy visibility backfill; T913 deliverySource reads one (message, named mailbox) copy's source; T927 archivable selects only the named holder's own copies (d.agent=?)" },
+  "src/store.ts": { max: 6, category: "schema", why: "T1060 markNotified advances the listed messages of ONE named mailbox (agent=?), naming no mailbox; triggers and the legacy visibility backfill; T913 deliverySource reads one (message, named mailbox) copy's source; T927 archivable selects only the named holder's own copies (d.agent=?)" },
   "src/persona-gc.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "T841: newest unacked id of one member persona already filtered as not a slot; enumerates nothing" },
   "src/stranded.ts": { max: 5, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "established-name gated; a slot is recognised, not claimed. T835: surfaceStrandedToLead excludes slots in SQL (NOT GLOB SLOT_GLOB) and its subquery only names the slots a copy went to, to withhold other offices' subjects" },
   "src/sync-daemon.ts": { max: 2, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "cloud read model" },
   "src/unanswered.ts": { max: 4, category: "enumerator (excludes project slots, asserted in the enumeration contract)", why: "T765: the 2 h sweep lists agents with notSlot(); the auto-ack writer, the per-agent unanswered query and the alert note update work on one named mailbox or one message" },
   "src/wake-explain.ts": { max: 1, category: "by name (the caller's own mailbox)", why: "TBD-WAKE: doctor wake lists recent mail for the one named recipient (d.agent=?); lists no mailbox names" },
-  "src/wake.ts": { max: 10, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "T801 flagUntakenWakes marks per (msg_id, agent) row and alerts only for non-slot rows; the dispatcher keys a slot row to the project's current lead (T557) and operates on the row's own mailbox; reconcile works per (message, mailbox) pair; T679 keepCodexNotice reads one row by (msg_id, agent) to decide whether an owned Codex queue notice is still due; T667 noteWatchReported/requeueWatchReported read and requeue one row by (msg_id, agent), never enumerate names" },
+  "src/wake.ts": { max: 11, category: "slot-aware (maps a project slot to its lead; test/wake-project-mail.test.ts)", why: "T1123 the dispatcher re-reads each listed row by (msg_id, agent), naming no mailbox; T801 flagUntakenWakes marks per (msg_id, agent) row and alerts only for non-slot rows; the dispatcher keys a slot row to the project's current lead (T557) and operates on the row's own mailbox; reconcile works per (message, mailbox) pair; T679 keepCodexNotice reads one row by (msg_id, agent) to decide whether an owned Codex queue notice is still due; T667 noteWatchReported/requeueWatchReported read and requeue one row by (msg_id, agent), never enumerate names" },
 };
 
 test("T493 ratchet: every query over deliveries is classified, so a new one cannot silently list a project mailbox slot", () => {

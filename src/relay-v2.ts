@@ -130,7 +130,7 @@ export async function relayInfo(relay: string, f: typeof fetch = fetch): Promise
 
 /**
  * How to use this relay this tick. v1 is allowed only for a relay that answers 404 to /v2/relay/info and never spoke v2
- * to us (no pinned key): v1 senders drop a row on any 200, so falling back after a key change, an enrolment failure
+ * to us (no pinned key): v1 has no signed storage receipt, so falling back after a key change, an enrolment failure
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
 export async function relayRoute(node: MbxNode, relay: string, f: typeof fetch = fetch): Promise<{ mode: "v2"; session: RelaySession } | { mode: "v1" } | { mode: "skip"; why: string }> {
@@ -586,7 +586,7 @@ function setPosition(node: MbxNode, relay: string, epoch: string, through: numbe
 }
 
 /** The host an envelope says it comes from: the host receive() checks the pairing of. */
-const envelopeHost = (e: Envelope | null) => typeof e?.from === "string" ? e.from.split("@")[1] ?? "" : "";
+export const envelopeHost = (e: Envelope | null) => typeof e?.from === "string" ? e.from.split("@")[1] ?? "" : "";
 
 /**
  * A relay duplicate means its sender pushed it again, so it is still waiting for our delivery receipt: after a relay
@@ -615,12 +615,21 @@ function processItem(node: MbxNode, relay: string, epoch: string, it: { seq: num
     else if (it.kind === "expired") result = applyExpiryNotice(node, relay, v, it.sender_pubkey);
     else result = "rejected:unknown item kind";
   } catch { result = "rejected:unreadable item"; }
-  if (result.startsWith("rejected")) {
-    node.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at) VALUES (?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(relay,epoch,seq) DO NOTHING`).run(relay, epoch, it.seq, String(it.kind).slice(0, 20), String(it.item_id).slice(0, 300), String(it.sender_pubkey).slice(0, 64), result.slice(0, 300), wire, new Date().toISOString());
-    node.store.audit("relay.quarantined", { relay, seq: it.seq, item: String(it.item_id).slice(0, 80), reason: result.slice(0, 200) });
-  }
+  if (result.startsWith("rejected")) quarantineRelayItem(node, relay, epoch, it, wire, result);
   return result;
+}
+
+export function quarantineRelayItem(node: MbxNode, relay: string, epoch: string,
+  it: { seq: number; kind: string; item_id: string; sender_pubkey: string }, wire: Buffer, result: string) {
+  // A v1 relay can reuse seq after a reset. Match pre-upgrade rows by exact
+  // bytes and give new v1 rows a stable local discriminator across ack retries.
+  if (epoch === "v1" && !it.sender_pubkey) {
+    if (node.store.db.prepare("SELECT 1 FROM relay_quarantine WHERE relay=? AND epoch='v1' AND seq=? AND wire=?").get(relay, it.seq, wire)) return;
+    epoch = "v1:" + sha256hex(wire);
+  }
+  const inserted = node.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at) VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(relay,epoch,seq) DO NOTHING`).run(relay, epoch, it.seq, String(it.kind).slice(0, 20), String(it.item_id).slice(0, 300), String(it.sender_pubkey).slice(0, 64), result.slice(0, 300), wire, new Date().toISOString());
+  if (inserted.changes) node.store.audit("relay.quarantined", { relay, seq: it.seq, item: String(it.item_id).slice(0, 80), reason: result.slice(0, 200) });
 }
 
 const DELIVERED = "('delivered','notified','read','acked')";
@@ -667,24 +676,49 @@ export function applyExpiryNotice(node: MbxNode, relay: string, v: unknown, from
  * envelope names is paired with the key that pushed it (T333). The sender key being paired is not enough. receive()
  * checks the envelope's host, so a key paired under another host name (the published allowlist lets it push, but the
  * envelope names a host we never paired) failed again and was re-quarantined, and audited, on every tick. Now a retried
- * item either lands or fails for another reason, and is never retried again.
+ * item either lands or fails for another reason, and is never retried again. V1 has no relay sender key.
+ * The named host must be paired and receive() verifies its signature against that pin before delivery.
  */
-function retryUnpairedQuarantine(node: MbxNode, relay: string): number {
+export function retryUnpairedQuarantine(node: MbxNode, relay: string): number {
   const keys = node.peers().filter((p) => p.state === "approved").map((p) => p.pubkey);
   if (!keys.length) return 0;
-  let n = 0, tried = 0;
-  const rows = node.store.db.prepare(`SELECT epoch, seq, kind, item_id, sender_pubkey, wire FROM relay_quarantine WHERE relay=? AND reason='rejected:host not paired'
-    AND sender_pubkey IN (SELECT value FROM json_each(?)) ORDER BY at, seq`).all(relay, JSON.stringify(keys)) as { epoch: string; seq: number; kind: string; item_id: string; sender_pubkey: string; wire: Uint8Array }[];
+  // Bound the read itself. Keep a finite scan across polls so a permanently
+  // unpaired prefix and continuous appends cannot starve a newly paired host.
+  const scan = `relay-quarantine-scan:${relay}`, saved = node.store.get(scan);
+  const [after, end] = (saved ?? "0").split(":").map(Number);
+  const through = end ?? Number(node.store.db.prepare("SELECT max(rowid) AS last FROM relay_quarantine").get()?.last);
+  const rows = node.store.db.prepare(`SELECT rowid, epoch, seq, kind, item_id, sender_pubkey, wire FROM relay_quarantine NOT INDEXED
+    WHERE rowid > ? AND rowid <= ? AND relay=? AND reason='rejected:host not paired'
+    AND (sender_pubkey IN (SELECT value FROM json_each(?)) OR ((epoch='v1' OR epoch GLOB 'v1:*') AND kind='envelope' AND sender_pubkey=''))
+    ORDER BY rowid LIMIT 100`).all(after, through, relay, JSON.stringify(keys)) as { rowid: number; epoch: string; seq: number; kind: string; item_id: string; sender_pubkey: string; wire: Uint8Array }[];
+  let n = 0;
   for (const r of rows) {
-    if (tried >= 100) break;
-    let host = "";
-    try { host = envelopeHost(JSON.parse(Buffer.from(r.wire).toString("utf8")) as Envelope); } catch { continue; }
-    if (node.approvedPeer(host)?.pubkey !== r.sender_pubkey) continue; // the key receive() verifies the envelope with
-    tried++;
+    let e: Envelope;
+    try { e = JSON.parse(Buffer.from(r.wire).toString("utf8")) as Envelope; } catch { continue; }
+    const host = envelopeHost(e), peer = node.approvedPeer(host);
+    const legacy = (r.epoch === "v1" || r.epoch.startsWith("v1:")) && r.sender_pubkey === "" && r.kind === "envelope";
+    if (!peer || (!legacy && peer.pubkey !== r.sender_pubkey)) continue;
+    if (legacy) {
+      // Leave the durable copy in place until receive commits. A local failure can be retried safely.
+      let result: string;
+      try { result = node.receive(e, host); } catch { continue; }
+      if (result.startsWith("rejected:")) {
+        node.store.tx(() => {
+          node.store.db.prepare("DELETE FROM relay_quarantine WHERE relay=? AND epoch=? AND seq=?").run(relay, r.epoch, r.seq);
+          quarantineRelayItem(node, relay, r.epoch, r, Buffer.from(r.wire), result);
+        });
+        continue;
+      }
+      if (result === "accepted") n++;
+    }
     node.store.db.prepare("DELETE FROM relay_quarantine WHERE relay=? AND epoch=? AND seq=?").run(relay, r.epoch, r.seq);
+    if (legacy) continue;
     const res = processItem(node, relay, r.epoch, { seq: r.seq, kind: r.kind, item_id: r.item_id, sender_pubkey: r.sender_pubkey, wire_b64: Buffer.from(r.wire).toString("base64") });
     if (res === "accepted") n++;
   }
+  const last = rows.at(-1)?.rowid;
+  if (rows.length === 100 && last && last < through) node.store.set(scan, `${last}:${through}`);
+  else if (saved) node.store.db.prepare("DELETE FROM kv WHERE k=?").run(scan);
   return n;
 }
 

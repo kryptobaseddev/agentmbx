@@ -1,5 +1,6 @@
 // T546: signed /v1/agents. State, harness and project_keys are verified only under the pinned host key.
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -7,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo, Server } from "node:net";
 import { canonical, generateKeyPair, signData, verifyData } from "../src/crypto.ts";
-import { refreshDirectory, signHop, startServer } from "../src/http.ts";
+import { refreshDirectory, signedDirectory, signHop, startServer } from "../src/http.ts";
 import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { MbxNode } from "../src/node.ts";
 import { buildRoster, rosterText } from "../src/roster.ts";
@@ -87,6 +88,39 @@ test("AC1: GET /v1/agents carries verified state, harness and project keys under
   assert.equal(offline.state, "offline");
   assert.equal(offline.harness, null);
   assert.deepEqual(offline.project_keys, []);
+});
+
+test("T1132: a cold peer directory yields to status requests while Git is pending", async (t) => {
+  const { a, b, repo, aAddr } = await pair(t);
+  seed(a, repo);
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const sync = t.mock.method(childProcess, "execFileSync");
+  const git = t.mock.method(childProcess, "execFile", (_file: string, _args: string[], _options: unknown, done: (err: null, out: string) => void) => {
+    started.resolve();
+    void release.promise.then(() => done(null, "git@github.com:Example/Widget.git"));
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const pending = refreshDirectory(b);
+  let newerSeq: number;
+  try {
+    assert.ok(await Promise.race([started.promise.then(() => true), pending.then(() => false)]), "Git must run asynchronously");
+    const status = await fetch(`http://${aAddr}/v1/status`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(status.status, 200);
+    await status.text();
+    assert.equal(b.agents().some(row => row.name === "live-one"), false);
+    a.store.db.prepare("UPDATE identity_projects SET project=? WHERE name='live-one'").run(join(repo, "removed"));
+    const newer = await signedDirectory(a);
+    assert.deepEqual(newer.agents.find(row => row.name === "live-one")?.project_keys, []);
+    newerSeq = newer.seq;
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.equal(sync.mock.calls.some(call => call.arguments[0] === "git"), false);
+  assert.equal(git.mock.callCount(), 1);
+  assert.deepEqual(b.agents().find(row => row.name === "live-one")?.project_keys, [KEY]);
+  assert.ok(Number(b.store.get("directory.seq_from.alpha")) < newerSeq, "completion order cannot invert roster order");
 });
 
 test("AC2: refreshDirectory stores a signed directory, clears an unsigned one, and rejects a bad signature", async (t) => {

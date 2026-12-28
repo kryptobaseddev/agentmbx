@@ -203,14 +203,17 @@ export declare function leadLiveness(node: MbxNode, o: {
     key: string;
     now: number;
 } & LivenessProbe): LeadLiveness;
-/** T1024: the holder is proven gone, as a successor claim requires: its MCP process is gone (dead or reused pid) with a heartbeat
+/** Positive evidence the lead is gone: its process exited or it released, and no session of it still runs. A stale heartbeat alone
+ *  is not (T1031): the holder may be alive and serving calls. Everything else that is not active/idle stays unknown (T593 AC2/AC3). */
+export declare const livenessEvidence: (l: LeadLiveness) => StaleEvidence | null;
+/** T1024/T1031: the holder is proven gone, as a successor claim, succession and the reassign rung all require: its MCP process is gone (dead or reused pid) with a heartbeat
  *  LEAD_STALE_MS old or more, or it released; and in every case no live session row of its harness remains (T699). */
 export declare const provenDead: (l: LeadLiveness | null) => boolean;
 /** ADR-100 2.5 lease states. */
 export type LeadSeatState = "live" | "stale" | "expired" | "revoked" | "none";
-/** What a stale verdict rests on. lease-lost: positive evidence the lead is gone (heartbeat 600 s old, released with its session
- *  ended, dead process or reused pid); replaceable under the mode. unknown: no usable evidence (a paired host, an unverifiable
- *  process or harness, a quiet shared conversation). unverified: the head failed verification. Only lease-lost permits
+/** What a stale verdict rests on. lease-lost: positive evidence the lead is gone (released, dead process or reused pid, with its
+ *  session ended); replaceable under the mode. unknown: no proof either way (a heartbeat 600 s old whose holder is not proven gone, a
+ *  paired host, an unverifiable process or harness, a quiet shared conversation). unverified: the head failed verification. Only lease-lost permits
  *  automatic replacement; the other two stay with the owner. */
 export type StaleEvidence = "lease-lost" | "unknown" | "unverified";
 export interface LeadState {
@@ -266,8 +269,8 @@ export declare function leadStateBrief(node: MbxNode, project: string | undefine
  * authorize that control (balanced or yolo, verified now). The appointment is attested with this host's key and names the mode
  * record that allowed it; it never carries or imitates an owner signature. Strict, unsigned or invalid modes refuse.
  * claiming (T1024, mbx_identity claim with expected_epoch): the caller binds `agent`'s lease in its own enclosing transaction, so
- * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there), and a stale
- * holder is replaced only when provenDead.
+ * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there).
+ * Every caller replaces a stale holder only when provenDead (T1031); a claiming lead also reclaims its own seat at once after a proven crash (T1101).
  */
 export declare function appointLead(node: MbxNode, o: {
     project: string;

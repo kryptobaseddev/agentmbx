@@ -253,6 +253,18 @@ test("storeWriteLocked: false for a free or missing store, true only after its b
   assert.equal(storeWriteLocked(home, 50), false);
 });
 
+test("T1089: a prompt hook that cannot bind its session prints no notice, and MBX_DEBUG names the reason", async t => {
+  const { run, send } = await session(t);
+  send();
+  // A provisional mcp-* id is what an MCP server reports when it read no Claude sessions file (the CLEO harness's
+  // fixture wrote $HOME/.claude/sessions while an inherited CLAUDE_CONFIG_DIR pointed elsewhere).
+  const quiet = run("prompt", {}, {}, "claude", "mcp-1");
+  assert.equal(quiet.status, 0); assert.equal(quiet.stdout, ""); assert.equal(quiet.stderr, "", "no noise without MBX_DEBUG");
+  const told = run("prompt", { MBX_DEBUG: "1" }, {}, "claude", "mcp-1");
+  assert.equal(told.status, 0); assert.equal(told.stdout, "");
+  assert.match(told.stderr, /hook prompt --cli claude: session not bound \(hook requires a valid non-provisional session id\)/);
+});
+
 test("the full hook under the 150 ms store wait fails open with a skip line instead of 'database is locked'", async t => {
   const { run, hold, skipLog } = await session(t);
   assert.equal(run().status, 0);

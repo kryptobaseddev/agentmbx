@@ -1,8 +1,7 @@
 // One answer to "can this identity be claimed now?", used by both mbx_identity list and the claim itself (T204, R4.3), so
 // a name the list calls available is never refused by the claim for a reason the list didn't show.
-import { globSync, lstatSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { codexRolloutPath, defaultCodexHome, recordedCodexHome } from "./codex-home.js";
 import { identityLeaseStatus } from "./identity-leases.js";
 import { procStartEpochMs } from "./proc.js";
 /**
@@ -26,7 +25,6 @@ export function parseActivity(raw) {
     }
 }
 const minutes = (ms) => `${Math.max(1, Math.round(ms / 60_000))} min`;
-const CODEX_THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 /** A stamp counts only when it is a real past moment from this holder's lease, never a future or pre-lease mtime. */
 function usableStamp(at, now, claimedAt) {
     return Number.isSafeInteger(at) && at >= 0 && at <= now && at > claimedAt ? at : null;
@@ -52,14 +50,13 @@ function pidAlive(pid) {
     }
 }
 /** Exact-thread rollout mtime. Metadata only: the same one-file rule as CodexActivity, and the body is never opened. */
-function codexRolloutActivity(sessionId, home, now, claimedAt) {
-    if (!CODEX_THREAD.test(sessionId))
-        return null;
+function codexRolloutActivity(sessionId, homes, now, claimedAt) {
     try {
-        const found = globSync(`sessions/*/*/*/rollout-*-${sessionId.toLowerCase()}.jsonl`, { cwd: home });
-        if (found.length !== 1)
+        const home = homes?.codexHome ?? (homes?.codexStore && recordedCodexHome(homes.codexStore, sessionId));
+        const path = codexRolloutPath(home ?? defaultCodexHome(), sessionId);
+        if (!path)
             return null;
-        const at = usableStamp(fileMtime(join(home, found[0])) ?? -1, now, claimedAt);
+        const at = usableStamp(fileMtime(path) ?? -1, now, claimedAt);
         return at === null ? null : { at, source: "codex rollout" };
     }
     catch {
@@ -87,13 +84,26 @@ function grokSessionActivity(sessionId, file, now, claimedAt) {
         return null;
     }
 }
+const grokHolders = new Map();
+export function trackGrokHolder(pid, holder) {
+    grokHolders.set(pid, holder);
+    return () => { if (grokHolders.get(pid) === holder)
+        grokHolders.delete(pid); };
+}
 function harnessActivity(lease, now, homes) {
     if (lease.cli === "codex")
-        return codexRolloutActivity(lease.session_id, homes?.codexHome ?? (process.env.CODEX_HOME || join(homedir(), ".codex")), now, lease.claimed_at);
+        return codexRolloutActivity(lease.session_id, homes, now, lease.claimed_at);
     if (lease.cli === "grok") {
-        const file = homes?.grokSessionsFile ?? (process.env.MBX_GROK_SESSIONS_FILE
-            || join(process.env.GROK_HOME || join(homedir(), ".grok"), "active_sessions.json"));
-        return grokSessionActivity(lease.session_id, file, now, lease.claimed_at);
+        if (homes?.grokSessionsFile)
+            return grokSessionActivity(lease.session_id, homes.grokSessionsFile, now, lease.claimed_at);
+        const holder = grokHolders.get(lease.holder_pid);
+        if (!holder || holder.start() !== lease.holder_start || !pidAlive(holder.providerPid))
+            return undefined;
+        const current = holder.session();
+        if (!current)
+            return undefined;
+        const at = usableStamp(now, now, lease.claimed_at);
+        return current === lease.session_id && at !== null ? { at, source: "grok session" } : null;
     }
     return null;
 }
@@ -170,6 +180,10 @@ export function holderProviderView(table, holderPid, callerProvider, recorded, e
     const holderProviderAlive = verdict === "valid" ? true : verdict === "dead" ? false : holderProvider != null ? true : null;
     return { holderProviderPid: holderProvider, holderProviderAlive };
 }
+// A missing profile cannot prove a quiet takeover. It does not disprove a fresh process heartbeat.
+function unknownGrokActivity(holder) {
+    return { claimable: false, state: "unknown", reason: `held by ${holder}, whose Grok profile could not be verified` };
+}
 export function identityAvailability(o) {
     if (o.conflict)
         return { claimable: false, state: "conflict", reason: "historical ownership requires explicit owner recovery" };
@@ -204,8 +218,11 @@ export function identityAvailability(o) {
         // session takes its own identity back without the owner. A holder still in use keeps it, so two live servers do not
         // trade the lease.
         const sessionQuiet = o.now - Math.max(o.activity?.at ?? lease.claimed_at, harness?.at ?? 0);
-        if (holderProvider !== providerPid && sessionQuiet >= SHARED_IDLE_MS)
+        if (holderProvider !== providerPid && sessionQuiet >= SHARED_IDLE_MS) {
+            if (harness === undefined && holderProviderAlive !== false)
+                return unknownGrokActivity(holder);
             return { claimable: true, state: "idle", reason: `held by an idle MCP server of this same ${lease.cli} session (pid ${lease.holder_pid}, no mbx activity for ${minutes(sessionQuiet)})`, takeover: "same-session" };
+        }
         if (providerPid !== undefined && holderProvider != null && holderProvider !== providerPid) {
             if (holderProviderAlive === false)
                 return { claimable: true, state: "live", reason: `held by an older process of this same ${lease.cli} session`, takeover: "same-session" };
@@ -219,9 +236,12 @@ export function identityAvailability(o) {
     }
     const quiet = mbxAt !== null ? o.now - mbxAt : null;
     const effectiveQuiet = mbxAt !== null || harness ? o.now - effectiveAt : null;
-    if (o.activity?.shared && quiet !== null && quiet >= SHARED_IDLE_MS && (effectiveQuiet ?? quiet) >= SHARED_IDLE_MS)
+    if (o.activity?.shared && quiet !== null && quiet >= SHARED_IDLE_MS && (effectiveQuiet ?? quiet) >= SHARED_IDLE_MS) {
+        if (harness === undefined)
+            return unknownGrokActivity(holder);
         return { claimable: true, state: "idle", reason: `held by ${holder} in a shared ${lease.cli} process with no mbx activity for ${minutes(quiet)} (that conversation has probably ended)`, takeover: "idle-conversation" };
-    const showHarness = harness !== null && (mbxAt === null || harness.at >= mbxAt);
+    }
+    const showHarness = harness != null && (mbxAt === null || harness.at >= mbxAt);
     const suffix = showHarness ? `, last activity ${minutes(o.now - harness.at)} ago (${harness.source})` : quiet !== null ? `, last mbx activity ${minutes(quiet)} ago` : "";
     return { claimable: false, state: "live", reason: `held by live ${holder}${suffix}` };
 }

@@ -1,3 +1,4 @@
+import { type Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
 export interface RelayInfo {
     v: number;
@@ -60,7 +61,7 @@ export declare function relayState(node: MbxNode, relay: string): RelayState | n
 export declare function relayInfo(relay: string, f?: typeof fetch): Promise<RelayInfo | null>;
 /**
  * How to use this relay this tick. v1 is allowed only for a relay that answers 404 to /v2/relay/info and never spoke v2
- * to us (no pinned key): v1 senders drop a row on any 200, so falling back after a key change, an enrolment failure
+ * to us (no pinned key): v1 has no signed storage receipt, so falling back after a key change, an enrolment failure
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
 export declare function relayRoute(node: MbxNode, relay: string, f?: typeof fetch): Promise<{
@@ -132,6 +133,14 @@ export declare function relayPushReceipts(node: MbxNode, s: RelaySession, now?: 
  * (the target may need days to come back and re-enrol); the deadline, a delivery receipt or an expiry notice ends it.
  */
 export declare function relayEpochChanged(node: MbxNode, relay: string, epoch: string, why: "epoch" | "rewind"): void;
+/** The host an envelope says it comes from: the host receive() checks the pairing of. */
+export declare const envelopeHost: (e: Envelope | null) => string;
+export declare function quarantineRelayItem(node: MbxNode, relay: string, epoch: string, it: {
+    seq: number;
+    kind: string;
+    item_id: string;
+    sender_pubkey: string;
+}, wire: Buffer, result: string): void;
 /**
  * A relay expiry notice (§6, T167): the relay dropped an envelope we pushed because its target never collected it within
  * retention. Only the pinned relay key's signature counts, and only for the row with that message and that target key
@@ -140,6 +149,15 @@ export declare function relayEpochChanged(node: MbxNode, relay: string, epoch: s
  * raced the sweep), the row settles instead and nobody is alarmed. A row already final makes the notice a duplicate.
  */
 export declare function applyExpiryNotice(node: MbxNode, relay: string, v: unknown, from: string, now?: number): string;
+/**
+ * Items quarantined only because their sender was not paired yet get another chance once it is: once the host the
+ * envelope names is paired with the key that pushed it (T333). The sender key being paired is not enough. receive()
+ * checks the envelope's host, so a key paired under another host name (the published allowlist lets it push, but the
+ * envelope names a host we never paired) failed again and was re-quarantined, and audited, on every tick. Now a retried
+ * item either lands or fails for another reason, and is never retried again. V1 has no relay sender key.
+ * The named host must be paired and receive() verifies its signature against that pin before delivery.
+ */
+export declare function retryUnpairedQuarantine(node: MbxNode, relay: string): number;
 /** Pull, process in seq order, checkpoint, then ack (spec §4). Returns how many items were accepted. */
 export declare function relayReceive(node: MbxNode, s: RelaySession): Promise<number>;
 /**

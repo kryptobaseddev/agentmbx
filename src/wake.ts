@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { kimiHostedServer, type KimiServer } from "./kimi-web.ts";
 import { desktopRpc, kimiDesktop, RpcError, type KimiDesktop } from "./kimi-desktop.ts";
-import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_LIMITS } from "./node.ts";
+import { GROK_NO_PUSH, MbxNode, trustLabel, WAKE_KINDS, WAKE_LIMITS } from "./node.ts";
 import { captureWakeIdentity } from "./wake-identity.ts";
-import { taskRefSuffix } from "./envelope.ts";
+import { KINDS, taskRefSuffix } from "./envelope.ts";
 import { fingerprint } from "./crypto.ts";
 export { isWakePrompt, WAKE_PROMPT_RE } from "./prompt-hook.ts";
 import { ulid } from "./crypto.ts";
@@ -626,8 +626,32 @@ function noticeAllowed(node: MbxNode, agent: string, now: number): boolean {
   return true;
 }
 
-/** T966: delivered rows marked notified per transaction by a wake pass. */
-export const MARK_BATCH = 500;
+/** T1123: waiting mail a wake pass reads before it lets the event loop answer whatever arrived meanwhile. */
+export const READ_PAGE = 200;
+/** T1060: false when a message `m` can wake nobody: an ordinary kind that needs no reply and mentions no one, by its envelope, as wantsWake
+ *  reads it. Anything else, a missing field or an unknown kind included, is left to wantsWake. */
+export const MAY_WAKE_SQL = `((m.envelope->>'$.kind' IN (${KINDS.filter((k) => !WAKE_KINDS.has(k)).map((k) => `'${k}'`).join(",")})) IS NOT 1
+  OR m.envelope->>'$.needs_reply' IS NOT 0
+  OR json_array_length(m.envelope, '$.meta.mentions') IS NOT 0)`;
+type Waiting = { id: string; agent: string; may_wake: number };
+/** The `columns` of the listed copies that are still delivered and live, in the listed order, with an event-loop turn after every READ_PAGE of
+ *  them. T1060: one query per page; a query per message took about five times as long over a backlog of thousands. */
+async function readWaiting<T>(node: MbxNode, copies: { id: string; agent: string }[], columns: string, keep: (r: T) => boolean = () => true): Promise<T[]> {
+  const page = node.store.db.prepare(`SELECT ${columns} FROM json_each(?) w CROSS JOIN deliveries d ON d.msg_id=w.value->>0 AND d.agent=w.value->>1
+    CROSS JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY w.key`), out: T[] = [];
+  for (let i = 0; i < copies.length; i += READ_PAGE) {
+    if (i) await new Promise<void>((r) => setImmediate(r));
+    for (const r of page.all(JSON.stringify(copies.slice(i, i + READ_PAGE).map((c) => [c.id, c.agent])))) if (keep(r as T)) out.push(r as T);
+  }
+  return out;
+}
+
+/** T966: delivered rows marked notified per transaction by a wake pass. T1060: each commit makes the next status answer count the
+ *  mailbox again, so few large batches: one statement marks 1,000 rows in the time 500 took one by one. */
+export const MARK_BATCH = 1000;
+/** T1060: the pause between them. Another connection waiting for the write lock sleeps 1, 2, then 5 ms between tries, so a bare
+ *  event-loop turn let the next batch retake the lock before it looked again. */
+const MARK_PAUSE_MS = 5;
 
 /** One pass of the wake dispatcher: every delivered-but-not-notified message is either woken, batched or skipped. */
 export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ agent: string; result: WakeResult | { ok: false; via: "brake"; error: string } }[]> {
@@ -639,8 +663,12 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
   // session, policy, mute and batching window apply) while every delivery operation stays on the slot (the row's own mailbox, r.agent).
   // A slot with no such lead (unallocated, none designated, designated elsewhere, expired, revoked) is left alone: it stays delivered.
   // T913: imported backlog (forwarded or owner-transferred) stays delivered and is never woken for.
-  const pending = node.store.db.prepare(`SELECT d.agent, m.* FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as unknown as PendingRow[];
-  const byAgent = new Map<string, PendingRow[]>(), leaders = new Map<string, string | null>();
+  // T1123: the ids first, then the messages in pages. Read in one query, 5,000 waiting messages held the daemon's event loop 250 ms, and
+  // every call that arrived meanwhile. A row that was read, acked or archived since the ids were listed is no longer pending.
+  // T1060: of most mail a pass needs only the id, to mark it; a whole message is read below, only when it may wake someone.
+  const waiting = node.store.db.prepare(`SELECT d.agent, d.msg_id AS id FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.state='delivered' AND ${LIVE_DELIVERY_SQL} ORDER BY m.ts`).all() as { agent: string; id: string }[];
+  const pending = await readWaiting<Waiting>(node, waiting, `d.agent, d.msg_id AS id, ${MAY_WAKE_SQL} AS may_wake`);
+  const byAgent = new Map<string, Waiting[]>(), leaders = new Map<string, string | null>();
   for (const r of pending) {
     if (isSlotName(r.agent) && !leaders.has(r.agent)) leaders.set(r.agent, leadAgentOf(node, r.agent, new Date(now)));
     const subject = isSlotName(r.agent) ? leaders.get(r.agent)! : r.agent;
@@ -664,11 +692,19 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     // Only the current leased channel may suppress daemon delivery.
     if (held.some(g => g.session.channel)) continue;
     if (liveWatcher(node, agent, now)) continue; // its own watcher reports the mail and marks it notified
-    const wanted = rows.filter((r) => node.wantsWake(agent, r));
-    // T966: one transaction per MARK_BATCH rows, not one commit per row: a backlog of 10k delivered rows held the daemon's
-    // event loop 1.4 s (every MBXRPC1 answer waited), and now takes one commit per batch, each a short hold of the write lock.
-    const markAll = () => { for (let i = 0; i < rows.length; i += MARK_BATCH) node.store.tx(() => { for (const r of rows.slice(i, i + MARK_BATCH)) node.setDelivery(r.id, r.agent, "notified"); }); };
-    if (!wanted.length) { markAll(); continue; }
+    const wanted = await readWaiting<PendingRow>(node, rows.filter((r) => r.may_wake), "d.agent, m.*", (r) => node.wantsWake(agent, r));
+    // T966: one transaction per MARK_BATCH rows, not one commit per row (10k delivered rows held the event loop 1.4 s).
+    // T1060: the event loop and other writers get a turn between batches, so a backlog no longer stalls the sends that arrive
+    // meanwhile. markNotified only advances a state, so a message read or acked in between keeps it.
+    const markAll = async () => {
+      for (let i = 0; i < rows.length; i += MARK_BATCH) {
+        if (i) await new Promise<void>((r) => setTimeout(r, MARK_PAUSE_MS));
+        const byBox = new Map<string, string[]>(); // a lead's rows may be on its project's slot
+        for (const r of rows.slice(i, i + MARK_BATCH)) { const ids = byBox.get(r.agent); if (ids) ids.push(r.id); else byBox.set(r.agent, [r.id]); }
+        node.store.tx(() => { for (const [box, ids] of byBox) node.store.markNotified(box, ids); });
+      }
+    };
+    if (!wanted.length) { await markAll(); continue; }
     if (wakeMutedUntil(node, agent, now)) continue; // muted: no hint and no notice; the mail stays delivered and unread
     const busy = JSON.parse(node.store.get(busyKey(agent)) ?? "null") as { n: number; next: number; at?: number } | null;
     // T675: an OpenCode session whose turn ended after the last busy answer is asked on this pass, not after the backoff. The idle
@@ -692,7 +728,7 @@ export async function dispatchWakes(node: MbxNode, now = Date.now()): Promise<{ 
     const reservation = node.reserveWake(agent, wanted[0].thread);
     const brake = reservation.brake;
     if (brake?.startsWith("batched")) continue; // try again next pass, messages accumulate into one wake
-    if (brake) { markAll(); out.push({ agent, result: { ok: false, via: "brake", error: brake } }); node.store.audit("wake.brake", { agent, brake }); continue; }
+    if (brake) { await markAll(); out.push({ agent, result: { ok: false, via: "brake", error: brake } }); node.store.audit("wake.brake", { agent, brake }); continue; }
     const text = wakeTextFor(node, agent, automatic.length ? automatic : wanted); // lean: no policy recap in wakes
     let result: WakeResult = { ok: false, via: "none", error: "no bound session" };
     let attempts = 0;

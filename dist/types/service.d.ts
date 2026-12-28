@@ -1,6 +1,7 @@
+import { serviceLabel } from "./update.ts";
 export declare const APP_BUNDLE_ID = "com.agentmbx.app";
 export declare const APP_NAME = "AgentMBX.app";
-export declare const serviceLabel: (env?: NodeJS.ProcessEnv) => string;
+export { serviceLabel };
 /** Installed app location (per user, no admin rights needed). */
 export declare const installedAppPath: (home?: string) => string;
 /** Where a freshly built or packaged AgentMBX.app can be found, in order of preference. */

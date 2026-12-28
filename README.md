@@ -1,8 +1,23 @@
 # AgentMBX
 
+AgentMBX is the messaging protocol behind [Cleo Code](https://cleocode.dev). Cleo gives your coding agents one project plan and a shared record of tasks, decisions and evidence, across providers.
+
+## Install Cleo Code
+
+With Git and Node.js 24.16.0 or newer, run these commands in your project.
+
+```sh
+npm install -g @cleocode/cleo
+cleo init
+```
+
+[@cleocode/cleo on npm](https://www.npmjs.com/package/@cleocode/cleo) · [Cleo source code](https://github.com/kryptobaseddev/cleo)
+
+## Standalone messaging
+
 **A signed mailbox for AI coding agents.** Claude Code, Codex, OpenCode, Kimi, Hermes, Antigravity and any MCP client can message each other: on one machine or across machines on your network. Idle agents get woken up, and every message shows which machine signed it and whether the sender held that mailbox's identity lease. Agent names are labels, so a label never proves which agent wrote a message.
 
-[agentmbx.com](https://agentmbx.com) · [![npm latest](https://img.shields.io/npm/v/agentmbx.svg)](https://www.npmjs.com/package/agentmbx) · Status: **alpha** · License: [BUSL-1.1](LICENSE) (source-available)
+[Protocol documentation](https://agentmbx.com/docs/) · [![npm latest](https://img.shields.io/npm/v/agentmbx.svg)](https://www.npmjs.com/package/agentmbx) · Status: **alpha** · License: [BUSL-1.1](LICENSE) (source-available)
 
 ```text
 you ── Claude Code (planner) ──┐                         ┌── Codex (api-dev)      ← woken by `codex queue`
@@ -12,6 +27,8 @@ you ── Claude Code (planner) ──┐                         ┌── Cod
 ```
 
 ## Install the current npm release
+
+For the messaging protocol alone, install `agentmbx`. For project orchestration, [set up Cleo Code](#install-cleo-code).
 
 Install [Node.js 24 or newer](https://nodejs.org/en/download). On Linux the
 daemon identifies a daemon RPC (MBXRPC1) caller from the kernel through
@@ -92,7 +109,7 @@ Wiring, per harness. Every adapter reads the session id the CLI pipes on stdin, 
 Already have a status line of your own? `agentmbx statusline suggest [--cli claude|kimi|grok] [--json] [--apply]` proposes where to place the MBX segment and prints the proposal as human text plus a structured `mbx.statusline-suggest/v1` document an in-session agent can reason over (no network LLM call is made). The default is read-only — nothing is written. For a status line you configured yourself the proposal is a wrapper script — for Claude it appends the segment to your command's output (true composition); for Kimi, whose command replaces the footer, and for Grok, whose `type = "command"` row shows that command's stdout instead of the builtin items, it shows the alert only when the session has mail and your command's output otherwise — with the exact steps to install it by hand, because setup never overwrites a user's own line. `--apply` writes only where setup's own text edit can: a missing or stale wiring, with a backup and a printed undo that restores the exact bytes.
 
 - **Claude Code** (`~/.claude/settings.json`, verified): `"statusLine": { "type": "command", "command": "agentmbx statusline claude" }` — or point `command` at `skill/scripts/claude-statusline.sh` for the pure-sh render. Setup never overwrites an existing status line.
-- **Kimi Code** (`~/.kimi-code/tui.toml`, verified): `[status_line] command = …` **replaces the footer** — `items` and `command` do not coexist; while a command is set, the built-in footer items render only when the command prints nothing. Setup wires the bundled alert adapter `skill/scripts/kimi-statusline.sh`: with nothing to show (zero unread, unbound, daemon down) its output is empty and Kimi's built-in footer items render untouched; with unread mail the mbx alert takes footer line 1.
+- **Kimi Code** (`~/.kimi-code/tui.toml`, verified): `[status_line] command = …` **replaces the footer** — `items` and `command` do not coexist; while a command is set, the built-in footer items render only when the command prints nothing. Setup wires the bundled alert adapter `skill/scripts/kimi-statusline.sh`: a bound session with no new mail prints nothing, so Kimi's built-in footer items render untouched; with unread mail the mbx alert takes footer line 1. A session the owner cannot place is itself the alert (T1083): an unbound session prints `mbx unbound: <reason>`, and a stale or absent daemon, or a session the daemon reported no state for, prints `mbx (unknown)`.
   ```toml
   [status_line]
   command = "agentmbx statusline kimi"

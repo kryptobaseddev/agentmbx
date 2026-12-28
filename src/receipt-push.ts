@@ -12,16 +12,13 @@ import { ulid } from "./crypto.ts";
 import type { Envelope } from "./envelope.ts";
 import { sendOnce, takeBudget } from "./lead-escalation.ts";
 import type { MbxNode } from "./node.ts";
-import { deliveryReceipts, type DeliveryReceipt } from "./receipts.ts";
+import { deliveryReceipts, type DeliveryReceipt, receiptRank as rank, receiptTruth, type ReceiptTruth } from "./receipts.ts";
+export { receiptTruth, type ReceiptTruth, TRUTH_ORDER } from "./receipts.ts";
 import type { MessageRow } from "./store.ts";
 
 const fail = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
 export const PUSH_STATES = ["delivered", "read", "acked"] as const;
 export type PushState = (typeof PUSH_STATES)[number];
-/** The truth ladder a push reports. inspected and returned sit below read and acked: they are never reported as either. */
-export const TRUTH_ORDER = ["queued", "handed-over", "delivered", "notified", "inspected", "returned", "read", "acked"] as const;
-export type ReceiptTruth = (typeof TRUTH_ORDER)[number];
-const rank = (s: string) => TRUTH_ORDER.indexOf(s as ReceiptTruth);
 /** How many of a subscriber's newest sent messages one pass looks at, and how many changes one push lists. */
 export const PUSH_SCAN = 100;
 export const PUSH_LINES = 50;
@@ -33,13 +30,6 @@ export interface ReceiptSubscription {
   since: string; created_at: string; by: string;
   /** "<msg> <recipient>" -> the truth already pushed (bounded to the scanned window). */
   seen: Record<string, ReceiptTruth>;
-}
-
-/** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
-export function receiptTruth(r: Pick<DeliveryReceipt, "state" | "note">): ReceiptTruth {
-  if (r.state === "read" && r.note === "metadata") return "inspected";
-  if (r.state === "acked" && /^(returned|stranded|phantom)/.test(r.note ?? "")) return "returned";
-  return (TRUTH_ORDER as readonly string[]).includes(r.state) ? r.state as ReceiptTruth : "queued";
 }
 
 export function receiptSubscription(node: MbxNode, agent: string): ReceiptSubscription | null {

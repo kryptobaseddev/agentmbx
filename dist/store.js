@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { privatePath } from "./private-files.js";
 import { stage } from "./rpc-stages.js";
 import { version } from "./version.js";
@@ -27,6 +28,11 @@ export const REPLY_EXPIRED_SQL = "coalesce(julianday(json_extract(m.envelope,'$.
 export const LIVE_DELIVERY_ROW_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "deliveries.");
 /** T913: the hook text for unread mail: `N unread`, or `N live / M forwarded unread` while imported backlog is waiting. */
 export const unreadPhrase = (live, forwarded) => forwarded ? `${live} live / ${forwarded} forwarded unread` : `${live} unread`;
+const QUEUE_RECEIPT = `BEGIN
+  INSERT INTO receipt_outbox (msg_id,agent,host,state,note,at,next_at)
+    SELECT new.msg_id,new.agent,substr(m.from_addr,instr(m.from_addr,'@')+1),new.state,new.note,new.updated_at,new.updated_at
+    FROM messages m WHERE m.id=new.msg_id AND m.origin<>'local' AND instr(m.from_addr,'@')>0
+      AND new.state IN ('delivered','notified','read','acked'); END;`;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, ts TEXT NOT NULL, from_addr TEXT NOT NULL, thread TEXT NOT NULL, reply_to TEXT,
@@ -41,6 +47,9 @@ CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr, id);
 -- T961: the inbox pages by (ts, id) over a mailbox's deliveries; this covers that sort and the --from and --since filters, so the
 -- page is chosen without reading each message's row. Additive: an older reader ignores it (no version change).
 CREATE INDEX IF NOT EXISTS messages_page ON messages(id, ts, from_addr);
+-- T1060: the daemon looks for relay-move notices (decision messages) every 2 s; without this it read every message each time, on
+-- the thread that receives sends. Additive: an older reader ignores it (no version change).
+CREATE INDEX IF NOT EXISTS messages_decision ON messages(ts) WHERE kind='decision';
 CREATE TRIGGER IF NOT EXISTS messages_writer_version BEFORE INSERT ON messages BEGIN
   SELECT CASE WHEN mbx_writer_schema_version()<3 THEN RAISE(ABORT,'AgentMBX writer schema is stale; restart this process') END; END;
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, body, content='messages', content_rowid='rowid');
@@ -140,16 +149,11 @@ CREATE TABLE IF NOT EXISTS receipt_outbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT NOT NULL, agent TEXT NOT NULL, host TEXT NOT NULL, state TEXT NOT NULL,
   note TEXT, at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT);
 CREATE INDEX IF NOT EXISTS receipt_outbox_due ON receipt_outbox(next_at);
-CREATE TRIGGER IF NOT EXISTS deliveries_receipt_insert AFTER INSERT ON deliveries BEGIN
-  INSERT INTO receipt_outbox (msg_id,agent,host,state,note,at,next_at)
-    SELECT new.msg_id,new.agent,substr(m.from_addr,instr(m.from_addr,'@')+1),new.state,new.note,new.updated_at,new.updated_at
-    FROM messages m WHERE m.id=new.msg_id AND m.origin<>'local' AND instr(m.from_addr,'@')>0
-      AND new.state IN ('delivered','notified','read','acked'); END;
-CREATE TRIGGER IF NOT EXISTS deliveries_receipt_update AFTER UPDATE OF state ON deliveries WHEN new.state<>old.state BEGIN
-  INSERT INTO receipt_outbox (msg_id,agent,host,state,note,at,next_at)
-    SELECT new.msg_id,new.agent,substr(m.from_addr,instr(m.from_addr,'@')+1),new.state,new.note,new.updated_at,new.updated_at
-    FROM messages m WHERE m.id=new.msg_id AND m.origin<>'local' AND instr(m.from_addr,'@')>0
-      AND new.state IN ('delivered','notified','read','acked'); END;
+CREATE TRIGGER IF NOT EXISTS deliveries_receipt_insert AFTER INSERT ON deliveries ${QUEUE_RECEIPT}
+CREATE TRIGGER IF NOT EXISTS deliveries_receipt_update AFTER UPDATE OF state ON deliveries WHEN new.state<>old.state ${QUEUE_RECEIPT}
+-- Same raw state, stronger evidence. Existing stores retain the original state-change trigger.
+CREATE TRIGGER IF NOT EXISTS deliveries_receipt_full_read AFTER UPDATE OF state ON deliveries
+  WHEN old.state='read' AND new.state='read' AND old.note='metadata' AND new.note IS NOT 'metadata' ${QUEUE_RECEIPT}
 CREATE TABLE IF NOT EXISTS remote_receipts (  -- what paired hosts reported for mail this host sent; signed record kept
   msg_id TEXT NOT NULL, recipient TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, note TEXT, did TEXT, seq INTEGER NOT NULL,
   record TEXT NOT NULL, sig TEXT NOT NULL, received_at TEXT NOT NULL, PRIMARY KEY (msg_id, recipient));
@@ -176,6 +180,11 @@ CREATE TABLE IF NOT EXISTS relay_receipt_wire (seq INTEGER PRIMARY KEY, item_id 
 CREATE TABLE IF NOT EXISTS relay_quarantine (
   relay TEXT NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
   sender_pubkey TEXT NOT NULL, reason TEXT NOT NULL, wire BLOB NOT NULL, at TEXT NOT NULL, PRIMARY KEY (relay, epoch, seq));
+-- owner_approvals: requests this host made to the owner's phone; each is answered and used at most once.
+CREATE TABLE IF NOT EXISTS owner_approvals (
+  id TEXT PRIMARY KEY, request TEXT NOT NULL, hash TEXT NOT NULL,
+  status TEXT NOT NULL,          -- 'pending' | 'used' | 'denied'
+  approver TEXT, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS peers (
   host TEXT PRIMARY KEY, pubkey TEXT NOT NULL, owner_pubkey TEXT, addr TEXT NOT NULL,
   state TEXT NOT NULL,           -- 'pending' | 'approved'
@@ -333,6 +342,40 @@ export function afterCommit(db, fn) {
 }
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export const STATEMENT_CACHE_MAX = 256;
+/** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), and the
+ *  WAL size at which a commit checkpoints anyway if none ran. */
+export const DEFERRED_CHECKPOINT = { writes: 25, backstopPages: 4000 };
+/** The checkpoint thread: its own connection, one PASSIVE checkpoint per message. Plain source, so no build ships another file. A
+ *  failed one is dropped: a later message, or the backstop, does it. */
+const CHECKPOINTER = `const { parentPort, workerData } = require("node:worker_threads"), { DatabaseSync } = require("node:sqlite");
+let db;
+parentPort.on("message", () => { try { db ??= new DatabaseSync(workerData); db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get(); } catch {} });`;
+/**
+ * T1060: move this connection's WAL checkpoint off its thread. SQLite checkpoints inside whichever commit passes 1000 WAL pages, so
+ * about one send in 30 also copied and synced the backlog while its caller waited; run later on the same thread, it held the next
+ * send instead. Call the returned function once a write has been answered: every DEFERRED_CHECKPOINT.writes of them, a PASSIVE
+ * checkpoint (it waits for no reader or writer, and holds up neither) runs on a thread of its own, started on first use. Each
+ * commit still syncs the WAL exactly as before (synchronous is untouched), so durability does not depend on it.
+ */
+export function deferCheckpoints(store) {
+    store.db.exec(`PRAGMA wal_autocheckpoint=${DEFERRED_CHECKPOINT.backstopPages}`);
+    let writes = 0, thread = null;
+    return () => {
+        if (++writes < DEFERRED_CHECKPOINT.writes)
+            return;
+        writes = 0;
+        try {
+            if (!thread) {
+                const w = thread = new Worker(CHECKPOINTER, { eval: true, workerData: store.db.location() });
+                w.unref();
+                w.on("error", () => { }).on("exit", () => { if (thread === w)
+                    thread = null; });
+            }
+            thread.postMessage(null);
+        }
+        catch { /* no thread now: a later write, or the backstop, does it */ }
+    };
+}
 export class Store {
     db;
     #rawDb;
@@ -618,7 +661,10 @@ export class Store {
         const threshold = slowTxMs();
         if (!threshold || heldMs < threshold)
             return;
-        const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs) };
+        // T1060: the functions that ran the transaction (still on the stack here, nearest first), so a slow one names its code.
+        const at = [...(new Error().stack ?? "").matchAll(/^\s+at (?:async )?([\w.$#]+) \(.*?([\w.-]+):\d+:\d+\)$/gm)]
+            .filter((m) => !/^(store\.[jt]s|async_context_frame|async_hooks)$/.test(m[2])).slice(0, 4).map((m) => m[1]).join(" < ");
+        const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs), ...(at ? { at } : {}) };
         try {
             process.stderr.write(`[mbx] slow write transaction: held the store write lock ${detail.held_ms} ms (pid ${detail.pid}, ${detail.command})\n`);
         }
@@ -712,6 +758,12 @@ export class Store {
             return count;
         });
     }
+    /** T1060: `setDelivery(id, agent, "notified")` for many of one mailbox's messages in a single statement: it only advances a queued or
+     *  delivered copy, keeps its note, and fires the same receipt trigger. One row at a time, a batch held the write lock twice as long. */
+    markNotified(agent, msgIds) {
+        this.db.prepare(`UPDATE deliveries SET state='notified', updated_at=? WHERE agent=? AND state IN ('queued','delivered')
+      AND msg_id IN (SELECT value FROM json_each(?))`).run(new Date().toISOString(), agent, JSON.stringify(msgIds));
+    }
     setDelivery(msgId, agent, state, note = null) {
         const order = ["queued", "delivered", "notified", "read", "acked"];
         const rank = order.indexOf(state);
@@ -721,9 +773,10 @@ export class Store {
         // Check and advance in one statement: another MCP/daemon process may ack while a wake is in flight.
         // T781: "stalled" describes a wake that reached nobody. Once the mail is read or acked it is no longer true, and the
         // receipt_outbox trigger would otherwise sign "read, stalled" for the sender.
-        const cleared = state === "read" || state === "acked" ? "CASE WHEN note IN ('stalled','untaken') THEN NULL ELSE note END" : "note";
+        const fullRead = state === "read" && note !== "metadata";
+        const cleared = state === "read" || state === "acked" ? "CASE WHEN note IN ('stalled','untaken','metadata') THEN NULL ELSE note END" : "note";
         const result = this.db.prepare(`UPDATE deliveries SET state=?, updated_at=?, note=COALESCE(?,${cleared})
-      WHERE msg_id=? AND agent=? AND state IN (${earlier.map(() => "?").join(",")})`)
+      WHERE msg_id=? AND agent=? AND (state IN (${earlier.map(() => "?").join(",")})${fullRead ? " OR (state='read' AND note='metadata')" : ""})`)
             .run(state, new Date().toISOString(), note, msgId, agent, ...earlier);
         return result.changes > 0;
     }

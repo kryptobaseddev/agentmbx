@@ -10,7 +10,8 @@ import { homedir } from "node:os";
 import { parse as parseToml } from "./vendor/smol-toml.js";
 import { fingerprint } from "./crypto.js";
 import { signHop } from "./http.js";
-import { relayState, ROLLBACK_REASON } from "./relay-v2.js";
+import { v1Retry } from "./relay-client.js";
+import { RELAY_AFTER_ATTEMPTS, relayState, ROLLBACK_REASON } from "./relay-v2.js";
 import { resolveRelayGrant } from "./relay-grant.js";
 import { kimiHostedServer, kimiInstances } from "./kimi-web.js";
 import { expiringDevices, storedPolicies, policySummary } from "./policy.js";
@@ -29,6 +30,7 @@ import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.js";
 import { appVersionWarning } from "./service.js";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.js";
 import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
+import { MCP_TIMEOUT_CLIS } from "./harness/registry.js";
 import { mailboxLiveness } from "./receipts.js";
 import { CODEX_VERSIONS } from "./codex-hook-trust.js";
 import { liveWatcher } from "./wake.js";
@@ -878,7 +880,7 @@ export function hermesHooksChecks(ctx) {
 }
 /** The CLIs whose MCP config format has a real startup-timeout field (T502). Claude's ~/.claude.json
  *  and Kimi's mcp.json have none, so setup writes (and doctor checks) a timeout only for these. */
-const TIMEOUT_CLIS = ["codex", "opencode", "hermes", "grok"];
+const TIMEOUT_CLIS = MCP_TIMEOUT_CLIS; // T1080: the registry's mcpTimeout flag
 /** T502: the minimum explicit startup timeout setup writes and doctor accepts (seconds). */
 export const MCP_STARTUP_TIMEOUT_MIN_SEC = 30;
 /** T502: a wired MCP entry should carry the explicit startup timeout setup writes (>= 30s; codex and
@@ -1131,7 +1133,12 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         add("host-initialized", "fail", `host not initialized (${mbxHome})`, "agentmbx setup   (or: agentmbx init --host <name>)");
     else {
         try {
-            node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => new MbxNode(mbxHome));
+            node = withStoreBusyTimeout(DOCTOR_STORE_WAIT_MS, () => {
+                const opened = new MbxNode(mbxHome);
+                // A warm open can read through a writer. Probe write availability only in doctor.
+                opened.store.tx(() => undefined);
+                return opened;
+            });
         }
         catch (error) {
             if (!looksBusy(error))
@@ -1251,7 +1258,7 @@ export async function doctor(ctx, mbxHome, opts = {}) {
             add("owner-key", st.ok ? "ok" : "fail", `owner key ${fingerprint(owner.public_key)} (macOS Keychain, Touch ID)${st.ok ? "" : `: ${st.detail}`}`, st.ok ? undefined : "reinstall AgentMBX.app (agentmbx daemon install); if the Keychain key is gone, move owner.json aside and run agentmbx owner init");
             // T903: each owner signature reads the key; without trust macOS asks "agentmbx-auth wants to access key" every time.
             if (st.ok && st.trusted === false)
-                add("owner-key-trust", "warn", "macOS asks for your password each time AgentMBX signs as you: the owner key does not trust agentmbx-auth", "agentmbx owner trust (macOS asks once, then never again for releases signed with the same certificate)", ["agentmbx", "owner", "trust"]);
+                add("owner-key-trust", "warn", "AgentMBX cannot sign as you: macOS would ask before agentmbx-auth reads your owner key", "agentmbx owner trust, at the Mac (macOS asks once; again only after a release that changes the signing helper)", ["agentmbx", "owner", "trust"]);
         }
         const stale = appVersionWarning();
         if (stale)
@@ -1369,6 +1376,14 @@ export async function doctor(ctx, mbxHome, opts = {}) {
                 add("relay-key-mismatch", "fail", `relay ${relay} now serves a different key than the one ${mismatch.how === "expected" ? "relay set --key named" : "pinned"}: relay use is stopped (${mismatch.how} ${mismatch.pinned}, served ${mismatch.served}, since ${mismatch.at})`, `confirm with the relay operator that it rotated its key, then: agentmbx relay set ${relay} --key ${mismatch.served}`);
             // T168: what the daemon's last relay pass found. Every failure keeps mail queued; say so, with the reason.
             const st = relayState(node, relay), queued = n("SELECT COUNT(*) c FROM outbox");
+            if (!pinned) {
+                const retry = v1Retry(node, relay);
+                if (retry)
+                    add("relay-v1-retry", "warn", `v1 relay pull paused at sequence ${retry.seq} (${retry.reason}, attempt ${retry.attempts}), retry at ${retry.next_at}`, "check pairing, local storage and relay health before retrying");
+                const waiting = enrolled && queued && db.prepare("SELECT msg_id, next_at FROM outbox WHERE attempts>=? ORDER BY created_at LIMIT 1").get(RELAY_AFTER_ATTEMPTS);
+                if (waiting)
+                    add("relay-v1-queued", "warn", `v1 relay mail still queued after LAN retries, oldest ${waiting.msg_id}, next attempt at ${waiting.next_at}`, `check the relay and peer keys. Undelivered mail alerts its sender after ${RETRY_HOURS} h`);
+            }
             const held = queued ? `; ${queued} message(s) wait in the outbox (the LAN keeps trying; after ${RETRY_HOURS} h undelivered mail alerts its sender)` : "";
             if (st?.state === "enrol-failed")
                 add("relay-state", st.status === 401 || st.status === 403 ? "fail" : "warn", `relay ${relay} refused this host's enrolment since ${st.at} (${st.detail}): relay mail is paused${held}`, st.status === 403 ? "this host key is revoked or not authorized on that relay: ask its operator (the daemon retries every pass)" : "the daemon re-enrols every pass; check the relay is reachable and runs a current agentmbx");

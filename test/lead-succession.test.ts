@@ -8,10 +8,11 @@ import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { activityKey } from "../src/identity-availability.ts";
 import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
-import { dueLeadReminders, isLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
+import { dueLeadReminders, sendLeadReminders, isLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { GLOBAL_SCOPE, appointLead, effectiveMode, leadState, localLeadSeat, makeLeadMode, storeLeadMode, type EffectiveMode, type LeadMode } from "../src/lead-seat.ts";
 import { LEAD_REPLACE_STALE_MS, planSuccession, rankCandidates, runLeadSuccession, seatViewOf, successionCandidates, type SeatView, type SuccessionCandidate } from "../src/lead-succession.ts";
 import { MbxNode } from "../src/node.ts";
+import { procStart } from "../src/proc.ts";
 import { projectMailboxByKey, projectReader, projectsLedBy, rewriteProjectAliases, slotFor } from "../src/project-mailbox.ts";
 import { resolveProject } from "../src/project-key.ts";
 import { noteProject, registerIdentity } from "../src/registry.ts";
@@ -219,6 +220,7 @@ test("T594 AC2/AC4: a stale lead is replaced at 1800 s after its last heartbeat 
   w.lead("older-lead"); // an older, still-valid owner record: never a fallback
   w.staleHead("old-lead");
   w.member("next", { at: w.T0 + 1_700 * S });
+  w.procs.set(HEAD_PID, { alive: false, start: null }); // T1031: only a holder proven gone is replaced
   assert.deepEqual(w.seatRows(), ["1:owner", "2:owner"]);
   const at1799 = w.pass(w.T0 + 1_799 * S)[0]!;
   assert.deepEqual([at1799.outcome, at1799.control], ["held", "lead.replace-stale"]);
@@ -230,6 +232,25 @@ test("T594 AC2/AC4: a stale lead is replaced at 1800 s after its last heartbeat 
   assert.deepEqual(w.seatRows(), ["1:owner", "2:owner", "3:appointment"]);
   const after = leadState(w.n, w.project, new Date(w.T0 + 1_801 * S), { inspect: w.inspect });
   assert.deepEqual([after.state, after.head?.agent, after.head?.authority], ["live", "next", "mode"]);
+});
+
+test("T1031 AC1: a stale heartbeat never replaces a running lead; its MCP exiting is not enough while its session runs; both gone is", t => {
+  const w = world(t);
+  w.mode("yolo");
+  w.staleHead("old-lead");
+  w.member("next", { at: w.T0 + 7_100 * S });
+  const at = w.T0 + 7_200 * S;
+  const held = () => { const r = w.pass(at)[0]!; assert.equal(r.outcome, "held", r.reason); assert.deepEqual(w.seatRows(), ["1:owner"]); };
+  held(); // two hours without a heartbeat, but its process is alive
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "next", expectedEpoch: 1, now: new Date(at), inspect: w.inspect }), code("LEAD_HOLDER_NOT_DEAD"));
+  // The MCP process exited while its harness session still runs (this test's own process stands in for it).
+  w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,updated_at) VALUES (?,?,?,?,?,?)")
+    .run("old-lead", "claude", "s-old-lead", process.pid, procStart(process.pid), new Date(at).toISOString());
+  w.procs.set(HEAD_PID, { alive: false, start: null });
+  held();
+  assert.throws(() => appointLead(w.n, { project: w.project, agent: "next", expectedEpoch: 1, now: new Date(at), inspect: w.inspect }), code("LEAD_HOLDER_NOT_DEAD"));
+  w.n.store.db.prepare("DELETE FROM sessions WHERE agent='old-lead'").run();
+  assert.deepEqual([w.pass(at)[0]!.outcome, w.seatRows()], ["appointed", ["1:owner", "2:appointment"]]);
 });
 
 test("T594 AC2: strict records once that the owner must approve and appoints nothing; unsigned does the same", t => {
@@ -254,6 +275,7 @@ test("T594 AC4: concurrent passes race through the epoch CAS: one appointment, t
   w.staleHead("old-lead");
   w.member("amy", { at: w.T0 + 1_790 * S });
   w.member("bob", { at: w.T0 + 1_790 * S });
+  w.procs.set(HEAD_PID, { alive: false, start: null }); // T1031: only a holder proven gone is replaced
   const other = w.reopen();
   const at = w.T0 + 1_800 * S;
   // Pass B reads the seat, then pass A commits while B is still deciding (injected at B's first process read).
@@ -399,10 +421,13 @@ test("T892: an owner lead record is reminded once at 7 days and once at 48 h bef
   const w = world(t);
   w.lead("keeper", 10 * 86_400 * S); // expires at T0 + 10 days
   const at = (days: number) => new Date(w.T0 + days * 86_400 * S);
-  assert.deepEqual(dueLeadReminders(w.n, at(1)), [], "more than 7 days left: nothing");
-  assert.deepEqual(dueLeadReminders(w.n, at(4)).map((r) => [r.record.agent, r.stage]), [["keeper", "7d"]]);
-  assert.deepEqual(dueLeadReminders(w.n, at(5)), [], "the 7-day notice is sent once");
-  assert.deepEqual(dueLeadReminders(w.n, at(8.5)).map((r) => r.stage), ["48h"]);
-  assert.deepEqual(dueLeadReminders(w.n, at(9)), []);
-  assert.deepEqual(dueLeadReminders(w.n, at(11)), [], "lapsed: no reminder");
+  const sent = (days: number) => { const out: string[][] = []; sendLeadReminders(w.n, (r) => out.push([r.record.agent, r.stage]), at(days)); return out; };
+  assert.deepEqual(sent(1), [], "more than 7 days left: nothing");
+  sendLeadReminders(w.n, () => { throw new Error("db busy"); }, at(4));
+  assert.equal(dueLeadReminders(w.n, at(4)).length, 1, "T1117: a reminder whose send failed is still due");
+  assert.deepEqual(sent(4), [["keeper", "7d"]], "and the next pass sends it");
+  assert.deepEqual(sent(5), [], "the 7-day notice is sent once");
+  assert.deepEqual(sent(8.5), [["keeper", "48h"]]);
+  assert.deepEqual(sent(9), []);
+  assert.deepEqual(sent(11), [], "lapsed: no reminder");
 });

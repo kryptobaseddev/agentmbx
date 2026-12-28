@@ -67,6 +67,40 @@ async function client(home: string, agent: string, extra: Record<string, string>
   return { c, notes, transport };
 }
 
+test("T1113: MCP tool hints match delivery changes on single messages and threads", async t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-mcp-hints-"));
+  const n = new MbxNode(home, { host: "alpha" });
+  const { c } = await client(home, "reader");
+  t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true }); });
+  const { tools } = await c.listTools();
+  const hints = (name: string) => tools.find(tool => tool.name === name)!.annotations;
+  for (const name of ["mbx_inbox", "mbx_search", "mbx_replay", "mbx_delivery", "mbx_receipts"]) assert.equal(hints(name)?.readOnlyHint, true, name);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await c.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, textOf(result));
+  };
+  const receipt = n.store.db.prepare("SELECT state, note FROM deliveries WHERE msg_id=? AND agent='reader'");
+  for (const name of ["mbx_read", "mbx_thread"]) {
+    assert.deepEqual(hints(name), { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, name);
+    const send = (needs_reply: boolean) => n.send({ from: "sender", to: ["reader"], kind: "status", needs_reply, subject: "progress", body: "update" }).envelope.id;
+    const args = (id: string) => name === "mbx_read" ? { ids: [id] } : { id };
+    const id = send(false);
+    await call("mbx_inbox", {});
+    await call("mbx_search", { query: "progress" });
+    assert.equal(receipt.get(id)!.state, "delivered");
+    await call(name, { ...args(id), mode: "metadata" });
+    assert.deepEqual({ ...receipt.get(id) }, { state: "read", note: "metadata" });
+    await call(name, args(id));
+    assert.deepEqual({ ...receipt.get(id) }, { state: "acked", note: "auto: read" });
+    const preview = send(false);
+    await call(name, { ...args(preview), mode: "quarantine" });
+    assert.equal(receipt.get(preview)!.state, "read");
+    const pending = send(true);
+    await call(name, args(pending));
+    assert.equal(receipt.get(pending)!.state, "read", "a required reply is still outstanding");
+  }
+});
+
 test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-mcp-"));
   new MbxNode(home, { host: "alpha" }).close();
@@ -78,6 +112,7 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
   assert.deepEqual(tools, ["mbx_ack", "mbx_agents", "mbx_catchup", "mbx_delivery", "mbx_forward", "mbx_handoff", "mbx_identity", "mbx_inbox", "mbx_owner_inbox", "mbx_project", "mbx_read", "mbx_receipts", "mbx_replay", "mbx_reply", "mbx_search", "mbx_send", "mbx_sent", "mbx_thread", "mbx_whoami"]);
   const listed = (await a.listTools()).tools;
   assert.match(listed.find((t) => t.name === "mbx_inbox")!.description!, /^Start here:.*Needs an identity: a session without one gets \{agent: null, unbound: true, messages: \[\], next\} \(not an error\)/);
+  assert.match(listed.find((t) => t.name === "mbx_sent")!.description!, /oldest first.*mbx_delivery.*recent/);
   for (const t of listed) assert.match(t.description!, /Next:/, `${t.name} should name the next step`);
   const who = (await a.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { address: string; owner_grant: unknown };
   assert.equal(who.address, "planner@alpha"); assert.equal(who.owner_grant, null);

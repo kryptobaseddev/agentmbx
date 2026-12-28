@@ -1,9 +1,13 @@
 // T262: link gate, seq, backoff, resume, and the daemon loader's allowlist.
 import { createHash } from "node:crypto";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import type { Socket } from "node:net";
+import { startRpcHost } from "../src/daemon-rpc.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir, userInfo } from "node:os";
+import os, { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { CLOUD_ENROLMENT_FILE, CLOUD_KEY_FILE } from "../src/cloud-key.ts";
 import { canonical, fingerprint, generateKeyPair, signData, ulid, verifyData, type KeyPair } from "../src/crypto.ts";
@@ -81,6 +85,46 @@ test("no link means no fetch and no source call", async () => {
   assert.deepEqual(result, { outcome: "unlinked" });
   assert.equal(fetches, 0);
   assert.equal(sources, 0);
+});
+
+test("T1131: a yielded snapshot cannot publish over a changed link or a newer pending batch", async () => {
+  for (const change of ["unlink", "consent", "pending", "unchanged"]) {
+    const kv = mem();
+    kv.set(LINK_KEY, JSON.stringify(link({ project_paths: true })));
+    const gate = Promise.withResolvers<void>();
+    let reads = 0, posts = 0;
+    const attempt = syncOnce({ kv, now: 100, signer: pop,
+      source: async () => { reads++; await gate.promise; return body(); },
+      fetch: async () => { posts++; return ok(1); },
+    });
+    assert.equal(reads, 1);
+    if (change === "unlink") kv.raw.delete(LINK_KEY);
+    if (change === "consent") kv.set(LINK_KEY, JSON.stringify(link({ project_paths: false })));
+    if (change === "pending") kv.set(STATE_KEY, JSON.stringify({ pending: { seq: 2, body: "newer", built_at: 100 } }));
+    const before = kv.get(STATE_KEY);
+    gate.resolve();
+    const result = await attempt;
+    if (change === "unchanged") {
+      assert.equal(result.outcome, "acked");
+      assert.equal(posts, 1);
+    } else {
+      assert.equal(result.outcome, "wait");
+      assert.equal(posts, 0);
+      assert.equal(kv.get(STATE_KEY), before);
+    }
+  }
+});
+
+test("T1131: waiting and resending never start an async lookup", async () => {
+  const kv = mem();
+  kv.set(LINK_KEY, JSON.stringify(link()));
+  kv.set(STATE_KEY, JSON.stringify({ next_at: 100, pending: { seq: 1, body: "{}", built_at: 0 } }));
+  let reads = 0;
+  const run = (now: number) => syncOnce({ kv, now, signer: pop,
+    source: async () => { reads++; return body(); }, fetch: async () => ok(1) });
+  assert.equal((await run(99)).outcome, "wait");
+  assert.equal((await run(100)).outcome, "acked");
+  assert.equal(reads, 0);
 });
 
 test("a strict 400 retries once without the status snapshot (T423)", async () => {
@@ -230,9 +274,52 @@ test("401 retries the same seq and 409 forces a new full snapshot at ack+1", asy
   assert.deepEqual(result, { outcome: "acked", seq: 8 });
 });
 
+test("T1129: daemon sync yields to RPC while Git is pending and reads path consent at publication", async (t) => {
+  const n = tempNode(t);
+  enrol(n.home, { api: "https://cloud.example" });
+  n.store.set(LINK_KEY, JSON.stringify(link({ contract: { min: 1, max: 2 }, project_paths: true })));
+  n.store.set(PATH_FLAG_PREFIX + KEY, "1");
+  registerIdentity(n.store, { name: "worker", role: "builder" });
+  const ts = new Date().toISOString();
+  n.store.db.prepare("INSERT INTO identity_projects (name, project, first_seen, last_seen) VALUES ('worker',?,?,?)").run(n.home, ts, ts);
+  const host = startRpcHost(n, async () => null, { inline: true });
+  t.after(() => host.stop());
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  t.mock.method(os, "homedir", () => tmpdir());
+  const sync = t.mock.method(childProcess, "execFileSync");
+  const git = t.mock.method(childProcess, "execFile", (_file: string, _args: string[], _opts: unknown, done: (err: null, out: string) => void) => {
+    started.resolve();
+    void release.promise.then(() => done(null, "git@github.com:Example/Widget.git"));
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  let posted = "";
+  const pending = syncTick(n, { fetch: async (_url, init) => { posted = String(init?.body); return ok(1); } });
+  try {
+    assert.ok(await Promise.race([started.promise.then(() => true), pending.then(() => false)]), "Git must run asynchronously");
+    const command = Buffer.from(JSON.stringify({ v: 1, id: "probe", verb: "rpc.methods" })).toString("base64");
+    const reply = await host.answer(`MBXRPC1 ${command}\n`, {} as Socket);
+    assert.equal(JSON.parse(Buffer.from(reply, "base64").toString()).ok, true);
+    assert.equal(posted, "");
+    n.store.set(PATH_FLAG_PREFIX + KEY, "0");
+  } finally { release.resolve(); }
+  assert.equal((await pending).outcome, "acked");
+  const batch = JSON.parse(posted);
+  assert.equal(batch.contract, 2);
+  assert.deepEqual(batch.agents.upsert[0].project_keys, [KEY]);
+  assert.deepEqual(batch.host.project_paths, []);
+  assert.equal(git.mock.callCount(), 1);
+  assert.equal(sync.mock.callCount(), 0);
+});
+
 test("the daemon tick stays silent without a link, and a linked tick does not send secrets", async (t) => {
   const n = tempNode(t);
-  const absolute = `${homedir()}/projects/${userInfo().username}/SECRETPATH-9f3a`;
+  // A real username like "agent" also occurs in the required "agents" field.
+  const user = { ...userInfo(), username: "SECRETUSER-9f3a" };
+  t.mock.method(os, "userInfo", () => user);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const absolute = `${homedir()}/projects/${user.username}/SECRETPATH-9f3a`;
   const ts = "2026-10-05T00:00:00.000Z";
   registerIdentity(n.store, { name: "worker", role: "builder" });
   n.registerAgent("worker", { cli: "grok", role: "builder", description: "SECRETDESC-9f3a" });
@@ -284,8 +371,7 @@ test("the daemon tick stays silent without a link, and a linked tick does not se
   for (const secret of ["SECRETBODY-9f3a", "SECRETSUBJECT-9f3a", "SECRETNOTE-9f3a", "SECRETDESC-9f3a", "SECRETSESSION-9f3a", "SECRETCWD-9f3a", "SECRETTOKEN-9f3a", "SECRETKEY-9f3a", "SECRETADDR-9f3a", "SECRETPENDING-9f3a", "SECRETRELAY-9f3a", "SECRETPATH-9f3a", "not-json-policy", "dead-beef-dead-beef", homedir()]) {
     assert.equal(posted.includes(secret), false, secret);
   }
-  const user = userInfo().username;
-  if (user.length >= 4 && !"github.com/example/widget alpha fedora worker unknown macos".includes(user)) assert.equal(posted.includes(user), false, "username");
+  assert.equal(posted.includes(user.username), false, "username");
   const batch = JSON.parse(posted) as { full: boolean; contract: number; host: { project_paths?: unknown; relay: { enrolled: boolean; last_pull_at: null }; peers: { host_name: string }[] }; agents: { upsert: { cli: string; state: string; holder: { cli: string } | null }[] }; threads: { upsert: { flags: unknown[]; trust: string[]; subject_hash: null; max_relay_depth: number }[] } };
   assert.equal(batch.full, true);
   assert.equal(batch.contract, 1);
@@ -293,8 +379,9 @@ test("the daemon tick stays silent without a link, and a linked tick does not se
   assert.equal(batch.host.relay.enrolled, true);
   assert.equal(batch.host.relay.last_pull_at, null);
   assert.deepEqual(batch.host.peers.map((peer) => peer.host_name), ["fedora"]);
-  assert.equal(batch.agents.upsert[0].cli, "unknown");
-  assert.equal(batch.agents.upsert[0].holder?.cli, "unknown");
+  // T1080: grok is an allowlisted harness, so the agent and its holder keep it (before, they went as "unknown").
+  assert.equal(batch.agents.upsert[0].cli, "grok");
+  assert.equal(batch.agents.upsert[0].holder?.cli, "grok");
   assert.equal(batch.agents.upsert[0].state, "live");
   assert.deepEqual(batch.threads.upsert[0].flags, []);
   assert.deepEqual(batch.threads.upsert[0].trust, ["unverified"]);

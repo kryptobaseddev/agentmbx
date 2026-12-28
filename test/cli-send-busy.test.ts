@@ -250,12 +250,14 @@ test("TBD-SEND a write transaction held past MBX_SLOW_TX_MS is logged with its p
     process.env.MBX_SLOW_TX_MS = "400";
     store.tx(() => { store.set("b", "1"); }); // fast: not logged
     store.readTx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); }); // read snapshots hold no write lock
-    store.tx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); store.set("c", "1"); });
+    const slowPass = () => store.tx(() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); store.set("c", "1"); });
+    slowPass();
   } finally { process.stderr.write = write; }
   const lines = readFileSync(join(home, "slow-tx.log"), "utf8").trim().split("\n");
   assert.equal(lines.length, 1);
-  const detail = JSON.parse(lines[0].slice(lines[0].indexOf(" ") + 1)) as { pid: number; held_ms: number; command: string };
+  const detail = JSON.parse(lines[0].slice(lines[0].indexOf(" ") + 1)) as { pid: number; held_ms: number; command: string; at?: string };
   assert.equal(detail.pid, process.pid);
+  assert.match(detail.at ?? "", /^slowPass\b/, "T1060: the line names the function that held the lock");
   assert.ok(detail.held_ms >= 480, "held " + detail.held_ms + " ms");
   assert.equal(stderr.filter((l) => l.includes("[mbx] slow write transaction")).length, 1);
 });

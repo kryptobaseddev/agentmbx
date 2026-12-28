@@ -2,7 +2,7 @@
 import { canonical, fingerprint } from "./crypto.js";
 import { findIdentityControl, identityGeneration } from "./identity-control.js";
 import { IdentityLeases, inspectLeaseProcesses } from "./identity-leases.js";
-import { procTable, residentStartOf, withProcSnapshot } from "./proc.js";
+import { currentProcView, procTable, residentStartOf, withProcSnapshot } from "./proc.js";
 const refused = () => Object.assign(new Error("wake identity lease or binding changed"), { code: "WAKE_IDENTITY_LOST" });
 const binding = (s) => canonical([s.agent, s.cli, s.session_id, s.pid, s.pid_start, s.session_key, s.channel]);
 const leaseOf = (node, agent) => node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent);
@@ -20,7 +20,8 @@ function holderAuthority(node, session, row, published) {
     if (!session.pid || !session.pid_start || !session.session_key || row.cli !== session.cli || row.session_id !== session.session_id
         || fingerprint(session.session_key) !== row.key_fp || !row.holder_pid || !row.holder_start)
         return null;
-    const table = procTable();
+    // Inside an MBXRPC1 request its own view reads just these parents, as in run() below; an unread parent refuses.
+    const table = currentProcView()?.table() ?? procTable();
     let ancestor = table.get(row.holder_pid)?.ppid;
     for (let hop = 1; ancestor && ancestor !== session.pid && hop < HOLDER_HOPS; hop++)
         ancestor = table.get(ancestor)?.ppid;
@@ -60,7 +61,9 @@ export function captureWakeIdentity(node, session) {
             return withProcSnapshot(() => {
                 // sameSession below runs inside the lease write. Read the table before either lock when this
                 // process or its parent is not already remembered (T591). A remembered birth does not spawn.
-                if (residentStartOf(descriptor.parent_pid) == null || residentStartOf(descriptor.mcp_pid) == null)
+                // T1092: inside an MBXRPC1 request its own view answers both pids, here and under the lock (targeted reads, never the
+                // table), so a full table read (ps -A, 30-40 ms on a busy host, cold every 2 s) only held up a send's answer.
+                if (!currentProcView() && (residentStartOf(descriptor.parent_pid) == null || residentStartOf(descriptor.mcp_pid) == null))
                     procTable();
                 const evidence = inspectLeaseProcesses([descriptor.parent_pid, descriptor.mcp_pid]);
                 const parent = evidence.get(descriptor.parent_pid) ?? { alive: null, start: null }, child = evidence.get(descriptor.mcp_pid) ?? { alive: null, start: null };

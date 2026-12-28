@@ -32,6 +32,10 @@ const HELD = `(EXISTS (SELECT 1 FROM outbox o WHERE o.msg_id=m.id) OR EXISTS (SE
 const ELIGIBLE = `${OLD}
   AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=m.id AND (d.state<>'acked' OR d.updated_at >= :cutoff))
   AND NOT ${HELD}`;
+/** T1060: changes in every transaction that deletes messages. Once its tombstone expires a pruned id can be stored again with other
+ *  content, so whoever keeps facts about a message by id drops them when this moved. */
+export const PRUNED_KEY = "messages-pruned";
+const PRUNED_BUMP = `INSERT INTO kv(k,v) VALUES('${PRUNED_KEY}','1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1`;
 /** Count (dry run) or delete prunable mail in one write transaction; VACUUM afterwards when asked and anything went. */
 export function prune(store, days, o = {}) {
     const older_than_days = retentionDays(days), now = o.now ?? Date.now();
@@ -67,7 +71,7 @@ export function prune(store, days, o = {}) {
         db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
         db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids}; DELETE FROM delivery_sources WHERE msg_id IN ${ids}; DELETE FROM delivery_archive WHERE msg_id IN ${ids};
       INSERT INTO messages_fts(messages_fts,rowid,subject,body) SELECT 'delete',rowid,subject,body FROM messages WHERE id IN ${ids};
-      DELETE FROM messages WHERE id IN ${ids}; DROP TABLE temp.prune_ids`);
+      DELETE FROM messages WHERE id IN ${ids}; DROP TABLE temp.prune_ids; ${PRUNED_BUMP}`);
         store.audit("retention.pruned", { older_than_days, cutoff, messages: c.messages, deliveries: c.deliveries, replay_positions: c.replay_positions });
         return c;
     });
@@ -160,7 +164,7 @@ function pruneBatchedPass(store, days, o) {
                         db.prepare(`INSERT OR IGNORE INTO mailbox_pruned (mailbox,seq,message_id,pruned_at) SELECT mailbox,seq,message_id,? FROM mailbox_visibility WHERE message_id IN ${ids}`).run(at);
                         db.exec(`DELETE FROM mailbox_visibility WHERE message_id IN ${ids}; DELETE FROM deliveries WHERE msg_id IN ${ids}; DELETE FROM delivery_sources WHERE msg_id IN ${ids}; DELETE FROM delivery_archive WHERE msg_id IN ${ids};
             INSERT INTO messages_fts(messages_fts,rowid,subject,body) SELECT 'delete',rowid,subject,body FROM messages WHERE id IN ${ids};
-            DELETE FROM messages WHERE id IN ${ids}`);
+            DELETE FROM messages WHERE id IN ${ids}; ${PRUNED_BUMP}`);
                     }
                     db.exec("DROP TABLE temp.prune_ids");
                     return got;

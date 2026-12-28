@@ -25,7 +25,7 @@ import { rotationLog, saveRotationLog } from "./key-rotation.js";
 import { storedPolicies, acceptSigned, policyUnexpired } from "./policy.js";
 import { acceptReceipt, dueReceipts, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.js";
 import { listIdentityStatus } from "./identity-status.js";
-import { projectKey } from "./registry.js";
+import { projectKeyAsync } from "./project-key.js";
 import { acceptPeerProjects, signedProjects } from "./project-directory.js";
 export const HOP_SKEW_MS = 5 * 60_000;
 /** T676: how often one (session, serve) poll may refresh its agent's lease activity. */
@@ -486,15 +486,18 @@ export function startServer(node, port = node.config.port, bind = node.config.bi
                     if (!sessionID || sessionID.length > 256 || !/^[1-9]\d{0,9}$/.test(pidRaw))
                         return send(400, { error: "bad session or pid" });
                     const pid = Number(pidRaw);
+                    if (res.destroyed)
+                        return;
                     recordPollActivity(node, sessionID, pid); // T676
                     let gone = false;
                     const onClose = () => { if (!res.writableEnded) {
                         gone = true;
                         cancelOpencodeWake(sessionID, pid);
                     } };
-                    req.on("close", onClose);
+                    // The GET body has already ended. The response tracks the long poll's connection.
+                    res.on("close", onClose);
                     const text = await waitForOpencodeWake(sessionID, pid);
-                    req.off("close", onClose);
+                    res.off("close", onClose);
                     if (gone || res.writableEnded)
                         return;
                     if (!text) {
@@ -642,7 +645,7 @@ export function startServer(node, port = node.config.port, bind = node.config.bi
             }
             if (req.method === "GET" && url.pathname === "/v1/agents") {
                 // Signed directory (T546). The hop signs the request; the body signature is what a peer trusts.
-                return send(200, signedDirectory(node));
+                return send(200, await signedDirectory(node));
             }
             if (req.method === "GET" && url.pathname === "/v1/enc-key") {
                 // Pairwise body-encryption key (T028 Option A). The channel is peer-authenticated by verifyHop
@@ -827,36 +830,40 @@ function publishedState(state) {
     return "offline";
 }
 /** This host's agents table only. State comes from holder evidence, never from last_seen or another host's row. */
-function directoryAgents(node) {
+async function directoryAgents(node) {
     const byName = new Map(listIdentityStatus(node.home).identities.map((s) => [s.name, s]));
-    return node.agents().filter((a) => a.host === node.host).map((a) => {
+    const rows = [];
+    for (const a of node.agents()) {
+        if (a.host !== node.host)
+            continue;
         const s = byName.get(a.name);
         const state = s ? publishedState(s.state) : "offline";
         const harness = (state === "live" || state === "idle") && s?.holder?.cli ? s.holder.cli : null;
         const keys = new Set();
         for (const project of s?.projects ?? []) {
             try {
-                const key = projectKey(project);
+                const key = await projectKeyAsync(project);
                 if (key)
                     keys.add(key);
             }
             catch { /* one bad folder does not blank the directory */ }
         }
-        return {
+        rows.push({
             name: a.name, role: a.role, cli: a.cli, description: a.description, last_seen: a.last_seen,
             state, harness, project_keys: [...keys].sort(), task_scope: TASK_SCOPE,
-        };
-    });
+        });
+    }
+    return rows;
 }
 /** The directory body a peer verifies: `canonical` of this object, not of the object that also carries `sig`. */
-export function signedDirectory(node) {
-    const body = { v: 1, host: node.host, agents: directoryAgents(node) };
-    // T789: `seq` grows with every directory this host serves; `seq_sig` covers it with the same rows, so a reader keeps the
-    // newest roster per host. `sig` stays the v1 signature, so a peer that predates T789 still verifies.
+export async function signedDirectory(node) {
+    // Reserve the sequence before yielding so a slow snapshot cannot supersede a newer one.
     const seq = nextDirectorySeq(node);
+    const projects = signedProjects(node);
+    const body = { v: 1, host: node.host, agents: await directoryAgents(node) };
     const seq_sig = signData(node.key.privateKey, canonical({ v: 2, host: node.host, agents: body.agents, seq }));
     // T493: the project mailboxes sit beside `agents` under their own signature, so a peer that predates them still verifies `sig`.
-    return { ...body, sig: signData(node.key.privateKey, canonical(body)), seq, seq_sig, ...signedProjects(node) };
+    return { ...body, sig: signData(node.key.privateKey, canonical(body)), seq, seq_sig, ...projects };
 }
 const DIRECTORY_SEQ_KEY = "directory.seq";
 const PEER_DIRECTORY_SEQ_PREFIX = "directory.seq_from.";

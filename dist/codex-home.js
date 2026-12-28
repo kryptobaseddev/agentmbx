@@ -1,7 +1,7 @@
 // T722: the CODEX_HOME a Codex thread lives in. Orca and other launchers run Codex with their own CODEX_HOME
 // (Orca: ~/Library/Application Support/orca/codex-accounts/<id>/home), and a queue helper started with the daemon's
 // default home answers "thread not found" for every such thread, so a pending notice could never be withdrawn.
-import { existsSync, globSync, statSync } from "node:fs";
+import { globSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 const THREAD = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -17,35 +17,60 @@ const isHome = (home) => {
         return false;
     }
 };
-const holdsThread = (home, thread) => {
+function rollouts(home, thread) {
+    if (!THREAD.test(thread))
+        return [];
     try {
-        return globSync(`sessions/*/*/*/rollout-*-${thread.toLowerCase()}.jsonl`, { cwd: home }).length > 0;
+        return globSync(`sessions/*/*/*/rollout-*-${thread.toLowerCase()}.jsonl`, { cwd: home });
     }
     catch {
-        return false;
+        return [];
     }
-};
-/** Called by the MCP server serving `thread`: its inherited CODEX_HOME is the thread's home. Writes only on change. */
-export function recordCodexHome(store, thread, home = process.env.CODEX_HOME) {
-    if (!THREAD.test(thread) || !isHome(home))
+}
+/** Activity evidence needs one exact file. Ambiguous or missing matches prove nothing. */
+export function codexRolloutPath(home, thread) {
+    const found = rollouts(home, thread);
+    return found.length === 1 ? join(home, found[0]) : undefined;
+}
+/** A missing CODEX_HOME is common in MCP. Never pin a fallback without an exact rollout. */
+function discoverHome(thread, root, fallback) {
+    if (!THREAD.test(thread) || !isAbsolute(root))
         return;
+    if (rollouts(fallback, thread).length)
+        return fallback;
+    const orca = join(root, "Library", "Application Support", "orca", "codex-accounts");
+    try {
+        const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => rollouts(h, thread).length);
+        return found.length === 1 ? found[0] : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** The relay passes only client profile evidence. Retry a missing rollout after the first write. */
+export function recordCodexHome(store, thread, explicit, root = homedir()) {
+    if (!THREAD.test(thread))
+        return false;
+    const home = explicit || discoverHome(thread, root, join(root, ".codex"));
+    if (!isHome(home))
+        return false;
     if (store.get(codexHomeKey(thread)) !== home)
         store.set(codexHomeKey(thread), home);
+    return true;
+}
+/** Liveness checks must not scan every Orca account for each unregistered holder. */
+export function recordedCodexHome(store, thread) {
+    const recorded = store.get(codexHomeKey(thread));
+    return isHome(recorded) ? recorded : undefined;
 }
 /**
  * The home a helper must use for `thread`: the recorded one, else whichever known home holds its rollout (sessions
  * started before the record existed), else the default. Orca's account homes are the only extra place searched.
  */
 export function codexHomeFor(store, thread) {
-    const recorded = store.get(codexHomeKey(thread));
-    if (isHome(recorded))
+    const recorded = recordedCodexHome(store, thread);
+    if (recorded)
         return recorded;
     const fallback = defaultCodexHome();
-    if (!THREAD.test(thread) || holdsThread(fallback, thread))
-        return fallback;
-    const orca = join(homedir(), "Library", "Application Support", "orca", "codex-accounts");
-    if (!existsSync(orca))
-        return fallback;
-    const found = globSync("*/home", { cwd: orca }).map(h => join(orca, h)).filter(h => holdsThread(h, thread));
-    return found.length === 1 ? found[0] : fallback;
+    return discoverHome(thread, homedir(), fallback) ?? fallback;
 }

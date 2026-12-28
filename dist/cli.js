@@ -8,12 +8,12 @@ import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData } from "./crypto.js";
 import { buildGrant, CAPS, grantPayload, NAME_RE } from "./envelope.js";
-import { relayDrainOutbox, relayFor, relayPull } from "./relay-client.js";
+import { relayFor } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { relayTick } from "./relay-pace.js";
-import { tolerateBusy } from "./daemon-guard.js";
-import { HUD_ALIVE_MAX_MS, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
+import { tolerateBusy, inTurns } from "./daemon-guard.js";
+import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.js";
@@ -25,6 +25,7 @@ import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } fr
 import { resolveStatusIdentity } from "./status-identity.js";
 import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
+import { connectorGuidance, OWN_DELIVERY_LIMIT, ownDelivery } from "./receipts.js";
 import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.js";
 import { closeIdlePersonas } from "./persona-gc.js";
@@ -32,14 +33,14 @@ import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { stopDecision, freshStopMail } from "./stop-hook.js";
 import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
-import { dueLeadReminders, leadHistory } from "./lead-record.js";
+import { leadHistory, sendLeadReminders } from "./lead-record.js";
 import { backlogLine, projectBacklog } from "./project-backlog.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine } from "./node.js";
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
-import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
+import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, relayUrlKey, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
@@ -67,7 +68,7 @@ import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-contex
 import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.js";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
-import { STATUSLINE_CLIS } from "./harness/registry.js";
+import { SHARED_PROCESS_CLIS, STATUSLINE_CLIS, STOP_HOOK_CLIS } from "./harness/registry.js";
 import { REBINDING_CLIS, withCliIdentity, withHookIdentity } from "./cli-identity.js";
 import { acceptSessionClearance, buildSessionClearance } from "./session-taint.js";
 import { runProbe, storeProbeIO } from "./probe.js";
@@ -76,7 +77,7 @@ import { PROJECT_ID_RE, resolveProject } from "./project-key.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 import { buildIdentityTakeover } from "./identity-takeover.js";
 import { heldByResumedConversation, heldByResumedMessage, publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
-import { armNexusPresence, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
+import { armNexusPresence, enrolProof, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
 import { armConversationLoopReports } from "./loop-detector.js";
 import { mcpStarting } from "./mcp-startup.js";
 import { hookDisconnectedNote, hookResumingNote, hookSessionIdentity } from "./hook-connection.js";
@@ -86,6 +87,7 @@ import { sendMessage } from "./core.js";
 const HELP = `agentmbx (AgentMBX) — signed messages between AI coding agents, on this machine and across paired machines
 
 Start here
+  agentmbx help                                     show this guide (-h, --help)
   agentmbx codex-hooks inspect   print a redacted native hook review manifest
   agentmbx codex-hooks enroll --manifest <file> --sha256 <digest>   enroll four reviewed AgentMBX hooks
   agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
@@ -105,9 +107,11 @@ Messages
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
   agentmbx owner revoke-agent --relay <url> [--project <id>] [--] <enrolment id>     owner-signed (Touch ID / passphrase); put -- before an id that starts with '-'
   agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+  agentmbx receipts recent [--as <agent>] [--cli <cli> --session <id>] [--limit 1-100] [--json]
+           your newest sends (default 100), oldest first, all recipients per send. JSON delivery states do not prove task completion.
   agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
-           sender receipts for one message: delivered → notified → read → acked per recipient, each signed by the recipient's host;
+           use truth and summary for progress. Inspection and administrative return count only as delivery. Hosts sign the raw state.
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
@@ -134,6 +138,7 @@ Messages
   agentmbx status --cli <provider> [--session <id>] --json --schema mbx.status/v1   HUD snapshot for harnesses; no lease needed (T311)
   agentmbx status --cli <provider> [--session <id>] --json --schema mbx.status/v2   unified status model: registration, cloud, devices, project (T406)
   agentmbx statusline <claude|codex|kimi|opencode|grok|copilot|cursor|gemini>   render one MBX segment from the HUD snapshot (T313)
+  agentmbx statusline suggest [--cli <provider>] [--session <id>] [--json] [--apply]   preview a status line change, write only with --apply
   agentmbx probe [--project <dir>] [--deadline 120s] [--require-idle-wake] [--only a,b] [--exclude glob] [--plan] [--json]   autonomy probe: every live leased identity must answer the [mbx-probe] request with no human prompt (T388 gate; T392, T445)
   agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
@@ -160,6 +165,8 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   publish this host's mailboxes to Cleo Nexus (cleocode.dev) under that host enrolment;
                   cleo login runs it after enrolling this host's key (T827); nothing secret is passed
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
+  agentmbx nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>
+                  sign the fixed enrolment text with this host's key, for cleo login (T1147); prints one JSON line
   agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus
   agentmbx pair [--ttl 10m]                         one-time pairing token (single use, default 10 min)
   agentmbx join <host|host:port> <TOKEN>            pair with the host that printed the token
@@ -170,8 +177,12 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx host rotate                              new host and encryption keys, announced to peers (pairings kept)
   agentmbx watch [--cli <cli> --session <id>]       wait for mail for this session, print the hint and exit (run in the background)
   agentmbx wake mute <agent> [--minutes 60]          pause wake hints and notices for an agent (mail keeps arriving)   agentmbx wake unmute <agent>
-  agentmbx daemon                                   agentmbx daemon install | uninstall   (launchd / systemd user service)
-  agentmbx relay [serve [--port N]]                 run an untrusted store-and-forward relay (ADR-035 reference)
+  agentmbx daemon                                   agentmbx daemon install|uninstall   (launchd / systemd user service)
+  agentmbx relay                                   default to relay serve
+  agentmbx relay serve [--port N] [--store-dir DIR] [--trust-proxy]   run an untrusted store-and-forward relay (ADR-035 reference)
+  agentmbx relay keygen                            print a new PRIVATE relay key to stdout and its fingerprint to stderr
+  agentmbx relay rotate-epoch [--store-dir DIR]     start a new epoch after restoring a snapshot outside the relay
+  agentmbx relay quarantine [--json]                show the last 200 items this host could not accept
   agentmbx relay set <url> [--key <fingerprint>]    point this daemon at a relay and pin its key (--key: only that key, never trust on first use)
   agentmbx relay unset                              stop using the relay (picked up on daemon start)
   agentmbx relay grant set <file> [--relay <url>]   send the Nexus grant in <file> (re-read as it is refreshed) to that relay project only; use this for a launchd/systemd daemon, which never sees the MBX_RELAY_GRANT* env vars | grant unset | grant status [--json]
@@ -184,7 +195,9 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   passphrase from the terminal, or MBX_IDENTITY_PASSPHRASE; a Keychain owner key is not exported
 
 Retention (default off: nothing is deleted until you set it)
-  agentmbx retention [set <days> | off]             the daemon prunes settled mail older than <days> every 10 min, online (bounded passes)
+  agentmbx retention                               show the current retention policy
+  agentmbx retention set <days>                    prune older settled mail every 10 min in bounded passes
+  agentmbx retention off                           stop scheduled pruning
   agentmbx prune [--older-than <days>] [--dry-run]  delete acked, settled mail older than the window, then VACUUM
                   never touches unacked mail or mail still held for delivery (outbox, relay); replay reports pruned history as history_pruned
   agentmbx maintenance [--dry-run] [--json] [--budget-ms <ms>]
@@ -194,6 +207,7 @@ Retention (default off: nothing is deleted until you set it)
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
   agentmbx owner init [--backend keychain|file]   agentmbx owner show
   agentmbx owner add-device <paired-host>        certify a paired machine as yours for a year: it then takes the policies you sign (re-run to renew or after a key change)
+                  add --phone to approve it in the CLEO app on your phone instead of at this computer
   agentmbx owner revoke-device <host>            take that certification back on every paired host
   agentmbx owner grant <agent> [--session <fingerprint>] [--caps ${CAPS.join(",")}] [--ttl 12h]
   agentmbx owner revoke <grant-id>
@@ -235,6 +249,7 @@ Agent integration
   agentmbx hook session-end --cli claude         release the exact session on terminal exit (keeps /clear and /resume bindings)
   agentmbx hook prompt --cli <…>                adds "N unread mbx messages" to the next turn when there is mail
   agentmbx hook post-tool --cli claude          surfaces new unread mail between tool calls (bundled sh fast path: zero node starts in steady state, T342)
+  agentmbx hook stop --cli <provider>           check for actionable mail before the agent goes idle
   agentmbx hook permission --cli <claude|codex|kimi>   untainted signed-policy approval for bounded outward-reversible work; permissions enables YOLO
   agentmbx import-v2 <MAILBOX/v2 dir>           import this caller's leased mailbox as unsigned 'legacy' messages
 
@@ -494,7 +509,7 @@ async function run(argv) {
         return;
     }
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
-            ...(cmd === "owner" ? { agent: { type: "string" } } : {}),
+            ...(cmd === "owner" ? { agent: { type: "string" }, phone: { type: "boolean" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
             "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
@@ -508,7 +523,7 @@ async function run(argv) {
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "expected-generation": { type: "string" }, "request-id": { type: "string" }, "release-for": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
+            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, api: { type: "string" }, org: { type: "string" }, user: { type: "string" }, nonce: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
             before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" }, office: { type: "boolean" }, backlog: { type: "boolean" },
             target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" }
         } });
@@ -862,39 +877,45 @@ async function run(argv) {
             return;
         }
         // Freshness: the daemon touches hud/.alive on every tick; older than ~10 s means the daemon is
-        // down, and a stale snapshot must never render (review high 2).
+        // down, and a stale snapshot must never render (review high 2). T1083: it says so, never blank.
+        const say = (line) => { process.stdout.write(`${line}\n`); };
         try {
             const aliveAt = Number(readFileSync(hudAlivePath(home), "utf8"));
             if (!Number.isFinite(aliveAt) || Date.now() - aliveAt > HUD_ALIVE_MAX_MS)
-                return;
+                return say(HUD_LINE_UNKNOWN);
         }
         catch {
-            return;
+            return say(HUD_LINE_UNKNOWN);
         }
         const sid = [info.session_id, info.sessionID, info.sessionId, info.thread_id]
             .find((v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v));
-        // The daemon pre-renders one line per snapshot: the render is a single cat, no JSON parsing.
-        // Critical: when the provider DID name a session id, a missing snapshot means this session is
-        // unbound (released, or not yet bound in a shared process) — never fall back to the pid file,
+        // The daemon pre-renders one line per bound, unbound or unknown binding (T1083): the render is a single cat.
+        // Critical: when the provider DID name a session id, a missing line means the daemon reported no state
+        // for it (no binding, bound since the last tick, or a failed row): unknown, and never the pid file,
         // which may belong to a sibling session's holder.
         if (sid) {
             try {
                 process.stdout.write(readFileSync(hudSessionLinePath(home, which, sid), "utf8"));
             }
-            catch { /* unbound: render nothing */ }
+            catch {
+                say(HUD_LINE_UNKNOWN);
+            }
             return;
         }
         // Round 3: the pid fallback is allowed only for one-conversation-per-process CLIs (Claude).
-        // A shared-process CLI (Kimi, OpenCode) that names no session id renders nothing: its pid file
-        // cannot know whether an unbound sibling conversation exists in that process.
+        // A shared-process CLI (Kimi, OpenCode) that names no session id cannot say which persona: its
+        // pid file cannot know whether an unbound sibling conversation exists in that process.
         if (which !== "claude")
-            return;
+            return say(HUD_LINE_NO_SESSION);
         try {
             const out = execFileSync("ps", ["-p", String(process.ppid), "-o", "lstart="], { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
-            if (out)
-                process.stdout.write(readFileSync(hudPidLinePath(home, which, process.ppid, `ps-utc:${out.replace(/\s+/g, " ")}`), "utf8"));
+            if (!out)
+                return say(HUD_LINE_NO_SESSION);
+            process.stdout.write(readFileSync(hudPidLinePath(home, which, process.ppid, `ps-utc:${out.replace(/\s+/g, " ")}`), "utf8"));
         }
-        catch { /* no pid snapshot: render nothing */ }
+        catch {
+            say(HUD_LINE_NO_SESSION);
+        }
         return;
     }
     if (cmd === "login") {
@@ -1340,9 +1361,21 @@ async function run(argv) {
             return show(s);
         }
         case "receipts": {
+            const sel = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
+            if (pos[0] === "recent") {
+                if (pos.length !== 1 || Object.keys(o).some(k => !["as", "cli", "session", "limit", "json"].includes(k)))
+                    die("usage: agentmbx receipts recent [--as <agent>] [--cli <cli> --session <id>] [--limit 1-100] [--json]");
+                const limit = Number(str("limit") ?? OWN_DELIVERY_LIMIT);
+                if (!Number.isSafeInteger(limit) || limit < 1 || limit > OWN_DELIVERY_LIMIT)
+                    die(`--limit must be an integer from 1 to ${OWN_DELIVERY_LIMIT}`);
+                const view = withCliIdentity(node, { ...sel, readOnly: true }, agent => ({
+                    ...ownDelivery(node, agent, Date.now(), limit),
+                    guidance: connectorGuidance(node.store, agent),
+                }));
+                return console.log(JSON.stringify(view));
+            }
             if (pos[0] === "subscribe" || pos[0] === "unsubscribe" || pos[0] === "subscription") {
                 // T597: opt-in, coalesced push over these same receipts, scoped to the caller's own sent mail (its own lease).
-                const sel = { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") };
                 return withCliIdentity(node, { ...sel, readOnly: pos[0] === "subscription" }, (me, d) => {
                     const agent = me.split("@")[0], by = `${agent}@${node.host} (${d.cli} ${d.session_id})`;
                     if (pos[0] === "subscription") {
@@ -1369,7 +1402,7 @@ async function run(argv) {
                 die("--wait-ms must be 0-3600000");
             const look = () => token !== undefined
                 ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
-                : withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), readOnly: true }, (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
+                : withCliIdentity(node, { ...sel, readOnly: true }, (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
             const { receipts: x, done } = await waitForReceipts(look, wait, waitMs, (e) => isStoreBusy(e) || e.code === "STORE_BUSY");
             console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
             if (!done) {
@@ -1563,6 +1596,13 @@ If the codes differ, do not approve: someone is in the middle.`);
                     return console.log(JSON.stringify(nexusStatus(node)));
                 return console.log(`linked to Cleo Nexus ${link.api_url} (enrolment ${link.enrolment_id}); the running daemon posts this host's mailboxes within seconds`);
             }
+            if (sub === "enrol-proof") {
+                const usage = "nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>";
+                const need = (k) => str(k) ?? die(usage);
+                const proof = enrolProof(node, { api: need("api"), org: need("org"), user: need("user"), nonce: need("nonce") });
+                node.store.audit("nexus.enrol_proof", { api_url: str("api"), org: str("org"), user: str("user") });
+                return console.log(JSON.stringify(proof));
+            }
             if (sub === "unlink") {
                 const had = removeNexusLink(node);
                 if (had)
@@ -1572,7 +1612,7 @@ If the codes differ, do not approve: someone is in the middle.`);
                 return console.log(had ? "unlinked from Cleo Nexus: no more presence posts" : "this host was not linked to Cleo Nexus");
             }
             if (sub !== "status")
-                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json]");
+                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json] | nexus enrol-proof");
             const st = nexusStatus(node);
             if (o.json)
                 return console.log(JSON.stringify(st, null, 2));
@@ -1674,18 +1714,15 @@ If the codes differ, do not approve: someone is in the middle.`);
                     if (node.reloadKeys())
                         process.stderr.write("[mbx] host keys rotated; using the new keys\n");
                     await announceRotations(node);
-                    // T166: a v2 relay takes rows the LAN failed twice before the LAN pass (one shared backoff); receive and settle after
+                    // Both relay protocols take due rows before the LAN pass advances their shared backoff.
                     // H1: the relay pass runs at the relay's advertised poll floor (backing off while idle), or at once for due outbound work
                     const relay = relayFor(node);
-                    const pass = relay ? await relayTick(node, relay) : null;
+                    if (relay)
+                        await relayTick(node, relay);
                     await flushOutbox(node);
                     await flushReceipts(node);
                     await dispatchWakes(node);
                     await opencodePermissionPass(node, permissionLookup(node), opencodeService);
-                    if (relay && pass?.ran && pass.mode === "v1") {
-                        await relayDrainOutbox(node, relay);
-                        await relayPull(node, relay);
-                    } // a relay that only speaks v1
                     relaySettle(node); // the sender-side deadline runs whatever the relay's state
                     // 0.5.64: an owner-signed relay move delivered here switches the relay (config backed up, written atomically, no restart)
                     try {
@@ -1748,38 +1785,12 @@ If the codes differ, do not approve: someone is in the middle.`);
             const refreshDir = tolerateBusy("directory refresh", refreshDirectory), pullPol = tolerateBusy("policy pull", pullPolicies), refreshEnc = tolerateBusy("peer key refresh", refreshPeerEncKeys);
             setInterval(beacon, 10_000).unref();
             setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
-            // T594: the minute pass also runs lead succession for the project offices homed here (no per-project timer).
-            setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); try {
-                node.pruneDeadSessions();
-            }
-            catch { /* db busy: next minute */ } try {
-                node.sweepStaleRows();
-            }
-            catch { /* db busy: next minute */ } try {
-                node.expirePendingPeers();
-            }
-            catch { /* db busy: next minute */ } try {
-                surfaceStrandedToLead(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                closeIdlePersonas(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body }));
-            }
-            catch { /* db busy: next minute */ } try {
-                sweepUnanswered(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) });
-            }
-            catch { /* db busy: next minute */ } try {
-                runLeadSuccession(node);
-            }
-            catch { /* db busy: next minute */ } try {
-                runReceiptPush(node);
-            }
-            catch { /* db busy: next minute */ } }, 60_000);
+            // T1060: one sweep per event-loop turn; run back to back they held every arriving send for up to half a second.
+            // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
+            setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
+                () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
+                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
+            setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); }, 60_000);
             void refreshDir(node);
             void pullPol(node);
             void refreshEnc(node);
@@ -1797,14 +1808,15 @@ If the codes differ, do not approve: someone is in the middle.`);
             // T892: owner lead records too, 7 days and 48 h ahead: the desktop (owner-key host) and the lead itself, which can ask the owner.
             const remindLeads = () => {
                 try {
-                    for (const { record: r, stage } of dueLeadReminders(node)) {
+                    sendLeadReminders(node, ({ record: r, stage }) => {
                         const when = r.exp.slice(0, 16).replace("T", " ") + "Z", renew = `agentmbx lead set ${r.agent} --project ${r.project} --ttl 180d`;
-                        if (node.ownerPub)
-                            void notifyDesktop({ subtitle: "Project lead expires soon", body: `${r.agent} leads ${r.project} until ${when}. Renew: ${renew}` });
+                        // The mail first: it can fail and be sent again (one key per stage), and a retry must not repeat the desktop notice.
                         if (node.knownLocalName(r.agent))
                             node.send({ from: "mbx", to: [r.agent], kind: "alert", subject: `Your lead designation of ${r.project} lapses ${when} (${stage} notice)`,
                                 body: `The owner-signed record ${r.id} that makes you the lead of ${r.project} expires ${when}. Ask the owner (ask tool) to renew it: ${renew}. A lapse keeps you as lead only while you stay live; otherwise the owner is asked.` }, undefined, undefined, undefined, undefined, { key: `lead-reminder:${r.id}:${stage}` });
-                    }
+                        if (node.ownerPub)
+                            void notifyDesktop({ subtitle: "Project lead expires soon", body: `${r.agent} leads ${r.project} until ${when}. Renew: ${renew}` });
+                    });
                 }
                 catch { /* db busy: next hour */ }
             };
@@ -2447,20 +2459,11 @@ async function owner(node, pos, str, o) {
         return console.log(info ? `owner key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"}: ${info.path})` : "no owner key on this host");
     }
     if (sub === "add-device") {
-        // on the machine that holds the owner key: certify a paired machine as yours (Touch ID); it then takes your policies
+        // on the machine that holds the owner key: certify a paired machine as yours; it then takes your policies
         const host = pos[1] ?? die("owner add-device <paired-host>");
-        const peer = node.approvedPeer(host) ?? die(`${host} is not paired with this host (pair first: agentmbx pair)`);
-        const ownerPub = node.ownerPub ?? die("no owner key on this machine: run this where your owner key is ('agentmbx owner show')");
-        // T790 v2: re-running this renews the certificate (next seq); a changed host key is recorded as a rotation.
-        const previous = latestDevice(node.store.db, peer.pubkey, fingerprint(ownerPub))
-            ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub));
-        const rec = makeDevice(host, peer.pubkey, ownerPub, new Date(), { previous });
-        const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
-        const err = issueSigned(node.store.db, { rec, sig }, node.host);
-        if (err)
-            die(err);
-        const [r] = await (await import("./http.js")).pushPolicy(node, [{ rec, sig }]);
-        node.store.audit("owner.add_device", { host, key: fingerprint(peer.pubkey), device: rec.id });
+        if (o.phone)
+            process.stderr.write("asking your phone: open CLEO there to approve or deny (waits up to 1 hour)\n");
+        const { rec, applied: r } = await (await import("./owner-device.js")).addDevice(node, host, { phone: Boolean(o.phone) });
         return console.log(`${host} is now one of your machines until ${rec.exp.slice(0, 10)} (certificate ${rec.seq}): it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`} Renew before then with the same command.`);
     }
     if (sub === "revoke-device") {
@@ -2860,7 +2863,7 @@ async function hook(node, event, cli) {
             }
             // This session's own activity keeps a shared-process conversation's identity from looking abandoned (R4).
             try {
-                node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: ["codex", "opencode", "agy"].includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) }));
+                node.store.set(activityKey(agent), JSON.stringify({ at: Date.now(), shared: SHARED_PROCESS_CLIS.includes(cli) || (cli === "kimi" && kimiMultiHost(process.ppid)) }));
             }
             catch { /* advisory */ }
             if (ocEntry && sid && ["session-start", "prompt", "post-tool"].includes(event) && node.store.get(ocEntry) === "created") {
@@ -3026,7 +3029,7 @@ async function hook(node, event, cli) {
                 // T391: OpenCode Stop arrives from the plugin's session.idle (the turn just ended); the block
                 // reason is injected back into the session by the plugin's client. The stopseen marker prevents
                 // repeating the same mail; the conversation loop detector reports repeated exchanges without blocking.
-                if (!["claude", "codex", "kimi", "grok", "opencode", "agy"].includes(cli))
+                if (!STOP_HOOK_CLIS.includes(cli))
                     return;
                 if (cli === "grok" && typeof input.reason === "string" && input.reason !== "end_turn")
                     return;
@@ -3142,6 +3145,9 @@ async function hook(node, event, cli) {
         // Missing ownership is a quiet hook result, not a provider failure or an invitation to recreate a binding.
         if (entered)
             throw error;
+        // T1089: an unbound hook often prints nothing; MBX_DEBUG says why (e.g. a provisional mcp-* id from a misread sessions file).
+        if (process.env.MBX_DEBUG)
+            process.stderr.write(`[mbx] hook ${event} --cli ${cli}: session not bound (${error instanceof Error ? error.message : String(error)})\n`);
         if (!sid || (event !== "session-start" && event !== "prompt" && !grokUnboundPost))
             return;
         // The retry above returns while the marker is live. If it appears between that check and this catch, keep the same sentence and do not record the hint.
@@ -3162,6 +3168,7 @@ async function hook(node, event, cli) {
                 return null;
             const availability = identityAvailability({
                 lease, evidence: inspectLeaseProcess(lease.holder_pid),
+                homes: { codexStore: node.store },
                 activity: parseActivity(node.store.get(activityKey(name))), now: Date.now(),
             });
             if (availability.claimable || availability.takeover || availability.coUse || !availability.reason.startsWith("held by live "))
@@ -3190,7 +3197,7 @@ async function hook(node, event, cli) {
         } })();
         const link = multi && !linked ? bindInstruction(issueBindTicket(node.store, { cli, session_id: sid, cwd, parent_pid: process.ppid })) : null;
         // A dedicated provider process tells its mbx server which session it is, so a resumed session gets its identity back.
-        if (!multi && !["codex", "opencode", "agy"].includes(cli))
+        if (!multi && !SHARED_PROCESS_CLIS.includes(cli))
             try {
                 recordSessionHint(node.store, cli, process.ppid, inspectLeaseProcess(process.ppid).start, sid);
             }

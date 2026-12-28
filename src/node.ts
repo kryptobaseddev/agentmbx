@@ -4,7 +4,7 @@ import { initializeReplay, replayQuery, type ReplayOptions, type ReplayPage } fr
 import { kimiHostedCheck } from "./wake-check.ts";
 // One mbx host: its key, its store, and the rules for sending, receiving, verifying and delivering.
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256, type KeyPair } from "./crypto.ts";
@@ -21,6 +21,7 @@ import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck }
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
 import { lockedTableUnknown, onProcLoop, procStart, procTable, provenProcess, recordedStartMatches, sameProcess } from "./proc.ts";
 import { noteLockedMiss, underWriteLock } from "./write-lock.ts";
+import { PUSH_CLIS } from "./harness/registry.ts";
 import { bumpPostToolMarker, bumpPostToolMarkersForAgent, POSTTOOL_FAST_CLIS } from "./posttool.ts";
 import { bumpWake } from "./wake-bump.ts";
 import { privatePath } from "./private-files.ts";
@@ -99,7 +100,7 @@ export function sessionRowLive(r: { pid: number | null; pid_start: string | null
   if (r.pid_start) return sameProcess(r.pid, r.pid_start);
   return now - Date.parse(r.updated_at) < SESSION_FRESH_MS && alive(r.pid);
 }
-const WAKEABLE = new Set(["codex", "opencode"]);
+const WAKEABLE = new Set(PUSH_CLIS); // T1080: the registry's push flag
 /** Idle Grok has no first-party inject (T385). `grok --help` has no queue command. `~/.grok/leader.sock`
  *  is the leader for config and MCP watches, not a prompt socket (user-guide 26-config-reference.md).
  *  `grok -p --resume` starts another process (user-guide 14-headless-mode.md). ACP `session/prompt`
@@ -170,6 +171,20 @@ export function sourceLabel(m: Pick<MessageRow, "source" | "source_origin">): st
   return m.source === "routed" || isImportedSource(m.source) ? `${m.source}${from}` : "";
 }
 
+// A peer can start between existsSync and creation. Publish complete bytes without replacing its file.
+function publishFirst(path: string, text: string): void {
+  const tmp = `${path}.${randomBytes(12).toString("hex")}.tmp`;
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try { writeFileSync(fd, text); } finally { closeSync(fd); }
+    try { linkSync(tmp, path); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      privatePath(path, 0o600);
+    }
+  } finally { unlinkSync(tmp); }
+}
+
 export class MbxNode {
   readonly home: string; readonly store: Store; readonly config: Config; key: KeyPair;
   /** This host's static X25519 encryption keypair (T028 Option A); the public half is shared with paired hosts. */
@@ -186,17 +201,18 @@ export class MbxNode {
       const c: Config = { host: init.host ?? shortHost(), port: init.port ?? DEFAULT_PORT, bind: init.bind ?? "0.0.0.0",
         ...(init.loop_detector ? { loop_detector: init.loop_detector } : {}) };
       if (!NAME_RE.test(c.host)) throw new Error(`invalid host name "${c.host}" (use a-z, 0-9, -)`);
-      writeFileSync(cfgPath, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+      publishFirst(cfgPath, JSON.stringify(c, null, 2) + "\n");
     }
     this.config = JSON.parse(readFileSync(cfgPath, "utf8"));
     finishRotation(home); // a rotation interrupted after its record was logged completes before any key is used
-    if (!existsSync(keyPath)) writeFileSync(keyPath, JSON.stringify(generateKeyPair()) + "\n", { mode: 0o600, flag: "wx" });
+    if (!existsSync(keyPath)) publishFirst(keyPath, JSON.stringify(generateKeyPair()) + "\n");
     this.key = JSON.parse(readFileSync(keyPath, "utf8"));
-    if (!existsSync(encPath)) writeFileSync(encPath, JSON.stringify(generateEncKeyPair()) + "\n", { mode: 0o600, flag: "wx" });
+    if (!existsSync(encPath)) publishFirst(encPath, JSON.stringify(generateEncKeyPair()) + "\n");
     this.encKey = JSON.parse(readFileSync(encPath, "utf8"));
     this.#retired = retiredKeys(home);
     this.store = new Store(home, { host: this.host });
-    initializeReplay(this.store);
+    // A warm open must not queue behind another writer just to observe the lead.
+    if (this.store.get("replay:epoch") === undefined) initializeReplay(this.store);
     this.retireIdentityLinks();
     this.syncOwner();
     if (!this.store.get("registry-backfill:v1")) this.store.tx(() => { backfillRegistry(this.store, this.host); this.store.set("registry-backfill:v1", new Date().toISOString()); });
@@ -210,8 +226,10 @@ export class MbxNode {
   syncOwner() {
     const pub = this.ownerPub;
     if (!pub) return;
-    this.store.db.prepare("DELETE FROM principals WHERE role='owner' AND via<>'local' AND fp<>?").run(fingerprint(pub)); // a local owner key wins
-    this.store.db.prepare("INSERT OR IGNORE INTO principals (fp,pub,role,label,via,added_at,peer) VALUES (?,?,'owner',NULL,'local',?,NULL)").run(fingerprint(pub), pub, new Date().toISOString());
+    const fp = fingerprint(pub);
+    if (this.store.db.prepare("SELECT 1 FROM principals WHERE fp=? AND role='owner' AND via='local' AND NOT EXISTS (SELECT 1 FROM principals WHERE role='owner' AND via<>'local')").get(fp)) return;
+    this.store.db.prepare("DELETE FROM principals WHERE role='owner' AND via<>'local' AND fp<>?").run(fp); // a local owner key wins
+    this.store.db.prepare("INSERT OR IGNORE INTO principals (fp,pub,role,label,via,added_at,peer) VALUES (?,?,'owner',NULL,'local',?,NULL)").run(fp, pub, new Date().toISOString());
   }
 
   /** A paired host's owner key is recorded as a peer-owner: it gets no authority here until adopted explicitly. */
@@ -438,6 +456,7 @@ export class MbxNode {
 
   /** Legacy implicit links never establish ownership. Preserve their mappings in audit only. */
   retireIdentityLinks() {
+    if (!this.store.db.prepare("SELECT 1 FROM kv WHERE k GLOB 'ident:*' LIMIT 1").get()) return;
     this.store.tx(() => {
       const links = this.store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'ident:*'").all();
       for (const link of links) {
@@ -1061,7 +1080,7 @@ export class MbxNode {
     stage("send: post-tool markers");
     if (auth && !auth.ok) r.warnings.push(`owner authority not attached: ${auth.reason}`);
     return { envelope: e, local: [...r.local], remote: [...r.remote], warnings: r.warnings, targets: r.targets,
-      ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope), context_id: provenance.context_id } } : {}) };
+      ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope, undefined, true), context_id: provenance.context_id } } : {}) };
   }
 
   /** Accept an envelope that arrived over the LAN from paired host `via`. */
@@ -1448,8 +1467,8 @@ export class MbxNode {
   }
 
   /** Shared observation for send/read/whoami. Caution may expire; payload roots and v1 restrictions do not disappear. */
-  provenanceStatus(input: unknown, scope?: Pick<SendProvenanceScope, "cli" | "session_id">, now = Date.now()) {
-    let p = readContentProvenance(input, this.provenanceSources(input), now), contextId: string | null = null;
+  provenanceStatus(input: unknown, scope?: Pick<SendProvenanceScope, "cli" | "session_id">, now = Date.now(), signedHere = false) {
+    let p = readContentProvenance(input, this.provenanceSources(input), now, signedHere), contextId: string | null = null;
     if (input === undefined && scope) {
       const prefix = this.inputContextPrefix(scope.cli, scope.session_id), id = this.store.get(prefix + "active");
       let context: InputContext | null = null, unknown = this.store.get(prefix + "overflow") !== undefined || this.store.get(prefix + "incomplete") !== undefined;
@@ -1729,8 +1748,10 @@ export class MbxNode {
       throw Object.assign(new Error("tasks must be 1 to 10 distinct IDs such as T123"), { code: "USAGE_ERROR" });
     if (!agent || !project?.trim() || project.length > 1024)
       throw Object.assign(new Error("task search requires a mailbox and project"), { code: "USAGE_ERROR" });
+    // T1126: share project names only for this batch. Each lookup still checks visibility.
+    const batch = {};
     const results = tasks.map(task => {
-      for (const row of this.taskHits(task, agent, project)) return { task, message: searchHit(this.withSource(row, agent)) };
+      for (const row of this.taskHits(task, agent, project, batch)) return { task, message: searchHit(this.withSource(row, agent)) };
       return { task, message: null };
     });
     return { schema: "mbx.task-search/v1" as const, results };
@@ -1768,19 +1789,20 @@ export class MbxNode {
   }
 
   /** The messages `agent` can see that reference `task`, newest first: scoped to `project` when given, else any task ref. */
-  private *taskHits(task: string, agent: string, project?: string): Generator<MessageRow> {
+  private *taskHits(task: string, agent: string, project?: string, batch: { known?: string[] } = {}): Generator<MessageRow> {
     const key = project === undefined ? undefined : resolveProject(project).key;
     const aliases = new Set([projectSlug(project), projectSlug(key)].filter(Boolean));
-    const known = this.knownProjects();
     // Iterate in time order, never just the first page of relevance-ranked hits.
     for (const row of this.searchRows(task, -1, agent, true)) {
       const meta = (JSON.parse(row.envelope) as Envelope).meta;
       const sender = meta.project_key ?? meta.project;
-      const ctx = { project: sender, known, searchTask: task };
       // Body scopes take precedence over a bare ID in the subject. Reconstruct pre-T894 scopes.
-      const recorded = meta.task_scopes?.filter(s => s.ref === task);
-      const body = recorded?.length ? recorded : taskScopes(row.body, ctx);
-      const refs = body.length ? body : taskScopes(row.subject, ctx);
+      let refs = meta.task_scopes?.filter(s => s.ref === task);
+      if (!refs?.length) {
+        const ctx = { project: sender, known: batch.known ??= this.knownProjects(), searchTask: task };
+        refs = taskScopes(row.body, ctx);
+        if (!refs.length) refs = taskScopes(row.subject, ctx);
+      }
       if (project === undefined ? refs.length > 0 : refs.some(s => s.via === "sender" ? (meta.project_key ? sender === key : sender === project)
         : s.project !== undefined && aliases.has(s.project))) yield row;
     }

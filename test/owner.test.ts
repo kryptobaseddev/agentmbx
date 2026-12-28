@@ -20,6 +20,11 @@ import {
   authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, helperError, keychainOwnerStatus, ownerInfo, ownerJsonPath,
   ownerPublicKey, ownerSignCanonical, runAuthHelper,
 } from "../src/owner.ts";
+import { writeNexusLink } from "../src/nexus-presence.ts";
+import type { NexusDeps } from "../src/owner-approval-nexus.ts";
+import { requestHash, toB64u, type ApprovalRequest } from "../src/owner-approval.ts";
+import { addDevice } from "../src/owner-device.ts";
+import { phone, SITE } from "./fixtures/phone.ts";
 import { ownerStep } from "../src/setup.ts";
 import { leadGrantFor, makeLeadGrants } from "../src/lead-grants.ts";
 import { activeLead, makeLead } from "../src/lead-record.ts";
@@ -45,7 +50,7 @@ function fakeHelper(dir = tmp("mbx-fakeauth-")): { path: string; dir: string; ca
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { generateKeyPair, signData } from ${JSON.stringify(CRYPTO)};
 const dir = ${JSON.stringify(dir)}, keyFile = dir + "/key.json", [cmd, file] = process.argv.slice(2);
-appendFileSync(dir + "/calls.jsonl", JSON.stringify({ args: process.argv.slice(2), payload: cmd === "sign" ? readFileSync(file, "utf8") : undefined }) + "\\n");
+appendFileSync(dir + "/calls.jsonl", JSON.stringify({ args: process.argv.slice(2), payload: cmd?.startsWith("sign") ? readFileSync(file, "utf8") : undefined }) + "\\n");
 const key = existsSync(keyFile) ? JSON.parse(readFileSync(keyFile, "utf8")) : null;
 if (cmd === "pubkey") { if (!key) { console.error("agentmbx-auth: no owner key in the Keychain"); process.exit(3); } console.log(key.publicKey); }
 else if (cmd === "check") { if (process.env.FAKE_AUTH_MODE === "nogui") { console.error("agentmbx-auth: no GUI session here (SSH or a background session), so the Touch ID / password prompt can't be shown. Run this at the Mac"); process.exit(9); } console.log("ok"); }
@@ -61,9 +66,17 @@ else if (cmd === "session-start") { writeFileSync(dir + "/session", "1893456000"
 else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSync(dir + "/session", "none"); console.log("ended"); }
 else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
 else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
-else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
-else if (cmd === "trusted" && existsSync(dir + "/trusted")) console.log(readFileSync(dir + "/trusted", "utf8"));
-else if (cmd === "trust" && existsSync(dir + "/trusted")) { // T908: only "Always Allow" on the macOS dialog trusts the build
+else if (cmd === "autonomy-status") {
+  console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
+  if (existsSync(dir + "/flip")) writeFileSync(dir + "/autonomy", "off"); // it is switched off right after this answer
+}
+else if (cmd === "trusted") { // no file: a trusted build. "legacy" predates the command, "fail" is a Keychain error, anything else is printed as is
+  const t = existsSync(dir + "/trusted") ? readFileSync(dir + "/trusted", "utf8") : "yes";
+  if (t === "legacy") { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
+  if (t === "fail") { console.error("agentmbx-auth: Keychain: error"); process.exit(7); }
+  console.log(t);
+}
+else if (cmd === "trust") { // T908: only "Always Allow" on the macOS dialog trusts the build
   const choice = existsSync(dir + "/choice") ? readFileSync(dir + "/choice", "utf8") : "always";
   if (choice === "always") writeFileSync(dir + "/trusted", "yes");
   // "old": a 0.5.86/0.5.87 helper rewrote only the access list and printed "trusted" regardless
@@ -289,6 +302,52 @@ test("T852: owner add-device pushes a renewable certificate and revoke-device en
   assert.equal(a.sameOwner("beta").ok, false);
 });
 
+test("T16035 (cleocode): add-device --phone signs only after a yes from the owner's phone, and never opens a prompt here", async (t) => {
+  const base = realpathSync(tmp()), { a, b, fake } = await keychainHosts(), p = phone(), api = "https://nexus.example.test";
+  t.after(() => { a.close(); b.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  t.after(setEnv({ MBX_AUTH_HELPER: fake.path }));
+  a.syncOwner(); // the fixture made the key after the host opened
+  writeNexusLink(a.home, "0f0e0d0c-1111-4222-8333-000000000001", api);
+  let decision: "approve" | "deny" = "approve", asked = 0, onAsk = () => {};
+  let sent: { request: ApprovalRequest } | undefined;
+  const deps: NexusDeps = { sites: { [api]: SITE }, fetch: (async (url: string, init: RequestInit) => {
+    const reply = (data: unknown) => Response.json({ success: true, data });
+    if (url.endsWith("/owner-authenticators")) return reply({ account_id: "acct-1", approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
+    if (init.method === "POST") { asked++; sent = JSON.parse(String(init.body)) as typeof sent; onAsk(); return reply({}); }
+    const { request } = sent!, hash = requestHash(request);
+    return reply({ account_id: "acct-1", id: request.id, request_hash: hash, status: decision === "approve" ? "approved" : "denied", proof: p.answer({ id: request.id, hash }, { decision }) });
+  }) as typeof fetch };
+  const add = () => addDevice(a, "beta", { phone: true, deps });
+  const signed = () => fake.calls().filter((c) => c.args[0] === "sign").length;
+  const stored = () => (a.store.db.prepare("SELECT count(*) n FROM devices").get() as { n: number }).n;
+
+  await assert.rejects(add(), /needs owner autonomy on/);
+  assert.equal(asked, 0, "a yes that could not be used is never asked for");
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  decision = "deny";
+  await assert.rejects(add(), /beta was not added: denied by the owner/);
+  decision = "approve";
+  onAsk = () => writeFileSync(join(fake.dir, "autonomy"), "off");
+  await assert.rejects(add(), /needs owner autonomy on/);
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  onAsk = () => { a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(generateKeyPair().publicKey); };
+  await assert.rejects(add(), /changed its key/);
+  a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(b.key.publicKey);
+  assert.deepEqual([signed(), stored()], [0, 0]);
+
+  // Autonomy ends after the caller's own check: the check right before the signature still sees it.
+  onAsk = () => writeFileSync(join(fake.dir, "flip"), "");
+  await assert.rejects(add(), /signing would open a prompt at this Mac/);
+  rmSync(join(fake.dir, "flip"));
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  assert.deepEqual([signed(), stored()], [0, 0], "the signing command, which may prompt, was never started");
+
+  onAsk = () => {};
+  const { rec } = await add();
+  assert.deepEqual([rec.host, rec.host_pub, signed(), stored()], ["beta", b.key.publicKey, 1, 1]);
+  assert.deepEqual(sent!.request.action, { name: "device.add", params: { device: "beta", device_key: toB64u(b.key.publicKey) } });
+});
+
 /** alpha (keychain owner via the fake helper) and beta, paired both ways. */
 async function keychainHosts() {
   const fake = fakeHelper();
@@ -374,7 +433,7 @@ test("owner init (CLI) defaults to the keychain when the helper exists; show and
   assert.equal(ownerInfo(home)?.backend, "keychain");
   assert.match((await cli(env, ["owner", "show"])).out, /macOS Keychain, Touch ID/);
   assert.notEqual((await cli(env, ["owner", "init"])).code, 0); // already exists
-  assert.deepEqual(await keychainOwnerStatus(home, fake.path), { ok: true, detail: fake.path });
+  assert.deepEqual(await keychainOwnerStatus(home, fake.path), { ok: true, detail: fake.path, trusted: true });
   writeFileSync(join(fake.dir, "key.json"), JSON.stringify(generateKeyPair())); // Keychain now holds a different key
   assert.match((await keychainOwnerStatus(home, fake.path)).detail, /holds owner key/);
   assert.match((await keychainOwnerStatus(home, null)).detail, /missing/);
@@ -566,7 +625,7 @@ test("T901 real helper: a project cutover plan is described exactly as the CLI d
     assert.equal(ok(p), cutoverSummary(p as Parameters<typeof cutoverSummary>[0]), op);
   }
   const good = plan("forward-retire", "axiom-lead");
-  for (const bad of [{ ...good, op: "delete" }, { ...good, dest: null }, { ...plan("keep", null), dest: "x" }, { ...good, exp: hours(1) }, { ...good, source: "axiom\u202eqa" },
+  for (const bad of [{ ...good, op: "delete" }, { ...good, dest: null }, { ...plan("keep", null), dest: "x" }, { ...plan("keep", null), dest: 7 }, { ...plan("close", null), dest: ["x"] }, { ...good, exp: hours(1) }, { ...good, source: "axiom\u202eqa" },
     { ...good, extra: 1 }, { ...good, preview: { ...good.preview, pending: -1 } }, { ...good, control: "other" }]) {
     assert.equal(summary(canonical(bad)).code, 5, JSON.stringify(bad));
   }
@@ -589,17 +648,27 @@ test("T760 real helper: only routine payloads may sign under an owner session", 
   assert.equal(routine({ v: 3, authority: { owner_fp: "x" }, subject: "s", to: ["a"] }), "prompt", "owner send always asks");
 });
 
-test("T903: an untrusted owner key is named before the macOS dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
+test("T903, T1134: an untrusted owner key signs nothing and opens no dialog; autonomy on and owner trust make it trusted; doctor flags it", async () => {
   const fake = fakeHelper(), h = tmp();
   await createKeychainOwner(h, fake.path);
   const env = { MBX_HOME: h, MBX_AUTH_HELPER: fake.path, MBX_NO_DESKTOP: "1" };
-  // A helper from before T903 (no trusted/trust): nothing changes, no notice.
-  const old = await cli(env, ["lead", "mode", "set", "balanced"]);
-  assert.equal(old.code, 0, old.err); assert.doesNotMatch(old.err, /Always Allow/);
+  // Only the commands made for it may open a macOS dialog. Without a clear "yes", signing and the status reads stop at the
+  // no-dialog check: a plain no, a helper that predates the check, a Keychain error, and an answer nobody knows.
+  for (const [answer, fix] of [["no", /run once: agentmbx owner trust/], ["legacy", /Run: agentmbx setup/], ["fail", /Run: agentmbx setup/], ["garbled", /Run: agentmbx setup/]] as [string, RegExp][]) {
+    writeFileSync(join(fake.dir, "trusted"), answer);
+    const before = fake.calls().length;
+    for (const [argv, says] of [[["lead", "mode", "set", "yolo"], /nothing was signed/], [["owner", "autonomy", "status"], /cannot tell whether owner autonomy is on/],
+      [["owner", "session", "status"], /cannot tell whether an owner session is active/]] as [string[], RegExp][]) {
+      const r = await cli(env, argv);
+      assert.notEqual(r.code, 0, `${answer}: ${argv.join(" ")}`); assert.match(r.err, says); assert.match(r.err, fix);
+    }
+    assert.deepEqual([...new Set(fake.calls().slice(before).map((c) => c.args[0]))], ["trusted"], `${answer}: no call that could open a dialog`);
+  }
   writeFileSync(join(fake.dir, "trusted"), "no");
-  const signed = await cli(env, ["lead", "mode", "set", "yolo"]);
-  assert.equal(signed.code, 0, signed.err);
-  assert.match(signed.err, /macOS will ask to let agentmbx-auth read your owner key: .*Requested by agentmbx .*\(pid \d+, parent \d+\)\. Choose "Always Allow", or run: agentmbx owner trust/);
+  const told: string[] = [];
+  assert.equal(await ownerStep({ mbxHome: h, cmd: ["agentmbx"], helper: fake.path, log: (l) => told.push(l) }), "present");
+  assert.match(told.join("\n"), /run once: agentmbx owner trust/, "setup reports the lost trust");
+  assert.equal((await keychainOwnerStatus(h, fake.path)).trusted, false, "doctor's owner-key-trust warning reads this");
   const on = await cli(env, ["owner", "autonomy", "on"]);
   assert.equal(on.code, 0, on.err);
   assert.equal(readFileSync(join(fake.dir, "trusted"), "utf8"), "yes", "autonomy on makes the key trust the helper");

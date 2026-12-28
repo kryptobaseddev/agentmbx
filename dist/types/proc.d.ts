@@ -33,6 +33,7 @@ export declare const loopSeams: {
     sinceWall: number;
     sinceMono: number;
     sinceTable: number;
+    sinceCall: number;
     fresh: boolean;
     guard: boolean;
     violations: string[];
@@ -68,7 +69,10 @@ export declare function probedProc(pid: number): Proc | "gone" | undefined;
 /** Remembered birth time when `pid` is this process or its current parent. Null means a table read is still required. */
 export declare function residentStartOf(pid: number | null | undefined): string | null;
 /** Is this the same live process that was recorded (pid + start time)? Rows without a start time fall back to pid liveness. */
-export declare function sameProcess(pid: number | null | undefined, start: string | null | undefined): boolean;
+export declare const sameProcess: (pid: number | null | undefined, start: string | null | undefined) => boolean;
+/** T1104: sameProcess with "could not be read" kept apart (null), decided by the same single read: a second read that answers
+ *  cannot turn a failed one into "gone". Only a recorded start can be null; without one, pid liveness answers. */
+export declare function sameProcessState(pid: number | null | undefined, start: string | null | undefined): boolean | null;
 /** For authorization: the row must carry a start time and the live process must match it. Unknown = no.
  *  This process and its parent answer from the birth remembered on the first table read and do not spawn (T591 AC3). */
 export declare function provenProcess(pid: number | null | undefined, start: string | null | undefined): boolean;
@@ -115,7 +119,14 @@ export declare function prefetchProcEvidence(pids?: () => number[], settled?: (p
     wall: number;
     mono: number;
     table: number;
+    call: number;
 }>;
+/** T1077: where a prefetch keeps lease evidence the kernel reader answered (identity-leases.ts registers its per-pid cache). */
+export declare const leaseEvidenceSink: {
+    keep: ((pid: number, at: number, p: {
+        start: string;
+    } | "gone") => boolean) | null;
+};
 /** T997: on the MCP loop, every process's argv0 as this call's prefetch read it (`ps -ww -o args=`, first word); null when the call
  *  read none or the read failed, which callers treat as unknown. */
 export declare const loopArgv0: () => Map<number, string> | null;
@@ -124,6 +135,7 @@ export declare function onEventLoop<T>(since: {
     wall: number;
     mono: number;
     table?: number;
+    call?: number;
 }, fn: () => T): T;
 /** One process from a targeted read: its parent, and its birth in lease format (`ps-utc:` lstart, or Linux `linux:` ticks). */
 export type FreshProc = {
@@ -147,7 +159,8 @@ export declare const procReadSeams: {
 };
 /**
  * T935: the process evidence of one MBXRPC1 request, read after the request arrived and never shared with another request,
- * connection or peer. A lookup answers from this request's read while it is at most VIEW_MAX_AGE_MS old, else reads again; an
+ * connection or peer. A lookup answers from this request's read until VIEW_MAX_AGE_MS after it arrived (T1106: counted from its
+ * start, a read slower than that was already stale, and a slow host read every pid of a walk again), else reads again; an
  * unknown answer is never kept, so the next lookup (a retry) reads again. `asked` is every pid the request looked up, so the
  * connection's next request can read them up front, in parallel.
  */
@@ -192,7 +205,11 @@ export declare const _resetProcCache: () => void;
  * T1045: the config dir is CLAUDE_CONFIG_DIR when set (Orca's profiles set it; the file is never under ~/.claude then),
  * else ~/.claude. Every child of that Claude (this MCP server, its hooks, the statusline) inherits the variable.
  */
-export declare function claudeSessionId(pid: number, start?: string | null): string | null;
+export declare function claudeSessionId(pid: number, start?: string | null, profile?: ClaudeProfile): string | null;
+type ClaudeProfile = {
+    env: NodeJS.ProcessEnv;
+    cwd: string;
+};
 /** Epoch ms for any recorded start format: `linux:boot:ticks`, `ps-utc:` (UTC lstart), or procTable's
  *  raw local-zone lstart. Null when the string is none of those — unparseable is never proof of reuse. */
 export declare function recordedStartEpochMs(start: string): number | null;
@@ -202,16 +219,18 @@ export declare function recordedStartEpochMs(start: string): number | null;
 export declare function recordedStartMatches(recorded: string, live: string): boolean;
 /** The process start as epoch ms, comparable with ISO timestamps (T337 review: reject a session row older than its process). */
 export declare function procStartEpochMs(pid: number): number | null;
+/** Resolve a Grok registry in the calling shim's profile, never in the relay's home. */
+export declare function grokSessionsFile(env?: NodeJS.ProcessEnv, cwd?: string): string | null;
 /** The grok CLI tracks live sessions in active_sessions.json: [{session_id, pid, cwd, opened_at}].
  *  T337: this MCP server is that grok process's child, so a pid match names its session. Review:
  *  one process can host several sessions (forks, "+ New Agent") — never guess unless exactly one
  *  row matches; a row older than the process is a reused pid's leftover, never its session. */
-export declare function grokSessionId(pid: number): string | null;
+export declare function grokSessionId(pid: number, file?: string | null): string | null;
 /** grok switches sessions in-process (/new, /clear, /resume): re-read the registry when it changes (review med 7). */
-export declare function grokSessionTracker(pid: number): () => string | null;
+export declare function grokSessionTracker(pid: number, file?: string | null): () => string | null;
 /**
  * claudeSessionId for a caller that asks on every tool call and heartbeat (T326): the file is parsed again only when its
  * inode, size or modification time changed.
  */
-export declare function claudeSessionTracker(pid: number, birth?: () => string | null): () => string | null;
+export declare function claudeSessionTracker(pid: number, birth?: () => string | null, profile?: ClaudeProfile): () => string | null;
 export {};

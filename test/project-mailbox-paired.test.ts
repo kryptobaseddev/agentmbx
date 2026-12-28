@@ -236,7 +236,7 @@ test("T493 S3: a project keyed by a folder is advertised by its slot and name on
   storeLead(w.A.n, rec, w.sign(rec));
   const ad = advert(w.A.n);
   assert.deepEqual(ad, [{ slot: slotFor(plain), alias: "plain-project", source: "folder" }]);
-  assert.equal(JSON.stringify(signedDirectory(w.A.n)).includes(plain), false, "the folder path is nowhere in the signed directory");
+  assert.equal(JSON.stringify(await signedDirectory(w.A.n)).includes(plain), false, "the folder path is nowhere in the signed directory");
   await refreshDirectory(w.B.n);
   assert.deepEqual(peerProjects(w.B.n), [{ host: "alpha", slot: slotFor(plain), key: null, alias: "plain-project", source: "folder" }]);
   assert.deepEqual(w.send(["plain-project"]).envelope.to, [`${slotFor(plain)}@alpha`], "it is still addressable by its name");
@@ -453,7 +453,7 @@ test("T493 S3: a watcher that is not the project lead's is not woken by project 
 test("T493 S3: the signed directory still verifies for a reader that knows only `agents`", async (t) => {
   const w = await world(t);
   w.designate();
-  const j = signedDirectory(w.A.n);
+  const j = await signedDirectory(w.A.n);
   const { verifyData } = await import("../src/crypto.ts");
   assert.equal(verifyData(w.A.n.key.publicKey, canonical({ v: 1, host: j.host, agents: j.agents }), j.sig), true, "an older peer rebuilds {v, host, agents} and the extra keys are invisible to it");
   assert.equal(verifyData(w.A.n.key.publicKey, canonical({ v: 1, host: j.host, projects: j.projects }), j.projects_sig), true);

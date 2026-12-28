@@ -1,6 +1,6 @@
 // T1082: a daemon that dies hard (SIGKILL: no detach, no carried keys) is not a session end either. Every live relayed connector
 // re-registers with the next daemon and keeps its lease token (an atomic same-holder adoption, never release-then-claim), for a
-// single-session harness (claude) and the shared transports (opencode, agy). And carried-key files a dead or reborn pid left
+// single-session harness (claude) and the shared transports (opencode, agy, codex). And carried-key files a dead or reborn pid left
 // behind are deleted at daemon start.
 import "./helpers/write-lock-guard.ts";
 import { test } from "node:test";
@@ -19,11 +19,12 @@ import { startMcpRelay } from "../src/mcp-relay.ts";
 import { carryKeys } from "../src/mcp-handover.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { fingerprint, generateKeyPair } from "../src/crypto.ts";
+import { captureWakeIdentity } from "../src/wake-identity.ts";
 
 const text = (r: unknown) => ((r as { content: { text: string }[] }).content[0]?.text ?? "");
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-test("T1082: a SIGKILLed daemon keeps every live relayed session's lease token (claude, opencode, agy)", { skip: process.platform !== "darwin" }, async (t) => {
+test("T1082 T1109: a SIGKILLed daemon keeps every live relayed session's lease token (claude, opencode, agy, codex)", { skip: process.platform !== "darwin" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-sigkill-")), home = join(root, "mail"), launcher = join(root, "agentmbx"), daemonJs = join(root, "daemon.mjs");
   writeFileSync(launcher, launcherScript({ node: process.execPath, entry: resolve("bin/agentmbx.js") }), { mode: 0o755 });
   writeFileSync(daemonJs, `import { MbxNode } from ${JSON.stringify(pathToFileURL(resolve("src/node.ts")).href)};
@@ -53,6 +54,7 @@ setInterval(() => {}, 1 << 30);
     { cli: "claude", name: "sigkill-alpha", meta: undefined },
     { cli: "opencode", name: "sigkill-beta", meta: { "ai.opencode/sessionID": "ses_T1082sigkill" } },
     { cli: "agy", name: "sigkill-gamma", meta: { "antigravity.google/conversation_id": "0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5" } },
+    { cli: "codex", name: "sigkill-delta", meta: { threadId: "44444444-4444-4444-8444-444444444444" } },
   ] as const;
   const call = (c: Client, name: string, args: Record<string, unknown>, meta?: Record<string, string>) =>
     c.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }, undefined, { timeout: 90_000 });
@@ -73,10 +75,31 @@ setInterval(() => {}, 1 << 30);
   const audits = (event: string, name: string) => Number(db.prepare("SELECT COUNT(*) AS n FROM audit WHERE event=? AND json_extract(detail,'$.name')=?").get(event, name)?.n);
   const before = new Map(live.map(l => [l.name, lease(l.name)]));
   for (const l of live) assert.ok(before.get(l.name)?.released_at === null && before.get(l.name)?.holder_pid === l.shim, JSON.stringify(before.get(l.name)));
+  const codex = live.find(l => l.meta?.threadId)!;
+  const observer = new MbxNode(home, { host: "alpha" });
+  t.after(() => observer.close());
+  const wakeKey = () => {
+    const session = observer.sessionsFor(codex.name).find(s => s.cli === "codex" && s.session_id === codex.meta!.threadId);
+    assert.ok(session, "the original Codex thread is still registered");
+    assert.ok(captureWakeIdentity(observer, session), "the thread can still receive a wake");
+    return session.session_key;
+  };
+  const checkTransport = async () => {
+    // A call without thread metadata must not displace the conversation's key.
+    const key = wakeKey();
+    const who = await call(codex.client, "mbx_whoami", {});
+    assert.equal((who.structuredContent as { agent: string }).agent, codex.name);
+    assert.equal(wakeKey(), key);
+    return key;
+  };
+  const originalKey = await checkTransport();
+  const sent = await call(live[0].client, "mbx_send", { to: [codex.name], kind: "status", subject: "T1109 pending", body: "Queued before the restart" });
+  assert.notEqual(sent.isError, true, text(sent));
 
   // The daemon dies hard: no detach runs, so no carried keys exist for the next one.
   first.kill("SIGKILL");
   await new Promise(r => first.exitCode !== null || first.signalCode !== null ? r(null) : first.once("exit", r));
+  assert.equal(first.signalCode, "SIGKILL");
   for (const l of live) assert.equal(existsSync(join(home, "mcp-handover", `${l.shim}.keys.json`)), false, "a SIGKILLed daemon carried no keys");
   await sleep(300);
   await startDaemon();
@@ -84,6 +107,7 @@ setInterval(() => {}, 1 << 30);
   for (const l of live) {
     const who = text(await call(l.client, "mbx_whoami", {}, l.meta));
     assert.match(who, new RegExp(l.name), `whoami after the SIGKILL restart: ${who}`);
+    if (l === codex) assert.notEqual(await checkTransport(), originalKey, "the daemon adopted a new key");
     const was = before.get(l.name)!, now = lease(l.name)!;
     assert.deepEqual({ ...now }, { ...was }, `${l.name}: same token, holder and session; never released`);
     assert.equal(audits("identity.release", l.name), 0, `${l.name}: no release`);
@@ -92,6 +116,7 @@ setInterval(() => {}, 1 << 30);
     // The adopted key acts: a renew under the adopted lease goes through (mbx_inbox needs the bound identity).
     const inbox = await call(l.client, "mbx_inbox", {}, l.meta);
     assert.notEqual(inbox.isError, true, `${l.name}: ${text(inbox)}`);
+    if (l === codex) assert.match(text(inbox), /T1109 pending/);
   }
 });
 

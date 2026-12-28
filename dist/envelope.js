@@ -371,8 +371,10 @@ export function validContentRoot(x, now) {
  * Verify signed body, exact parent/root union and first-hand source membership without changing v1 policy.
  * Old envelopes and unknown versions remain unknown here; their existing origin/expiry readers are untouched.
  * Sealed messages must be opened first: the signed digest also detects substituted local plaintext.
+ * `signedHere` (T1060): `input` is the envelope the caller itself just signed, so that one signature is not checked again; its
+ * parents' signatures always are.
  */
-export function readContentProvenance(input, sources, now = Date.now()) {
+export function readContentProvenance(input, sources, now = Date.now(), signedHere = false) {
     const unknown = (reason) => ({ kind: "unknown", roots: [], parents: [], reason });
     const cache = new Map(), visiting = new Set();
     let remaining = 1024; // Bound hostile ancestry walks; ordinary 100-hop relays retain their roots.
@@ -385,7 +387,7 @@ export function readContentProvenance(input, sources, now = Date.now()) {
         if (CONTROL.test(e.from) || !/^[^\s@]+@[^\s@]+$/.test(e.from))
             return unknown("invalid sender");
         const host = e.from.split("@")[1], key = sources.publicKey(host);
-        if (!key || e.sig?.host !== host || !verifyEnvelope(e, key))
+        if (!key || e.sig?.host !== host || !(signedHere && value === input) && !verifyEnvelope(e, key))
             return unknown("unverified envelope");
         if (!instant(e.ts, now))
             return unknown("invalid message time");

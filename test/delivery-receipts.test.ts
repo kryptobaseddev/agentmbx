@@ -13,7 +13,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { canonical, verifyData } from "../src/crypto.ts";
 import { flushOutbox, flushReceipts, startServer } from "../src/http.ts";
-import { messageReceipts, type MessageReceipts } from "../src/receipt-query.ts";
+import { issueReceiptToken, messageReceipts, type MessageReceipts } from "../src/receipt-query.ts";
+import { returnNeverClaimed } from "../src/stranded.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 const CLI = resolve("bin/agentmbx.js");
@@ -94,6 +95,50 @@ test("TBD-RCPT AC3 --wait acked exits 7 on timeout and 0 once every recipient ac
   assert.equal(cli("receipts", s.id, "--token", s.receipt_token!, "--wait", "seen").status, 2);
 });
 
+test("T881 receipts --wait acked accepts free text that starts like a return", (t) => {
+  const { home, cli } = fixture(t);
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  for (const note of ["returned the signed form to legal", "stranded jobs moved", "phantom invoice removed"]) {
+    const { id } = n.send({ from: "orca-worker", to: ["drum"], kind: "request", subject: "check", body: "b" }).envelope;
+    n.markRead([{ id }], "drum");
+    n.ack(id, "drum", note);
+    const wait = cli("receipts", id, "--token", issueReceiptToken(n, id), "--wait", "acked", "--wait-ms", "0", "--json");
+    assert.equal(wait.status, 0, wait.stdout || wait.stderr);
+    const view = JSON.parse(wait.stdout);
+    assert.equal(view.wait.reached, true);
+    assert.equal(view.recipients[0].truth, "acked");
+    assert.deepEqual(view.summary, { total: 1, delivered: 1, read: 1, acked: 1 });
+  }
+});
+
+test("T881 receipts --wait ignores metadata inspection and administrative returns", (t) => {
+  const { home, cli } = fixture(t);
+  const mixed = sendFree(cli, "drum,bass");
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  const lost = n.store.tx(() => {
+    const { id } = n.send({ from: "orca-worker", to: ["ghost-box@alpha"], subject: "lost", body: "b" }).envelope;
+    return { id, receipt_token: issueReceiptToken(n, id) };
+  });
+  n.markRead([mixed], "drum", { mode: "metadata" });
+  n.ack(mixed.id, "bass");
+  n.store.set("stranded-return-since", new Date(0).toISOString());
+  assert.deepEqual(returnNeverClaimed(n, Date.now() + 15 * 86_400_000, 14).map(r => r.id), [lost.id]);
+  for (const [s, truth, count] of [[mixed, "inspected", 1], [lost, "returned", 0]] as const) {
+    const args = ["receipts", s.id, "--token", s.receipt_token!, "--wait-ms", "0"];
+    const wait = cli(...args, "--wait", "read", "--json");
+    assert.equal(wait.status, 7, wait.stdout);
+    const view = JSON.parse(wait.stdout);
+    assert.equal(view.wait.reached, false);
+    assert.deepEqual(view.summary, { total: count + 1, delivered: count + 1, read: count, acked: count });
+    assert.equal(view.recipients.at(-1).truth, truth);
+    const ack = cli(...args, "--wait", "acked");
+    assert.equal(ack.status, 7, ack.stdout);
+    assert.match(ack.stdout, new RegExp("@alpha: " + truth));
+  }
+});
+
 test("TBD-RCPT AC4 a paired host's signed receipt is shown with its own signature, re-verified; a tampered record is NOT VERIFIED", async (t) => {
   const up = async (host: string) => {
     const home = mkdtempSync(join(tmpdir(), "mbx-rcptq-"));
@@ -108,6 +153,13 @@ test("TBD-RCPT AC4 a paired host's signed receipt is shown with its own signatur
   B.n.registerAgent("worker");
   const id = A.n.send({ from: "boss", to: ["worker@beta"], kind: "task", subject: "fix it", body: "please" }).envelope.id;
   assert.deepEqual(await flushOutbox(A.n), { sent: 1, failed: 0 });
+  B.n.markRead([{ id }], "worker", { mode: "metadata" });
+  await flushReceipts(B.n);
+  const inspect = () => messageReceipts(A.n, id, { sender: "boss" });
+  assert.equal(inspect().summary.read, 0);
+  B.n.markRead([{ id }], "worker");
+  await flushReceipts(B.n);
+  assert.equal(inspect().summary.read, 1);
   B.n.ack(id, "worker", "merged", "pushed 9f9f");
   await flushReceipts(B.n);
   let x = messageReceipts(A.n, id, { sender: "boss" });
@@ -132,13 +184,22 @@ test("TBD-RCPT AC5 MCP mbx_receipts answers for the leased sender only", async (
     return c;
   };
   const boss = await connect("boss");
-  const sent = (await boss.callTool({ name: "mbx_send", arguments: { to: ["drum"], subject: "ping", body: "b" } })).structuredContent as { id: string };
+  const sent = (await boss.callTool({ name: "mbx_send", arguments: { to: ["drum"], kind: "request", subject: "ping", body: "b" } })).structuredContent as { id: string };
   assert.ok(sent?.id, "mbx_send returned an id");
   const n = new MbxNode(home);
-  n.setDelivery(sent.id, "drum", "read");
+  n.markRead([sent], "drum", { mode: "metadata" });
+  const peek = await boss.callTool({ name: "mbx_receipts", arguments: { id: sent.id } });
+  assert.equal((peek.structuredContent as unknown as MessageReceipts).summary.read, 0);
+  assert.match((peek.content as { text: string }[])[0].text, /drum@alpha: inspected/);
+  const page = await boss.callTool({ name: "mbx_sent", arguments: {} });
+  assert.match((page.content as { text: string }[])[0].text, /drum@alpha: inspected/);
+  assert.match(JSON.stringify(page.structuredContent), /"truth":"inspected"/);
+  n.markRead([sent], "drum");
+  n.markRead([sent], "drum", { mode: "metadata" });
   n.close();
   const got = (await boss.callTool({ name: "mbx_receipts", arguments: { id: sent.id } }));
   const view = got.structuredContent as unknown as MessageReceipts;
+  assert.equal(view.summary.read, 1);
   assert.deepEqual(view.recipients.map((r) => [r.address, r.state, r.attestation?.signer]), [["drum@alpha", "read", "host:alpha"]]);
   const other = await connect("snoop");
   const refused = await other.callTool({ name: "mbx_receipts", arguments: { id: sent.id } });

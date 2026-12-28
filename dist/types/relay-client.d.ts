@@ -13,10 +13,16 @@ export declare function relayPublishEnc(node: MbxNode, relay: string, f?: typeof
  *  relay is untrusted: it, or anyone enrolling the peer's host name there, could otherwise hand out its own key, or
  *  replay an old one, and read the sealed bodies (T032, T168). */
 export declare function relayPeerEnc(node: MbxNode, relay: string, peerHost: string, f?: typeof fetch): Promise<string | null>;
-/** Seal an outbox envelope for a peer and push it to the relay; the local outbox row is dropped on success. */
-export declare function relayDrainOutbox(node: MbxNode, relay: string, f?: typeof fetch): Promise<{
+/** The daemon supplies dueAt to share the LAN retry schedule. Explicit drains stay eager. */
+export declare function relayDrainOutbox(node: MbxNode, relay: string, f?: typeof fetch, dueAt?: number): Promise<{
     pushed: number;
     failed: number;
 }>;
-/** Poll the relay, feed envelopes through the normal signature-verified receive path, then ack the cursor. */
-export declare function relayPull(node: MbxNode, relay: string, f?: typeof fetch): Promise<number>;
+export declare function v1Retry(node: MbxNode, relay: string): {
+    seq: number;
+    attempts: number;
+    next_at: string;
+    reason: string;
+} | null;
+/** Ack only the prefix stored, already delivered or durably quarantined. */
+export declare function relayPull(node: MbxNode, relay: string, f?: typeof fetch, now?: number): Promise<number>;

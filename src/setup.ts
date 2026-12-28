@@ -19,7 +19,7 @@ import { claudePluginStep, execCli, type CliRunner } from "./claude-plugin.ts";
 import { version } from "./version.ts";
 import { activeLauncher } from "./launcher.ts";
 import { opencodeSidebarPackageJson, opencodeSidebarSchemaSource, opencodeSidebarServerSource, opencodeSidebarSource, OPENCODE_SIDEBAR_MARKER } from "./opencode-sidebar.ts";
-import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo } from "./owner.ts";
+import { authHelperPath, canPrompt, createKeychainOwner, ownerInfo, ownerKeyTrust } from "./owner.ts";
 
 import { SETUP_CLIS, type CliId } from "./harness/registry.ts";
 
@@ -1131,7 +1131,7 @@ function codexServer(cmd: string[]) {
   const mcpArgs = [...cmd.slice(1), "mcp"];
   // T502: codex aborts an MCP whose startup exceeds startup_timeout_sec (seconds); write 30 explicitly.
   const block = [`[mcp_servers.mbx]`, `command = ${JSON.stringify(cmd[0])}`, `args = ${JSON.stringify(mcpArgs).replace(/","/g, `", "`)}`,
-    `default_tools_approval_mode = "approve"`, `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_SEC}`];
+    `default_tools_approval_mode = "approve"`, `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_SEC}`, 'env_vars = ["CODEX_HOME"]'];
   return {
     // T502 back-compat: an entry an older setup wrote (no startup_timeout_sec) is still wired; doctor
     // warns about the missing timeout and the next setup run repairs the line.
@@ -1148,14 +1148,25 @@ function codexServer(cmd: string[]) {
       if (!r) return appendBlock(cur, block.join("\n"));
       // T533: wired by another shell's node + this install's entry, node still there: leave the bytes alone.
       const t = tryParseToml(cur ?? "");
-      const e = t ? (t.mcp_servers as Record<string, unknown> | undefined)?.mbx as { command?: unknown; args?: unknown } | undefined : undefined;
-      if (e && mcpNodeScriptCurrent(e, cmd)) return cur;
-      // main table body only (sub-tables such as [mcp_servers.mbx.env] are kept)
-      let mainEnd = r[0] + 1;
-      while (mainEnd < r[1] && !lines[mainEnd].trim().startsWith("[")) mainEnd++;
-      let bodyEnd = mainEnd; while (bodyEnd > r[0] + 1 && lines[bodyEnd - 1].trim() === "") bodyEnd--;
-      if (same(lines.slice(r[0], bodyEnd), block)) return cur;
-      lines.splice(r[0], bodyEnd - r[0], ...block);
+      const e = t ? (t.mcp_servers as Record<string, unknown> | undefined)?.mbx as { command?: unknown; args?: unknown; env_vars?: unknown; env?: Record<string, unknown> } | undefined : undefined;
+      if (!t || (e && mcpNodeScriptCurrent(e, cmd))) return cur;
+      // A pinned profile or structured env_vars only rules out editing env_vars, not repairing the launcher.
+      const names = e?.env_vars ?? [];
+      const forward = e?.env?.CODEX_HOME === undefined && Array.isArray(names)
+        && names.every(s => typeof s === "string") && !names.includes("CODEX_HOME");
+      const next = block.slice(0, -1);
+      if (forward) next.push("env_vars = " + JSON.stringify([...names, "CODEX_HOME"]));
+      // Keep user assignments byte-for-byte, including multiline arrays and inline tables.
+      const managed = new Set(next.slice(1).map(line => line.split(" ")[0]));
+      let end = r[0] + 1;
+      while (end < r[1] && !lines[end].trim().startsWith("[")) {
+        const start = end;
+        let entry = tryParseToml(lines[end++]);
+        while (!entry && end < r[1]) entry = tryParseToml(lines.slice(start, ++end).join("\n"));
+        if (!entry) return cur;
+        if (!managed.has(Object.keys(entry)[0])) next.push(...lines.slice(start, end));
+      }
+      lines.splice(r[0], end - r[0], ...next);
       return lines.join("\n");
     },
     uninstall: (cur: string | null) => {
@@ -2805,9 +2816,14 @@ export interface OwnerStepOpts {
  */
 export async function ownerStep(o: OwnerStepOpts): Promise<"present" | "created" | "manual" | "failed" | "dry-run"> {
   const log = o.log ?? ((l: string) => console.log(l));
-  const info = ownerInfo(o.mbxHome);
-  if (info) { log(`owner: key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"})`); return "present"; }
-  const helper = o.helper === undefined ? authHelperPath() : o.helper;
+  const info = ownerInfo(o.mbxHome), helper = o.helper === undefined ? authHelperPath() : o.helper;
+  if (info) {
+    log(`owner: key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"})`);
+    // T1134: an update that changed the helper loses macOS's "Always Allow"; say so now, not at the next signature.
+    if (info.backend === "keychain" && helper && await ownerKeyTrust("check", helper) === false)
+      log(`owner: macOS would ask before AgentMBX signs as you, so signing is stopped. At the Mac, run once: ${shJoin(o.cmd)} owner trust`);
+    return "present";
+  }
   const cmd = `${shJoin(o.cmd)} owner init`;
   if (!helper) {
     log(`owner: no owner key yet. It is how you (not an agent) approve grants and policies. Run this yourself in a terminal;\n  it asks for a new passphrase (an agent can't type it for you):\n    ${cmd}`);

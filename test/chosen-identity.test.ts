@@ -111,6 +111,19 @@ test("T492 the same persona claimed from claude and then codex keeps its mail an
   const released = await claude.callTool({ name: "mbx_identity", arguments: { action: "release" } });
   assert.notEqual(released.isError, true, textOf(released));
   const codex = await connect("sess-codex", { MBX_CLI: "codex" });
+  // T1150: a fresh harness may pass the lead's name to whoami while trying to inspect its binding.
+  const previous = () => node.store.db.prepare("SELECT token,session_id,released_at FROM identity_leases WHERE name='orbit-lead'").get();
+  const before = previous();
+  assert.ok(before);
+  node.registerAgent("legacy-reader", { role: "reader" });
+  node.store.set("retired:old-reader", "{}");
+  for (const name of ["orbit-lead", "legacy-reader", "orbit-12345", "old-reader"]) {
+    const probe = await codex.callTool({ name: "mbx_whoami", arguments: { name, role: "builder" } });
+    assert.equal(probe.isError, true, name);
+    if (name === "orbit-lead") assert.match(textOf(probe), /mbx_identity .*claim/);
+    assert.equal(json(await codex.callTool({ name: "mbx_whoami", arguments: {} })).agent, null);
+  }
+  assert.deepEqual(previous(), before);
   const claimed = await codex.callTool({ name: "mbx_identity", arguments: { action: "claim", name: "orbit-lead" } });
   assert.notEqual(claimed.isError, true, textOf(claimed));
   const who = json(await codex.callTool({ name: "mbx_whoami", arguments: {} }));

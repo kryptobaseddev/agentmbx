@@ -20,8 +20,9 @@ import { procStart } from "./proc.ts";
 import { updateAvailable } from "./update.ts";
 import { version } from "./version.ts";
 import type { MbxNode } from "./node.ts";
-import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
+import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL, type MessageRow } from "./store.ts";
 import { taskHintFields } from "./envelope.ts";
+import { PRUNED_KEY } from "./retention.ts";
 import { readCloudEnrolment } from "./cloud-key.ts";
 
 export const HUD_SCHEMA = "mbx.status/v1" as const;
@@ -92,6 +93,12 @@ export interface TaskThreadCount { task: string; unread: number; threads: number
 export const THREADS_BY_TASK_MAX = 10;
 type Tally = { counts: MailCounts; tasks: TaskThreadCount[] };
 const mailCounts = new WeakMap<MbxNode, { local: number; external: number; agents: Map<string, Tally> }>();
+/** T1060: what one unacked message adds to its mailbox's tally; null when it only counts as unread (most mail). */
+type MailFacts = { needs_reply: boolean; authority: boolean; tasks: string[]; thread: string; ts: string } | null;
+/** T1060: per mailbox, the facts of its live unacked messages. A stored message never changes, so these outlive the counts above, which
+ *  any commit on the host invalidates: a recount then reads delivery states, not every unread body and envelope again. Only a prune
+ *  frees an id for other content, so `pruned` (PRUNED_KEY) is what they were read under. */
+const mailFacts = new WeakMap<MbxNode, Map<string, { pruned: string | null; facts: Map<string, MailFacts> }>>();
 
 // T918: a daemon tick used to materialize every unacked body and parse every envelope.
 // total_changes observes this connection, data_version observes commits by other connections.
@@ -116,8 +123,11 @@ function deliveryCounts(node: MbxNode, name: string | null): Tally {
     }
   }
   // T913: imported backlog is counted apart (forwarded) and never in unread, new, read, needs_reply or from_owner.
-  const rows = db.prepare(`SELECT m.*, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived FROM deliveries d JOIN messages m ON m.id = d.msg_id
-        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as ({ envelope: string; delivery_state: string; live: number; archived: number } & Parameters<MbxNode["authorityFor"]>[0])[];
+  const rows = db.prepare(`SELECT d.msg_id AS id, d.state AS delivery_state, ${LIVE_DELIVERY_SQL} AS live, ${ARCHIVED_DELIVERY_SQL} AS archived,
+        (SELECT v FROM kv WHERE k = '${PRUNED_KEY}') AS pruned FROM deliveries d
+        WHERE d.agent = ? AND d.state <> 'acked'`).all(name) as unknown as { id: string; delivery_state: string; live: number; archived: number; pruned: string | null }[];
+  const pruned = rows[0]?.pruned ?? null, kept = agents && mailFacts.get(node)?.get(name);
+  const known = kept?.pruned === pruned ? kept.facts : undefined, facts = new Map<string, MailFacts>(); // rebuilt each time: acked and pruned mail drops out
   let hasAuthority = false;
   let unread = 0, fresh = 0, read = 0, needs_reply = 0, from_owner = 0, forwarded = 0;
   const byTask = new Map<string, { unread: number; threads: Set<string>; last: string }>();
@@ -125,18 +135,30 @@ function deliveryCounts(node: MbxNode, name: string | null): Tally {
     if (!row.live) { if (!row.archived && row.delivery_state !== "read") forwarded += 1; continue; } // T927: archived counts nowhere
     unread += 1;
     if (row.delivery_state === "read") read += 1; else fresh += 1;
-    const e = JSON.parse(row.envelope) as { needs_reply?: boolean; authority?: unknown; meta?: { task_refs?: unknown } };
-    if (e.needs_reply) needs_reply += 1;
-    const m = row as unknown as { thread: string; ts: string };
-    for (const task of taskHintFields(e.meta?.task_refs).task_refs ?? []) {
+    let f = known?.get(row.id);
+    if (f === undefined) {
+      const m = db.prepare("SELECT thread, ts, envelope FROM messages WHERE id = ?").get(row.id) as { thread: string; ts: string; envelope: string };
+      const e = JSON.parse(m.envelope) as { needs_reply?: boolean; authority?: unknown; meta?: { task_refs?: unknown } };
+      const tasks = taskHintFields(e.meta?.task_refs).task_refs ?? [], authority = e.authority != null;
+      f = e.needs_reply || authority || tasks.length ? { needs_reply: !!e.needs_reply, authority, tasks, thread: m.thread, ts: m.ts } : null;
+    }
+    facts.set(row.id, f);
+    if (!f) continue;
+    if (f.needs_reply) needs_reply += 1;
+    for (const task of f.tasks) {
       const t = byTask.get(task) ?? { unread: 0, threads: new Set<string>(), last: "" };
-      t.unread += 1; t.threads.add(m.thread); if (m.ts > t.last) t.last = m.ts;
+      t.unread += 1; t.threads.add(f.thread); if (f.ts > t.last) t.last = f.ts;
       byTask.set(task, t);
     }
-    if (e.authority != null) {
+    if (f.authority) {
       hasAuthority = true;
-      if (node.authorityFor(row)?.ok) from_owner += 1;
+      if (node.authorityFor(db.prepare("SELECT * FROM messages WHERE id = ?").get(row.id) as unknown as MessageRow)?.ok) from_owner += 1;
     }
+  }
+  if (agents) {
+    let byName = mailFacts.get(node);
+    if (!byName) mailFacts.set(node, byName = new Map());
+    if (facts.size) byName.set(name, { pruned, facts }); else byName.delete(name);
   }
   const counts: MailCounts = { unread, new: fresh, read, needs_reply, from_owner, ...(forwarded ? { forwarded } : {}) };
   const tasks = [...byTask].map(([task, t]) => ({ task, unread: t.unread, threads: t.threads.size, last_activity: t.last }))
@@ -183,9 +205,16 @@ export { hudLine };
 // and `command` compose was wrong), so every kimi-rendered line is alert-only: with nothing to show
 // (unread == 0) the line is EMPTY and Kimi renders its own footer items untouched; with unread mail
 // the alert takes footer line 1. Every other CLI's command composes with its built-in items and its
-// line is unchanged. Unbound/ambiguous rows never reach this — the writer skips them before render.
+// line is unchanged. Unbound/ambiguous rows never reach this: the writer renders their identity text
+// for every CLI, Kimi included, since a session with no persona is itself the alert (T1083).
 // T650: only new mail raises Kimi's alert; read-but-unacked mail alone leaves Kimi's own footer in place.
 const cliLine = (cli: string, snap: HudStatus): string => cli === "kimi" && !newCount(snap) ? "" : hudLine(snap);
+
+/** T1083: what a statusline prints when the daemon did not report this session's state: a stale or absent heartbeat, or
+ *  no line for the session (never bound, bound since the last tick, or a row whose step failed). Never blank, never "unbound". */
+export const HUD_LINE_UNKNOWN = `mbx ${HUD_NAME_UNKNOWN}`;
+/** T1083: the statusline input named no usable session id, so nothing can say which persona it is. */
+export const HUD_LINE_NO_SESSION = hudLine(null);
 const writeSeg = (path: string, seg: string): void => writeIfChanged(path, seg ? `${seg}\n` : "");
 
 const writeIfChanged = (path: string, content: string): void => {
@@ -247,13 +276,21 @@ export function writeHud(node: MbxNode, now = Date.now()): void {
       const namePath = hudSessionNamePath(node.home, row.cli, row.session_id);
       if (resolved.state !== "bound" || !resolved.name) {
         // never render unbound or ambiguous mail (review low 9); T1046: the persona line still says which state it is
-        let text = HUD_NAME_UNKNOWN;
+        // T1083: the .line says it too (identityText: unbound with its reason, or unknown), so no statusline goes blank.
+        // The shared process inventory and clock are passed, so this row never spawns its own ps on a tick.
+        let text = HUD_NAME_UNKNOWN, seg = HUD_LINE_NO_SESSION;
         try {
-          text = hudNameText(hudStatusV2(node, { cli: row.cli, sessionId: row.session_id, agent: null, state: resolved.state,
-            resolvedBy: "none", candidates: resolved.candidates, lostTo: resolved.lost_to }));
+          const o = { cli: row.cli, sessionId: row.session_id, agent: null, state: resolved.state,
+            resolvedBy: "none" as const, candidates: resolved.candidates, lostTo: resolved.lost_to };
+          const v2 = hudStatusV2(node, o, { v1: hudStatus(node, o), processes: evidence, now });
+          text = hudNameText(v2);
+          seg = hudLine(v2);
         } catch { /* no v2 snapshot: unknown */ }
         wanted.add(namePath);
         writeIfChanged(namePath, `${text}\n`);
+        const linePath = hudSessionLinePath(node.home, row.cli, row.session_id);
+        wanted.add(linePath);
+        writeSeg(linePath, seg);
         continue;
       }
       const resolvedBy = resolved.resolved_by ?? "none";
