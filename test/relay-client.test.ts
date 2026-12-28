@@ -9,6 +9,7 @@ import { openBody } from "../src/body-encryption.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import type { SqliteRelayStore } from "../src/relay-store.ts";
 import { relayDrainOutbox, relayEnrol, relayFor, relayPull } from "../src/relay-client.ts";
+import { retryUnpairedQuarantine } from "../src/relay-v2.ts";
 import { relayTick } from "../src/relay-pace.ts";
 import { doctor } from "../src/doctor.ts";
 import { flushOutbox } from "../src/http.ts";
@@ -205,6 +206,68 @@ test("T879: an unpaired v1 sender cannot block later mail and pairing verifies a
   assert.equal(b.inbox("bob").length, 2);
 });
 
+for (const lost of [false, true]) test(`T1139: v1 sequence reuse after ${lost ? "lost" : "confirmed"} ack keeps both unpaired messages`, async (t) => {
+  const { b, relay, queued } = await pairedRelay(t);
+  const c = await gamma(t, relay);
+  c.addApprovedPeer({ host: b.host, pubkey: b.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  for (const subject of ["first", "second"]) c.send({ from: "cam", to: ["bob@beta"], subject, body: subject });
+  assert.equal((await relayDrainOutbox(c, relay)).pushed, 2);
+  const mail = queued().map(r => r.envelope);
+  let acked = 0;
+  const reset: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/ack")) {
+      assert.equal(JSON.parse(String(init?.body)).cursor, 1);
+      if (++acked === 1 && lost) throw new Error("lost ack reply");
+      return Response.json({ ok: true });
+    }
+    // Two relay lifetimes at the same URL, each allocating from 1.
+    const items = acked < 2 && url.searchParams.get("after") === "0" ? [{ seq: 1, envelope: mail[acked] }] : [];
+    return Response.json({ items, cursor: 1 });
+  };
+  const now = Date.now();
+  await relayPull(b, relay, reset, now);
+  // Simulate an upgrade with an old unconfirmed row or a saved cursor.
+  if (lost) b.store.db.prepare("UPDATE relay_quarantine SET epoch='v1'").run();
+  else b.store.set(`relay-cursor:${relay}`, "1");
+  await relayPull(b, relay, reset, now + 60_000);
+  assert.equal(acked, 2);
+  b.addApprovedPeer({ host: c.host, pubkey: c.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+  assert.equal(retryUnpairedQuarantine(b, relay), 2);
+  assert.equal(retryUnpairedQuarantine(b, relay), 0);
+  assert.deepEqual(b.inbox("bob").map(m => m.id).sort(), mail.map(m => m.id).sort());
+});
+
+test("T1139: bounded quarantine pages reach a paired sender beyond 1000 unknown senders", async (t) => {
+  const { a, b, relay, send, queued } = await pairedRelay(t);
+  send("eligible");
+  await relayDrainOutbox(a, relay);
+  const good = queued()[0].envelope;
+  const put = b.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at)
+    VALUES (?,'v1',?,'envelope',?,'','rejected:host not paired',?,'now')`);
+  b.store.tx(() => {
+    for (let i = 1; i <= 1000; i++) put.run(relay, i, String(i), Buffer.from(JSON.stringify({ from: "cam@unknown" + i })));
+    put.run(relay, 1001, good.id, Buffer.from(JSON.stringify(good)));
+  });
+  const peer = b.approvedPeer.bind(b);
+  let checked = 0;
+  b.approvedPeer = host => { checked++; return peer(host); };
+  b.store.db.exec("CREATE TEMP TRIGGER fail_receive BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  for (let poll = 0; poll < 16; poll++) {
+    checked = 0;
+    retryUnpairedQuarantine(b, relay);
+    assert.ok(checked <= 100, "page cap applies before host lookup");
+  }
+  assert.equal(b.inbox("bob").length, 0);
+  assert.equal(b.store.db.prepare("SELECT count(*) n FROM relay_quarantine").get()?.n, 1001);
+  const resumed = new MbxNode(b.home);
+  try {
+    for (let poll = 0; poll < 6; poll++) retryUnpairedQuarantine(resumed, relay);
+    assert.deepEqual(resumed.inbox("bob").map(m => m.id), [good.id]);
+  } finally { resumed.close(); }
+  assert.equal(b.store.db.prepare("SELECT count(*) n FROM relay_quarantine").get()?.n, 1000);
+});
+
 test("T879: a local write failure stops the v1 cursor, a lost ack replays only duplicates", async (t) => {
   const { a, b, relay, send, queued } = await pairedRelay(t);
   for (const name of ["first", "second", "third"]) send(name);
@@ -279,7 +342,7 @@ test("T879: a permanently malformed item is recorded before ack and cannot block
   const id = queued()[0].envelope.id;
   const malformed: typeof fetch = async (input, init) => {
     if (String(input).endsWith("/ack")) {
-      const row = b.store.db.prepare("SELECT item_id,reason FROM relay_quarantine WHERE relay=?").get(relay);
+      const row = b.store.db.prepare("SELECT item_id,reason FROM relay_quarantine WHERE relay=? ORDER BY seq LIMIT 1").get(relay);
       assert.equal(row?.item_id, id);
       assert.match(String(row?.reason), /bad from/);
       assert.equal(b.store.db.prepare("SELECT COUNT(*) n FROM relay_quarantine WHERE reason='rejected:bad signature'").get()?.n, 1);

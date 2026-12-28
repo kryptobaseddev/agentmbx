@@ -621,9 +621,15 @@ function processItem(node: MbxNode, relay: string, epoch: string, it: { seq: num
 
 export function quarantineRelayItem(node: MbxNode, relay: string, epoch: string,
   it: { seq: number; kind: string; item_id: string; sender_pubkey: string }, wire: Buffer, result: string) {
-  node.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at) VALUES (?,?,?,?,?,?,?,?,?)
+  // A v1 relay can reuse seq after a reset. Match pre-upgrade rows by exact
+  // bytes and give new v1 rows a stable local discriminator across ack retries.
+  if (epoch === "v1" && !it.sender_pubkey) {
+    if (node.store.db.prepare("SELECT 1 FROM relay_quarantine WHERE relay=? AND epoch='v1' AND seq=? AND wire=?").get(relay, it.seq, wire)) return;
+    epoch = "v1:" + sha256hex(wire);
+  }
+  const inserted = node.store.db.prepare(`INSERT INTO relay_quarantine (relay,epoch,seq,kind,item_id,sender_pubkey,reason,wire,at) VALUES (?,?,?,?,?,?,?,?,?)
     ON CONFLICT(relay,epoch,seq) DO NOTHING`).run(relay, epoch, it.seq, String(it.kind).slice(0, 20), String(it.item_id).slice(0, 300), String(it.sender_pubkey).slice(0, 64), result.slice(0, 300), wire, new Date().toISOString());
-  node.store.audit("relay.quarantined", { relay, seq: it.seq, item: String(it.item_id).slice(0, 80), reason: result.slice(0, 200) });
+  if (inserted.changes) node.store.audit("relay.quarantined", { relay, seq: it.seq, item: String(it.item_id).slice(0, 80), reason: result.slice(0, 200) });
 }
 
 const DELIVERED = "('delivered','notified','read','acked')";
@@ -676,18 +682,22 @@ export function applyExpiryNotice(node: MbxNode, relay: string, v: unknown, from
 export function retryUnpairedQuarantine(node: MbxNode, relay: string): number {
   const keys = node.peers().filter((p) => p.state === "approved").map((p) => p.pubkey);
   if (!keys.length) return 0;
-  let n = 0, tried = 0;
-  const rows = node.store.db.prepare(`SELECT epoch, seq, kind, item_id, sender_pubkey, wire FROM relay_quarantine WHERE relay=? AND reason='rejected:host not paired'
-    AND (sender_pubkey IN (SELECT value FROM json_each(?)) OR (epoch='v1' AND kind='envelope' AND sender_pubkey=''))
-    ORDER BY at, seq`).all(relay, JSON.stringify(keys)) as { epoch: string; seq: number; kind: string; item_id: string; sender_pubkey: string; wire: Uint8Array }[];
+  // Bound the read itself. Keep a finite scan across polls so a permanently
+  // unpaired prefix and continuous appends cannot starve a newly paired host.
+  const scan = `relay-quarantine-scan:${relay}`, saved = node.store.get(scan);
+  const [after, end] = (saved ?? "0").split(":").map(Number);
+  const through = end ?? Number(node.store.db.prepare("SELECT max(rowid) AS last FROM relay_quarantine").get()?.last);
+  const rows = node.store.db.prepare(`SELECT rowid, epoch, seq, kind, item_id, sender_pubkey, wire FROM relay_quarantine NOT INDEXED
+    WHERE rowid > ? AND rowid <= ? AND relay=? AND reason='rejected:host not paired'
+    AND (sender_pubkey IN (SELECT value FROM json_each(?)) OR ((epoch='v1' OR epoch GLOB 'v1:*') AND kind='envelope' AND sender_pubkey=''))
+    ORDER BY rowid LIMIT 100`).all(after, through, relay, JSON.stringify(keys)) as { rowid: number; epoch: string; seq: number; kind: string; item_id: string; sender_pubkey: string; wire: Uint8Array }[];
+  let n = 0;
   for (const r of rows) {
-    if (tried >= 100) break;
     let e: Envelope;
     try { e = JSON.parse(Buffer.from(r.wire).toString("utf8")) as Envelope; } catch { continue; }
     const host = envelopeHost(e), peer = node.approvedPeer(host);
-    const legacy = r.epoch === "v1" && r.sender_pubkey === "" && r.kind === "envelope";
+    const legacy = (r.epoch === "v1" || r.epoch.startsWith("v1:")) && r.sender_pubkey === "" && r.kind === "envelope";
     if (!peer || (!legacy && peer.pubkey !== r.sender_pubkey)) continue;
-    tried++;
     if (legacy) {
       // Leave the durable copy in place until receive commits. A local failure can be retried safely.
       let result: string;
@@ -706,6 +716,9 @@ export function retryUnpairedQuarantine(node: MbxNode, relay: string): number {
     const res = processItem(node, relay, r.epoch, { seq: r.seq, kind: r.kind, item_id: r.item_id, sender_pubkey: r.sender_pubkey, wire_b64: Buffer.from(r.wire).toString("base64") });
     if (res === "accepted") n++;
   }
+  const last = rows.at(-1)?.rowid;
+  if (rows.length === 100 && last && last < through) node.store.set(scan, `${last}:${through}`);
+  else if (saved) node.store.db.prepare("DELETE FROM kv WHERE k=?").run(scan);
   return n;
 }
 

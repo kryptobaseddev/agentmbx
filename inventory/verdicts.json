@@ -3807,7 +3807,7 @@
   "module:src/relay-v2.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer. T879 shares quarantine and audit writes with v1.",
+   "reason": "The durable daemon relay client (relayRoute/relayOpen, relayPushOutbox, relayPushReceipts, relayReceive, relaySettle, epoch/expiry handling); imported by cli.ts, core.ts, doctor.ts, hud.ts, sync-daemon.ts, relay-pace.ts, relay-client.ts, relay-move.ts. Should absorb relayFor from relay-client and reuse relay-stateless's hop signer. T879 shares quarantine and audit writes with v1. T1139 pages unpaired retries across restarts and distinguishes legacy wires with reused sequence numbers.",
    "tests": [
     "relay-crash-drills.test.ts",
     "relay-enrolment.test.ts",
@@ -4327,7 +4327,7 @@
   "relay-http:/v1/relay/ack": {
    "verdict": "consolidate",
    "review": "source-reviewed",
-   "reason": "Legacy cursor ack (relay.ts, relay-client.ts). T879: only accepted, duplicate or durably quarantined items advance the prefix. Local failures stop it. Unpaired mail waits off the queue for signature verification against the later pin. A failed ack leaves the local cursor for replay. Consolidate under /v2/relay/ack once legacy clients retire.",
+   "reason": "Legacy cursor ack (relay.ts, relay-client.ts). T879: only accepted, duplicate or durably quarantined items advance the prefix. Local failures stop it. Unpaired mail waits off the queue for signature verification against the later pin. T1139 reads the remaining queue from its head because v1 lacks epochs and a reset can reuse acknowledged numbers. Consolidate under /v2/relay/ack once legacy clients retire.",
    "tests": [
     "relay-conformance.test.ts",
     "relay-client.test.ts"

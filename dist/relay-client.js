@@ -118,8 +118,9 @@ export async function relayPull(node, relay, f = fetch, now = Date.now()) {
         return received;
     if (!await relayEnrol(node, relay, f))
         return received;
-    const cursorKey = `relay-cursor:${relay}`;
-    const after = Number(node.store.get(cursorKey) ?? 0);
+    // V1 deletes the acknowledged prefix and has no epoch. An old cursor can skip
+    // new mail after a relay reset, then a later cumulative ack deletes it unseen.
+    const after = 0;
     const retryKey = `relay-v1-retry:${relay}`;
     const pause = (seq, reason) => {
         const attempts = retry?.seq === seq ? retry.attempts + 1 : 1;
@@ -156,9 +157,7 @@ export async function relayPull(node, relay, f = fetch, now = Date.now()) {
     }
     if (through > after) {
         const ack = await call(node, "POST", url(relay, "/v1/relay/ack"), { cursor: through }, f);
-        if (ack.status === 200 && ack.json.ok === true && ack.json.error === undefined)
-            node.store.set(cursorKey, String(through));
-        else {
+        if (ack.status !== 200 || ack.json.ok !== true || ack.json.error !== undefined) {
             pause(through, "ack unconfirmed");
             return received;
         }

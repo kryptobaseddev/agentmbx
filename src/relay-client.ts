@@ -109,8 +109,9 @@ export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = 
   let received = retryUnpairedQuarantine(node, relay);
   if (retry && Date.parse(retry.next_at) > now) return received;
   if (!await relayEnrol(node, relay, f)) return received;
-  const cursorKey = `relay-cursor:${relay}`;
-  const after = Number(node.store.get(cursorKey) ?? 0);
+  // V1 deletes the acknowledged prefix and has no epoch. An old cursor can skip
+  // new mail after a relay reset, then a later cumulative ack deletes it unseen.
+  const after = 0;
   const retryKey = `relay-v1-retry:${relay}`;
   const pause = (seq: number, reason: string) => {
     const attempts = retry?.seq === seq ? retry.attempts + 1 : 1;
@@ -141,8 +142,7 @@ export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = 
   }
   if (through > after) {
     const ack = await call(node, "POST", url(relay, "/v1/relay/ack"), { cursor: through }, f);
-    if (ack.status === 200 && ack.json.ok === true && ack.json.error === undefined) node.store.set(cursorKey, String(through));
-    else { pause(through, "ack unconfirmed"); return received; }
+    if (ack.status !== 200 || ack.json.ok !== true || ack.json.error !== undefined) { pause(through, "ack unconfirmed"); return received; }
   }
   // An ack can succeed remotely and lose its response. Clear the warning on a clean empty poll, never infer a cursor.
   if (retry && (items.length ? through === items.at(-1)?.seq : cursor >= retry.seq)) {
