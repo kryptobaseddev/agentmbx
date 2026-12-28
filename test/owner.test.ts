@@ -20,6 +20,11 @@ import {
   authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, helperError, keychainOwnerStatus, ownerInfo, ownerJsonPath,
   ownerPublicKey, ownerSignCanonical, runAuthHelper,
 } from "../src/owner.ts";
+import { writeNexusLink } from "../src/nexus-presence.ts";
+import type { NexusDeps } from "../src/owner-approval-nexus.ts";
+import { requestHash, toB64u, type ApprovalRequest } from "../src/owner-approval.ts";
+import { addDevice } from "../src/owner-device.ts";
+import { phone, SITE } from "./fixtures/phone.ts";
 import { ownerStep } from "../src/setup.ts";
 import { leadGrantFor, makeLeadGrants } from "../src/lead-grants.ts";
 import { activeLead, makeLead } from "../src/lead-record.ts";
@@ -292,6 +297,44 @@ test("T852: owner add-device pushes a renewable certificate and revoke-device en
   assert.match(await run("owner", "revoke-device", "beta"), /Pushed to 1 of 1/);
   assert.equal(certificate(), null);
   assert.equal(a.sameOwner("beta").ok, false);
+});
+
+test("T16035 (cleocode): add-device --phone signs only after a yes from the owner's phone, and never opens a prompt here", async (t) => {
+  const base = realpathSync(tmp()), { a, b, fake } = await keychainHosts(), p = phone(), api = "https://nexus.example.test";
+  t.after(() => { a.close(); b.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  t.after(setEnv({ MBX_AUTH_HELPER: fake.path }));
+  writeNexusLink(a.home, "0f0e0d0c-1111-4222-8333-000000000001", api);
+  let decision: "approve" | "deny" = "approve", asked = 0, onAsk = () => {};
+  let sent: { request: ApprovalRequest } | undefined;
+  const deps: NexusDeps = { sites: { [api]: SITE }, fetch: (async (url: string, init: RequestInit) => {
+    const reply = (data: unknown) => Response.json({ success: true, data });
+    if (url.endsWith("/owner-authenticators")) return reply({ account_id: "acct-1", approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
+    if (init.method === "POST") { asked++; sent = JSON.parse(String(init.body)) as typeof sent; onAsk(); return reply({}); }
+    const { request } = sent!, hash = requestHash(request);
+    return reply({ account_id: "acct-1", id: request.id, request_hash: hash, status: decision === "approve" ? "approved" : "denied", proof: p.answer({ id: request.id, hash }, { decision }) });
+  }) as typeof fetch };
+  const add = () => addDevice(a, "beta", { phone: true, deps });
+  const signed = () => fake.calls().filter((c) => c.args[0] === "sign").length;
+  const stored = () => (a.store.db.prepare("SELECT count(*) n FROM devices").get() as { n: number }).n;
+
+  await assert.rejects(add(), /needs owner autonomy on/);
+  assert.equal(asked, 0, "a yes that could not be used is never asked for");
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  decision = "deny";
+  await assert.rejects(add(), /beta was not added: denied by the owner/);
+  decision = "approve";
+  onAsk = () => writeFileSync(join(fake.dir, "autonomy"), "off");
+  await assert.rejects(add(), /needs owner autonomy on/);
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  onAsk = () => { a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(generateKeyPair().publicKey); };
+  await assert.rejects(add(), /changed its key/);
+  a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(b.key.publicKey);
+  assert.deepEqual([signed(), stored()], [0, 0]);
+
+  onAsk = () => {};
+  const { rec } = await add();
+  assert.deepEqual([rec.host, rec.host_pub, signed(), stored()], ["beta", b.key.publicKey, 1, 1]);
+  assert.deepEqual(sent!.request.action, { name: "device.add", params: { device: "beta", device_key: toB64u(b.key.publicKey) } });
 });
 
 /** alpha (keychain owner via the fake helper) and beta, paired both ways. */
