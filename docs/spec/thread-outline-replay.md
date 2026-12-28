@@ -64,6 +64,14 @@ At one open by ID per message, the fixture retains 59.94599576793759% net reduct
 
 The real-size model uses mean full-row cost 389.5852285601769 tokens plus the fixture's per-query cost. It falls below 50% at 10,749.463000631018 opens/message and below zero at 26,823.668439949168 opens/message. These are model thresholds, not a real-harness saving proof. Real harness programs must demonstrate that they select the right message without being told its ID.
 
+## Real-harness recall protocol
+
+Run the same isolated 10,000-fact mailbox through two independently implemented agent harnesses. Each harness receives a task requiring a fixed set of facts and the outline view, but receives no message ID, thread ID, cursor, preselected body, or answer-key entry. Required query text may come only from the task itself. The harness must choose when to use outline, exact search, stable-ID read, and full-replay fallback without a test-supplied retrieval path.
+
+A sealed answer key, hidden from the harness, records every required fact and its expected stable message ID. An independent judge compares the harness's selected IDs and exact source substrings with that key. The trial fails on a missing or wrong fact, a paraphrase substituted for an exact substring, an elided message that cannot be retrieved and replayed by stable ID, or a delivery-state change caused by retrieval. Repeat it with a task whose required fact has no exact query and require full-replay fallback rather than a guessed answer.
+
+Measure the actual serialized prompt and tool I/O for outline, exact queries, stable-ID reads, and full-replay fallback, using cl100k for the locked comparison. Run the identical task with full replay as the control, on the same mailbox and harness. The acceptance result is the per-harness net token reduction including every retrieval query and body, with no loss of required facts. Provider-reported usage may supplement but must not replace this comparable I/O accounting. Preserve request/response logs, harness versions, cursor scopes, selected IDs, and the independent verdict without live-mailbox content.
+
 ## Real-mailbox upper bound
 
 The aggregate-only estimate at source sha256 `9abef71db46594d91e107ab6086fd41478dfa47d73c904c4a17dc26e4783baf7` covered 33,011 messages and 16,414 threads with 12,524,546 full replay tokens. Preserving 2,438 messages with any unacknowledged delivery in full and using minimal stable-ID outlines modeled 2,074,441 tokens, an 83.437% reduction before exact retrieval. This is an upper bound, not a semantic recall or production token claim.
