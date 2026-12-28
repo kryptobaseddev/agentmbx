@@ -45,6 +45,11 @@ jobs:
           t cleo verify T003 --gate implemented --evidence "commit:$sha;files:limit.js,limit.test.js;$ac"
           t cleo verify T003 --gate testsPassed --evidence "tool:test;$ac"
           t cleo verify T003 --gate qaPassed --evidence "tool:lint;$ac"
+          export CLEO_AGENT_ID=reviewer
+          t cleo session start --scope global --agent reviewer --name "review"
+          p=$(cleo review packet local --task T003 --field /data/packetSha256 | tr -d '"'); echo "RESULT packet $p"
+          for a in AC1 AC2 AC3; do t cleo review verdict local --task T003 --ac $a --met --reason "limit.js and its passing test show it" --packet "$p"; done
+          unset CLEO_AGENT_ID
           t cleo complete T003
           t cleo show T003 --field /data/task/status
           t cleo memory observe "The limit resets by time, not by a job" --title "Rate limit"
