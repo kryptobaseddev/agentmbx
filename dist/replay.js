@@ -53,7 +53,12 @@ export function parseReplayFrame(cursor) {
 export function replayQuery(store, mailbox, options, visible, projectHost, project) {
     const limit = bounded(options.limit, 50, 1, 200), maxBytes = bounded(options.maxBytes, 65536, 2048, 262144);
     const scanLimit = bounded(options.scanLimit, 1000, 1, 2000);
-    const filterValues = [options.project, options.project_host, options.topic, options.thread];
+    const view = options.view ?? "full";
+    if (view !== "full" && view !== "thread-outline-v1")
+        fail("CURSOR_SCOPE_MISMATCH", "Replay view is unknown");
+    const filterValues = view === "full"
+        ? [options.project, options.project_host, options.topic, options.thread]
+        : [view, options.project, options.project_host, options.topic, options.thread];
     if (filterValues.some(v => v !== undefined && (typeof v !== "string" || !v.length || v.length > 300)))
         fail("CURSOR_INVALID", "Replay filters are invalid");
     if (options.project !== undefined && options.project_host === undefined)
@@ -109,7 +114,12 @@ export function replayQuery(store, mailbox, options, visible, projectHost, proje
                 continue;
             }
             const { envelope: _envelope, ...item } = project(message);
-            messages.push(item);
+            if (view === "thread-outline-v1" && !store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND state<>'acked' LIMIT 1").get(message.id)) {
+                messages.push({ id: message.id, content_omitted: true, reason: "THREAD_OUTLINE_V1", open: { tool: "mbx_read", ids: [message.id] } });
+            }
+            else {
+                messages.push(item);
+            }
             if (budgetBytes() > maxBytes) {
                 messages.pop();
                 if (messages.length)

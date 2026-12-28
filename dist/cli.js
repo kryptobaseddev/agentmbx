@@ -115,7 +115,7 @@ Messages
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
-                  [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
+                  [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>] [--view full|thread-outline-v1]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
   agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
   agentmbx inbox --as <lead> --office [--project <dir>] [--limit N] [--json]   the lead's project office, newest first, metadata only; marks nothing read
@@ -514,7 +514,7 @@ async function run(argv) {
             context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
             mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
             ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
-            cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" },
+            cursor: { type: "string" }, "max-bytes": { type: "string" }, "scan-limit": { type: "string" }, "project-host": { type: "string" }, topic: { type: "string" }, exact: { type: "boolean" }, view: { type: "string" },
             compare: { type: "string" }, "dry-run": { type: "boolean" }, uninstall: { type: "boolean" }, only: { type: "string" },
             backend: { type: "string" }, "no-owner": { type: "boolean" }, "owner-grant": { type: "boolean" }, deny: { type: "boolean" }, "from-agents": { type: "string" }, "from-hosts": { type: "string" }, unverified: { type: "boolean" }, "any-depth": { type: "boolean" }, rate: { type: "string" }, did: { type: "string" }, classes: { type: "string" }, order: { type: "string" }, ladder: { type: "string" },
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "expected-generation": { type: "string" }, "request-id": { type: "string" }, "release-for": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
@@ -1095,7 +1095,7 @@ async function run(argv) {
         const numberOption = (name) => str(name) === undefined ? undefined : Number(str(name));
         const page = node.replay(identity.agent, identity.token, { cursor: str("cursor"), limit: numberOption("limit"),
             maxBytes: numberOption("max-bytes"), scanLimit: numberOption("scan-limit"), project: o.project?.[0],
-            project_host: str("project-host"), topic: str("topic"), thread: str("thread") });
+            project_host: str("project-host"), topic: str("topic"), thread: str("thread"), view: str("view") });
         if (page.messages.some(m => "body" in m))
             withCliIdentity(node, { as: identity.agent, cli: str("cli"), session: str("session") }, (agent, descriptor) => {
                 if (node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(agent)?.token !== identity.token)
@@ -1265,6 +1265,8 @@ async function run(argv) {
                     const tasks = str("tasks");
                     if (tasks !== undefined)
                         return console.log(JSON.stringify(node.searchTasks(tasks.split(","), me, o.project?.[0])));
+                    if (o.exact)
+                        return console.log(JSON.stringify(node.searchExact(pos.join(" "), me)));
                     const rows = node.search(pos.join(" "), 20, me);
                     if (o.json)
                         return console.log(JSON.stringify(rows.map(searchHit)));

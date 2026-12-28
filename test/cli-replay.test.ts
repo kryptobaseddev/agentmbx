@@ -38,9 +38,21 @@ for (const provider of ["claude", "codex"]) test(`${provider} CLI replay parity,
   assert.equal(first.messages[0].body, stored.body); assert.equal(first.messages[0].envelope, undefined, "T962: compact row");
   assert.equal(first.messages[0].envelope_sha256, undefined, "T963: no per-row envelope hash");
   assert.deepEqual(JSON.parse(command(home, ...selected).stdout).messages.map((m: {id:string})=>m.id), ids, "lost cursor explicitly rewinds");
+  const outline = command(home, ...selected, "--view", "thread-outline-v1");
+  assert.equal(outline.status, 0, outline.stderr);
+  assert.ok(JSON.parse(outline.stdout).messages.every((row: { body?: string }) => typeof row.body === "string"), "unacknowledged deliveries stay full");
+  node.ack(ids[0], me.agent);
+  const afterAck = node.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all();
+  const ackedOutline = command(home, ...selected, "--view", "thread-outline-v1");
+  assert.equal(ackedOutline.status, 0, ackedOutline.stderr);
+  const ackedRows = JSON.parse(ackedOutline.stdout).messages;
+  assert.equal(ackedRows[0].content_omitted, true);
+  assert.ok(ackedRows.slice(1).every((row: { body?: string }) => typeof row.body === "string"));
+  const mcpOutline = await call("mbx_replay", { view: "thread-outline-v1" });
+  assert.deepEqual(ackedRows, JSON.parse((mcpOutline.content as {text:string}[])[0].text).messages);
   for (const options of [["--cursor", "invalid"], ["--limit", "NaN"], ["--cursor", first.next_cursor, "--topic", "different"], ["--project", "unbound"], ["--as", "someone-else"]])
     assert.notEqual(command(home, ...selected, ...options).status, 0);
-  assert.deepEqual(node.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all(), before);
+  assert.deepEqual(node.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all(), afterAck);
   await call("mbx_identity", { action: "release" });
   assert.notEqual(command(home, ...selected, "--cursor", first.next_cursor).status, 0);
   await client.close();
@@ -63,7 +75,7 @@ for (const provider of ["claude", "codex"]) test(`${provider} CLI replay parity,
   const resumed = command(home,"--cli",nextProvider,"--session",nextSid,"--cursor",first.next_cursor,"--limit","1");
   assert.equal(resumed.status,0,resumed.stderr);
   assert.deepEqual(JSON.parse(resumed.stdout),JSON.parse(retry.stdout),"same persona continues after explicit cross-provider release/claim");
-  assert.deepEqual(node.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all(),before);
+  assert.deepEqual(node.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all(),afterAck);
 
 });
 test("bare shell name cannot authorize replay", t => {

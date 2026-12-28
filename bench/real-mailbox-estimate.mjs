@@ -115,7 +115,15 @@ async function analyze() {
       openMessages,
       openTokens,
       scenarios: outlineOpenScenarios,
-      note: "Conservative model: every message with any unacknowledged delivery stays full, including archived deliveries. This preserves pending work but does not prove recall for historical outlines."
+      breakEven: (() => {
+        const perOpenTokens = totalTokens / rows.length + 101800 / 10000;
+        return {
+          perOpenTokens,
+          opensPerMessageAt50Pct: (totalTokens * 0.5 - outlineOpenScenarios[0].estimatedTokens) / perOpenTokens,
+          opensPerMessageAtZeroPct: (totalTokens - outlineOpenScenarios[0].estimatedTokens) / perOpenTokens
+        };
+      })(),
+      note: "Conservative model: every message with any unacknowledged delivery stays full, including archived deliveries. This preserves pending work but does not prove recall for historical outlines. Retrieval cost uses the real full-row token mean plus the fixture's per-query cost."
     },
     authors: "Each sender or its harness writes signed metadata.facts. A sender that declares facts incompletely leaves its whole thread on full replay.",
     privacy: "Aggregate counts only: no message IDs, subjects, bodies, envelope text, sender addresses, or thread IDs are included in this report."

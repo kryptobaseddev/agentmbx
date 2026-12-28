@@ -67,7 +67,10 @@ export async function verifyOutlineFixture(messages = createDigestFixture()) {
   const secondHarness = threadOutline(messages, openIds);
   const secondRecall = selectFacts(messages, queries);
   if (JSON.stringify(secondHarness) !== JSON.stringify(outline) || JSON.stringify(secondRecall) !== JSON.stringify(recall)) throw new Error("harness results differ");
-  return { messages: messages.length, openMessages: openIds.size, recalledFacts: recall.length, fullTokens, outlineTokens, recallTokens, queryTokens, totalTokens, reductionPct: (fullTokens - totalTokens) / fullTokens * 100 };
+  const opensPerMessageAt50Pct = (fullTokens * 0.5 - outlineTokens) / (recallTokens + queryTokens);
+  const opensPerMessageAtZeroPct = (fullTokens - outlineTokens) / (recallTokens + queryTokens);
+  return { messages: messages.length, openMessages: openIds.size, recalledFacts: recall.length, fullTokens, outlineTokens, recallTokens, queryTokens, totalTokens, reductionPct: (fullTokens - totalTokens) / fullTokens * 100,
+    breakEven: { opensPerMessageAt50Pct, opensPerMessageAtZeroPct } };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -636,6 +636,11 @@ export declare class MbxNode {
     private taskHits;
     /** Full-text search; with `agent`, only messages that agent can see. */
     search(q: string, limit?: number, agent?: string): MessageRow[];
+    /** Return one exact source substring by stable ID; missing, ambiguous or truncated matches are refused. */
+    searchExact(q: string, agent?: string): {
+        id: string;
+        text: string;
+    };
     private searchRows;
     setDelivery(id: string, agent: string, s: DeliveryState, note?: string | null): boolean;
     wantsWake(agent: string, m: MessageRow): boolean;

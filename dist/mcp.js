@@ -2677,6 +2677,7 @@ async function configureMcp(server, node, startupClosed, p) {
             project: z.string().min(1).max(300).optional(), project_host: z.string().min(1).max(300).optional(),
             topic: z.string().min(1).max(300).optional(), thread: z.string().min(1).max(300).optional(),
             project_mailbox: z.string().min(1).max(200).optional().describe("bare name, alias, or slot of a project mailbox you currently lead"),
+            view: z.enum(["full", "thread-outline-v1"]).optional().describe("opt-in outline; full replay is the default and commits no checkpoint"),
         },
         annotations: { readOnlyHint: true },
     }, ({ max_bytes, project_mailbox, ...options }) => {
@@ -2742,10 +2743,17 @@ async function configureMcp(server, node, startupClosed, p) {
         title: "Search mbx messages",
         description: "Search visible mail by query (metadata adds sender, time and subject), or pass tasks and project for the newest visible match per task. Next: mbx_read an id.",
         inputSchema: { query: z.string().min(2).max(200).optional(), limit: z.number().int().min(1).max(50).optional(),
-            metadata: z.boolean().optional(), tasks: z.array(z.string()).min(1).max(10).optional(), project: z.string().min(1).max(1024).optional() },
+            metadata: z.boolean().optional(), tasks: z.array(z.string()).min(1).max(10).optional(), project: z.string().min(1).max(1024).optional(),
+            exact: z.boolean().optional().describe("return one exact source substring by stable ID; refuse missing, ambiguous or truncated matches") },
         annotations: { readOnlyHint: true },
-    }, ({ query, limit, metadata, tasks, project }) => {
+    }, ({ query, limit, metadata, tasks, project, exact }) => {
         const { agent } = current();
+        if (exact) {
+            if (!query || tasks || project || limit !== undefined || metadata !== undefined)
+                throw new Error("exact search requires query alone");
+            const match = node.searchExact(query, agent);
+            return text(JSON.stringify({ matches: [match] }), { matches: [match] });
+        }
         if (tasks && project && query === undefined && limit === undefined && metadata === undefined) {
             const out = node.searchTasks(tasks, agent, project);
             return text(JSON.stringify(out), out);

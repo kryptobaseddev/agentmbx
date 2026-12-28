@@ -1813,6 +1813,16 @@ export class MbxNode {
     return Array.from(this.searchRows(q, limit, agent), m => this.currentAuthority(agent ? this.withSource(m, agent) : m));
   }
 
+  /** Return one exact source substring by stable ID; missing, ambiguous or truncated matches are refused. */
+  searchExact(q: string, agent?: string): { id: string; text: string } {
+    const rows = Array.from(this.searchRows(q, 50, agent));
+    if (rows.length !== 1) throw Object.assign(new Error(rows.length === 0 ? "No exact match" : "Exact match is ambiguous or truncated"), { code: rows.length === 0 ? "EXACT_MATCH_NOT_FOUND" : "EXACT_MATCH_AMBIGUOUS" });
+    const row = rows[0]!;
+    const at = row.body.indexOf(q);
+    if (at < 0) throw Object.assign(new Error("No exact match"), { code: "EXACT_MATCH_NOT_FOUND" });
+    return { id: row.id, text: row.body.slice(at, at + q.length) };
+  }
+
   private *searchRows(q: string, limit: number, agent?: string, newest = false): Generator<MessageRow> {
     const fts = q.replace(/["']/g, " ").split(/\s+/).filter(Boolean).map((w) => `"${w}"`).join(" ");
     if (!fts) return;

@@ -8,10 +8,21 @@ export interface ReplayOptions {
     project_host?: string;
     topic?: string;
     thread?: string;
+    /** Additive outline projection. Default full replay is unchanged. */
+    view?: "full" | "thread-outline-v1";
 }
 /** T962/T963: a replay row carries no envelope text (its body would appear twice) and no hash of it; read by id returns the envelope. */
 export type ReplayRow = Omit<MessageRow, "envelope">;
-export type ReplayItem = ReplayRow | {
+export type ReplayOutlineItem = {
+    id: string;
+    content_omitted: true;
+    reason: "THREAD_OUTLINE_V1";
+    open: {
+        tool: "mbx_read";
+        ids: [string];
+    };
+};
+export type ReplayItem = ReplayRow | ReplayOutlineItem | {
     id: string;
     content_omitted: true;
     reason: "REPLAY_ITEM_TOO_LARGE";

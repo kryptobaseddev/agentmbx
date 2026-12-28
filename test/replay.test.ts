@@ -194,3 +194,23 @@ test("unsigned positions permit an authorized deliberate rewind/skip without gra
   assert.deepEqual(ids(rewind), [a.id, b.id, c.id]);
   assert.throws(() => f.node.replay("reader", f.token, { cursor: encode({ ...cursor, mailbox: "foreign" }) }), { code: "CURSOR_SCOPE_MISMATCH" });
 });
+
+
+test("T1136: outline is opt-in, preserves open deliveries and refuses bad views and exact matches", t => {
+  const f = fixture(t), closed = f.send("required-fact-closed"), open = f.send("required-fact-open");
+  f.node.ack(open.id, "reader");
+  const full = f.node.replay("reader", f.token);
+  assert.deepEqual(f.node.replay("reader", f.token, { view: "full" }), full);
+  const outline = f.node.replay("reader", f.token, { view: "thread-outline-v1" });
+  assert.deepEqual(outline.messages, [
+    full.messages[0],
+    { id: open.id, content_omitted: true, reason: "THREAD_OUTLINE_V1", open: { tool: "mbx_read", ids: [open.id] } },
+  ]);
+  assert.equal(f.node.read(closed.id, "reader").body, "required-fact-closed");
+  assert.throws(() => f.node.replay("reader", f.token, { view: "other" as never }), { code: "CURSOR_SCOPE_MISMATCH" });
+  assert.throws(() => f.node.replay("reader", f.token, { view: "thread-outline-v1", cursor: full.next_cursor }), { code: "CURSOR_SCOPE_MISMATCH" });
+  assert.deepEqual(f.node.searchExact("required-fact-closed", "reader"), { id: closed.id, text: "required-fact-closed" });
+  f.send("required-fact-closed");
+  assert.throws(() => f.node.searchExact("required-fact-closed", "reader"), { code: "EXACT_MATCH_AMBIGUOUS" });
+  assert.throws(() => f.node.searchExact("required-fact-missing", "reader"), { code: "EXACT_MATCH_NOT_FOUND" });
+});

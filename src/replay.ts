@@ -5,10 +5,13 @@ import type { Store, MessageRow } from "./store.ts";
 export interface ReplayOptions {
   cursor?: string; limit?: number; maxBytes?: number; scanLimit?: number;
   project?: string; project_host?: string; topic?: string; thread?: string;
+  /** Additive outline projection. Default full replay is unchanged. */
+  view?: "full" | "thread-outline-v1";
 }
 /** T962/T963: a replay row carries no envelope text (its body would appear twice) and no hash of it; read by id returns the envelope. */
 export type ReplayRow = Omit<MessageRow, "envelope">;
-export type ReplayItem = ReplayRow | { id: string; content_omitted: true; reason: "REPLAY_ITEM_TOO_LARGE" };
+export type ReplayOutlineItem = { id: string; content_omitted: true; reason: "THREAD_OUTLINE_V1"; open: { tool: "mbx_read"; ids: [string] } };
+export type ReplayItem = ReplayRow | ReplayOutlineItem | { id: string; content_omitted: true; reason: "REPLAY_ITEM_TOO_LARGE" };
 /** `history_pruned` (present only when nonzero): retention-pruned positions this page passed over (T031). */
 export interface ReplayPage { messages: ReplayItem[]; next_cursor: string; has_more: boolean; history_pruned?: number }
 interface Frame { v: 1; epoch: string; mailbox: string; filter: string; position: number; end: number }
@@ -65,7 +68,11 @@ export function replayQuery(store: Store, mailbox: string, options: ReplayOption
   project: (row: MessageRow) => MessageRow): ReplayPage {
   const limit = bounded(options.limit, 50, 1, 200), maxBytes = bounded(options.maxBytes, 65536, 2048, 262144);
   const scanLimit = bounded(options.scanLimit, 1000, 1, 2000);
-  const filterValues = [options.project, options.project_host, options.topic, options.thread];
+  const view = options.view ?? "full";
+  if (view !== "full" && view !== "thread-outline-v1") fail("CURSOR_SCOPE_MISMATCH", "Replay view is unknown");
+  const filterValues = view === "full"
+    ? [options.project, options.project_host, options.topic, options.thread]
+    : [view, options.project, options.project_host, options.topic, options.thread];
   if (filterValues.some(v => v !== undefined && (typeof v !== "string" || !v.length || v.length > 300)))
     fail("CURSOR_INVALID", "Replay filters are invalid");
   if (options.project !== undefined && options.project_host === undefined)
@@ -110,7 +117,11 @@ export function replayQuery(store: Store, mailbox: string, options: ReplayOption
         && (options.topic === undefined || e.meta?.tags?.includes(options.topic) === true);
       if (!matches) { frame.position = seq; continue; }
       const { envelope: _envelope, ...item } = project(message);
-      messages.push(item);
+      if (view === "thread-outline-v1" && !store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND state<>'acked' LIMIT 1").get(message.id)) {
+        messages.push({ id: message.id, content_omitted: true, reason: "THREAD_OUTLINE_V1", open: { tool: "mbx_read", ids: [message.id] } });
+      } else {
+        messages.push(item);
+      }
       if (budgetBytes() > maxBytes) {
         messages.pop();
         if (messages.length) break;
