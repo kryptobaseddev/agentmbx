@@ -15,7 +15,7 @@ the running AgentMBX; the installed skill refreshes itself on upgrade.
 
 | Tool | Use |
 |---|---|
-| `mbx_replay` | bounded history pages with a caller-persisted resume cursor; includes acknowledged mail |
+| `mbx_replay` | bounded history pages with a caller-persisted resume cursor; includes acknowledged mail; `view:"thread-outline-v1"` is the opt-in minimal outline |
 | `mbx_catchup` | what this identity missed since its last captured page; `commit: <next_cursor>` after saving a page |
 | `mbx_inbox` | unread mail (start here once `mbx_whoami` shows an identity) |
 | `mbx_read {"ids": [...]}` | full text; read-only, ids can be unique prefixes |
@@ -85,6 +85,10 @@ starts the next snapshot for later arrivals. Keep the same mailbox and filter op
 changing scope or restoring a database invalidates a cursor. Visibility uses first-ever
 mailbox grants, so renaming away and back does not invent a new arrival for previously
 seen mail. Replay never acknowledges mail or changes read state.
+
+For a smaller history view, use `view:"thread-outline-v1"` (CLI `--view thread-outline-v1`). Full replay is the default and is unchanged. Unacknowledged deliveries stay in the existing full compact-row form; acknowledged rows become `{id, content_omitted:true, reason:"THREAD_OUTLINE_V1", open:{tool:"mbx_read",ids:[<id>]}}`. Every omitted body remains available through `mbx_read` and full replay. Outline pages never advance the full-replay checkpoint, and an outline cursor cannot be mixed with a full cursor.
+
+For exact fact retrieval, use `mbx_search {"query":"exact text","exact":true}` (CLI `agentmbx search "exact text" --exact`). It returns one stable message ID and exact source substring, and refuses missing, ambiguous or truncated matches. Query and retrieval tokens still count; a caller that cannot name an exact query should use full replay.
 
 If a cursor is lost, omit it to explicitly rewind and deduplicate by message ID. For a
 provider switch, finish and release the old session's lease, then claim the same persona
