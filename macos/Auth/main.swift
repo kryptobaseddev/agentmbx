@@ -5,7 +5,6 @@
 //   agentmbx-auth pubkey            print the owner public key (base64, raw 32 bytes); exit 3 if there is none. No prompt.
 //   agentmbx-auth init              prompt, create the key in the login Keychain, print the public key; exit 4 if one exists
 //   agentmbx-auth sign <file>       read canonical JSON from <file>, prompt with a summary of it, print the base64 signature
-//   agentmbx-auth sign-quiet <file> like sign, but only when it needs no prompt (owner autonomy or session); exit 9 otherwise
 //   agentmbx-auth summary <file>    print the prompt text `sign` would show (no prompt, no Keychain access)
 //   agentmbx-auth delete            prompt, then delete the key (owner reset)
 //   agentmbx-auth check             exit 0 if a Touch ID / password prompt can be shown in this session, 9 if not (SSH)
@@ -607,9 +606,7 @@ case "summary":
   let (_, obj) = loadPayload(fileArg())
   do { print(try summarize(obj)) } catch let r as Refusal { die("refused: \(r.reason)", .refused) }
 
-case "sign", "sign-quiet":
-  // Nobody may be at this Mac: the caller has the owner's answer from elsewhere, so a prompt must never open.
-  let quiet = cmd == "sign-quiet"
+case "sign":
   let (data, obj) = loadPayload(fileArg())
   let text: String
   do { text = try summarize(obj) } catch let r as Refusal { die("refused: \(r.reason)", .refused) } catch { die("refused: \(error)", .refused) }
@@ -623,15 +620,13 @@ case "sign", "sign-quiet":
   } else if routine, let exp = liveSession(pub) {
     // stderr line the CLI audits; stdout stays the bare signature
     FileHandle.standardError.write("agentmbx-auth: signed under the owner session (until \(isoSeconds(exp)))\n".data(using: .utf8)!)
-  } else if quiet {
-    die("owner autonomy is off, so signing would open a prompt at this Mac; nothing was signed", .noGUI)
   } else {
     approve(routine ? "\(text)\n\nThis also unlocks routine AgentMBX owner requests for 8 hours." : text)
   }
   let key = privateKey()
   guard key.publicKey.rawRepresentation == pub else { die("Keychain item \(service) is inconsistent (public key mismatch)", .keychain) }
   guard let sig = try? key.signature(for: data) else { die("signing failed", .error) }
-  if routine, !quiet, !autonomyOn(pub), liveSession(pub) == nil, let exp = startSession(key) {
+  if routine, !autonomyOn(pub), liveSession(pub) == nil, let exp = startSession(key) {
     FileHandle.standardError.write("agentmbx-auth: owner session started (until \(isoSeconds(exp)))\n".data(using: .utf8)!)
   }
   print(sig.base64EncodedString())
@@ -722,5 +717,5 @@ case "selftest":
   print("{\"pub\":\"\(key.publicKey.rawRepresentation.base64EncodedString())\",\"sig\":\"\(sig.base64EncodedString())\"}")
 
 default:
-  die("usage: agentmbx-auth pubkey | init | sign <file> | sign-quiet <file> | summary <file> | check | delete | session-start | session-end | session-status | autonomy-start | autonomy-end | autonomy-status | trusted | trust", .usage)
+  die("usage: agentmbx-auth pubkey | init | sign <file> | summary <file> | check | delete | session-start | session-end | session-status | autonomy-start | autonomy-end | autonomy-status | trusted | trust", .usage)
 }

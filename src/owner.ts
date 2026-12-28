@@ -133,8 +133,10 @@ async function keychainSign(home: string, pub: string, canonicalJson: string, su
     const file = join(dir, "payload.json");
     writeFileSync(file, canonicalJson, { mode: 0o600 });
     if (!quiet) process.stderr.write(`${summary}\nIf a Touch ID / password prompt appears, approve it to sign this (the prompt describes the same request).\n`);
-    const r = await runAuthHelper(helper, [quiet ? "sign-quiet" : "sign", file]);
-    if (quiet && r.code === 2) throw new Error("owner signature not made: this agentmbx-auth cannot sign without a prompt. Run: agentmbx setup");
+    // T1147: nobody may be at this Mac. With autonomy on, the helper signs without a prompt, so check that last. A helper
+    // command of its own would change its build, and macOS would then ask for "Always Allow" again.
+    if (quiet && !(await ownerAutonomy("status")).on) throw new Error("owner signature not made: owner autonomy is off, so signing would open a prompt at this Mac");
+    const r = await runAuthHelper(helper, ["sign", file]);
     if (r.code !== 0) throw helperError("owner signature not made", r);
     // T760: the helper reports a signature made under, or a session started by, the owner session; pass it on.
     for (const line of r.stderr.split("\n")) if (/^agentmbx-auth: (signed under|owner session started)/.test(line)) process.stderr.write(`${line}\n`);

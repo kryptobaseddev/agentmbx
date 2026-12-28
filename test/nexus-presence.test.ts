@@ -12,9 +12,10 @@ import { join } from "node:path";
 import { z } from "zod";
 import { keyPairFromPrivate } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
+import { version } from "../src/version.ts";
 import {
   DEBOUNCE_MS, HEARTBEAT_MS, RECENT_RELEASE_MS, NEXUS_LINK_FILE, PROJECT_IDS_FIELD, hostRequestMessage, nexusPresenceCheck, postPresence, presenceAgents,
-  presenceTick, newPresenceTimer, readNexusLink, readPresenceState, removeNexusLink, signHostRequest, writeNexusLink,
+  presenceTick, newPresenceTimer, enrolProof, readNexusLink, readPresenceState, removeNexusLink, signHostRequest, writeNexusLink,
 } from "../src/nexus-presence.ts";
 
 // ---- the cleo-nexus contract, copied ----
@@ -28,6 +29,7 @@ const agentShape = {
 };
 const bodyOf = (agent: z.ZodType<{ name: string }>) => z.object({
   agents: z.array(agent).max(50).refine((a) => new Set(a.map((x) => x.name)).size === a.length, "duplicate agent names"),
+  agentmbx: z.object({ version: z.string().nullable(), daemon: z.enum(["running", "stopped"]) }).strict().optional(), // T172
 }).strict();
 /** What is deployed today: unknown keys are 400. */
 const HostPresenceBody = bodyOf(z.object(agentShape).strict());
@@ -36,8 +38,8 @@ const WithProjectIds = bodyOf(z.object({ ...agentShape, [PROJECT_IDS_FIELD]: z.a
 
 const ENROLMENT = "0190f5c2-7b1e-7a00-8000-000000000001";
 
-interface Seen { body: { agents: Record<string, unknown>[] }; headers: Record<string, string | string[] | undefined> }
-async function fakeNexus(t: { after: (fn: () => unknown) => void }, o: { hostPub: () => string; acceptsProjectIds: boolean; status?: () => number | undefined }) {
+interface Seen { body: { agents: Record<string, unknown>[]; agentmbx?: unknown }; headers: Record<string, string | string[] | undefined> }
+async function fakeNexus(t: { after: (fn: () => unknown) => void }, o: { hostPub: () => string; acceptsProjectIds: boolean; refusesHostStatus?: boolean; status?: () => number | undefined }) {
   const seen: Seen[] = [], nonces = new Set<string>();
   const server: Server = createServer((req, res) => {
     let raw = "";
@@ -58,6 +60,7 @@ async function fakeNexus(t: { after: (fn: () => unknown) => void }, o: { hostPub
       nonces.add(nonce);
       const body = JSON.parse(raw) as Seen["body"];
       seen.push({ body, headers: req.headers });
+      if (o.refusesHostStatus && body.agentmbx) return reply(400, { error: { code: "E_VALIDATION", details: { issues: [{ path: "", message: 'Unrecognized key: "agentmbx"' }] } } });
       const parsed = (o.acceptsProjectIds ? WithProjectIds : HostPresenceBody).safeParse(body);
       if (!parsed.success) return reply(400, { error: { code: "E_VALIDATION", details: { issues: parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) } } });
       reply(200, { success: true, data: { host_name: "alpha", mailboxes: body.agents.map((a) => `${a.name}@alpha`), accepted: body.agents.length } });
@@ -285,6 +288,32 @@ test("a schema that refuses project_ids: one retry without it, remembered, and r
   const again = await postPresence(node, link, presenceAgents(node));
   assert.equal(again.ok, true);
   assert.equal(nexus.seen.length, 3, "the next post leaves the field out at once");
+});
+
+test("T1147: posts carry the AgentMBX version; a server that refuses the field gets one retry without it, remembered", async (t) => {
+  for (const refusesHostStatus of [false, true]) {
+    const node = home(t), nexus = await fakeNexus(t, { hostPub: hostPubOf(node), acceptsProjectIds: !refusesHostStatus, refusesHostStatus });
+    addMailbox(node, "claude-dev", { cli: "claude", project: "019a1b2c3d4e" });
+    writeNexusLink(node.home, ENROLMENT, nexus.url);
+    assert.equal(await presenceTick(node, newPresenceTimer()), "posted");
+    assert.deepEqual(nexus.seen[0]!.body.agentmbx, { version: version(), daemon: "running" });
+    assert.equal(nexus.seen.length, refusesHostStatus ? 3 : 1, "each refused field costs one retry");
+    if (!refusesHostStatus) continue;
+    assert.equal((await postPresence(node, readNexusLink(node.home)!, presenceAgents(node))).ok, true);
+    assert.equal(nexus.seen.length, 4);
+    assert.equal("agentmbx" in nexus.seen[3]!.body, false);
+  }
+});
+
+test("T1147: the enrolment proof signs only the fixed text, with this host's keys", (t) => {
+  const node = home(t), ok = { api: "https://api.cleocode.dev/", org: "personal", user: "user_1", nonce: "n".repeat(43) };
+  const proof = enrolProof(node, ok), key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: proof.ed25519_pub }, format: "jwk" });
+  assert.equal(proof.ed25519_pub, hostPubOf(node)());
+  assert.equal(proof.x25519_pub, Buffer.from(node.encKey.publicKey, "base64").toString("base64url"));
+  const text = `nexus-host-enrol/v1\nhttps://api.cleocode.dev\npersonal\nuser_1\n${proof.ed25519_pub}\n${proof.x25519_pub}\n${ok.nonce}`;
+  assert.ok(verify(null, Buffer.from(text), key, Buffer.from(proof.signature, "base64url")));
+  for (const bad of [{ api: "http://api.cleocode.dev" }, { api: "https://api.cleocode.dev/x" }, { org: "a\nb" }, { org: "" }, { user: "u 1" }, { nonce: "short" }, { nonce: "n".repeat(20) + "\n" }])
+    assert.throws(() => enrolProof(node, { ...ok, ...bad }), JSON.stringify(bad));
 });
 
 test("failures back off, never throw, and doctor warns after three", async (t) => {
