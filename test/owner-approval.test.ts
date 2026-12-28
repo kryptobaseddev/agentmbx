@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
-import { answerChallenge, applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalContext, type Approver, type SignedAnswer } from "../src/owner-approval.ts";
+import { answerChallenge, applyApproval, approvalSummary, assertionProblem, createApproval, requestHash, toB64u, type ApprovalContext, type Approver, type SignedAnswer } from "../src/owner-approval.ts";
 
 const SITE = { origin: "https://app.example.test", rpId: "app.example.test" }, T0 = Date.parse("2026-12-28T00:00:00.000Z");
 const b64u = (b: Buffer) => b.toString("base64url");
@@ -125,4 +125,13 @@ test("T16034: the shared example of spec owner-approval-v1 gives the same bytes 
   assert.equal(requestHash(x.request), x.request_hash);
   assert.equal(answerChallenge(x.answer), x.challenge);
   assert.equal(approvalSummary(x.request.action), x.request.summary);
+  // An independent signature over that answer: Chromium's virtual passkey, made by cleo-nexus with a test-only key.
+  const site = { origin: "https://review.example.test", rpId: "review.example.test" };
+  const signed = { answer: x.answer, raw_id: "AP3onZC_ie_4lVAhywhrCakecGKoiN8Oc02d697Lb-0", authenticator_data: "rkO86RfnOGcWOlZKBNjGDJNtsqwFXExOd9vpxh8OOJsFAAAAAg",
+    client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVlNYUzdPejc1VDlpWExONkJaRy04NGU4MDR3WGk0OFYzLUQzSW1paWZLNCIsIm9yaWdpbiI6Imh0dHBzOi8vcmV2aWV3LmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+    signature: "MEYCIQC1JL1fL7hU66RiVBEpMNGKBmcRqM54WJkhr0-NKztmmwIhANWB6eAPKSMZJ-Hf17yCGQJjUW2zkZCzCnMkiZTXW9m_" };
+  const approver = { id: "phone-1", credential_id: signed.raw_id, revoked: false,
+    public_key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECr9yzAa_9DDPTWe_IuRLVTKubSMfqGGF0peGtPzyflDK8RHuGALRB55VzbmuqS7kLI-MzGQiDUDbpQerhHVXMg" };
+  assert.equal(assertionProblem(signed, approver, site), null);
+  assert.equal(assertionProblem({ ...signed, answer: { ...x.answer, decision: "deny" } }, approver, site), "signed something else");
 });
