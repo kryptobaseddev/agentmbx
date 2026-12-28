@@ -52,7 +52,7 @@ async function setup(t: { after: (f: () => unknown) => void }) {
   const ran: string[] = [];
   const ask = (d: NexusDeps = deps) => approveOnPhone(node, { action: { name: "device.add", params: { device: "studio-linux", device_key: toB64u(generateKeyPair().publicKey) } },
     agent: "trial-lead", ttlMs: 30_000 }, (a) => { ran.push(a.name); return "added"; }, d);
-  return { node, p, n, yes, uploads, unsigned, ran, ask, api };
+  return { node, p, n, yes, uploads, unsigned, ran, ask, api, deps };
 }
 
 test("T16034: the phone says yes after a while; the device is added once and every call was signed by this host", async (t) => {
@@ -78,7 +78,11 @@ test("T16034: whatever Nexus says, without a valid answer from a current phone n
   const cases: [string, (f: Awaited<ReturnType<typeof setup>>) => void, string][] = [
     ["the owner says no", (f) => { f.n.respond = (u) => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) }); }, "denied by the owner"],
     ["approved without proof", (f) => { f.n.respond = () => ({ status: "approved", proof: null }); }, "Nexus sent no proof of the approval"],
-    ["a no reported as a yes", (f) => { f.n.respond = (u) => ({ status: "approved", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) }); }, "denied by the owner"],
+    ["a no reported as a yes", (f) => { f.n.respond = (u) => ({ status: "approved", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) }); }, "the answer does not match the request"],
+    ["a yes reported as a no", (f) => { f.n.respond = (u) => ({ ...f.yes(u), status: "denied" }); }, "the answer does not match the request"],
+    ["an answer to another request", (f) => { f.n.respond = (u) => ({ status: "approved", proof: f.p.answer({ id: u.request.id, hash: "0".repeat(64) }) }); }, "the answer does not match the request"],
+    ["a status for other content", (f) => { f.n.respond = (u) => ({ ...f.yes(u), request_hash: "0".repeat(64) }); }, "expired"],
+    ["an endless body", (f) => { f.n.respond = (u) => ({ ...f.yes(u), pad: "x".repeat(300_000) }); }, "expired"],
     ["a stranger's passkey", (f) => { f.n.respond = (u) => ({ status: "approved", proof: phone().answer({ id: u.request.id, hash: requestHash(u.request) }) }); }, "wrong passkey"],
     ["a revoked phone", (f) => { f.n.revoked = true; }, "not a current approver"],
     ["approvers unreachable", (f) => { f.n.policyDown = true; }, "the owner's policy could not be synced"],
@@ -94,6 +98,39 @@ test("T16034: whatever Nexus says, without a valid answer from a current phone n
     assert.deepEqual(await f.ask(), { ok: false, reason });
     assert.deepEqual(f.ran, []);
   });
+});
+
+test("T16034: nothing waits past the expiry: not the pause, the upload, the poll or the approver list", async (t) => {
+  const f = await setup(t), start = Date.now();
+  let clock = start;
+  const sleeps: number[] = [];
+  // The first poll ends 29.5 of the 30 seconds in, so only half a second is left to pause.
+  const slow = { ...f.deps, now: () => clock, sleep: async (ms: number) => { sleeps.push(ms); clock += ms; },
+    fetch: (async (url: string, init: RequestInit) => { const r = await fetch(url, init); if (init.method === "GET") clock = start + 29_500; return r; }) as typeof fetch };
+  f.n.respond = () => ({ status: "pending", proof: null });
+  assert.deepEqual(await f.ask(slow), { ok: false, reason: "expired" });
+  assert.deepEqual([sleeps, clock], [[500], start + 30_000]);
+  // An upload that ends at the expiry is not followed by a poll.
+  clock = start;
+  const methods: string[] = [];
+  assert.deepEqual(await f.ask({ ...slow, fetch: (async (url: string, init: RequestInit) => { methods.push(init.method!); const r = await fetch(url, init); clock = start + 30_000; return r; }) as typeof fetch }), { ok: false, reason: "expired" });
+  assert.deepEqual(methods, ["POST"]);
+  // A server that never finishes its answer is dropped at the expiry, for each of the three calls.
+  for (const stuck of ["POST", "/owner-approvals/", "/owner-authenticators"]) {
+    f.n.respond = f.yes;
+    clock = start;
+    let cut = false;
+    const hang = (async (url: string, init: RequestInit) => {
+      if (init.method !== stuck && !url.includes(stuck)) { const r = await fetch(url, init); clock = start + 29_950; return r; }
+      clock = Math.max(clock, start + 29_950);
+      return new Response(new ReadableStream({ start(c) { init.signal!.addEventListener("abort", () => { cut = true; clock = start + 30_000; c.error(init.signal!.reason); }); } }));
+    }) as typeof fetch;
+    if (stuck === "POST") clock = start + 1; // its own request starts now; the timeout is at most 10 seconds
+    const began = Date.now(), r = await f.ask({ ...slow, fetch: hang });
+    assert.equal(r.ok, false); assert.ok(cut, stuck);
+    assert.ok(Date.now() - began < 12_000, stuck);
+  }
+  assert.deepEqual(f.ran, []);
 });
 
 test("T16034: another account than the first one is refused, and an unlinked host makes no call", async (t) => {

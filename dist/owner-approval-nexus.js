@@ -2,7 +2,7 @@
 // phone's answer itself (owner-approval.ts). It uses the link this host already has; there is no other setup.
 // Nexus can delay or lose an approval, never make one: anything unexpected from it ends in "nothing changed".
 import { z } from "./vendor/zod.js";
-import { applyApproval, createApproval } from "./owner-approval.js";
+import { applyApproval, createApproval, requestHash } from "./owner-approval.js";
 import { readNexusLink, signHostRequest } from "./nexus-presence.js";
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
@@ -15,19 +15,34 @@ const TEXT = z.string().min(1).max(4096);
 const Policy = z.object({ account_id: TEXT, origin: TEXT.optional(), rp_id: TEXT.optional(),
     approvers: z.array(z.object({ id: TEXT, raw_id: TEXT, public_key_spki: TEXT })).max(100) });
 const Status = z.object({ account_id: TEXT, id: TEXT, request_hash: TEXT, status: z.enum(["pending", "approved", "denied", "expired", "cancelled"]), proof: z.unknown() });
-/** One host-signed call. Throws on anything but a 2xx answer with data. */
-async function call(node, link, method, target, body, deps) {
+const Proof = z.object({ answer: z.object({ request: TEXT, request_hash: TEXT, decision: TEXT }) });
+/** The response body, given up as soon as it is larger than MAX_BODY. */
+async function bodyOf(res) {
+    const parts = [];
+    let size = 0;
+    if (res.body)
+        for await (const part of res.body) {
+            if ((size += part.length) > MAX_BODY)
+                throw new Error("Nexus sent too much");
+            parts.push(part);
+        }
+    return Buffer.concat(parts).toString("utf8");
+}
+/** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
+async function call(node, link, method, target, body, until, deps) {
+    const left = until - (deps.now ?? Date.now)();
+    if (!(left > 0))
+        throw new Error("expired");
     const res = await (deps.fetch ?? fetch)(link.api_url + target, {
-        method, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(10_000),
+        method, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(Math.ceil(Math.min(10_000, left))),
         headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method, target, nowMs: Date.now() }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    const text = await res.text();
-    if (res.status < 200 || res.status >= 300)
+    if (res.status < 200 || res.status >= 300) {
+        await res.body?.cancel().catch(() => { });
         throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status });
-    if (text.length > MAX_BODY)
-        throw new Error("Nexus sent too much");
-    return JSON.parse(text).data;
+    }
+    return JSON.parse(await bodyOf(res)).data;
 }
 /** The account this enrolment belongs to, kept from its first answer. Another account later is refused until the host is enrolled again. */
 function sameAccount(node, link, account) {
@@ -38,8 +53,8 @@ function sameAccount(node, link, account) {
         throw new Error("Nexus answered for another account");
 }
 /** The owner's current approvers, read now. Throws when that fails; there is no cached copy. */
-export async function nexusApprovers(node, link, site, deps = {}) {
-    const p = Policy.parse(await call(node, link, "GET", APPROVERS, undefined, deps));
+export async function nexusApprovers(node, link, site, until, deps = {}) {
+    const p = Policy.parse(await call(node, link, "GET", APPROVERS, undefined, until, deps));
     sameAccount(node, link, p.account_id);
     if ((p.origin ?? site.origin) !== site.origin || (p.rp_id ?? site.rpId) !== site.rpId)
         throw new Error("Nexus named another site");
@@ -54,19 +69,19 @@ export async function approveOnPhone(node, o, act, deps = {}) {
         return { ok: false, reason: "this computer has no owner" };
     const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms) => new Promise((r) => { setTimeout(r, ms); }));
     const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
-    const { id, exp } = signed.request, until = Date.parse(exp);
+    const { id, exp } = signed.request, until = Date.parse(exp), hash = requestHash(signed.request);
     let posted = false;
-    for (; now() < until; await sleep(POLL_MS)) {
+    for (; now() < until; await sleep(Math.max(0, Math.min(POLL_MS, until - now())))) {
         let s;
         try {
             // The same signed bytes each time: Nexus keeps one record and sends one push per request ID.
             if (!posted) {
-                await call(node, link, "POST", APPROVALS, signed, deps);
+                await call(node, link, "POST", APPROVALS, signed, until, deps);
                 posted = true;
             }
-            s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${id}`, undefined, deps));
+            s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${id}`, undefined, until, deps));
             sameAccount(node, link, s.account_id);
-            if (s.id !== id)
+            if (s.id !== id || s.request_hash !== hash)
                 throw new Error("Nexus answered for another request");
         }
         catch (e) {
@@ -79,7 +94,11 @@ export async function approveOnPhone(node, o, act, deps = {}) {
             continue;
         if (s.status === "cancelled" || s.status === "expired" || !s.proof)
             return { ok: false, reason: s.status === "approved" ? "Nexus sent no proof of the approval" : s.status };
-        return applyApproval(node.store, s.proof, { ownerKey, executorKey: node.key.publicKey, site, state: o.state, now, approvers: () => nexusApprovers(node, link, site, deps) }, act);
+        // What Nexus says and what the phone signed must be about this request and agree. applyApproval checks the signature.
+        const a = Proof.safeParse(s.proof).data?.answer;
+        if (!a || a.request !== id || a.request_hash !== hash || a.decision !== (s.status === "approved" ? "approve" : "deny"))
+            return { ok: false, reason: "the answer does not match the request" };
+        return applyApproval(node.store, s.proof, { ownerKey, executorKey: node.key.publicKey, site, state: o.state, now, approvers: () => nexusApprovers(node, link, site, until, deps) }, act);
     }
     return { ok: false, reason: "expired" };
 }
