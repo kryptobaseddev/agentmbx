@@ -29,14 +29,14 @@ import type { ProjectBacklog } from "./project-backlog.ts";
 import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stages.ts";
 import { sessionJoin } from "./session-join.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
-import { version } from "./version.ts";
+import { RPC_PROTOCOL, RPC_REVISION, version } from "./version.ts";
 
 export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join"] as const;
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
  *  Revision 3 (T1067) adds task.threads; revision 4 (T1065) adds session.join; revision 5 (T1084) scopes send by project. */
-export const RPC_PROTOCOL = 1, RPC_REVISION = 5;
+export { RPC_PROTOCOL, RPC_REVISION };
 export const RPC_METHOD_VERSIONS: Record<RpcVerb, number> = {
   version: 1, send: 2, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
 };

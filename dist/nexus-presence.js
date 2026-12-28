@@ -14,10 +14,12 @@ import { join } from "node:path";
 import { signData } from "./crypto.js";
 import { notSlot } from "./project-slot.js";
 import { privatePath } from "./private-files.js";
-import { version } from "./version.js";
+import { TASK_SCOPE, version } from "./version.js";
 import { tolerateBusy } from "./daemon-guard.js";
 export const NEXUS_LINK_FILE = "nexus.json";
 export const PRESENCE_PATH = "/v1/host/presence";
+// Keep the capability in the signed target even when an older server rejects optional body fields.
+const PRESENCE_TARGET = `${PRESENCE_PATH}?task_scope=${TASK_SCOPE}`;
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
 export const PROJECT_IDS_FIELD = "project_ids";
 /** cleo-nexus T172: this host's AgentMBX version, shown on the Devices page. */
@@ -207,9 +209,9 @@ export async function postPresence(node, link, agents, deps = {}) {
     const send = async (batch) => {
         const body = { agents: batch.map(({ project_ids, ...a }) => (withIds ? { ...a, [PROJECT_IDS_FIELD]: project_ids } : a)),
             ...(withStatus ? { [HOST_STATUS_FIELD]: { version: version(), daemon: "running" } } : {}) }; // only the daemon posts
-        const headers = { "content-type": "application/json", ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method: "POST", target: PRESENCE_PATH, nowMs: Date.now() }) /* the real clock: Nexus checks it */ };
+        const headers = { "content-type": "application/json", ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method: "POST", target: PRESENCE_TARGET, nowMs: Date.now() }) /* the real clock: Nexus checks it */ };
         posts++;
-        const res = await f(link.api_url + PRESENCE_PATH, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual", signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
+        const res = await f(link.api_url + PRESENCE_TARGET, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual", signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
         return { status: res.status, text: (await res.text().catch(() => "")).slice(0, 4096) };
     };
     try {
