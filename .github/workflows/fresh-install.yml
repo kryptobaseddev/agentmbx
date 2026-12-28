@@ -27,19 +27,24 @@ jobs:
           t cleo --version
           mkdir -p "$HOME/demo" && cd "$HOME/demo"
           git init -q -b main . && git config user.email demo@example.com && git config user.name Demo
-          echo '# demo' > README.md && git add . && git commit -qm 'first'
+          echo '# demo' > README.md; printf '{"name":"demo","version":"1.0.0","type":"module","scripts":{"test":"node --test"}}' > package.json; git add . && git commit -qm 'first'
           t cleo init
           t cleo briefing
           t cleo session start
-          t cleo add "Write a greeting" --type task --acceptance "hello.txt says hello"
+          t cleo add "Write a greeting" --type task --acceptance "greet returns hello"
           saga=$(cleo saga create --title "Demo project" --description "A first project" --acceptance "AC one|AC two|AC three|AC four|AC five" --field /data/created/0); echo "ID saga $saga"
           epic=$(cleo add "First epic" --type epic --parent "$saga" --description "First piece of work" --acceptance "AC one|AC two|AC three|AC four|AC five" --field /data/created/0); echo "ID epic $epic"
-          id=$(cleo add "Write a greeting" --type task --parent "$epic" --acceptance "hello.txt says hello" --field /data/created/0); echo "ID task $id"
+          id=$(cleo add "Write a greeting" --type task --parent "$epic" --acceptance "greet returns hello" --field /data/created/0); echo "ID task $id"
           t cleo focus "$id"
-          echo hello > hello.txt && git add . && git commit -qm "$id: greeting"
-          t cleo done "$id" --plan
+          t git switch -c "task/$id"
+          printf 'export const greet = () => "hello";\n' > hello.js
+          printf 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { greet } from "./hello.js";\ntest("says hello", () => assert.equal(greet(), "hello"));\n' > hello.test.js
+          git add . && git commit -qm "$id: greeting"
           sha=$(git rev-parse HEAD)
-          t cleo verify "$id" --gate implemented --evidence "commit:$sha;files:hello.txt;satisfies:$id#AC1"
+          t cleo done "$id" --plan --satisfies AC1
+          t cleo verify "$id" --gate implemented --evidence "commit:$sha;files:hello.js,hello.test.js;satisfies:$id#AC1"
+          t cleo verify "$id" --gate testsPassed --evidence "tool:test;satisfies:$id#AC1"
+          t cleo verify "$id" --gate qaPassed --evidence "tool:lint;tool:typecheck;satisfies:$id#AC1"
           t cleo complete "$id"
           t cleo show "$id"
           t cleo doctor
