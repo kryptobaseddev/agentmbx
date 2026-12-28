@@ -20,7 +20,7 @@ jobs:
         env:
           VERSION: '2026.12.19'
         run: |
-          set -u
+          set +e +o pipefail
           t() { local s=$(date +%s); echo "::group::$*"; "$@"; local c=$?; echo "::endgroup::"; echo "RESULT exit=$c seconds=$(( $(date +%s) - s )) :: $*"; return 0; }
           node --version; npm --version
           t npm install -g "@cleocode/cleo@$VERSION"
@@ -32,7 +32,9 @@ jobs:
           t cleo briefing
           t cleo session start
           t cleo add "Write a greeting" --type task --acceptance "hello.txt says hello"
-          id=$(cleo find "greeting" --output id | tail -1); echo "ID $id"
+          saga=$(cleo saga create --title "Demo project" --description "A first project" --acceptance "AC one|AC two|AC three|AC four|AC five" --field /data/created/0); echo "ID saga $saga"
+          epic=$(cleo add "First epic" --type epic --parent "$saga" --description "First piece of work" --acceptance "AC one|AC two|AC three|AC four|AC five" --field /data/created/0); echo "ID epic $epic"
+          id=$(cleo add "Write a greeting" --type task --parent "$epic" --acceptance "hello.txt says hello" --field /data/created/0); echo "ID task $id"
           t cleo focus "$id"
           echo hello > hello.txt && git add . && git commit -qm "$id: greeting"
           t cleo done "$id" --plan
