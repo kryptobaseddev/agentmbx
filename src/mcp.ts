@@ -1686,7 +1686,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         const backlog = name === "mbx_project" && (a[0] as { view?: string } | undefined)?.view === "backlog";
         // The backlog worker takes its own withHeldRead. Never hold a transaction across the worker hop.
         if (backlog) return requests.run(state, () => cb(...a));
-        const readOnly = ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
+        const exactBodySearch = name === "mbx_search" && (a[0] as { exact?: boolean } | undefined)?.exact === true;
+        const readOnly = !exactBodySearch && ["mbx_inbox", "mbx_replay", "mbx_search", "mbx_agents", "mbx_sent", "mbx_receipts", "mbx_delivery"].includes(name);
         // Replay prepares its own process evidence before taking the held-read snapshot.
         // Wrapping it again would inspect a fresh lease instance inside an open transaction.
         // Catch-up pages through replay and takes its own held lease per path (read for fetch,
@@ -2389,6 +2390,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (exact) {
       if (!query || tasks || project || limit !== undefined || metadata !== undefined) throw new Error("exact search requires query alone");
       const match = node.searchExact(query, agent);
+      noteRead([node.read(match.id, agent)]);
       return text(JSON.stringify({ matches: [match] }), { matches: [match] });
     }
     if (tasks && project && query === undefined && limit === undefined && metadata === undefined) {

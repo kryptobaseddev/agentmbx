@@ -981,8 +981,8 @@ async function run(argv: string[]) {
     if (!["full", "metadata", "quarantine"].includes(mode) || (str("mode") && !["read", "thread"].includes(cmd))) die("--mode full|metadata|quarantine is for read/thread only");
     if ((cmd === "read" || cmd === "thread") && !pos[0]) die(`${cmd} <id>`);
     if (cmd === "ack" && !pos.length && !o.all && !str("thread")) die("ack <id>… | --all | --thread <id>");
-    return withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"),
-      readOnly: ["inbox", "search"].includes(cmd) }, (me, descriptor) => {
+    const result = withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"),
+      readOnly: cmd === "inbox" || (cmd === "search" && (!o.exact || str("tasks") !== undefined)) }, (me, descriptor) => {
       switch (cmd) {
         case "inbox": {
           if (o.backlog) {
@@ -1051,13 +1051,19 @@ async function run(argv: string[]) {
         case "search": {
           const tasks = str("tasks");
           if (tasks !== undefined) return console.log(JSON.stringify(node.searchTasks(tasks.split(","), me, o.project?.[0] as string)));
-          if (o.exact) return console.log(JSON.stringify(node.searchExact(pos.join(" "), me)));
+          if (o.exact) {
+            const match = node.searchExact(pos.join(" "), me);
+            node.observeRead(node.read(match.id, me), descriptor.cli, descriptor.session_id, "full");
+            return match;
+          }
           const rows = node.search(pos.join(" "), 20, me);
           if (o.json) return console.log(JSON.stringify(rows.map(searchHit)));
           return rows.forEach(m => console.log(summaryLine(m)));
         }
       }
     });
+    if (cmd === "search" && o.exact && str("tasks") === undefined) console.log(JSON.stringify(result));
+    return result;
   }
 
   switch (cmd) {

@@ -1,12 +1,14 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { buildEnvelope, signEnvelope } from "../src/envelope.ts";
+import { readSessionTaint, taintKey } from "../src/session-taint.ts";
 
 function fixture(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), "mbx-search-"));
@@ -170,3 +172,58 @@ test("leased search returns metadata only across CLI, MCP and library, without c
     assert.deepEqual(snapshot(), before);
   } finally { await client.close(); }
 });
+
+for (const transport of ["cli", "mcp"] as const) {
+  test(`T1136: ${transport} exact search records body disclosure without marking mail read`, async t => {
+    const n = fixture(t);
+    n.registerAgent("reader", {});
+    const draft = buildEnvelope({ from: "sender@alpha", to: ["reader"], subject: "outside", body: "private body" });
+    const message = signEnvelope({ ...draft, meta: { ...draft.meta, origin: "external", external_since: "yesterday" } }, "alpha", n.key.publicKey, n.key.privateKey);
+    n.store.insertMessage(message, "local", "local", null);
+    n.store.addDelivery(message.id, "reader");
+    const env = { ...process.env, MBX_HOME: n.home, MBX_AGENT: "reader", MBX_CLI: "claude", MBX_NO_DESKTOP: "1", AGENTMBX_DEV: "1" } as Record<string,string>;
+    const bin = join(import.meta.dirname, "../bin/agentmbx.js");
+    const client = new Client({ name: "claude", version: "test" });
+    let session: string;
+    try {
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], env }));
+      await client.callTool({ name: "mbx_whoami", arguments: {} });
+      session = n.store.db.prepare("SELECT session_id FROM sessions WHERE agent='reader' AND session_key IS NOT NULL").get()!.session_id as string;
+      const before = n.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all();
+      if (transport === "cli") {
+        const exposureBefore = n.store.get(taintKey("claude", session));
+        const preload = join(n.home, "fail-exact-commit.mjs");
+        writeFileSync(preload, `import { DatabaseSync } from "node:sqlite";
+          let exact = false;
+          const prepare = DatabaseSync.prototype.prepare;
+          DatabaseSync.prototype.prepare = function (sql, ...args) {
+            if (sql.includes("FROM messages_fts")) exact = true;
+            return prepare.call(this, sql, ...args);
+          };
+          const exec = DatabaseSync.prototype.exec;
+          DatabaseSync.prototype.exec = function (sql, ...args) {
+            if (sql === "COMMIT" && exact) throw new Error("injected exact-search commit failure");
+            return exec.call(this, sql, ...args);
+          };`);
+        const failed = spawnSync(process.execPath, [bin, "search", "--as", "reader", "--cli", "claude", "--session", session, "private body", "--exact"],
+          { env: { ...env, NODE_OPTIONS: `--import ${preload}` }, encoding: "utf8" });
+        assert.notEqual(failed.status, 0);
+        assert.equal(failed.stdout, "");
+        assert.match(failed.stderr, /injected exact-search commit failure/);
+        assert.equal(n.store.get(taintKey("claude", session)), exposureBefore);
+      }
+      if (transport === "mcp") {
+        const result = await client.callTool({ name: "mbx_search", arguments: { query: "private body", exact: true } });
+        assert.deepEqual(result.structuredContent, { matches: [{ id: message.id, text: "private body" }] });
+      } else {
+        const result = spawnSync(process.execPath, [bin, "search", "--as", "reader", "--cli", "claude", "--session", session, "private body", "--exact"], { env, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { id: message.id, text: "private body" });
+      }
+      assert.equal(readSessionTaint(n.store, "claude", session)?.id, message.id);
+      assert.deepEqual(n.store.db.prepare("SELECT * FROM deliveries ORDER BY msg_id,agent").all(), before);
+    } finally {
+      await client.close();
+    }
+  });
+}
