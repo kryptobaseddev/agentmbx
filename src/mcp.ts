@@ -18,7 +18,7 @@ import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS, type IdentityLease } from "./identity-leases.ts";
 import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey, trackGrokHolder } from "./identity-availability.ts";
 import { CodexActivity } from "./codex-activity.ts";
-import { reviveMailbox } from "./identity-cleanup.ts";
+import { isRetired, reviveMailbox } from "./identity-cleanup.ts";
 import { AUTO_NAME_RE, crossHostKey, linkedKey, noteProject, projectOf, registeredIdentity, registerIdentity, renameRegistration, ROLE_RE, sessionHint, UNSPECIFIED_ROLE } from "./registry.ts";
 import { applyIdentityTakeover, type IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { opencodeProviderPid } from "./opencode-provider.ts";
@@ -1751,7 +1751,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (expected !== undefined && epoch !== expected)
       throw Object.assign(new Error(`LEAD_EPOCH_STALE: the lead seat${project ? ` of ${project}` : ""} is at epoch ${epoch ?? "none (no project)"}, not ${expected}; re-read it with mbx_whoami (a writer holding an older epoch is refused)`), { code: "LEAD_EPOCH_STALE" });
   };
-  const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch, expected_generation, release_for }: IdentityRequest): ReturnType<typeof text> => {
+  const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch, expected_generation, release_for, newOnly }: IdentityRequest & { newOnly?: true }): ReturnType<typeof text> => {
     if (expected_generation !== undefined && (action !== "release" || expected_epoch === undefined)) throw new Error("expected_generation requires release and expected_epoch");
     if (release_for !== undefined && (action !== "list" || all)) throw new Error("release_for requires a project list");
     const state = current();
@@ -1814,7 +1814,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!NAME_RE.test(target)) throw new Error(`invalid identity name "${target}" (2-40 characters: a-z, 0-9, -)`);
     const registration = registeredIdentity(node.store, target);
     if (action === "register" && registration)
-      throw Object.assign(new Error(`${target} is already registered (role ${registration.role}); resume it with {"action":"claim","name":"${target}"}`), { code: "IDENTITY_REGISTERED" });
+      throw Object.assign(new Error(`${target} is already registered (role ${registration.role}); resume it with mbx_identity {"action":"claim","name":"${target}"}`), { code: "IDENTITY_REGISTERED" });
     if (!registration && (action === "register" || !AUTO_NAME_RE.test(target))) {
       // A new identity is chosen deliberately: a readable name and a role (R1.6). Older auto-generated mailboxes may
       // still be claimed without one, to read their mail.
@@ -1856,6 +1856,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // Tool errors carry only their message, so the seat's refusal code (LEAD_EPOCH_STALE, LEAD_SEAT_HELD, ...) leads it.
         if (succession) try { appointLead(node, { project: project!, agent: target, expectedEpoch: expected_epoch!, claiming: true, ...succession }); }
         catch (e) { const c = (e as { code?: string }).code; if (c) (e as Error).message = `${c}: ${(e as Error).message}`; throw e; }
+        // T1150: check under the claim lock, including mailboxes predating the registry.
+        if (newOnly && (registeredIdentity(node.store, target) || node.knownLocalName(target) || isRetired(node, target)))
+          throw Object.assign(new Error(`${target} exists. Inspect with mbx_whoami {} or explicitly claim with mbx_identity {"action":"claim","name":"${target}"}`), { code: "NAME_IN_USE" });
         reviveMailbox(node, target);
         bind(next, true);
         node.keepName(env.cli, next.sessionId, next.agent);
@@ -1931,8 +1934,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const staleTools = () => { const tool_list = toolListStatus(server.server, env.cli); return tool_list ? { tool_list } : {}; };
   server.registerTool("mbx_whoami", {
     title: "Who am I on mbx",
-    description: "This session's mbx identity: name, role, host, key fingerprint, owner grants, delivery, and provenance (payload roots and writer fence; no authority). Without an identity it gives the next step and this project's identities. name renames this identity (with role, registers one when there is none); role/description describe it; bind links a hosted conversation (ticket from an [mbx] note). Next: mbx_inbox once it shows your identity (else mbx_identity claim or register first).",
-    inputSchema: { name: z.string().regex(NAME_RE).optional().describe("new or chosen identity name, e.g. agentmbx-reviewer"),
+    description: "Call with {} to inspect this session's name, role, host, key fingerprint, owner grants, delivery and provenance (payload roots and writer fence, no authority). Unbound sessions get project identities and a next step. Use mbx_identity claim to resume an existing mailbox. name renames your identity or registers a new one with role. role/description edit it. bind links a hosted conversation (ticket from an [mbx] note). Next: mbx_inbox once bound.",
+    inputSchema: { name: z.string().regex(NAME_RE).optional().describe("new name for registration or rename only, e.g. agentmbx-reviewer"),
       role: z.string().regex(ROLE_RE).optional().describe("short role label, e.g. lead, reviewer, builder"),
       description: z.string().max(200).optional().describe("brief agent description, at most 200 characters"),
       bind: z.string().regex(BIND_TICKET_RE).optional().describe("one-time ticket from an [mbx] session note that links this conversation to its mbx server") },
@@ -1945,7 +1948,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const hookBound = state.sessionId.startsWith("mcp-") ? hookBoundRealSessions(state) : null;
     const harnessSession = hookBound && hookBound.length === 1 ? hookBound[0] : state.sessionId;
     if (!bound(state)) {
-      if (name) return identityOperation({ action: registeredIdentity(node.store, name) || AUTO_NAME_RE.test(name) ? "claim" : "register", name, role, description });
+      if (name) return identityOperation({ action: "register", newOnly: true, name, role, description });
       const list = listIdentityStatus(node.home, { project, caller: { cli: env.cli, sessionId: state.sessionId, pid: p.pid, providerPid: env.ppid, canonicalHarness: !!env.harnessProvider } });
       const leadView = projectLeadView(node, project);
       const out = { agent: null, host: node.host, cli: env.cli, unbound: true, project: project ?? null, harness_session: harnessSession,
