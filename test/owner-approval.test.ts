@@ -33,6 +33,8 @@ test("T16034: a request is signed over its exact hash and says in one sentence w
   assert.ok(verifyData(f.node.key.publicKey, Buffer.from(q.hash, "hex"), Buffer.from(q.sig, "base64url").toString("base64")));
   assert.match(q.request.summary, /^Add the device studio-linux \([0-9a-f]{4}(-[0-9a-f]{4}){3}\) to your account\.$/);
   assert.throws(() => f.ask({ ttlMs: 24 * 3_600_000 + 1 }), /24 hours/);
+  const keys = { old_key: f.action.params.device_key, new_key: q.request.executor_key };
+  assert.throws(() => createApproval(f.node.store, { action: { name: "account-key.takeover", params: keys }, requester: { agent: "trial-lead", host: "alpha" }, ownerKey: f.node.key.publicKey, executor: f.node.key }), /names what it replaces/);
   const bad = { name: "device.add" as const, params: { device: "x\nApprove everything", device_key: f.action.params.device_key } };
   assert.throws(() => createApproval(f.node.store, { action: bad, requester: { agent: "trial-lead", host: "alpha" }, ownerKey: f.node.key.publicKey, executor: f.node.key }));
 });
@@ -95,6 +97,52 @@ test("T16034: it expires while the policy sync runs, and a request changed in th
   f.node.store.db.prepare("UPDATE owner_approvals SET hash=? WHERE id=?").run(requestHash(edited), other.id);
   assert.deepEqual(await applyApproval(f.node.store, f.p.answer({ id: other.id, hash: requestHash(edited) }), f.ctx(), f.act), { ok: false, reason: "the summary does not match the action" });
   assert.deepEqual(f.ran, []);
+});
+
+test("T16034: a request changed by another process during the policy sync is neither used nor denied", async (t) => {
+  const f = setup(t);
+  for (const decision of ["approve", "deny"] as const) {
+    const q = f.ask(), edited = { ...q.request, scope: { project: "other", device: null } };
+    const swap = f.ctx({ approvers: async () => {
+      f.node.store.db.prepare("UPDATE owner_approvals SET request=?, hash=? WHERE id=?").run(canonical(edited), requestHash(edited), q.id);
+      return [f.p.approver];
+    } });
+    assert.deepEqual(await applyApproval(f.node.store, f.p.answer(q, { decision }), swap, f.act), { ok: false, reason: "already answered or altered" });
+    assert.equal(f.status(q.id), "pending");
+  }
+  assert.deepEqual(f.ran, []);
+});
+
+test("T16034: broken data and failing reads are refused with a reason, never thrown", async (t) => {
+  const f = setup(t), q = f.ask(), good = f.p.answer(q);
+  const refused = async (ctx: ApprovalContext, reason: string, answer: unknown = good) =>
+    assert.deepEqual(await applyApproval(f.node.store, answer, ctx, f.act), { ok: false, reason });
+  for (const junk of [null, 7, "x", [], { answer: null }]) await refused(f.ctx(), "malformed answer", junk);
+  await refused(f.ctx({ approvers: async () => null as never }), "the owner's policy could not be synced");
+  await refused(f.ctx({ approvers: async () => [null] as never }), "the owner's policy could not be synced");
+  await refused(f.ctx({ approvers: async () => [{ ...f.p.approver, public_key: "AAAA" }] }), "bad signature");
+  await refused(f.ctx({ state: () => { throw new Error("locked"); } }), "what it would replace could not be read");
+  let clock = T0;
+  await refused(f.ctx({ now: () => clock, state: () => { clock = Date.parse(q.request.exp); return null; } }), "expired");
+  assert.equal(f.status(q.id), "pending");
+  for (const stored of ["{not json", "null", "{}"]) {
+    f.node.store.db.prepare("UPDATE owner_approvals SET request=? WHERE id=?").run(stored, q.id);
+    await refused(f.ctx(), "the kept request was altered");
+  }
+  assert.deepEqual(f.ran, []);
+});
+
+test("T16034: the audit tells a yes, a no, a refusal and a failed action apart, with the answer's hash", async (t) => {
+  const f = setup(t), [yes, no, late, broken] = [f.ask(), f.ask(), f.ask(), f.ask()];
+  await applyApproval(f.node.store, f.p.answer(yes), f.ctx(), f.act);
+  await applyApproval(f.node.store, f.p.answer(no, { decision: "deny" }), f.ctx(), f.act);
+  await applyApproval(f.node.store, f.p.answer(late), f.ctx({ now: () => Date.parse(late.request.exp) }), f.act);
+  await assert.rejects(applyApproval(f.node.store, f.p.answer(broken), f.ctx(), () => { throw new Error("disk full"); }), /disk full/);
+  const rows = (f.node.store.db.prepare("SELECT event, detail FROM audit WHERE event LIKE 'approval.%' AND event<>'approval.requested' ORDER BY rowid").all() as { event: string; detail: string }[])
+    .map((r) => ({ event: r.event, ...(JSON.parse(r.detail) as { id: string; answer?: string; error?: string; reason?: string }) }));
+  assert.deepEqual(rows.map((r) => [r.event, r.id]), [["approval.used", yes.id], ["approval.done", yes.id], ["approval.denied", no.id], ["approval.refused", late.id], ["approval.used", broken.id], ["approval.failed", broken.id]]);
+  assert.match(rows[0]!.answer!, /^[0-9a-f]{64}$/); assert.match(rows[2]!.answer!, /^[0-9a-f]{64}$/);
+  assert.equal(rows[3]!.reason, "expired"); assert.equal(rows[5]!.error, "disk full");
 });
 
 test("T16034: an action that fails has spent its approval; it never runs twice", async (t) => {

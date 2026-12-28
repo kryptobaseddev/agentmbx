@@ -50,7 +50,7 @@ export async function nexusApprovers(node: MbxNode, link: NexusLink, site: Site,
   return p.approvers.map((a) => ({ id: a.id, credential_id: a.raw_id, public_key: a.public_key_spki, revoked: false }));
 }
 
-export type PhoneApproval = Pick<ApprovalInput, "action" | "requester" | "scope" | "ttlMs"> & { state?: () => string | null };
+export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & { agent: string; state?: () => string | null };
 
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
@@ -58,7 +58,7 @@ export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a
   if (!link || !site) return { ok: false, reason: "this computer is not signed in to CLEO" };
   if (!ownerKey) return { ok: false, reason: "this computer has no owner" };
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
-  const signed = createApproval(node.store, { ...o, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+  const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
   const { id, exp } = signed.request, until = Date.parse(exp);
   let posted = false;
   for (; now() < until; await sleep(POLL_MS)) {

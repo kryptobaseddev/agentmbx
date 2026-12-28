@@ -55,15 +55,16 @@ export function approvalSummary(a: ApprovalAction): string {
 
 export interface ApprovalInput {
   action: ApprovalAction; requester: ApprovalRequest["requester"]; ownerKey: string; executor: { publicKey: string; privateKey: string };
-  scope?: ApprovalRequest["scope"]; state?: string | null; ttlMs?: number; now?: number;
+  project?: string | null; state?: string | null; ttlMs?: number; now?: number;
 }
 /** Create, sign and keep a request. ownerKey and executor keys are this host's usual base64 keys. */
 export function createApproval(store: Store, o: ApprovalInput): { request: ApprovalRequest; sig: string } {
   const now = o.now ?? Date.now(), ttl = o.ttlMs ?? APPROVAL_MAX_TTL_MS;
   if (!(ttl > 0 && ttl <= APPROVAL_MAX_TTL_MS)) throw new Error("an approval request lasts at most 24 hours");
+  if (o.action.name === "account-key.takeover" && !o.state) throw new Error("a request that replaces something names what it replaces (state)");
   const request = Request.parse({
     v: 1, type: "owner-approval-request", id: ulid(now), owner_key: toB64u(o.ownerKey), action: o.action, summary: approvalSummary(Action.parse(o.action)),
-    requester: o.requester, executor_key: toB64u(o.executor.publicKey), scope: o.scope ?? { project: null, device: null }, state: o.state ?? null,
+    requester: o.requester, executor_key: toB64u(o.executor.publicKey), scope: { project: o.project ?? null, device: o.action.name === "device.add" ? o.action.params.device : null }, state: o.state ?? null,
     iat: new Date(now).toISOString(), exp: new Date(now + ttl).toISOString(),
   });
   const hash = requestHash(request);
@@ -113,27 +114,38 @@ export async function applyApproval<T>(store: Store, raw: unknown, ctx: Approval
   const row = store.db.prepare("SELECT request, hash, status FROM owner_approvals WHERE id=?").get(a.request) as { request: string; hash: string; status: string } | undefined;
   if (!row) return no("not a request of this host");
   if (row.status !== "pending") return no(`already ${row.status}`);
-  const kept = Request.safeParse(JSON.parse(row.request));
-  if (!kept.success || requestHash(kept.data) !== row.hash) return no("the kept request was altered");
-  const r = kept.data;
+  let r: ApprovalRequest;
+  try { r = Request.parse(JSON.parse(row.request)); } catch { return no("the kept request was altered"); }
+  if (r.id !== a.request || requestHash(r) !== row.hash) return no("the kept request was altered");
   if (a.request_hash !== row.hash) return no("answers a different request");
   if (r.executor_key !== toB64u(ctx.executorKey) || r.owner_key !== toB64u(ctx.ownerKey)) return no("made for another host or owner");
   if (r.summary !== approvalSummary(r.action)) return no("the summary does not match the action");
-  let approvers: Approver[];
-  try { approvers = await ctx.approvers(); } catch { return no("the owner's policy could not be synced"); }
-  const approver = approvers.find((x) => x.id === a.approver);
+  let approver: Approver | undefined;
+  try { approver = (await ctx.approvers()).find((x) => x.id === a.approver); } catch { return no("the owner's policy could not be synced"); }
   if (!approver || approver.revoked) return no("not a current approver");
   const problem = assertionProblem(s, approver, ctx.site);
   if (problem) return no(problem);
-  // From here to the claim nothing awaits, so expiry, state and single use are decided together.
-  if (!(now() < Date.parse(r.exp))) return no("expired");
+  // From here to the claim nothing awaits, so expiry, state and single use are decided together. The claim also needs the
+  // very bytes checked above: another process may have changed the row while the policy was syncing.
+  const by = approver.id, proof = { id: r.id, action: r.action.name, approver: by, decision: a.decision, answer: digest(a).toString("hex") };
   const take = (status: "used" | "denied"): boolean =>
-    store.db.prepare("UPDATE owner_approvals SET status=?, approver=?, at=? WHERE id=? AND status='pending'").run(status, approver.id, new Date(now()).toISOString(), r.id).changes === 1;
-  if (a.decision === "deny") return take("denied") ? no("denied by the owner") : no("already answered");
-  if ((ctx.state?.() ?? null) !== r.state) return no("what it would replace has changed");
-  if (!take("used")) return no("already answered");
-  store.audit("approval.used", { id: r.id, action: r.action.name, approver: approver.id });
-  const value = await act(r.action); // a failure here has spent the approval: a new request is needed
-  store.audit("approval.done", { id: r.id, action: r.action.name });
-  return { ok: true, value };
+    store.db.prepare("UPDATE owner_approvals SET status=?, approver=?, at=? WHERE id=? AND status='pending' AND request=? AND hash=?")
+      .run(status, by, new Date(now()).toISOString(), r.id, row.request, row.hash).changes === 1;
+  if (a.decision === "approve") {
+    let state: string | null;
+    try { state = ctx.state?.() ?? null; } catch { return no("what it would replace could not be read"); }
+    if (state !== r.state) return no("what it would replace has changed");
+  }
+  if (!(now() < Date.parse(r.exp))) return no("expired"); // last, because reading the state can take time
+  if (!take(a.decision === "deny" ? "denied" : "used")) return no("already answered or altered");
+  if (a.decision === "deny") { store.audit("approval.denied", proof); return { ok: false, reason: "denied by the owner" }; }
+  store.audit("approval.used", proof);
+  try {
+    const value = await act(r.action);
+    store.audit("approval.done", { id: r.id, action: r.action.name });
+    return { ok: true, value };
+  } catch (e) { // the approval is spent: a new request is needed
+    store.audit("approval.failed", { id: r.id, action: r.action.name, error: String((e as Error)?.message ?? e).slice(0, 200) });
+    throw e;
+  }
 }

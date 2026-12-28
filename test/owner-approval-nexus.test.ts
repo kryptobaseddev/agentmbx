@@ -51,7 +51,7 @@ async function setup(t: { after: (f: () => unknown) => void }) {
   const deps: NexusDeps = { sites: { [api]: SITE }, now: () => clock, sleep: async (ms) => { clock += ms; } };
   const ran: string[] = [];
   const ask = (d: NexusDeps = deps) => approveOnPhone(node, { action: { name: "device.add", params: { device: "studio-linux", device_key: toB64u(generateKeyPair().publicKey) } },
-    requester: { agent: "trial-lead", host: "alpha" }, ttlMs: 30_000 }, (a) => { ran.push(a.name); return "added"; }, d);
+    agent: "trial-lead", ttlMs: 30_000 }, (a) => { ran.push(a.name); return "added"; }, d);
   return { node, p, n, yes, uploads, unsigned, ran, ask, api };
 }
 
@@ -62,6 +62,7 @@ test("T16034: the phone says yes after a while; the device is added once and eve
   assert.deepEqual(await f.ask(), { ok: true, value: "added" });
   assert.deepEqual([f.ran, f.uploads.length, f.unsigned], [["device.add"], 1, []]);
   const { request, sig } = f.uploads[0]!;
+  assert.deepEqual([request.requester, request.scope], [{ agent: "trial-lead", host: "alpha" }, { project: null, device: "studio-linux" }]);
   assert.ok(verifyData(f.node.key.publicKey, Buffer.from(requestHash(request), "hex"), Buffer.from(sig, "base64url").toString("base64")));
 });
 
