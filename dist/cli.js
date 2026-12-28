@@ -40,7 +40,7 @@ import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxN
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.js";
 import { sessionStartLeadAudit } from "./lead-grants.js";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.js";
-import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDevice, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
+import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDeviceRevocation, latestDevice, latestDeviceByHost, CLASSES, delegationNote, hasClass, LEVELS, makePolicy, makeRevocation, parseTtl, parsePolicyTtl, policyUnexpired, policySummary, makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy } from "./policy.js";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, relayUrlKey, projectOf as relayProjectOf, renewDue, renewLease, storedLease } from "./relay-lease.js";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
@@ -205,6 +205,7 @@ Retention (default off: nothing is deleted until you set it)
 Owner (each signature needs you: a Touch ID / password prompt on macOS with AgentMBX.app, else the passphrase on a terminal)
   agentmbx owner init [--backend keychain|file]   agentmbx owner show
   agentmbx owner add-device <paired-host>        certify a paired machine as yours for a year: it then takes the policies you sign (re-run to renew or after a key change)
+                  add --phone to approve it in the CLEO app on your phone instead of at this computer
   agentmbx owner revoke-device <host>            take that certification back on every paired host
   agentmbx owner grant <agent> [--session <fingerprint>] [--caps ${CAPS.join(",")}] [--ttl 12h]
   agentmbx owner revoke <grant-id>
@@ -506,7 +507,7 @@ async function run(argv) {
         return;
     }
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
-            ...(cmd === "owner" ? { agent: { type: "string" } } : {}),
+            ...(cmd === "owner" ? { agent: { type: "string" }, phone: { type: "boolean" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
             "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
@@ -2449,20 +2450,11 @@ async function owner(node, pos, str, o) {
         return console.log(info ? `owner key ${fingerprint(info.public_key)} (${info.backend === "keychain" ? "macOS Keychain, Touch ID" : "passphrase file"}: ${info.path})` : "no owner key on this host");
     }
     if (sub === "add-device") {
-        // on the machine that holds the owner key: certify a paired machine as yours (Touch ID); it then takes your policies
+        // on the machine that holds the owner key: certify a paired machine as yours; it then takes your policies
         const host = pos[1] ?? die("owner add-device <paired-host>");
-        const peer = node.approvedPeer(host) ?? die(`${host} is not paired with this host (pair first: agentmbx pair)`);
-        const ownerPub = node.ownerPub ?? die("no owner key on this machine: run this where your owner key is ('agentmbx owner show')");
-        // T790 v2: re-running this renews the certificate (next seq); a changed host key is recorded as a rotation.
-        const previous = latestDevice(node.store.db, peer.pubkey, fingerprint(ownerPub))
-            ?? latestDeviceByHost(node.store.db, host, fingerprint(ownerPub));
-        const rec = makeDevice(host, peer.pubkey, ownerPub, new Date(), { previous });
-        const { sig } = await ownerSignCanonical(node.home, canonical(rec), policySummary(rec));
-        const err = issueSigned(node.store.db, { rec, sig }, node.host);
-        if (err)
-            die(err);
-        const [r] = await (await import("./http.js")).pushPolicy(node, [{ rec, sig }]);
-        node.store.audit("owner.add_device", { host, key: fingerprint(peer.pubkey), device: rec.id });
+        if (o.phone)
+            process.stderr.write("asking your phone: open CLEO there to approve or deny (waits up to 1 hour)\n");
+        const { rec, applied: r } = await (await import("./owner-device.js")).addDevice(node, host, { phone: Boolean(o.phone) });
         return console.log(`${host} is now one of your machines until ${rec.exp.slice(0, 10)} (certificate ${rec.seq}): it takes policies you sign. ${r?.ok ? "Applied there." : `Not reachable yet (${r?.error ?? "offline"}); it picks this up within a minute of coming back.`} Renew before then with the same command.`);
     }
     if (sub === "revoke-device") {
