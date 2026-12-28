@@ -1063,7 +1063,7 @@ export class MbxNode {
         if (prior) throw Object.assign(new Error(`already sent as ${prior} (same idempotency key)`), { code: "IDEMPOTENT_DUPLICATE", id: prior });
       }
       stage("send: idempotency check");
-      this.store.insertMessage(e, "local", "local", auth);
+      this.store.insertMessage(e, "local", "local", auth, true);
       stage("send: insert message");
       // Plain INSERT: a key that appeared since the check above aborts the whole send instead of overwriting it.
       if (once) this.store.db.prepare("INSERT INTO kv (k,v) VALUES (?,?)").run(idempotencyKvKey(fromName, once.key), e.id);
@@ -1130,7 +1130,7 @@ export class MbxNode {
     const closed = skipped.filter((w) => w.includes(CLOSED_NOTE)).map((w) => w.slice(0, w.indexOf(CLOSED_NOTE)));
     if (!r.local.size && closed.length) return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
     const stored = this.store.tx(() => {
-      if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
+      if (!this.store.insertMessage(storedEnv, via, "verified", auth, true)) return false;
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       return true;
     });

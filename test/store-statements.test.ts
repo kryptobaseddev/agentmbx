@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { STATEMENT_CACHE_MAX, Store } from "../src/store.ts";
+import { buildEnvelope } from "../src/envelope.ts";
 
 test("T966: one connection reuses a statement per SQL text; another store or a reopened one never shares it", (t) => {
   const home = mkdtempSync(join(tmpdir(), "mbx-stmt-")); t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -54,4 +55,30 @@ test("T966: the cache is bounded, a failed prepare keeps nothing, and the transa
   assert.throws(() => s.tx(() => { s.db.exec("ROLLBACK"); insert.run("after-rollback", "x"); }), /transaction ended/);
   assert.equal(s.get("after-rollback"), undefined, "the cached statement refused to autocommit after the transaction ended");
   s.close();
+});
+
+test("T1146: outer insertion keeps transaction, failure and closed-context guards", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-stmt-")); t.after(() => rmSync(home, { recursive: true, force: true }));
+  const s = new Store(home);
+  t.after(() => s.close());
+  const e = buildEnvelope({ from: "sender@alpha", to: ["reader"], subject: "signed", body: "signed mail" });
+  assert.throws(() => s.insertMessage(e, "local", "local", null, true), /open Store transaction/);
+  s.db.exec("CREATE TRIGGER abort_everything BEFORE INSERT ON kv WHEN NEW.k='abort' BEGIN SELECT RAISE(ROLLBACK,'original rollback'); END");
+  let guardChecked = false;
+  assert.throws(() => s.tx(() => {
+    assert.throws(() => s.set("abort", "bad"), /original rollback/);
+    assert.throws(() => s.insertMessage(e, "local", "local", null, true), /original rollback/);
+    guardChecked = true;
+  }), /original rollback/);
+  assert.equal(guardChecked, true);
+  assert.equal(s.db.prepare("SELECT count(*) n FROM messages").get()!.n, 0);
+  let late!: Promise<void>;
+  s.tx(() => {
+    assert.equal(s.insertMessage(e, "local", "local", null, true), true);
+    late = Promise.resolve().then(() => {
+      assert.throws(() => s.insertMessage(e, "local", "local", null, true), /asynchronous continuations/);
+    });
+  });
+  await late;
+  assert.equal(s.db.prepare("SELECT m.id FROM messages_fts f JOIN messages m ON m.rowid=f.rowid WHERE messages_fts MATCH 'signed'").get()!.id, e.id);
 });

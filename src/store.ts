@@ -638,9 +638,9 @@ export class Store {
   /** This host stored the message once and retention pruned it (a tombstone, src/retention.ts). */
   wasPruned(id: string) { return !!this.db.prepare("SELECT 1 FROM pruned_ids WHERE id=?").get(id); }
 
-  /** Insert once (id dedupe). Returns false when the id was already stored. */
-  insertMessage(e: Envelope, origin: string, trust: string, authority: unknown | null): boolean {
-    return this.tx(() => {
+  /** Insert once (id dedupe), returning false for a stored id. `outerTransaction` skips the nested savepoint only when the caller's Store.tx aborts on any failure. */
+  insertMessage(e: Envelope, origin: string, trust: string, authority: unknown | null, outerTransaction = false): boolean {
+    const insert = () => {
       const r = this.db.prepare(`INSERT OR IGNORE INTO messages (id,ts,from_addr,thread,reply_to,kind,subject,body,envelope,origin,trust,authority,received_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(e.id, e.ts, e.from, e.thread, e.reply_to, e.kind, e.subject, e.body,
         JSON.stringify(e), origin, trust, authority == null ? null : JSON.stringify(authority), new Date().toISOString());
@@ -651,7 +651,12 @@ export class Store {
           this.db.prepare("INSERT OR IGNORE INTO mailbox_visibility (mailbox,message_id) VALUES (?,?)").run(sender, e.id);
       }
       return r.changes > 0;
-    });
+    };
+    if (!outerTransaction) return this.tx(insert);
+    if (this.#transactionContext.getStore()?.active === false) throw new Error("SQLite transaction context is closed; asynchronous continuations cannot use this store");
+    if (this.txFailure) throw this.txFailure.error;
+    if (!this.txDepth || !this.#rawDb.isTransaction) throw new Error("insertMessage outer-transaction path requires an open Store transaction");
+    return insert();
   }
 
   /** Deliver once. T913: a new delivery records its source (default direct); null leaves it unknown (a legacy import). An

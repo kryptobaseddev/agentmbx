@@ -65,6 +65,22 @@ test("paired receive grants local fanout only and deduplicates repeated remote e
   assert.equal(n.canSee(n.read(e.id), "foreign"), false);
 });
 
+test("receive delivery failures roll back the message and full-text index", t => {
+  const n = fixture(t);
+  const remoteHome = mkdtempSync(join(tmpdir(), "mbx-ledger-peer-"));
+  const remote = new MbxNode(remoteHome, { host: "remote" });
+  t.after(() => { remote.close(); rmSync(remoteHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  n.store.db.prepare("INSERT INTO peers (host,pubkey,addr,state,created_at) VALUES (?,?,?,'approved',?)")
+    .run("remote", remote.key.publicKey, "http://127.0.0.1:1", new Date().toISOString());
+  n.store.db.exec("CREATE TRIGGER deny_one BEFORE INSERT ON mailbox_visibility WHEN new.mailbox='one' BEGIN SELECT RAISE(ABORT,'receive denied'); END");
+  const e = remote.send({ from: "foreign", to: ["one@alpha"], subject: "received", body: "remote" }).envelope;
+  assert.throws(() => n.receive(e, "remote"), /receive denied/);
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM messages").get()!.n, 0);
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'remote'").get()!.n, 0);
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM deliveries").get()!.n, 0);
+  assert.equal(grants(n.store).length, 0);
+});
+
 test("rename transfers newly visible pairs, keeps overlapping ACK and never treats old ledger as authority", t => {
   const n = fixture(t);
   n.bindSession({ agent: "before", cli: "claude", session_id: `mcp-${process.pid}`, pid: process.pid, session_key: "key" });
@@ -84,6 +100,7 @@ test("ledger insertion failures roll back message/delivery and nested savepoints
   n.store.db.exec("CREATE TRIGGER deny_sender BEFORE INSERT ON mailbox_visibility WHEN new.mailbox='sender' BEGIN SELECT RAISE(ABORT,'ledger denied'); END");
   assert.throws(() => send(n), /ledger denied/);
   assert.equal(n.store.db.prepare("SELECT count(*) n FROM messages").get()!.n, 0);
+  assert.equal(n.store.db.prepare("SELECT count(*) n FROM messages_fts WHERE messages_fts MATCH 'signed'").get()!.n, 0);
   assert.equal(grants(n.store).length, 0);
   n.store.db.exec("DROP TRIGGER deny_sender");
   const e = send(n);
