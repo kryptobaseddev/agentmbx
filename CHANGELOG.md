@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.126 (2026-12-28)
+
+- **Mailbox recovery (T1150).** An unbound session can no longer claim an existing mailbox by passing its name to `mbx_whoami`. Use `mbx_whoami {}` to inspect the current session. To resume a mailbox, use `mbx_identity` with `{"action":"claim","name":"your-mailbox"}`. New names can still register with a role.
+
 ## 0.5.125
 
 - **Certify a computer from your phone (T1120, T1145).** `agentmbx owner add-device <host> --phone` sends the request to the Cleo app. AgentMBX checks your phone's signed answer itself, then signs once. It needs owner autonomy on at that computer, and signs nothing if autonomy is off.
