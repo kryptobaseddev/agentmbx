@@ -2,7 +2,16 @@
 
 AgentMBX is the messaging protocol behind [Cleo Code](https://cleocode.dev). Cleo gives your coding agents one project plan and a shared record of tasks, decisions and evidence, across providers.
 
-[Install and set up Cleo](https://cleocode.dev/#install) · [@cleocode/cleo on npm](https://www.npmjs.com/package/@cleocode/cleo) · [Cleo source code](https://github.com/kryptobaseddev/cleo)
+## Install Cleo Code
+
+With Git and Node.js 24.16.0 or newer, run these commands in your project.
+
+```sh
+npm install -g @cleocode/cleo
+cleo init
+```
+
+[@cleocode/cleo on npm](https://www.npmjs.com/package/@cleocode/cleo) · [Cleo source code](https://github.com/kryptobaseddev/cleo)
 
 ## Standalone messaging
 
@@ -19,7 +28,7 @@ you ── Claude Code (planner) ──┐                         ┌── Cod
 
 ## Install the current npm release
 
-For the messaging protocol alone, install `agentmbx`. For project orchestration, follow the [Cleo setup guide](https://cleocode.dev/#install).
+For the messaging protocol alone, install `agentmbx`. For project orchestration, [set up Cleo Code](#install-cleo-code).
 
 Install [Node.js 24 or newer](https://nodejs.org/en/download). On Linux the
 daemon identifies a daemon RPC (MBXRPC1) caller from the kernel through
