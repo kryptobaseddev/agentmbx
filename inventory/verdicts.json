@@ -1021,6 +1021,22 @@
     "session-status.test.ts"
    ]
   },
+  "cloud-endpoint:/v1/host/owner-approvals": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "POST an owner approval request and GET its answer (cleocode T16034). Host-signed; agreed with cleo-nexus, in development there. The answer is checked by owner-approval.ts, so Nexus cannot make an approval.",
+   "tests": [
+    "owner-approval-nexus.test.ts"
+   ]
+  },
+  "cloud-endpoint:/v1/host/owner-authenticators": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "GET the account's current approvers (cleocode T16034, T16035). Host-signed and read at the moment of use, never cached.",
+   "tests": [
+    "owner-approval-nexus.test.ts"
+   ]
+  },
   "cloud-endpoint:/v1/host/enrolments": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3332,11 +3348,20 @@
     "outward-reversible.test.ts"
    ]
   },
+  "module:src/owner-approval-nexus.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Not imported yet: carries an owner approval over the existing Nexus host link (post, poll, read approvers now) and hands the answer to owner-approval.ts to check. Kept apart from nexus-presence.ts, whose link and host signature it reuses.",
+   "tests": [
+    "owner-approval-nexus.test.ts"
+   ]
+  },
   "module:src/owner-approval.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Not imported yet: the request, passkey check and single use of an owner approval answered on the phone (cleocode T16034, spec owner-approval-v1). The daemon will call it once Nexus serves requests and approvers. It is meant to replace the Keychain prompt in owner.ts after a proof on a real phone; remove it if that path is dropped.",
+   "reason": "Imported by owner-approval-nexus.ts: the request, passkey check and single use of an owner approval answered on the phone (cleocode T16034, spec owner-approval-v1). Nothing calls that path yet. It is meant to replace the Keychain prompt in owner.ts after a proof on a real phone; remove it if that path is dropped.",
    "tests": [
+    "owner-approval-nexus.test.ts",
     "owner-approval.test.ts"
    ]
   },

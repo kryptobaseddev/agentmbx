@@ -1,0 +1,107 @@
+// T16034 (cleocode): ask over a stand-in Nexus on loopback, answer with a software passkey. Nexus can delay an approval, never make one.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { generateKeyPair, verifyData } from "../src/crypto.ts";
+import { hostRequestMessage, writeNexusLink } from "../src/nexus-presence.ts";
+import { MbxNode } from "../src/node.ts";
+import { approveOnPhone, type NexusDeps } from "../src/owner-approval-nexus.ts";
+import { requestHash, toB64u, type ApprovalRequest } from "../src/owner-approval.ts";
+import { createOwnerKey } from "../src/owner.ts";
+import { phone, SITE } from "./fixtures/phone.ts";
+
+const ENROLMENT = "0f0e0d0c-1111-4222-8333-000000000001";
+type Upload = { request: ApprovalRequest; sig: string };
+/** What the stand-in Nexus does; each test changes one thing. */
+interface Behaviour { account: string; origin: string; revoked: boolean; failPosts: number; policyDown: boolean; respond: (u: Upload) => { status: string; proof: unknown } | number }
+
+async function setup(t: { after: (f: () => unknown) => void }) {
+  const home = mkdtempSync(join(tmpdir(), "mbx-phone-")), node = new MbxNode(home, { host: "alpha" });
+  createOwnerKey(home, "test-only-passphrase");
+  const p = phone(), uploads: Upload[] = [], unsigned: string[] = [];
+  const yes = (u: Upload) => ({ status: "approved", proof: p.answer({ id: u.request.id, hash: requestHash(u.request) }) as unknown });
+  const n: Behaviour = { account: "acct-1", origin: SITE.origin, revoked: false, failPosts: 0, policyDown: false, respond: yes };
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c)).on("end", () => {
+      const send = (code: number, data?: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify({ success: code < 300, data })); };
+      const h = (k: string) => String(req.headers[`x-nexus-host-${k}`]), target = req.url!;
+      const message = hostRequestMessage({ method: req.method!, target, timestamp: h("timestamp"), nonce: h("nonce") });
+      if (h("enrolment") !== ENROLMENT || !verifyData(node.key.publicKey, Buffer.from(message), Buffer.from(h("signature"), "base64url").toString("base64"))) { unsigned.push(target); return send(401); }
+      if (target === "/v1/host/owner-authenticators") return n.policyDown ? send(503)
+        : send(200, { account_id: n.account, origin: n.origin, rp_id: SITE.rpId, approvers: n.revoked ? [] : [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
+      if (req.method === "POST" && target === "/v1/host/owner-approvals") {
+        uploads.push(JSON.parse(Buffer.concat(chunks).toString()) as Upload);
+        return n.failPosts-- > 0 ? send(503) : send(201, {});
+      }
+      const u = uploads.at(-1)!, r = n.respond(u);
+      if (typeof r === "number") return send(r);
+      send(200, { account_id: n.account, id: u.request.id, request_hash: requestHash(u.request), ...r });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); node.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  writeNexusLink(home, ENROLMENT, api);
+  let clock = Date.now();
+  const deps: NexusDeps = { sites: { [api]: SITE }, now: () => clock, sleep: async (ms) => { clock += ms; } };
+  const ran: string[] = [];
+  const ask = (d: NexusDeps = deps) => approveOnPhone(node, { action: { name: "device.add", params: { device: "studio-linux", device_key: toB64u(generateKeyPair().publicKey) } },
+    requester: { agent: "trial-lead", host: "alpha" }, ttlMs: 30_000 }, (a) => { ran.push(a.name); return "added"; }, d);
+  return { node, p, n, yes, uploads, unsigned, ran, ask, api };
+}
+
+test("T16034: the phone says yes after a while; the device is added once and every call was signed by this host", async (t) => {
+  const f = await setup(t);
+  let polls = 0;
+  f.n.respond = (u) => ++polls < 3 ? { status: "pending", proof: null } : f.yes(u);
+  assert.deepEqual(await f.ask(), { ok: true, value: "added" });
+  assert.deepEqual([f.ran, f.uploads.length, f.unsigned], [["device.add"], 1, []]);
+  const { request, sig } = f.uploads[0]!;
+  assert.ok(verifyData(f.node.key.publicKey, Buffer.from(requestHash(request), "hex"), Buffer.from(sig, "base64url").toString("base64")));
+});
+
+test("T16034: a lost upload is sent again with the same signed bytes", async (t) => {
+  const f = await setup(t);
+  f.n.failPosts = 2;
+  assert.equal((await f.ask()).ok, true);
+  assert.equal(f.uploads.length, 3);
+  assert.deepEqual(f.uploads[1], f.uploads[0]); assert.deepEqual(f.uploads[2], f.uploads[0]);
+});
+
+test("T16034: whatever Nexus says, without a valid answer from a current phone nothing happens", async (t) => {
+  const cases: [string, (f: Awaited<ReturnType<typeof setup>>) => void, string][] = [
+    ["the owner says no", (f) => { f.n.respond = (u) => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) }); }, "denied by the owner"],
+    ["approved without proof", (f) => { f.n.respond = () => ({ status: "approved", proof: null }); }, "Nexus sent no proof of the approval"],
+    ["a no reported as a yes", (f) => { f.n.respond = (u) => ({ status: "approved", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) }); }, "denied by the owner"],
+    ["a stranger's passkey", (f) => { f.n.respond = (u) => ({ status: "approved", proof: phone().answer({ id: u.request.id, hash: requestHash(u.request) }) }); }, "wrong passkey"],
+    ["a revoked phone", (f) => { f.n.revoked = true; }, "not a current approver"],
+    ["approvers unreachable", (f) => { f.n.policyDown = true; }, "the owner's policy could not be synced"],
+    ["another site", (f) => { f.n.origin = "https://evil.test"; }, "the owner's policy could not be synced"],
+    ["cancelled", (f) => { f.n.respond = () => ({ status: "cancelled", proof: null }); }, "cancelled"],
+    ["refused by Nexus", (f) => { f.n.respond = () => 403; }, "Nexus answered HTTP 403"],
+    ["nobody answers", (f) => { f.n.respond = () => ({ status: "pending", proof: null }); }, "expired"],
+    ["Nexus is down until it expires", (f) => { f.n.failPosts = 1000; }, "expired"],
+  ];
+  for (const [name, change, reason] of cases) await t.test(name, async (t) => {
+    const f = await setup(t);
+    change(f);
+    assert.deepEqual(await f.ask(), { ok: false, reason });
+    assert.deepEqual(f.ran, []);
+  });
+});
+
+test("T16034: another account than the first one is refused, and an unlinked host makes no call", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.ask()).ok, true);
+  f.n.account = "acct-2";
+  assert.deepEqual(await f.ask(), { ok: false, reason: "expired" });
+  assert.deepEqual(f.ran, ["device.add"]);
+  const before = f.uploads.length;
+  assert.deepEqual(await f.ask({ sites: {} }), { ok: false, reason: "this computer is not signed in to CLEO" });
+  assert.equal(f.uploads.length, before);
+});
