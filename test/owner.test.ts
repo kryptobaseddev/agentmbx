@@ -20,6 +20,11 @@ import {
   authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, helperError, keychainOwnerStatus, ownerInfo, ownerJsonPath,
   ownerPublicKey, ownerSignCanonical, runAuthHelper,
 } from "../src/owner.ts";
+import { writeNexusLink } from "../src/nexus-presence.ts";
+import type { NexusDeps } from "../src/owner-approval-nexus.ts";
+import { requestHash, toB64u, type ApprovalRequest } from "../src/owner-approval.ts";
+import { addDevice } from "../src/owner-device.ts";
+import { phone, SITE } from "./fixtures/phone.ts";
 import { ownerStep } from "../src/setup.ts";
 import { leadGrantFor, makeLeadGrants } from "../src/lead-grants.ts";
 import { activeLead, makeLead } from "../src/lead-record.ts";
@@ -45,14 +50,15 @@ function fakeHelper(dir = tmp("mbx-fakeauth-")): { path: string; dir: string; ca
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { generateKeyPair, signData } from ${JSON.stringify(CRYPTO)};
 const dir = ${JSON.stringify(dir)}, keyFile = dir + "/key.json", [cmd, file] = process.argv.slice(2);
-appendFileSync(dir + "/calls.jsonl", JSON.stringify({ args: process.argv.slice(2), payload: cmd === "sign" ? readFileSync(file, "utf8") : undefined }) + "\\n");
+appendFileSync(dir + "/calls.jsonl", JSON.stringify({ args: process.argv.slice(2), payload: cmd?.startsWith("sign") ? readFileSync(file, "utf8") : undefined }) + "\\n");
 const key = existsSync(keyFile) ? JSON.parse(readFileSync(keyFile, "utf8")) : null;
 if (cmd === "pubkey") { if (!key) { console.error("agentmbx-auth: no owner key in the Keychain"); process.exit(3); } console.log(key.publicKey); }
 else if (cmd === "check") { if (process.env.FAKE_AUTH_MODE === "nogui") { console.error("agentmbx-auth: no GUI session here (SSH or a background session), so the Touch ID / password prompt can't be shown. Run this at the Mac"); process.exit(9); } console.log("ok"); }
 else if (cmd === "init") { if (key) process.exit(4); const k = generateKeyPair(); writeFileSync(keyFile, JSON.stringify(k)); console.log(k.publicKey); }
-else if (cmd === "sign") {
+else if (cmd === "sign" || (cmd === "sign-quiet" && !existsSync(dir + "/noquiet"))) {
   if (!key) process.exit(3);
   if (existsSync(dir + "/autonomy") && readFileSync(dir + "/autonomy", "utf8") === "on") console.error("agentmbx-auth: signed under owner autonomy (no prompt)");
+  else if (cmd === "sign-quiet") { console.error("agentmbx-auth: owner autonomy is off, so signing would open a prompt at this Mac; nothing was signed"); process.exit(9); }
   else if (process.env.FAKE_AUTH_MODE === "cancel") { console.error("agentmbx-auth: not approved (Canceled by user.)"); process.exit(6); }
   const priv = process.env.FAKE_AUTH_MODE === "wrongkey" ? generateKeyPair().privateKey : key.privateKey;
   console.log(signData(priv, readFileSync(file)));
@@ -61,7 +67,10 @@ else if (cmd === "session-start") { writeFileSync(dir + "/session", "1893456000"
 else if (cmd === "session-end") { if (existsSync(dir + "/session")) writeFileSync(dir + "/session", "none"); console.log("ended"); }
 else if (cmd === "autonomy-start") { writeFileSync(dir + "/autonomy", "on"); console.log("on"); }
 else if (cmd === "autonomy-end") { writeFileSync(dir + "/autonomy", "off"); console.log("off"); }
-else if (cmd === "autonomy-status") console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
+else if (cmd === "autonomy-status") {
+  console.log(existsSync(dir + "/autonomy") ? readFileSync(dir + "/autonomy", "utf8") : "off");
+  if (existsSync(dir + "/flip")) writeFileSync(dir + "/autonomy", "off"); // it is switched off right after this answer
+}
 else if (cmd === "trusted") { // no file: a trusted build. "legacy" predates the command, "fail" is a Keychain error, anything else is printed as is
   const t = existsSync(dir + "/trusted") ? readFileSync(dir + "/trusted", "utf8") : "yes";
   if (t === "legacy") { console.error("agentmbx-auth: usage: agentmbx-auth pubkey | init"); process.exit(2); }
@@ -292,6 +301,56 @@ test("T852: owner add-device pushes a renewable certificate and revoke-device en
   assert.match(await run("owner", "revoke-device", "beta"), /Pushed to 1 of 1/);
   assert.equal(certificate(), null);
   assert.equal(a.sameOwner("beta").ok, false);
+});
+
+test("T16035 (cleocode): add-device --phone signs only after a yes from the owner's phone, and never opens a prompt here", async (t) => {
+  const base = realpathSync(tmp()), { a, b, fake } = await keychainHosts(), p = phone(), api = "https://nexus.example.test";
+  t.after(() => { a.close(); b.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  t.after(setEnv({ MBX_AUTH_HELPER: fake.path }));
+  a.syncOwner(); // the fixture made the key after the host opened
+  writeNexusLink(a.home, "0f0e0d0c-1111-4222-8333-000000000001", api);
+  let decision: "approve" | "deny" = "approve", asked = 0, onAsk = () => {};
+  let sent: { request: ApprovalRequest } | undefined;
+  const deps: NexusDeps = { sites: { [api]: SITE }, fetch: (async (url: string, init: RequestInit) => {
+    const reply = (data: unknown) => Response.json({ success: true, data });
+    if (url.endsWith("/owner-authenticators")) return reply({ account_id: "acct-1", approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
+    if (init.method === "POST") { asked++; sent = JSON.parse(String(init.body)) as typeof sent; onAsk(); return reply({}); }
+    const { request } = sent!, hash = requestHash(request);
+    return reply({ account_id: "acct-1", id: request.id, request_hash: hash, status: decision === "approve" ? "approved" : "denied", proof: p.answer({ id: request.id, hash }, { decision }) });
+  }) as typeof fetch };
+  const add = () => addDevice(a, "beta", { phone: true, deps });
+  const signed = () => fake.calls().filter((c) => c.args[0] === "sign-quiet").length;
+  const stored = () => (a.store.db.prepare("SELECT count(*) n FROM devices").get() as { n: number }).n;
+
+  await assert.rejects(add(), /needs owner autonomy on/);
+  assert.equal(asked, 0, "a yes that could not be used is never asked for");
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  decision = "deny";
+  await assert.rejects(add(), /beta was not added: denied by the owner/);
+  decision = "approve";
+  onAsk = () => writeFileSync(join(fake.dir, "autonomy"), "off");
+  await assert.rejects(add(), /needs owner autonomy on/);
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  onAsk = () => { a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(generateKeyPair().publicKey); };
+  await assert.rejects(add(), /changed its key/);
+  a.store.db.prepare("UPDATE peers SET pubkey=? WHERE host='beta'").run(b.key.publicKey);
+  assert.deepEqual([signed(), stored()], [0, 0]);
+
+  // The helper itself refuses: autonomy ends between the last check and the signature, or the helper is an older one.
+  onAsk = () => writeFileSync(join(fake.dir, "flip"), "");
+  await assert.rejects(add(), /would open a prompt at this Mac; nothing was signed/);
+  rmSync(join(fake.dir, "flip"));
+  writeFileSync(join(fake.dir, "autonomy"), "on");
+  onAsk = () => writeFileSync(join(fake.dir, "noquiet"), "");
+  await assert.rejects(add(), /cannot sign without a prompt/);
+  rmSync(join(fake.dir, "noquiet"));
+  assert.deepEqual([signed(), stored()], [2, 0]);
+
+  onAsk = () => {};
+  const { rec } = await add();
+  assert.deepEqual([rec.host, rec.host_pub, signed(), stored()], ["beta", b.key.publicKey, 3, 1]);
+  assert.equal(fake.calls().some((c) => c.args[0] === "sign"), false, "the command that may prompt is never used");
+  assert.deepEqual(sent!.request.action, { name: "device.add", params: { device: "beta", device_key: toB64u(b.key.publicKey) } });
 });
 
 /** alpha (keychain owner via the fake helper) and beta, paired both ways. */
