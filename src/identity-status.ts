@@ -38,7 +38,7 @@ export interface IdentityStatus {
 }
 
 export function listIdentityStatus(home: string, options: { now?: number; inspect?: (pid: number) => ProcessEvidence;
-  project?: string; releaseFor?: string; caller?: { cli: string; sessionId: string; pid?: number; providerPid?: number; canonicalHarness?: boolean }; includeRetired?: boolean;
+  project?: string; releaseFor?: string; releaseBy?: { cli: string; sessionId: string }; caller?: { cli: string; sessionId: string; pid?: number; providerPid?: number; canonicalHarness?: boolean }; includeRetired?: boolean;
   processTable?: () => Map<number, { ppid: number }> } = {}) {
   const { releaseFor } = options;
   if (releaseFor !== undefined && (!options.project || !NAME_RE.test(releaseFor) || options.includeRetired))
@@ -211,9 +211,14 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   const all = [...rows.values()].filter(i => options.includeRetired || !retired.has(i.name) || i.state === "held").sort((a, b) => a.name.localeCompare(b.name));
   const identities = all.filter(i => (!options.project || inProject.has(i.name)) && (!releaseFor || i.name === releaseFor));
   const selected = identities[0];
+  // T1148: a sandbox may not read the holder process (EPERM), so the holder's own conversation sees its lease as unknown. It
+  // gets its proof when it names the lease's exact harness and session. Only the proof: state and claimability stay unknown.
+  const lease = releaseFor ? leases.find(l => l.name === releaseFor && l.released_at === null) : undefined;
+  const ownUnread = selected?.state === "unknown" && !!lease && !!options.releaseBy && lease.cli === options.releaseBy.cli
+    && lease.session_id === options.releaseBy.sessionId && evidenceByPid.get(lease.holder_pid)?.alive === null;
   return { host: config.host as string, schema_version: schema, observed_at: new Date(now).toISOString(), advisory: true,
     ...(options.project ? { project: options.project } : {}),
-    ...(releaseFor && { release_request_id: true, release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
+    ...(releaseFor && { release_request_id: true, release_proof: (selected?.state === "held" || ownUnread) && !selected!.retired && selected.registered ? proof : null }),
     identities };
 }
 

@@ -31,6 +31,10 @@ export declare function listIdentityStatus(home: string, options?: {
     inspect?: (pid: number) => ProcessEvidence;
     project?: string;
     releaseFor?: string;
+    releaseBy?: {
+        cli: string;
+        sessionId: string;
+    };
     caller?: {
         cli: string;
         sessionId: string;

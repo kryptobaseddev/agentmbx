@@ -9,6 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { listIdentityStatus } from "../src/identity-status.ts";
 import { canonical, signData, ulid } from "../src/crypto.ts";
 import { runRpcVerb } from "../src/daemon-rpc.ts";
 import { identityReceiptJson } from "../src/cli-ops.ts";
@@ -261,6 +262,15 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
   const listed = await rpc("identity.list", { project: f.project, release_for: name });
   assert.deepEqual(listed.ok && (listed.data as Record<string, unknown>).release_proof, proof);
   assert.deepEqual(out(await f.call(c, "mbx_identity", { action: "list", release_for: name })).release_proof, proof);
+  // T1148: a sandbox cannot read the holder process. Only the recorded holder's own conversation still gets the proof.
+  const hidden = (releaseBy?: { cli: string; sessionId: string }, alive: null | false = null) =>
+    listIdentityStatus(f.home, { project: f.project, releaseFor: name, inspect: () => ({ alive, start: null }), ...(releaseBy ? { releaseBy } : {}) });
+  assert.deepEqual(hidden({ cli: "claude", sessionId: session }).release_proof, proof);
+  assert.deepEqual([hidden({ cli: "claude", sessionId: session }).identities[0]!.state, hidden({ cli: "claude", sessionId: session }).identities[0]!.claimable], ["unknown", false]);
+  assert.equal(hidden().release_proof, null);
+  assert.equal(hidden({ cli: "claude", sessionId: "someone-else" }).release_proof, null);
+  assert.equal(hidden({ cli: "codex", sessionId: session }).release_proof, null);
+  assert.equal(hidden({ cli: "claude", sessionId: session }, false).release_proof, null, "a holder proven gone is not an unread one");
   const release = (epoch: string, gen: string) => cli("release", "--cli", "claude", "--session", session, "--expected-epoch", epoch, "--expected-generation", gen);
   assert.equal((await release("0", proof.generation)).json.error_code, "LEAD_EPOCH_STALE");
   assert.notEqual((await release("1", proof.generation)).code, 0, "a live head cannot replace the issuing epoch");

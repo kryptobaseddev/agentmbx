@@ -144,7 +144,7 @@ Messages
   agentmbx statusline <claude|codex|kimi|opencode|grok|copilot|cursor|gemini>   render one MBX segment from the HUD snapshot (T313)
   agentmbx statusline suggest [--cli <provider>] [--session <id>] [--json] [--apply]   preview a status line change, write only with --apply
   agentmbx probe [--project <dir>] [--deadline 120s] [--require-idle-wake] [--only a,b] [--exclude glob] [--plan] [--json]   autonomy probe: every live leased identity must answer the [mbx-probe] request with no human prompt (T388 gate; T392, T445)
-  agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
+  agentmbx identity list [--project <dir> [--release-for <name> [--cli <provider> --session <id>]]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
@@ -630,7 +630,8 @@ async function run(argv: string[]) {
     };
     if (pos[0] === "list" && pos.length === 1) {
       const project = (o.project as string[] | undefined)?.[0];
-      const result = listIdentityStatus(defaultHome(), { project: project ? projectOf(project) : undefined, includeRetired: !!o.all, releaseFor: str("release-for") });
+      const result = listIdentityStatus(defaultHome(), { project: project ? projectOf(project) : undefined, includeRetired: !!o.all, releaseFor: str("release-for"),
+        ...(str("cli") && str("session") ? { releaseBy: { cli: str("cli")!, sessionId: str("session")! } } : {}) });
       if (o.json) return console.log(JSON.stringify(result, null, 2));
       console.log(`Identities on ${result.host}${project ? ` for ${projectOf(project)}` : ""} (advisory snapshot; claims recheck ownership)`);
       if (!result.identities.length) console.log("No local identities.");
