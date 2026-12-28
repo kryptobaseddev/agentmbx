@@ -4,6 +4,8 @@ export declare const NEXUS_LINK_FILE = "nexus.json";
 export declare const PRESENCE_PATH = "/v1/host/presence";
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
 export declare const PROJECT_IDS_FIELD = "project_ids";
+/** cleo-nexus T172: this host's AgentMBX version, shown on the Devices page. */
+export declare const HOST_STATUS_FIELD = "agentmbx";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */
 export declare const MAX_AGENTS_PER_POST = 50;
 /** cleo-nexus T197: at most 32 project ids per agent (an absent field means none). */
@@ -15,7 +17,7 @@ export declare const TTL_SECONDS = 180;
 /** A change is posted once it has held this long (and the daemon checks every CHECK_MS). */
 export declare const DEBOUNCE_MS = 2000;
 export declare const CHECK_MS = 5000;
-/** A rejected project_ids field is left out for this long, then tried again (the deployed schema may catch up). */
+/** A rejected optional field (project_ids, agentmbx) is left out for this long, then tried again (the deployed schema may catch up). */
 export declare const PROJECT_IDS_RETRY_MS: number;
 /** A released mailbox is still posted (as away) for this long; older ones, and never-held ones, are left out and age off Nexus by ttl. */
 export declare const RECENT_RELEASE_MS: number;
@@ -44,6 +46,7 @@ export interface PresenceState {
     next_attempt_ms: number;
     accepted: number | null;
     project_ids_rejected_at: string | null;
+    host_status_rejected_at: string | null;
 }
 /** The API origin, https only (plain http for a loopback test server). Throws with the reason. */
 export declare function parseApiUrl(url: string): string;
@@ -66,6 +69,20 @@ export declare function signHostRequest(key: KeyPair, r: {
     nowMs: number;
     nonce?: string;
 }): Record<string, string>;
+/**
+ * cleo-nexus T414: prove to Nexus that this host holds the key being enrolled. The text is built here, so a caller can get
+ * no other signature, and it starts with a purpose of its own, so no other AgentMBX or Nexus message can be mistaken for it.
+ */
+export declare function enrolProof(node: MbxNode, o: {
+    api: string;
+    org: string;
+    user: string;
+    nonce: string;
+}): {
+    signature: string;
+    ed25519_pub: string;
+    x25519_pub: string;
+};
 /** agentmbx cli names to Nexus harness names; anything that is not a known harness is left out. */
 export declare function harnessOf(cli: string | null | undefined): string | undefined;
 /** Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away. Never-held and long-released mailboxes are left out. */
@@ -83,6 +100,7 @@ export interface PostOutcome {
     accepted: number;
     error?: string;
     projectIdsDropped: boolean;
+    hostStatusDropped: boolean;
 }
 /** A 400 that names the project ids field: the deployed schema refuses unknown keys. */
 export declare const rejectsProjectIds: (status: number, text: string) => boolean;

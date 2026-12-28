@@ -455,6 +455,14 @@
     "bench-integration.test.ts"
    ]
   },
+  "cli:nexus enrol-proof": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "src/cli.ts nexus enrol-proof signs only the fixed nexus-host-enrol/v1 text for cleo login. test/nexus-presence.test.ts verifies the signature, refuses malformed input before signing, and runs the CLI once.",
+   "tests": [
+    "nexus-presence.test.ts"
+   ]
+  },
   "cli:nexus link": {
    "verdict": "keep",
    "review": "source-reviewed",

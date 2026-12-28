@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.125
+
+- **Certify a computer from your phone (T1120, T1145).** `agentmbx owner add-device <host> --phone` sends the request to the Cleo app. AgentMBX checks your phone's signed answer itself, then signs once. It needs owner autonomy on at that computer, and signs nothing if autonomy is off.
+- **No new "Always Allow" on the Mac.** This release ships the same signing helper as 0.5.124.
+- **`agentmbx nexus enrol-proof` (T1147)** lets `cleo login` prove that this computer holds the key it enrols. It signs one fixed text and nothing else.
+- **The Cleo Nexus Devices page can show this computer's AgentMBX version (T1147).** A server that doesn't know the field yet gets the report without it.
+- **Mail from older v1 relays survives a relay reset, and held mail is read in small pages (T1139).**
+- **One complete mailbox identity when several clients start at the same moment (T1140).**
+
 ## 0.5.124
 
 - **Safer mail delivery on older v1 relays (T879).** A successful HTTP response could erase outgoing mail before the relay confirmed storage. A message to several hosts could reach only the first one, and a receiver could discard mail it couldn't save. AgentMBX now waits for storage confirmation, keeps multi-host mail queued for direct delivery, and retries local write failures. It sets rejected mail aside so later messages can arrive. Once you pair a sender, AgentMBX checks its signature before delivering held mail. This update cannot recover copies already lost.

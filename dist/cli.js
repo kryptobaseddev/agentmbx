@@ -77,7 +77,7 @@ import { PROJECT_ID_RE, resolveProject } from "./project-key.js";
 import { readCloudEnrolment } from "./cloud-key.js";
 import { buildIdentityTakeover } from "./identity-takeover.js";
 import { heldByResumedConversation, heldByResumedMessage, publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
-import { armNexusPresence, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
+import { armNexusPresence, enrolProof, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
 import { armConversationLoopReports } from "./loop-detector.js";
 import { mcpStarting } from "./mcp-startup.js";
 import { hookDisconnectedNote, hookResumingNote, hookSessionIdentity } from "./hook-connection.js";
@@ -165,6 +165,8 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   publish this host's mailboxes to Cleo Nexus (cleocode.dev) under that host enrolment;
                   cleo login runs it after enrolling this host's key (T827); nothing secret is passed
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
+  agentmbx nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>
+                  sign the fixed enrolment text with this host's key, for cleo login (T1147); prints one JSON line
   agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus
   agentmbx pair [--ttl 10m]                         one-time pairing token (single use, default 10 min)
   agentmbx join <host|host:port> <TOKEN>            pair with the host that printed the token
@@ -521,7 +523,7 @@ async function run(argv) {
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "expected-generation": { type: "string" }, "request-id": { type: "string" }, "release-for": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
+            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, api: { type: "string" }, org: { type: "string" }, user: { type: "string" }, nonce: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
             before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" }, office: { type: "boolean" }, backlog: { type: "boolean" },
             target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" }
         } });
@@ -1594,6 +1596,13 @@ If the codes differ, do not approve: someone is in the middle.`);
                     return console.log(JSON.stringify(nexusStatus(node)));
                 return console.log(`linked to Cleo Nexus ${link.api_url} (enrolment ${link.enrolment_id}); the running daemon posts this host's mailboxes within seconds`);
             }
+            if (sub === "enrol-proof") {
+                const usage = "nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>";
+                const need = (k) => str(k) ?? die(usage);
+                const proof = enrolProof(node, { api: need("api"), org: need("org"), user: need("user"), nonce: need("nonce") });
+                node.store.audit("nexus.enrol_proof", { api_url: str("api"), org: str("org"), user: str("user") });
+                return console.log(JSON.stringify(proof));
+            }
             if (sub === "unlink") {
                 const had = removeNexusLink(node);
                 if (had)
@@ -1603,7 +1612,7 @@ If the codes differ, do not approve: someone is in the middle.`);
                 return console.log(had ? "unlinked from Cleo Nexus: no more presence posts" : "this host was not linked to Cleo Nexus");
             }
             if (sub !== "status")
-                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json]");
+                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json] | nexus enrol-proof");
             const st = nexusStatus(node);
             if (o.json)
                 return console.log(JSON.stringify(st, null, 2));

@@ -76,8 +76,8 @@ export declare function sessionClearanceSummary(r: SessionClearance): string;
  * The one way to get an owner signature: sign `canonicalJson` (the exact bytes receivers verify) after the human
  * approves. The file backend asks for the passphrase on /dev/tty; the macOS keychain backend shows a Touch ID / password
  * prompt whose text the helper derives from `canonicalJson` itself. `summary` is shown on the terminal so the human
- * knows what they are signing. `quiet`: the owner already answered elsewhere, so sign only if that opens no prompt here;
- * the helper itself refuses otherwise.
+ * knows what they are signing. `quiet`: the owner already answered elsewhere, so sign only when owner autonomy is on
+ * right before. Best effort: if autonomy is switched off in that instant, the helper shows its prompt and signs nothing unanswered.
  */
 export declare function ownerSignCanonical(home: string, canonicalJson: string, summary: string, quiet?: boolean): Promise<{
     sig: string;

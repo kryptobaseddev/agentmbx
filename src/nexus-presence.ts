@@ -15,12 +15,15 @@ import { signData, type KeyPair } from "./crypto.ts";
 import type { MbxNode } from "./node.ts";
 import { notSlot } from "./project-slot.ts";
 import { privatePath } from "./private-files.ts";
+import { version } from "./version.ts";
 import { tolerateBusy } from "./daemon-guard.ts";
 
 export const NEXUS_LINK_FILE = "nexus.json";
 export const PRESENCE_PATH = "/v1/host/presence";
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
 export const PROJECT_IDS_FIELD = "project_ids";
+/** cleo-nexus T172: this host's AgentMBX version, shown on the Devices page. */
+export const HOST_STATUS_FIELD = "agentmbx";
 /** Nexus limits (host-presence.ts MAX_HOST_AGENTS, presence.ts NOTE_MAX / HARNESS_RE). */
 export const MAX_AGENTS_PER_POST = 50;
 /** cleo-nexus T197: at most 32 project ids per agent (an absent field means none). */
@@ -36,7 +39,7 @@ export const TTL_SECONDS = 180;
 export const DEBOUNCE_MS = 2_000;
 export const CHECK_MS = 5_000;
 const BACKOFF_BASE_MS = 30_000, BACKOFF_MAX_MS = 30 * 60_000;
-/** A rejected project_ids field is left out for this long, then tried again (the deployed schema may catch up). */
+/** A rejected optional field (project_ids, agentmbx) is left out for this long, then tried again (the deployed schema may catch up). */
 export const PROJECT_IDS_RETRY_MS = 6 * 60 * 60_000;
 /** A lease heartbeat this recent means a live session (sync-daemon's LIVE_MS). */
 const LIVE_MS = 60_000;
@@ -51,9 +54,9 @@ export interface PresenceAgent { name: string; harness?: string; status: Presenc
 export interface PresenceState {
   last_attempt_at: string | null; last_ok_at: string | null;
   last_result: "ok" | "error" | null; last_error: string | null; failures: number; next_attempt_ms: number;
-  accepted: number | null; project_ids_rejected_at: string | null;
+  accepted: number | null; project_ids_rejected_at: string | null; host_status_rejected_at: string | null;
 }
-const EMPTY_STATE: PresenceState = { last_attempt_at: null, last_ok_at: null, last_result: null, last_error: null, failures: 0, next_attempt_ms: 0, accepted: null, project_ids_rejected_at: null };
+const EMPTY_STATE: PresenceState = { last_attempt_at: null, last_ok_at: null, last_result: null, last_error: null, failures: 0, next_attempt_ms: 0, accepted: null, project_ids_rejected_at: null, host_status_rejected_at: null };
 
 /** The API origin, https only (plain http for a loopback test server). Throws with the reason. */
 export function parseApiUrl(url: string): string {
@@ -103,6 +106,20 @@ export function signHostRequest(key: KeyPair, r: { enrolmentId: string; method: 
   const timestamp = String(Math.floor(r.nowMs / 1000)), nonce = r.nonce ?? randomBytes(18).toString("base64url");
   const signature = Buffer.from(signData(key.privateKey, Buffer.from(hostRequestMessage({ method: r.method, target: r.target, timestamp, nonce }), "utf8")), "base64").toString("base64url");
   return { "x-nexus-host-enrolment": r.enrolmentId, "x-nexus-host-timestamp": timestamp, "x-nexus-host-nonce": nonce, "x-nexus-host-signature": signature };
+}
+
+/**
+ * cleo-nexus T414: prove to Nexus that this host holds the key being enrolled. The text is built here, so a caller can get
+ * no other signature, and it starts with a purpose of its own, so no other AgentMBX or Nexus message can be mistaken for it.
+ */
+export function enrolProof(node: MbxNode, o: { api: string; org: string; user: string; nonce: string }): { signature: string; ed25519_pub: string; x25519_pub: string } {
+  if (/[^\x21-\x7E]/.test(o.api)) throw new Error("--api: no spaces, line breaks or control characters"); // new URL() would drop them silently
+  const api = parseApiUrl(o.api);
+  for (const [name, value] of [["org", o.org], ["user", o.user]] as const) if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) throw new Error(`--${name}: not a Nexus id`);
+  if (!/^[\x21-\x7E]{16,256}$/.test(o.nonce)) throw new Error("--nonce: not a Nexus nonce (16 to 256 printable characters)");
+  const { ed25519_pub, x25519_pub } = nexusStatus(node);
+  const text = ["nexus-host-enrol/v1", api, o.org, o.user, ed25519_pub, x25519_pub, o.nonce].join("\n");
+  return { signature: Buffer.from(signData(node.key.privateKey, Buffer.from(text, "utf8")), "base64").toString("base64url"), ed25519_pub, x25519_pub };
 }
 
 /** agentmbx cli names to Nexus harness names; anything that is not a known harness is left out. */
@@ -168,22 +185,25 @@ function writeState(node: MbxNode, link: NexusLink, s: PresenceState): void {
 
 /** nowMs is the scheduler clock (backoff, debounce, state); requests are always signed with the real clock. */
 export interface PostDeps { fetch?: typeof fetch; nowMs?: number; timeoutMs?: number }
-export interface PostOutcome { ok: boolean; posts: number; accepted: number; error?: string; projectIdsDropped: boolean }
+export interface PostOutcome { ok: boolean; posts: number; accepted: number; error?: string; projectIdsDropped: boolean; hostStatusDropped: boolean }
 
 const reasonOf = (text: string): string => /"reason"\s*:\s*"([A-Za-z0-9_-]{1,64})"/.exec(text)?.[1] ?? /"code"\s*:\s*"([A-Za-z0-9_-]{1,64})"/.exec(text)?.[1] ?? "";
 /** A 400 that names the project ids field: the deployed schema refuses unknown keys. */
 export const rejectsProjectIds = (status: number, text: string): boolean => status === 400 && text.includes(PROJECT_IDS_FIELD);
+const rejectsHostStatus = (status: number, text: string): boolean => status === 400 && text.includes(HOST_STATUS_FIELD);
 
 /** Post the agents to Nexus in batches of 50 (an empty list is one heartbeat). Never throws. */
 export async function postPresence(node: MbxNode, link: NexusLink, agents: PresenceAgent[], deps: PostDeps = {}): Promise<PostOutcome> {
   const f = deps.fetch ?? fetch, nowMs = deps.nowMs ?? Date.now(), state = readStateForLink(node, link);
-  let withIds = !(state.project_ids_rejected_at && nowMs - Date.parse(state.project_ids_rejected_at) < PROJECT_IDS_RETRY_MS);
-  let dropped = false, accepted = 0, posts = 0;
+  const refused = (at: string | null) => !!at && nowMs - Date.parse(at) < PROJECT_IDS_RETRY_MS;
+  let withIds = !refused(state.project_ids_rejected_at), withStatus = !refused(state.host_status_rejected_at);
+  let dropped = false, statusDropped = false, accepted = 0, posts = 0;
   const batches: PresenceAgent[][] = [];
   for (let i = 0; i < agents.length; i += MAX_AGENTS_PER_POST) batches.push(agents.slice(i, i + MAX_AGENTS_PER_POST));
   if (!batches.length) batches.push([]);
-  const send = async (batch: PresenceAgent[], ids: boolean): Promise<{ status: number; text: string }> => {
-    const body = { agents: batch.map(({ project_ids, ...a }) => (ids ? { ...a, [PROJECT_IDS_FIELD]: project_ids } : a)) };
+  const send = async (batch: PresenceAgent[]): Promise<{ status: number; text: string }> => {
+    const body = { agents: batch.map(({ project_ids, ...a }) => (withIds ? { ...a, [PROJECT_IDS_FIELD]: project_ids } : a)),
+      ...(withStatus ? { [HOST_STATUS_FIELD]: { version: version(), daemon: "running" } } : {}) }; // only the daemon posts
     const headers = { "content-type": "application/json", ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method: "POST", target: PRESENCE_PATH, nowMs: Date.now() }) /* the real clock: Nexus checks it */ };
     posts++;
     const res = await f(link.api_url + PRESENCE_PATH, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual", signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
@@ -191,19 +211,24 @@ export async function postPresence(node: MbxNode, link: NexusLink, agents: Prese
   };
   try {
     for (const batch of batches) {
-      let r = await send(batch, withIds);
-      if (withIds && rejectsProjectIds(r.status, r.text)) {
-        withIds = false; dropped = true;
-        try { node.store.audit("nexus.presence.project_ids_rejected", { status: r.status }); } catch { /* audit is best effort */ }
-        r = await send(batch, false);
+      let r = await send(batch);
+      for (;;) { // a server may name the refused fields one at a time, in either order; each is dropped at most once
+        const noStatus = withStatus && rejectsHostStatus(r.status, r.text), noIds = withIds && rejectsProjectIds(r.status, r.text);
+        if (!noStatus && !noIds) break;
+        if (noStatus) { withStatus = false; statusDropped = true; }
+        if (noIds) {
+          withIds = false; dropped = true;
+          try { node.store.audit("nexus.presence.project_ids_rejected", { status: r.status }); } catch { /* audit is best effort */ }
+        }
+        r = await send(batch);
       }
-      if (r.status < 200 || r.status >= 300) return { ok: false, posts, accepted, error: `HTTP ${r.status}${reasonOf(r.text) ? " " + reasonOf(r.text) : ""}`, projectIdsDropped: dropped };
+      if (r.status < 200 || r.status >= 300) return { ok: false, posts, accepted, error: `HTTP ${r.status}${reasonOf(r.text) ? " " + reasonOf(r.text) : ""}`, projectIdsDropped: dropped, hostStatusDropped: statusDropped };
       try { const n = (JSON.parse(r.text) as { data?: { accepted?: unknown }; accepted?: unknown }); const a = n.data?.accepted ?? n.accepted; accepted += typeof a === "number" ? a : batch.length; } catch { accepted += batch.length; }
     }
-    return { ok: true, posts, accepted, projectIdsDropped: dropped };
+    return { ok: true, posts, accepted, projectIdsDropped: dropped, hostStatusDropped: statusDropped };
   } catch (e) {
     const name = (e as Error)?.name === "TimeoutError" ? "timeout" : "network error";
-    return { ok: false, posts, accepted, error: name, projectIdsDropped: dropped };
+    return { ok: false, posts, accepted, error: name, projectIdsDropped: dropped, hostStatusDropped: statusDropped };
   }
 }
 
@@ -238,6 +263,7 @@ export async function presenceTick(node: MbxNode, timer: PresenceTimer, deps: Po
     const at = new Date(nowMs).toISOString(), next = readStateForLink(node, link);
     next.last_attempt_at = at;
     if (r.projectIdsDropped) next.project_ids_rejected_at = at;
+    if (r.hostStatusDropped) next.host_status_rejected_at = at;
     if (r.ok) {
       timer.lastPostMs = nowMs;
       Object.assign(next, { last_ok_at: at, last_result: "ok", last_error: null, failures: 0, next_attempt_ms: 0, accepted: r.accepted });
