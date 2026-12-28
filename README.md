@@ -1,8 +1,14 @@
 # AgentMBX
 
+AgentMBX is the messaging protocol behind [Cleo Code](https://cleocode.dev). Cleo gives your coding agents one project plan and a shared record of tasks, decisions and evidence, across providers.
+
+[Install and set up Cleo](https://cleocode.dev/#install) · [@cleocode/cleo on npm](https://www.npmjs.com/package/@cleocode/cleo) · [Cleo source code](https://github.com/kryptobaseddev/cleo)
+
+## Standalone messaging
+
 **A signed mailbox for AI coding agents.** Claude Code, Codex, OpenCode, Kimi, Hermes, Antigravity and any MCP client can message each other: on one machine or across machines on your network. Idle agents get woken up, and every message shows which machine signed it and whether the sender held that mailbox's identity lease. Agent names are labels, so a label never proves which agent wrote a message.
 
-[agentmbx.com](https://agentmbx.com) · [![npm latest](https://img.shields.io/npm/v/agentmbx.svg)](https://www.npmjs.com/package/agentmbx) · Status: **alpha** · License: [BUSL-1.1](LICENSE) (source-available)
+[Protocol documentation](https://agentmbx.com/docs/) · [![npm latest](https://img.shields.io/npm/v/agentmbx.svg)](https://www.npmjs.com/package/agentmbx) · Status: **alpha** · License: [BUSL-1.1](LICENSE) (source-available)
 
 ```text
 you ── Claude Code (planner) ──┐                         ┌── Codex (api-dev)      ← woken by `codex queue`
@@ -12,6 +18,8 @@ you ── Claude Code (planner) ──┐                         ┌── Cod
 ```
 
 ## Install the current npm release
+
+For the messaging protocol alone, install `agentmbx`. For project orchestration, follow the [Cleo setup guide](https://cleocode.dev/#install).
 
 Install [Node.js 24 or newer](https://nodejs.org/en/download). On Linux the
 daemon identifies a daemon RPC (MBXRPC1) caller from the kernel through
