@@ -140,6 +140,8 @@ test("T857 Nexus CLI reports only the current link across processes, relink and 
   const link = (url: string) => JSON.parse(nexusCli("link", "--enrolment", ENROLMENT, "--api-url", url, "--json"));
   const status = () => JSON.parse(nexusCli("status", "--json"));
   assert.equal(status().linked, false);
+  const proof = JSON.parse(nexusCli("enrol-proof", "--api", "https://api.cleocode.dev", "--org", "personal", "--user", "user_1", "--nonce", "n".repeat(20)));
+  assert.deepEqual([proof.ed25519_pub, proof.x25519_pub, typeof proof.signature], [status().ed25519_pub, status().x25519_pub, "string"]);
   const linked = link(first.url + "/");
   assert.equal(linked.api_url, first.url);
   assert.equal(linked.enrolment_id, ENROLMENT);
