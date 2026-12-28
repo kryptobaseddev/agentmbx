@@ -111,6 +111,8 @@ export function signHostRequest(key, r) {
  * no other signature, and it starts with a purpose of its own, so no other AgentMBX or Nexus message can be mistaken for it.
  */
 export function enrolProof(node, o) {
+    if (/[^\x21-\x7E]/.test(o.api))
+        throw new Error("--api: no spaces, line breaks or control characters"); // new URL() would drop them silently
     const api = parseApiUrl(o.api);
     for (const [name, value] of [["org", o.org], ["user", o.user]])
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(value))
@@ -213,18 +215,22 @@ export async function postPresence(node, link, agents, deps = {}) {
     try {
         for (const batch of batches) {
             let r = await send(batch);
-            if (withStatus && rejectsHostStatus(r.status, r.text)) {
-                withStatus = false;
-                statusDropped = true;
-                r = await send(batch);
-            }
-            if (withIds && rejectsProjectIds(r.status, r.text)) {
-                withIds = false;
-                dropped = true;
-                try {
-                    node.store.audit("nexus.presence.project_ids_rejected", { status: r.status });
+            for (;;) { // a server may name the refused fields one at a time, in either order; each is dropped at most once
+                const noStatus = withStatus && rejectsHostStatus(r.status, r.text), noIds = withIds && rejectsProjectIds(r.status, r.text);
+                if (!noStatus && !noIds)
+                    break;
+                if (noStatus) {
+                    withStatus = false;
+                    statusDropped = true;
                 }
-                catch { /* audit is best effort */ }
+                if (noIds) {
+                    withIds = false;
+                    dropped = true;
+                    try {
+                        node.store.audit("nexus.presence.project_ids_rejected", { status: r.status });
+                    }
+                    catch { /* audit is best effort */ }
+                }
                 r = await send(batch);
             }
             if (r.status < 200 || r.status >= 300)

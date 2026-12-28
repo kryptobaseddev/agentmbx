@@ -113,6 +113,7 @@ export function signHostRequest(key: KeyPair, r: { enrolmentId: string; method: 
  * no other signature, and it starts with a purpose of its own, so no other AgentMBX or Nexus message can be mistaken for it.
  */
 export function enrolProof(node: MbxNode, o: { api: string; org: string; user: string; nonce: string }): { signature: string; ed25519_pub: string; x25519_pub: string } {
+  if (/[^\x21-\x7E]/.test(o.api)) throw new Error("--api: no spaces, line breaks or control characters"); // new URL() would drop them silently
   const api = parseApiUrl(o.api);
   for (const [name, value] of [["org", o.org], ["user", o.user]] as const) if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) throw new Error(`--${name}: not a Nexus id`);
   if (!/^[\x21-\x7E]{16,256}$/.test(o.nonce)) throw new Error("--nonce: not a Nexus nonce (16 to 256 printable characters)");
@@ -211,10 +212,14 @@ export async function postPresence(node: MbxNode, link: NexusLink, agents: Prese
   try {
     for (const batch of batches) {
       let r = await send(batch);
-      if (withStatus && rejectsHostStatus(r.status, r.text)) { withStatus = false; statusDropped = true; r = await send(batch); }
-      if (withIds && rejectsProjectIds(r.status, r.text)) {
-        withIds = false; dropped = true;
-        try { node.store.audit("nexus.presence.project_ids_rejected", { status: r.status }); } catch { /* audit is best effort */ }
+      for (;;) { // a server may name the refused fields one at a time, in either order; each is dropped at most once
+        const noStatus = withStatus && rejectsHostStatus(r.status, r.text), noIds = withIds && rejectsProjectIds(r.status, r.text);
+        if (!noStatus && !noIds) break;
+        if (noStatus) { withStatus = false; statusDropped = true; }
+        if (noIds) {
+          withIds = false; dropped = true;
+          try { node.store.audit("nexus.presence.project_ids_rejected", { status: r.status }); } catch { /* audit is best effort */ }
+        }
         r = await send(batch);
       }
       if (r.status < 200 || r.status >= 300) return { ok: false, posts, accepted, error: `HTTP ${r.status}${reasonOf(r.text) ? " " + reasonOf(r.text) : ""}`, projectIdsDropped: dropped, hostStatusDropped: statusDropped };

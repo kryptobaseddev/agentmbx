@@ -305,6 +305,24 @@ test("T1147: posts carry the AgentMBX version; a server that refuses the field g
   }
 });
 
+test("T1147: refused fields are dropped once each, whichever the server names first or both at once", async (t) => {
+  for (const order of [["project_ids", "agentmbx"], ["agentmbx", "project_ids"], ["both"]]) {
+    const node = home(t), link = writeNexusLink(node.home, ENROLMENT, "http://127.0.0.1:1"), bodies: string[] = [];
+    addMailbox(node, "claude-dev", { cli: "claude", project: "019a1b2c3d4e" });
+    const answer = (async (_: string, init: RequestInit) => {
+      const body = String(init.body), has = (f: string) => body.includes(`"${f}":`);
+      bodies.push(body);
+      const named = order[0] === "both" ? ["project_ids", "agentmbx"].filter(has) : order.filter(has).slice(0, 1);
+      return named.length ? Response.json({ error: `Unrecognized key(s): ${named.join(", ")}` }, { status: 400 }) : Response.json({ data: { accepted: 1 } });
+    }) as typeof fetch;
+    const r = await postPresence(node, link, presenceAgents(node), { fetch: answer });
+    assert.deepEqual([r.ok, r.posts, r.projectIdsDropped, r.hostStatusDropped], [true, order.length + 1, true, true], order.join());
+    assert.equal(/"(project_ids|agentmbx)":/.test(bodies.at(-1)!), false);
+    const always = (async () => Response.json({ error: "project_ids agentmbx" }, { status: 400 })) as unknown as typeof fetch;
+    assert.equal((await postPresence(node, link, presenceAgents(node), { fetch: always })).posts, 2, "a server that keeps refusing ends the post");
+  }
+});
+
 test("T1147: the enrolment proof signs only the fixed text, with this host's keys", (t) => {
   const node = home(t), ok = { api: "https://api.cleocode.dev/", org: "personal", user: "user_1", nonce: "n".repeat(43) };
   const proof = enrolProof(node, ok), key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: proof.ed25519_pub }, format: "jwk" });
@@ -312,7 +330,8 @@ test("T1147: the enrolment proof signs only the fixed text, with this host's key
   assert.equal(proof.x25519_pub, Buffer.from(node.encKey.publicKey, "base64").toString("base64url"));
   const text = `nexus-host-enrol/v1\nhttps://api.cleocode.dev\npersonal\nuser_1\n${proof.ed25519_pub}\n${proof.x25519_pub}\n${ok.nonce}`;
   assert.ok(verify(null, Buffer.from(text), key, Buffer.from(proof.signature, "base64url")));
-  for (const bad of [{ api: "http://api.cleocode.dev" }, { api: "https://api.cleocode.dev/x" }, { org: "a\nb" }, { org: "" }, { user: "u 1" }, { nonce: "short" }, { nonce: "n".repeat(20) + "\n" }])
+  for (const bad of [{ api: "http://api.cleocode.dev" }, { api: "https://api.cleocode.dev/x" }, { org: "a\nb" }, { org: "" }, { user: "u 1" }, { nonce: "short" }, { nonce: "n".repeat(20) + "\n" },
+    { api: "https://api.cleo\ncode.dev" }, { api: "https://api.cleocode.dev\r\n" }, { api: " https://api.cleocode.dev" }])
     assert.throws(() => enrolProof(node, { ...ok, ...bad }), JSON.stringify(bad));
 });
 
