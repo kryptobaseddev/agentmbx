@@ -27,7 +27,7 @@ jobs:
           t cleo --version
           mkdir -p "$HOME/demo" && cd "$HOME/demo"
           git init -q -b main . && git config user.email demo@example.com && git config user.name Demo
-          echo '# demo' > README.md; printf '{"name":"demo","version":"1.0.0","type":"module","scripts":{"test":"node --test"}}' > package.json; git add . && git commit -qm 'first'
+          echo '# demo' > README.md; printf '{"name":"demo","version":"1.0.0","type":"module","scripts":{"test":"node --test","lint":"node --check hello.js"}}' > package.json; git add . && git commit -qm 'first'
           t cleo init
           t cleo briefing
           t cleo session start
