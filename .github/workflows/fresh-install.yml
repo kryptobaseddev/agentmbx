@@ -18,7 +18,7 @@ jobs:
       - name: README commands, one task to done without a pull request
         shell: bash
         env:
-          VERSION: '2026.12.19'
+          VERSION: '2026.12.20-canary.3'
         run: |
           set +e +o pipefail
           t() { local s=$(date +%s); echo "::group::$*"; "$@"; local c=$?; echo "::endgroup::"; echo "RESULT exit=$c seconds=$(( $(date +%s) - s )) :: $(echo "$*" | cut -c1-90)"; return 0; }
