@@ -2384,7 +2384,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     inputSchema: { query: z.string().min(2).max(200).optional(), limit: z.number().int().min(1).max(50).optional(),
       metadata: z.boolean().optional(), tasks: z.array(z.string()).min(1).max(10).optional(), project: z.string().min(1).max(1024).optional(),
       exact: z.boolean().optional().describe("return one exact source substring by stable ID; refuse missing, ambiguous or truncated matches") },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: false },
   }, ({ query, limit, metadata, tasks, project, exact }) => {
     const { agent } = current();
     if (exact) {

@@ -49,7 +49,7 @@ async function analyze() {
     const { body, authority, origin, trust, received_at, reply_to, ...rest } = row;
     return { ...rest, facts: ["x".repeat(FACT_BYTES)], content_omitted: true, reason: "THREAD_DIGEST_V1" };
   }));
-  const outlineTokens = await tokenCounts(comparableRows.map((row) => ({ id: row.id, content_omitted: true, reason: "THREAD_OUTLINE_V1" })));
+  const outlineTokens = await tokenCounts(comparableRows.map((row) => ({ id: row.id, content_omitted: true, reason: "THREAD_OUTLINE_V1", open: { tool: "mbx_read", ids: [row.id] } })));
   const threads = new Map();
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i], token = fullTokens[i], sender = row.from_addr.split("@")[0];

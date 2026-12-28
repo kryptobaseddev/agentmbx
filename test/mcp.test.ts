@@ -74,7 +74,8 @@ test("T1113: MCP tool hints match delivery changes on single messages and thread
   t.after(async () => { await c.close(); n.close(); rmSync(home, { recursive: true, force: true }); });
   const { tools } = await c.listTools();
   const hints = (name: string) => tools.find(tool => tool.name === name)!.annotations;
-  for (const name of ["mbx_inbox", "mbx_search", "mbx_replay", "mbx_delivery", "mbx_receipts"]) assert.equal(hints(name)?.readOnlyHint, true, name);
+  for (const name of ["mbx_inbox", "mbx_replay", "mbx_delivery", "mbx_receipts"]) assert.equal(hints(name)?.readOnlyHint, true, name);
+  assert.equal(hints("mbx_search")?.readOnlyHint, false, "exact search records body disclosure");
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await c.callTool({ name, arguments: args });
     assert.notEqual(result.isError, true, textOf(result));

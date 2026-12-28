@@ -15,7 +15,7 @@ export function threadOutline(messages, openIds, view = OUTLINE) {
       const { metadata, ...row } = message;
       return row;
     }
-    return { id: message.id, content_omitted: true, reason: "THREAD_OUTLINE_V1" };
+    return { id: message.id, content_omitted: true, reason: "THREAD_OUTLINE_V1", open: { tool: "mbx_read", ids: [message.id] } };
   });
 }
 
@@ -52,7 +52,8 @@ export async function verifyOutlineFixture(messages = createDigestFixture()) {
     if (fullById.get(message.id)?.body !== message.body) throw new Error(`full replay body mismatch ${message.id}`);
     if (recall[i].id !== message.id || recall[i].text !== `required-fact-${i}:`) throw new Error(`fact retrieval mismatch ${message.id}`);
     if (openIds.has(message.id) && outline[i].body !== message.body) throw new Error(`open delivery body mismatch ${message.id}`);
-    if (!openIds.has(message.id) && (outline[i].content_omitted !== true || outline[i].reason !== "THREAD_OUTLINE_V1")) throw new Error(`missing outline marker ${message.id}`);
+    if (!openIds.has(message.id) && (outline[i].content_omitted !== true || outline[i].reason !== "THREAD_OUTLINE_V1"
+      || outline[i].open?.tool !== "mbx_read" || outline[i].open?.ids?.[0] !== message.id)) throw new Error(`missing outline marker ${message.id}`);
   }
   const fullTokens = await tokens(pages(full), encoding);
   const outlineTokens = await tokens(pages(outline), encoding);

@@ -27,7 +27,7 @@ The protocol MUST preserve open deliveries and full replay, keep stable-ID exact
 
 ## Outline algorithm
 
-For each visible message, first preserve every open or unacknowledged delivery in full. For every other message, return only its stable `id` with `content_omitted: true` and `reason: "THREAD_OUTLINE_V1"`; omit every other field only in this view. Exact full replay by stable ID remains available for every message and returns all original fields, bodies, and envelopes. Each elided row includes `open: {tool: "mbx_read", ids: [<id>]}` so the caller can open it.
+For each visible message, first preserve every open or unacknowledged delivery in full. For every other message, return only its stable `id` with `content_omitted: true` and `reason: "THREAD_OUTLINE_V1"`; omit every other field only in this view. Full replay remains available for every message and returns all original compact-row fields and bodies; `mbx_read` returns the exact body and signed envelope by stable ID. Each elided row includes `open: {tool: "mbx_read", ids: [<id>]}` so the caller can open it.
 
 The view carries no facts that the caller did not request. No recent-message full-body allowance is required by the model.
 
@@ -52,17 +52,17 @@ The passing fixture proves:
 - All 10,000 exact required facts are retrieved once by stable ID, with no prefix collision.
 - Every elided row has a stable ID and `content_omitted: true` with `reason: "THREAD_OUTLINE_V1"`.
 - Every open row retains its exact body.
-- Full replay returns every exact body and envelope.
-- Exact retrieval plus outline plus query tokens is 771,350 against 1,925,775 full replay tokens, a 59.94599576793759% reduction.
+- Full replay returns every exact body, and stable-ID read returns every exact body and envelope.
+- The pre-`open`-parity fixture measured exact retrieval plus outline plus query tokens at 771,350 against 1,925,775 full replay tokens, a 59.94599576793759% reduction. This is historical until the corrected fixture runs with production `open` instructions included.
 - Unknown views and ambiguous or missing exact matches are refused.
 - A second independently implemented harness adapter returns identical outlines and recall results.
 - Outline pages neither mix with nor commit the full-replay checkpoint.
 
 ## Break-even
 
-At one open by ID per message, the fixture retains 59.94599576793759% net reduction. It falls below 50% at 1.5829338811534657 opens/message and below zero at 4.513429201856502 opens/message.
+The historical pre-`open`-parity fixture retained 59.94599576793759% net reduction at one open by ID per message. It fell below 50% at 1.5829338811534657 opens/message and below zero at 4.513429201856502 opens/message. Recompute these thresholds with the corrected fixture before using them as acceptance evidence.
 
-The real-size model uses mean full-row cost 389.5852285601769 tokens plus the fixture's per-query cost. It falls below 50% at 10,749.463000631018 opens/message and below zero at 26,823.668439949168 opens/message. These are model thresholds, not a real-harness saving proof. Real harness programs must demonstrate that they select the right message without being told its ID.
+The historical real-size model uses mean full-row cost 389.5852285601769 tokens plus the fixture's per-query cost. It falls below 50% at 10,749.463000631018 opens/message and below zero at 26,823.668439949168 opens/message. These are model thresholds, not a real-harness saving proof, and the real-mailbox model now also needs a permitted aggregate-only rerun with production `open` instructions. Real harness programs must demonstrate that they select the right message without being told its ID.
 
 ## Real-harness recall protocol
 
@@ -74,13 +74,13 @@ Measure the actual serialized prompt and tool I/O for outline, exact queries, st
 
 ## Real-mailbox upper bound
 
-The aggregate-only estimate at source sha256 `9abef71db46594d91e107ab6086fd41478dfa47d73c904c4a17dc26e4783baf7` covered 33,011 messages and 16,414 threads with 12,524,546 full replay tokens. Preserving 2,438 messages with any unacknowledged delivery in full and using minimal stable-ID outlines modeled 2,074,441 tokens, an 83.437% reduction before exact retrieval. This is an upper bound, not a semantic recall or production token claim.
+The aggregate-only estimate at source sha256 `9abef71db46594d91e107ab6086fd41478dfa47d73c904c4a17dc26e4783baf7` covered 33,011 messages and 16,414 threads with 12,524,546 full replay tokens. Preserving 2,438 messages with any unacknowledged delivery in full and using minimal stable-ID outlines modeled 2,074,441 tokens, an 83.437% reduction before exact retrieval. This historical pre-`open`-parity estimate is an upper bound, not a semantic recall or production token claim; rerun the corrected aggregate model before citing a new figure.
 
 ## Implementation and verification
 
 The committed protocol preserves unacknowledged deliveries in full, omits acknowledged bodies by stable ID with `mbx_read` instructions, and refuses missing, ambiguous or truncated exact matches. Default replay bytes and cursor scopes are unchanged.
 
-At `e44e9ebd`, verification passed replay 14/14, cli-replay 3/3, mcp-replay 7/7, search 6/6, typecheck and build. Commit `34e6f147` adds the source-reviewed disclosure fix and CLI/MCP regressions for session taint, unchanged delivery state, and no stdout when the disclosure commit fails. Non-author source review found no remaining blocker. The new focused tests have not executed because local memory admission refused them, and generated dist has not been rebuilt while local heavy work is closed. These remain required before the single PR push; syntax and diff checks alone are not completion evidence.
+At `e44e9ebd`, verification passed replay 14/14, cli-replay 3/3, mcp-replay 7/7, search 6/6, typecheck and build. Commit `34e6f147` adds the source-reviewed disclosure fix and CLI/MCP regressions for session taint, unchanged delivery state, and no stdout when the disclosure commit fails. A later self-audit corrected the MCP search annotation because exact retrieval writes disclosure, and made both token models include production `open` instructions. Those corrections and the earlier focused tests have not executed, and generated dist has not been rebuilt while local heavy work is closed. These remain required before the single PR push; syntax and diff checks alone are not completion evidence.
 
 ## Out-of-Scope
 
