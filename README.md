@@ -92,6 +92,10 @@ agentmbx remote watch --interval 30      # print each new unread message once; -
   path) and never printed. An expiring or refused access token is refreshed with the refresh token, and the rotated
   pair is saved at once. A revoked grant is forgotten and the command exits 3: run `remote login` again.
   `remote logout` removes the tokens.
+- **Task mail through Cleo Nexus.** Use `name@host` until all receivers are upgraded. For addresses like
+  `task:T123`, Nexus signs the project key so the same task number in another project cannot receive the mail.
+  Each upgraded daemon signs `/v1/host/presence?task_scope=1` on its regular heartbeat. If any intended receiver
+  lacks a fresh signed marker, Nexus refuses the entire task send before pushing to any host.
 - **Other hubs.** `--hub <url>` (or `MBX_REMOTE_HUB`) points at any hub that serves the same tools over Streamable
   HTTP MCP with OAuth 2.1. The last hub you signed in to becomes the default.
 - **Everything else.** `remote tools` lists what the connection may call; `remote call <tool> '<json>'` calls any of
