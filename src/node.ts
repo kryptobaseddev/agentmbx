@@ -1324,7 +1324,8 @@ export class MbxNode {
       replayQuery(this.store, agent, options, m => this.canSee(m, agent),
         m => m.from_addr.split("@")[1] ?? "", m => this.currentAuthority(m)));
   }
-  inbox(agent: string, opts: InboxOptions = {}): MessageRow[] {
+  /** Which copies an inbox call lists, before order and limit. */
+  private inboxFilter(agent: string, opts: InboxOptions): { where: string[]; args: string[] } {
     const where = ["d.agent=?"], args = [agent];
     if (!opts.all) where.push("d.state <> 'acked'");
     if (opts.since !== undefined) {
@@ -1346,6 +1347,10 @@ export class MbxNode {
     if (opts.live || opts.needsReply) where.push(LIVE_DELIVERY_SQL);
     // T927: archived copies are retired from the inbox; --all still lists them (with acked mail).
     else if (!opts.all) where.push(`NOT ${ARCHIVED_DELIVERY_SQL}`);
+    return { where, args };
+  }
+  inbox(agent: string, opts: InboxOptions = {}): MessageRow[] {
+    const { where, args } = this.inboxFilter(agent, opts);
     const order = (t: string) => opts.newest ? `${t}.ts DESC, ${t}.id DESC` : `${t}.ts, ${t}.id`;
     // T961: the page is chosen first on (ts, id) alone, then only its rows are read whole: sorting every unread message's full row
     // was most of the inbox's time on a large store. INDEXED BY: without ANALYZE stats SQLite takes the id key and reads each row.
@@ -1366,6 +1371,26 @@ export class MbxNode {
   }
 
   /**
+   * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+   * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
+   */
+  inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader = agent, now = Date.now()): { count: number; messages: MessageRow[] } | null {
+    if (opts.newest || shown.length < (opts.limit ?? 50)) return null;
+    const { where, args } = this.inboxFilter(agent, opts);
+    const { n } = this.store.db.prepare(`SELECT count(*) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE ${where.join(" AND ")}`).get(...args) as { n: number };
+    const count = n - shown.length;
+    if (count <= 0) return null;
+    const names = [agent, reader].flatMap((x) => [x, `${x}@${this.host}`]), listed = new Set(shown.map((m) => m.id));
+    const pressing = (m: MessageRow) => {
+      const e = JSON.parse(m.envelope) as Envelope;
+      return e.needs_reply || e.kind === "alert" || e.meta.mentions.some((x) => names.includes(x));
+    };
+    const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - 3_600_000, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
+    const extra = [...this.inbox(agent, { ...opts, newest: true, limit: 5 }), ...recent.slice(5).filter(pressing)];
+    return { count, messages: [...new Map(extra.map((m) => [m.id, m])).values()].filter((m) => !listed.has(m.id)) };
+  }
+
+  /**
    * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
    * for projects whose current owner-signed lead, designated on this host, is `agent`. Re-derived on every call from the signed lead
    * record and the lease, so a replaced or revoked lead, a released or taken-over lease, a role label or a folder grants nothing.
@@ -1381,7 +1406,7 @@ export class MbxNode {
     return [...new Set(rows.flatMap((r) => [projectSlug(r.project), projectSlug(r.project_key ?? undefined)]).filter((x): x is string => !!x))];
   }
 
-  projectInboxes(agent: string, opts: InboxOptions = {}): { project: ProjectMailbox; unread: number; messages: MessageRow[] }[] {
+  projectInboxes(agent: string, opts: InboxOptions = {}): { project: ProjectMailbox; unread: number; messages: MessageRow[]; }[] {
     if (!hasHeldScope(this.store, agent)) return [];
     return projectsLedBy(this, agent).map((project) => ({
       project,
@@ -2208,11 +2233,11 @@ export function formatMessage(m: MessageRow, policy?: string): string {
   ].filter(Boolean).join("\n");
 }
 
-export function summaryLine(m: MessageRow): string {
+export function summaryLine(m: MessageRow, address = (to: string): string => to): string {
   const e = JSON.parse(m.envelope) as Envelope;
   const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
   const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
-  return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
+  return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.map(address).join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
 }
 
 // ---- T507: stale-row sweep (dead MCP processes never run their cleanup) -----------------------

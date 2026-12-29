@@ -295,3 +295,33 @@ test("T970 AC1: mbx_project view=office lists the lead's office newest first, me
   d.close();
   assert.deepEqual(states, ["delivered", "delivered"]);
 });
+
+test("T1167: a cut project section names urgent mail sent to the project alias, and shows no slot of any project", async (t) => {
+  const w = world(t);
+  w.designate("agentmbx-lead"); w.designate("agentmbx-second", w.projB);
+  const first = w.send(["agentmbx"]);
+  const urgent = w.send(["agentmbx", "elsewhere"], { urgent: true, subject: "urgent for two projects" });
+  const typed = "pm-" + "0".repeat(32); // a subject is the sender's own text and stays as written
+  const alert = w.send(["agentmbx"], { kind: "alert", subject: typed });
+  const newest = Array.from({ length: 5 }, () => w.send(["agentmbx"])).reverse();
+  const lead = await w.connect(w.projA);
+  await call(lead, "mbx_identity", { action: "claim", name: "agentmbx-lead" });
+  const inbox = await call(lead, "mbx_inbox", { limit: 1 });
+  const [section] = json(inbox).project_inboxes;
+  assert.deepEqual(section.messages.map((m: Row) => m.id), [first]);
+  assert.equal(section.left_out.count, 7);
+  assert.deepEqual(section.left_out.messages.map((m: Row) => m.id), [...newest, alert, urgent]);
+  assert.match(textOf(inbox), /→ project:agentmbx,project:elsewhere .*urgent for two projects/);
+  assert.match(textOf(inbox), new RegExp(typed));
+  assert.doesNotMatch(JSON.stringify(inbox).replaceAll(typed, ""), /pm-[0-9a-f]{32}/);
+  // A project on a paired computer keeps its host; one without a short name is said to have none.
+  const writable = new DatabaseSync(join(w.home, "mbx.db"));
+  try {
+    writable.prepare("UPDATE messages SET envelope=json_set(envelope,'$.to[1]',?) WHERE id=?").run(`${"pm-" + "a".repeat(32)}@beta`, urgent);
+    writable.exec("UPDATE project_mailboxes SET alias=NULL WHERE alias='agentmbx'");
+  } finally { writable.close(); }
+  const unnamed = await call(lead, "mbx_inbox", { limit: 1 });
+  assert.match(textOf(unnamed), /→ project:\(no short name\),project:\(no short name\)@beta /);
+  assert.equal(json(unnamed).project_inboxes[0].project, "(no short name)");
+  assert.doesNotMatch(JSON.stringify(unnamed).replaceAll(typed, ""), /pm-[0-9a-f]{32}/);
+});

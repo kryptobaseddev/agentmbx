@@ -2700,17 +2700,27 @@ async function configureMcp(server, node, startupClosed, p) {
         const rows = node.inbox(agent, options);
         // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
         const sections = node.projectInboxes(agent, options);
-        const describe = (m) => { const p = node.policyFor(m, agent); return `${summaryLine(m)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
+        // A project mailbox is shown by its name, never by its slot, also when a message went to several of them (T1167).
+        const projectName = (box) => box?.alias ?? "(no short name)";
+        const named = (to) => {
+            const [name, host] = to.split("@");
+            return isSlotName(name) ? `project:${projectName(projectMailboxBySlot(node.store, name))}${host ? `@${host}` : ""}` : to;
+        };
+        const describe = (m) => { const p = node.policyFor(m, agent); return `${summaryLine(m, named)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
         const brief = (m) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m),
             ...taskHintFields(JSON.parse(m.envelope).meta?.task_refs), ...sourceFields(m) });
-        const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief) })) } : {};
-        const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}` : "\n(nothing)"}`);
+        const left = node.inboxLeftOut(agent, options, rows);
+        const leftOut = (l) => l ? { left_out: { count: l.count, messages: l.messages.map(brief) } } : {};
+        const leftText = (l) => l ? `\n${l.count} more not listed above. The newest of them, with urgent mail and requests from the last hour:\n${l.messages.map(describe).join("\n")}` : "";
+        const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, options, s.messages, agent)]));
+        const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectName(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(officeLeft.get(s.project.slot)) })) } : {};
+        const projectText = sections.map((s) => `Project mailbox ${projectName(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map(describe).join("\n")}${leftText(officeLeft.get(s.project.slot))}` : "\n(nothing)"}`);
         if (!rows.length && !sections.some((s) => s.messages.length))
             return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
         const age = node.ageSplit(agent); // T927: the live backlog by age, when any of it is older than a day
         const ageText = age.older ? ` (${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older)` : "";
-        const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
-        return text(`${[personal, ...projectText].join("\n\n")}\n\nRead one with mbx_read {"ids": ["<id>"]}.`, { messages: rows.map(brief), ...projectOut });
+        const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}${leftText(left)}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
+        return text(`${[personal, ...projectText].join("\n\n")}\n\nRead one with mbx_read {"ids": ["<id>"]}.`, { messages: rows.map(brief), ...leftOut(left), ...projectOut });
     });
     server.registerTool("mbx_read", {
         title: "Read mbx messages",
@@ -2823,7 +2833,7 @@ async function configureMcp(server, node, startupClosed, p) {
             throw new Error("provide query with optional limit and metadata, or tasks and project");
         const rows = node.search(query, limit ?? 10, agent);
         const ids = rows.map((r) => r.id);
-        return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
+        return text(rows.length ? rows.map((m) => summaryLine(m)).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
     });
     server.registerTool("mbx_owner_inbox", {
         title: "Read a mailbox under the owner's inbox-read grant",

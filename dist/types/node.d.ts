@@ -495,7 +495,17 @@ export declare class MbxNode {
     currentAuthority(m: MessageRow): MessageRow;
     /** Explicit position replay; fetching never changes delivery state or checkpoints. */
     replay(agent: string, leaseToken: string, options?: ReplayOptions): ReplayPage;
+    /** Which copies an inbox call lists, before order and limit. */
+    private inboxFilter;
     inbox(agent: string, opts?: InboxOptions): MessageRow[];
+    /**
+     * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+     * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
+     */
+    inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader?: string, now?: number): {
+        count: number;
+        messages: MessageRow[];
+    } | null;
     /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
      * for projects whose current owner-signed lead, designated on this host, is `agent`. Re-derived on every call from the signed lead
@@ -810,7 +820,7 @@ export declare function trustLabel(m: MessageRow): string;
 export declare function taskScopeLine(e: Envelope): string | null;
 export declare function externalLine(e: unknown, now?: number): string | null;
 export declare function formatMessage(m: MessageRow, policy?: string): string;
-export declare function summaryLine(m: MessageRow): string;
+export declare function summaryLine(m: MessageRow, address?: (to: string) => string): string;
 /** Read-only census of mcp-process and identity-control kv rows whose recorded MCP process is
  *  positively gone. Doctor's row and the sweep share it, so the reported count is exactly what
  *  the next sweep clears. Unknown evidence keeps the row (T340); a live process's row is never
