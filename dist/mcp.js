@@ -1325,7 +1325,7 @@ async function configureMcp(server, node, startupClosed, p) {
                         const now = Date.now(), after = lastPrompt(node, state.agent);
                         const parent = state.parent;
                         const memory = parent?.cli === env.cli && parent.session_id === previous ? new Map(parent.hops) : undefined;
-                        const reads = relayHistory(node.store, env.cli, previous, now, after, memory);
+                        const reads = relayHistory(node.store, env.cli, previous, now, after, memory, [], true);
                         if (reads.length)
                             relayHistory(node.store, env.cli, id, now, after, undefined, reads);
                     }

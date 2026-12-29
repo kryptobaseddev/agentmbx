@@ -56,9 +56,10 @@ function hopsOf(value: unknown, now: number): SessionTaintHop[] | null {
   return hops;
 }
 
-/** @internal Merge the conversation's live read history, retaining every live hop in MCP memory. */
+/** @internal Merge the conversation's live read history, retaining every live hop in MCP memory. A failed lookup only
+ * shortens the answer, except where the history is written or `strict` (a move to another session id) needs all of it. */
 export function relayHistory(store: Store, cli: string, sessionId: string, now: number, after: number,
-  memory = new Map<string, SessionTaintHop>(), reads: SessionTaintHop[] = []): SessionTaintHop[] {
+  memory = new Map<string, SessionTaintHop>(), reads: SessionTaintHop[] = [], strict = reads.length > 0): SessionTaintHop[] {
   const key = `relay-depth:${encodeURIComponent(cli)}:${encodeURIComponent(sessionId)}`;
   for (const [k, h] of memory) if (!liveAt(h.at, now)) memory.delete(k);
   let saved: SessionTaintHop[] = [];
@@ -67,7 +68,7 @@ export function relayHistory(store: Store, cli: string, sessionId: string, now: 
     raw = store.get(key);
     if (raw === undefined) saved = readSessionTaint(store, cli, sessionId, now)?.relay_depth ?? [];
   } catch (error) {
-    if (reads.length) throw error; // Never overwrite another reader's history after a failed lookup.
+    if (strict) throw error; // Never overwrite another reader's history after a failed lookup.
   }
   if (raw !== undefined) {
     try { saved = hopsOf(JSON.parse(raw), now) ?? []; } catch { /* Replace malformed data on the next read. */ }

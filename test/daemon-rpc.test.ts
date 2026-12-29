@@ -462,14 +462,28 @@ test("T1157 T1155 T1160: MBXRPC1 serves every verb with the CLI's --json data fo
   };
   await readHop(5);
   await checkDepth(6);
+  // A deeper read only the RPC client made is in the store alone: the move waits until the old history can be read.
+  const deep = node.send({ from: "peer", to: ["relayed"], subject: "deeper", body: "next", hop: 9 }).envelope.id;
+  assert.equal((await rpc("read", { id: deep })).ok, true);
+  const get = node.store.get.bind(node.store), oldHistory = `relay-depth:claude:${lease.session_id}`;
+  let refused = 0;
+  const failing = t.mock.method(node.store, "get", (k: string) => {
+    if (k === oldHistory) { refused++; throw new Error("history unavailable"); }
+    return get(k);
+  });
+  writeFileSync(join(sessions, `${process.pid}.json`), JSON.stringify({ sessionId: "first" }));
+  await client.callTool({ name: "mbx_whoami", arguments: {} }).catch(() => {});
+  assert.ok(refused > 0, "the move read the old history");
+  assert.equal(node.store.db.prepare("SELECT session_id FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get()?.session_id, lease.session_id);
+  failing.mock.restore();
   await followProvider("first");
-  await checkDepth(6);
+  await checkDepth(10);
   await followProvider("second");
   await checkDepth(0);
   await readHop(1);
   await checkDepth(2);
   await followProvider("first");
-  await checkDepth(6);
+  await checkDepth(10);
 });
 
 // The caller is the provider parent itself (CLEO standalone, owning its MCP child): send succeeds with an explicit cli/session.
