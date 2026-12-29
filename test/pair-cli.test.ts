@@ -63,12 +63,12 @@ async function host(t: TestContext, name: string, restore?: string) {
   }
   // Reuse the private host's home and loopback address, replacing the pairing
   // fixture with the actual daemon and its normal retry and receipt ticks.
-  async function startDaemon(crashAfterReceive = false) {
+  async function startDaemon(crashAfterReceive?: "exit-first" | "kill-second") {
     await stopFixture();
     assert.match(endpoint.addr, /^127\.0\.0\.1:\d+$/);
     const d = fork(bin, ["daemon"], {
       cwd: home, silent: true,
-      env: { ...env, MBX_ADVERTISE: endpoint.addr, MBX_NO_MDNS: "1" },
+      env: { ...env, MBX_ADVERTISE: endpoint.addr, MBX_NO_MDNS: "1", TEST_PAIR_CRASH: crashAfterReceive },
       execArgv: crashAfterReceive ? ["--import", new URL("./fixtures/pair-crash.ts", import.meta.url).href] : [],
     });
     daemon = d;
@@ -199,7 +199,7 @@ test("T956: a CLI replacement reads encrypted return mail addressed to the origi
 test("T850: a direct CLI send survives a receiver crash before the response and settles once", async t => {
   const a = await host(t, "alpha"), b = await host(t, "beta");
   await a.startDaemon();
-  const receiver = await b.startDaemon(true);
+  const receiver = await b.startDaemon("exit-first");
   const token = (await a.cli("pair")).split("\n").find(l => l.trim().startsWith(`agentmbx join ${a.addr} `))?.trim().split(" ").at(-1);
   assert.ok(token);
   assert.match(await b.cli("join", a.addr, token), /paired with alpha/);
@@ -233,6 +233,68 @@ test("T850: a direct CLI send survives a receiver crash before the response and 
     await t.waitFor(() => assert.equal(reader.store.db.prepare("SELECT 1 FROM receipt_outbox WHERE msg_id=?").get(id), undefined), { timeout: 10000 });
     assert.deepEqual(copies().map(row => row.state), ["acked"]);
   } finally { sender.close(); reader.close(); }
+});
+
+// Direct paired HTTP, with the normal sender retry and signed receipt ticks. No relay or provider.
+for (const crash of [false, true]) test(`T1169: five offline messages settle once after ${crash ? "SIGKILL at commit two" : "receiver startup"}`, async t => {
+  const { old: a, peer: b } = await pairedHosts(t);
+  await b.stopFixture();
+  const registration = new MbxNode(b.mail);
+  try { registration.registerAgent("worker"); } finally { registration.close(); }
+  await a.startDaemon();
+  const sender = new MbxNode(a.mail);
+  try {
+    const sent: { id: string; token: string; body: string }[] = [];
+    for (let i = 0; i < 5; i++) {
+      const body = `queued review ${i}`;
+      const { id, receipt_token } = JSON.parse(await a.cli("send", "--as", "lead", "--to", "worker@beta",
+        "--kind", "status", "--subject", body, "-m", body, "--json"));
+      assert.ok(id && receipt_token);
+      sent.push({ id, token: receipt_token, body });
+    }
+    const ids = sent.map(m => m.id).sort();
+    assert.equal(new Set(ids).size, 5);
+    const pending = () => sender.store.db.prepare("SELECT msg_id, attempts FROM outbox WHERE host='beta' ORDER BY msg_id").all();
+    await t.waitFor(() => {
+      const rows = pending();
+      assert.deepEqual(rows.map(r => r.msg_id), ids);
+      assert.ok(rows.every(r => Number(r.attempts) > 0));
+    }, { timeout: 20000 });
+
+    const receiver = await b.startDaemon(crash ? "kill-second" : undefined);
+    if (crash) {
+      await t.waitFor(() => assert.equal(receiver.signalCode, "SIGKILL"), { timeout: 30000 });
+      // Reopen only after the crash. A live reader must not keep the receiver's store open.
+      const disk = new MbxNode(b.mail);
+      try { assert.equal(disk.inbox("worker", { all: true }).length, 2); } finally { disk.close(); }
+      await b.startDaemon();
+    }
+    await t.waitFor(() => assert.equal(pending().length, 0), { timeout: 60000 });
+    const reader = new MbxNode(b.mail);
+    try {
+      const inbox = () => reader.inbox("worker", { all: true });
+      const rows = inbox();
+      assert.deepEqual(rows.map(r => r.id).sort(), ids);
+      for (const { id, body } of sent) {
+        const row = rows.find(r => r.id === id)!;
+        assert.deepEqual([row.from_addr, row.body, row.trust], ["lead@alpha", body, "verified"]);
+        reader.ack(id, "worker", null, body);
+      }
+      for (const { id, body, token } of sent) {
+        const receipt = JSON.parse(await a.cli("receipts", id, "--token", token, "--wait", "acked", "--wait-ms", "15000", "--json"));
+        assert.equal(receipt.id, id);
+        assert.equal(receipt.recipients.length, 1);
+        const [r] = receipt.recipients;
+        assert.deepEqual([r.address, r.state, r.did, r.attestation?.verified, r.attestation?.signer],
+          ["worker@beta", "acked", body, true, "host:beta"]);
+      }
+      await t.waitFor(() => assert.equal(reader.store.db.prepare("SELECT 1 FROM receipt_outbox LIMIT 1").get(), undefined), { timeout: 10000 });
+      const final = inbox();
+      assert.deepEqual(final.map(r => r.id).sort(), ids);
+      assert.ok(final.every(r => r.state === "acked"));
+      assert.deepEqual(sender.inbox("lead", { all: true }).filter(r => r.kind === "alert"), []);
+    } finally { reader.close(); }
+  } finally { sender.close(); }
 });
 
 test("T849: CLI token join, discovery, address change, removal and manual approval on both hosts", async t => {
