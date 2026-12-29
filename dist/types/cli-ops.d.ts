@@ -1,5 +1,5 @@
 import type { SendResult } from "./core.ts";
-import { type HudStatus } from "./hud.ts";
+import { hudStatusV2, type HudStatus } from "./hud.ts";
 import { findIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import type { IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { type MbxNode } from "./node.ts";
@@ -15,8 +15,8 @@ export interface InboxFlags {
 }
 /** `inbox --json` for `me` (call inside its lease). */
 export declare function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<string, unknown>[];
-/** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
-export declare function statusHudJson(node: MbxNode, cli: string | undefined, session: string | undefined): HudStatus;
+/** Resolve a HUD snapshot by explicit session or by the invoking process. RPC defaults to v1. */
+export declare function statusHudJson(node: MbxNode, cli: string | undefined, session: string | undefined, schema?: string): HudStatus | ReturnType<typeof hudStatusV2>;
 /** `agents`: one tab-separated line per agent (it has no --json). */
 export declare function agentsLines(node: MbxNode): string[];
 /** `identity claim|release|takeover --json`: submit to the session's MCP holder and wait up to waitMs for its receipt. exit 75 = pending. */

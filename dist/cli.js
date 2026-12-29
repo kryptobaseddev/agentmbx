@@ -13,7 +13,7 @@ import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy, inTurns } from "./daemon-guard.js";
-import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, hudStatusV2, writeHud } from "./hud.js";
+import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
 import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.js";
@@ -22,7 +22,6 @@ import { resumeNotice, takeResumeEntry, takeServeEntry } from "./resume-notice.j
 import { missedCount } from "./catchup.js";
 import { ancestors, processEvidenceSpawns, withProcSnapshot } from "./proc.js";
 import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } from "./posttool.js";
-import { resolveStatusIdentity } from "./status-identity.js";
 import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 import { connectorGuidance, OWN_DELIVERY_LIMIT, ownDelivery } from "./receipts.js";
@@ -1445,29 +1444,10 @@ async function run(argv) {
             return;
         }
         case "status": {
-            if (o.json && str("schema") === STATUS_V2_SCHEMA) {
-                // T406: mbx.status/v2 for harness plugins. Same resolver rules as the v1 branch below and the
-                // T407 loopback endpoint: identity comes from the T310 resolver (never a shared directory name,
-                // never another session's data), an explicit --session that does not resolve is unbound, and a
-                // pid-resolved call (no --session) reports session_id null. The v2 model is built on the v1
-                // snapshot, so the two schemas never disagree on counts.
-                const sid = str("session") ?? null;
-                const cli = str("cli") ?? "";
-                const resolved = sid
-                    ? resolveStatusIdentity(node, cli, { sessionId: sid })
-                    : resolveStatusIdentity(node, cli, { pid: process.ppid });
-                return console.log(JSON.stringify(hudStatusV2(node, {
-                    cli, sessionId: sid, agent: resolved.name, state: resolved.state,
-                    resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to,
-                }), null, 2));
-            }
-            if (o.json && str("schema") === HUD_SCHEMA) {
-                // T311: mbx.status/v1 for harnesses, behind an explicit schema flag so the existing
-                // status --json contract (lease-gated) is unchanged. Identity comes from the T310 resolver
-                // (never a shared directory name), not from a lease: a status read works even before a
-                // session has claimed one. Same rule as the statusline adapters: an explicit --session that
-                // does not resolve is unbound — never the provider pid's holder, which may be a sibling.
-                return console.log(JSON.stringify(statusHudJson(node, str("cli"), str("session")), null, 2));
+            const schema = str("schema");
+            if (o.json && (schema === HUD_SCHEMA || schema === STATUS_V2_SCHEMA)) {
+                // Explicit HUD schemas work before a session claims a lease. Plain status --json stays lease-gated.
+                return console.log(JSON.stringify(statusHudJson(node, str("cli"), str("session"), schema), null, 2));
             }
             const sid = str("session");
             if (sid) {

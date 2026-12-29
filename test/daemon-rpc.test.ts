@@ -132,7 +132,7 @@ test("T1068 T1155: rpc.methods lists the protocol and each method's version with
   assert.equal(m.id, "rpc.methods");
   assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 6]);
   assert.deepEqual(Object.fromEntries(m.data!.methods.map(x => [x.name, x.version])), {
-    version: 1, send: 2, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
+    version: 1, send: 2, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
     "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
     read: 1, reply: 1, ack: 1,
   });
@@ -274,6 +274,18 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.deepEqual(data(await rpc("status", { cli: "claude" })), await cliJson("status", "--cli", "claude", "--json", "--schema", "mbx.status/v1"));
   assert.deepEqual(data(await rpc("status", { cli: "claude", session: lease.session_id })),
     await cliJson("status", "--cli", "claude", "--session", lease.session_id, "--json", "--schema", "mbx.status/v1"));
+  // T1157: the exact JSON the status command prints, including key order and the pid-only null session.
+  for (const session of [lease.session_id, undefined]) {
+    const schema = "mbx.status/v2";
+    const snapshot = data(await rpc("status", { cli: "claude", session, schema }));
+    const printed = await cli("status", "--cli", "claude", ...(session ? ["--session", session] : []), "--json", "--schema", schema);
+    assert.equal(printed.code, 0, printed.stderr);
+    assert.equal(JSON.stringify(snapshot, null, 2) + "\n", printed.stdout);
+  }
+  assert.deepEqual(data(await rpc("status", { cli: "claude", schema: "mbx.status/v1" })), data(await rpc("status", { cli: "claude" })));
+  const unknown = await rpc("status", { cli: "claude", schema: "mbx.status/v3" });
+  assert.deepEqual([unknown.error?.code, unknown.error?.outcome], ["USAGE_ERROR", "none"]);
+  assert.match(unknown.error!.message, /mbx\.status\/v1.*mbx\.status\/v2/);
   // identity list stamps the time it looked (observed_at); everything else is the same snapshot.
   const observed = (o: unknown) => ({ ...(o as Record<string, unknown>), observed_at: typeof (o as { observed_at?: unknown }).observed_at });
   assert.deepEqual(observed(data(await rpc("identity.list", { all: true }))), observed(await cliJson("identity", "list", "--all", "--json")));

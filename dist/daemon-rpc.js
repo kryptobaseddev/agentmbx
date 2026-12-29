@@ -35,11 +35,11 @@ import { version } from "./version.js";
 export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join", "read", "reply", "ack"];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply and ack (T1155). */
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack and status schemas. */
 export const RPC_PROTOCOL = 1, RPC_REVISION = 6;
 /** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export const RPC_METHOD_VERSIONS = {
-    version: 1, send: 2, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
+    version: 1, send: 2, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
     read: 1, reply: 1, ack: 1,
 };
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
@@ -63,7 +63,7 @@ const ARGS = {
     read: { ...SELECT, id: "string", mode: "string" },
     reply: { ...SELECT, id: "string", body: "string", kind: "string", needs_reply: "boolean", urgent: "boolean", idempotency_key: "string" },
     ack: { ...SELECT, id: "string", ids: "list", note: "string", did: "string", project: "string" },
-    status: { cli: "string", session: "string" },
+    status: { cli: "string", session: "string", schema: "string" },
     "identity.list": { project: "string", all: "boolean", release_for: "string" },
     "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
     "identity.release": { cli: "string", session: "string", wait_ms: "int", expected_epoch: "int", expected_generation: "string", request_id: "string" },
@@ -238,7 +238,7 @@ async function runVerb(node, req, pid, deadlineAt) {
                         acked: ids.map((id) => node.ack(messageId(id), me, note ?? null, did, { project })), warning: didWarning(did),
                     }));
                 }
-                case "status": return statusHudJson(node, s("cli"), s("session"));
+                case "status": return statusHudJson(node, s("cli"), s("session"), s("schema"));
                 case "identity.list": {
                     const project = s("project");
                     if (project !== undefined && !isAbsolute(project))
