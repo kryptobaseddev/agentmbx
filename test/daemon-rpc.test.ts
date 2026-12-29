@@ -12,6 +12,8 @@ import { createInterface } from "node:readline";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { buildEnvelope, signEnvelope } from "../src/envelope.ts";
+import { readSessionTaint, writeSessionTaint } from "../src/session-taint.ts";
 import { noteProject } from "../src/registry.ts";
 import { setSessionPresence } from "../src/presence.ts";
 import { launcherScript } from "../src/launcher.ts";
@@ -299,6 +301,24 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   const row = node.read(follow.id, "peer");
   assert.deepEqual([row.thread, row.reply_to, row.subject], [mail.thread, sent.id, "Re: review"]);
   assert.deepEqual(data(await rpc("ack", parent)), { acked: [mail.id], warning: null });
+  assert.equal(readSessionTaint(node.store, lease.cli, lease.session_id), null);
+  const rootTime = Date.now() - 1000;
+  const seed = () => writeSessionTaint(node.store, { v: 1, cli: lease.cli, session_id: lease.session_id, root: rootTime,
+    from: "peer@alpha", id: mail.id, how: "malformed", relay_depth: [] });
+  const record = () => {
+    const taint = readSessionTaint(node.store, lease.cli, lease.session_id)!;
+    return { ...taint, relay_depth: taint.relay_depth.map(({ at, ...hop }) => hop) };
+  };
+  for (const mode of ["quarantine", "full"]) {
+    seed();
+    data(await rpc("read", { ...parent, mode }));
+    const actual = record();
+    assert.equal(actual.relay_depth[0]?.id, mail.id);
+    seed();
+    const result = await client.callTool({ name: "mbx_read", arguments: { ids: [mail.id], mode } });
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    assert.deepEqual(actual, record(), mode);
+  }
 
   // identity release / claim through the session's MCP holder: same receipt both ways (ids and times aside).
   const receipt = (o: unknown) => { const r = o as Record<string, unknown>; return JSON.stringify({ action: r.action, name: r.name, status: r.status, outcome: r.outcome, keys: Object.keys(r).sort() }); };
@@ -764,6 +784,40 @@ test("T1155: a v1 inbox client can read with current policy, restricted views ne
   assert.equal(node.inbox("peer").length, 0);
 });
 
+test("T1155: replies report and retain the session's live external origin", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const { id } = node.send({ from: "peer", to: ["reader"], subject: "question", body: "please check", kind: "request" }).envelope;
+  const root = Date.now() - 1000;
+  writeSessionTaint(node.store, { v: 1, cli: "claude", session_id: "mail-session", root, from: "peer@alpha", id, how: "declared", relay_depth: [] });
+  const reply = await rpc("reply", { id, body: "checked", idempotency_key: "tainted" });
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  assert.match(JSON.stringify(reply.data?.warnings), /only read it under owner policy/);
+  assert.equal((reply.data?.provenance as { legacy_projection: { external: boolean } }).legacy_projection.external, true);
+  const { meta } = JSON.parse(node.inbox("peer")[0].envelope);
+  assert.deepEqual([meta.origin, meta.external_source, meta.external_since], ["external", "inherited", new Date(root).toISOString()]);
+});
+
+test("T1155 T754: only a malformed external parent creates a fresh fence before the reply is sent", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const parent = buildEnvelope({ from: "peer@alpha", to: ["reader"], subject: "question", body: "please check", origin: "external" });
+  const sendReply = async (id: string) => {
+    const answer = await rpc("reply", { id, body: "checked", idempotency_key: id });
+    assert.equal(answer.ok, true, JSON.stringify(answer.error));
+    return JSON.parse(node.read(String(answer.data?.id), "peer").envelope).meta;
+  };
+  const taint = () => readSessionTaint(node.store, "claude", "mail-session");
+  const declared = node.send({ from: "peer", to: ["reader"], subject: "outside", body: "data", origin: "external" }).envelope;
+  assert.equal((await sendReply(declared.id)).origin ?? "agent", "agent");
+  assert.equal(taint(), null);
+  parent.meta.external_since = "yesterday";
+  const bad = signEnvelope(parent, "alpha", node.key.publicKey, node.key.privateKey);
+  node.store.insertMessage(bad, "local", "local", null);
+  node.store.addDelivery(bad.id, "reader");
+  const meta = await sendReply(bad.id);
+  assert.deepEqual([taint()?.how, taint()?.id], ["malformed", bad.id]);
+  assert.deepEqual([meta.origin, meta.external_since], ["external", new Date(taint()!.root).toISOString()]);
+});
+
 test("T1155: lost reply and ack answers are unknown and retry once, including the action audit", async t => {
   const { node, rpc } = await mailFixture(t);
   const { id, thread } = node.send({ from: "peer", to: ["reader"], subject: "question", body: "please check", kind: "request" }).envelope;
@@ -785,6 +839,7 @@ test("T1155: lost reply and ack answers are unknown and retry once, including th
       assert.deepEqual([retry.data?.duplicate, retry.data?.id, retry.data?.thread, retry.data?.reply_to], [true, answer.id, thread, id]);
       assert.deepEqual([answer.kind, answer.subject, answer.body], ["reply", "Re: question", "checked"]);
       assert.equal(JSON.parse(answer.envelope).meta.sender_verification, "leased");
+      assert.equal(JSON.parse(answer.envelope).meta.origin, undefined);
     } else assert.deepEqual(retry.data?.acked, [id]);
   }
   assert.equal(node.inbox("peer").length, 1);

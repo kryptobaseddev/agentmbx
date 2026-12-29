@@ -22,12 +22,13 @@ import { readMessage, sendMessage } from "./core.js";
 import { KINDS, MAX_BODY } from "./envelope.js";
 import { withCaller } from "./identity-leases.js";
 import { listIdentityStatus } from "./identity-status.js";
-import { assertUrgent, replyTarget } from "./mcp.js";
+import { assertUrgent, observeMailRead, replyTarget } from "./mcp.js";
 import { didWarning, idempotencyKvKey } from "./node.js";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.js";
 import { projectOf } from "./registry.js";
 import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stages.js";
 import { sessionJoin } from "./session-join.js";
+import { taintSendWarning } from "./session-taint.js";
 import { busyTimeoutMs, isStoreBusy } from "./store.js";
 import { version } from "./version.js";
 /** Socket methods in discovery order. Append new methods without reordering older ones. */
@@ -215,10 +216,13 @@ async function runVerb(node, req, pid, deadlineAt) {
                             return { id: previous, thread: m.thread, reply_to: m.id, duplicate: true };
                         }
                         assertUrgent(!!a.urgent, kind, to);
-                        node.observeRead(m, scope.cli, scope.session_id, "full", Date.now(), true);
+                        const taint = observeMailRead(node, m, me, scope, "full", true);
                         const sent = node.send({ from: me, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread,
+                            ...(taint ? { origin: "external", external_since: new Date(taint.root).toISOString() } : {}),
                             needs_reply: !!a.needs_reply, urgent: !!a.urgent, refs: [] }, undefined, undefined, undefined, { cli: scope.cli, session_id: scope.session_id }, { key });
-                        return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote,
+                        if (taint)
+                            sent.warnings.push(taintSendWarning(taint));
+                        return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote, provenance: sent.provenance,
                             warnings: [...(fit.warning ? [fit.warning] : []), ...(ownNote ? [ownNote] : []), ...sent.warnings] };
                     }));
                 }

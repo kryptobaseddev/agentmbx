@@ -569,6 +569,26 @@ export function replyTarget(node, agent, id) {
     const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`);
     return { m, to, ownNote, fit };
 }
+// Each sender and depth has its own last exposure. Lower-depth mail cannot renew a higher one (T104).
+function rememberHop(hops, row, now) {
+    const e = JSON.parse(row.envelope);
+    const hop = checkShape(e) ? MAX_RELAY_DEPTH : e.meta.hop ?? 0;
+    hops.set(`${row.from_addr}\u0000${hop}`, { hop, from: row.from_addr, at: now, id: row.id });
+}
+/** @internal Record an RPC or core read, including the relay history MCP keeps with a live session fence. */
+export function observeMailRead(node, row, agent, scope, mode, reply = false) {
+    const now = Date.now();
+    node.observeRead(row, scope.cli, scope.session_id, mode, now, reply);
+    if (mode === "metadata")
+        return null;
+    const taint = readSessionTaint(node.store, scope.cli, scope.session_id, now);
+    if (taint && row.from_addr !== `${agent}@${node.host}`) {
+        const hops = new Map(taint.relay_depth.map(h => [`${h.from}\u0000${h.hop}`, h]));
+        rememberHop(hops, row, now);
+        writeSessionTaint(node.store, { ...taint, relay_depth: [...hops.values()] }, now);
+    }
+    return taint;
+}
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
 /** T583: refused before anything is stored. Status never wakes, so urgent can't change it; a broadcast has no names to mention. */
 export function assertUrgent(urgent, kind, to) {
@@ -1686,14 +1706,8 @@ async function configureMcp(server, node, startupClosed, p) {
             restoreSessionTaint(state, now);
             if (r.from_addr === `${agent}@${node.host}`)
                 continue;
-            const e = JSON.parse(r.envelope);
-            // Retained malformed mail is readable, but cannot erase unknown provenance.
-            const m = checkShape(e) ? { hop: MAX_RELAY_DEPTH } : e.meta; // past every level's allowance (T104)
             state.parent ??= { hops: new Map(), external: null };
-            // Each (sender, depth) keeps its own last exposure. Lower-depth mail cannot renew a higher one. The sender is kept so
-            // a reply to that same sender doesn't count it (T104): a two-party conversation is not a relay chain.
-            const hop = m.hop ?? 0;
-            state.parent.hops.set(`${r.from_addr}\u0000${hop}`, { hop, from: r.from_addr, at: now, id: r.id });
+            rememberHop(state.parent.hops, r, now);
         }
         persistSessionTaint(state, now);
     };

@@ -12,7 +12,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fingerprint, generateKeyPair } from "./crypto.ts";
 import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields, type Envelope, type ExternalExposure, type Grant } from "./envelope.ts";
-import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.ts";
+import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint, type SessionTaintHop } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS, type IdentityLease } from "./identity-leases.ts";
@@ -518,6 +518,27 @@ export function replyTarget(node: MbxNode, agent: string, id: string): {
   const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
   const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`);
   return { m, to, ownNote, fit };
+}
+
+// Each sender and depth has its own last exposure. Lower-depth mail cannot renew a higher one (T104).
+function rememberHop(hops: Map<string, SessionTaintHop>, row: MessageRow, now: number) {
+  const e = JSON.parse(row.envelope) as Envelope;
+  const hop = checkShape(e) ? MAX_RELAY_DEPTH : e.meta.hop ?? 0;
+  hops.set(`${row.from_addr}\u0000${hop}`, { hop, from: row.from_addr, at: now, id: row.id });
+}
+
+/** @internal Record an RPC or core read, including the relay history MCP keeps with a live session fence. */
+export function observeMailRead(node: MbxNode, row: MessageRow, agent: string, scope: Pick<SendProvenanceScope, "cli" | "session_id">, mode: MessageReadMode, reply = false) {
+  const now = Date.now();
+  node.observeRead(row, scope.cli, scope.session_id, mode, now, reply);
+  if (mode === "metadata") return null;
+  const taint = readSessionTaint(node.store, scope.cli, scope.session_id, now);
+  if (taint && row.from_addr !== `${agent}@${node.host}`) {
+    const hops = new Map(taint.relay_depth.map(h => [`${h.from}\u0000${h.hop}`, h]));
+    rememberHop(hops, row, now);
+    writeSessionTaint(node.store, { ...taint, relay_depth: [...hops.values()] }, now);
+  }
+  return taint;
 }
 
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
@@ -1431,14 +1452,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       node.observeRead(r, env.cli, state.sessionId, mode, now, reply);
       restoreSessionTaint(state, now);
       if (r.from_addr === `${agent}@${node.host}`) continue;
-      const e = JSON.parse(r.envelope) as Envelope;
-      // Retained malformed mail is readable, but cannot erase unknown provenance.
-      const m = checkShape(e) ? { hop: MAX_RELAY_DEPTH } : e.meta; // past every level's allowance (T104)
       state.parent ??= { hops: new Map(), external: null };
-      // Each (sender, depth) keeps its own last exposure. Lower-depth mail cannot renew a higher one. The sender is kept so
-      // a reply to that same sender doesn't count it (T104): a two-party conversation is not a relay chain.
-      const hop = m.hop ?? 0;
-      state.parent.hops.set(`${r.from_addr}\u0000${hop}`, { hop, from: r.from_addr, at: now, id: r.id });
+      rememberHop(state.parent.hops, r, now);
     }
     persistSessionTaint(state, now);
   };

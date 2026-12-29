@@ -13,7 +13,7 @@ import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWa
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.js";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.js";
 import { rosterWarnings } from "./peer-directory.js";
-import { assertUrgent, urgentWarnings, wakeWarnings } from "./mcp.js";
+import { assertUrgent, observeMailRead, urgentWarnings, wakeWarnings } from "./mcp.js";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { listIdentityStatus } from "./identity-status.js";
 import { relayFor } from "./relay-client.js";
@@ -295,7 +295,7 @@ function readMessageImpl(node, id, sel = {}) {
         usage("--mode full|metadata|quarantine is for read/thread only");
     return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session }, (me, descriptor) => {
         const row = node.read(id, me);
-        node.observeRead(row, descriptor.cli, descriptor.session_id, mode);
+        observeMailRead(node, row, me, descriptor, mode);
         node.markRead([row], me, { mode });
         const scope = { cli: descriptor.cli, session_id: descriptor.session_id };
         const view = mode === "full" ? null : messageReadView(node, row, me, mode, Date.now(), scope);

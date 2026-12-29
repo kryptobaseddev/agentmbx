@@ -14,7 +14,7 @@ import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWa
 import { assertKnownRecipients, offlineWarnings, recipientReceipts, type RecipientReceipt } from "./receipts.ts";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.ts";
 import { rosterWarnings } from "./peer-directory.ts";
-import { assertUrgent, urgentWarnings, wakeWarnings } from "./mcp.ts";
+import { assertUrgent, observeMailRead, urgentWarnings, wakeWarnings } from "./mcp.ts";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { listIdentityStatus } from "./identity-status.ts";
 import { relayFor } from "./relay-client.ts";
@@ -300,7 +300,7 @@ function readMessageImpl(node: MbxNode, id: string, sel: Selection & { mode?: Re
   if (!["full", "metadata", "quarantine"].includes(mode)) usage("--mode full|metadata|quarantine is for read/thread only");
   return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session }, (me, descriptor) => {
     const row = node.read(id, me);
-    node.observeRead(row, descriptor.cli, descriptor.session_id, mode);
+    observeMailRead(node, row, me, descriptor, mode);
     node.markRead([row], me, { mode });
     const scope = { cli: descriptor.cli, session_id: descriptor.session_id };
     const view = mode === "full" ? null : messageReadView(node, row, me, mode, Date.now(), scope);

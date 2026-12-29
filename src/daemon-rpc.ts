@@ -22,13 +22,14 @@ import { readMessage, sendMessage, type ReadMode } from "./core.ts";
 import { KINDS, MAX_BODY, type Envelope } from "./envelope.ts";
 import { withCaller } from "./identity-leases.ts";
 import { listIdentityStatus } from "./identity-status.ts";
-import { assertUrgent, replyTarget } from "./mcp.ts";
+import { assertUrgent, observeMailRead, replyTarget } from "./mcp.ts";
 import { didWarning, idempotencyKvKey, type MbxNode } from "./node.ts";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
 import type { ProjectBacklog } from "./project-backlog.ts";
 import { monoMs, rpcStagesOn, stage, stagesStart, stagesTake } from "./rpc-stages.ts";
 import { sessionJoin } from "./session-join.ts";
+import { taintSendWarning } from "./session-taint.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
@@ -221,11 +222,13 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
               return { id: previous, thread: m.thread, reply_to: m.id, duplicate: true };
             }
             assertUrgent(!!a.urgent, kind, to);
-            node.observeRead(m, scope.cli, scope.session_id, "full", Date.now(), true);
+            const taint = observeMailRead(node, m, me, scope, "full", true);
             const sent = node.send({ from: me, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread,
+              ...(taint ? { origin: "external" as const, external_since: new Date(taint.root).toISOString() } : {}),
               needs_reply: !!a.needs_reply, urgent: !!a.urgent, refs: [] }, undefined, undefined, undefined,
               { cli: scope.cli, session_id: scope.session_id }, { key });
-            return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote,
+            if (taint) sent.warnings.push(taintSendWarning(taint));
+            return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote, provenance: sent.provenance,
               warnings: [...(fit.warning ? [fit.warning] : []), ...(ownNote ? [ownNote] : []), ...sent.warnings] };
           }));
         }
