@@ -233,7 +233,7 @@ line on stderr with `--json`); nothing it started was committed. A send stores
 its message and idempotency key in one transaction, so retrying with the same
 `--idempotency-key` never sends twice. Write transactions that hold the lock for
 `MBX_SLOW_TX_MS` (default 1000; `off` disables) are logged to stderr and to
-`<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms).
+`<MBX_HOME>/slow-tx.log` (pid, command, held and waited ms, and the MCP tool when one held it).
 
 With an owner-signed inbox-read grant (`policy inbox-read <agents> [--mode
 metadata|full] [--project <dir>]`), `inbox --as <agent> --owner-grant` and

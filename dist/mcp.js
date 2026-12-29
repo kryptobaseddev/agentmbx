@@ -48,7 +48,7 @@ import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffConte
 import { encodeReplayFrame, replayMaximum, replayQuery } from "./replay.js";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.js";
 import { onWakeBump, rewatchWakeBump } from "./wake-bump.js";
-import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout } from "./store.js";
+import { isStoreBusy, LIVE_DELIVERY_SQL, slowTxContext, withStoreBusyTimeout } from "./store.js";
 import { markMcpStarting } from "./mcp-startup.js";
 import { clearMcpGenerations, GENERATION_SEQ_ENV, generationSeq, recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.js";
 import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.js";
@@ -1904,6 +1904,15 @@ async function configureMcp(server, node, startupClosed, p) {
             return turn.then((x) => x.r);
         });
         function call(...a) {
+            slowTxContext.tool = name; // the handler is synchronous, so no other call can run under this name
+            try {
+                return handle(...a);
+            }
+            finally {
+                slowTxContext.tool = undefined;
+            }
+        }
+        function handle(...a) {
             try {
                 node.store.assertCurrent(version());
             }
@@ -1997,7 +2006,10 @@ async function configureMcp(server, node, startupClosed, p) {
                 // Wrapping it again would inspect a fresh lease instance inside an open transaction.
                 // Catch-up pages through replay and takes its own held lease per path (read for fetch,
                 // write for commit), so it runs unwrapped exactly like replay.
-                const invoke = () => requests.run(state, () => name === "mbx_replay" || name === "mbx_catchup" ? cb(...a) : readOnly
+                // T1156: so do mbx_project and mbx_handoff: their queries can read the whole store (seconds on a large one), so they run
+                // under a held read, and only the read marks or the note take the write lock, where the lease is checked again.
+                const ownLease = ["mbx_replay", "mbx_catchup", "mbx_project", "mbx_handoff"].includes(name);
+                const invoke = () => requests.run(state, () => ownLease ? cb(...a) : readOnly
                     ? leases.withHeldRead(state.agent, state.leaseToken, () => cb(...a))
                     : leases.withHeld(state.agent, state.leaseToken, () => cb(...a)));
                 const target = a[0]?.name;
@@ -2510,13 +2522,13 @@ async function configureMcp(server, node, startupClosed, p) {
     }, ({ action, note, task_refs, msg_refs }) => {
         const state = current();
         if (action === "save") {
-            const draft = validateHandoff(node, state.agent, { note, task_refs, msg_refs });
-            const saved = saveHandoff(node.store, state.agent, draft, state.sessionId);
+            const draft = leases.withHeldRead(state.agent, state.leaseToken, () => validateHandoff(node, state.agent, { note, task_refs, msg_refs }));
+            const saved = leases.withHeld(state.agent, state.leaseToken, () => saveHandoff(node.store, state.agent, draft, state.sessionId));
             const out = { saved: presentHandoff({ note: saved, reason: null }), dropped: draft.dropped };
             return text(JSON.stringify(out, null, 2), out);
         }
         // T833: read is often mistaken for a save; it stores nothing, and says so.
-        const out = { context: handoffContext(node, state.agent), note: presentHandoff(readHandoff(node.store, state.agent)),
+        const out = { ...leases.withHeldRead(state.agent, state.leaseToken, () => ({ context: handoffContext(node, state.agent), note: presentHandoff(readHandoff(node.store, state.agent)) })),
             stored: `nothing: read computes this context now and saves nothing. To leave a note for the next holder: ${HANDOFF_SAVE_HINT}` };
         return text(JSON.stringify(out, null, 2), out);
     });
@@ -2862,30 +2874,37 @@ async function configureMcp(server, node, startupClosed, p) {
             view: z.enum(["ledger", "office", "context", "backlog"]).default("ledger").describe("backlog counts unresolved project deliveries and urgency without reading mail. office lists lead-only mail metadata. context gives your lead context.") },
         annotations: { readOnlyHint: true },
     }, ({ cursor, limit, project: asked, view }) => {
-        const { agent } = current();
+        const state = current(), { agent } = state;
+        const heldRead = (read) => leases.withHeldRead(agent, state.leaseToken, read);
         if (!project)
             throw Object.assign(new Error("this session works in no project folder (home or /): no project ledger"), { code: "NO_PROJECT" });
         if (asked !== undefined && asked !== project)
             throw Object.assign(new Error(`a session sees only the ledger of the project it works in (${project})`), { code: "PROJECT_SCOPE" });
+        const folder = project;
         if (view === "backlog") {
             if (cursor !== undefined || limit !== undefined)
                 throw Object.assign(new Error("backlog counts cannot be paged"), { code: "CURSOR_INVALID" });
-            return readBacklog(current(), project);
+            return readBacklog(state, project);
         }
         if (view === "context") {
             // T977: the CLI's `lead context` for this MCP-held lease. cleo is not run here (a sync spawn would stall the server): its commands are listed.
-            const ctx = leadContext(node, { project, agent });
+            const ctx = heldRead(() => leadContext(node, { project: folder, agent }));
             ctx.cleo.resume = cleoResume(project, null);
             return text(leadContextText(ctx), ctx);
         }
         if (view === "office") {
             // T970: newest first and bounded; no noteRead: this view shows no content and changes no state.
-            const v = officeView(node, agent, project, limit);
+            const v = heldRead(() => officeView(node, agent, folder, limit));
             return text(`office ${v.office} of ${v.project}, newest first (metadata only; nothing marked read):\n${v.messages.length ? v.messages.map(officeLine).join("\n") : "(no unacked mail)"}`, v);
         }
-        const page = ledgerPage(node, agent, project, { cursor, limit });
         // The ledger authorizes lead-only bodies too; observe exactly the bodies it returned, not withheld mail.
-        noteRead(page.messages.filter(m => m.body !== null).map(m => node.message(m.id)));
+        const { page, read } = heldRead(() => {
+            const page = ledgerPage(node, agent, folder, { cursor, limit });
+            return { page, read: page.messages.filter(m => m.body !== null).map(m => node.message(m.id)) };
+        });
+        // A lease lost since that snapshot refuses here, before any body is returned (T1156).
+        if (read.length)
+            leases.withHeld(agent, state.leaseToken, () => noteRead(read));
         const lines = page.messages.map((m) => [`${m.id}  ${m.ts.slice(0, 19)}Z  ${m.from} → ${m.to.join(", ")}  [${m.kind}] ${m.subject}${m.forwarded_by ? `  (forwarded by ${m.forwarded_by.join(", ")})` : ""}`,
             ...m.recipients.map((r) => `${receiptLine(r)}${r.role ? ` · role: ${r.role}` : ""}`),
             m.body === null ? `  body withheld: ${m.body_withheld}` : `  --- body (data) ---\n${m.body}\n  --- end ---`].join("\n"));
