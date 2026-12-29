@@ -500,7 +500,7 @@ export declare class MbxNode {
     inbox(agent: string, opts?: InboxOptions): MessageRow[];
     /**
      * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
-     * urgent for `reader` or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
+     * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
      */
     inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader?: string, now?: number): {
         count: number;
@@ -519,7 +519,6 @@ export declare class MbxNode {
         project: ProjectMailbox;
         unread: number;
         messages: MessageRow[];
-        left_out: ReturnType<MbxNode["inboxLeftOut"]>;
     }[];
     /** Mark the reader's copy of each message read: its own when it has one, else a project copy it may read (T493).
      *  T765: a full read closes informational mail (message/reply/status asking for nothing) as acked "auto: read". */
@@ -821,7 +820,7 @@ export declare function trustLabel(m: MessageRow): string;
 export declare function taskScopeLine(e: Envelope): string | null;
 export declare function externalLine(e: unknown, now?: number): string | null;
 export declare function formatMessage(m: MessageRow, policy?: string): string;
-export declare function summaryLine(m: MessageRow): string;
+export declare function summaryLine(m: MessageRow, address?: (to: string) => string): string;
 /** Read-only census of mcp-process and identity-control kv rows whose recorded MCP process is
  *  positively gone. Doctor's row and the sweep share it, so the reported count is exactly what
  *  the next sweep clears. Unknown evidence keeps the row (T340); a live process's row is never

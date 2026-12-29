@@ -1525,7 +1525,7 @@ export class MbxNode {
     }
     /**
      * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
-     * urgent for `reader` or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
+     * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
      */
     inboxLeftOut(agent, opts, shown, reader = agent, now = Date.now()) {
         if (opts.newest || shown.length < (opts.limit ?? 50))
@@ -1535,12 +1535,12 @@ export class MbxNode {
         const count = n - shown.length;
         if (count <= 0)
             return null;
-        const hourAgo = new Date(now - 3_600_000).toISOString(), listed = new Set(shown.map((m) => m.id));
+        const names = [agent, reader].flatMap((x) => [x, `${x}@${this.host}`]), listed = new Set(shown.map((m) => m.id));
         const pressing = (m) => {
             const e = JSON.parse(m.envelope);
-            return e.needs_reply || e.meta.mentions.some((x) => x === reader || x === `${reader}@${this.host}`);
+            return e.needs_reply || e.kind === "alert" || e.meta.mentions.some((x) => names.includes(x));
         };
-        const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: opts.since && Date.parse(opts.since) > now - 3_600_000 ? opts.since : hourAgo });
+        const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - 3_600_000, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
         const extra = [...this.inbox(agent, { ...opts, newest: true, limit: 5 }), ...recent.slice(5).filter(pressing)];
         return { count, messages: [...new Map(extra.map((m) => [m.id, m])).values()].filter((m) => !listed.has(m.id)) };
     }
@@ -1561,11 +1561,10 @@ export class MbxNode {
     projectInboxes(agent, opts = {}) {
         if (!hasHeldScope(this.store, agent))
             return [];
-        return projectsLedBy(this, agent).map((project) => ({ project, messages: this.inbox(project.slot, opts) })).map(({ project, messages }) => ({
+        return projectsLedBy(this, agent).map((project) => ({
             project,
             unread: this.store.db.prepare("SELECT count(*) n FROM deliveries WHERE agent=? AND state <> 'acked'").get(project.slot).n,
-            messages,
-            left_out: this.inboxLeftOut(project.slot, opts, messages, agent),
+            messages: this.inbox(project.slot, opts),
         }));
     }
     /** Mark the reader's copy of each message read: its own when it has one, else a project copy it may read (T493).
@@ -2458,11 +2457,11 @@ export function formatMessage(m, policy) {
         `--- end of message ${boundary} ---`,
     ].filter(Boolean).join("\n");
 }
-export function summaryLine(m) {
+export function summaryLine(m, address = (to) => to) {
     const e = JSON.parse(m.envelope);
     const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
     const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
-    return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
+    return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.map(address).join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
 }
 // ---- T507: stale-row sweep (dead MCP processes never run their cleanup) -----------------------
 const mcpProcessRows = (store) => store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'mcp-process:*'").all().flatMap(({ k, v }) => {

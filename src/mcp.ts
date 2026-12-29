@@ -2335,7 +2335,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const rows = node.inbox(agent, options);
     // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
     const sections = node.projectInboxes(agent, options);
-    const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
+    // A project mailbox is shown by its name, never by its slot, also when a message went to several of them (T1167).
+    const projectName = (box?: { alias: string | null }) => box?.alias ?? "(no short name)";
+    const named = (to: string) => {
+      const [name, host] = to.split("@") as [string, string?];
+      return isSlotName(name) ? `project:${projectName(projectMailboxBySlot(node.store, name))}${host ? `@${host}` : ""}` : to;
+    };
+    const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m, named)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
     const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m),
       ...taskHintFields((JSON.parse(m.envelope) as Envelope).meta?.task_refs), ...sourceFields(m) });
     // T1167: a backlog longer than the page never hides new mail.
@@ -2343,8 +2349,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const left = node.inboxLeftOut(agent, options, rows);
     const leftOut = (l: LeftOut) => l ? { left_out: { count: l.count, messages: l.messages.map(brief) } } : {};
     const leftText = (l: LeftOut) => l ? `\n${l.count} more not listed above. The newest of them, with urgent mail and requests from the last hour:\n${l.messages.map(describe).join("\n")}` : "";
-    const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(s.left_out) })) } : {};
-    const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}${leftText(s.left_out).replaceAll(s.project.slot, `project:${projectLabel(s.project)}`)}` : "\n(nothing)"}`);
+    const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, options, s.messages, agent)]));
+    const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectName(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(officeLeft.get(s.project.slot)!) })) } : {};
+    const projectText = sections.map((s) => `Project mailbox ${projectName(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map(describe).join("\n")}${leftText(officeLeft.get(s.project.slot)!)}` : "\n(nothing)"}`);
     if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
     const age = node.ageSplit(agent); // T927: the live backlog by age, when any of it is older than a day
     const ageText = age.older ? ` (${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older)` : "";
@@ -2461,7 +2468,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!query || tasks || project) throw new Error("provide query with optional limit and metadata, or tasks and project");
     const rows = node.search(query, limit ?? 10, agent);
     const ids = rows.map((r) => r.id);
-    return text(rows.length ? rows.map(summaryLine).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
+    return text(rows.length ? rows.map((m) => summaryLine(m)).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
   });
 
   server.registerTool("mbx_owner_inbox", {
