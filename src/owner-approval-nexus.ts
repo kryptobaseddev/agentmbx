@@ -36,7 +36,7 @@ async function bodyOf(res: Response): Promise<string> {
 export interface NexusDeps { fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; now?: () => number; sites?: Record<string, Site> }
 
 /** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
-async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown> {
+export async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown> {
   const left = until - (deps.now ?? Date.now)();
   if (!(left > 0)) throw new Error("expired");
   const res = await (deps.fetch ?? fetch)(link.api_url + target, {

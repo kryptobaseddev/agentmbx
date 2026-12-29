@@ -3031,6 +3031,14 @@
     "nexus-presence.test.ts"
    ]
   },
+  "module:src/nexus-sender.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1141: imported by node.ts (receive) and relay-v2.ts (publishSenders). It reads the sender of this computer's own account from the host-signed Nexus route /v1/host/enrolments/:id/mail-sender, asks the owner's phone once (mail.connect) and keeps the exact name and key only after the answer is verified here. connectNexusSender has no command yet: T1161 adds it with waking and the doctor text.",
+   "tests": [
+    "nexus-sender.test.ts"
+   ]
+  },
   "module:src/node.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

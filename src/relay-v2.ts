@@ -16,6 +16,7 @@ import { encFromRelayAnswer, ENC_AD_REFRESH_MS, signEncAd } from "./enc-ad.ts";
 import { sealEnvelope, type Envelope } from "./envelope.ts";
 import { rotationLog } from "./key-rotation.ts";
 import type { MbxNode } from "./node.ts";
+import { admittedNexusSender } from "./nexus-sender.ts";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.ts";
 import { createHash } from "node:crypto";
 import { rememberMinPoll } from "./relay-pace.ts";
@@ -410,10 +411,11 @@ async function announceRotationsToRelay(node: MbxNode, s: RelaySession) {
   }
 }
 
-/** Tell the relay which sender keys we accept: our approved peers (spec §2). Only fake keys are kept out; republished
- *  whenever the peer set changes. */
+/** Tell the relay which sender keys we accept: our approved peers (spec §2) and the Cleo Nexus sender the owner admitted
+ *  (T1141). Only fake keys are kept out; republished whenever that set changes. */
 async function publishSenders(node: MbxNode, s: RelaySession) {
-  const all = [...new Set(node.peers().filter((p) => p.state === "approved").map((p) => p.pubkey))].sort();
+  const nexus = admittedNexusSender(node);
+  const all = [...new Set([...node.peers().filter((p) => p.state === "approved").map((p) => p.pubkey), ...(nexus ? [nexus.pubkey] : [])])].sort();
   if (all.length > 1024) node.store.audit("relay.senders_truncated", { relay: s.relay, peers: all.length, kept: 1024 });
   const senders = all.slice(0, 1024);
   const digest = createHash("sha256").update(`${node.key.publicKey}:${senders.join(",")}`).digest("hex"), k = `relay-senders:${s.relay}`;

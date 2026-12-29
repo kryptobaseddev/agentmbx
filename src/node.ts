@@ -16,6 +16,8 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
+import { admittedNexusSender, nexusMailRefused } from "./nexus-sender.ts";
+import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
@@ -1090,13 +1092,27 @@ export class MbxNode {
     const bad = checkShape(x);
     if (bad) return `rejected:${bad}`;
     const e = x as Envelope;
-    const peer = this.approvedPeer(via);
-    if (!peer) return "rejected:host not paired";
+    // T1141: a host that is not paired is accepted only as the one admitted Cleo Nexus sender: this exact name, under its
+    // key, and as cloud-delegated mail. It gets no owner key, so it is never a peer, an owner device or the same owner.
+    const paired = this.approvedPeer(via), nexus = paired ? null : admittedNexusSender(this);
+    const peer = paired ?? (nexus?.host === via ? { pubkey: nexus.pubkey, owner_pubkey: null } : undefined);
+    if (!peer) {
+      if (NEXUS_HOST_RE.test(via)) nexusMailRefused(this, e, "this sender is not admitted on this computer");
+      return "rejected:host not paired";
+    }
     if (e.sig?.host !== via || !e.from.endsWith(`@${via}`)) return "rejected:sender host mismatch";
     // one agent name at the sending host (T032): the sender reaches wake prompts and headers outside the framed body
     if (!NAME_RE.test(e.from.slice(0, -via.length - 1))) return "rejected:bad sender address";
-    try { if (!verifyEnvelope(e, peer.pubkey)) return "rejected:bad signature"; }
-    catch { return "rejected:envelope cannot be canonicalized (too deeply nested or non-finite numbers)"; }
+    try {
+      if (!verifyEnvelope(e, peer.pubkey)) {
+        if (!paired) nexusMailRefused(this, e, "signed by another key than the admitted one");
+        return "rejected:bad signature";
+      }
+    } catch { return "rejected:envelope cannot be canonicalized (too deeply nested or non-finite numbers)"; }
+    if (!paired && e.meta.sender_verification !== "cloud-delegated") {
+      nexusMailRefused(this, e, "not cloud-delegated mail");
+      return "rejected:a Cleo Nexus sender sends cloud-delegated mail only";
+    }
     let storedEnv = e;
     if (e.enc) { // sealed bodies (untrusted-hop encryption, T028) open with this host's static enc key
       // retired enc keys still open mail sealed before this host rotated (T030)
