@@ -734,7 +734,7 @@ async function run(argv) {
                 console.log(`${row.name}\t${row.role ?? (row.registered ? "" : "unregistered")}\t${row.state}${row.claimable ? " (claimable)" : ""}\t${row.unread} unread\t${row.last_activity ?? "no activity"}\t${row.reason}`);
             // T1162: dormant names that are not persistent, ended workers and retired names. Their unread mail is named, never dropped from view.
             if (result.hidden)
-                console.log(`+ ${result.hidden} more${result.hidden_with_unread ? `, ${result.hidden_with_unread} with unread mail` : ""} (--all shows them)`);
+                console.log(`+ ${result.hidden} more${result.hidden_with_unread ? `, ${result.hidden_with_unread} with unread mail` : ""}${result.hidden_retired ? `, ${result.hidden_retired} retired` : ""} (--all shows them)`);
             return;
         }
         if (pos[0] === "prune") {

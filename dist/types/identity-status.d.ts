@@ -59,6 +59,7 @@ export declare function listIdentityStatus(home: string, options?: {
     mailbox_lifetimes: readonly ["persistent", "ephemeral"];
     hidden: number;
     hidden_with_unread: number;
+    hidden_retired: number;
     release_request_id?: boolean | undefined;
     release_proof?: {
         generation: string;

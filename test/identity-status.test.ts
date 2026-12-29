@@ -427,6 +427,10 @@ test("T1162: agentmbx identity kind changes a mailbox inside the lead's own leas
   assert.doesNotMatch(listed, /t8-worker/);
   assert.match(all, /\nt8-worker\t/);
   assert.doesNotMatch(all, /more \(/);
+  // T1172: names that identity prune retired are said to be that.
+  w.n.store.set("retired:t8-worker", new Date(w.now).toISOString());
+  assert.match(cli(w.n.home, "identity", "list").stdout, /\n\+ 1 more, 1 retired \(--all shows them\)\n$/);
+  assert.equal(JSON.parse(cli(w.n.home, "identity", "list", "--json").stdout).hidden_retired, 1);
 });
 
 test("T1162: a role is only a label: a self-labelled lead is not persistent, an appointed lead is", (t) => {

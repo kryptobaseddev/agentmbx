@@ -38,7 +38,8 @@
       {
         "name": "test (ubuntu-24.04)",
         "app": "github-actions",
-        "workflow": ".github/workflows/ci.yml"
+        "workflow": ".github/workflows/ci.yml",
+        "event": "pull_request"
       }
     ]
   },
