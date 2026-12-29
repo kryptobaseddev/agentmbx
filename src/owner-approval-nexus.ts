@@ -22,12 +22,12 @@ const Policy = z.object({ account_id: TEXT, origin: TEXT.optional(), rp_id: TEXT
 const Status = z.object({ account_id: TEXT, id: TEXT, request_hash: TEXT, status: z.enum(["pending", "approved", "denied", "expired", "cancelled"]), proof: z.unknown() });
 const Proof = z.object({ answer: z.object({ request: TEXT, request_hash: TEXT, decision: TEXT }) });
 
-/** The response body, given up as soon as it is larger than MAX_BODY. */
-async function bodyOf(res: Response): Promise<string> {
+/** The response body, given up as soon as it is larger than the limit. */
+async function bodyOf(res: Response, limit = MAX_BODY): Promise<string> {
   const parts: Uint8Array[] = [];
   let size = 0;
   if (res.body) for await (const part of res.body as unknown as AsyncIterable<Uint8Array>) {
-    if ((size += part.length) > MAX_BODY) throw new Error("Nexus sent too much");
+    if ((size += part.length) > limit) throw new Error("Nexus sent too much");
     parts.push(part);
   }
   return Buffer.concat(parts).toString("utf8");
@@ -44,7 +44,14 @@ export async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST
     headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method, target, nowMs: Date.now() }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (res.status < 200 || res.status >= 300) { await res.body?.cancel().catch(() => {}); throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status }); }
+  if (res.status < 200 || res.status >= 300) {
+    let reason: string | undefined;
+    try {
+      const value: unknown = JSON.parse(await bodyOf(res, 16 * 1024))?.error?.details?.reason;
+      if (typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value)) reason = value;
+    } catch { /* Only a bounded Nexus reason may accompany the status. */ }
+    throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status, reason });
+  }
   return (JSON.parse(await bodyOf(res)) as { data?: unknown }).data;
 }
 

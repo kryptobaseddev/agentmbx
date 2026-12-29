@@ -6,7 +6,7 @@
 // One kv record holds the admission; the requests this computer made (owner_approvals) say whether the owner was asked.
 import { fingerprint, nonce } from "./crypto.ts";
 import type { Envelope } from "./envelope.ts";
-import { forgetNexusMail, mailRelayUrl, rememberNexusMail } from "./nexus-mail.ts";
+import { forgetNexusMail, mailRelayUrl, nexusMailRefusal, refuseNexusMail, rememberNexusMail } from "./nexus-mail.ts";
 import { readNexusLink, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
 import { approveOnPhone, call, type NexusDeps } from "./owner-approval-nexus.ts";
@@ -48,7 +48,7 @@ export function nexusMailStatus(node: MbxNode) {
   if (sender) {
     const key = fingerprint(sender.pubkey);
     return { enabled: true, host: sender.host, fingerprint: key,
-      detail: `Phone approval lets ${sender.host} (${key}) deliver mail and wake agents in every project on this computer.` };
+      detail: nexusMailRefusal(node) ?? `Phone approval lets ${sender.host} (${key}) deliver mail and wake agents in every project on this computer.` };
   }
   const last = node.store.db.prepare(`SELECT id, status, json_extract(request,'$.exp') AS expires FROM owner_approvals
     WHERE status<>'unsent' AND ${DEVICE_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(node.host);
@@ -65,12 +65,12 @@ export function nexusMailStatus(node: MbxNode) {
 
 /**
  * Remove the admission. Its mail is refused from now on, the next relay pass takes its key off the sender list, and the
- * owner is not asked again by itself. True when there was one.
+ * owner may be asked again after unlinking and signing back in. True when there was an admission.
  */
 export function removeNexusSender(node: MbxNode, reason = "removed"): boolean {
   return node.store.tx(() => {
     // Even with no sender yet, off must invalidate a phone answer still in flight.
-    if (reason !== "replaced") {
+    if (reason !== "replaced" && reason !== "unlinked") {
       node.store.set(OFF, nonce());
       node.store.db.prepare("DELETE FROM kv WHERE k=?").run(PENDING);
     }
@@ -97,7 +97,7 @@ export async function fetchNexusSender(node: MbxNode, link: NexusLink, deps: Nex
   try { data = await call(node, link, "GET", `/v1/host/enrolments/${link.enrolment_id}/mail-sender`, undefined, (deps.now ?? Date.now)() + 30_000, deps); }
   catch (e) {
     const status = (e as { status?: number })?.status;
-    throw Object.assign(new Error(status === 404 ? NEXUS_UPDATING : `Nexus did not name the mail sender (${status ? "Nexus answered HTTP " + status : "request failed"})`), { status });
+    throw Object.assign(new Error(status === 404 ? NEXUS_UPDATING : `Nexus did not name the mail sender (${status ? "Nexus answered HTTP " + status : "request failed"})`), { status, reason: (e as { reason?: string })?.reason });
   }
   const { organizationSlug: org, senderHost: host, publicKey: pubkey, fingerprint: fp, relayBaseUrl, mailRoute } = (data ?? {}) as Record<string, unknown>;
   if (typeof org !== "string" || typeof host !== "string" || typeof pubkey !== "string" || typeof fp !== "string") throw new Error("Nexus named no usable mail sender");
@@ -126,10 +126,11 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   let namedSender: Awaited<ReturnType<typeof fetchNexusSender>>;
   try { namedSender = await fetchNexusSender(node, link, deps); } catch (e) {
     const status = (e as { status?: number }).status;
-    if (!changed() && admittedNexusSender(node)) {
-      if (status === 401 || status === 403) removeNexusSender(node, "sender refused");
-      else if (status === 404) forgetNexusMail(node);
-    }
+    if (status === 401 || status === 403 || status === 404) node.store.tx(() => {
+      if (changed() || !admittedNexusSender(node)) return;
+      if (status === 404) forgetNexusMail(node);
+      else refuseNexusMail(node, "nexus", (deps.now ?? Date.now)(), (e as { reason?: string }).reason);
+    });
     return { ok: false, reason: (e as Error).message };
   }
   const { relay, ...s } = namedSender;
@@ -147,7 +148,9 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.exp') AS exp FROM owner_approvals
     WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named) as { id: string; hash: string; status: string; exp: string } | undefined;
   const resume = !o.again && last?.status === "pending" && Date.parse(last.exp) > (deps.now ?? Date.now)() && pending === binding(last.id) ? last : undefined;
-  if (!o.again && !resume && (last || off))
+  // Unlink removes a spent approval. A denial, an unanswered request or an explicit off still prevents a new prompt.
+  const unlinked = last?.status === "used" && !pending && !admittedNexusSender(node);
+  if (!o.again && !resume && ((last && !unlinked) || off))
     return { ok: false, reason: `the owner was already asked about ${s.host} (${fingerprint(s.pubkey)}) on this computer and is not asked again by itself` };
   let id = resume?.id;
   const cancelled = () => changed() || node.store.get(PENDING) !== (id ? binding(id) : pending);

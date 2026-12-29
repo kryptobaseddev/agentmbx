@@ -35,7 +35,7 @@ export function setup(t: After, api = API, site = SITE) {
       || !verifyData(node.key.publicKey, Buffer.from(message), Buffer.from(h["x-nexus-host-signature"]!, "base64url").toString("base64"))) { unsigned.push(target); return send(401); }
     if (target === PRESENCE_PATH) return send(200, {});
     if (target === `/v1/host/enrolments/${ENROLMENT}/mail-grant`) return n.grant();
-    if (target === ROUTE) return typeof n.sender === "number" ? send(n.sender) : send(200, n.sender);
+    if (target === ROUTE) return n.sender instanceof Response ? n.sender : typeof n.sender === "number" ? send(n.sender) : send(200, n.sender);
     if (target === "/v1/host/owner-authenticators") return send(200, { account_id: "acct-1", origin: site.origin, rp_id: site.rpId, approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
     if (method === "POST" && target === "/v1/host/owner-approvals") {
       if (n.post >= 300) return send(n.post);

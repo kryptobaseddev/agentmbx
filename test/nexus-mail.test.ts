@@ -10,14 +10,16 @@ import { signEncAd } from "../src/enc-ad.ts";
 import { verifyEnvelope, type Envelope } from "../src/envelope.ts";
 import { flushOutbox, flushReceipts } from "../src/http.ts";
 import { mailRelayUrl, nexusMailTick } from "../src/nexus-mail.ts";
-import { HEARTBEAT_MS, removeNexusLink } from "../src/nexus-presence.ts";
-import { admittedNexusSender, removeNexusSender } from "../src/nexus-sender.ts";
+import { HEARTBEAT_MS, nexusPresenceCheck, readNexusLink, removeNexusLink } from "../src/nexus-presence.ts";
+import { admittedNexusSender, nexusMailStatus, removeNexusSender } from "../src/nexus-sender.ts";
+import { call } from "../src/owner-approval-nexus.ts";
 import { requestHash } from "../src/owner-approval.ts";
 import { deliveryReceipts } from "../src/receipts.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import { relayTick } from "../src/relay-pace.ts";
 import { relaySettle } from "../src/relay-v2.ts";
-import { API, setup } from "./fixtures/nexus-sender.ts";
+import { explainWake } from "../src/wake-explain.ts";
+import { API, ENROLMENT, setup } from "./fixtures/nexus-sender.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 const project = "mail-0123456789abcdef01234567", host = "nexus-acme";
@@ -74,7 +76,7 @@ test("only the exact secure mail route, this host and a one-day grant pass", asy
   assert.deepEqual(requests, [relay + "/v2/relay/info"]);
 });
 
-test("the host renews with a quarter left, never puts the grant in configuration or diagnostics, and stops on refusal", async t => {
+test("the host renews with a quarter left, never puts the grant in configuration or diagnostics, and stops when Nexus requires approval", async t => {
   const f = world(t), { node, n, tick, grants, seen, requests } = f;
   assert.ok((await f.connect()).ok);
   await tick();
@@ -89,19 +91,74 @@ test("the host renews with a quarter left, never puts the grant in configuration
   const publicData = JSON.stringify([node.config, node.store.db.prepare("SELECT * FROM audit").all(),
     node.store.db.prepare("SELECT * FROM kv WHERE k<>'nexus.mail-grant'").all(), readFileSync(join(node.home, "nexus.json"), "utf8")]);
   assert.ok(!publicData.includes("private-signature"));
-  n.grant = () => new Response(first, { status: 403 });
+  n.grant = () => Response.json({ error: { details: { reason: "mail-approval-required" } } }, { status: 403 });
   const before = requests.length;
   await tick(2700_000);
   await tick(3600_000);
   assert.deepEqual([grants(), requests.length, admittedNexusSender(node), node.store.get("nexus.mail-grant")], [3, before, null, undefined]);
   assert.equal((await f.connect()).ok, false);
   assert.ok((await f.connect({ again: true })).ok);
-  f.w.respond = async () => new Response(first, { status: 401 });
-  n.grant = () => Response.json({ data: { grant: f.mint() } });
-  await tick();
-  await tick(3600_000);
-  assert.deepEqual([requests.length, node.store.get("nexus.mail-grant"), admittedNexusSender(node)], [before + 1, undefined, null]);
+  n.sender = Response.json({ error: { details: { reason: "host-revoked" } } }, { status: 401 });
+  assert.equal((await f.connect()).ok, false);
+  await tick(HEARTBEAT_MS);
+  assert.deepEqual([grants(), requests.length, admittedNexusSender(node)], [3, before, null]);
 });
+
+test("only a bounded Nexus error reason accompanies the HTTP status", async t => {
+  const f = world(t), link = readNexusLink(f.node.home)!;
+  for (const [reason, padding, expected] of [
+    ["host-signature-expired", "", "host-signature-expired"], ["host-revoked", "x".repeat(16 * 1024), undefined],
+    ["host-revoked ", "", undefined], ["host_revoked", "", undefined], ["x".repeat(65), "", undefined],
+  ] as const) {
+    f.n.grant = () => Response.json({ error: { message: "private text" + padding, details: { reason } } }, { status: 401 });
+    await assert.rejects(call(f.node, link, "GET", `/v1/host/enrolments/${ENROLMENT}/mail-grant`, undefined, f.now() + 10000, f.deps),
+      (err: Error & { status?: number; reason?: string }) => {
+        assert.deepEqual([err.message, err.status, err.reason], ["Nexus answered HTTP 401", 401, expected]);
+        assert.doesNotMatch(JSON.stringify(err), /private text/);
+        return true;
+      });
+  }
+});
+
+for (const [source, status] of [["relay", 401], ["relay", 403], ["mail-grant", 401], ["mail-sender", 403]] as const) {
+  test(`${source} HTTP ${status} pauses only the grant until the next heartbeat`, async t => {
+    const f = world(t), { node, n, tick, grants, requests } = f, org = await loopback(t, f);
+    assert.ok((await f.connect()).ok);
+    await tick();
+    const first = node.store.get("nexus.mail-grant"), sender = admittedNexusSender(node), issue = n.grant, named = n.sender;
+    assert.ok(first && sender);
+    if (source === "mail-sender") {
+      f.deps.now = f.now;
+      n.sender = status;
+      assert.equal((await f.connect()).ok, false);
+    } else if (source === "mail-grant") {
+      n.grant = () => new Response(null, { status });
+      await tick(2700_000);
+    } else {
+      f.w.respond = async () => new Response(null, { status });
+      await tick(30_000);
+    }
+    assert.deepEqual(admittedNexusSender(node), sender);
+    assert.equal(node.store.get("nexus.mail-grant"), undefined);
+    const message = (source === "relay" ? "The relay" : "Cleo Nexus") + " is refusing mail for this computer at the moment.";
+    assert.equal(nexusMailStatus(node).detail, message);
+    assert.equal(nexusPresenceCheck(node).label, message);
+    assert.ok(explainWake(node, "bob", "kimi-dev@" + host).if_cloud_delegated?.reason.includes(message));
+    const before = grants(), sent = requests.length;
+    n.grant = issue;
+    n.sender = named;
+    f.w.respond = org.serve;
+    org.send(await f.mail());
+    await tick(HEARTBEAT_MS - 1);
+    assert.deepEqual([grants(), requests.length], [before, sent]);
+    assert.ok((await f.connect()).ok);
+    await tick(1);
+    assert.deepEqual([grants(), f.uploads.length, node.inbox("bob").length], [before + 1, 1, 1]);
+    assert.ok(node.store.get("nexus.mail-grant") && node.store.get("nexus.mail-grant") !== first);
+    assert.match(nexusMailStatus(node).detail, /Phone approval/);
+    assert.notEqual(nexusPresenceCheck(node).label, message);
+  });
+}
 
 test("unlink, off even during issuance, and a changed sender stop the old route", async t => {
   const f = world(t), { node, n, tick, connect, mint } = f;

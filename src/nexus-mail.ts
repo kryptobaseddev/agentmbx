@@ -6,7 +6,7 @@ import type { MbxNode } from "./node.ts";
 import { call, type NexusDeps } from "./owner-approval-nexus.ts";
 import { checkRelayGrant } from "./relay-grant.ts";
 
-const ROUTE = "nexus.mail-route", GRANT = "nexus.mail-grant", RETRY = "nexus.mail-retry";
+const ROUTE = "nexus.mail-route", GRANT = "nexus.mail-grant", RETRY = "nexus.mail-retry", REFUSED = "nexus.mail-refused";
 interface Route extends NexusSender { relay: string; link: NexusLink; generation: string }
 
 /** Only a secure origin and a single opaque organization route may receive this computer's grant. */
@@ -20,7 +20,27 @@ export function mailRelayUrl(origin: unknown, project: unknown): string | null {
 
 /** Forget the grant together with the route, including any pending renewal backoff. */
 export function forgetNexusMail(node: MbxNode): void {
-  node.store.db.prepare("DELETE FROM kv WHERE k IN (?,?,?)").run(ROUTE, GRANT, RETRY);
+  node.store.db.prepare("DELETE FROM kv WHERE k IN (?,?,?,?)").run(ROUTE, GRANT, RETRY, REFUSED);
+}
+
+/** A transient mail refusal for status and doctor. Never display remote response text. */
+export function nexusMailRefusal(node: MbxNode): string | null {
+  const source = node.store.get(REFUSED);
+  return source ? `${source === "relay" ? "The relay" : "Cleo Nexus"} is refusing mail for this computer at the moment.` : null;
+}
+
+/** Called inside the admission transaction. Only an explicit Nexus revocation ends phone approval. */
+export function refuseNexusMail(node: MbxNode, source: "relay" | "nexus", now: number, reason?: string): void {
+  if (source === "nexus" && (reason === "mail-approval-required" || reason === "host-revoked")) {
+    removeNexusSender(node, reason);
+    return;
+  }
+  node.store.db.prepare("DELETE FROM kv WHERE k=?").run(GRANT);
+  node.store.set(RETRY, String(now + HEARTBEAT_MS));
+  node.store.set(REFUSED, source);
+  // Invalidate a renewal or a relay pass still in flight without losing the route.
+  const route = nexusMailRoute(node);
+  if (route) node.store.set(ROUTE, JSON.stringify({ ...route, generation: nonce() }));
 }
 
 /** The generation changes even when a later phone approval admits the same name and key. */
@@ -62,7 +82,9 @@ export async function nexusMailTick(node: MbxNode, deps: NexusDeps = {}): Promis
     }
     const now = deps.now ?? Date.now, project = route.relay.split("/p/")[1];
     const current = () => nexusMailRoute(node)?.generation === route.generation;
-    const revoke = () => node.store.tx(() => { if (current()) removeNexusSender(node, "grant refused"); });
+    const refused = (source: "relay" | "nexus", reason?: string) => node.store.tx(() => {
+      if (current()) refuseNexusMail(node, source, now(), reason);
+    });
     const valid = (token: unknown) => {
       if (typeof token !== "string") return null;
       const v = checkRelayGrant(node, token, project, now(), true);
@@ -77,12 +99,13 @@ export async function nexusMailTick(node: MbxNode, deps: NexusDeps = {}): Promis
         if (fresh) node.store.tx(() => {
           if (!current()) return;
           node.store.set(GRANT, fresh.token);
+          node.store.db.prepare("DELETE FROM kv WHERE k=? AND v='nexus'").run(REFUSED);
           if (fresh.renew > now()) node.store.db.prepare("DELETE FROM kv WHERE k=?").run(RETRY);
           grant = fresh;
         });
       } catch (e) {
         const status = (e as { status?: number })?.status;
-        if (status === 401 || status === 403) return revoke();
+        if (status === 401 || status === 403) return refused("nexus", (e as { reason?: string }).reason);
         if (status === 404) {
           node.store.tx(() => { if (current()) node.store.db.prepare("DELETE FROM kv WHERE k=?").run(GRANT); });
           return;
@@ -95,8 +118,12 @@ export async function nexusMailTick(node: MbxNode, deps: NexusDeps = {}): Promis
     const f: typeof fetch = async (input, init) => {
       if (!current() || now() >= exp || !String(input).startsWith(route.relay + "/")) throw new Error("inactive Nexus mail route");
       const res = await (deps.fetch ?? fetch)(input, { ...init, redirect: "error" });
-      if (res.status === 401 || res.status === 403) revoke();
-      if (!current()) throw new Error("inactive Nexus mail route");
+      if (res.status === 401 || res.status === 403) refused("relay");
+      if (!current()) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error("inactive Nexus mail route");
+      }
+      if (res.ok && node.store.get(REFUSED) === "relay") node.store.db.prepare("DELETE FROM kv WHERE k=? AND v='relay'").run(REFUSED);
       return res;
     };
     const { relayTick } = await import("./relay-pace.ts");

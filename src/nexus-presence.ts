@@ -13,6 +13,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signData, type KeyPair } from "./crypto.ts";
 import type { MbxNode } from "./node.ts";
+import { nexusMailRefusal } from "./nexus-mail.ts";
 import { admittedNexusSender, removeNexusSender } from "./nexus-sender.ts";
 import type { NexusDeps } from "./owner-approval-nexus.ts";
 import { APPROVAL_MAX_TTL_MS } from "./owner-approval.ts";
@@ -316,11 +317,13 @@ export function nexusStatus(node: MbxNode) {
 export function nexusPresenceCheck(node: MbxNode): { id: "nexus-presence"; level: "ok" | "info" | "warn"; label: string; fix?: string } {
   const st = nexusStatus(node);
   if (!st.linked) return { id: "nexus-presence", level: "info", label: "Cleo Nexus presence: this host is not linked, so its agents are not published to cleocode.dev", fix: LINK_COMMAND };
+  const refusal = nexusMailRefusal(node);
+  if (refusal && st.last_result !== "error") return { id: "nexus-presence", level: "warn", label: refusal };
   const ids = st.project_ids_rejected_at ? `; Nexus refused ${PROJECT_IDS_FIELD} at ${st.project_ids_rejected_at}, so posts leave it out for now` : "";
   if (!st.last_attempt_at) return { id: "nexus-presence", level: "info", label: `Cleo Nexus presence: linked to ${st.api_url} (enrolment ${st.enrolment_id}); no post yet (the daemon posts within seconds of starting)` };
   if (st.last_result === "ok") return { id: "nexus-presence", level: "ok", label: `Cleo Nexus presence: last post ${st.last_ok_at} ok (${st.accepted ?? 0} mailbox(es)) to ${st.api_url}${ids}` };
   const last = st.last_ok_at ? `last success ${st.last_ok_at}` : "never succeeded";
-  return { id: "nexus-presence", level: st.failures >= 3 ? "warn" : "info",
-    label: `Cleo Nexus presence: last post ${st.last_attempt_at} failed (${st.last_error}), ${st.failures} failure(s) in a row, ${last}; mail is not affected${ids}`,
+  return { id: "nexus-presence", level: refusal || st.failures >= 3 ? "warn" : "info",
+    label: `Cleo Nexus presence: last post ${st.last_attempt_at} failed (${st.last_error}), ${st.failures} failure(s) in a row, ${last}${refusal ? ". " + refusal : "; mail is not affected"}${ids}`,
     ...(st.failures >= 3 ? { fix: /host-revoked|host-pending|enrolment-not-active/.test(st.last_error ?? "") ? `the enrolment is not active: re-enrol with ${LINK_COMMAND}` : /expired/.test(st.last_error ?? "") ? "fix this host's clock (Nexus accepts 300 s of skew)" : "check the network and the API URL (agentmbx nexus status)" } : {}) };
 }

@@ -118,6 +118,25 @@ test("T1161: a running daemon asks once after link, remembers a refusal and asks
   assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [2, { host, pubkey: key }]);
 });
 
+test("after unlink the daemon asks once on the new link, while an explicit off survives relinking", async t => {
+  const f = setup(t), { node, uploads } = f;
+  assert.ok((await f.connect()).ok);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+  armNexusPresence(node, f.deps);
+  const relink = async () => {
+    removeNexusLink(node);
+    assert.equal(admittedNexusSender(node), null);
+    writeNexusLink(node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+    for (let i = 0; i < 2; i++) { t.mock.timers.tick(HEARTBEAT_MS); await setImmediate(); }
+  };
+  await relink();
+  assert.deepEqual([uploads.length, admittedNexusSender(node)], [2, { host, pubkey: f.cloud.publicKey }]);
+  assert.equal(uploads[1].request.requester.agent, "agentmbx-daemon");
+  removeNexusSender(node);
+  await relink();
+  assert.deepEqual([uploads.length, admittedNexusSender(node)], [2, null]);
+});
+
 async function stopWhileWaiting(f: ReturnType<typeof setup>) {
   await assert.rejects(connectNexusSender(f.node, { agent: "agentmbx-daemon", ttlMs: APPROVAL_MAX_TTL_MS },
     { ...f.deps, sleep: async () => { throw new Error("daemon stopped"); } }), /daemon stopped/);
