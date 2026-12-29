@@ -164,11 +164,12 @@ test("AC4: retired and generated names are hidden unless live or idle; all:true 
   assert.equal(r.scope.hidden, 2);
   assert.equal(r.scope.include_hidden, false);
   assert.equal(row(r, "agent-9f8e7d6c5b").registered, false);
-  assert.match(rosterText(r), /2 retired or generated name\(s\) hidden; pass all:true/);
+  assert.match(rosterText(r), /\n\+ 2 more \(ended, retired or generated names; all:true shows them\)\n/);
 
   const all = w.roster({ project: A, all: true });
   assert.deepEqual(names(all).sort(), ["agent-9f8e7d6c5b", "agent-a1b2c3d4e5", "kept", "old-retired"]);
   assert.equal(all.scope.hidden, 0);
+  assert.doesNotMatch(rosterText(all), /more \(/, "nothing hidden: no count line");
   assert.equal(all.scope.include_hidden, true);
   assert.deepEqual([row(all, "old-retired").retired, row(all, "old-retired").state], [true, "offline"]);
   assert.equal(row(all, "agent-a1b2c3d4e5").registered, false);

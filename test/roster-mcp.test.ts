@@ -84,7 +84,7 @@ test("mbx_agents advertises project and all, and answers in mbx.agents/v1", asyn
   assert.match(textOf(r), /agentmbx-lead@alpha {2}offline {2}LEAD of proj-a/);
   assert.match(textOf(r), /worker@alpha {2}live {2}\(you\)/);
   assert.match(textOf(r), /lead: agentmbx-lead@alpha until /);
-  assert.match(textOf(r), /1 retired or generated name\(s\) hidden/);
+  assert.match(textOf(r), /\n\+ 1 more \(ended, retired or generated names; all:true shows them\)\n/);
   for (const a of roster.agents) for (const k of ["unread", "messages"]) assert.equal(Object.hasOwn(a, k), false);
 
   const all = body(await c.callTool({ name: "mbx_agents", arguments: { all: true } }));

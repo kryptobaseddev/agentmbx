@@ -79,6 +79,7 @@ test("identity CLI inspects schema v1 without migration or registration", t => {
   try { assert.equal(check.prepare("SELECT name FROM sqlite_master WHERE name='identity_leases'").get(), undefined); }
   finally { check.close(); }
   assert.match(cli(home, "identity", "list").stdout, /historical\tunregistered\tlegacy \(claimable\)\t1 unread/);
+  assert.doesNotMatch(cli(home, "identity", "list").stdout, /more \(/, "nothing is hidden: no count line");
 });
 
 test("identity CLI help and usage do not create a mailbox", t => {
@@ -412,4 +413,12 @@ test("T1162: agentmbx identity kind changes a mailbox inside the lead's own leas
   // A name typed without its lease is nobody.
   assert.notEqual(kind("dev", "--lifetime", "ephemeral", "--as", "dev").status, 0);
   assert.deepEqual([w.n.mailboxKind("dev"), w.n.mailboxKind("t9-worker").lifetime], [{ lifetime: "persistent", role: "reviewer", task: null }, null]);
+  // The text list counts what it leaves out; --all shows it.
+  w.n.setMailboxKind("t8-worker", { task: "T8" }, { owner: true });
+  w.leases().release("t8-worker", w.live("t8-worker").token);
+  const listed = cli(w.n.home, "identity", "list").stdout, all = cli(w.n.home, "identity", "list", "--all").stdout;
+  assert.match(listed, /\n\+ 1 more \(--all shows them\)\n$/);
+  assert.doesNotMatch(listed, /t8-worker/);
+  assert.match(all, /\nt8-worker\t/);
+  assert.doesNotMatch(all, /more \(/);
 });

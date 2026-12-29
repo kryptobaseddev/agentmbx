@@ -640,6 +640,7 @@ async function run(argv: string[]) {
       console.log(`Identities on ${result.host}${project ? ` for ${projectOf(project)}` : ""} (advisory snapshot; claims recheck ownership)`);
       if (!result.identities.length) console.log("No local identities.");
       for (const row of result.identities) console.log(`${row.name}\t${row.role ?? (row.registered ? "" : "unregistered")}\t${row.state}${row.claimable ? " (claimable)" : ""}\t${row.unread} unread\t${row.last_activity ?? "no activity"}\t${row.reason}`);
+      if (result.hidden) console.log(`+ ${result.hidden} more (--all shows them)`); // T1162: ended workers and retired names
       return;
     }
     if (pos[0] === "prune" && pos.length === 1) {
