@@ -79,6 +79,7 @@ declare const planSchema: z.ZodObject<{
             reason: z.ZodString;
             facts: z.ZodString;
             unread: z.ZodNumber;
+            notices: z.ZodNumber;
             would_move: z.ZodNumber;
         }, z.core.$strict>>;
     }, z.core.$strict>>;
@@ -107,8 +108,8 @@ export declare function applyPrune(node: MbxNode, rows: PruneRow[], by: string, 
     forwarded: number;
 };
 /** Validate the entire edited file before writing. Only the decision is input, never a destination or an exemption. */
-export declare function applyPrunePlan(node: MbxNode, file: unknown): {
-    run: `${string}-${string}-${string}-${string}-${string}`;
+export declare function applyPrunePlan(node: MbxNode, file: unknown, run?: string): {
+    run: string;
     retired: number;
     ephemeral: number;
     forwarded: number;
@@ -117,6 +118,14 @@ export declare function applyPrunePlan(node: MbxNode, file: unknown): {
         reason: string;
     }[];
 };
+/** The recorded runs, newest first: what --undo can bring back. */
+export declare function pruneRuns(node: MbxNode): {
+    run: string;
+    at: string;
+    retired: number;
+    ephemeral: number;
+    undone: number;
+}[];
 /** Restore one mailbox or a run. Never overwrite a reclaimed name, new routing or mail already handled at the office. */
 export declare function undoPrune(node: MbxNode, run: string, mailbox?: string): {
     run: string;
@@ -165,7 +174,7 @@ export interface MoveOptions {
     /** Keep pre-existing target copies separate and mark new ones for exact undo. */
     prune?: {
         at: string;
-        unreadOnly: boolean;
+        only?: string[];
     };
     /** T595: false leaves `from`'s routing alone (a transfer moves the mail, not the name). */
     route?: boolean;

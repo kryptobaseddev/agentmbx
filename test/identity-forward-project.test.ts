@@ -48,6 +48,8 @@ function world(t: TestContext) {
   /** A lease held by a live process, as an open session holds one. */
   const hold = (name: string, sid: string, pid = process.pid) => new IdentityLeases(n.store).claim(name, { pid, start: inspectLeaseProcess(pid).start!, keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: sid });
   const mail = (to: string, subject = "m", from = "boss") => n.send({ from, to: [to], subject, body: subject }).envelope.id;
+  /** AgentMBX's own status line, as the lead escalation sends it. */
+  const notice = (to: string) => n.send({ from: "mbx", to: [to], kind: "status", subject: "Project alpha: no live lead", body: "notice" }).envelope.id;
   const deliveriesOf = (id: string) => n.store.db.prepare("SELECT agent,state FROM deliveries WHERE msg_id=? ORDER BY agent").all(id).map((r) => ({ ...r })) as { agent: string; state: string }[];
   const audits = (kind: string) => (n.store.db.prepare("SELECT detail FROM audit WHERE event=? ORDER BY rowid").all(kind) as { detail: string }[]).map((r) => JSON.parse(r.detail) as Record<string, unknown>);
   /** Everything a mailbox name appears in; the long inactive period makes it prune-eligible. */
@@ -58,7 +60,7 @@ function world(t: TestContext) {
     n.store.db.prepare("UPDATE messages SET ts=?, received_at=?").run(at, at);
   };
   const member = (name: string, folder: string) => { n.registerAgent(name); noteProject(n.store, name, folder, true); };
-  return { n, owner, A, B, sign, lead, hold, mail, deliveriesOf, audits, age, member };
+  return { n, owner, A, B, sign, lead, hold, mail, notice, deliveriesOf, audits, age, member };
 }
 
 // ── AC1: prune hands unread mail to the project mailbox ──────────────────────────────────────────────────
@@ -91,7 +93,7 @@ test("T1163 reviewed prune CLI groups projects, honors edits, and reverses only 
   assert.match(preview, /keep\toffice\t0 unread\tproject lead/);
   const plan: ReturnType<typeof readPrunePlan> = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(plan, JSON.parse(cli("--plan", "--days", "1", "--json")));
-  assert.match(preview, /4 keep, 1 ephemeral, 3 retire.*2 unread would move and 1 would stay/);
+  assert.match(preview, /4 keep, 1 ephemeral, 3 retire.*2 unread would move to project mailboxes and 0 AgentMBX notices/);
   assert.ok(preview.includes(`last activity ${plan.projects.flatMap(p => p.rows).find(r => r.name === worker)!.last_activity}`));
   assert.deepEqual(n.store.db.prepare("SELECT * FROM audit").all(), before);
   assert.equal(n.store.get(`alias:${worker}`), undefined);
@@ -246,14 +248,14 @@ test("T1163 reviewed dates include local sends, sessions and all three lease tim
   }
 });
 
-test("T1163 registered and unregistered names use at least 14 days and undated names with unread stay editable", t => {
+test("T1163 registered and unregistered names use at least 14 days, and an undated name with notices only retires", t => {
   const w = world(t), { n } = w;
   for (const name of ["registered", "chosen", "younger", "t12-many-role-words"]) {
     n.registerAgent(name);
     w.age(name, ["registered", "chosen"].includes(name) ? 16 : 12);
   }
   for (const name of ["registered", "empty", "undated"]) registerIdentity(n.store, { name, role: "builder" });
-  const id = w.mail("chosen");
+  const id = w.notice("chosen");
   n.store.addDelivery(id, "undated");
   const plan = readPrunePlan(n.home, 1);
   const rows = Object.fromEntries(plan.projects.flatMap(p => p.rows).map(r => [r.name, r]));
@@ -264,7 +266,7 @@ test("T1163 registered and unregistered names use at least 14 days and undated n
   assert.equal(rows.empty.last_activity, null);
   assert.equal(rows.empty.decision, "retire");
   assert.equal(rows.undated.last_activity, null);
-  assert.equal(rows.undated.decision, "keep");
+  assert.equal(rows.undated.decision, "retire", "a notice is not work");
   for (const name of ["younger", "t12-many-role-words"]) {
     assert.equal(rows[name].decision, "keep");
     assert.match(rows[name].reason, /within 14 days/);
@@ -273,7 +275,6 @@ test("T1163 registered and unregistered names use at least 14 days and undated n
   assert.equal(older.decision, "keep");
   assert.match(older.reason, /within 21 days/);
   rows.younger.decision = "retire";
-  rows.undated.decision = "retire";
   rows.chosen.decision = "ephemeral";
   const applied = applyPrunePlan(n, plan);
   assert.deepEqual(applied.skipped, [{ name: "chosen", reason: "cannot hide unread mail" }]);
@@ -281,7 +282,7 @@ test("T1163 registered and unregistered names use at least 14 days and undated n
   assert.equal(n.unreadCount("undated"), 1);
 });
 
-test("T1163 stored undo preserves unread deliveries and bindings without a safe local ledger destination", t => {
+test("T1163 stored undo preserves AgentMBX notices and bindings without a safe local ledger destination", t => {
   const w = world(t), { n } = w, { db } = n.store;
   allocateProjectMailbox(n, w.A);
   allocateProjectMailbox(n, w.B);
@@ -295,7 +296,7 @@ test("T1163 stored undo preserves unread deliveries and bindings without a safe 
   db.prepare("UPDATE project_mailboxes SET key=?, slot=? WHERE key=?").run(w.A, slotFor(w.A), CLEO_A);
   db.prepare("UPDATE identity_projects SET project_key=? WHERE name='outside'").run(w.A);
   const names = ["unbound", "remote", "multiple", "outside"];
-  for (const name of names) { w.age(name); w.mail(name); }
+  for (const name of names) { w.age(name); w.notice(name); }
   assert.equal(countOutsideLedger(n, w.A, "outside"), 1);
   const mail = () => ["deliveries", "delivery_sources", "delivery_archive"].map(table => db.prepare(`SELECT * FROM ${table} ORDER BY msg_id,agent`).all());
   const bindings = () => db.prepare("SELECT * FROM identity_projects ORDER BY name,project").all();
@@ -304,7 +305,7 @@ test("T1163 stored undo preserves unread deliveries and bindings without a safe 
   for (const name of names) {
     const row = plan.projects.flatMap(p => p.rows).find(r => r.name === name)!;
     assert.equal(row.decision, "retire", name);
-    assert.match(row.reason, /unread stay with the name, claiming it brings them back/);
+    assert.match(row.reason, /1 AgentMBX notices stay with the name/);
     assert.equal(row.would_move, 0);
     row.would_move = row.unread; // The edited preview cannot authorize a move.
   }
@@ -322,6 +323,79 @@ test("T1163 stored undo preserves unread deliveries and bindings without a safe 
   assert.deepEqual(mail(), before);
   assert.deepEqual(bindings(), projects);
   for (const name of names) assert.equal(isRetired(n, name), false);
+});
+
+test("T1163 a mailbox with unread work no lead would see is kept, also when the file says retire", t => {
+  const w = world(t), { n } = w, { db } = n.store;
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  const archive = (id: string) => db.prepare("INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES (?,?,?,?)").run(id, mailbox.slot, "b1", new Date().toISOString());
+  const at = (id: string, state: string) => { n.store.addDelivery(id, mailbox.slot); db.prepare("UPDATE deliveries SET state=? WHERE msg_id=? AND agent=?").run(state, id, mailbox.slot); };
+  n.registerAgent("unbound");
+  for (const name of ["shelved", "handled", "mixed", "late"]) w.member(name, w.A);
+  w.mail("unbound");
+  const shelved = w.mail("shelved"); at(shelved, "delivered"); archive(shelved);
+  for (const state of ["delivered", "read", "acked"]) at(w.mail("handled"), state);
+  w.notice("mixed"); const work = w.mail("mixed"), alert = n.send({ from: "mbx", to: ["mixed"], kind: "alert", subject: "a", body: "a" }).envelope.id;
+  const late = w.mail("late"); at(late, "delivered");
+  for (const name of ["unbound", "shelved", "handled", "mixed", "late"]) w.age(name);
+  const plan = readPrunePlan(n.home, 7), rows = Object.fromEntries(plan.projects.flatMap(p => p.rows).map(r => [r.name, r]));
+  for (const name of ["unbound", "shelved"]) {
+    assert.deepEqual([rows[name].decision, rows[name].reason], ["keep", "1 unread have no project mailbox to go to"]);
+    rows[name].decision = "retire";
+  }
+  assert.deepEqual([rows.handled.decision, rows.handled.would_move, rows.handled.notices], ["retire", 0, 0]);
+  assert.match(rows.handled.reason, /3 are there already$/);
+  assert.deepEqual([rows.mixed.decision, rows.mixed.unread, rows.mixed.would_move, rows.mixed.notices], ["retire", 3, 2, 1], "an alert is work");
+  assert.equal(rows.late.decision, "retire");
+  // The office copy of "late" is archived after the scan and before its own transaction.
+  db.exec(`CREATE TRIGGER late_archive AFTER INSERT ON audit WHEN NEW.event='identity.prune' BEGIN
+    INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES ('${late}','${mailbox.slot}','b2','2026-01-01T00:00:00.000Z'); END`);
+  const applied = applyPrunePlan(n, plan);
+  assert.deepEqual(applied.skipped.map(s => s.name).sort(), ["late", "shelved", "unbound"]);
+  for (const s of applied.skipped) assert.equal(s.reason, "1 unread have no project mailbox to go to");
+  assert.deepEqual([applied.retired, applied.forwarded], [2, 2]);
+  for (const id of [work, alert]) assert.deepEqual(w.deliveriesOf(id), [{ agent: mailbox.slot, state: "delivered" }]);
+  assert.equal(n.unreadCount("unbound"), 1);
+});
+
+test("T1163 undo of one name leaves the lead the copy another retired name relies on; undo of the run restores both", t => {
+  const w = world(t), { n } = w;
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  for (const name of ["t1-worker", "t2-worker"]) w.member(name, w.A);
+  const id = n.send({ from: "boss", to: ["t1-worker", "t2-worker"], subject: "m", body: "m" }).envelope.id;
+  for (const name of ["t1-worker", "t2-worker"]) w.age(name);
+  const before = w.deliveriesOf(id), agents = () => w.deliveriesOf(id).map(d => d.agent);
+  const whole = applyPrunePlan(n, readPrunePlan(n.home, 7));
+  assert.deepEqual([whole.retired, whole.forwarded], [2, 1]);
+  assert.deepEqual(agents(), [mailbox.slot, "t2-worker"].sort());
+  assert.deepEqual(undoPrune(n, whole.run).restored, ["t1-worker", "t2-worker"]);
+  assert.deepEqual(w.deliveriesOf(id), before);
+  const one = applyPrunePlan(n, readPrunePlan(n.home, 7));
+  undoPrune(n, one.run, "t1-worker");
+  assert.deepEqual(agents(), [mailbox.slot, "t1-worker", "t2-worker"].sort(), "t2-worker is still retired: the lead keeps the copy");
+  undoPrune(n, one.run, "t2-worker");
+  assert.deepEqual([isRetired(n, "t1-worker"), isRetired(n, "t2-worker")], [false, false]);
+});
+
+test("T1163 a killed run names itself first, is listed, and undo restores exactly the names it had retired", t => {
+  const w = world(t), { n } = w;
+  const names = ["t1-worker", "t2-worker", "t3-worker", "t4-worker"];
+  for (const name of names) { w.member(name, w.A); w.age(name); }
+  const file = join(n.home, "plan.json"), preload = join(n.home, "kill.mjs");
+  writeFileSync(preload, `import { Store } from ${JSON.stringify(new URL("../src/store.ts", import.meta.url).href)};
+let n = 0; const audit = Store.prototype.audit;
+Store.prototype.audit = function (event, detail) { if (event === "identity.prune.applied" && ++n === 3) process.kill(process.pid, "SIGKILL"); return audit.call(this, event, detail); };`);
+  const cli = (...args: string[]) => spawnSync(process.execPath, ["--import", preload, join(import.meta.dirname, "../bin/agentmbx.js"), "identity", "prune", ...args], {
+    cwd: w.B, timeout: 60_000, encoding: "utf8", env: { PATH: process.env.PATH, HOME: n.home, MBX_HOME: n.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } });
+  assert.equal(cli("--plan", file).status, 0);
+  const killed = cli("--plan", file, "--apply", "--json");
+  assert.equal(killed.signal, "SIGKILL");
+  const run = killed.stderr.match(/Prune run ([0-9a-f-]{36})/)![1]!;
+  assert.deepEqual(names.map(name => isRetired(n, name)), [true, true, false, false]);
+  const runs = JSON.parse(cli("--undo", "list", "--json").stdout);
+  assert.deepEqual(runs.map((r: { run: string; retired: number; undone: number }) => [r.run, r.retired, r.undone]), [[run, 2, 0]]);
+  assert.deepEqual(undoPrune(n, run).restored, names.slice(0, 2));
+  assert.deepEqual(names.map(name => isRetired(n, name)), [false, false, false, false]);
 });
 
 test("T1011 prune keeps an inactive generated mailbox designated as project lead", (t) => {

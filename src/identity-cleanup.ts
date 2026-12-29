@@ -142,7 +142,7 @@ export function protectedLeadNames(node: CleanupReadContext) {
 const planRow = z.object({
   name: z.string().regex(NAME_RE), decision: z.enum(["keep", "ephemeral", "retire"]),
   last_activity: z.iso.datetime().nullable(), reason: z.string(), facts: z.string().regex(/^[a-f0-9]{64}$/),
-  unread: z.number().int().nonnegative(), would_move: z.number().int().nonnegative(),
+  unread: z.number().int().nonnegative(), notices: z.number().int().nonnegative(), would_move: z.number().int().nonnegative(),
 }).strict();
 const planSchema = z.object({
   host: z.string().regex(NAME_RE), days: z.number().min(1),
@@ -159,9 +159,11 @@ function pruneState(node: PruneContext, name: string, lead: boolean) {
   const bindings = db.prepare("SELECT * FROM identity_projects WHERE name=? ORDER BY project").all(name);
   const sessions = db.prepare("SELECT * FROM sessions WHERE agent=? ORDER BY cli,session_id").all(name) as
     { pid: number | null; pid_start: string | null; updated_at: string }[];
-  const deliveries = db.prepare(`SELECT d.msg_id,d.state,d.updated_at,s.source,s.origin,s.at,a.batch,a.at archived
+  // notice: AgentMBX's own status lines ("Project X: no live lead"). They are not work.
+  const deliveries = db.prepare(`SELECT d.msg_id,d.state,d.updated_at,s.source,s.origin,s.at,a.batch,a.at archived,
+      EXISTS (SELECT 1 FROM messages m WHERE m.id=d.msg_id AND m.kind='status' AND m.from_addr=?) notice
     FROM deliveries d LEFT JOIN delivery_sources s USING(msg_id,agent) LEFT JOIN delivery_archive a USING(msg_id,agent)
-    WHERE d.agent=? AND d.state<>'acked' ORDER BY d.msg_id`).all(name);
+    WHERE d.agent=? AND d.state<>'acked' ORDER BY d.msg_id`).all(`mbx@${host}`, name);
   const kind = store.get(mailboxKindKey(name)), alias = store.get(`alias:${name}`);
   const reserved = !!db.prepare("SELECT 1 FROM project_mailboxes WHERE alias=? OR slot=? OR alias||'-lead'=?").get(name, name, name);
   const conflict = store.get(`identity-conflict:${name}`), activity = store.get(activityKey(name));
@@ -173,6 +175,24 @@ function pruneState(node: PruneContext, name: string, lead: boolean) {
     sessions, deliveries, kind, alias, reserved, conflict, activity, registration, retired, lead, stats, lease, last, remembered])).digest("hex");
   return { keys, box, agent, bindings, sessions, deliveries, kind, alias, reserved, conflict, activity, registration, stats, lease, last, facts };
 }
+
+/** T1163: what a reviewed retire does with unread work. `move` goes to the project mailbox. A copy that mailbox already has, not
+ *  archived, is with the lead. `blocked` counts work no lead would see: such a mailbox is kept. */
+function unreadWork(node: PruneContext, { box, deliveries }: PruneState): { move: string[]; blocked: number } {
+  const office = box?.home_host === node.host ? box : undefined, move: string[] = [];
+  const copy = node.store.db.prepare(`SELECT EXISTS (SELECT 1 FROM delivery_archive a WHERE a.msg_id=d.msg_id AND a.agent=d.agent) archived
+    FROM deliveries d WHERE d.msg_id=? AND d.agent=?`);
+  let blocked = 0;
+  for (const d of deliveries) {
+    if (d.state === "read" || d.notice) continue;
+    const id = String(d.msg_id), there = office && copy.get(id, office.slot);
+    if (there && !there.archived) continue;
+    if (!there && office && inLedger(node, office.key, id)) move.push(id);
+    else blocked++;
+  }
+  return { move, blocked };
+}
+const blockedReason = (n: number) => `${n} unread have no project mailbox to go to`;
 
 // Only legacy prune and the snapshot include incoming delivery times.
 function lastOwnActivity(node: PruneContext, name: string, { agent, sessions, lease }: PruneState) {
@@ -193,10 +213,12 @@ function assessPrune(node: PruneContext, name: string, lead: boolean, review: bo
   const unread = review ? pending.length : stats.unacked;
   const key = keys.length === 1 ? keys[0] : null;
   const label = box ? projectLabel(box) : key ?? (keys.length ? "Multiple projects" : "Unbound");
+  let move: string[] = [];
   const result = (decision: Decision, reason: string, editable = false, forward?: PruneForward) => {
     const row: PruneRow = { name, reason, messages: stats.total, last_activity: last === null ? null : new Date(last).toISOString(), ...(forward ? { forward } : {}) };
     if (decision === "retire") pruneChecks.set(row, state.facts);
-    return { key, label, row, editable, pending, plan: { name, decision, reason, last_activity: row.last_activity, unread, facts: state.facts } };
+    return { key, label, row, editable, move, plan: { name, decision, reason, last_activity: row.last_activity, unread,
+      notices: pending.filter(d => d.notice).length, facts: state.facts } };
   };
   const keep = (why: string) => result("keep", why);
   if (isSlotName(name) || state.reserved) return keep("project mailbox or alias");
@@ -221,28 +243,31 @@ function assessPrune(node: PruneContext, name: string, lead: boolean, review: bo
     return keep("idle lease, holder exit unconfirmed");
   if (sessions.some(s => !s.pid || sameProcessState(s.pid, s.pid_start) !== false)) return keep("idle session or process exit unconfirmed");
   if (agent?.cli === "cli" && last !== null && now - last < SHELL_AGENT_MS) return keep("active shell sender");
-  let forward: PruneForward | undefined;
-  if (unread) {
-    const f = projectForwardFor(node, name, unread);
-    if (typeof f !== "string") forward = f;
-    else if (!review) return keep(`${unread} unread: ${f}`);
-  }
   if (!review) {
+    let forward: PruneForward | undefined;
+    if (unread) {
+      const f = projectForwardFor(node, name, unread);
+      if (typeof f === "string") return keep(`${unread} unread: ${f}`);
+      forward = f;
+    }
     if (last !== null && last > now - days * 86_400_000) return keep(`active within ${days} days`);
     return result("retire", forward ? `generated name, unheld, inactive; its ${unread} unread message(s) go to the project mailbox ${forward.label}`
       : "generated name, unheld, no unread mail, inactive", true, forward);
   }
+  const work = unreadWork(node, state);
+  if (work.blocked) return keep(blockedReason(work.blocked));
+  move = work.move;
   const task = /(?:^|-)t[0-9]{1,7}(?:-[a-z][a-z0-9]*)?(?:-worker)?$/.test(name);
   const threshold = generated || task ? days : Math.max(days, 14);
   const window = `${threshold} day${threshold === 1 ? "" : "s"}`;
-  if (last === null) return unread ? result("keep", "no own activity date and unread mail", true, forward)
-    : result("retire", "no own activity date and no unread mail", true);
+  if (last === null) return move.length ? result("keep", "no own activity date and unread mail", true)
+    : result("retire", "no own activity date", true);
   if (last > now - threshold * 86_400_000) {
     if ((generated || task) && !lease && !unread)
       return result("ephemeral", `${generated ? "generated name" : "task mailbox"}, recent and not yet leased`, true);
-    return result("keep", `own activity within ${window}`, true, forward);
+    return result("keep", `own activity within ${window}`, true);
   }
-  return result("retire", `no own activity for ${window}`, true, forward);
+  return result("retire", `no own activity for ${window}`, true);
 }
 
 function scanPrune(node: PruneContext, o: PruneOptions, review: boolean) {
@@ -266,32 +291,21 @@ export function pruneCandidates(node: PruneContext | string, o: PruneOptions = {
   return { retire, kept };
 }
 
-function deliveryFor(node: CleanupReadContext, id: string, agent: string) {
-  return node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(id, agent) as { state: string } | undefined;
-}
-
 /** Review all local mailboxes by project without initializing a store. */
 export function readPrunePlan(home: string, days: number): Plan {
   return readCleanup(home, node => {
     const groups = new Map<string, Plan["projects"][number]>();
     const moves = new Set<string>();
-    for (const { key, label, plan, row, pending } of scanPrune(node, { days }, true)) {
+    for (const { key, label, plan, move } of scanPrune(node, { days }, true)) {
       const id = JSON.stringify([key, label]);
       if (!groups.has(id)) groups.set(id, { key, label, rows: [] });
       let would_move = 0;
       if (plan.decision === "retire" && plan.unread) {
-        // A group message can already be at the office, or reach it through another retiring member.
-        if (row.forward) {
-          for (const d of pending) {
-            const copy = `${row.forward.slot}:${d.msg_id}`;
-            if (moves.has(copy) || deliveryFor(node, String(d.msg_id), row.forward.slot)) continue;
-            moves.add(copy);
-            would_move++;
-          }
-          if (would_move) plan.reason += `, ${would_move} unread go to the project mailbox ${row.forward.label}`;
-        }
-        const stay = plan.unread - would_move;
-        if (stay) plan.reason += `, ${stay} unread stay with the name, claiming it brings them back`;
+        // A group message can reach the office through another retiring member first.
+        for (const msg of move) if (!moves.has(`${key}:${msg}`)) { moves.add(`${key}:${msg}`); would_move++; }
+        const there = plan.unread - plan.notices - would_move;
+        plan.reason += [would_move && `${would_move} unread go to the project mailbox ${label}`, there && `${there} are there already`,
+          plan.notices && `${plan.notices} AgentMBX notices stay with the name`].filter(Boolean).map(s => `, ${s}`).join("");
       }
       groups.get(id)!.rows.push({ ...plan, would_move });
     }
@@ -320,14 +334,14 @@ type PruneState = ReturnType<typeof pruneState>;
 type UndoRow = Pick<PruneState, "agent" | "bindings" | "deliveries"> & {
   name: string; decision: Decision; slot?: string; at: string; after: string; undone?: boolean;
 };
-type PruneAction = { name: string; decision: Decision; facts: string; skip?: string; forwardSlot?: string };
+type PruneAction = { name: string; decision: Decision; facts: string; skip?: string };
 
-function runPrune(node: MbxNode, actions: PruneAction[], by: string, review: boolean, run = randomUUID()) {
+function runPrune(node: MbxNode, actions: PruneAction[], by: string, review: boolean, run: string = randomUUID()) {
   const { store } = node, prefix = `prune-run:${run}`;
   const result = { run, retired: 0, ephemeral: 0, forwarded: 0, skipped: [] as { name: string; reason: string }[] };
   store.audit("identity.prune", { run, by, count: actions.length });
   try {
-    for (const { name, decision, facts, skip, forwardSlot } of actions) {
+    for (const { name, decision, facts, skip } of actions) {
       if (decision === "keep") continue;
       if (skip) { result.skipped.push({ name, reason: skip }); continue; }
       // No process discovery or filesystem work while holding the writer. Recheck the exact snapshot in each transaction.
@@ -349,8 +363,11 @@ function runPrune(node: MbxNode, actions: PruneAction[], by: string, review: boo
           node.setMailboxKind(name, { lifetime: "ephemeral" }, { owner: true }, new Date(at));
           result.ephemeral++;
         } else {
-          if (box && (!review || box.slot === forwardSlot) && deliveries.some(d => !review || d.state !== "read")) {
-            const moved = moveUnread(node, name, box.slot, { authority: "prune", project: box.key, prune: { at, unreadOnly: review } });
+          // The ledger and the office's own copies are outside the snapshot: judge them again here.
+          const work = review ? unreadWork(node, current) : undefined;
+          if (work?.blocked) { result.skipped.push({ name, reason: blockedReason(work.blocked) }); return; }
+          if (box && (work ? work.move.length : deliveries.length)) {
+            const moved = moveUnread(node, name, box.slot, { authority: "prune", project: box.key, prune: { at, only: work?.move } });
             const ids = new Set(moved.ids);
             undo.slot = box.slot;
             undo.deliveries = deliveries.filter(d => ids.has(String(d.msg_id)));
@@ -382,7 +399,7 @@ export function applyPrune(node: MbxNode, rows: PruneRow[], by: string, run = ra
 }
 
 /** Validate the entire edited file before writing. Only the decision is input, never a destination or an exemption. */
-export function applyPrunePlan(node: MbxNode, file: unknown) {
+export function applyPrunePlan(node: MbxNode, file: unknown, run?: string) {
   const plan = planSchema.parse(file);
   if (plan.host !== node.host) throw new Error("prune plan belongs to another host");
   const current = node.store.readTx(() => new Map(scanPrune(node, { days: plan.days }, true).map(r => [r.row.name, r])));
@@ -395,9 +412,16 @@ export function applyPrunePlan(node: MbxNode, file: unknown) {
       || fresh.plan.unread !== row.unread || fresh.plan.last_activity !== row.last_activity ? "mailbox changed after review"
       : !fresh.editable ? fresh.plan.reason
       : row.decision === "ephemeral" && row.unread ? "cannot hide unread mail" : undefined;
-    actions.push({ ...row, skip, forwardSlot: fresh?.row.forward?.slot });
+    actions.push({ ...row, skip });
   }
-  return runPrune(node, actions, "agentmbx identity prune --plan", true);
+  return runPrune(node, actions, "agentmbx identity prune --plan", true, run);
+}
+
+/** The recorded runs, newest first: what --undo can bring back. */
+export function pruneRuns(node: MbxNode): { run: string; at: string; retired: number; ephemeral: number; undone: number }[] {
+  return node.store.db.prepare(`SELECT substr(k,11,36) run, MIN(json_extract(v,'$.at')) at, SUM(json_extract(v,'$.decision')='retire') retired,
+    SUM(json_extract(v,'$.decision')='ephemeral') ephemeral, SUM(COALESCE(json_extract(v,'$.undone'),0)) undone
+    FROM kv WHERE k GLOB 'prune-run:*' GROUP BY 1 ORDER BY 2 DESC`).all() as ReturnType<typeof pruneRuns>;
 }
 
 /** Restore one mailbox or a run. Never overwrite a reclaimed name, new routing or mail already handled at the office. */
@@ -408,13 +432,18 @@ export function undoPrune(node: MbxNode, run: string, mailbox?: string) {
   const keys = db.prepare("SELECT k FROM kv WHERE k GLOB ? ORDER BY k").all(`prune-run:${run}:${mailbox ?? "*"}`);
   if (!keys.length && (mailbox || !db.prepare("SELECT 1 FROM audit WHERE event='identity.prune' AND json_extract(detail,'$.run')=?").get(run)))
     throw new Error("no matching prune run or mailbox");
+  const intact = (undo: UndoRow) => pruneState(node, undo.name, protectedLeadNames(node).has(undo.name)).facts === undo.after;
+  const returning = new Set(keys.map(({ k }) => JSON.parse(store.get(String(k))!) as UndoRow).filter(u => !u.undone && intact(u)).map(u => u.name));
+  // A name that stays retired may rely on the office copy another name brought there. That copy then stays with the lead too.
+  const reliedOn = (id: string, slot: string, name: string) => (db.prepare(`SELECT agent FROM deliveries WHERE msg_id=? AND agent NOT IN (?,?)
+    AND state IN ('queued','delivered','notified')`).all(id, slot, name) as { agent: string }[]).some(d => isRetired(node, d.agent) && !returning.has(d.agent));
   const restored: string[] = [], skipped: string[] = [], left: { name: string; id: string; reason: string }[] = [];
   let returned = 0;
   for (const { k } of keys) store.tx(() => {
     const undo = JSON.parse(store.get(String(k))!) as UndoRow;
     const { name, agent, bindings, slot, decision } = undo;
     if (undo.undone) return;
-    if (pruneState(node, name, protectedLeadNames(node).has(name)).facts !== undo.after) { skipped.push(name); return; }
+    if (!intact(undo)) { returning.delete(name); skipped.push(name); return; }
     if (decision === "ephemeral") db.prepare("DELETE FROM kv WHERE k=?").run(mailboxKindKey(name));
     else {
       reviveMailbox(node, name);
@@ -436,8 +465,10 @@ export function undoPrune(node: MbxNode, run: string, mailbox?: string) {
         db.prepare("INSERT INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)").run(id, name, copy.state, copy.updated_at, copy.note);
         if (d.source) db.prepare("INSERT INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(id, name, d.source, d.origin, d.at);
         if (d.batch) db.prepare("INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES (?,?,?,?)").run(id, name, d.batch, d.archived);
-        db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(id, slot);
-        db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(id, slot);
+        if (!reliedOn(id, slot, name)) {
+          db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(id, slot);
+          db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(id, slot);
+        }
         returned++;
       }
     }
@@ -495,7 +526,7 @@ export interface MoveOptions {
   /** T494 preserves read and acknowledged copies and records every migrated copy. */
   basenameMigration?: boolean;
   /** Keep pre-existing target copies separate and mark new ones for exact undo. */
-  prune?: { at: string; unreadOnly: boolean };
+  prune?: { at: string; only?: string[] };
   /** T595: false leaves `from`'s routing alone (a transfer moves the mail, not the name). */
   route?: boolean;
 }
@@ -513,12 +544,13 @@ export interface MoveOptions {
  */
 export function moveUnread(node: MbxNode, from: string, to: string, o: MoveOptions): { moved: number; ids: string[]; deduplicated: number } {
   const pending = node.store.db.prepare("SELECT msg_id,state,updated_at,note FROM deliveries WHERE agent=? AND "
-    + (o.basenameMigration || o.prune?.unreadOnly ? "state IN ('queued','delivered','notified') ORDER BY msg_id" : "state<>'acked' ORDER BY msg_id")).all(from) as { msg_id: string; state: string; updated_at: string; note: string | null }[];
+    + (o.basenameMigration || o.prune?.only ? "state IN ('queued','delivered','notified') ORDER BY msg_id" : "state<>'acked' ORDER BY msg_id")).all(from) as { msg_id: string; state: string; updated_at: string; note: string | null }[];
   const source = o.authority === "owner" ? "owner-transferred" : "forwarded", at = o.prune?.at ?? new Date().toISOString();
   const ids: string[] = [];
   let deduplicated = 0;
   for (const row of pending) {
-    const existing = deliveryFor(node, row.msg_id, to);
+    if (o.prune?.only && !o.prune.only.includes(row.msg_id)) continue;
+    const existing = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(row.msg_id, to) as { state: string } | undefined;
     if (existing && o.prune) continue; // this run owns neither copy
     ids.push(row.msg_id);
     if (existing) deduplicated += 1;
