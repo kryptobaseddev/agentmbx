@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.js";
 import { escalationLadder, leadState, LEAD_STALE_MS, provenDead } from "./lead-seat.js";
 import { passProbe, successionCandidates } from "./lead-succession.js";
+import { processGone } from "./identity-leases.js";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.js";
 import { projectLabel, projectMailboxByKey, reservedByProjectMailbox } from "./project-mailbox.js";
 import { resolveProject } from "./project-key.js";
@@ -235,6 +236,11 @@ export function runLeadEscalation(node, o = {}) {
 }
 /** T1031: why a stale lead keeps its seat and mail (also marks a reassign rung that runs again once the holder is proven gone). */
 const NOT_PROVEN_GONE = "not proven gone";
+/** T1170: may somebody be reading `name`? A held lease or a session whose process is not known to be gone. A notice to every name a
+ *  project ever had left thousands of unread copies in mailboxes nobody uses. */
+const running = (node, name, probe) => node.store.db.prepare(`SELECT holder_pid pid, holder_start start FROM identity_leases WHERE name=? AND released_at IS NULL
+    UNION SELECT pid, pid_start FROM sessions WHERE agent=? AND pid IS NOT NULL`).all(name, name)
+    .some((r) => !processGone(r.start, probe.inspect(r.pid)));
 /** Run one rung. Returns its final outcome, or "due" when its notice could not be confirmed (retried next pass). */
 function fire(node, a) {
     const { rung, ep, s, box, backlog } = a, t = a.now.getTime(), label = projectLabel(box);
@@ -267,7 +273,7 @@ function fire(node, a) {
         const head = s.head && s.head.host === node.host ? s.head.agent : null;
         // Send rewrites bare project names first, then follows mailbox renames.
         const to = ep.reason === "backlog" ? (head ? [head] : [])
-            : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && node.knownLocalName(m)
+            : membersOf(node, ep.key).filter((m) => running(node, m, a.probe) && m !== head && m !== "owner" && m !== FROM && node.knownLocalName(m)
                 && !reservedByProjectMailbox(node.store, m) && !isSlotName(node.resolveAlias(m)));
         if (!to.length)
             return "no recipients";

@@ -3,6 +3,7 @@
 ## 0.5.129
 
 - **Clean up old mailboxes in one reviewed step (T1163).** `agentmbx identity prune --plan plan.json` lists every mailbox on this computer by project, with a proposal to keep or retire it, the reason and the date it last did something itself. Received mail no longer makes a dead mailbox look alive. Edit the file, then `--plan plan.json --apply` does exactly that and skips any mailbox that changed since. Held, idle and lead mailboxes are never touched. Unread mail goes to the project mailbox or stays with its name, and nothing is deleted. `agentmbx identity prune --undo <run>` brings one name or the whole run back.
+- **Dead mailboxes no longer fill with system notices (T1170).** When a project had no lead, AgentMBX told every name the project ever had. On one computer that was up to 98 copies for each notice, and most of all unread mail. The notice now goes only to members with a running session. The project's own mailbox and the owner's notice work as before.
 - **A forked Claude conversation is told what to do (T1168).** It said its mailbox could not be restored. It now says that it is a fork, and to claim only a free name it was given.
 
 ## 0.5.128

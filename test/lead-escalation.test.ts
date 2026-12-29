@@ -184,6 +184,21 @@ test("T596 AC1: offline and unknown sends queue durably with an immediate notice
   assert.equal(w.fromMbx("outsider").filter((m) => /Returned/.test(m.subject)).length, 0, "no bounce to the sender of offline mail");
 });
 
+test("T1170: the no-lead notice reaches members with a running session, never the names nobody uses", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.staleHead("old-lead");
+  w.member("amy"); w.member("gone"); w.member("idle-hook"); w.member("left");
+  for (const name of ["never-held", "also-never"]) { w.n.registerAgent(name); noteProject(w.n.store, name, w.project, true); }
+  const db = w.n.store.db;
+  const gone = db.prepare("SELECT pid FROM sessions WHERE agent='gone'").get() as { pid: number };
+  w.procs.set(gone.pid, { alive: false, start: null });
+  db.prepare("UPDATE identity_leases SET released_at=claimed_at WHERE name IN ('idle-hook','left')").run();
+  db.prepare("DELETE FROM sessions WHERE agent='left'").run();
+  assert.deepEqual(w.fired(w.T0 + 600 * S), ["notice"]);
+  assert.deepEqual(["amy", "idle-hook", "gone", "left", "never-held", "also-never"].map((a) => w.fromMbx(a).length), [1, 1, 0, 0, 0, 0]);
+});
+
 test("T596 AC2/AC4: no eligible reader: a vacancy no one can fill escalates to the owner at 3600 s after it was first seen", (t) => {
   const w = world(t);
   w.mode("balanced");
@@ -356,6 +371,11 @@ test("T596 AC4 / T1125: two leaderless offices never bounce or auto-answer each 
   w.n.store.set("alias:former", officeB);
   w.n.registerAgent("amy"); noteProject(w.n.store, "amy", w.project, true);
   w.n.registerAgent("bob"); noteProject(w.n.store, "bob", B, true);
+  // T1170: each has a running session, so only the office rules keep the notice away from "project" and "former". No lease: nobody succeeds.
+  for (const [i, name] of ["project", "former", "amy", "bob"].entries()) {
+    const pid = 940_000 + i; w.procs.set(pid, { alive: true, start: "up" });
+    w.n.store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,updated_at,pid_start) VALUES (?,?,?,?,?,?)").run(name, "claude", `s-${name}`, pid, new Date(w.T0).toISOString(), "up");
+  }
   // Each office holds mail from the other project's member, urgent and needing replies.
   w.mail(officeB, { from: "amy", kind: "alert", needs_reply: true });
   w.mail(w.office, { from: "bob", kind: "alert", needs_reply: true });
