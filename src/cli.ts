@@ -2318,7 +2318,6 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         const row = node.store.db.prepare("SELECT agent,session_key FROM sessions WHERE cli=? AND session_id=?").get(cli, sid);
         if (bound !== agent || !row?.session_key || fingerprint(row.session_key as string) !== descriptor.control_key)
           throw new Error("hook binding does not match the current lease");
-        if (event === "session-start") fillCleoPresence(node, { cli, sessionId: sid, cwd });
         if (source) node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?")
           .run(cli, process.ppid, source.session_key!, sid);
         publishIdentityControl(node.store, { ...descriptor, session_id: sid });
@@ -2539,7 +2538,12 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
   const grokUnboundPost = cli === "grok" && event === "post-tool";
   try {
     for (;;) {
-      try { return resolveHeld(); } catch (error) {
+      try {
+        resolveHeld();
+        // T1156: only now, with the store's write lock released: `cleo current` runs up to 1.5 s, and every other mailbox waited for it.
+        if (event === "session-start" && sid && entered) fillCleoPresence(node, { cli, sessionId: sid, cwd });
+        return;
+      } catch (error) {
         if (entered || !sid || !(["session-start", "prompt"].includes(event!) || grokUnboundPost) || !mcpStarting(node.home, cli, process.ppid)) throw error;
         if (Date.now() >= startupDeadline) {
           // Still starting is different from an unbound result: don't invite duplicate claims or registrations.
