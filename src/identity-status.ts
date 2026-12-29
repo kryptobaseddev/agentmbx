@@ -242,7 +242,8 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   return { host: config.host as string, schema_version: schema, observed_at: new Date(now).toISOString(), advisory: true,
     ...(options.project ? { project: options.project } : {}),
     // hidden_with_unread: how many of the mailboxes left out hold unread mail, so no unread mail drops out of sight unnoticed.
-    mailbox_lifetimes: MAILBOX_LIFETIMES, hidden: left.length, hidden_with_unread: left.filter(i => i.unread > 0).length,
+    // hidden_retired: those of them that identity prune retired; a claim or an undo brings them back.
+    mailbox_lifetimes: MAILBOX_LIFETIMES, hidden: left.length, hidden_with_unread: left.filter(i => i.unread > 0).length, hidden_retired: left.filter(i => retired.has(i.name)).length,
     ...(releaseFor && { release_request_id: true, release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
     identities };
 }

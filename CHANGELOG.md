@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.131
+
+- **The mailbox list says how many names are retired (T1172).** `agentmbx identity list` counted names that `identity prune` had just retired like any other unused name. It now ends with, for example, `+ 398 more, 255 with unread mail, 111 retired (--all shows them)`; `--json` carries `hidden_retired`.
+
 ## 0.5.130
 
 - **A long backlog no longer hides new mail (T1167).** `mbx_inbox` lists the oldest mail first. When there is more than fits the limit, the answer now says how many are left out and lists the newest five, together with urgent mail and requests from the last hour (`left_out` in the structured answer, also for a project mailbox). A list that fits is unchanged.
