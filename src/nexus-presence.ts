@@ -13,6 +13,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signData, type KeyPair } from "./crypto.ts";
 import type { MbxNode } from "./node.ts";
+import { admittedNexusSender, removeNexusSender } from "./nexus-sender.ts";
 import type { NexusDeps } from "./owner-approval-nexus.ts";
 import { APPROVAL_MAX_TTL_MS } from "./owner-approval.ts";
 import { notSlot } from "./project-slot.ts";
@@ -93,6 +94,7 @@ export function writeNexusLink(home: string, enrolmentId: string, apiUrl: string
 /** Remove the link (and the post state). True when there was one. */
 export function removeNexusLink(node: MbxNode): boolean {
   const path = join(node.home, NEXUS_LINK_FILE), had = existsSync(path);
+  if (admittedNexusSender(node)) removeNexusSender(node, "unlinked");
   rmSync(path, { force: true });
   try { node.store.db.prepare("DELETE FROM kv WHERE k=?").run(STATE_KEY); } catch { /* best effort */ }
   return had;

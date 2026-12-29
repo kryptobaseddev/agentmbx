@@ -6,6 +6,7 @@
 // One kv record holds the admission; the requests this computer made (owner_approvals) say whether the owner was asked.
 import { fingerprint, nonce } from "./crypto.ts";
 import type { Envelope } from "./envelope.ts";
+import { forgetNexusMail, mailRelayUrl, rememberNexusMail } from "./nexus-mail.ts";
 import { readNexusLink, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
 import { approveOnPhone, call, type NexusDeps } from "./owner-approval-nexus.ts";
@@ -73,6 +74,7 @@ export function removeNexusSender(node: MbxNode, reason = "removed"): boolean {
       node.store.set(OFF, nonce());
       node.store.db.prepare("DELETE FROM kv WHERE k=?").run(PENDING);
     }
+    forgetNexusMail(node);
     const s = admittedNexusSender(node);
     if (!s) return false;
     node.store.db.prepare("DELETE FROM kv WHERE k=?").run(ADMITTED);
@@ -90,16 +92,19 @@ export function nexusMailRefused(node: MbxNode, e: Envelope, reason: string): vo
  * The sender of this computer's own account, as Nexus names it on the host-signed route. The name must be
  * nexus-<organization> and the key must match its fingerprint. Throws with the reason; nothing is kept.
  */
-export async function fetchNexusSender(node: MbxNode, link: NexusLink, deps: NexusDeps = {}): Promise<NexusSender> {
+export async function fetchNexusSender(node: MbxNode, link: NexusLink, deps: NexusDeps = {}): Promise<NexusSender & { relay: string | null }> {
   let data: unknown;
   try { data = await call(node, link, "GET", `/v1/host/enrolments/${link.enrolment_id}/mail-sender`, undefined, (deps.now ?? Date.now)() + 30_000, deps); }
-  catch (e) { throw new Error((e as { status?: number }).status === 404 ? NEXUS_UPDATING : `Nexus did not name the mail sender (${(e as Error).message})`); }
-  const { organizationSlug: org, senderHost: host, publicKey: pubkey, fingerprint: fp } = (data ?? {}) as Record<string, unknown>;
+  catch (e) {
+    const status = (e as { status?: number })?.status;
+    throw Object.assign(new Error(status === 404 ? NEXUS_UPDATING : `Nexus did not name the mail sender (${status ? "Nexus answered HTTP " + status : "request failed"})`), { status });
+  }
+  const { organizationSlug: org, senderHost: host, publicKey: pubkey, fingerprint: fp, relayBaseUrl, mailRoute } = (data ?? {}) as Record<string, unknown>;
   if (typeof org !== "string" || typeof host !== "string" || typeof pubkey !== "string" || typeof fp !== "string") throw new Error("Nexus named no usable mail sender");
   if (host !== `nexus-${org}` || !NEXUS_HOST_RE.test(host)) throw new Error("Nexus named a sender that is not this account's organization");
   if (!/^[A-Za-z0-9+/]{43}=$/.test(pubkey)) throw new Error("Nexus named a sender key that is not an Ed25519 key");
   if (fingerprint(pubkey) !== fp) throw new Error("the sender key does not match the fingerprint Nexus gave");
-  return { host, pubkey };
+  return { host, pubkey, relay: mailRelayUrl(relayBaseUrl, mailRoute) };
 }
 
 /** The outcome of connectNexusSender: the admitted sender (already: nobody was asked this time), or why nothing was admitted. */
@@ -118,9 +123,20 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   const off = node.store.get(OFF), pending = node.store.get(PENDING);
   if (off && !o.again && !pending) return { ok: false, reason: "Cleo Nexus mail and waking are off" };
   const stale = { ok: false, reason: "The Nexus link or mail setting changed. No approval was applied." } as const;
-  let s: NexusSender;
-  try { s = await fetchNexusSender(node, link, deps); } catch (e) { return { ok: false, reason: (e as Error).message }; }
+  let namedSender: Awaited<ReturnType<typeof fetchNexusSender>>;
+  try { namedSender = await fetchNexusSender(node, link, deps); } catch (e) {
+    const status = (e as { status?: number }).status;
+    if (!changed() && admittedNexusSender(node)) {
+      if (status === 401 || status === 403) removeNexusSender(node, "sender refused");
+      else if (status === 404) forgetNexusMail(node);
+    }
+    return { ok: false, reason: (e as Error).message };
+  }
+  const { relay, ...s } = namedSender;
   if (changed()) return stale;
+  if (admittedNexusSender(node)) node.store.tx(() => {
+    if (!changed()) rememberNexusMail(node, link, s, relay);
+  });
   if (nexusSenderAdmitted(node, s.host, s.pubkey)) return { ok: true, sender: s, already: true };
   const params = { device: node.host, sender_host: s.host, sender_key: toB64u(s.pubkey) }, named = [params.device, params.sender_host, params.sender_key];
   const binding = (id: string) => `${id}:${context}`;
@@ -149,6 +165,7 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
       removeNexusSender(node, "replaced");
       node.store.db.prepare("DELETE FROM kv WHERE k IN (?,?)").run(OFF, PENDING);
       node.store.set(ADMITTED, JSON.stringify(sender));
+      rememberNexusMail(node, link, sender, relay);
       node.store.audit("nexus.sender.admitted", { host: sender.host, key: fingerprint(sender.pubkey), enrolment: link.enrolment_id });
       return sender;
     });

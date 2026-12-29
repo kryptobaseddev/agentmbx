@@ -12,6 +12,7 @@ import { relayFor } from "./relay-client.ts";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.ts";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.ts";
 import type { RelayMoveNotice } from "./relay-move.ts";
+import { nexusMailTick } from "./nexus-mail.ts";
 import { relayTick } from "./relay-pace.ts";
 import { tolerateBusy, inTurns } from "./daemon-guard.ts";
 import type { Check } from "./doctor.ts";
@@ -1466,6 +1467,7 @@ If the codes differ, do not approve: someone is in the middle.`);
         });
       }
       setInterval(tick, 2000);
+      setInterval(() => void nexusMailTick(node).catch(() => { /* retry independently, never log a grant */ }), 2000).unref();
       armDaemonSync(node);
       armNexusPresence(node); // T827: no-op (no network) until agentmbx nexus link
       armConversationLoopReports(node);

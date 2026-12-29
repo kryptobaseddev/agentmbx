@@ -16,6 +16,7 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
+import { bindNexusMail, nexusMailRoute } from "./nexus-mail.ts";
 import { admittedNexusSender, NEXUS_MAIL_ASK, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
@@ -893,6 +894,12 @@ export class MbxNode {
       }
       if (host) {
         if (host === this.host) { local.add(name); targets.push({ to: t, name, ...renamed, ...(forReceive || this.knownLocalName(name) ? {} : { unknown: true as const }) }); }
+        else if (!forReceive && NEXUS_HOST_RE.test(host) && (!approved.includes(host) || admittedNexusSender(this)?.host === host)) {
+          if (approved.includes(host)) throw new Error(`Conflicting paired host and Cleo Nexus sender for ${host}`);
+          if (!NAME_RE.test(name) || t !== `${name}@${host}` || nexusMailRoute(this)?.host !== host)
+            throw new Error(`No approved Cleo Nexus mail route for ${t}. ${NEXUS_MAIL_ASK}`);
+          remote.add(host); targets.push({ to: t, name, host });
+        }
         else if (!forReceive) { if (approved.includes(host)) { remote.add(host); targets.push({ to: t, name, host }); } else warnings.push(`${t}: host ${host} is not paired`); }
         continue;
       }
@@ -997,8 +1004,14 @@ export class MbxNode {
     const lead = prebuilt ? { to: d.to, leadAddress: null } : resolveLeadRecipients(this, fromName, d.to, d.project);
     // T493: a bare project name becomes the project mailbox's slot here, before the envelope is signed (a prebuilt one already is).
     // T806: the sender of the message being answered, looked up only among messages this sender can see.
-    let replySender: string | null = null;
-    if (!prebuilt && d.reply_to) try { replySender = this.message(d.reply_to, fromName)?.from_addr ?? null; } catch { /* unknown or ambiguous parent: no exemption */ }
+    let parent: MessageRow | undefined;
+    if (!prebuilt && d.reply_to) try { parent = this.message(d.reply_to, fromName); } catch { /* unknown or ambiguous parent: no exemption */ }
+    const replySender = parent?.from_addr ?? null;
+    if (!prebuilt && d.reply_to && lead.to.some(t => NEXUS_HOST_RE.test(t.split("@")[1]) && !this.approvedPeer(t.split("@")[1]))) {
+      if (!parent || !lead.to.includes(parent.from_addr)) throw new Error("A Nexus reply must address the sender of a visible message");
+      const { project, project_key } = (JSON.parse(parent.envelope) as Envelope).meta;
+      d = { ...d, reply_to: parent.id, thread: parent.thread, project, project_key };
+    }
     const project = prebuilt ? { to: lead.to, notes: [] as string[] } : rewriteProjectAliases(this, lead.to, d.project, replySender);
     const to = project.to;
     let e = prebuilt ?? buildEnvelope({ ...this.taskDraft(d, fromName), to, from: `${fromName}@${this.host}`, known_projects: d.known_projects ?? this.knownProjects() });
@@ -1075,8 +1088,15 @@ export class MbxNode {
         && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
         this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
-      for (const h of r.remote) this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
-        .run(e.id, h, new Date().toISOString(), new Date().toISOString());
+      for (const h of r.remote) {
+        if (NEXUS_HOST_RE.test(h) && !this.approvedPeer(h)) {
+          const route = nexusMailRoute(this);
+          if (route?.host !== h) throw new Error(`No approved Cleo Nexus mail route for ${h}. ${NEXUS_MAIL_ASK}`);
+          bindNexusMail(this, e.id, route, route.relay);
+        }
+        this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
+          .run(e.id, h, new Date().toISOString(), new Date().toISOString());
+      }
       stage("send: recipient rows");
     });
     // T342: the post-tool hook's fast path must notice this delivery without starting node.
@@ -1088,7 +1108,7 @@ export class MbxNode {
   }
 
   /** Accept mail from a paired host or the phone-approved Cleo Nexus sender. */
-  receive(x: unknown, via: string): ReceiveResult {
+  receive(x: unknown, via: string, relay?: string): ReceiveResult {
     const bad = checkShape(x);
     if (bad) return `rejected:${bad}`;
     const e = x as Envelope;
@@ -1157,6 +1177,7 @@ export class MbxNode {
       // A concurrent 'nexus mail off' may have committed while we verified and routed the envelope.
       if (!paired && !nexusSenderAdmitted(this, via, peer.pubkey)) return null;
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
+      if (relay && nexus) bindNexusMail(this, e.id, nexus, relay);
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       return true;
     });

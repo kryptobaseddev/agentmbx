@@ -5,6 +5,8 @@
 // this host's key. The record is the relay receipt envelope agreed for T164, so the relay carries the same bytes.
 import { z } from "zod";
 import { canonical, signData, verifyData } from "./crypto.ts";
+import { NEXUS_HOST_RE } from "./owner-approval.ts";
+import { nexusSenderAdmitted, type NexusSender } from "./nexus-sender.ts";
 import { NAME_RE } from "./envelope.ts";
 import { DID_MAX, RETRY_HOURS, type MbxNode } from "./node.ts";
 import { isSlotName } from "./project-slot.ts";
@@ -19,7 +21,7 @@ const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 export const ReceiptRecord = z.object({
   v: z.literal(1), type: z.literal("receipt"), msg: z.string().min(10).max(40),
-  recipient: z.string().max(104).refine((a) => { const [n, h, ...rest] = a.split("@"); return !rest.length && (n === "owner" || NAME_RE.test(n)) && HOST_RE.test(h ?? ""); }, "recipient must be name@host"),
+  recipient: z.string().max(127).refine((a) => { const [n, h, ...rest] = a.split("@"); return !rest.length && (n === "owner" || NAME_RE.test(n)) && (HOST_RE.test(h ?? "") || NEXUS_HOST_RE.test(h ?? "")); }, "recipient must be name@host"),
   state: z.enum(RECEIPT_STATES), at: z.string().datetime(), note: z.string().max(500).optional(), did: z.string().max(DID_MAX).optional(),
   seq: z.number().int().positive(),
 }).strict();
@@ -51,8 +53,9 @@ export function dueReceipts(node: MbxNode, now = Date.now()): Map<string, OutRow
   node.store.db.prepare("DELETE FROM relay_receipt_wire WHERE seq NOT IN (SELECT seq FROM receipt_outbox)").run();
   const due = new Date(now).toISOString(), by = new Map<string, OutRow[]>();
   // one batch per host per pass, so a host with a large backlog never starves the others
-  for (const { host } of node.store.db.prepare("SELECT DISTINCT host FROM receipt_outbox WHERE next_at <= ?").all(due) as { host: string }[])
-    by.set(host, node.store.db.prepare("SELECT seq,msg_id,agent,host,state,note,at,attempts FROM receipt_outbox WHERE host=? AND next_at <= ? ORDER BY seq LIMIT ?")
+  const lan = "FROM receipt_outbox o WHERE NOT EXISTS (SELECT 1 FROM nexus_mail n WHERE n.msg_id=o.msg_id AND n.host=o.host)";
+  for (const { host } of node.store.db.prepare(`SELECT DISTINCT host ${lan} AND next_at <= ?`).all(due) as { host: string }[])
+    by.set(host, node.store.db.prepare(`SELECT seq,msg_id,agent,host,state,note,at,attempts ${lan} AND host=? AND next_at <= ? ORDER BY seq LIMIT ?`)
       .all(host, due, RECEIPT_BATCH) as unknown as OutRow[]);
   return by;
 }
@@ -82,16 +85,21 @@ export type AcceptResult = "accepted" | "duplicate" | "stale" | `rejected:${stri
  * must be the recipient's host. The signature is checked against that host's pinned key either way, so a relay that
  * forwards the record can't change it. Receipts apply by state rank, then seq; anything else is a duplicate or stale.
  */
-export function acceptReceipt(node: MbxNode, item: unknown, hop: string | null): AcceptResult {
+export function acceptReceipt(node: MbxNode, item: unknown, hop: string | null, nexus?: NexusSender & { relay: string }): AcceptResult {
   const it = item as { rec?: unknown; sig?: unknown } | null;
   const parsed = ReceiptRecord.safeParse(it?.rec);
   if (!parsed.success || typeof it?.sig !== "string" || it.sig.length > 200) return "rejected:invalid receipt";
   const rec = parsed.data, host = rec.recipient.split("@")[1];
   if (hop !== null && host !== hop) return `rejected:receipt for ${rec.recipient} did not come from ${host}`;
-  if (!node.approvedPeer(host)) return `rejected:${host} is not a paired host`;
+  if (nexus) {
+    if (hop !== null || nexus.host !== host || !nexusSenderAdmitted(node, host, nexus.pubkey)
+      || !node.store.db.prepare("SELECT 1 FROM nexus_mail WHERE msg_id=? AND host=? AND relay=? AND pubkey=?").get(rec.msg, host, nexus.relay, nexus.pubkey))
+      return "rejected:wrong Nexus receipt route";
+  } else if (!node.approvedPeer(host) || (NEXUS_HOST_RE.test(host) && node.store.db.prepare("SELECT 1 FROM nexus_mail WHERE msg_id=? AND host=?").get(rec.msg, host)))
+    return `rejected:${host} is not a paired host`;
   // its current key or one it retired (T030): a receipt signed before a rotation may arrive after it (LAN retry, relay hold)
   const sig = it.sig, payload = canonical(rec);
-  if (!node.hostKeys(host).some((k) => verifyData(k, payload, sig))) return "rejected:bad signature";
+  if (!(nexus ? [nexus.pubkey] : node.hostKeys(host)).some((k) => verifyData(k, payload, sig))) return "rejected:bad signature";
   const m = node.store.db.prepare("SELECT origin,envelope FROM messages WHERE id=?").get(rec.msg) as { origin: string; envelope: string } | undefined;
   if (!m || m.origin !== "local") return "rejected:not a message this host sent";
   // Only a host this message was routed to reports on it: an entry @host, or a bare name, role: or * that could have
@@ -99,7 +107,7 @@ export function acceptReceipt(node: MbxNode, item: unknown, hop: string | null):
   const to = (JSON.parse(m.envelope) as { to: string[] }).to;
   if (!to.some((t) => t.endsWith(`@${host}`) || (!t.includes("@") && t !== "owner"))) return `rejected:message was not sent to ${host}`;
   // T493: a host reports on a project mailbox only if the signed envelope addressed that exact slot there (the other bounds are unchanged).
-  if (isSlotName(rec.recipient.split("@")[0]) && !to.includes(rec.recipient)) return `rejected:${rec.recipient} was not addressed by this message`;
+  if ((nexus || isSlotName(rec.recipient.split("@")[0])) && !to.includes(rec.recipient)) return `rejected:${rec.recipient} was not addressed by this message`;
   return node.store.tx((): AcceptResult => {
     const old = node.store.db.prepare("SELECT state,seq FROM remote_receipts WHERE msg_id=? AND recipient=?").get(rec.msg, rec.recipient) as { state: string; seq: number } | undefined;
     if (old) {

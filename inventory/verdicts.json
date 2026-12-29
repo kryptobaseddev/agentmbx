@@ -1319,6 +1319,14 @@
     "prune-lock-time.test.ts"
    ]
   },
+  "daemon-job:nexusMailTick@2s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The daemon checks the approved organization mail route on its own timer so a stalled relay cannot delay the other. Each route keeps its own polling floor.",
+   "tests": [
+    "nexus-mail.test.ts"
+   ]
+  },
   "daemon-job:pruneDeadSessions@60s": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3029,6 +3037,14 @@
     "store-version.test.ts",
     "wake-outcomes.test.ts",
     "watch.test.ts"
+   ]
+  },
+  "module:src/nexus-mail.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1165 binds the organization route to the admitted sender and live enrolment, renews the host grant, and stops relay requests when approval ends.",
+   "tests": [
+    "nexus-mail.test.ts"
    ]
   },
   "module:src/nexus-presence.ts": {
