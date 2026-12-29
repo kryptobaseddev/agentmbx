@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.127
+
+- **Programs can use the whole mailbox without the command line (T1155, T1157, T1158).** The local MBXRPC1 interface now has `read`, `reply` and `ack`, answers `status` in the v2 form, and can leave a first message for an agent that has not started yet. Every call checks that the session holds the mailbox. Repeating a call with the same key never writes twice. Older clients keep working.
+- **One loop limit for every way to send (T1160).** Mail sent from the command line or a program now counts how many agents a conversation has passed through, as mail from the MCP tools already did, so two agents cannot answer each other without end.
+- **Codex and Kimi show their mailbox in the Orca pane title (T1154).** The title reads `mbx <name> 2↑` and clears when the mailbox is released. A title you set yourself is left alone. `"pane_title": false` in `config.json` turns it off.
+- **Shorter waits on a large store (T1156).** `mbx_project` and `mbx_handoff` read before they take the write lock. On a 498 MB test store the longest hold fell from 1.8 s to 16 ms. `slow-tx.log` now names the tool that held the lock.
+
 ## 0.5.126 (2026-12-28)
 
 - **Mailbox recovery (T1150).** An unbound session can no longer claim an existing mailbox by passing its name to `mbx_whoami`. Use `mbx_whoami {}` to inspect the current session. To resume a mailbox, use `mbx_identity` with `{"action":"claim","name":"your-mailbox"}`. New names can still register with a role.
