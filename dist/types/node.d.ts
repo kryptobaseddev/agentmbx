@@ -25,6 +25,8 @@ export interface Config {
     host: string;
     port: number;
     bind: string;
+    /** T1154: false stops writing Orca pane titles and clears the ones written (pane-title.ts). */
+    pane_title?: boolean;
     /** Observational only; defaults to >50 automated messages in 10 minutes. */
     loop_detector?: {
         message_threshold?: number;
@@ -538,6 +540,8 @@ export declare class MbxNode {
     /** `did`: what the agent did on this message's request; recorded in the audit log with the policy that allowed it. */
     ack(id: string, agent: string, note?: string | null, did?: string, opts?: {
         project?: string;
+        personal?: boolean;
+        pinOffice?: boolean;
     }): string;
     /** T897: each copy of a message this agent can acknowledge (its own, linked names, project offices it reads), with its state and the
      *  office's project label, so an ack can say which mailbox it drained and which copy is still unacked. Never acks anything itself. */

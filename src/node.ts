@@ -57,6 +57,8 @@ export const WAKE_KINDS = new Set(["request", "task", "decision", "alert"]);
 export const WAKE_LIMITS = { perAgentSeconds: 30 };
 
 export interface Config { host: string; port: number; bind: string;
+  /** T1154: false stops writing Orca pane titles and clears the ones written (pane-title.ts). */
+  pane_title?: boolean;
   /** Observational only; defaults to >50 automated messages in 10 minutes. */
   loop_detector?: { message_threshold?: number; window_minutes?: number };
   /** Nexus host grant for one relay project (relay-grant.ts, T796): the grant file the daemon re-reads, and the relay base URL it may be sent to. */
@@ -1550,7 +1552,7 @@ export class MbxNode {
   }
 
   /** `did`: what the agent did on this message's request; recorded in the audit log with the policy that allowed it. */
-  ack(id: string, agent: string, note: string | null = null, did?: string, opts: { project?: string } = {}) {
+  ack(id: string, agent: string, note: string | null = null, did?: string, opts: { project?: string; personal?: boolean; pinOffice?: boolean } = {}) {
     return this.store.tx(() => {
       const m = this.message(id, agent);
       if (!m || !this.canSee(m, agent)) throw Object.assign(new Error(`no message ${id}`), { code: "NOT_FOUND" });
@@ -1560,6 +1562,8 @@ export class MbxNode {
       // T493: with no personal copy, a project copy the agent may read (its own lead mailbox) is the one acknowledged; `project` names one
       // explicitly, which is the only way to drain a project copy of a message that also reached the agent personally.
       const slots = this.readableSlots(agent);
+      const copyKey = `ack-office:${agent}:${m.id}`;
+      const prior = opts.pinOffice && opts.project === undefined && !opts.personal ? this.store.get(copyKey) : undefined;
       let recipients: string[];
       if (opts.project !== undefined) {
         const wanted = resolveProjectMailbox(this.store, opts.project)?.slot;
@@ -1567,15 +1571,25 @@ export class MbxNode {
         recipients = delivered(wanted) ? [wanted] : [];
         // T906: name the copy that was asked for. Refuse; never fall back to the caller's personal copy.
         if (!recipients.length) throw Object.assign(new Error(`message ${m.id} has no copy in project ${opts.project}'s mailbox; nothing was acknowledged${this.store.db.prepare("SELECT 1 FROM deliveries WHERE msg_id=? AND agent=? AND state <> 'acked'").get(m.id, agent) ? `. Your own copy is unacked: ack it without project` : ""}`), { code: "NOT_RECIPIENT" });
-      } else recipients = delivered(agent) ? [agent] : [...this.linkedNames(agent), ...slots].filter(delivered);
+      } else if (prior) recipients = slots.includes(prior) && delivered(prior) ? [prior] : [];
+      else if (opts.personal) recipients = delivered(agent) ? [agent] : [];
+      else recipients = delivered(agent) ? [agent] : [...this.linkedNames(agent), ...slots].filter(delivered);
       if (!recipients.length) throw Object.assign(new Error(`message ${m.id} was not delivered to ${agent}; there is no recipient acknowledgement to record`), { code: "NOT_RECIPIENT" });
       if (recipients.length > 1) throw Object.assign(new Error(`message ${m.id} has multiple linked recipients (${recipients.join(", ")}); choose one with agentmbx ack --as <recipient> ${m.id}`), { code: "AMBIGUOUS_RECIPIENT" });
       const recipient = recipients[0];
-      this.store.setDelivery(m.id, recipient, "acked", note);
+      // A retry of an implicit office ack must never drain a personal copy delivered later.
+      if (opts.pinOffice && !prior && opts.project === undefined && slots.includes(recipient)) this.store.set(copyKey, recipient);
+      const advanced = this.store.setDelivery(m.id, recipient, "acked", note);
       if (did) {
+        const action = did.slice(0, DID_MAX), did_hash = sha256(did);
+        // A full read may have auto-acked this copy. Keep a later action, but never audit the same retry twice.
+        if (!advanced && this.store.db.prepare(`SELECT 1 FROM audit WHERE event='peer_action' AND json_valid(detail)
+          AND json_extract(detail,'$.msg')=? AND json_extract(detail,'$.recipient')=? AND json_extract(detail,'$.agent')=?
+          AND json_extract(detail,'$.did_hash')=?`)
+          .get(m.id, recipient, agent, did_hash)) return m.id;
         const p = this.policyFor(m, agent);
         // One bounded line, never a reason to lose the ack; a cut is marked so the owner sees it (council 2026-10-01).
-        this.store.audit("peer_action", { agent, recipient, msg: m.id, thread: m.thread, from: m.from_addr, did: did.slice(0, DID_MAX),
+        this.store.audit("peer_action", { agent, recipient, msg: m.id, thread: m.thread, from: m.from_addr, did: action, did_hash,
           ...(did.length > DID_MAX ? { did_truncated: true, did_length: did.length } : {}), level: p.level, classes: p.classes, policies: p.ids });
       }
       return m.id;

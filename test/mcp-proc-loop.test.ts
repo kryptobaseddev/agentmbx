@@ -247,10 +247,10 @@ test("T997: a takeover self-check on the loop still refuses the caller's own Ope
 
 test("T997: a synchronous ps or lsof spawn lives only in these non-handler functions", () => {
   // Each entry is a reviewed, non-handler site (CLI, doctor, startup) or a reader behind the loop guard. A new site, even in an
-  // allowed file, fails here until it is reviewed.
+  // allowed file, fails here until it is reviewed. pane-title.ts (T1154) runs only in the session-start and prompt hooks, bounded to 1 s.
   const allowed = ["cli.ts:run", "doctor.ts:listenerPid", "doctor.ts:storeBusyChecks", "mcp-lifecycle.ts:lsofStdioAddresses",
     "mcp-lifecycle.ts:mbxProcessInventory", "mcp.ts:detectHost", "opencode-provider.ts:darwinArgv0", "opencode-provider.ts:processArgsTable",
-    "proc.ts:procSeams", "proc.ts:psEvidenceTable", "proc.ts:readProcTable", "proc.ts:readProcsFresh", "proc.ts:readSyncImpl"];
+    "pane-title.ts:foregroundInOrca", "proc.ts:procSeams", "proc.ts:psEvidenceTable", "proc.ts:readProcTable", "proc.ts:readProcsFresh", "proc.ts:readSyncImpl"];
   const call = /(?:execFileSync|spawnSync)\(\s*(?:"(?:\/bin\/)?(?:ps|lsof)"|LSOF)|sh\("\/bin\/ps"|procSeams\.ps\(|procReadSeams\.readSync\(/;
   const decl = /^(?:export\s+)?(?:async\s+)?(?:function\s+(\w+)|(?:const|let)\s+(\w+)\s*[:=])/;
   const src = join(import.meta.dirname, "../src"), sites = new Set<string>();

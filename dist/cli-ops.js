@@ -1,5 +1,5 @@
 import { taskHintFields } from "./envelope.js";
-import { hudStatus } from "./hud.js";
+import { HUD_SCHEMA, hudStatus, hudStatusV2 } from "./hud.js";
 import { findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { currentCaller } from "./identity-leases.js";
 import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.js";
@@ -7,6 +7,7 @@ import { agentDirectoryStates } from "./liveness.js";
 import { sourceFields, trustLabel } from "./node.js";
 import { stage } from "./rpc-stages.js";
 import { resolveStatusIdentity } from "./status-identity.js";
+import { STATUS_V2_SCHEMA } from "./status-schema.js";
 const usage = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 /** `send --json`. */
 export function sendJson(r) {
@@ -28,11 +29,14 @@ export function inboxJson(node, me, f) {
     stage("inbox: shape rows");
     return rows;
 }
-/** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
-export function statusHudJson(node, cli, session) {
+/** Resolve a HUD snapshot by explicit session or by the invoking process. RPC defaults to v1. */
+export function statusHudJson(node, cli, session, schema = HUD_SCHEMA) {
+    if (schema !== HUD_SCHEMA && schema !== STATUS_V2_SCHEMA)
+        usage(`unknown status schema ${JSON.stringify(schema)}. Use ${HUD_SCHEMA} or ${STATUS_V2_SCHEMA}`);
     const sid = session ?? null;
     const resolved = sid ? resolveStatusIdentity(node, cli ?? "", { sessionId: sid }) : resolveStatusIdentity(node, cli ?? "", { pid: currentCaller().invoker });
-    return hudStatus(node, { agent: resolved.name, state: resolved.state, resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to });
+    const identity = { agent: resolved.name, state: resolved.state, resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to };
+    return schema === STATUS_V2_SCHEMA ? hudStatusV2(node, { cli: cli ?? "", sessionId: sid, ...identity }) : hudStatus(node, identity);
 }
 /** `agents`: one tab-separated line per agent (it has no --json). */
 export function agentsLines(node) {

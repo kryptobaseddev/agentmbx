@@ -36,6 +36,44 @@ function hopsOf(value, now) {
     }
     return hops;
 }
+/** @internal Merge the conversation's live read history, retaining every live hop in MCP memory. A failed lookup only
+ * shortens the answer, except where the history is written or `strict` (a move to another session id) needs all of it. */
+export function relayHistory(store, cli, sessionId, now, after, memory = new Map(), reads = [], strict = reads.length > 0) {
+    const key = `relay-depth:${encodeURIComponent(cli)}:${encodeURIComponent(sessionId)}`;
+    for (const [k, h] of memory)
+        if (!liveAt(h.at, now))
+            memory.delete(k);
+    let saved = [];
+    let raw;
+    try {
+        raw = store.get(key);
+        if (raw === undefined)
+            saved = readSessionTaint(store, cli, sessionId, now)?.relay_depth ?? [];
+    }
+    catch (error) {
+        if (strict)
+            throw error; // Never overwrite another reader's history after a failed lookup.
+    }
+    if (raw !== undefined) {
+        try {
+            saved = hopsOf(JSON.parse(raw), now) ?? [];
+        }
+        catch { /* Replace malformed data on the next read. */ }
+    }
+    for (const h of [...saved, ...reads]) {
+        // A lower-depth read cannot renew a higher one from the same sender (T104).
+        const k = `${h.from}\u0000${h.hop}`, old = memory.get(k);
+        if (!old || old.at <= h.at)
+            memory.set(k, h);
+    }
+    const live = [...memory.values()].filter(h => h.at > after);
+    if (reads.length) {
+        // shortcut: above 500 live entries MCP may know more hops than other clients, revisit if those need exact parity.
+        const keep = live.length <= MAX_HOPS ? live : [...live].sort((a, b) => b.hop - a.hop || b.at - a.at).slice(0, MAX_HOPS);
+        store.set(key, JSON.stringify(keep));
+    }
+    return live;
+}
 function normalize(value, cli, sessionId, now) {
     if (!value || typeof value !== "object")
         return null;

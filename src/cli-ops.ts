@@ -2,7 +2,7 @@
 // RPC's data is the CLI's --json data by construction, and every lease check is the CLI's own for the process currentCaller() names.
 import type { SendResult } from "./core.ts";
 import { taskHintFields, type Envelope } from "./envelope.ts";
-import { hudStatus, type HudStatus } from "./hud.ts";
+import { HUD_SCHEMA, hudStatus, hudStatusV2, type HudStatus } from "./hud.ts";
 import { findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { currentCaller } from "./identity-leases.ts";
 import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.ts";
@@ -11,6 +11,7 @@ import { agentDirectoryStates } from "./liveness.ts";
 import { sourceFields, trustLabel, type MbxNode } from "./node.ts";
 import { stage } from "./rpc-stages.ts";
 import { resolveStatusIdentity } from "./status-identity.ts";
+import { STATUS_V2_SCHEMA } from "./status-schema.ts";
 
 const usage = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 
@@ -36,11 +37,13 @@ export function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<stri
   return rows;
 }
 
-/** `status --json --schema mbx.status/v1`: an explicit session resolves by id, else by the invoking process. */
-export function statusHudJson(node: MbxNode, cli: string | undefined, session: string | undefined): HudStatus {
+/** Resolve a HUD snapshot by explicit session or by the invoking process. RPC defaults to v1. */
+export function statusHudJson(node: MbxNode, cli: string | undefined, session: string | undefined, schema: string = HUD_SCHEMA): HudStatus | ReturnType<typeof hudStatusV2> {
+  if (schema !== HUD_SCHEMA && schema !== STATUS_V2_SCHEMA) usage(`unknown status schema ${JSON.stringify(schema)}. Use ${HUD_SCHEMA} or ${STATUS_V2_SCHEMA}`);
   const sid = session ?? null;
   const resolved = sid ? resolveStatusIdentity(node, cli ?? "", { sessionId: sid }) : resolveStatusIdentity(node, cli ?? "", { pid: currentCaller().invoker });
-  return hudStatus(node, { agent: resolved.name, state: resolved.state, resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to });
+  const identity = { agent: resolved.name, state: resolved.state, resolvedBy: resolved.resolved_by ?? "none", candidates: resolved.candidates, lostTo: resolved.lost_to } as const;
+  return schema === STATUS_V2_SCHEMA ? hudStatusV2(node, { cli: cli ?? "", sessionId: sid, ...identity }) : hudStatus(node, identity);
 }
 
 /** `agents`: one tab-separated line per agent (it has no --json). */

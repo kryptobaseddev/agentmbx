@@ -56,6 +56,8 @@ export declare function hudNameText(v2: {
     };
     mailbox?: unknown;
 }): string;
+/** T1154: `<cli>-<session>` to its title text for this tick; null when the row's step failed, so a title is left as it is. */
+export type HudTitles = Map<string, string | null>;
 /** T1066: the mailbox's unread copies grouped by the CLEO task ids their envelopes reference, bounded to THREADS_BY_TASK_MAX. */
 export interface TaskThreadCount {
     task: string;
@@ -88,9 +90,9 @@ export declare const HUD_LINE_NO_SESSION: string;
 /**
  * Write snapshots for every bound session and (only when the resolver proves one holder) holder
  * pid+start; drop files whose binding vanished; touch .alive. Per-row failures never abort the
- * pass, and the whole step is wrapped by the caller's own try.
+ * pass, and the whole step is wrapped by the caller's own try. Returns each live session's title text (T1154).
  */
-export declare function writeHud(node: MbxNode, now?: number): void;
+export declare function writeHud(node: MbxNode, now?: number): HudTitles;
 export declare function hudStatusV2(node: MbxNode, o: {
     cli: string;
     sessionId: string | null;

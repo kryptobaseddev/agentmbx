@@ -55,7 +55,7 @@ try {
     try {
       db.exec("BEGIN");
       return JSON.stringify(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'session_exposures' ORDER BY name").all().map(({ name }) => {
-        const where = name === "kv" ? " WHERE k NOT GLOB 'provenance-context:*' AND k NOT GLOB 'taint:*' AND k NOT GLOB 'session-firsthand:*'"
+        const where = name === "kv" ? " WHERE k NOT GLOB 'provenance-context:*' AND k NOT GLOB 'taint:*' AND k NOT GLOB 'session-firsthand:*' AND k NOT GLOB 'relay-depth:*'"
           : name === "audit" ? " WHERE event<>'provenance.exposure_observed'" : "";
         return [name, db.prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"${where}`).all()];
       }));
@@ -92,6 +92,9 @@ try {
   check(snapshot() === beforeReplay, "replay and diagnostics preserve delivery, lease, checkpoint and authority rows");
   const observations = new DatabaseSync(join(home, "mbx.db"), { readOnly: true });
   try {
+    // T1160: the replayed body counts as read, so its sender and depth join the reading session's history, and nothing else does.
+    const depth = observations.prepare("SELECT v FROM kv WHERE k GLOB 'relay-depth:*'").all().map((r) => JSON.parse(r.v));
+    check(depth.length > 0 && depth.every((h) => h.length === 1 && h[0].from === "alice@smoke" && h[0].id === id), "replay records the sender in the relay history");
     check(!!observations.prepare("SELECT 1 FROM kv WHERE k GLOB 'provenance-context:*'").get()
       && !!observations.prepare("SELECT 1 FROM session_exposures").get(), "returned replay bodies record conversation inputs");
   } finally { observations.close(); }

@@ -204,9 +204,10 @@ const writeIfChanged = (path, content) => {
 /**
  * Write snapshots for every bound session and (only when the resolver proves one holder) holder
  * pid+start; drop files whose binding vanished; touch .alive. Per-row failures never abort the
- * pass, and the whole step is wrapped by the caller's own try.
+ * pass, and the whole step is wrapped by the caller's own try. Returns each live session's title text (T1154).
  */
 export function writeHud(node, now = Date.now()) {
+    const titles = new Map();
     const dir = hudDir(node.home);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
@@ -270,6 +271,7 @@ export function writeHud(node, now = Date.now()) {
                 catch { /* no v2 snapshot: unknown */ }
                 wanted.add(namePath);
                 writeIfChanged(namePath, `${text}\n`);
+                titles.set(`${row.cli}-${row.session_id}`, `mbx ${text}`);
                 const linePath = hudSessionLinePath(node.home, row.cli, row.session_id);
                 wanted.add(linePath);
                 writeSeg(linePath, seg);
@@ -293,6 +295,8 @@ export function writeHud(node, now = Date.now()) {
             catch { /* v2 metadata failure must not suppress legacy statuslines; stale v2 prunes */ }
             wanted.add(namePath);
             writeIfChanged(namePath, `${nameText}\n`);
+            const fresh = newCount(snapshot);
+            titles.set(`${row.cli}-${row.session_id}`, `mbx ${nameText}${fresh ? ` ${fresh}↑` : ""}`);
             const line = cliLine(row.cli, snapshot);
             wanted.add(hudSessionLinePath(node.home, row.cli, row.session_id));
             writeSeg(hudSessionLinePath(node.home, row.cli, row.session_id), line);
@@ -325,7 +329,9 @@ export function writeHud(node, now = Date.now()) {
                 }
             }
         }
-        catch { /* one bad row never aborts the pass */ }
+        catch {
+            titles.set(`${row.cli}-${row.session_id}`, null); /* one bad row never aborts the pass */
+        }
     }
     // Files whose binding vanished go on the next tick — not after a grace period (review high 2).
     for (const file of readdirSync(dir)) {
@@ -348,6 +354,7 @@ export function writeHud(node, now = Date.now()) {
     catch {
         writeFileSync(hudAlivePath(node.home), alive, { mode: 0o600 });
     }
+    return titles;
 }
 /** How a cli session is woken when mail wants it; informational, from the cli's wiring (src/wake.ts). */
 const WAKE_PATH = {

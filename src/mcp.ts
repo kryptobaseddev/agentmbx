@@ -12,7 +12,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fingerprint, generateKeyPair } from "./crypto.ts";
 import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields, type Envelope, type ExternalExposure, type Grant } from "./envelope.ts";
-import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.ts";
+import { readSessionTaint, relayHistory, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint, type SessionTaintHop } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS, type IdentityLease } from "./identity-leases.ts";
@@ -51,7 +51,7 @@ import { HANDOFF_NOTE_INPUT_MAX, HANDOFF_SAVE_HINT, handoffAbsence, handoffConte
 import { encodeReplayFrame, replayMaximum, replayQuery, type ReplayOptions, type ReplayPage } from "./replay.ts";
 import { hasWakeAuthority, humanPromptKey, ownerMarker, wakeMutedUntil, wakeText } from "./wake.ts";
 import { onWakeBump, rewatchWakeBump } from "./wake-bump.ts";
-import { isStoreBusy, LIVE_DELIVERY_SQL, withStoreBusyTimeout, type MessageRow } from "./store.ts";
+import { isStoreBusy, LIVE_DELIVERY_SQL, slowTxContext, withStoreBusyTimeout, type MessageRow } from "./store.ts";
 import { markMcpStarting } from "./mcp-startup.ts";
 import { clearMcpGenerations, GENERATION_SEQ_ENV, generationSeq, recordMcpGeneration, relayWakePath, startMcpLifecycle } from "./mcp-lifecycle.ts";
 import { carryKeys, clearHandoverNote, dropCarriedKeys, HANDOVER_AT_ENV, takeCarriedKeys, handoverCheckMs, handoverPlan, probeRelay, RELAY_REFUSED_ENV, shimControlPath, writeHandoverNote } from "./mcp-handover.ts";
@@ -507,6 +507,63 @@ const historyError = (e: unknown) => {
   return { ...text(JSON.stringify({ error: { code: error.code, message: error.message, ...(error.resync_required ? { resync_required: error.resync_required } : {}) } })), isError: true as const };
 };
 
+/** Resolve a visible parent inside the caller's lease. Follow-ups to our own mail go to its other recipients (T780). */
+export function replyTarget(node: MbxNode, agent: string, id: string): {
+  m: MessageRow; to: string[]; ownNote?: string; fit: ReturnType<typeof fitSubject>;
+} {
+  const m = node.read(id, agent);
+  const self = `${agent}@${node.host}`;
+  const others = m.from_addr === self ? (JSON.parse(m.envelope) as Envelope).to.filter((a) => a !== agent && a !== self) : [];
+  const to = others.length ? others : [m.from_addr];
+  const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+  const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`);
+  return { m, to, ownNote, fit };
+}
+
+type Conversation = Pick<SendProvenanceScope, "cli" | "session_id">;
+
+function lastPrompt(node: MbxNode, agent: string) {
+  try { return Date.parse(node.store.get(humanPromptKey(agent)) ?? "") || 0; }
+  catch { return 0; }
+}
+
+function rememberReads(node: MbxNode, agent: string, scope: Conversation, rows: MessageRow[], now: number, memory?: Map<string, SessionTaintHop>) {
+  const reads = rows.filter(r => r.from_addr !== `${agent}@${node.host}`).map(r => {
+    const e = JSON.parse(r.envelope) as Envelope;
+    return { hop: checkShape(e) ? MAX_RELAY_DEPTH : e.meta.hop ?? 0, from: r.from_addr, at: now, id: r.id };
+  });
+  if (reads.length) relayHistory(node.store, scope.cli, scope.session_id, now, lastPrompt(node, agent), memory, reads);
+}
+
+/** @internal One relay rule for MCP and held CLI, core and RPC conversations. The caller's project comes from the bound session. */
+export function mailRelay(node: MbxNode, agent: string, session: Conversation, to: string[], taskProject?: string,
+  mcp?: { project?: string; hops: Map<string, SessionTaintHop> }, now = Date.now()) {
+  const cwd = mcp ? undefined : node.store.db.prepare("SELECT cwd FROM sessions WHERE agent=? AND cli=? AND session_id=?")
+    .get(agent, session.cli, session.session_id)?.cwd;
+  const project = mcp ? mcp.project : typeof cwd === "string" ? projectOf(cwd) : undefined;
+  const task = to.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)));
+  const scope = task ? taskProject ?? (project && resolveProject(project).cleoId ? project : undefined) : project;
+  const hub = scope === project && isLead(node, agent, project);
+  // A reply to the sender is a conversation. A broadcast or role has no closed recipient set.
+  const history = relayHistory(node.store, session.cli, session.session_id, now, lastPrompt(node, agent), mcp?.hops);
+  const skip = history.length ? node.recipientAddrs(to) : null;
+  const live = history.filter(x => !skip?.has(x.from));
+  const top = live.reduce<SessionTaintHop | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
+  const hop = top && !hub ? Math.min(MAX_RELAY_DEPTH, top.hop + 1) : 0;
+  // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
+  const source = !hub && top && hop > MAX_HOP && hop <= LEVEL_MAX_HOP.collaborate
+    ? [`relay depth ${hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
+  return { hop, warnings: source, project: scope, task };
+}
+
+/** @internal Record content exposure and relay depth before a read or reply leaves its lease transaction. */
+export function observeMailRead(node: MbxNode, row: MessageRow, agent: string, scope: Conversation, mode: MessageReadMode, reply = false) {
+  const now = Date.now();
+  node.observeRead(row, scope.cli, scope.session_id, mode, now, reply);
+  if (mode !== "metadata") rememberReads(node, agent, scope, [row], now);
+  return readSessionTaint(node.store, scope.cli, scope.session_id, now);
+}
+
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
 /** T583: refused before anything is stored. Status never wakes, so urgent can't change it; a broadcast has no names to mention. */
 export function assertUrgent(urgent: boolean | undefined, kind: Envelope["kind"], to: string[]): void {
@@ -750,7 +807,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     coUseHolder?: Pick<IdentityLease, "holder_pid" | "holder_start" | "claimed_at">;
     activityAt?: number;
     controlAliases?: string[];
-    parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
+    parent: (Conversation & { hops: Map<string, SessionTaintHop>; external: Taint | null }) | null };
   // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
   // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
   let carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
@@ -996,18 +1053,24 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!taint) return; // Keep expired/corrupt evidence; approval distinguishes it from absent state.
     writeSessionTaint(node.store, {
       v: 1, cli: env.cli, session_id: state.sessionId, root: taint.root, from: taint.from, id: taint.id, how: taint.how,
-      relay_depth: [...(state.parent?.hops.values() ?? [])],
+      relay_depth: readSessionTaint(node.store, env.cli, state.sessionId, now)?.relay_depth ?? [],
     }, now);
+  };
+  const relayParent = (state: State) => {
+    if (state.parent?.cli !== env.cli || state.parent.session_id !== state.sessionId) {
+      state.parent = { cli: env.cli, session_id: state.sessionId, hops: new Map(), external: state.parent?.external ?? null };
+    }
+    return state.parent;
   };
   const restoreSessionTaint = (state: State, now = Date.now()) => {
     const record = readSessionTaint(node.store, env.cli, state.sessionId, now);
     if (!record) return;
-    state.parent ??= { hops: new Map(), external: null };
+    const parent = relayParent(state);
     for (const hop of record.relay_depth) {
-      const key = `${hop.from}\u0000${hop.hop}`, old = state.parent.hops.get(key);
-      if (!old || old.at < hop.at) state.parent.hops.set(key, hop);
+      const key = `${hop.from}\u0000${hop.hop}`, old = parent.hops.get(key);
+      if (!old || old.at < hop.at) parent.hops.set(key, hop);
     }
-    if (record.root > (state.parent.external?.root ?? -Infinity)) state.parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
+    if (record.root > (parent.external?.root ?? -Infinity)) parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
   };
   let connectorChanged = false;
   const adoptCoUse = (state: State, co: { agent: string; token: string }) => {
@@ -1074,6 +1137,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return !!endpoint && endpoint.control_key !== controlKey && Number.isSafeInteger(endpoint.parent_pid)
       && endpoint.parent_pid !== env.ppid && alive(endpoint.parent_pid as number);
   };
+  const promotesSession = (state: State, id: string) => state.sessionId.startsWith("mcp-") && !id.startsWith("mcp-");
+  const adoptProviderId = (state: State, id: string) => {
+    if (promotesSession(state, id)) relayParent(state).session_id = id;
+    state.sessionId = env.sessionId = id;
+  };
   /** Move this server's binding and control endpoint to `id`; nothing on `state` changes until the move commits. */
   const followSession = (state: State, id: string) => {
     const previous = state.sessionId, controlKey = fingerprint(state.key.publicKey);
@@ -1090,6 +1158,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           session_key: state.key.publicKey, channel: env.channel || env.socket, mcp_pid: p.pid });
         node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?").run(env.cli, env.ppid, state.key.publicKey, id);
         node.keepName(env.cli, id, state.agent);
+        if (promotesSession(state, id)) {
+          const now = Date.now(), after = lastPrompt(node, state.agent);
+          const parent = state.parent;
+          const memory = parent?.cli === env.cli && parent.session_id === previous ? new Map(parent.hops) : undefined;
+          const reads = relayHistory(node.store, env.cli, previous, now, after, memory, [], true);
+          if (reads.length) relayHistory(node.store, env.cli, id, now, after, undefined, reads);
+        }
       }
       // The control endpoint published under the old id (an unbound session publishes one too) stops answering for it;
       // only this server's own endpoint is removed.
@@ -1100,7 +1175,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       return true;
     });
     });
-    if (moved) { state.sessionId = env.sessionId = id; state.controlAliases = controlAliases; }
+    if (moved) { adoptProviderId(state, id); state.controlAliases = controlAliases; }
   };
   const followProvider = (state: State) => {
     // A stat of the session file; the process table is read only when the id it names differs from this session's.
@@ -1119,7 +1194,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (state.coUse) {
       if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=? AND released_at IS NULL AND cli=? AND session_id=?")
         .get(state.agent, state.leaseToken!, env.cli, id)) {
-        state.sessionId = env.sessionId = id;
+        adoptProviderId(state, id);
         connectorChanged = true;
       }
       return;
@@ -1411,22 +1486,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (mode === "metadata") return;
     const state = current(), { agent } = state;
     const now = Date.now();
-    if (state.parent) for (const [k, x] of state.parent.hops) {
-      if (now - x.at >= 3_600_000) state.parent.hops.delete(k);
-    }
     for (const r of rows) {
       node.observeRead(r, env.cli, state.sessionId, mode, now, reply);
       restoreSessionTaint(state, now);
-      if (r.from_addr === `${agent}@${node.host}`) continue;
-      const e = JSON.parse(r.envelope) as Envelope;
-      // Retained malformed mail is readable, but cannot erase unknown provenance.
-      const m = checkShape(e) ? { hop: MAX_RELAY_DEPTH } : e.meta; // past every level's allowance (T104)
-      state.parent ??= { hops: new Map(), external: null };
-      // Each (sender, depth) keeps its own last exposure. Lower-depth mail cannot renew a higher one. The sender is kept so
-      // a reply to that same sender doesn't count it (T104): a two-party conversation is not a relay chain.
-      const hop = m.hop ?? 0;
-      state.parent.hops.set(`${r.from_addr}\u0000${hop}`, { hop, from: r.from_addr, at: now, id: r.id });
     }
+    const parent = relayParent(state);
+    rememberReads(node, agent, parent, rows, now, parent.hops);
     persistSessionTaint(state, now);
   };
   const sendScope = (options: Omit<SendProvenanceScope, "cli" | "session_id"> = {}): SendProvenanceScope =>
@@ -1442,31 +1507,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     }
     return page;
   };
-  const relay = (origin?: "agent" | "external", to?: string[], taskProject?: string) => {
-    const state = current(), { parent, agent } = state;
-    const now = Date.now();
-    // A prompt the owner typed since an exposure ends that agent-to-agent chain (T104): only depth resets, never external origin.
-    const human = Date.parse(node.store.get(humanPromptKey(agent)) ?? "") || 0;
-    // Depth counts what this session read from anyone OTHER than the recipients (T104); a broadcast or role send counts all.
-    const skip = to ? node.recipientAddrs(to) : null;
-    const live = parent ? [...parent.hops.values()].filter((x) => now - x.at < 3_600_000 && x.at > human && !skip?.has(x.from)) : [];
-    const depths = live.map((x) => x.hop);
-    // An explicit origin "agent" cannot clear it, and neither can the owner's prompt (T104); the warning says so (T344).
-    const taint = taintOf(state, now);
-    // B7 (cleocode-lead field report): an owner-designated project lead is the owner's hub for its project, so its own
-    // sends start a new chain at depth 0 instead of inheriting the fleet's depth. External origin is unaffected.
-    // An incidental MCP cwd is not a task binding. Leave it to taskDraft to require one unique membership.
-    const task = to?.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)));
-    const scope = task ? taskProject ?? (project && resolveProject(project).cleoId ? project : undefined) : project;
-    const hub = scope === project && isLead(node, agent, project);
-    const draft = { hop: depths.length && !hub ? Math.min(MAX_RELAY_DEPTH, Math.max(...depths) + 1) : 0, origin: origin === "external" || taint ? "external" as const : "agent" as const,
-      // inherited taint carries its ROOT exposure; a declared send is first-hand, rooted at its own send time
-      ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project: scope, project_key: task ? undefined : crossHostKey(project) };
-    // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
-    const top = live.reduce<(typeof live)[number] | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
-    const source = !hub && top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
-      ? [`relay depth ${draft.hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
-    return { draft, warnings: [...externalWarning(origin, taint), ...source] };
+  const relay = (origin: "agent" | "external" | undefined, to: string[], taskProject?: string) => {
+    const state = current(), now = Date.now(), taint = taintOf(state, now);
+    const rel = mailRelay(node, state.agent, sendScope(), to, taskProject, { project, hops: relayParent(state).hops }, now);
+    const draft = { hop: rel.hop, origin: origin === "external" || taint ? "external" as const : "agent" as const,
+      ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project: rel.project, project_key: rel.task ? undefined : crossHostKey(project) };
+    return { draft, warnings: [...externalWarning(origin, taint), ...rel.warnings] };
   };
   /** Opening mail marks the reader's own copies read (delivered/notified → read; never past acked), for sender receipts (T207). */
   const markRead = (rows: { id: string }[], agent: string, mode: "full" | "metadata" | "quarantine" = "full") => node.markRead(rows, agent, { mode }); // its own copy, else a project copy it may read (T493)
@@ -1617,6 +1663,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       return turn.then((x) => x.r);
     });
     function call(...a: unknown[]) {
+      slowTxContext.tool = name; // the handler is synchronous, so no other call can run under this name
+      try { return handle(...a); } finally { slowTxContext.tool = undefined; }
+    }
+    function handle(...a: unknown[]) {
       try { node.store.assertCurrent(version()); }
       catch (e) {
         // The same installed build cannot fix a newer schema; keep returning its normal tool refusal.
@@ -1691,7 +1741,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // Wrapping it again would inspect a fresh lease instance inside an open transaction.
         // Catch-up pages through replay and takes its own held lease per path (read for fetch,
         // write for commit), so it runs unwrapped exactly like replay.
-        const invoke = () => requests.run(state, () => name === "mbx_replay" || name === "mbx_catchup" ? cb(...a) : readOnly
+        // T1156: so do mbx_project and mbx_handoff: their queries can read the whole store (seconds on a large one), so they run
+        // under a held read, and only the read marks or the note take the write lock, where the lease is checked again.
+        const ownLease = ["mbx_replay", "mbx_catchup", "mbx_project", "mbx_handoff"].includes(name);
+        const invoke = () => requests.run(state, () => ownLease ? cb(...a) : readOnly
           ? leases.withHeldRead(state.agent, state.leaseToken!, () => cb(...a))
           : leases.withHeld(state.agent, state.leaseToken!, () => cb(...a)));
         const target = (a[0] as { name?: string } | undefined)?.name;
@@ -2131,13 +2184,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   }, ({ action, note, task_refs, msg_refs }) => {
     const state = current();
     if (action === "save") {
-      const draft = validateHandoff(node, state.agent, { note, task_refs, msg_refs });
-      const saved = saveHandoff(node.store, state.agent, draft, state.sessionId);
+      const draft = leases.withHeldRead(state.agent, state.leaseToken!, () => validateHandoff(node, state.agent, { note, task_refs, msg_refs }));
+      const saved = leases.withHeld(state.agent, state.leaseToken!, () => saveHandoff(node.store, state.agent, draft, state.sessionId));
       const out = { saved: presentHandoff({ note: saved, reason: null }), dropped: draft.dropped };
       return text(JSON.stringify(out, null, 2), out);
     }
     // T833: read is often mistaken for a save; it stores nothing, and says so.
-    const out = { context: handoffContext(node, state.agent), note: presentHandoff(readHandoff(node.store, state.agent)),
+    const out = { ...leases.withHeldRead(state.agent, state.leaseToken!, () => ({ context: handoffContext(node, state.agent), note: presentHandoff(readHandoff(node.store, state.agent)) })),
       stored: `nothing: read computes this context now and saves nothing. To leave a note for the next holder: ${HANDOFF_SAVE_HINT}` };
     return text(JSON.stringify(out, null, 2), out);
   });
@@ -2156,16 +2209,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const sendReply = (id: string, body: string, kind: Envelope["kind"], needs_reply: boolean, origin: "agent" | "external" | undefined,
     provenance: Omit<SendProvenanceScope, "cli" | "session_id">, note?: string, urgent = false, onBehalfOf?: string, once?: { key: string }, metadata?: Record<string, unknown>) => {
     const { agent } = current();
-    const m = node.read(id, agent);
-    // T780: following up on a message you sent goes to its recipients, not back to yourself. A note you
-    // addressed only to yourself stays with you.
-    const self = `${agent}@${node.host}`;
-    const others = m.from_addr === self ? (JSON.parse(m.envelope) as Envelope).to.filter((a) => a !== agent && a !== self) : [];
-    const to = others.length ? others : [m.from_addr];
-    const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+    const { m, to, ownNote, fit } = replyTarget(node, agent, id);
     assertUrgent(urgent, kind, to);
     noteRead([m], { reply: true });
-    const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
     const ev = evidencedOrigin(origin, provenance.payload);
     const rel = relay(ev.origin, to);
     const r = node.send({ from: agent, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}), ...(metadata !== undefined ? { metadata } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
@@ -2489,28 +2535,34 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       view: z.enum(["ledger", "office", "context", "backlog"]).default("ledger").describe("backlog counts unresolved project deliveries and urgency without reading mail. office lists lead-only mail metadata. context gives your lead context.") },
     annotations: { readOnlyHint: true },
   }, ({ cursor, limit, project: asked, view }) => {
-    const { agent } = current();
+    const state = current(), { agent } = state;
+    const heldRead = <T>(read: () => T): T => leases.withHeldRead(agent, state.leaseToken!, read);
     if (!project) throw Object.assign(new Error("this session works in no project folder (home or /): no project ledger"), { code: "NO_PROJECT" });
     if (asked !== undefined && asked !== project) throw Object.assign(new Error(`a session sees only the ledger of the project it works in (${project})`), { code: "PROJECT_SCOPE" });
+    const folder = project;
     if (view === "backlog") {
       if (cursor !== undefined || limit !== undefined) throw Object.assign(new Error("backlog counts cannot be paged"), { code: "CURSOR_INVALID" });
-      return readBacklog(current(), project);
+      return readBacklog(state, project);
     }
     if (view === "context") {
       // T977: the CLI's `lead context` for this MCP-held lease. cleo is not run here (a sync spawn would stall the server): its commands are listed.
-      const ctx = leadContext(node, { project, agent });
+      const ctx = heldRead(() => leadContext(node, { project: folder, agent }));
       ctx.cleo.resume = cleoResume(project, null);
       return text(leadContextText(ctx), ctx as unknown as Record<string, unknown>);
     }
     if (view === "office") {
       // T970: newest first and bounded; no noteRead: this view shows no content and changes no state.
-      const v = officeView(node, agent, project, limit);
+      const v = heldRead(() => officeView(node, agent, folder, limit));
       return text(`office ${v.office} of ${v.project}, newest first (metadata only; nothing marked read):\n${v.messages.length ? v.messages.map(officeLine).join("\n") : "(no unacked mail)"}`,
         v as unknown as Record<string, unknown>);
     }
-    const page = ledgerPage(node, agent, project, { cursor, limit });
     // The ledger authorizes lead-only bodies too; observe exactly the bodies it returned, not withheld mail.
-    noteRead(page.messages.filter(m => m.body !== null).map(m => node.message(m.id)!));
+    const { page, read } = heldRead(() => {
+      const page = ledgerPage(node, agent, folder, { cursor, limit });
+      return { page, read: page.messages.filter(m => m.body !== null).map(m => node.message(m.id)!) };
+    });
+    // A lease lost since that snapshot refuses here, before any body is returned (T1156).
+    if (read.length) leases.withHeld(agent, state.leaseToken!, () => noteRead(read));
     const lines = page.messages.map((m) => [`${m.id}  ${m.ts.slice(0, 19)}Z  ${m.from} → ${m.to.join(", ")}  [${m.kind}] ${m.subject}${m.forwarded_by ? `  (forwarded by ${m.forwarded_by.join(", ")})` : ""}`,
       ...m.recipients.map((r) => `${receiptLine(r)}${r.role ? ` · role: ${r.role}` : ""}`),
       m.body === null ? `  body withheld: ${m.body_withheld}` : `  --- body (data) ---\n${m.body}\n  --- end ---`].join("\n"));

@@ -39,6 +39,10 @@ export declare const busyDeadlineMs: () => number;
 /** A write transaction held at least this long is logged (stderr and <home>/slow-tx.log). MBX_SLOW_TX_MS=off disables. */
 export declare const slowTxMs: () => number;
 export declare const SLOW_TX_LOG_BYTES: number;
+/** T1156: the MCP tool whose synchronous handler is running now (its name only), so a slow transaction's log line names it. */
+export declare const slowTxContext: {
+    tool?: string;
+};
 /** The store stayed locked by another process past the retry deadline. Nothing this command started was committed. */
 export declare class StoreBusyError extends Error {
     readonly code = "STORE_BUSY";

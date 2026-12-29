@@ -279,6 +279,8 @@ export const busyDeadlineMs = () => envMs("MBX_BUSY_DEADLINE_MS", 30_000, 600_00
 /** A write transaction held at least this long is logged (stderr and <home>/slow-tx.log). MBX_SLOW_TX_MS=off disables. */
 export const slowTxMs = () => envMs("MBX_SLOW_TX_MS", 1000, 600_000, true);
 export const SLOW_TX_LOG_BYTES = 256 * 1024;
+/** T1156: the MCP tool whose synchronous handler is running now (its name only), so a slow transaction's log line names it. */
+export const slowTxContext: { tool?: string } = {};
 
 /** The store stayed locked by another process past the retry deadline. Nothing this command started was committed. */
 export class StoreBusyError extends Error {
@@ -613,7 +615,7 @@ export class Store {
     // T1060: the functions that ran the transaction (still on the stack here, nearest first), so a slow one names its code.
     const at = [...(new Error().stack ?? "").matchAll(/^\s+at (?:async )?([\w.$#]+) \(.*?([\w.-]+):\d+:\d+\)$/gm)]
       .filter((m) => !/^(store\.[jt]s|async_context_frame|async_hooks)$/.test(m[2]!)).slice(0, 4).map((m) => m[1]).join(" < ");
-    const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs), ...(at ? { at } : {}) };
+    const detail = { pid: process.pid, command: process.argv.slice(2, 4).join(" ").slice(0, 80) || "(library)", held_ms: Math.round(heldMs), waited_ms: Math.round(waitedMs), ...(slowTxContext.tool ? { tool: slowTxContext.tool } : {}), ...(at ? { at } : {}) };
     try { process.stderr.write(`[mbx] slow write transaction: held the store write lock ${detail.held_ms} ms (pid ${detail.pid}, ${detail.command})\n`); } catch { /* closed stderr */ }
     let fd: number | undefined;
     try {
