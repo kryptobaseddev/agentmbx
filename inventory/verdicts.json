@@ -251,6 +251,14 @@
     "retention.test.ts"
    ]
   },
+  "cli:identity kind": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1162: the lead of a mailbox's project sets or changes its lifetime, role and task inside its own held lease (withCliIdentity, MbxNode.setMailboxKind); a worker cannot make itself persistent.",
+   "tests": [
+    "identity-status.test.ts"
+   ]
+  },
   "cli:identity list": {
    "verdict": "keep",
    "review": "source-reviewed",

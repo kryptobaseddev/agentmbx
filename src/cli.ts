@@ -39,7 +39,7 @@ import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, offi
 import { leadHistory, sendLeadReminders } from "./lead-record.ts";
 import { backlogLine, projectBacklog } from "./project-backlog.ts";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode, type LeadState } from "./lead-seat.ts";
-import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, type SendProvenanceScope } from "./node.ts";
+import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine, type MailboxLifetime, type SendProvenanceScope } from "./node.ts";
 import { busyTimeoutMs, isStoreBusy, LIVE_DELIVERY_SQL, unreadPhrase, withBusyRetry, withStoreBusyTimeout } from "./store.ts";
 import { sessionStartLeadAudit } from "./lead-grants.ts";
 import { ownerGrantInbox, ownerGrantRead } from "./owner-inbox.ts";
@@ -104,7 +104,7 @@ Start here
 
 Messages
   agentmbx send --as <agent> --to <a,b,role:x,task:T123,*,owner> [--project <dir|key>] --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
-           [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
+           [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox [--mailbox-lifetime persistent|ephemeral] [--mailbox-role <role>] [--mailbox-task T123]]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
   agentmbx agent-key init --as <name>          remote agent: create its long-term key (0600) and print the public key for enrolment
@@ -147,6 +147,7 @@ Messages
   agentmbx statusline suggest [--cli <provider>] [--session <id>] [--json] [--apply]   preview a status line change, write only with --apply
   agentmbx probe [--project <dir>] [--deadline 120s] [--require-idle-wake] [--only a,b] [--exclude glob] [--plan] [--json]   autonomy probe: every live leased identity must answer the [mbx-probe] request with no human prompt (T388 gate; T392, T445)
   agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
+  agentmbx identity kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> [--json]   set what a mailbox is; only the lead of its project may (a worker cannot make itself persistent)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
@@ -474,7 +475,7 @@ async function run(argv: string[]) {
     ...(cmd === "owner" ? { agent: { type: "string" as const }, phone: { type: "boolean" as const } } : {}),
     help: { type: "boolean", short: "h" }, force: { type: "boolean" },
     as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
-    "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
+    "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" }, "mailbox-lifetime": { type: "string" }, "mailbox-role": { type: "string" }, "mailbox-task": { type: "string" }, lifetime: { type: "string" }, task: { type: "string" },
     ref: { type: "string", multiple: true }, all: { type: "boolean" }, tasks: { type: "string" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
     context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
     mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
@@ -726,8 +727,21 @@ async function run(argv: string[]) {
         return outputReceipt(receipt);
       } finally { node.close(); }
     }
+    if (pos[0] === "kind" && pos.length === 2) {
+      // T1162: the lead sets or changes a mailbox's kind inside its own held lease; MbxNode.setMailboxKind decides.
+      const lifetime = str("lifetime"), role = str("role"), task = str("task");
+      if (lifetime === undefined && role === undefined && task === undefined) die("identity kind <name> needs --lifetime persistent|ephemeral, --role <role> or --task T123|none");
+      const node = new MbxNode();
+      try {
+        const kind = withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") }, (me) =>
+          node.setMailboxKind(pos[1]!, { ...(lifetime !== undefined ? { lifetime: lifetime as MailboxLifetime } : {}), ...(role !== undefined ? { role } : {}),
+            ...(task !== undefined ? { task: task === "none" ? null : task } : {}) }, { agent: me.split("@")[0]! }));
+        return console.log(o.json ? JSON.stringify({ name: pos[1], ...kind }, null, 2)
+          : `${pos[1]}: ${kind.lifetime ?? "lifetime not set"}${kind.role ? `, role ${kind.role}` : ""}${kind.task ? `, task ${kind.task}` : ""}`);
+      } finally { node.close(); }
+    }
     if ((pos[0] === "export" || pos[0] === "import") && pos.length === 2) return identityBackup(pos[0], pos[1], !!o.force);
-    die("identity list [--project <dir>] [--all] | prune [--days 7] [--apply] | bindings [--apply] | forward <from> <to> | migrate-basename --project <dir> [--apply] [--json] | export <file> | import <file> | claim [name] --cli <provider> --session <id> | release --cli <provider> --session <id> | takeover <name> --force --cli <provider> --session <id> | result <request-id>");
+    die("identity list [--project <dir>] [--all] | kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> | prune [--days 7] [--apply] | bindings [--apply] | forward <from> <to> | migrate-basename --project <dir> [--apply] [--json] | export <file> | import <file> | claim [name] --cli <provider> --session <id> | release --cli <provider> --session <id> | takeover <name> --force --cli <provider> --session <id> | result <request-id>");
   }
   if (cmd === "statusline") {
     // T369: `statusline suggest` — a dry-run placement proposal (JSON + human text) for the MBX
@@ -1083,7 +1097,7 @@ async function run(argv: string[]) {
       const r = sendMessage(node, { to: str("to")!, project: sendProject(o), subject: str("subject"), body, kind: str("kind") as Envelope["kind"] | undefined,
         replyTo: str("reply-to"), needsReply: !!o["needs-reply"], urgent: !!o.urgent, onBehalfOf: str("on-behalf-of"), refs: (o.ref as string[] | undefined) ?? [],
         origin: originArg, payload, context: str("context"), sources: o.source as string[] | undefined, idempotencyKey: str("idempotency-key"),
-        receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"],
+        receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"], mailbox: { lifetime: str("mailbox-lifetime"), role: str("mailbox-role"), task: str("mailbox-task") },
         as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), fallbackSender: as });
       if (r.duplicate) {
         process.stderr.write(`warning: already sent as ${r.id} (same idempotency key); nothing new was sent\n`);

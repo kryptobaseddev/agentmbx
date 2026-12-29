@@ -10,7 +10,8 @@ import { IdentityLeases } from "../src/identity-leases.ts";
 import { listIdentityStatus } from "../src/identity-status.ts";
 import { _resetProcCache, procSeams, procStart } from "../src/proc.ts";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
-import type { ProcessEvidence } from "../src/identity-leases.ts";
+import { inspectLeaseProcess, type ProcessEvidence } from "../src/identity-leases.ts";
+import { identityGeneration, publishIdentityControl } from "../src/identity-control.ts";
 import { isRetired } from "../src/identity-cleanup.ts";
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { GLOBAL_SCOPE, effectiveMode, makeLeadMode, storeLeadMode } from "../src/lead-seat.ts";
@@ -124,7 +125,7 @@ test("T709: listing the caller's own lease reads no process table, even on macOS
 // ---- T1162: every mailbox is persistent or ephemeral ---------------------------------------------------------------
 // One project (orbit) homed on this host, its lead "boss" (role lead, live), a signed balanced mode. Fake clock and
 // injected process evidence, as in project-inbox.test.ts.
-function lifetimeWorld(t: TestContext) {
+function lifetimeWorld(t: TestContext, real = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-lifetime-")));
   const n = new MbxNode(join(root, "home"), { host: "alpha", bind: "127.0.0.1", port: 0 });
   t.after(() => { n.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
@@ -141,14 +142,18 @@ function lifetimeWorld(t: TestContext) {
   const inspect = (pid: number): ProcessEvidence => procs.get(pid) ?? { alive: null, start: null };
   const leases = () => new IdentityLeases(n.store, { clock: () => now, inspect });
   let nextPid = 950_000;
-  /** A project member that a live session holds. Returns its lease. */
-  const live = (agent: string, role?: string) => {
-    const pid = nextPid++, start = "birth-" + pid;
+  /** A project member that a live session holds. Returns its lease. `real`: this test process is the session, so a CLI it
+   *  starts acts inside that lease (--cli claude --session s-<agent>). */
+  const live = (agent: string, role?: string, real = false) => {
+    const pid = real ? process.pid : nextPid++, start = real ? inspectLeaseProcess(pid).start! : "birth-" + pid, keyFp = fingerprint(generateKeyPair().publicKey);
     procs.set(pid, { alive: true, start });
     n.registerAgent(agent, role ? { role } : {}); noteProject(n.store, agent, project, true);
-    return leases().claim(agent, { pid, start, keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: `s-${agent}` });
+    const lease = leases().claim(agent, { pid, start, keyFp, cli: "claude", sessionId: `s-${agent}` });
+    if (real) publishIdentityControl(n.store, { v: 1, cli: "claude", session_id: `s-${agent}`, lease_session_id: `s-${agent}`, control_key: keyFp,
+      mcp_pid: pid, mcp_start: start, parent_pid: pid, parent_start: start, agent, generation: identityGeneration(lease.token) });
+    return lease;
   };
-  live("boss", "lead");
+  live("boss", "lead", real);
   const lead = makeLead({ project, agent: "boss", host: n.host, ownerPub: owner.publicKey, now: new Date(now) });
   storeLead(n, lead, sign(lead));
   allocateProjectMailbox(n, project);
@@ -385,4 +390,26 @@ test("T1162 AC4: no wake, claim or permission depends on the kind", (t) => {
   assert.deepEqual(ephemeral, unset);
   assert.equal(unset.heldClaim !== "claimed", true, "a held mailbox refuses a rival claim, whatever its kind");
   assert.deepEqual([unset.claimableHeld, unset.claimableReleased, unset.reclaimed], [false, true, true]);
+});
+
+test("T1162: agentmbx identity kind changes a mailbox inside the lead's own lease and refuses everyone else", (t) => {
+  const w = lifetimeWorld(t, true);
+  w.live("dev", "developer");
+  w.live("t9-worker", "worker", true);
+  const kind = (...args: string[]) => cli(w.n.home, "identity", "kind", ...args);
+  const asBoss = ["--as", "boss", "--cli", "claude", "--session", "s-boss"];
+  assert.equal(kind("dev", ...asBoss).status, 2, "nothing to set is a usage error");
+  const set = kind("dev", "--lifetime", "persistent", "--task", "T5", ...asBoss, "--json");
+  assert.equal(set.status, 0, set.stderr);
+  assert.deepEqual(JSON.parse(set.stdout), { name: "dev", lifetime: "persistent", role: "developer", task: "T5" });
+  const cleared = kind("dev", "--role", "reviewer", "--task", "none", ...asBoss);
+  assert.equal(cleared.stdout, "dev: persistent, role reviewer\n", cleared.stderr);
+  assert.equal(kind("dev", "--lifetime", "forever", ...asBoss).status, 2);
+  // A worker inside its own lease cannot make itself persistent.
+  const self = kind("t9-worker", "--lifetime", "persistent", "--as", "t9-worker", "--cli", "claude", "--session", "s-t9-worker");
+  assert.equal(self.status, 1, self.stderr);
+  assert.match(self.stderr, /only the lead of t9-worker's project or the owner/);
+  // A name typed without its lease is nobody.
+  assert.notEqual(kind("dev", "--lifetime", "ephemeral", "--as", "dev").status, 0);
+  assert.deepEqual([w.n.mailboxKind("dev"), w.n.mailboxKind("t9-worker").lifetime], [{ lifetime: "persistent", role: "reviewer", task: null }, null]);
 });

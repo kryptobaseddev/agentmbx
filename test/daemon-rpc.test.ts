@@ -127,17 +127,21 @@ test("T1068 T1155: rpc.methods lists the protocol and each method's version with
   const host = startRpcHost(node, async () => { lookups++; return null; }, { inline: true });
   t.after(() => host.stop());
   const call = async (verb: string) => JSON.parse(Buffer.from(await host.answer(enc({ v: 1, id: verb, verb }), {} as Socket), "base64").toString("utf8")) as
-    { id: string; ok: boolean; data?: { agentmbx: string; rpc: number; rpc_revision: number; methods: { name: string; version: number }[] }; error?: { code: string; message: string; outcome: string; fix?: string } };
+    { id: string; ok: boolean; data?: { agentmbx: string; rpc: number; rpc_revision: number; methods: { name: string; version: number; args: string[] }[] }; error?: { code: string; message: string; outcome: string; fix?: string } };
   const m = await call("rpc.methods");
   assert.equal(m.ok, true, JSON.stringify(m.error));
   assert.equal(m.id, "rpc.methods");
-  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 6]);
+  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 7]);
   assert.deepEqual(Object.fromEntries(m.data!.methods.map(x => [x.name, x.version])), {
-    version: 1, send: 3, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
+    version: 1, send: 4, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
     "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
     read: 1, reply: 1, ack: 1,
   });
   assert.deepEqual(m.data!.methods.map((x) => x.name), [...RPC_VERBS]);
+  // T1162: each method lists its arguments, so a client sees an optional one before it uses it.
+  const sendArgs = m.data!.methods.find((x) => x.name === "send")!.args;
+  for (const arg of ["to", "new_mailbox", "mailbox_lifetime", "mailbox_role", "mailbox_task"]) assert.ok(sendArgs.includes(arg), arg);
+  assert.deepEqual(m.data!.methods.find((x) => x.name === "agents")!.args, []);
   assert.ok(m.data!.methods.every((x) => Number.isSafeInteger(x.version) && x.version >= 1));
   assert.ok(m.data!.methods.some((x) => x.name === "rpc.methods"));
   const u = await call("mail.send");
@@ -850,6 +854,39 @@ test("T1158: send refuses an unknown recipient unless new_mailbox is true, then 
   const again = await rpc("send", { ...mail, new_mailbox: true });
   assert.deepEqual([again.data?.duplicate, again.data?.id], [true, first.data?.id]);
   assert.deepEqual(node.inbox(mail.to).map(m => m.id), [first.data?.id]);
+});
+
+test("T1162: send records what a new mailbox is with its first message; a refused kind sends nothing", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const mail = { to: "t77-worker", subject: "assignment", body: "welcome" };
+  const nothing = () => assert.deepEqual([node.inbox("t77-worker").length, node.mailboxKind("t77-worker")], [0, { lifetime: null, role: null, task: null }]);
+  // The three fields need new_mailbox, exactly one recipient by name, and the agreed forms.
+  for (const args of [{ ...mail, mailbox_task: "T77" }, { ...mail, to: ["t77-worker", "t78-worker"], new_mailbox: true, mailbox_task: "T77" },
+    { ...mail, new_mailbox: true, mailbox_task: "77" }, { ...mail, new_mailbox: true, mailbox_lifetime: "forever" }, { ...mail, new_mailbox: true, mailbox_role: "r".repeat(65) }]) {
+    const refused = await rpc("send", args);
+    assert.deepEqual([refused.error?.code, refused.error?.outcome], ["USAGE_ERROR", "none"], JSON.stringify(args));
+  }
+  assert.equal((await rpc("send", { ...mail, new_mailbox: true, mailbox_task: 77 })).error?.code, "E_RPC_ARGS");
+  // The sender leads no project: it may prepare a worker's mailbox as ephemeral, never a persistent one.
+  const denied = await rpc("send", { ...mail, new_mailbox: true, mailbox_lifetime: "persistent" });
+  assert.deepEqual([denied.error?.code, denied.error?.outcome], ["MAILBOX_KIND_DENIED", "none"]);
+  nothing();
+  const made = await rpc("send", { ...mail, new_mailbox: true, mailbox_role: "worker", mailbox_task: "T77", idempotency_key: "first" });
+  assert.equal(made.ok, true, JSON.stringify(made.error));
+  assert.deepEqual(node.mailboxKind("t77-worker"), { lifetime: "ephemeral", role: "worker", task: "T77" });
+  // A retry is the same message, and the mailbox it made is no longer new: nothing changes.
+  const again = await rpc("send", { ...mail, new_mailbox: true, mailbox_role: "worker", mailbox_task: "T77", idempotency_key: "first" });
+  assert.deepEqual([again.data?.duplicate, again.data?.id], [true, made.data?.id]);
+  assert.deepEqual(node.inbox("t77-worker").map(m => m.id), [made.data?.id]);
+  // It cannot change the recorded kind afterwards, and the refused attempt leaves no second message.
+  const change = await rpc("send", { ...mail, new_mailbox: true, mailbox_lifetime: "persistent", idempotency_key: "second" });
+  assert.deepEqual([change.error?.code, change.error?.outcome], ["MAILBOX_KIND_DENIED", "none"]);
+  assert.deepEqual([node.inbox("t77-worker").length, node.mailboxKind("t77-worker").lifetime], [1, "ephemeral"]);
+  // What identity.list answers (the same function): the values a client may send, and each mailbox's kind.
+  const { listIdentityStatus } = await import("../src/identity-status.ts");
+  const data = listIdentityStatus(node.home, { includeRetired: true });
+  assert.deepEqual(data.mailbox_lifetimes, ["persistent", "ephemeral"]);
+  assert.deepEqual(data.identities.filter(i => i.name === "t77-worker").map(i => [i.lifetime, i.role, i.task]), [["ephemeral", "worker", "T77"]]);
 });
 
 test("T1155: a v1 inbox client can read with current policy, restricted views never leak the row, and each call rechecks the holder", async t => {

@@ -1036,13 +1036,14 @@ export class MbxNode {
 
   /**
    * Record a mailbox's lifetime, role and task. `by` is who asks; the calling surface establishes it, exactly as it does a
-   * send's `from`. The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
+   * send's `from`, and says `unverified` for a name nobody proved with a lease (it then counts as nobody's lead).
+   * The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
    * mailbox that does not exist yet. Anyone else may only prepare a mailbox that does not exist yet as ephemeral (the mailbox
    * of a worker it starts): a worker never makes itself, or any other mailbox, persistent, and never changes a recorded kind.
    * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it.
    * No wake, claim or permission reads this record.
    */
-  setMailboxKind(name: string, set: { lifetime?: MailboxLifetime; role?: string; task?: string | null }, by: { owner: true } | { agent: string }, now = new Date()): { lifetime: MailboxLifetime | null; role: string | null; task: string | null } {
+  setMailboxKind(name: string, set: { lifetime?: MailboxLifetime; role?: string; task?: string | null }, by: { owner: true } | { agent: string; unverified?: boolean }, now = new Date()): { lifetime: MailboxLifetime | null; role: string | null; task: string | null } {
     const refuse = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
     if (!NAME_RE.test(name) || name === "owner" || isSlotName(name)) refuse("USAGE_ERROR", `"${name}" is not a mailbox that can be persistent or ephemeral`);
     if (set.lifetime !== undefined && !MAILBOX_LIFETIMES.includes(set.lifetime)) refuse("USAGE_ERROR", `a mailbox lifetime is ${MAILBOX_LIFETIMES.join(" or ")}`);
@@ -1054,7 +1055,7 @@ export class MbxNode {
       const lifetime = set.lifetime ?? prior?.lifetime ?? (set.task ? "ephemeral" : null);
       if (!("owner" in by)) {
         const isNew = !prior && !this.establishedLocalName(name);
-        const led = new Set(projectsLedBy(this, by.agent, now).map((p) => p.key)), keys = projectKeysOf(this.store, name);
+        const led = new Set(by.unverified ? [] : projectsLedBy(this, by.agent, now).map((p) => p.key)), keys = projectKeysOf(this.store, name);
         const lead = led.size > 0 && (isNew || (keys.length === 1 && led.has(keys[0]!)));
         if (!lead && !(isNew && lifetime === "ephemeral")) {
           refuse("MAILBOX_KIND_DENIED", `only the lead of ${name}'s project or the owner sets whether it is persistent or ephemeral; ${actor} may only prepare a new mailbox as ephemeral`);
