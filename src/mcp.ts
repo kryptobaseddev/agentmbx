@@ -2423,8 +2423,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const m = node.message(id, agent);
       return node.thread(m && node.canSee(m, agent) ? m.thread : id, agent);
     });
-    // Recorded before anything is shown, and the only part under the write lock (T1156).
-    if (rows.length) leases.withHeld(agent, state.leaseToken!, () => { noteRead(rows, { mode }); markRead(rows, agent, mode); });
+    // Recorded before anything is shown. Framing a message may audit a lead's grant (T551), so it belongs to the same write; the
+    // receipts below are the slow part and stay outside it (T1156).
+    const shown = rows.length ? leases.withHeld(agent, state.leaseToken!, () => {
+      noteRead(rows, { mode });
+      markRead(rows, agent, mode);
+      return mode === "full" ? rows.map((r) => formatFor(node, r, agent, sendScope())) : [];
+    }) : [];
     return heldRead(() => {
       if (mode !== "full") {
         const messages = rows.map(m => messageReadView(node, m, agent, mode, Date.now(), sendScope()));
@@ -2432,7 +2437,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       }
       // T207: under each message, who has it and how far they got
       const now = Date.now(), live = new Map();
-      return text(rows.length ? rows.map((r) => `${formatFor(node, r, agent, sendScope())}\n${deliveryReceipts(node, r, now, live).map(receiptLine).join("\n")}`).join("\n\n") : `No thread ${id}.`);
+      return text(rows.length ? rows.map((r, i) => `${shown[i]}\n${deliveryReceipts(node, r, now, live).map(receiptLine).join("\n")}`).join("\n\n") : `No thread ${id}.`);
     });
   });
 

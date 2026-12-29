@@ -168,4 +168,12 @@ test("T551 AC4: the note names the record and grant, whoami returns lead_grant, 
   assert.deepEqual(got.filter((v) => v === "read"), ["read"]);
   assert.deepEqual(got.filter((v) => v === "session-start"), ["session-start", "session-start"]);
   assert.deepEqual(got.filter((v) => v === "whoami"), ["whoami", "whoami"]);
+  // T1156: a whole thread shown twice carries the segment both times and audits the grant once.
+  const next = w.send("api-dev");
+  for (let i = 0; i < 2; i++) {
+    const thread = await client.callTool({ name: "mbx_thread", arguments: { id: next.id } });
+    assert.notEqual(thread.isError, true, JSON.stringify(thread.content));
+    assert.match(JSON.stringify(thread.content), /policy: lead-delegated \[read, edit\]/);
+  }
+  assert.deepEqual(w.vias().filter((v) => v === "read"), ["read", "read"]);
 });
