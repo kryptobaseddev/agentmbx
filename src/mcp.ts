@@ -2338,13 +2338,18 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
     const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m),
       ...taskHintFields((JSON.parse(m.envelope) as Envelope).meta?.task_refs), ...sourceFields(m) });
-    const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief) })) } : {};
-    const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}` : "\n(nothing)"}`);
+    // T1167: a backlog longer than the page never hides new mail.
+    type LeftOut = ReturnType<MbxNode["inboxLeftOut"]>;
+    const left = node.inboxLeftOut(agent, options, rows);
+    const leftOut = (l: LeftOut) => l ? { left_out: { count: l.count, messages: l.messages.map(brief) } } : {};
+    const leftText = (l: LeftOut) => l ? `\n${l.count} more not listed above. The newest of them, with urgent mail and requests from the last hour:\n${l.messages.map(describe).join("\n")}` : "";
+    const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectLabel(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(s.left_out) })) } : {};
+    const projectText = sections.map((s) => `Project mailbox ${projectLabel(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map((m) => describe(m).replace(s.project.slot, `project:${projectLabel(s.project)}`)).join("\n")}${leftText(s.left_out).replaceAll(s.project.slot, `project:${projectLabel(s.project)}`)}` : "\n(nothing)"}`);
     if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
     const age = node.ageSplit(agent); // T927: the live backlog by age, when any of it is older than a day
     const ageText = age.older ? ` (${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older)` : "";
-    const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
-    return text(`${[personal, ...projectText].join("\n\n")}\n\nRead one with mbx_read {"ids": ["<id>"]}.`, { messages: rows.map(brief), ...projectOut });
+    const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}${leftText(left)}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
+    return text(`${[personal, ...projectText].join("\n\n")}\n\nRead one with mbx_read {"ids": ["<id>"]}.`, { messages: rows.map(brief), ...leftOut(left), ...projectOut });
   });
 
   server.registerTool("mbx_read", {

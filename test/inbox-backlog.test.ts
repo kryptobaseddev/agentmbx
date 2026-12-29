@@ -72,6 +72,12 @@ test("MCP, leased CLI and the Cleo library select the same newest ID", async t =
       return (r.structuredContent as { messages: { id: string }[] }).messages.map(m => m.id);
     };
     assert.deepEqual(await list({ limit: 1 }), [old.id]);
+    const cut = await client.callTool({ name: "mbx_inbox", arguments: { limit: 1 } });
+    const { left_out } = cut.structuredContent as { left_out: { count: number; messages: { id: string }[] } };
+    assert.deepEqual([left_out.count, left_out.messages.map(m => m.id)], [1, [latest.id]]);
+    assert.match(JSON.stringify(cut.content), new RegExp(`1 more not listed above.*${latest.id}`));
+    const whole = await client.callTool({ name: "mbx_inbox", arguments: {} });
+    assert.deepEqual([(whole.structuredContent as { left_out?: unknown }).left_out, /not listed above/.test(JSON.stringify(whole.content))], [undefined, false]);
     assert.deepEqual(await list({ limit: 1, newest: true }), [latest.id]);
     assert.deepEqual(await list({ since: latest.ts }), [latest.id]);
     const cli = spawnSync(process.execPath, [bin, "inbox", "--as", "reader", "--cli", "claude", "--session", session,
@@ -93,4 +99,25 @@ test("MCP, leased CLI and the Cleo library select the same newest ID", async t =
     assert.match(unsafe.stderr, /specific IDs/);
     assert.deepEqual(before(), initial);
   } finally { await client.close(); }
+});
+
+test("T1167: a page shorter than the backlog names what it left out: the newest, and urgent mail and requests of the last hour", t => {
+  const { n, send } = fixture(t), at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const age = (id: string, minutes: number) => n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(at(minutes), id);
+  const old = Array.from({ length: 4 }, (_, i) => { const id = send("reader").id; age(id, 9000 - i); return id; });
+  const stale = n.send({ from: "sender", to: ["reader"], subject: "old request", body: "b", needs_reply: true }).envelope.id;
+  const asked = n.send({ from: "sender", to: ["reader"], subject: "request", body: "b", needs_reply: true }).envelope.id;
+  const urgent = n.send({ from: "sender", to: ["reader"], subject: "urgent", body: "b", urgent: true }).envelope.id;
+  const plain = send("reader").id;
+  age(stale, 61); age(asked, 50); age(urgent, 49); age(plain, 48);
+  const fresh = Array.from({ length: 5 }, (_, i) => { const id = send("reader").id; age(id, 40 - i); return id; });
+  const page = n.inbox("reader", { limit: 4 });
+  assert.deepEqual(page.map(m => m.id), old, "the page itself is still the oldest mail");
+  const left = n.inboxLeftOut("reader", { limit: 4 }, page)!;
+  assert.equal(left.count, 9);
+  assert.deepEqual(left.messages.map(m => m.id), [...fresh].reverse().concat(urgent, asked));
+  assert.equal(n.inboxLeftOut("reader", { limit: 13 }, n.inbox("reader", { limit: 13 })), null, "everything fits");
+  assert.equal(n.inboxLeftOut("reader", { limit: 4, newest: true }, n.inbox("reader", { limit: 4, newest: true })), null);
+  const nearly = n.inbox("reader", { limit: 12 });
+  assert.deepEqual(n.inboxLeftOut("reader", { limit: 12 }, nearly)!.messages.map(m => m.id), [fresh[4]], "nothing is named twice");
 });

@@ -495,7 +495,17 @@ export declare class MbxNode {
     currentAuthority(m: MessageRow): MessageRow;
     /** Explicit position replay; fetching never changes delivery state or checkpoints. */
     replay(agent: string, leaseToken: string, options?: ReplayOptions): ReplayPage;
+    /** Which copies an inbox call lists, before order and limit. */
+    private inboxFilter;
     inbox(agent: string, opts?: InboxOptions): MessageRow[];
+    /**
+     * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+     * urgent for `reader` or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
+     */
+    inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader?: string, now?: number): {
+        count: number;
+        messages: MessageRow[];
+    } | null;
     /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
      * for projects whose current owner-signed lead, designated on this host, is `agent`. Re-derived on every call from the signed lead
@@ -509,6 +519,7 @@ export declare class MbxNode {
         project: ProjectMailbox;
         unread: number;
         messages: MessageRow[];
+        left_out: ReturnType<MbxNode["inboxLeftOut"]>;
     }[];
     /** Mark the reader's copy of each message read: its own when it has one, else a project copy it may read (T493).
      *  T765: a full read closes informational mail (message/reply/status asking for nothing) as acked "auto: read". */

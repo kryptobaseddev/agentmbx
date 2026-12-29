@@ -1466,7 +1466,8 @@ export class MbxNode {
     replay(agent, leaseToken, options = {}) {
         return new IdentityLeases(this.store).withHeldRead(agent, leaseToken, () => replayQuery(this.store, agent, options, m => this.canSee(m, agent), m => m.from_addr.split("@")[1] ?? "", m => this.currentAuthority(m)));
     }
-    inbox(agent, opts = {}) {
+    /** Which copies an inbox call lists, before order and limit. */
+    inboxFilter(agent, opts) {
         const where = ["d.agent=?"], args = [agent];
         if (!opts.all)
             where.push("d.state <> 'acked'");
@@ -1494,6 +1495,10 @@ export class MbxNode {
         // T927: archived copies are retired from the inbox; --all still lists them (with acked mail).
         else if (!opts.all)
             where.push(`NOT ${ARCHIVED_DELIVERY_SQL}`);
+        return { where, args };
+    }
+    inbox(agent, opts = {}) {
+        const { where, args } = this.inboxFilter(agent, opts);
         const order = (t) => opts.newest ? `${t}.ts DESC, ${t}.id DESC` : `${t}.ts, ${t}.id`;
         // T961: the page is chosen first on (ts, id) alone, then only its rows are read whole: sorting every unread message's full row
         // was most of the inbox's time on a large store. INDEXED BY: without ANALYZE stats SQLite takes the id key and reads each row.
@@ -1519,6 +1524,27 @@ export class MbxNode {
         return out;
     }
     /**
+     * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+     * urgent for `reader` or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
+     */
+    inboxLeftOut(agent, opts, shown, reader = agent, now = Date.now()) {
+        if (opts.newest || shown.length < (opts.limit ?? 50))
+            return null;
+        const { where, args } = this.inboxFilter(agent, opts);
+        const { n } = this.store.db.prepare(`SELECT count(*) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE ${where.join(" AND ")}`).get(...args);
+        const count = n - shown.length;
+        if (count <= 0)
+            return null;
+        const hourAgo = new Date(now - 3_600_000).toISOString(), listed = new Set(shown.map((m) => m.id));
+        const pressing = (m) => {
+            const e = JSON.parse(m.envelope);
+            return e.needs_reply || e.meta.mentions.some((x) => x === reader || x === `${reader}@${this.host}`);
+        };
+        const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: opts.since && Date.parse(opts.since) > now - 3_600_000 ? opts.since : hourAgo });
+        const extra = [...this.inbox(agent, { ...opts, newest: true, limit: 5 }), ...recent.slice(5).filter(pressing)];
+        return { count, messages: [...new Map(extra.map((m) => [m.id, m])).values()].filter((m) => !listed.has(m.id)) };
+    }
+    /**
      * The project mailbox slots `agent` may read right now (T493): none unless this call runs inside `agent`'s own held lease, and only
      * for projects whose current owner-signed lead, designated on this host, is `agent`. Re-derived on every call from the signed lead
      * record and the lease, so a replaced or revoked lead, a released or taken-over lease, a role label or a folder grants nothing.
@@ -1535,10 +1561,11 @@ export class MbxNode {
     projectInboxes(agent, opts = {}) {
         if (!hasHeldScope(this.store, agent))
             return [];
-        return projectsLedBy(this, agent).map((project) => ({
+        return projectsLedBy(this, agent).map((project) => ({ project, messages: this.inbox(project.slot, opts) })).map(({ project, messages }) => ({
             project,
             unread: this.store.db.prepare("SELECT count(*) n FROM deliveries WHERE agent=? AND state <> 'acked'").get(project.slot).n,
-            messages: this.inbox(project.slot, opts),
+            messages,
+            left_out: this.inboxLeftOut(project.slot, opts, messages, agent),
         }));
     }
     /** Mark the reader's copy of each message read: its own when it has one, else a project copy it may read (T493).

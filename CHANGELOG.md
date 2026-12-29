@@ -2,6 +2,7 @@
 
 ## 0.5.130
 
+- **A long backlog no longer hides new mail (T1167).** `mbx_inbox` lists the oldest mail first. When there is more than fits the limit, the answer now says how many are left out and lists the newest five, together with urgent mail and requests from the last hour (`left_out` in the structured answer, also for a project mailbox). A list that fits is unchanged.
 - **Long threads open at once on a large store (T1156).** `mbx_thread`, `mbx_sent`, the project ledger and the daemon's receipt notices look up what each recipient did. On a store with 119,000 recorded actions every message read all of them, and the thread did so while it held the store's write lock. They now read only the message's own actions and check each mailbox's session once per answer. A thread of 156 messages went from 17.6 s to 0.3 s. `mbx_thread` holds the write lock only while it marks the mail read.
 
 ## 0.5.129
