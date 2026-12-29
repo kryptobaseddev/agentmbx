@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { MbxNode } from "../src/node.ts";
 import { IdentityLeases } from "../src/identity-leases.ts";
-import { listIdentityStatus } from "../src/identity-status.ts";
+import { formatUnboundStart, listIdentityStatus } from "../src/identity-status.ts";
 import { _resetProcCache, procSeams, procStart } from "../src/proc.ts";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { inspectLeaseProcess, type ProcessEvidence } from "../src/identity-leases.ts";
@@ -22,6 +22,8 @@ import { noteProject } from "../src/registry.ts";
 import { buildRoster } from "../src/roster.ts";
 import { settleEphemeral } from "../src/persona-gc.ts";
 import type { TestContext } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const cli = (home: string, ...args: string[]) => spawnSync(process.execPath, [resolve("bin/agentmbx.js"), ...args], {
   encoding: "utf8", env: { ...process.env, MBX_HOME: home, AGENTMBX_DEV: "1" }, timeout: 20_000,
@@ -69,7 +71,10 @@ test("identity CLI inspects schema v1 without migration or registration", t => {
   node.send({ from: "sender", to: ["historical"], subject: "unread", body: "kept" });
   node.store.db.exec("DROP TABLE identity_leases; PRAGMA user_version=1"); node.close();
   const path = join(home, "mbx.db"), before = readFileSync(path);
-  const response = cli(home, "identity", "list", "--json");
+  // T1162: nobody holds it and nothing makes it persistent, so the list counts it, with its unread mail; --all lists it.
+  const counted = JSON.parse(cli(home, "identity", "list", "--json").stdout);
+  assert.deepEqual([counted.identities, counted.hidden, counted.hidden_with_unread], [[], 1, 1]);
+  const response = cli(home, "identity", "list", "--all", "--json");
   assert.equal(response.status, 0, response.stderr);
   const result = JSON.parse(response.stdout);
   assert.equal(result.schema_version, 1); assert.equal(result.identities[0].name, "historical");
@@ -78,8 +83,9 @@ test("identity CLI inspects schema v1 without migration or registration", t => {
   const check = new DatabaseSync(path, { readOnly: true });
   try { assert.equal(check.prepare("SELECT name FROM sqlite_master WHERE name='identity_leases'").get(), undefined); }
   finally { check.close(); }
-  assert.match(cli(home, "identity", "list").stdout, /historical\tunregistered\tlegacy \(claimable\)\t1 unread/);
-  assert.doesNotMatch(cli(home, "identity", "list").stdout, /more \(/, "nothing is hidden: no count line");
+  assert.match(cli(home, "identity", "list", "--all").stdout, /historical\tunregistered\tlegacy \(claimable\)\t1 unread/);
+  assert.doesNotMatch(cli(home, "identity", "list", "--all").stdout, /more/, "nothing is left out: no count line");
+  assert.match(cli(home, "identity", "list").stdout, /\nNo local identities\.\n\+ 1 more, 1 with unread mail \(--all shows them\)\n$/);
 });
 
 test("identity CLI help and usage do not create a mailbox", t => {
@@ -160,7 +166,7 @@ function lifetimeWorld(t: TestContext, real = false) {
   allocateProjectMailbox(n, project);
   const mode = makeLeadMode({ mode: "balanced", scope: GLOBAL_SCOPE, gen: effectiveMode(n, GLOBAL_SCOPE).gen + 1, ownerPub: owner.publicKey, now: new Date(now) });
   storeLeadMode(n, mode, sign(mode));
-  const list = (o: { includeRetired?: boolean; project?: string } = {}) => listIdentityStatus(n.home, { now, inspect, ...o });
+  const list = (o: { includeRetired?: boolean; project?: string; current?: boolean } = {}) => listIdentityStatus(n.home, { now, inspect, ...o });
   const named = (name: string, o: { includeRetired?: boolean } = {}) => list(o).identities.find((i) => i.name === name);
   const deliveries = (id: string) => (n.store.db.prepare("SELECT agent,state FROM deliveries WHERE msg_id=? ORDER BY agent").all(id) as { agent: string; state: string }[]).map((r) => `${r.agent}:${r.state}`);
   return { n, project, office, now, procs, inspect, leases, live, list, named, deliveries };
@@ -421,4 +427,142 @@ test("T1162: agentmbx identity kind changes a mailbox inside the lead's own leas
   assert.doesNotMatch(listed, /t8-worker/);
   assert.match(all, /\nt8-worker\t/);
   assert.doesNotMatch(all, /more \(/);
+});
+
+test("T1162: a role is only a label: a self-labelled lead is not persistent, an appointed lead is", (t) => {
+  const w = lifetimeWorld(t);
+  // What mbx_identity register leaves for a session that calls itself lead: the role, and no appointment.
+  w.live("pretender", "lead");
+  w.n.store.db.prepare("INSERT INTO identities (name, role, description, registered_at, registered_by) VALUES ('pretender', 'lead', NULL, ?, NULL)").run(new Date(w.now).toISOString());
+  const everywhere = (name: string) => {
+    const listed = w.named(name)!, posted = presenceView(w.n, w.now).agents.find((a) => a.name === name)!;
+    return { kind: w.n.mailboxKind(name), listed: [listed.lifetime, listed.role], posted: [posted.lifetime ?? null, posted.role ?? null] };
+  };
+  assert.deepEqual(everywhere("pretender"), { kind: { lifetime: null, role: "lead", task: null }, listed: [null, "lead"], posted: [null, "lead"] });
+  assert.deepEqual(everywhere("boss"), { kind: { lifetime: "persistent", role: "lead", task: null }, listed: ["persistent", "lead"], posted: ["persistent", "lead"] });
+  // Nor does a role recorded with the kind: only a lifetime the lead or the owner recorded, or an appointment, counts.
+  assert.equal(w.n.setMailboxKind("pretender", { role: "lead" }, { owner: true }).lifetime, null);
+  assert.equal(w.n.setMailboxKind("t70-helper", { role: "lead", task: "T70" }, { agent: "pretender" }).lifetime, "ephemeral");
+  assert.throws(() => w.n.setMailboxKind("pretender", { lifetime: "persistent" }, { agent: "pretender" }), denied);
+  assert.deepEqual(everywhere("pretender").listed, [null, "lead"]);
+  w.n.setMailboxKind("pretender", { lifetime: "persistent" }, { agent: "boss" });
+  assert.deepEqual([everywhere("pretender").kind.lifetime, everywhere("pretender").listed[0], everywhere("pretender").posted[0]], ["persistent", "persistent", "persistent"]);
+});
+
+test("T1162: a kind that changes while the handover is planned survives and no mail moves; only: settles one mailbox", (t) => {
+  const w = lifetimeWorld(t);
+  const released = (name: string) => {
+    w.n.setMailboxKind(name, { task: "T83" }, { agent: "boss" });
+    const lease = w.live(name);
+    const unread = w.n.send({ from: "outsider", to: [name], subject: "left over", body: "left over" }).envelope.id;
+    w.leases().release(name, lease.token);
+    return unread;
+  };
+  const holders = (id: string) => w.deliveries(id).map((d) => d.split(":")[0]);
+  const mail: Record<string, string> = {};
+  for (const [name, change] of [["t83-worker", { lifetime: "persistent" }], ["t84-worker", { task: "T99" }]] as const) {
+    mail[name] = released(name);
+    // The plan's process read stands in for the moment between planning and the move: the owner changes the kind there.
+    let changed = false;
+    const during = (pid: number) => { if (!changed) { changed = true; w.n.setMailboxKind(name, change, { owner: true }); } return w.inspect(pid); };
+    assert.deepEqual(settleEphemeral(w.n, w.now, { inspect: during, only: name }), []);
+    assert.equal(changed, true, "the plan read a process");
+    assert.deepEqual([holders(mail[name]!), isRetired(w.n, name)], [[name], false]);
+  }
+  assert.deepEqual(w.n.mailboxKind("t83-worker"), { lifetime: "persistent", role: null, task: "T83" });
+  assert.deepEqual(w.n.mailboxKind("t84-worker"), { lifetime: "ephemeral", role: null, task: "T99" });
+  // only: one mailbox. The other released ones wait for the sweep.
+  mail["t85-worker"] = released("t85-worker");
+  assert.deepEqual(settleEphemeral(w.n, w.now, { inspect: w.inspect, only: "t85-worker" }), [{ name: "t85-worker", moved: 1 }]);
+  assert.deepEqual([holders(mail["t85-worker"]!), holders(mail["t84-worker"]!)], [[w.office], ["t84-worker"]]);
+  assert.deepEqual(settleEphemeral(w.n, w.now, { inspect: w.inspect, only: "boss" }), [], "a mailbox that is not ephemeral is left alone");
+  // The next pass ends the one that is still ephemeral, with its new task, and never the one made persistent.
+  assert.deepEqual(settleEphemeral(w.n, w.now, { inspect: w.inspect }), [{ name: "t84-worker", moved: 1 }]);
+  assert.deepEqual([w.n.mailboxKind("t84-worker").task, holders(mail["t83-worker"]!), isRetired(w.n, "t83-worker")], ["T99", ["t83-worker"], false]);
+});
+
+test("T1162: mbx_identity release hands an ephemeral mailbox over at once; a persistent one keeps its mail", async (t) => {
+  const w = lifetimeWorld(t);
+  const clients: Client[] = [];
+  type Out = { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, unknown> };
+  /** A real session: an MCP server in the project folder that holds `agent`. */
+  const connect = async (agent: string) => {
+    const c = new Client({ name: `lifetime-${agent}`, version: "1" });
+    await c.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("bin/agentmbx.js"), "mcp"], cwd: w.project,
+      env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: w.n.home, MBX_CLI: "claude", MBX_AGENT: agent, MBX_NO_DESKTOP: "1", MBX_CHANNEL: "0" } as Record<string, string> }));
+    clients.push(c);
+    const call = async (name: string, args: Record<string, unknown> = {}) => await c.callTool({ name, arguments: args }) as Out;
+    if ((await call("mbx_whoami")).structuredContent?.agent !== agent) {
+      const made = await call("mbx_identity", { action: "register", name: agent, role: "worker" });
+      assert.notEqual(made.isError, true, JSON.stringify(made.content));
+    }
+    noteProject(w.n.store, agent, w.project, true);
+    return call;
+  };
+  try {
+    const holders = (id: string) => w.deliveries(id).map((d) => d.split(":")[0]);
+    const count = (table: string) => (w.n.store.db.prepare(`SELECT COUNT(*) n FROM ${table}`).get() as { n: number }).n;
+    const worker = await connect("t77-worker"), keeper = await connect("keeper");
+    w.n.setMailboxKind("t77-worker", { task: "T77" }, { agent: "boss" });
+    w.n.setMailboxKind("keeper", { lifetime: "persistent" }, { agent: "boss" });
+    const unread = w.n.send({ from: "outsider", to: ["t77-worker"], subject: "left over", body: "left over" }).envelope.id;
+    const done = w.n.send({ from: "outsider", to: ["t77-worker"], subject: "done", body: "done" }).envelope.id;
+    w.n.ack(done, "t77-worker");
+    const kept = w.n.send({ from: "outsider", to: ["keeper"], subject: "kept", body: "kept" }).envelope.id;
+    assert.deepEqual([holders(unread), w.named("t77-worker")?.lifetime], [["t77-worker"], "ephemeral"]);
+    const before = [count("messages"), count("deliveries")];
+
+    const released = await worker("mbx_identity", { action: "release" });
+    assert.notEqual(released.isError, true, JSON.stringify(released.content));
+    // Right after the call, with no sweep: the unread copy is the project mailbox's, from the same sender; nothing is deleted.
+    assert.deepEqual(holders(unread), [w.office]);
+    assert.equal(w.n.message(unread)?.from_addr, "outsider@alpha");
+    assert.deepEqual(holders(done), ["t77-worker"], "settled history stays");
+    assert.deepEqual([count("messages"), count("deliveries")], before);
+    assert.equal(isRetired(w.n, "t77-worker"), true);
+    assert.equal(w.named("t77-worker"), undefined, "it has left the list");
+    assert.deepEqual(w.list({ includeRetired: true }).identities.filter((i) => i.task === "T77").map((i) => i.name), ["t77-worker"]);
+
+    const letGo = await keeper("mbx_identity", { action: "release" });
+    assert.notEqual(letGo.isError, true, JSON.stringify(letGo.content));
+    assert.deepEqual([holders(kept), isRetired(w.n, "keeper"), w.named("keeper")?.lifetime], [["keeper"], false, "persistent"]);
+  } finally { for (const c of clients) await c.close().catch(() => {}); }
+});
+
+test("T1162 AC3: identity list and the roster show held, idle and persistent mailboxes and count the dormant rest with its unread mail", (t) => {
+  const w = lifetimeWorld(t, true); // boss is this process: the CLI below sees its lead held
+  const dormant = (name: string, role?: string) => w.leases().release(name, w.live(name, role).token);
+  dormant("dozing-mail", "developer"); dormant("dozing-plain", "developer");   // nobody set what they are
+  dormant("archivist", "archivist");
+  w.n.setMailboxKind("archivist", { lifetime: "persistent" }, { agent: "boss" });
+  w.n.setMailboxKind("t77-worker", { task: "T77" }, { agent: "boss" });
+  dormant("t77-worker");                                                       // an ended worker, not handed over yet
+  for (const to of ["dozing-mail", "t77-worker", "archivist"]) w.n.send({ from: "outsider", to: [to], subject: "unread", body: "unread" });
+  w.live("dev", "developer");                                                  // held, and nobody set what it is
+
+  const shown = w.list({ current: true });
+  assert.deepEqual(shown.identities.map((i) => [i.name, i.state, i.lifetime]), [["archivist", "available", "persistent"], ["boss", "held", "persistent"], ["dev", "held", null]]);
+  assert.deepEqual([shown.hidden, shown.hidden_with_unread], [3, 2]);
+  const all = w.list({ includeRetired: true, current: true });
+  assert.deepEqual([all.identities.map((i) => i.name), all.hidden, all.hidden_with_unread], [["archivist", "boss", "dev", "dozing-mail", "dozing-plain", "t77-worker"], 0, 0]);
+  assert.equal(all.identities.find((i) => i.name === "dozing-mail")!.unread, 1, "its unread mail is still there, and --all shows it");
+  // The inventory other callers read, and a session start's offer of its directory's names, are not narrowed.
+  assert.deepEqual(w.list().identities.map((i) => i.name), ["archivist", "boss", "dev", "dozing-mail", "dozing-plain"]);
+  assert.match(formatUnboundStart(w.n.home, w.project), /dozing-mail role=developer .* unread=1/);
+  // A lookup by name is not narrowed either.
+  assert.deepEqual(listIdentityStatus(w.n.home, { now: w.now, inspect: w.inspect, current: true, project: w.project, releaseFor: "dozing-plain" }).identities.map((i) => i.name), ["dozing-plain"]);
+
+  // The roster: the same rule, and the caller and the lead are always listed.
+  const roster = (o: { all?: boolean; self?: string } = {}) => buildRoster(w.n, { project: w.project, now: w.now, inspect: w.inspect, ...o });
+  assert.deepEqual([roster().agents.map((a) => a.name).sort(), roster().scope.hidden], [["archivist", "boss", "dev"], 3]);
+  assert.deepEqual(roster({ self: "dozing-plain" }).agents.map((a) => a.name).sort(), ["archivist", "boss", "dev", "dozing-plain"]);
+  assert.deepEqual([roster({ all: true }).agents.map((a) => a.name).sort(), roster({ all: true }).scope.hidden], [["archivist", "boss", "dev", "dozing-mail", "dozing-plain", "t77-worker"], 0]);
+
+  // The command line: dev's fake process is not running, so the real list counts it as well.
+  const text = cli(w.n.home, "identity", "list").stdout, json = JSON.parse(cli(w.n.home, "identity", "list", "--json").stdout);
+  assert.match(text, /\narchivist\t[^\n]*\nboss\t[^\n]*\n\+ 4 more, 2 with unread mail \(--all shows them\)\n$/);
+  assert.deepEqual([json.identities.map((i: { name: string }) => i.name), json.hidden, json.hidden_with_unread], [["archivist", "boss"], 4, 2]);
+  const allText = cli(w.n.home, "identity", "list", "--all").stdout;
+  for (const name of ["dozing-mail", "dozing-plain", "t77-worker", "dev"]) assert.match(allText, new RegExp(`\\n${name}\\t`));
+  assert.doesNotMatch(allText, /more/);
 });

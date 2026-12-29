@@ -13,7 +13,7 @@ import { repoAssociation, repoIdentity, storedRepoAssociations, type RepoAssocia
 import { SCHEMA_VERSION } from "./store.ts";
 import { NAME_RE } from "./envelope.ts";
 import { identityClaim } from "./identity-control.ts";
-import { MAILBOX_LIFETIMES, mailboxKindKey, mailboxLifetime, parseMailboxKind, type MailboxKind, type MailboxLifetime } from "./node.ts";
+import { appointedLeads, MAILBOX_LIFETIMES, mailboxKindKey, mailboxLifetime, parseMailboxKind, type MailboxKind, type MailboxLifetime } from "./node.ts";
 
 export interface IdentityStatus {
   name: string;
@@ -29,7 +29,7 @@ export interface IdentityStatus {
   registered: boolean;
   /** Retired by identity prune (T209), or an ephemeral mailbox nobody holds (T1162): hidden from the default listing. */
   retired: boolean;
-  /** T1162: persistent, ephemeral, or null when the lead or the owner has not set it (the role lead reads as persistent). */
+  /** T1162: persistent, ephemeral, or null when the lead or the owner has not set it (an appointed lead reads as persistent; a role never does). */
   lifetime: MailboxLifetime | null;
   /** T1162: the task an ephemeral mailbox was made for. */
   task: string | null;
@@ -44,6 +44,9 @@ export interface IdentityStatus {
 
 export function listIdentityStatus(home: string, options: { now?: number; inspect?: (pid: number) => ProcessEvidence;
   project?: string; releaseFor?: string; caller?: { cli: string; sessionId: string; pid?: number; providerPid?: number; canonicalHarness?: boolean }; includeRetired?: boolean;
+  /** T1162: the view `identity list` prints: held, idle and persistent mailboxes; the dormant rest is counted in `hidden`.
+   *  Without it every name that is not retired or ended is listed, as the callers that need the inventory expect. */
+  current?: boolean;
   processTable?: () => Map<number, { ppid: number }> } = {}) {
   const { releaseFor } = options;
   if (releaseFor !== undefined && (!options.project || !NAME_RE.test(releaseFor) || options.includeRetired))
@@ -68,6 +71,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   const serverStartByPid = new Map<number, string>();
   const sessionServer = new Map<string, Set<number>>();
   const inProject = new Set<string>(), retired = new Set<string>(), kinds = new Map<string, MailboxKind>();
+  let leads = new Set<string>();
   let schema: number;
   const row = (name: string) => {
     let value = rows.get(name);
@@ -122,6 +126,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
     }
     for (const r of db.prepare(`SELECT name,role FROM agents WHERE host=? AND role IS NOT NULL${releaseFor ? " AND name=?" : ""}`).all(config.host, ...args)) row(r.name as string).role = r.role as string;
     const has = (table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+    if (has("project_leads") && has("lead_seats")) leads = appointedLeads(db, config.host); // T1162: read once for every row
     if (has("identities")) for (const r of db.prepare(`SELECT name,role,description FROM identities${byName}`).all(...args)) {
       const item = row(r.name as string); item.registered = true; item.role = r.role as string; item.description = (r.description as string | null) ?? item.description;
     }
@@ -222,18 +227,22 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
   for (const item of rows.values()) {
     // T1162: lifetime, role and task. A mailbox without a record keeps its registered role and reads as not set.
     const kind = kinds.get(item.name);
-    item.role = kind?.role ?? item.role; item.lifetime = mailboxLifetime(kind, item.role); item.task = kind?.task ?? null;
+    item.role = kind?.role ?? item.role; item.lifetime = mailboxLifetime(kind, leads.has(item.name)); item.task = kind?.task ?? null;
     // An ephemeral mailbox nobody holds (released, its holder dead, or not started yet) is out of the listing at once.
     item.retired = retired.has(item.name) || (item.lifetime === "ephemeral" && (item.state === "available" || item.state === "legacy"));
   }
   // Retired mailboxes (identity prune, T209) and ephemeral ones nobody holds leave listings unless asked for, and are counted;
-  // their history is still in the store.
+  // their history is still in the store. The current view also leaves out every dormant name that is not persistent. A lookup
+  // by name (release_for) is never narrowed.
+  const dormant = (i: IdentityStatus) => !!options.current && !releaseFor && (i.state === "available" || i.state === "legacy") && i.lifetime !== "persistent";
   const scoped = [...rows.values()].filter(i => (!options.project || inProject.has(i.name)) && (!releaseFor || i.name === releaseFor)).sort((a, b) => a.name.localeCompare(b.name));
-  const identities = scoped.filter(i => options.includeRetired || !i.retired || i.state === "held");
+  const identities = scoped.filter(i => options.includeRetired || i.state === "held" || !(i.retired || dormant(i)));
+  const left = scoped.filter(i => !identities.includes(i));
   const selected = identities[0];
   return { host: config.host as string, schema_version: schema, observed_at: new Date(now).toISOString(), advisory: true,
     ...(options.project ? { project: options.project } : {}),
-    mailbox_lifetimes: MAILBOX_LIFETIMES, hidden: scoped.length - identities.length,
+    // hidden_with_unread: how many of the mailboxes left out hold unread mail, so no unread mail drops out of sight unnoticed.
+    mailbox_lifetimes: MAILBOX_LIFETIMES, hidden: left.length, hidden_with_unread: left.filter(i => i.unread > 0).length,
     ...(releaseFor && { release_request_id: true, release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
     identities };
 }
