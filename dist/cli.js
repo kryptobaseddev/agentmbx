@@ -15,7 +15,7 @@ import { relayTick } from "./relay-pace.js";
 import { tolerateBusy, inTurns } from "./daemon-guard.js";
 import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, writeHud } from "./hud.js";
 import { STATUS_V2_SCHEMA } from "./status-schema.js";
-import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
+import { detectHost, HERMES_WATCHER_INSTRUCTION, HERMES_WATCHER_REMINDER, KIMI_WATCHER_REMINDER, MCP_HEARTBEAT_MS, noPush, observeMailRead, runMcp, selfWatchInstruction, WATCHER_INSTRUCTION } from "./mcp.js";
 import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.js";
 import { agyHookInput, agyStopEligible, AGY_CLI_FALLBACK } from "./agy-hook.js";
 import { resumeNotice, takeResumeEntry, takeServeEntry } from "./resume-notice.js";
@@ -1105,7 +1105,7 @@ async function run(argv) {
                 // Compact rows carry no envelope (T962): disclosure accounting reads the full stored row by id.
                 for (const message of page.messages)
                     if ("body" in message)
-                        node.observeRead(node.read(message.id, agent), descriptor.cli, descriptor.session_id, "full");
+                        observeMailRead(node, node.read(message.id, agent), agent, descriptor, "full");
             });
         console.log(JSON.stringify(page));
         return;
@@ -1221,7 +1221,7 @@ async function run(argv) {
                 }
                 case "read": {
                     const row = node.read(pos[0] ?? die("read <id>"), me), readMode = mode;
-                    node.observeRead(row, descriptor.cli, descriptor.session_id, readMode);
+                    observeMailRead(node, row, me, descriptor, readMode);
                     node.markRead([row], me, { mode: readMode }); // T765: the CLI fallback reads like mbx_read
                     const scope = { cli: descriptor.cli, session_id: descriptor.session_id };
                     const view = readMode === "full" ? null : messageReadView(node, row, me, readMode, Date.now(), scope);
@@ -1257,7 +1257,7 @@ async function run(argv) {
                     const m = node.message(pos[0] ?? die("thread <id>"), me);
                     return node.thread(m ? m.thread : pos[0], me).forEach((r) => {
                         const readMode = mode;
-                        node.observeRead(r, descriptor.cli, descriptor.session_id, readMode);
+                        observeMailRead(node, r, me, descriptor, readMode);
                         const scope = { cli: descriptor.cli, session_id: descriptor.session_id };
                         const view = readMode === "full" ? null : messageReadView(node, r, me, readMode, Date.now(), scope);
                         console.log(view ? JSON.stringify(view) : formatFor(node, r, me, scope) + "\n");

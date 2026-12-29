@@ -321,15 +321,29 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
     const taint = readSessionTaint(node.store, lease.cli, lease.session_id)!;
     return { ...taint, relay_depth: taint.relay_depth.map(({ at, ...hop }) => hop) };
   };
-  for (const mode of ["quarantine", "full"]) {
+  for (const mode of ["metadata", "quarantine", "full"]) {
     seed();
-    data(await rpc("read", { ...parent, mode }));
+    const answer = data(await rpc("read", { ...parent, mode })) as { text: string; view: Record<string, unknown> };
     const actual = record();
-    assert.equal(actual.relay_depth[0]?.id, mail.id);
+    assert.equal(actual.relay_depth[0]?.id, mode === "metadata" ? undefined : mail.id);
+    seed();
+    const printed = await cli("read", mail.id, "--as", "relayed", "--mode", mode);
+    assert.equal(printed.code, 0, printed.stderr);
+    assert.deepEqual(actual, record(), `CLI ${mode}`);
     seed();
     const result = await client.callTool({ name: "mbx_read", arguments: { ids: [mail.id], mode } });
     assert.ok(!result.isError, JSON.stringify(result.content));
-    assert.deepEqual(actual, record(), mode);
+    assert.deepEqual(actual, record(), `MCP ${mode}`);
+    if (mode === "full") {
+      const header = (s: string) => s.match(/\ntrust: [^\n]+\npolicy: [^\n]+/)?.[0];
+      assert.ok(header(answer.text));
+      assert.equal(header(printed.stdout), header(answer.text));
+      assert.equal(header((result.content as { text: string }[])[0].text), header(answer.text));
+    } else {
+      const fields = (v: Record<string, unknown>) => [v.policy, v.summary, v.warning];
+      assert.deepEqual(fields(JSON.parse(printed.stdout)), fields(answer.view));
+      assert.deepEqual(fields((result.structuredContent as { messages: Record<string, unknown>[] }).messages[0]), fields(answer.view));
+    }
   }
 
   // identity release / claim through the session's MCP holder: same receipt both ways (ids and times aside).
@@ -828,6 +842,57 @@ test("T1155 T754: only a malformed external parent creates a fresh fence before 
   const meta = await sendReply(bad.id);
   assert.deepEqual([taint()?.how, taint()?.id], ["malformed", bad.id]);
   assert.deepEqual([meta.origin, meta.external_since], ["external", new Date(taint()!.root).toISOString()]);
+});
+
+test("T1155: a reply key binds the operation and normalized request, even when send names the same parent", async t => {
+  const { node, rpc } = await mailFixture(t);
+  node.registerAgent("other");
+  const { id } = node.send({ from: "peer", to: ["reader"], subject: "question", body: "please check" }).envelope;
+  const reply = { id, body: "checked", idempotency_key: "reply" };
+  const first = await rpc("reply", reply);
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  const repeat = await rpc("reply", { ...reply, kind: "reply", urgent: false, needs_reply: false });
+  assert.deepEqual([repeat.data?.id, repeat.data?.duplicate], [first.data?.id, true]);
+  const send = { to: "other", reply_to: id, body: "checked", idempotency_key: "send" };
+  assert.equal((await rpc("send", send)).ok, true);
+  for (const change of [{ body: "changed" }, { kind: "request" }, { urgent: true }, { needs_reply: true }, { idempotency_key: "send" }]) {
+    const result = await rpc("reply", { ...reply, ...change });
+    assert.deepEqual([result.error?.code, result.error?.outcome], ["USAGE_ERROR", "none"]);
+  }
+  assert.equal((await rpc("send", { ...send, idempotency_key: "reply" })).error?.outcome, "none");
+  assert.deepEqual([node.inbox("peer").length, node.inbox("other").length], [1, 1]);
+});
+
+test("T1155: a lost office ack stays on that copy and distinct actions with the same preview are audited", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const { createOwnerKey, unlockOwnerKey } = await import("../src/owner.ts");
+  const { makeLead, storeLead } = await import("../src/lead-record.ts");
+  const { canonical, signData } = await import("../src/crypto.ts");
+  const { slotFor } = await import("../src/project-slot.ts");
+  const project = join(node.home, "office");
+  mkdirSync(project);
+  createOwnerKey(node.home, "test-only-passphrase");
+  const owner = unlockOwnerKey(node.home, "test-only-passphrase");
+  const lead = makeLead({ project, agent: "reader", host: node.host, ownerPub: owner.publicKey });
+  storeLead(node, lead, signData(owner.privateKey, canonical(lead)));
+  const { id } = node.send({ from: "peer", to: ["office"], subject: "office", body: "please check", kind: "request" }).envelope;
+  const prefix = "a".repeat(200), ack = { id, did: prefix + "1" };
+  const delayed = Promise.withResolvers<void>();
+  rpcSeams.afterVerb = () => delayed.promise;
+  const late = await rpc("ack", ack, 1000);
+  delayed.resolve();
+  rpcSeams.afterVerb = null;
+  assert.equal(late.error?.outcome, "unknown");
+  assert.equal(node.store.db.prepare("SELECT state FROM deliveries WHERE agent=? AND msg_id=?").get(slotFor(project), id)?.state, "acked");
+  node.store.addDelivery(id, "reader");
+  assert.deepEqual((await rpc("ack", ack)).data?.acked, [id]);
+  assert.equal((await rpc("ack", { id, did: prefix + "2" })).ok, true);
+  assert.equal(node.inbox("reader")[0].id, id);
+  const actions = node.store.db.prepare("SELECT detail FROM audit WHERE event='peer_action'").all().map(r => JSON.parse(String(r.detail)));
+  assert.deepEqual(actions.map(a => [a.recipient, a.did]), [[slotFor(project), prefix], [slotFor(project), prefix]]);
+  assert.notEqual(actions[0].did_hash, actions[1].did_hash);
+  assert.equal((await rpc("ack", { id, personal: true })).ok, true);
+  assert.equal(node.inbox("reader").length, 0);
 });
 
 test("T1155: lost reply and ack answers are unknown and retry once, including the action audit", async t => {

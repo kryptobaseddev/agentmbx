@@ -19,6 +19,7 @@ import { agentsLines, identityRequest, identityReceiptJson, inboxJson, leadRefus
 import { resolveIdentityControlReceipt } from "./identity-control.js";
 import { withCliIdentity } from "./cli-identity.js";
 import { readMessage, sendMessage } from "./core.js";
+import { canonical, sha256 } from "./crypto.js";
 import { KINDS, MAX_BODY } from "./envelope.js";
 import { withCaller } from "./identity-leases.js";
 import { listIdentityStatus } from "./identity-status.js";
@@ -62,7 +63,7 @@ const ARGS = {
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     read: { ...SELECT, id: "string", mode: "string" },
     reply: { ...SELECT, id: "string", body: "string", kind: "string", needs_reply: "boolean", urgent: "boolean", idempotency_key: "string" },
-    ack: { ...SELECT, id: "string", ids: "list", note: "string", did: "string", project: "string" },
+    ack: { ...SELECT, id: "string", ids: "list", note: "string", did: "string", project: "string", personal: "boolean" },
     status: { cli: "string", session: "string", schema: "string" },
     "identity.list": { project: "string", all: "boolean", release_for: "string" },
     "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
@@ -138,6 +139,7 @@ export function parseRpcLine(line) {
 }
 const list = (v) => Array.isArray(v) ? v.join(",") : v;
 const usage = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
+const replyBinding = (id) => `rpc-reply:${id}`;
 const messageId = (id) => id && id.length >= 6 ? id : usage("expected a message id or prefix of at least 6 characters");
 /** Test seam: runs after a verb's body succeeded (after any commit), before the answer; a throw there is a post-commit failure. */
 export const rpcSeams = { afterVerb: null };
@@ -187,11 +189,16 @@ async function runVerb(node, req, pid, deadlineAt) {
             switch (req.verb) {
                 case "version": return versionData();
                 case "rpc.methods": return methodsData();
-                case "send": return sendJson(sendMessage(node, { to: list(a.to) ?? "", project: s("project"), subject: s("subject"), body: s("body") ?? "", kind: s("kind"),
-                    replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
-                    // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
-                    fallbackSender: () => s("as") ?? node.callerAgent([pid, ...ancestors(pid)])?.agent ?? usage("--as <agent> is required (or run this from inside an agent session with mbx set up)"),
-                    busyDeadlineMs: left() }));
+                case "send": {
+                    const sent = sendMessage(node, { to: list(a.to) ?? "", project: s("project"), subject: s("subject"), body: s("body") ?? "", kind: s("kind"),
+                        replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
+                        // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
+                        fallbackSender: () => s("as") ?? node.callerAgent([pid, ...ancestors(pid)])?.agent ?? usage("--as <agent> is required (or run this from inside an agent session with mbx set up)"),
+                        busyDeadlineMs: left() });
+                    if (sent.duplicate && node.store.get(replyBinding(sent.id)))
+                        usage("idempotency_key already used for reply");
+                    return sendJson(sent);
+                }
                 case "inbox": return withCliIdentity(node, { ...selection, readOnly: true }, (me) => inboxJson(node, me, { all: !!a.all, newest: !!a.newest, since: s("since"), limit: a.limit === undefined ? undefined : String(a.limit), needsReply: !!a.needs_reply, from: s("from") }));
                 case "read": {
                     // Never serialize the core's raw message alongside a restricted view or outside the policy frame.
@@ -209,9 +216,10 @@ async function runVerb(node, req, pid, deadlineAt) {
                         usage(`reply requires a nonblank body of at most ${MAX_BODY} bytes`);
                     return node.withAudience(() => withCliIdentity(node, selection, (me, scope) => {
                         const { m, to, fit, ownNote } = replyTarget(node, me, id);
+                        const request = sha256(canonical(["reply", m.id, to, body, kind, !!a.urgent, !!a.needs_reply]));
                         const previous = node.store.get(idempotencyKvKey(me, key));
                         if (previous) {
-                            if (node.message(previous, me)?.reply_to !== m.id)
+                            if (node.store.get(replyBinding(previous)) !== request)
                                 usage("idempotency_key already used for another message");
                             return { id: previous, thread: m.thread, reply_to: m.id, duplicate: true };
                         }
@@ -220,6 +228,8 @@ async function runVerb(node, req, pid, deadlineAt) {
                         const sent = node.send({ from: me, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread,
                             ...(taint ? { origin: "external", external_since: new Date(taint.root).toISOString() } : {}),
                             needs_reply: !!a.needs_reply, urgent: !!a.urgent, refs: [] }, undefined, undefined, undefined, { cli: scope.cli, session_id: scope.session_id }, { key });
+                        // The held lease commits the message, sender key and request hash together.
+                        node.store.set(replyBinding(sent.envelope.id), request);
                         if (taint)
                             sent.warnings.push(taintSendWarning(taint));
                         return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote, provenance: sent.provenance,
@@ -231,11 +241,13 @@ async function runVerb(node, req, pid, deadlineAt) {
                         usage("ack takes either id or ids");
                     const ids = Array.isArray(a.ids) ? a.ids : [s("ids") ?? s("id")];
                     const note = s("note"), did = s("did"), project = s("project");
+                    if (a.personal && project !== undefined)
+                        usage("ack takes either personal or project");
                     if (!ids.length || ids.length > 50 || (note && note.length > 500) || (did && did.length > 10_000)
                         || (project !== undefined && (!project || project.length > 200)))
                         usage("invalid ack ids, note, did or project");
                     return withCliIdentity(node, selection, (me) => ({
-                        acked: ids.map((id) => node.ack(messageId(id), me, note ?? null, did, { project })), warning: didWarning(did),
+                        acked: ids.map((id) => node.ack(messageId(id), me, note ?? null, did, { project, personal: !!a.personal })), warning: didWarning(did),
                     }));
                 }
                 case "status": return statusHudJson(node, s("cli"), s("session"), s("schema"));
