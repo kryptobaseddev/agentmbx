@@ -279,8 +279,9 @@
   "cli:identity prune": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "cli.ts identity prune (T209/T495/T1010) previews inactive generated mailboxes and rechecks activity and destination in the write transaction. The CLI regression covers preview, apply, retry and follow-up delivery across processes and projects.",
+   "reason": "cli.ts identity prune (T209/T495/T1010/T1163) previews generated mailboxes or saves decisions by project with --plan. Apply rechecks each mailbox in its own transaction. The tests cover stale edits, interrupted runs, forwarding, retry and undo.",
    "tests": [
+    "identity-cleanup.test.ts",
     "identity-forward-project.test.ts"
    ]
   },

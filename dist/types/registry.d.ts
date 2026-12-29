@@ -17,7 +17,8 @@ export declare const UNSPECIFIED_ROLE = "unspecified";
 export declare const AUTO_NAME_RE: RegExp;
 /** The project a session works in: the realpath of its folder, none for the home folder or /. */
 export declare function projectOf(dir: string): string | undefined;
-export declare function registeredIdentity(store: Store, name: string): RegisteredIdentity | null;
+/** Read a chosen identity without creating or updating its registration. */
+export declare function registeredIdentity(store: Pick<Store, "db">, name: string): RegisteredIdentity | null;
 /** Record (or update the role and description of) a chosen identity. */
 export declare function registerIdentity(store: Store, o: {
     name: string;

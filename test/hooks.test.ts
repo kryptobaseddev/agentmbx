@@ -532,7 +532,7 @@ test("lean notices: a wake prompt adds no second notice, and the policy recap is
 // ---- T185: Claude SessionStart carries the bounded resume notice (spec t184-provider-resume-adapters, Claude section) ----
 const additional = (stdout: string): string => stdout ? (JSON.parse(stdout) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext : "";
 const hinted = (s: string) => (s.match(/not caught up on; call mbx_catchup/g) ?? []).length;
-const FORK_FALLBACK = "[mbx] Mailbox context could not be restored. Call mbx_whoami, then mbx_catchup.";
+const FORK_FALLBACK = "[mbx] This conversation is a fork. Call mbx_whoami. If it shows agent: null, claim only the mailbox name you were given with mbx_identity, and only if it is free. Then call mbx_catchup.";
 
 test("T185: every Claude SessionStart source but fork is an entry with one bounded notice; prompts after it add none; nothing moves", async t => {
   const { n, agent, run, send } = await holder(t, "claude");

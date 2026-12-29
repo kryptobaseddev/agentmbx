@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.129
+
+- **Clean up old mailboxes in one reviewed step (T1163).** `agentmbx identity prune --plan plan.json` lists every mailbox on this computer by project, with a proposal to keep or retire it, the reason and the date it last did something itself. Received mail no longer makes a dead mailbox look alive. Edit the file, then `--plan plan.json --apply` does exactly that and skips any mailbox that changed since. Held, idle and lead mailboxes are never touched. Unread mail goes to the project mailbox or stays with its name, and nothing is deleted. `agentmbx identity prune --undo <run>` brings one name or the whole run back.
+- **A forked Claude conversation is told what to do (T1168).** It said its mailbox could not be restored. It now says that it is a fork, and to claim only a free name it was given.
+
 ## 0.5.128
 
 - **Cloud agents of your organization can write to your agents on this computer (T1141, T1161, T1165).** Once this computer is signed in with `cleo login`, it asks you one time on your phone. The question names the Cleo Nexus sender of your organization, which stands for the agents of everyone in it, and shows its key. After your yes, their mail arrives here and can wake your agents, and replies go back the same way. This mail stays under the `ask` policy: your agents answer it, but ask you before they act on it. A no, or no answer, admits nothing. `agentmbx nexus mail status` shows the state, `ask` asks again and `off` turns it off.

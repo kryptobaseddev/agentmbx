@@ -9,9 +9,10 @@ import { join } from "node:path";
 import { canonical, signData } from "../src/crypto.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { MbxNode } from "../src/node.ts";
-import { applyForward, buildForward, isRetired, pruneCandidates, retireMailbox } from "../src/identity-cleanup.ts";
+import { applyForward, applyPrunePlan, buildForward, isRetired, pruneCandidates, readPrunePlan, retireMailbox, undoPrune } from "../src/identity-cleanup.ts";
 import { listIdentityStatus } from "../src/identity-status.ts";
-import { registerIdentity } from "../src/registry.ts";
+import { allocateProjectMailbox } from "../src/project-mailbox.ts";
+import { noteProject, registerIdentity } from "../src/registry.ts";
 import { assertKnownRecipients } from "../src/receipts.ts";
 
 const old = (n: MbxNode, name: string, days: number) => {
@@ -57,6 +58,34 @@ test("prune keeps a generated mailbox that is still active or held", t => {
   assert.deepEqual(retire, []);
   assert.match(kept.find(k => k.name === "fresh-mcp-0123456789abcdef")!.reason, /active within 7 days/);
   assert.match(kept.find(k => k.name === "held-mcp-0123456789abcdef")!.reason, /held by live claude session/);
+});
+
+test("T1163 prune rechecks each mailbox inside its own transaction and keeps a partial run reversible", t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-prune-batch-")), n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const { db } = n.store;
+  allocateProjectMailbox(n, home);
+  for (const name of ["t1-worker", "t2-worker", "t3-worker"]) {
+    n.registerAgent(name);
+    noteProject(n.store, name, home, true);
+    old(n, name, 30);
+  }
+  // Simulate an intervening change after the read snapshot, then a failure in a later mailbox's journal write.
+  db.exec(`CREATE TEMP TRIGGER change_next AFTER INSERT ON kv WHEN NEW.k='retired:t1-worker' BEGIN
+    INSERT INTO kv VALUES ('mailbox-kind:t2-worker','{"lifetime":"persistent","by":"owner"}');
+  END;
+  CREATE TEMP TRIGGER break_last BEFORE INSERT ON kv WHEN NEW.k GLOB 'prune-run:*:t3-worker' BEGIN
+    SELECT RAISE(ABORT, 'journal full');
+  END;`);
+  const plan = readPrunePlan(home, 7);
+  assert.throws(() => applyPrunePlan(n, plan), /journal full/);
+  assert.equal(isRetired(n, "t1-worker"), true);
+  assert.equal(isRetired(n, "t2-worker"), false);
+  assert.equal(isRetired(n, "t3-worker"), false);
+  assert.equal(n.mailboxKind("t2-worker").lifetime, "persistent");
+  const run = db.prepare("SELECT json_extract(detail,'$.run') id FROM audit WHERE event='identity.prune'").get()!.id;
+  assert.deepEqual(undoPrune(n, String(run)).restored, ["t1-worker"]);
+  assert.equal(n.mailboxKind("t2-worker").lifetime, "persistent");
 });
 
 test("forward moves unread mail with an owner signature, once, and routes the old name to the new one", t => {

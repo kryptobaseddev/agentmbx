@@ -28,6 +28,7 @@ export function projectOf(dir) {
         return resolve(dir);
     }
 }
+/** Read a chosen identity without creating or updating its registration. */
 export function registeredIdentity(store, name) {
     return store.db.prepare("SELECT name,role,description,registered_at,registered_by FROM identities WHERE name=?").get(name) ?? null;
 }

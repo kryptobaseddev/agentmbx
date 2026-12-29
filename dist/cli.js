@@ -4,6 +4,7 @@ import { fleetRead } from "./fleet.js";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { constants as osConstants, homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData } from "./crypto.js";
@@ -56,7 +57,7 @@ import { activityKey, identityAvailability, parseActivity } from "./identity-ava
 import { fillCleoPresence } from "./cleo-presence.js";
 import { identityLeaseStatus, inspectLeaseProcess } from "./identity-leases.js";
 import { AUTO_NAME_RE, identityProjects, linkedKey, projectOf, recordSessionHint, registeredIdentity, removeStaleProjectBindings, staleProjectBindings } from "./registry.js";
-import { applyForward, applyPrune, buildForward, leadForward, migrateBasename, pruneCandidates, readBasenameMigrationPlan } from "./identity-cleanup.js";
+import { applyForward, applyPrune, applyPrunePlan, readPrunePlan, undoPrune, buildForward, leadForward, migrateBasename, pruneCandidates, readBasenameMigrationPlan } from "./identity-cleanup.js";
 import { installDesktopPlugin, kimiDesktop, kimiDesktopDir, removeDesktopPlugin, writeDesktopPlugin } from "./kimi-desktop.js";
 import { approveKimi, decidePermission, opencodePermissionPass } from "./permission.js";
 import { diagnosticSnapshot } from "./diagnostics.js";
@@ -145,6 +146,9 @@ Messages
   agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   held, idle and persistent identities with role, holder, claimable and unread; the rest is counted, --all lists it (read-only)
   agentmbx identity kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> [--json]   set what a mailbox is; only the lead of its project may (a worker cannot make itself persistent)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
+  agentmbx identity prune --plan [file] [--days 7] [--json]   preview every project, optionally save JSON to a new file
+  agentmbx identity prune --plan <file> --apply [--json]   apply reviewed decisions (keep, ephemeral or retire), skipping changed or protected names
+  agentmbx identity prune --undo <run> [--mailbox <name>] [--json]   restore one name or the run and its still-unread mail
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
   agentmbx identity migrate-basename --project <dir> [--apply] [--json]   preview legacy unread copies; --apply requires this session's current project-lead write lease
@@ -733,19 +737,67 @@ async function run(argv) {
                 console.log(`+ ${result.hidden} more${result.hidden_with_unread ? `, ${result.hidden_with_unread} with unread mail` : ""} (--all shows them)`);
             return;
         }
-        if (pos[0] === "prune" && pos.length === 1) {
-            // T209: retire mailboxes older versions generated that nobody holds, with no recent traffic. T495: unread mail goes to the
-            // mailbox's own project mailbox when it has one, so it no longer keeps a dead mailbox alive.
+        if (pos[0] === "prune") {
+            const file = pos[1], undo = str("undo"), mailbox = str("mailbox");
+            if (pos.length > (o.plan ? 2 : 1) || (mailbox !== undefined && undo === undefined)
+                || (undo !== undefined && (o.apply || o.plan || o.days !== undefined || o["dry-run"]))
+                || (o.apply && (o["dry-run"] || (o.plan && (!file || o.days !== undefined)))) || o.force)
+                die("identity prune [--days 7] [--plan [file]] | --plan <file> --apply | --undo <run> [--mailbox <name>]");
             const days = Number(str("days") ?? 7);
             if (!Number.isFinite(days) || days < 1)
                 die("--days must be at least 1");
-            const node = new MbxNode();
-            try {
-                const { retire, kept } = pruneCandidates(node, { days });
-                const applied = o.apply ? applyPrune(node, retire, "agentmbx identity prune") : undefined;
+            if (o.plan && !o.apply) {
+                const plan = readPrunePlan(defaultHome(), days);
+                const json = JSON.stringify(plan, null, 2);
+                if (file)
+                    writeFileSync(file, json + "\n", { flag: "wx", mode: 0o600 });
                 if (o.json)
-                    return console.log(JSON.stringify({ applied: !!o.apply, ...(applied ? { forwarded: applied.forwarded } : {}), retire, kept: kept.filter(k => AUTO_NAME_RE.test(k.name)) }, null, 2));
-                console.log(`${o.apply ? "Retired" : "Would retire"} ${retire.length} generated mailbox(es) on ${node.host}${o.apply ? "" : " (dry run: add --apply)"}:`);
+                    return console.log(json);
+                console.log(`Mailbox plan on ${plan.host} (dry run)${file ? ` saved to ${file}` : ""}`);
+                const counts = { keep: 0, ephemeral: 0, retire: 0, move: 0, stay: 0 };
+                for (const group of plan.projects) {
+                    console.log(`${group.label}${group.key && group.key !== group.label ? ` (${group.key})` : ""}`);
+                    for (const r of group.rows) {
+                        console.log(`  ${r.decision}\t${r.name}\t${r.unread} unread\t${r.reason}\tlast activity ${r.last_activity ?? "never"}`);
+                        counts[r.decision]++;
+                        if (r.decision === "retire") {
+                            counts.move += r.would_move;
+                            counts.stay += r.unread - r.would_move;
+                        }
+                    }
+                }
+                console.log(`${counts.keep} keep, ${counts.ephemeral} ephemeral, ${counts.retire} retire. For retiring names, ${counts.move} unread would move and ${counts.stay} would stay.`);
+                return;
+            }
+            const edited = file ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+            const node = o.apply || undo !== undefined ? new MbxNode() : undefined;
+            try {
+                if (node && undo !== undefined) {
+                    const r = undoPrune(node, undo, mailbox);
+                    if (o.json)
+                        return console.log(JSON.stringify(r, null, 2));
+                    console.log(`Restored ${r.restored.length} mailbox(es) from ${r.run}, returned ${r.returned} unread message(s).`);
+                    for (const name of r.skipped)
+                        console.log(`Skipped ${name}, changed since prune.`);
+                    for (const m of r.left)
+                        console.log(`Left ${m.id} for ${m.name} at the project mailbox (${m.reason}).`);
+                    return;
+                }
+                if (node && o.plan) {
+                    const r = applyPrunePlan(node, edited);
+                    if (o.json)
+                        return console.log(JSON.stringify(r, null, 2));
+                    console.log(`Run ${r.run} retired ${r.retired}, made ${r.ephemeral} ephemeral and forwarded ${r.forwarded} message(s).`);
+                    for (const s of r.skipped)
+                        console.log(`Skipped ${s.name} — ${s.reason}`);
+                    return;
+                }
+                const home = defaultHome();
+                const { retire, kept } = pruneCandidates(node ?? home, { days });
+                const run = randomUUID(), applied = node ? applyPrune(node, retire, "agentmbx identity prune", run) : undefined;
+                if (o.json)
+                    return console.log(JSON.stringify({ applied: !!applied, ...(applied ? { run, forwarded: applied.forwarded } : {}), retire, kept: kept.filter(k => AUTO_NAME_RE.test(k.name)) }, null, 2));
+                console.log(`${applied ? "Retired" : "Would retire"} ${retire.length} generated mailbox(es)${node ? ` on ${node.host} (run ${run})` : " (dry run: add --apply)"}:`);
                 for (const r of retire)
                     console.log(`  ${r.name}\t${r.messages} message(s)\tlast ${r.last_activity ?? "never"}${r.forward ? `\t${o.apply ? "forwarded" : "would forward"} ${r.forward.unread} unread to the project mailbox ${r.forward.label}` : ""}`);
                 const held = kept.filter(k => AUTO_NAME_RE.test(k.name));
@@ -757,7 +809,7 @@ async function run(argv) {
                 console.log("Messages are never deleted; claiming a retired name brings it back.");
             }
             finally {
-                node.close();
+                node?.close();
             }
             return;
         }
@@ -869,7 +921,7 @@ async function run(argv) {
         }
         if ((pos[0] === "export" || pos[0] === "import") && pos.length === 2)
             return identityBackup(pos[0], pos[1], !!o.force);
-        die("identity list [--project <dir>] [--all] | kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> | prune [--days 7] [--apply] | bindings [--apply] | forward <from> <to> | migrate-basename --project <dir> [--apply] [--json] | export <file> | import <file> | claim [name] --cli <provider> --session <id> | release --cli <provider> --session <id> | takeover <name> --force --cli <provider> --session <id> | result <request-id>");
+        die("identity list [--project <dir>] [--all] | kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> | prune [--days 7] [--plan [file]] [--apply] | prune --undo <run> [--mailbox <name>] | bindings [--apply] | forward <from> <to> | migrate-basename --project <dir> [--apply] [--json] | export <file> | import <file> | claim [name] --cli <provider> --session <id> | release --cli <provider> --session <id> | takeover <name> --force --cli <provider> --session <id> | result <request-id>");
     }
     if (cmd === "statusline") {
         // T369: `statusline suggest` — a dry-run placement proposal (JSON + human text) for the MBX
@@ -2864,7 +2916,7 @@ async function hook(node, event, cli) {
         const parent = node.store.db.prepare("SELECT pid,pid_start FROM sessions WHERE cli=? AND pid=? AND session_id NOT GLOB 'mcp-*'").get(cli, process.ppid);
         if (parent?.pid)
             takeResumeEntry(node.store, cli, parent.pid, parent.pid_start, sid);
-        emit(cli, "SessionStart", "[mbx] Mailbox context could not be restored. Call mbx_whoami, then mbx_catchup.");
+        emit(cli, "SessionStart", "[mbx] This conversation is a fork. Call mbx_whoami. If it shows agent: null, claim only the mailbox name you were given with mbx_identity, and only if it is free. Then call mbx_catchup.");
         return;
     }
     // Inspect provider capabilities and processes before the lease transaction. No directory-based session discovery.
