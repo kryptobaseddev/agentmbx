@@ -3455,6 +3455,14 @@
     "wake-project-mail.test.ts"
    ]
   },
+  "module:src/pane-title.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1154: the daemon uses paneTitlePass to show the bound mailbox and unread count in Orca, preserving titles set by the owner and clearing its own on release.",
+   "tests": [
+    "pane-title.test.ts"
+   ]
+  },
   "module:src/peer-directory.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
