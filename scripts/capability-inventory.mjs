@@ -9,12 +9,15 @@
 //   node scripts/capability-inventory.mjs --summary   bounded JSON counts and links to the full report
 //   node scripts/capability-inventory.mjs --check   exit 1 if a surface has no verdict or a verdict names no surface
 import { readFileSync, readdirSync, existsSync, realpathSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = f => readFileSync(join(root, f), "utf8");
-const srcFiles = readdirSync(join(root, "src")).filter(f => f.endsWith(".ts")).sort();
+const src = join(root, "src");
+const srcFiles = readdirSync(src, { recursive: true, withFileTypes: true })
+  .filter(f => f.isFile() && f.name.endsWith(".ts"))
+  .map(f => relative(src, join(f.parentPath, f.name)).split(sep).join("/")).sort();
 const testFiles = readdirSync(join(root, "test")).filter(f => f.endsWith(".test.ts")).sort();
 const uniq = a => [...new Set(a)];
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -96,7 +99,7 @@ export function surfaces({ discoverTests = true } = {}) {
   // Index candidate imports once, including URLs used by child processes. Only reviewed links feed reports.
   const imports = new Map();
   // shortcut: literal paths only, extend when tests add new child-process import forms.
-  const modulePath = /\b(?:from\s+|import\s*(?:\(\s*)?|require\(\s*|pathToFileURL\((?:resolve|join)\((?:\w+,\s*)?|JSON\.stringify\(new URL\()["'](?:\.\.?\/)?(src\/[\w.-]+)\.(?:ts|js)["']/g;
+  const modulePath = /\b(?:from\s+|import\s*(?:\(\s*)?|require\(\s*|pathToFileURL\((?:resolve|join)\((?:\w+,\s*)?|JSON\.stringify\(new URL\()["'](?:\.\.?\/)?(src\/[\w./-]+)\.(?:ts|js)["']/g;
   for (const [i, text] of testText.entries()) {
     for (const [, base] of text.matchAll(modulePath)) {
       if (!imports.has(base)) imports.set(base, new Set());

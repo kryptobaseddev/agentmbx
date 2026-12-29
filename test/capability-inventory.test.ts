@@ -93,6 +93,7 @@ test("T877: the mailbox query classification table is not evidence of module imp
     assert.ok(links.get("daemon-job:surfaceStrandedToLead@60s")?.includes("lead-escalation.test.ts"));
     assert.ok(links.get("module:src/project-ledger.ts")?.includes(file));
     assert.ok(links.get("module:src/project-mailbox.ts")?.includes(file));
+    assert.ok(links.get("module:src/harness/registry.ts")?.includes("harness-registry.test.ts"));
   }
   assert.ok(candidates.find(r => r.id === "module:src/core.ts")?.tests.includes("inbox-backlog.test.ts"));
   assert.ok(candidates.find(r => r.id === "module:src/persona-gc.ts")?.tests.includes("project-inbox.test.ts"));
@@ -134,7 +135,7 @@ test("T916: summary counts agree with the full report and keep the evidence reac
 
 test("T1032: exact inventory lookup preserves the entire row and refuses partial or missing IDs", () => {
   const full = run(script, "--json");
-  for (const id of ["daemon-rpc:identity.release", "cli:identity claim", "module:src/mcp.ts"]) {
+  for (const id of ["daemon-rpc:identity.release", "cli:identity claim", "module:src/mcp.ts", "module:src/harness/registry.ts"]) {
     const result = spawnSync(process.execPath, [script, "--surface", id], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     const one = JSON.parse(result.stdout);
@@ -179,6 +180,12 @@ test("T916: missing verdicts fail summary without reading test bodies or promoti
   const checked = spawnSync(process.execPath, [alias, "--check"], { encoding: "utf8" });
   assert.equal(checked.status, 0, checked.stderr);
   assert.match(checked.stdout, /^ok: 6 surfaces, all with verdicts/);
+  mkdirSync(join(root, "src/nested"));
+  writeFileSync(join(root, "src/nested/cli.ts"), "");
+  const nested = spawnSync(process.execPath, [alias, "--check"], { encoding: "utf8" });
+  assert.equal(nested.status, 1);
+  assert.match(nested.stderr, /no verdict: module:src\/nested\/cli\.ts/);
+  rmSync(join(root, "src/nested/cli.ts"));
   writeFileSync(rpc, 'export const RPC_VERBS = ["example.write"] as const;');
   const drift = spawnSync(process.execPath, [alias, "--check"], { encoding: "utf8" });
   assert.equal(drift.status, 1);

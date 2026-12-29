@@ -2469,6 +2469,14 @@
     "tool-shape.test.ts"
    ]
   },
+  "module:src/harness/registry.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "One registry supplies provider detection, session binding, wake and hook capabilities. Keeping those lists together lets setup, MCP and the status line agree on each harness.",
+   "tests": [
+    "harness-registry.test.ts"
+   ]
+  },
   "module:src/hermes-hook.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
