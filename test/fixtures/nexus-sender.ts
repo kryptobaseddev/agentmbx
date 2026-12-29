@@ -25,7 +25,7 @@ export function setup(t: After, api = API, site = SITE) {
   const cloud = generateKeyPair(), p = phone(), uploads: Upload[] = [], calls: string[] = [], unsigned: string[] = [];
   const named = (key = cloud.publicKey, org = "acme") => ({ organizationSlug: org, senderHost: `nexus-${org}`, publicKey: key, fingerprint: fingerprint(key) });
   const yes = (u: Upload) => ({ status: "approved", proof: p.answer({ id: u.request.id, hash: requestHash(u.request) }, { client: { origin: site.origin }, rpId: site.rpId }) as unknown });
-  const n = { sender: named() as unknown | number, post: 201, respond: yes as (u: Upload) => { status: string; proof: unknown } };
+  const n = { sender: named() as unknown | number, post: 201, missing: 404, respond: yes as (u: Upload) => { status: string; proof: unknown } };
   const fake = (async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url).slice(api.length), method = init?.method ?? "GET", h = init?.headers as Record<string, string>;
     const send = (status: number, data?: unknown) => new Response(JSON.stringify({ success: status < 300, data }), { status });
@@ -41,7 +41,8 @@ export function setup(t: After, api = API, site = SITE) {
       uploads.push(JSON.parse(String(init?.body)) as Upload);
       return send(n.post, {});
     }
-    const u = uploads.at(-1)!;
+    const u = uploads.find(u => target === "/v1/host/owner-approvals/" + u.request.id);
+    if (!u) return send(n.missing);
     return send(200, { account_id: "acct-1", id: u.request.id, request_hash: requestHash(u.request), ...n.respond(u) });
   }) as typeof fetch;
   let clock = Date.now();

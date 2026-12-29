@@ -124,6 +124,10 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   if (nexusSenderAdmitted(node, s.host, s.pubkey)) return { ok: true, sender: s, already: true };
   const params = { device: node.host, sender_host: s.host, sender_key: toB64u(s.pubkey) }, named = [params.device, params.sender_host, params.sender_key];
   const binding = (id: string) => `${id}:${context}`;
+  const markUnsent = (id: string) => node.store.db.prepare(`UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=? AND ${DEVICE_CONNECT}`).run(id, node.host);
+  // A new login invalidates the old link's pending request. A recorded denial still counts.
+  const pendingId = pending?.split(":", 1)[0];
+  if (pendingId && pending !== binding(pendingId)) markUnsent(pendingId);
   const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.exp') AS exp FROM owner_approvals
     WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named) as { id: string; hash: string; status: string; exp: string } | undefined;
   const resume = !o.again && last?.status === "pending" && Date.parse(last.exp) > (deps.now ?? Date.now)() && pending === binding(last.id) ? last : undefined;
@@ -134,6 +138,8 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   const r = await approveOnPhone(node, {
     action: { name: "mail.connect", params }, agent: o.agent ?? "agentmbx-cli", ttlMs: o.ttlMs ?? PHONE_TTL_MS,
     resume, cancelled, onCreated: requestId => { id = requestId; node.store.set(PENDING, binding(id)); },
+    // Recheck just before spending a yes, in case the link changed during the poll or approver lookup.
+    state: () => { if (id && changed()) throw new Error(stale.reason); return null; },
   }, (a) => {
     if (a.name !== "mail.connect" || a.params.device !== node.host || a.params.sender_host !== s.host || a.params.sender_key !== params.sender_key)
       throw new Error("the approval is for another computer or sender");
@@ -151,11 +157,11 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   if (nexusSenderAdmitted(node, s.host, s.pubkey)) return { ok: true, sender: s, already: true };
   // Another poller may have spent the answer and still be admitting the sender.
   if (id && node.store.db.prepare("SELECT 1 FROM owner_approvals WHERE id=? AND status='used'").get(id)) return r;
+  // A 404 on restart means the original upload never reached Nexus. A 400 only counts on the initial request.
+  const invalidated = changed(), updating = !resume && /^Nexus answered HTTP (400|404)$/.test(r.reason);
+  if (id && (updating || r.reason === "Nexus answered HTTP 404" || invalidated)) markUnsent(id);
   if (id) node.store.db.prepare("DELETE FROM kv WHERE k=? AND v=?").run(PENDING, binding(id));
-  // An older Nexus refuses the kind before anyone is asked: that request does not count as asking the owner.
-  const updating = !resume && /^Nexus answered HTTP (400|404)$/.test(r.reason);
-  if (updating && id) node.store.db.prepare("UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=?").run(id);
-  const reason = updating ? NEXUS_UPDATING : r.reason;
+  const reason = invalidated ? stale.reason : updating ? NEXUS_UPDATING : r.reason;
   node.store.audit("nexus.sender.not_admitted", { host: s.host, key: fingerprint(s.pubkey), reason });
   return { ok: false, reason };
 }

@@ -108,8 +108,9 @@ test("T1161: a running daemon asks once after link, remembers a refusal and asks
   assert.equal(requester.agent, "agentmbx-daemon");
   assert.equal(Date.parse(exp) - Date.parse(iat), APPROVAL_MAX_TTL_MS);
   f.n.respond = f.yes;
+  writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
   await tick(HEARTBEAT_MS);
-  assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [1, null]);
+  assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [1, null], "another login does not undo a denial");
   const key = generateKeyPair().publicKey;
   f.n.sender = f.named(key);
   await tick(HEARTBEAT_MS);
@@ -117,21 +118,55 @@ test("T1161: a running daemon asks once after link, remembers a refusal and asks
   assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [2, { host, pubkey: key }]);
 });
 
+async function stopWhileWaiting(f: ReturnType<typeof setup>) {
+  await assert.rejects(connectNexusSender(f.node, { agent: "agentmbx-daemon", ttlMs: APPROVAL_MAX_TTL_MS },
+    { ...f.deps, sleep: async () => { throw new Error("daemon stopped"); } }), /daemon stopped/);
+}
+
 async function approvedWhileStopped(t: TestContext) {
   const f = setup(t);
   f.n.respond = () => ({ status: "pending", proof: null });
-  await assert.rejects(connectNexusSender(f.node, { agent: "agentmbx-daemon", ttlMs: APPROVAL_MAX_TTL_MS },
-    { ...f.deps, sleep: async () => { throw new Error("daemon stopped"); } }), /daemon stopped/);
+  await stopWhileWaiting(f);
   const answer = f.yes(f.uploads[0]!);
   f.n.respond = () => answer;
   return f;
+}
+
+for (const status of [404, 400]) {
+  test(`T1161: restart after a failed upload retries only a missing request (HTTP ${status})`, async t => {
+    const f = setup(t);
+    f.n.post = 503;
+    await stopWhileWaiting(f);
+    assert.equal(f.uploads.length, 0);
+    f.n.post = 201;
+    f.n.missing = status;
+    const restarted = new MbxNode(f.node.home);
+    try {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+      armNexusPresence(restarted, f.deps);
+      const tick = async (ms: number) => { t.mock.timers.tick(ms); await setImmediate(); };
+      await tick(3000);
+      assert.equal(f.uploads.length, 0, "the restart only polls");
+      assert.equal(restarted.store.db.prepare("SELECT status FROM owner_approvals").get()?.status, status === 404 ? "unsent" : "pending");
+      await tick(HEARTBEAT_MS);
+      await tick(HEARTBEAT_MS);
+      assert.equal(f.uploads.length, status === 404 ? 1 : 0);
+      assert.deepEqual(admittedNexusSender(restarted), status === 404 ? { host, pubkey: f.cloud.publicKey } : null);
+    } finally { restarted.close(); }
+  });
 }
 
 for (const change of ["none", "relinked", "off", "expired"]) {
   test(`T1161: restart polls the original phone request once if still valid (change: ${change})`, async t => {
     const f = await approvedWhileStopped(t), upload = f.uploads[0]!;
     assert.match(explainWake(f.node, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
-    if (change === "relinked") writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+    const relinked = change === "relinked";
+    if (relinked) {
+      writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+      const oldAnswer = f.n.respond;
+      f.n.respond = u => u.request.id === upload.request.id ? oldAnswer(u) : { status: "pending", proof: null };
+      f.deps.sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    }
     if (change === "off") removeNexusSender(f.node);
     if (change === "expired") f.deps.now = () => Date.parse(upload.request.exp);
     const restarted = new MbxNode(f.node.home);
@@ -141,10 +176,19 @@ for (const change of ["none", "relinked", "off", "expired"]) {
       t.mock.timers.tick(3000);
       await setImmediate();
       const valid = change === "none";
-      assert.equal(f.uploads.length, 1);
+      assert.equal(f.uploads.length, relinked ? 2 : 1);
       assert.equal(f.calls.filter(c => c === "GET /v1/host/owner-approvals/" + upload.request.id).length, valid ? 2 : 1);
       assert.deepEqual(admittedNexusSender(restarted), valid ? { host, pubkey: f.cloud.publicKey } : null);
-      if (change === "off" || change === "relinked") assert.doesNotMatch(explainWake(restarted, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
+      if (change === "off") assert.doesNotMatch(explainWake(restarted, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
+      if (relinked) {
+        assert.equal(restarted.store.db.prepare("SELECT status FROM owner_approvals WHERE id=?").get(upload.request.id)?.status, "unsent");
+        assert.notEqual(f.uploads[1]!.request.id, upload.request.id);
+        f.n.respond = f.yes;
+        t.mock.timers.tick(HEARTBEAT_MS);
+        await setImmediate();
+        assert.deepEqual(admittedNexusSender(restarted), { host, pubkey: f.cloud.publicKey });
+        assert.equal(f.uploads.length, 2);
+      }
     } finally { restarted.close(); }
   });
 }
@@ -157,6 +201,19 @@ test("T1161: two pollers can spend the same phone answer only once", async t => 
     assert.deepEqual(admittedNexusSender(other), { host, pubkey: f.cloud.publicKey });
     assert.equal(other.store.db.prepare("SELECT 1 FROM audit WHERE event='nexus.sender.admitted'").all().length, 1);
   } finally { other.close(); }
+});
+
+test("T1161: a second login during a yes leaves the new link free to ask once", async t => {
+  const f = setup(t);
+  f.n.respond = u => {
+    writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+    return f.yes(u);
+  };
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(admittedNexusSender(f.node), null);
+  f.n.respond = f.yes;
+  assert.equal((await f.connect()).ok, true);
+  assert.equal(f.uploads.length, 2);
 });
 
 test("T1161: off wins even while a valid phone answer is on its way", async t => {
