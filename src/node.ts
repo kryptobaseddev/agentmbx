@@ -1737,7 +1737,7 @@ export class MbxNode {
       if (did) {
         const action = did.slice(0, DID_MAX), did_hash = sha256(did);
         // A full read may have auto-acked this copy. Keep a later action, but never audit the same retry twice.
-        if (!advanced && this.store.db.prepare(`SELECT 1 FROM audit WHERE event='peer_action' AND json_valid(detail)
+        if (!advanced && this.store.db.prepare(`SELECT 1 FROM audit INDEXED BY audit_peer_message WHERE event='peer_action' AND json_valid(detail)
           AND json_extract(detail,'$.msg')=? AND json_extract(detail,'$.recipient')=? AND json_extract(detail,'$.agent')=?
           AND json_extract(detail,'$.did_hash')=?`)
           .get(m.id, recipient, agent, did_hash)) return m.id;

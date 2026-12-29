@@ -127,6 +127,7 @@ export function ledgerPage(node: MbxNode, caller: string, project: string, o: { 
   const callerIsLead = !!lead && lead.agent === caller && lead.host === node.host;
   const ids = ledgerIds(node, project, frame.position, frame.end, limit + 1, caller);
   const page = ids.slice(0, limit);
+  const now = Date.now(), live = new Map();
   const messages = page.map((id): LedgerItem => {
     const m = node.message(id) as MessageRow;
     const e = JSON.parse(m.envelope) as Envelope;
@@ -137,7 +138,7 @@ export function ledgerPage(node: MbxNode, caller: string, project: string, o: { 
       project_key: typeof e.meta.project_key === "string" ? e.meta.project_key : null,
       body: own || callerIsLead ? m.body : null,
       ...(own || callerIsLead ? {} : { body_withheld: "not your mail; the project lead can read it" }),
-      recipients: deliveryReceipts(node, m).map((r) => ({ ...r, role: roleOf(node, r.address) })),
+      recipients: deliveryReceipts(node, m, now, live).map((r) => ({ ...r, role: roleOf(node, r.address) })),
       ...(forwarded.length ? { forwarded_by: forwarded } : {}),
     };
   });

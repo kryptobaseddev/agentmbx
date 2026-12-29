@@ -1742,9 +1742,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
         // Wrapping it again would inspect a fresh lease instance inside an open transaction.
         // Catch-up pages through replay and takes its own held lease per path (read for fetch,
         // write for commit), so it runs unwrapped exactly like replay.
-        // T1156: so do mbx_project and mbx_handoff: their queries can read the whole store (seconds on a large one), so they run
+        // T1156: so do mbx_project, mbx_handoff and mbx_thread: their queries can read the whole store (seconds on a large one), so they run
         // under a held read, and only the read marks or the note take the write lock, where the lease is checked again.
-        const ownLease = ["mbx_replay", "mbx_catchup", "mbx_project", "mbx_handoff"].includes(name);
+        const ownLease = ["mbx_replay", "mbx_catchup", "mbx_project", "mbx_handoff", "mbx_thread"].includes(name);
         const invoke = () => requests.run(state, () => ownLease ? cb(...a) : readOnly
           ? leases.withHeldRead(state.agent, state.leaseToken!, () => cb(...a))
           : leases.withHeld(state.agent, state.leaseToken!, () => cb(...a)));
@@ -2417,17 +2417,23 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     inputSchema: { id: z.string().min(6), mode: z.enum(["full", "metadata", "quarantine"]).default("full") },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }, ({ id, mode }) => {
-    const { agent } = current();
-    const m = node.message(id, agent);
-    const rows = node.thread(m && node.canSee(m, agent) ? m.thread : id, agent);
-    noteRead(rows, { mode });
-    markRead(rows, agent, mode);
-    if (mode !== "full") {
-      const messages = rows.map(m => messageReadView(node, m, agent, mode, Date.now(), sendScope()));
-      return text(JSON.stringify({ messages }), { messages });
-    }
-    // T207: under each message, who has it and how far they got
-    return text(rows.length ? rows.map((r) => `${formatFor(node, r, agent, sendScope())}\n${deliveryReceipts(node, r).map(receiptLine).join("\n")}`).join("\n\n") : `No thread ${id}.`);
+    const state = current(), { agent } = state;
+    const heldRead = <T>(read: () => T): T => leases.withHeldRead(agent, state.leaseToken!, read);
+    const rows = heldRead(() => {
+      const m = node.message(id, agent);
+      return node.thread(m && node.canSee(m, agent) ? m.thread : id, agent);
+    });
+    // Recorded before anything is shown, and the only part under the write lock (T1156).
+    if (rows.length) leases.withHeld(agent, state.leaseToken!, () => { noteRead(rows, { mode }); markRead(rows, agent, mode); });
+    return heldRead(() => {
+      if (mode !== "full") {
+        const messages = rows.map(m => messageReadView(node, m, agent, mode, Date.now(), sendScope()));
+        return text(JSON.stringify({ messages }), { messages });
+      }
+      // T207: under each message, who has it and how far they got
+      const now = Date.now(), live = new Map();
+      return text(rows.length ? rows.map((r) => `${formatFor(node, r, agent, sendScope())}\n${deliveryReceipts(node, r, now, live).map(receiptLine).join("\n")}`).join("\n\n") : `No thread ${id}.`);
+    });
   });
 
   server.registerTool("mbx_search", {

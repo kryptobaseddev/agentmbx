@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MbxNode } from "../src/node.ts";
 import { deliveryReceipts, recipientReceipts } from "../src/receipts.ts";
+import { HOT_INDEXES } from "../src/housekeeping.ts";
 import { signReceipt } from "../src/remote-receipts.ts";
 import { canonical, signData } from "../src/crypto.ts";
 import { IdentityLeases } from "../src/identity-leases.ts";
@@ -118,4 +119,19 @@ test("local and signed receipts seek by message after reopening an existing stor
   assert.equal(signed.rec.did, "latest");
   assert.equal(plans.length, 2);
   for (const plan of plans) assert.match(plan, /SEARCH audit USING INDEX audit_peer_message/);
+});
+
+test("T1156: what a recipient did is looked up by message, also once housekeeping has added its audit index", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-did-index-")), n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
+  for (const name of ["sender", "reader"]) n.registerAgent(name);
+  for (const ix of HOT_INDEXES) n.store.db.exec(ix.sql);
+  const id = n.send({ from: "sender", to: ["reader"], subject: "s", body: "b" }).envelope.id, asked: string[] = [];
+  const prepare = n.store.db.prepare.bind(n.store.db);
+  n.store.db.prepare = ((sql: string) => { if (/event='peer_action'/.test(sql)) asked.push(sql); return prepare(sql); }) as typeof n.store.db.prepare;
+  n.ack(id, "reader", null, "done");
+  n.ack(id, "reader", null, "done"); // the repeat looks for the same action first
+  assert.equal(deliveryReceipts(n, n.message(id)!)[0]!.did, "done");
+  assert.equal(asked.length, 2);
+  for (const sql of asked) assert.match(JSON.stringify(prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(sql.split("?").length - 1).fill("x"))), /audit_peer_message/);
 });

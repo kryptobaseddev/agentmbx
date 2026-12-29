@@ -203,7 +203,8 @@ CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, sub TEXT NOT NULL, grant
 CREATE TABLE IF NOT EXISTS wakes (agent TEXT NOT NULL, thread TEXT, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (at TEXT NOT NULL, event TEXT NOT NULL, detail TEXT);
 -- T980: local and remote receipts look up actions for one message. Only index usable actions,
--- so an unrelated malformed historical detail cannot prevent opening the store.
+-- so an unrelated malformed historical detail cannot prevent opening the store. Those lookups name this index (INDEXED BY):
+-- without statistics SQLite prefers audit_event_at and reads every peer_action row for each message (T1156).
 CREATE INDEX IF NOT EXISTS audit_peer_message ON audit(json_extract(detail,'$.msg'))
   WHERE event='peer_action' AND json_valid(detail);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);

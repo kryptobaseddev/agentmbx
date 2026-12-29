@@ -65,7 +65,8 @@ export type ReceiptTruth = (typeof TRUTH_ORDER)[number];
 export declare const receiptRank: (s: ReceiptTruth) => number;
 /** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
 export declare function receiptTruth(r: Pick<DeliveryReceipt, "state" | "note">): ReceiptTruth;
-export declare function deliveryReceipts(node: MbxNode, m: MessageRow, now?: number): DeliveryReceipt[];
+/** `live` shares each mailbox's liveness between the messages of one answer: working it out can read processes and files. */
+export declare function deliveryReceipts(node: MbxNode, m: MessageRow, now?: number, live?: Map<string, Pick<MailboxLiveness, "detail" | "state">>): DeliveryReceipt[];
 /** One line per recipient, for thread views. */
 export declare const receiptLine: (r: DeliveryReceipt) => string;
 export declare const OWN_DELIVERY_LIMIT = 100;
