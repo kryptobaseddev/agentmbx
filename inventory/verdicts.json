@@ -2825,6 +2825,7 @@
    "reason": "Kimi desktop daimon discovery, JSON-RPC control and plugin install/read/remove; imported by wake.ts, doctor.ts, cli.ts and kimi-web.ts.",
    "tests": [
     "doctor-kimi-desktop.test.ts",
+    "kimi-desktop-plugin.test.ts",
     "kimi-hosted-bind.test.ts"
    ]
   },
@@ -4760,10 +4761,6 @@
   {
    "id": "daemon-loop-untested",
    "detail": "T870. pair-cli.test.ts (T850) and cross-device-wake.test.ts (T866) exercise live daemon delivery. They do not pin the full tick order, the address-change beacon, the minute pass or the reminder and update wrappers in src/cli.ts:1408–1492."
-  },
-  {
-   "id": "kimi-desktop-plugin-install",
-   "detail": "No test calls writeDesktopPlugin, installDesktopPlugin or removeDesktopPlugin (src/kimi-desktop.ts): no test proves the generated kimi.plugin.json/bin wrapper, the hasErrors refusal, or the tolerated reloadActiveSessions failure."
   },
   {
    "id": "action-context-unreachable",
