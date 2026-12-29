@@ -2,6 +2,7 @@
 
 ## 0.5.131
 
+- **Kimi shows its mailbox again (T1174).** Kimi 2.11 names the session `sessionId` in what it gives the status line. The bundled script read only `session_id` and printed `mbx unknown` for a session that had a mailbox. It now reads both.
 - **The mailbox list says how many names are retired (T1172).** `agentmbx identity list` counted names that `identity prune` had just retired like any other unused name. It now ends with, for example, `+ 398 more, 255 with unread mail, 111 retired (--all shows them)`; `--json` carries `hidden_retired`.
 
 ## 0.5.130
