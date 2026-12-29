@@ -52,3 +52,25 @@ The council plan's working name for the mailbox id is `@project:<key>`; the exac
 - **Order.** T491 (shipped) → T492 (names) → T493 (the mailbox) → T494, T495 (migration and draining). Until T493 ships, mail to a bare project name is an ordinary mailbox send; `docs/IDENTITY.md` §3.1 marks which selectors are built and which are planned.
 - **Implementation note (T495).** The lead's no-Touch-ID forward is gated on the single lead lookup (owner-signed, unrevoked, unexpired, designated on this host), on the lease of the calling session, and on both mailboxes belonging to that project's key alone; it is an explicit lead action, never automatic, and a failed check falls through to the owner's signature with an audited reason. Prune forwards only a dead generated mailbox's unread mail, only into its own project's mailbox, and only mail the lead could already read through the project ledger. Every move audits who allowed it.
 - **Known gap.** Today the lead record, `identity_projects` and the cross-host match key (`projectKey`, `src/registry.ts:59`, a normalised git origin) are all keyed by folder path or git origin. No code reads `.cleo/project-id` yet. T493 owns the project mailbox's key; re-keying the lead record, `identity_projects` and the cross-host match key is not assigned to a task yet.
+
+## Amendment 2026-12-29: hierarchy, and persistent or ephemeral agents
+
+The owner asked for this on 2026-12-29: agents of any project connected to Cleo Nexus talk with agents of any other project, with a clear split between persistent and ephemeral agents, set by the orchestrator or the lead. AgentMBX, CLEO and Cleo Nexus use the same words and rules.
+
+| Level | Lives | Named by | Address |
+|---|---|---|---|
+| Owner's orchestrator, one per owner (T809) | persistent | the owner | `<name>@<device>` |
+| Project lead, one live per project | persistent | the project | `<project>@<device>` reaches whoever leads now |
+| Named role | persistent | the lead or the owner | `<project>-<role>@<device>` |
+| Task worker | ephemeral | the lead that starts it | `<project>-<task>@<device>`, lowercase, `-2` for a second one |
+
+1. **Talking is open.** Every agent may write to and be answered by every other agent of the owner's connected projects. The levels say who plans and who reports to whom. They never limit who may write to whom.
+2. **The level grants nothing.** Neither level nor lifetime changes an authority, a wake rule or a claim. Those come from the owner as before.
+3. **Who decides.** The lead or the owner sets `lifetime` (`persistent` or `ephemeral`), `role` and `task`. A worker cannot make itself persistent. A lead is persistent by default, a mailbox prepared for a started worker is ephemeral.
+4. **An ephemeral agent leaves when its work ends.** On release, or when its holder is proven dead, it leaves the roster and the presence at once. Its unread mail goes to the project lead with the original sender kept. Nothing is deleted, and it stays findable by name and task.
+5. **Lists show who matters.** Live and persistent mailboxes are listed, the rest is a count.
+6. **Project mail reaches the live lead** in the inbox, the hook count and the wake, and the sender sees who has it (T1166).
+
+On the wire the three fields are `lifetime`, `role` (at most 64 characters) and `task` (`T` and up to seven digits), all optional, so older versions keep working.
+
+Work: T1162 (the fields and the rules), T1163 (sort and retire existing mailboxes, dry run first), T1166, T1141, T1161 and T1165 (mail and wakes across Cleo Nexus); CLEO T16374; Cleo Nexus T467, T468 and T469.
