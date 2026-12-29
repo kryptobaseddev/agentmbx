@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { signData, type KeyPair } from "./crypto.ts";
 import type { MbxNode } from "./node.ts";
 import type { NexusDeps } from "./owner-approval-nexus.ts";
+import { APPROVAL_MAX_TTL_MS } from "./owner-approval.ts";
 import { notSlot } from "./project-slot.ts";
 import { privatePath } from "./private-files.ts";
 import { version } from "./version.ts";
@@ -280,11 +281,15 @@ export async function presenceTick(node: MbxNode, timer: PresenceTimer, deps: Po
 /** The daemon's presence timer (unref'd). Nothing it does can throw into the daemon or delay mail. */
 export function armNexusPresence(node: MbxNode, deps: PostDeps & NexusDeps = {}): void {
   const timer = newPresenceTimer();
+  let asking = false;
   const run = tolerateBusy("nexus presence", () => presenceTick(node, timer, deps).then(async result => {
     // Recheck the sender on heartbeats for key changes. Waiting for the phone never holds up presence or mail.
-    if (result !== "posted" && result !== "failed") return;
-    const { connectNexusSender } = await import("./nexus-sender.ts");
-    await connectNexusSender(node, { agent: "agentmbx-daemon" }, deps);
+    if (asking || (result !== "posted" && result !== "failed")) return;
+    asking = true;
+    try {
+      const { connectNexusSender } = await import("./nexus-sender.ts");
+      await connectNexusSender(node, { agent: "agentmbx-daemon", ttlMs: APPROVAL_MAX_TTL_MS }, deps);
+    } finally { asking = false; }
   }).catch((e: unknown) => {
     process.stderr.write(`[mbx] nexus presence: ${(e as Error)?.message ?? "failed"}\n`);
   }));

@@ -63,7 +63,13 @@ export async function nexusApprovers(node: MbxNode, link: NexusLink, site: Site,
   return p.approvers.map((a) => ({ id: a.id, credential_id: a.raw_id, public_key: a.public_key_spki, revoked: false }));
 }
 
-export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & { agent: string; state?: () => string | null };
+/** A caller that keeps a pending request may resume polling it without uploading it again. */
+export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & {
+  agent: string; state?: () => string | null;
+  resume?: { id: string; exp: string; hash: string };
+  onCreated?: (id: string) => void;
+  cancelled?: () => boolean;
+};
 
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
@@ -71,15 +77,23 @@ export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a
   if (!link || !site) return { ok: false, reason: "this computer is not signed in to CLEO" };
   if (!ownerKey) return { ok: false, reason: "this computer has no owner" };
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
-  const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
-  const { id, exp } = signed.request, until = Date.parse(exp), hash = requestHash(signed.request);
-  let posted = false;
+  const approval = o.resume ? { ...o.resume, signed: null } : node.store.tx(() => {
+    if (o.cancelled?.()) return null; // another process may have asked while we waited for the write lock
+    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+    const { id, exp } = signed.request;
+    o.onCreated?.(id);
+    return { id, exp, hash: requestHash(signed.request), signed };
+  });
+  if (!approval) return { ok: false, reason: "cancelled" };
+  const { id, exp, hash } = approval, until = Date.parse(exp);
+  let upload = approval.signed;
   for (; now() < until; await sleep(Math.max(0, Math.min(POLL_MS, until - now())))) {
+    if (o.cancelled?.()) return { ok: false, reason: "cancelled" };
     let s: z.infer<typeof Status>;
     try {
       // The same signed bytes each time: Nexus keeps one record and sends one push per request ID.
-      if (!posted) { await call(node, link, "POST", APPROVALS, signed, until, deps); posted = true; }
-      s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${id}`, undefined, until, deps));
+      if (upload) { await call(node, link, "POST", APPROVALS, upload, until, deps); upload = null; }
+      s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${encodeURIComponent(id)}`, undefined, until, deps));
       sameAccount(node, link, s.account_id);
       if (s.id !== id || s.request_hash !== hash) throw new Error("Nexus answered for another request");
     } catch (e) {

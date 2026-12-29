@@ -8,9 +8,10 @@ import { setImmediate } from "node:timers/promises";
 import { main } from "../src/cli.ts";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { armNexusPresence, HEARTBEAT_MS, removeNexusLink, writeNexusLink } from "../src/nexus-presence.ts";
-import { admittedNexusSender, removeNexusSender } from "../src/nexus-sender.ts";
+import { admittedNexusSender, connectNexusSender, removeNexusSender } from "../src/nexus-sender.ts";
+import { MbxNode } from "../src/node.ts";
 import { unlockOwnerKey } from "../src/owner.ts";
-import { requestHash } from "../src/owner-approval.ts";
+import { APPROVAL_MAX_TTL_MS, requestHash } from "../src/owner-approval.ts";
 import { acceptSigned, makeWakePolicy, MAX_HOP } from "../src/policy.ts";
 import { noteProject, registerIdentity } from "../src/registry.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
@@ -103,7 +104,9 @@ test("T1161: a running daemon asks once after link, remembers a refusal and asks
   assert.deepEqual(f.calls, []);
   writeNexusLink(f.node.home, ENROLMENT, API);
   await tick(5000);
-  assert.equal(f.uploads[0]?.request.requester.agent, "agentmbx-daemon");
+  const { requester, exp, iat } = f.uploads[0]!.request;
+  assert.equal(requester.agent, "agentmbx-daemon");
+  assert.equal(Date.parse(exp) - Date.parse(iat), APPROVAL_MAX_TTL_MS);
   f.n.respond = f.yes;
   await tick(HEARTBEAT_MS);
   assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [1, null]);
@@ -112,6 +115,48 @@ test("T1161: a running daemon asks once after link, remembers a refusal and asks
   await tick(HEARTBEAT_MS);
   await tick(HEARTBEAT_MS);
   assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [2, { host, pubkey: key }]);
+});
+
+async function approvedWhileStopped(t: TestContext) {
+  const f = setup(t);
+  f.n.respond = () => ({ status: "pending", proof: null });
+  await assert.rejects(connectNexusSender(f.node, { agent: "agentmbx-daemon", ttlMs: APPROVAL_MAX_TTL_MS },
+    { ...f.deps, sleep: async () => { throw new Error("daemon stopped"); } }), /daemon stopped/);
+  const answer = f.yes(f.uploads[0]!);
+  f.n.respond = () => answer;
+  return f;
+}
+
+for (const change of ["none", "relinked", "off", "expired"]) {
+  test(`T1161: restart polls the original phone request once if still valid (change: ${change})`, async t => {
+    const f = await approvedWhileStopped(t), upload = f.uploads[0]!;
+    assert.match(explainWake(f.node, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
+    if (change === "relinked") writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+    if (change === "off") removeNexusSender(f.node);
+    if (change === "expired") f.deps.now = () => Date.parse(upload.request.exp);
+    const restarted = new MbxNode(f.node.home);
+    try {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+      armNexusPresence(restarted, f.deps);
+      t.mock.timers.tick(3000);
+      await setImmediate();
+      const valid = change === "none";
+      assert.equal(f.uploads.length, 1);
+      assert.equal(f.calls.filter(c => c === "GET /v1/host/owner-approvals/" + upload.request.id).length, valid ? 2 : 1);
+      assert.deepEqual(admittedNexusSender(restarted), valid ? { host, pubkey: f.cloud.publicKey } : null);
+      if (change === "off" || change === "relinked") assert.doesNotMatch(explainWake(restarted, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
+    } finally { restarted.close(); }
+  });
+}
+
+test("T1161: two pollers can spend the same phone answer only once", async t => {
+  const f = await approvedWhileStopped(t), other = new MbxNode(f.node.home);
+  try {
+    await Promise.all([f.connect(), connectNexusSender(other, {}, f.deps)]);
+    assert.equal(f.uploads.length, 1);
+    assert.deepEqual(admittedNexusSender(other), { host, pubkey: f.cloud.publicKey });
+    assert.equal(other.store.db.prepare("SELECT 1 FROM audit WHERE event='nexus.sender.admitted'").all().length, 1);
+  } finally { other.close(); }
 });
 
 test("T1161: off wins even while a valid phone answer is on its way", async t => {
