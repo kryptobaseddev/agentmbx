@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.130
+
+- **Long threads open at once on a large store (T1156).** `mbx_thread`, `mbx_sent`, the project ledger and the daemon's receipt notices look up what each recipient did. On a store with 119,000 recorded actions every message read all of them, and the thread did so while it held the store's write lock. They now read only the message's own actions and check each mailbox's session once per answer. A thread of 156 messages went from 17.6 s to 0.3 s. `mbx_thread` holds the write lock only while it marks the mail read.
+
 ## 0.5.129
 
 - **Clean up old mailboxes in one reviewed step (T1163).** `agentmbx identity prune --plan plan.json` lists every mailbox on this computer by project, with a proposal to keep or retire it, the reason and the date it last did something itself. Received mail no longer makes a dead mailbox look alive. Edit the file, then `--plan plan.json --apply` does exactly that and skips any mailbox that changed since. Held, idle and lead mailboxes are never touched. Unread mail moves to the project mailbox, where the lead sees it. A mailbox whose unread mail has nowhere to go is kept. Nothing is deleted. `agentmbx identity prune --undo <run>` brings one name or the whole run back, and `--undo list` shows the runs.

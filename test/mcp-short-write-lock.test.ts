@@ -1,4 +1,4 @@
-// T1156: mbx_project and mbx_handoff read the store under a held read, never under the write lock, and still refuse a lost lease.
+// T1156: mbx_project, mbx_handoff and mbx_thread read the store under a held read, never under the write lock, and still refuse a lost lease.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +16,7 @@ async function world(t: TestContext) {
   t.after(async () => { await client.close(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   for (const name of ["reader", "sender"]) node.registerAgent(name);
   const armed = join(root, "armed"), outcome = join(root, "outcome"), hook = join(root, "hook.mjs");
-  // Both tools check canSee inside their read. Once armed, the first check lets another connection try to write, with no wait:
+  // These tools check canSee inside their read. Once armed, the first check lets another connection try to write, with no wait:
   // it gets the lock only when the server does not hold it. "steal" also ends the reader's lease there.
   writeFileSync(hook, `
     import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -66,19 +66,25 @@ test("T1156: another writer gets the lock while mbx_project and mbx_handoff read
   assert.equal(save.other, "wrote", "mbx_handoff checks its refs without the write lock");
   assert.notEqual(save.result.isError, true, save.text);
   assert.match(node.store.get(handoffKey("reader")) ?? "", /private note/);
-  assert.equal((node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='reader'").get(id) as { state: string }).state, "delivered", "neither marks mail read");
+  assert.equal((node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='reader'").get(id) as { state: string }).state, "delivered", "neither of these marks mail read");
+  const thread = await during("probe", "mbx_thread", { id });
+  assert.equal(thread.other, "wrote", "mbx_thread reads without the write lock");
+  assert.match(thread.text, /the body/);
+  assert.match(thread.text, /reader@alpha: acked .* auto: read/, "the read is recorded before the thread is shown");
+  assert.equal((node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='reader'").get(id) as { state: string }).state, "acked");
   const log = readFileSync(join(home, "slow-tx.log"), "utf8");
   assert.match(log, /"tool":"mbx_handoff"/);
   assert.doesNotMatch(log, /private note|the body/, "the tool's name only, never its arguments or mail");
 });
 
-for (const [name, args] of [["mbx_project", {}], ["mbx_handoff", { action: "save", note: "late note" }]] as const) test(`T1156: ${name} refuses a lease lost during its read`, async (t) => {
+for (const [name, args] of [["mbx_project", {}], ["mbx_handoff", { action: "save", note: "late note" }], ["mbx_thread", {}]] as const) test(`T1156: ${name} refuses a lease lost during its read`, async (t) => {
   const { node, id, during, contexts } = await world(t);
-  const lost = await during("steal", name, name === "mbx_handoff" ? { ...args, msg_refs: [id] } : args);
+  const lost = await during("steal", name, name === "mbx_handoff" ? { ...args, msg_refs: [id] } : name === "mbx_thread" ? { id } : args);
   assert.equal(lost.other, "wrote");
   assert.equal(lost.result.isError, true, lost.text);
   assert.match(lost.text, /lease/);
   assert.doesNotMatch(lost.text, /the body/);
   assert.equal(contexts(), 0, "nothing was recorded as read");
   assert.equal(node.store.get(handoffKey("reader")), undefined, "no note was saved");
+  assert.equal((node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='reader'").get(id) as { state: string }).state, "delivered", "nothing was marked read");
 });

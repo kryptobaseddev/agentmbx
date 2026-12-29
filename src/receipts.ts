@@ -293,15 +293,17 @@ function localDeliveryRows(node: MbxNode, id: string, summary = false) {
     { agent: string; state: string; updated_at: string; note: string | null }[];
 }
 
-export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now()): DeliveryReceipt[] {
+/** `live` shares each mailbox's liveness between the messages of one answer: working it out can read processes and files. */
+export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(), live = new Map<string, Pick<MailboxLiveness, "state" | "detail">>()): DeliveryReceipt[] {
   const dids = new Map((node.store.db.prepare(`SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d
-    FROM audit WHERE event='peer_action' AND json_valid(detail) AND json_extract(detail,'$.msg')=? ORDER BY at`)
+    FROM audit INDEXED BY audit_peer_message WHERE event='peer_action' AND json_valid(detail) AND json_extract(detail,'$.msg')=? ORDER BY at`)
     .all(m.id) as { r: string; d: string }[]).map((x) => [x.r, x.d]));
   const local = localDeliveryRows(node, m.id).map((d) => {
-    const live = d.agent === "owner" ? { live: true, state: "live" as const, detail: "the owner" } : mailboxLiveness(node, d.agent, now);
+    let seen = live.get(d.agent);
+    if (!seen) live.set(d.agent, seen = d.agent === "owner" ? { state: "live", detail: "the owner" } : mailboxLiveness(node, d.agent, now));
     const behind = d.state === "delivered" || d.state === "notified" ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
     return { address: `${d.agent}@${node.host}`, state: d.state, updated_at: d.updated_at, note: d.note, did: dids.get(d.agent) ?? null,
-      liveness: `${live.state}: ${live.detail}`,
+      liveness: `${seen.state}: ${seen.detail}`,
       ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}) };
   });
   const rows: DeliveryReceipt[] = [...local, ...remoteDeliveryReceipts(node, m)];
@@ -447,9 +449,10 @@ export function sentPage(node: MbxNode, agent: string, o: { cursor?: string; lim
     .all(sender, frame.position, frame.end, limit + 1) as unknown as MessageRow[];
   const page = rows.slice(0, limit);
   const position = page.length ? page[page.length - 1].id : frame.position;
+  const now = Date.now(), live = new Map();
   const messages = page.map((m): SentItem => {
     const e = JSON.parse(m.envelope) as Envelope;
-    return { id: m.id, ts: m.ts, kind: m.kind, subject: m.subject, thread: m.thread, to: e.to, recipients: deliveryReceipts(node, m) };
+    return { id: m.id, ts: m.ts, kind: m.kind, subject: m.subject, thread: m.thread, to: e.to, recipients: deliveryReceipts(node, m, now, live) };
   });
   const done = rows.length <= limit;
   return { messages, next_cursor: encodeFrame({ ...frame, position: done ? frame.end : position }), has_more: !done };

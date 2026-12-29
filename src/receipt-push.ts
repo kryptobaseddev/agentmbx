@@ -67,10 +67,11 @@ function sentRows(node: MbxNode, agent: string, since: string, limit: number): M
 export function pendingReceiptChanges(node: MbxNode, agent: string, sub: ReceiptSubscription): { changes: ReceiptChange[]; seen: Record<string, ReceiptTruth> } {
   const changes: ReceiptChange[] = [], seen: Record<string, ReceiptTruth> = {};
   const wanted = new Set<string>([...sub.states, "returned"]); // a return always matters to a subscriber; inspected never counts as read
+  const now = Date.now(), live = new Map();
   for (const m of sentRows(node, agent, sub.since, PUSH_SCAN)) {
     // Peer dedup: one row per recipient address; the highest truth wins when the same recipient shows up twice.
     const best = new Map<string, { r: DeliveryReceipt; t: ReceiptTruth }>();
-    for (const r of deliveryReceipts(node, m)) {
+    for (const r of deliveryReceipts(node, m, now, live)) {
       if (r.address.includes(",") || r.address.startsWith("*@")) continue; // an outbox placeholder, not one recipient
       const t = receiptTruth(r), cur = best.get(r.address);
       if (!cur || rank(t) > rank(cur.t)) best.set(r.address, { r, t });
@@ -122,9 +123,9 @@ export function runReceiptPush(node: MbxNode, now = Date.now()): string[] {
 
 /** Outstanding receipts of `agent` (not yet read or acked by an agent), newest first, bounded: for the new-lead context. */
 export function outstandingReceipts(node: MbxNode, agent: string, limit = 20): { total: number; items: ReceiptChange[]; truncated: boolean } {
-  const items: ReceiptChange[] = [];
+  const items: ReceiptChange[] = [], now = Date.now(), live = new Map();
   for (const m of sentRows(node, agent, "", PUSH_SCAN))
-    for (const r of deliveryReceipts(node, m)) {
+    for (const r of deliveryReceipts(node, m, now, live)) {
       const t = receiptTruth(r);
       if (rank(t) < rank("read") || t === "returned") items.push({ id: m.id, recipient: r.address, truth: t, at: r.updated_at, note: r.note, on_behalf_of: label(m) });
     }

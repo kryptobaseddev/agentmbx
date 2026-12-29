@@ -63,10 +63,11 @@ function sentRows(node, agent, since, limit) {
 export function pendingReceiptChanges(node, agent, sub) {
     const changes = [], seen = {};
     const wanted = new Set([...sub.states, "returned"]); // a return always matters to a subscriber; inspected never counts as read
+    const now = Date.now(), live = new Map();
     for (const m of sentRows(node, agent, sub.since, PUSH_SCAN)) {
         // Peer dedup: one row per recipient address; the highest truth wins when the same recipient shows up twice.
         const best = new Map();
-        for (const r of deliveryReceipts(node, m)) {
+        for (const r of deliveryReceipts(node, m, now, live)) {
             if (r.address.includes(",") || r.address.startsWith("*@"))
                 continue; // an outbox placeholder, not one recipient
             const t = receiptTruth(r), cur = best.get(r.address);
@@ -130,9 +131,9 @@ export function runReceiptPush(node, now = Date.now()) {
 }
 /** Outstanding receipts of `agent` (not yet read or acked by an agent), newest first, bounded: for the new-lead context. */
 export function outstandingReceipts(node, agent, limit = 20) {
-    const items = [];
+    const items = [], now = Date.now(), live = new Map();
     for (const m of sentRows(node, agent, "", PUSH_SCAN))
-        for (const r of deliveryReceipts(node, m)) {
+        for (const r of deliveryReceipts(node, m, now, live)) {
             const t = receiptTruth(r);
             if (rank(t) < rank("read") || t === "returned")
                 items.push({ id: m.id, recipient: r.address, truth: t, at: r.updated_at, note: r.note, on_behalf_of: label(m) });
