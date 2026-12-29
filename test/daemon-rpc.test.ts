@@ -761,7 +761,7 @@ async function mailFixture(t: import("node:test").TestContext) {
     client.send(++seq, verb, { as: agent, cli, session, ...args }, deadline);
     return client.answer(seq);
   };
-  return { node, rpc, release: () => leases.release(agent, lease.token) };
+  return { node, rpc, held: <T>(fn: () => T) => leases.withHeld(agent, lease.token, fn), release: () => leases.release(agent, lease.token) };
 }
 
 test("T1155: a v1 inbox client can read with current policy, restricted views never leak the row, and each call rechecks the holder", async t => {
@@ -864,7 +864,7 @@ test("T1155: a reply key binds the operation and normalized request, even when s
 });
 
 test("T1155: a lost office ack stays on that copy and distinct actions with the same preview are audited", async t => {
-  const { node, rpc } = await mailFixture(t);
+  const { node, rpc, held } = await mailFixture(t);
   const { createOwnerKey, unlockOwnerKey } = await import("../src/owner.ts");
   const { makeLead, storeLead } = await import("../src/lead-record.ts");
   const { canonical, signData } = await import("../src/crypto.ts");
@@ -875,6 +875,12 @@ test("T1155: a lost office ack stays on that copy and distinct actions with the 
   const owner = unlockOwnerKey(node.home, "test-only-passphrase");
   const lead = makeLead({ project, agent: "reader", host: node.host, ownerPub: owner.publicKey });
   storeLead(node, lead, signData(owner.privateKey, canonical(lead)));
+  // CLI, MCP and core have no personal selector. Their next ack must still prefer a newly arrived personal copy.
+  const legacy = node.send({ from: "peer", to: ["office"], subject: "legacy", body: "please check" }).envelope.id;
+  held(() => node.ack(legacy, "reader"));
+  node.store.addDelivery(legacy, "reader");
+  held(() => node.ack(legacy, "reader"));
+  assert.deepEqual(held(() => node.ackCopies(legacy, "reader")).map(c => c.state), ["acked", "acked"]);
   const { id } = node.send({ from: "peer", to: ["office"], subject: "office", body: "please check", kind: "request" }).envelope;
   const prefix = "a".repeat(200), ack = { id, did: prefix + "1" };
   const delayed = Promise.withResolvers<void>();

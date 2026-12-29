@@ -1778,7 +1778,7 @@ export class MbxNode {
             // explicitly, which is the only way to drain a project copy of a message that also reached the agent personally.
             const slots = this.readableSlots(agent);
             const copyKey = `ack-office:${agent}:${m.id}`;
-            const prior = opts.project === undefined && !opts.personal ? this.store.get(copyKey) : undefined;
+            const prior = opts.pinOffice && opts.project === undefined && !opts.personal ? this.store.get(copyKey) : undefined;
             let recipients;
             if (opts.project !== undefined) {
                 const wanted = resolveProjectMailbox(this.store, opts.project)?.slot;
@@ -1801,7 +1801,7 @@ export class MbxNode {
                 throw Object.assign(new Error(`message ${m.id} has multiple linked recipients (${recipients.join(", ")}); choose one with agentmbx ack --as <recipient> ${m.id}`), { code: "AMBIGUOUS_RECIPIENT" });
             const recipient = recipients[0];
             // A retry of an implicit office ack must never drain a personal copy delivered later.
-            if (!prior && opts.project === undefined && slots.includes(recipient))
+            if (opts.pinOffice && !prior && opts.project === undefined && slots.includes(recipient))
                 this.store.set(copyKey, recipient);
             const advanced = this.store.setDelivery(m.id, recipient, "acked", note);
             if (did) {

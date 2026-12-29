@@ -539,6 +539,7 @@ export declare class MbxNode {
     ack(id: string, agent: string, note?: string | null, did?: string, opts?: {
         project?: string;
         personal?: boolean;
+        pinOffice?: boolean;
     }): string;
     /** T897: each copy of a message this agent can acknowledge (its own, linked names, project offices it reads), with its state and the
      *  office's project label, so an ack can say which mailbox it drained and which copy is still unacked. Never acks anything itself. */

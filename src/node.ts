@@ -1550,7 +1550,7 @@ export class MbxNode {
   }
 
   /** `did`: what the agent did on this message's request; recorded in the audit log with the policy that allowed it. */
-  ack(id: string, agent: string, note: string | null = null, did?: string, opts: { project?: string; personal?: boolean } = {}) {
+  ack(id: string, agent: string, note: string | null = null, did?: string, opts: { project?: string; personal?: boolean; pinOffice?: boolean } = {}) {
     return this.store.tx(() => {
       const m = this.message(id, agent);
       if (!m || !this.canSee(m, agent)) throw Object.assign(new Error(`no message ${id}`), { code: "NOT_FOUND" });
@@ -1561,7 +1561,7 @@ export class MbxNode {
       // explicitly, which is the only way to drain a project copy of a message that also reached the agent personally.
       const slots = this.readableSlots(agent);
       const copyKey = `ack-office:${agent}:${m.id}`;
-      const prior = opts.project === undefined && !opts.personal ? this.store.get(copyKey) : undefined;
+      const prior = opts.pinOffice && opts.project === undefined && !opts.personal ? this.store.get(copyKey) : undefined;
       let recipients: string[];
       if (opts.project !== undefined) {
         const wanted = resolveProjectMailbox(this.store, opts.project)?.slot;
@@ -1576,7 +1576,7 @@ export class MbxNode {
       if (recipients.length > 1) throw Object.assign(new Error(`message ${m.id} has multiple linked recipients (${recipients.join(", ")}); choose one with agentmbx ack --as <recipient> ${m.id}`), { code: "AMBIGUOUS_RECIPIENT" });
       const recipient = recipients[0];
       // A retry of an implicit office ack must never drain a personal copy delivered later.
-      if (!prior && opts.project === undefined && slots.includes(recipient)) this.store.set(copyKey, recipient);
+      if (opts.pinOffice && !prior && opts.project === undefined && slots.includes(recipient)) this.store.set(copyKey, recipient);
       const advanced = this.store.setDelivery(m.id, recipient, "acked", note);
       if (did) {
         const action = did.slice(0, DID_MAX), did_hash = sha256(did);

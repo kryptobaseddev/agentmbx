@@ -63,6 +63,7 @@ const ARGS = {
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     read: { ...SELECT, id: "string", mode: "string" },
     reply: { ...SELECT, id: "string", body: "string", kind: "string", needs_reply: "boolean", urgent: "boolean", idempotency_key: "string" },
+    // An implicit office ack stays on that copy across retries. Use personal: true for a later personal copy.
     ack: { ...SELECT, id: "string", ids: "list", note: "string", did: "string", project: "string", personal: "boolean" },
     status: { cli: "string", session: "string", schema: "string" },
     "identity.list": { project: "string", all: "boolean", release_for: "string" },
@@ -247,7 +248,7 @@ async function runVerb(node, req, pid, deadlineAt) {
                         || (project !== undefined && (!project || project.length > 200)))
                         usage("invalid ack ids, note, did or project");
                     return withCliIdentity(node, selection, (me) => ({
-                        acked: ids.map((id) => node.ack(messageId(id), me, note ?? null, did, { project, personal: !!a.personal })), warning: didWarning(did),
+                        acked: ids.map((id) => node.ack(messageId(id), me, note ?? null, did, { project, personal: !!a.personal, pinOffice: true })), warning: didWarning(did),
                     }));
                 }
                 case "status": return statusHudJson(node, s("cli"), s("session"), s("schema"));
