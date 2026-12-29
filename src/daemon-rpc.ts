@@ -262,7 +262,7 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
         case "identity.list": {
           const project = s("project");
           if (project !== undefined && !isAbsolute(project)) usage("--project must be an absolute folder over RPC (the daemon's folder is not the caller's)");
-          return listIdentityStatus(node.home, { project: project ? projectOf(project) : undefined, includeRetired: !!a.all, releaseFor: s("release_for") });
+          return listIdentityStatus(node.home, { project: project ? projectOf(project) : undefined, includeRetired: !!a.all, current: true, releaseFor: s("release_for") });
         }
         case "identity.result": {
           const id = s("request_id") ?? usage("identity.result requires request_id");

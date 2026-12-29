@@ -147,7 +147,7 @@ Messages
   agentmbx statusline <claude|codex|kimi|opencode|grok|copilot|cursor|gemini>   render one MBX segment from the HUD snapshot (T313)
   agentmbx statusline suggest [--cli <provider>] [--session <id>] [--json] [--apply]   preview a status line change, write only with --apply
   agentmbx probe [--project <dir>] [--deadline 120s] [--require-idle-wake] [--only a,b] [--exclude glob] [--plan] [--json]   autonomy probe: every live leased identity must answer the [mbx-probe] request with no human prompt (T388 gate; T392, T445)
-  agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
+  agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   held, idle and persistent identities with role, holder, claimable and unread; the rest is counted, --all lists it (read-only)
   agentmbx identity kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> [--json]   set what a mailbox is; only the lead of its project may (a worker cannot make itself persistent)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
@@ -636,12 +636,13 @@ async function run(argv: string[]) {
     };
     if (pos[0] === "list" && pos.length === 1) {
       const project = (o.project as string[] | undefined)?.[0];
-      const result = listIdentityStatus(defaultHome(), { project: project ? projectOf(project) : undefined, includeRetired: !!o.all, releaseFor: str("release-for") });
+      const result = listIdentityStatus(defaultHome(), { project: project ? projectOf(project) : undefined, includeRetired: !!o.all, current: true, releaseFor: str("release-for") });
       if (o.json) return console.log(JSON.stringify(result, null, 2));
       console.log(`Identities on ${result.host}${project ? ` for ${projectOf(project)}` : ""} (advisory snapshot; claims recheck ownership)`);
       if (!result.identities.length) console.log("No local identities.");
       for (const row of result.identities) console.log(`${row.name}\t${row.role ?? (row.registered ? "" : "unregistered")}\t${row.state}${row.claimable ? " (claimable)" : ""}\t${row.unread} unread\t${row.last_activity ?? "no activity"}\t${row.reason}`);
-      if (result.hidden) console.log(`+ ${result.hidden} more (--all shows them)`); // T1162: ended workers and retired names
+      // T1162: dormant names that are not persistent, ended workers and retired names. Their unread mail is named, never dropped from view.
+      if (result.hidden) console.log(`+ ${result.hidden} more${result.hidden_with_unread ? `, ${result.hidden_with_unread} with unread mail` : ""} (--all shows them)`);
       return;
     }
     if (pos[0] === "prune" && pos.length === 1) {
