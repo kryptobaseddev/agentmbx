@@ -23,7 +23,7 @@ import { canonical, sha256 } from "./crypto.ts";
 import { KINDS, MAX_BODY, type Envelope } from "./envelope.ts";
 import { withCaller } from "./identity-leases.ts";
 import { listIdentityStatus } from "./identity-status.ts";
-import { assertUrgent, observeMailRead, replyTarget } from "./mcp.ts";
+import { assertUrgent, depthWarning, mailRelay, observeMailRead, replyTarget } from "./mcp.ts";
 import { didWarning, idempotencyKvKey, type MbxNode } from "./node.ts";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
@@ -223,6 +223,7 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
           if (!body.trim() || Buffer.byteLength(body) > MAX_BODY) usage(`reply requires a nonblank body of at most ${MAX_BODY} bytes`);
           return node.withAudience(() => withCliIdentity(node, selection, (me, scope) => {
             const { m, to, fit, ownNote } = replyTarget(node, me, id);
+            // Only RPC rejects a reused key with a different request. CLI and MCP retain their shared duplicate rule.
             const request = sha256(canonical(["reply", m.id, to, body, kind, !!a.urgent, !!a.needs_reply]));
             const previous = node.store.get(idempotencyKvKey(me, key));
             if (previous) {
@@ -231,12 +232,14 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
             }
             assertUrgent(!!a.urgent, kind, to);
             const taint = observeMailRead(node, m, me, scope, "full", true);
-            const sent = node.send({ from: me, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread,
+            const relay = mailRelay(node, me, scope, to);
+            const sent = node.send({ from: me, to, hop: relay.hop, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread,
               ...(taint ? { origin: "external" as const, external_since: new Date(taint.root).toISOString() } : {}),
               needs_reply: !!a.needs_reply, urgent: !!a.urgent, refs: [] }, undefined, undefined, undefined,
               { cli: scope.cli, session_id: scope.session_id }, { key });
             // The held lease commits the message, sender key and request hash together.
             node.store.set(replyBinding(sent.envelope.id), request);
+            sent.warnings.push(...depthWarning(sent.envelope), ...relay.warnings);
             if (taint) sent.warnings.push(taintSendWarning(taint));
             return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote, provenance: sent.provenance,
               warnings: [...(fit.warning ? [fit.warning] : []), ...(ownNote ? [ownNote] : []), ...sent.warnings] };

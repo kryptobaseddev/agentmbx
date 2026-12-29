@@ -12,7 +12,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fingerprint, generateKeyPair } from "./crypto.ts";
 import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields, type Envelope, type ExternalExposure, type Grant } from "./envelope.ts";
-import { readSessionTaint, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint, type SessionTaintHop } from "./session-taint.ts";
+import { readSessionTaint, relayHistory, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint, type SessionTaintHop } from "./session-taint.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.ts";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS, type IdentityLease } from "./identity-leases.ts";
@@ -520,25 +520,48 @@ export function replyTarget(node: MbxNode, agent: string, id: string): {
   return { m, to, ownNote, fit };
 }
 
-// Each sender and depth has its own last exposure. Lower-depth mail cannot renew a higher one (T104).
-function rememberHop(hops: Map<string, SessionTaintHop>, row: MessageRow, now: number) {
-  const e = JSON.parse(row.envelope) as Envelope;
-  const hop = checkShape(e) ? MAX_RELAY_DEPTH : e.meta.hop ?? 0;
-  hops.set(`${row.from_addr}\u0000${hop}`, { hop, from: row.from_addr, at: now, id: row.id });
+type Conversation = Pick<SendProvenanceScope, "cli" | "session_id">;
+
+function lastPrompt(node: MbxNode, agent: string) {
+  try { return Date.parse(node.store.get(humanPromptKey(agent)) ?? "") || 0; }
+  catch { return 0; }
 }
 
-/** @internal Record an RPC or core read, including the relay history MCP keeps with a live session fence. */
-export function observeMailRead(node: MbxNode, row: MessageRow, agent: string, scope: Pick<SendProvenanceScope, "cli" | "session_id">, mode: MessageReadMode, reply = false) {
+function rememberReads(node: MbxNode, agent: string, scope: Conversation, rows: MessageRow[], now: number, memory?: Map<string, SessionTaintHop>) {
+  const reads = rows.filter(r => r.from_addr !== `${agent}@${node.host}`).map(r => {
+    const e = JSON.parse(r.envelope) as Envelope;
+    return { hop: checkShape(e) ? MAX_RELAY_DEPTH : e.meta.hop ?? 0, from: r.from_addr, at: now, id: r.id };
+  });
+  if (reads.length) relayHistory(node.store, scope.cli, scope.session_id, now, lastPrompt(node, agent), memory, reads);
+}
+
+/** @internal One relay rule for MCP and held CLI, core and RPC conversations. The caller's project comes from the bound session. */
+export function mailRelay(node: MbxNode, agent: string, session: Conversation, to: string[], taskProject?: string,
+  mcp?: { project?: string; hops: Map<string, SessionTaintHop> }, now = Date.now()) {
+  const cwd = mcp ? undefined : node.store.db.prepare("SELECT cwd FROM sessions WHERE agent=? AND cli=? AND session_id=?")
+    .get(agent, session.cli, session.session_id)?.cwd;
+  const project = mcp ? mcp.project : typeof cwd === "string" ? projectOf(cwd) : undefined;
+  const task = to.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)));
+  const scope = task ? taskProject ?? (project && resolveProject(project).cleoId ? project : undefined) : project;
+  const hub = scope === project && isLead(node, agent, project);
+  // A reply to the sender is a conversation. A broadcast or role has no closed recipient set.
+  const history = relayHistory(node.store, session.cli, session.session_id, now, lastPrompt(node, agent), mcp?.hops);
+  const skip = history.length ? node.recipientAddrs(to) : null;
+  const live = history.filter(x => !skip?.has(x.from));
+  const top = live.reduce<SessionTaintHop | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
+  const hop = top && !hub ? Math.min(MAX_RELAY_DEPTH, top.hop + 1) : 0;
+  // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
+  const source = !hub && top && hop > MAX_HOP && hop <= LEVEL_MAX_HOP.collaborate
+    ? [`relay depth ${hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
+  return { hop, warnings: source, project: scope, task };
+}
+
+/** @internal Record content exposure and relay depth before a read or reply leaves its lease transaction. */
+export function observeMailRead(node: MbxNode, row: MessageRow, agent: string, scope: Conversation, mode: MessageReadMode, reply = false) {
   const now = Date.now();
   node.observeRead(row, scope.cli, scope.session_id, mode, now, reply);
-  if (mode === "metadata") return null;
-  const taint = readSessionTaint(node.store, scope.cli, scope.session_id, now);
-  if (taint && row.from_addr !== `${agent}@${node.host}`) {
-    const hops = new Map(taint.relay_depth.map(h => [`${h.from}\u0000${h.hop}`, h]));
-    rememberHop(hops, row, now);
-    writeSessionTaint(node.store, { ...taint, relay_depth: [...hops.values()] }, now);
-  }
-  return taint;
+  if (mode !== "metadata") rememberReads(node, agent, scope, [row], now);
+  return readSessionTaint(node.store, scope.cli, scope.session_id, now);
 }
 
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
@@ -784,7 +807,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     coUseHolder?: Pick<IdentityLease, "holder_pid" | "holder_start" | "claimed_at">;
     activityAt?: number;
     controlAliases?: string[];
-    parent: { hops: Map<string, { hop: number; from: string; at: number; id?: string }>; external: Taint | null } | null };
+    parent: { hops: Map<string, SessionTaintHop>; external: Taint | null } | null };
   // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
   // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
   let carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
@@ -1030,7 +1053,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!taint) return; // Keep expired/corrupt evidence; approval distinguishes it from absent state.
     writeSessionTaint(node.store, {
       v: 1, cli: env.cli, session_id: state.sessionId, root: taint.root, from: taint.from, id: taint.id, how: taint.how,
-      relay_depth: [...(state.parent?.hops.values() ?? [])],
+      relay_depth: readSessionTaint(node.store, env.cli, state.sessionId, now)?.relay_depth ?? [],
     }, now);
   };
   const restoreSessionTaint = (state: State, now = Date.now()) => {
@@ -1445,16 +1468,12 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (mode === "metadata") return;
     const state = current(), { agent } = state;
     const now = Date.now();
-    if (state.parent) for (const [k, x] of state.parent.hops) {
-      if (now - x.at >= 3_600_000) state.parent.hops.delete(k);
-    }
     for (const r of rows) {
       node.observeRead(r, env.cli, state.sessionId, mode, now, reply);
       restoreSessionTaint(state, now);
-      if (r.from_addr === `${agent}@${node.host}`) continue;
-      state.parent ??= { hops: new Map(), external: null };
-      rememberHop(state.parent.hops, r, now);
     }
+    state.parent ??= { hops: new Map(), external: null };
+    rememberReads(node, agent, { cli: env.cli, session_id: state.sessionId }, rows, now, state.parent.hops);
     persistSessionTaint(state, now);
   };
   const sendScope = (options: Omit<SendProvenanceScope, "cli" | "session_id"> = {}): SendProvenanceScope =>
@@ -1470,31 +1489,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     }
     return page;
   };
-  const relay = (origin?: "agent" | "external", to?: string[], taskProject?: string) => {
-    const state = current(), { parent, agent } = state;
-    const now = Date.now();
-    // A prompt the owner typed since an exposure ends that agent-to-agent chain (T104): only depth resets, never external origin.
-    const human = Date.parse(node.store.get(humanPromptKey(agent)) ?? "") || 0;
-    // Depth counts what this session read from anyone OTHER than the recipients (T104); a broadcast or role send counts all.
-    const skip = to ? node.recipientAddrs(to) : null;
-    const live = parent ? [...parent.hops.values()].filter((x) => now - x.at < 3_600_000 && x.at > human && !skip?.has(x.from)) : [];
-    const depths = live.map((x) => x.hop);
-    // An explicit origin "agent" cannot clear it, and neither can the owner's prompt (T104); the warning says so (T344).
-    const taint = taintOf(state, now);
-    // B7 (cleocode-lead field report): an owner-designated project lead is the owner's hub for its project, so its own
-    // sends start a new chain at depth 0 instead of inheriting the fleet's depth. External origin is unaffected.
-    // An incidental MCP cwd is not a task binding. Leave it to taskDraft to require one unique membership.
-    const task = to?.some(t => t.startsWith("task:") && TASK_RE.test(t.slice(5)));
-    const scope = task ? taskProject ?? (project && resolveProject(project).cleoId ? project : undefined) : project;
-    const hub = scope === project && isLead(node, agent, project);
-    const draft = { hop: depths.length && !hub ? Math.min(MAX_RELAY_DEPTH, Math.max(...depths) + 1) : 0, origin: origin === "external" || taint ? "external" as const : "agent" as const,
-      // inherited taint carries its ROOT exposure; a declared send is first-hand, rooted at its own send time
-      ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project: scope, project_key: task ? undefined : crossHostKey(project) };
-    // T785: say where a depth past the same-owner default came from, so the sender can see it is inherited.
-    const top = live.reduce<(typeof live)[number] | null>((a, x) => !a || x.hop > a.hop ? x : a, null);
-    const source = !hub && top && draft.hop > MAX_HOP && draft.hop <= LEVEL_MAX_HOP.collaborate
-      ? [`relay depth ${draft.hop}: inherited from ${top.from}${top.id ? ` (message ${top.id}, hop ${top.hop})` : ` (hop ${top.hop})`}, read in this session since your user last typed. Over ${MAX_HOP}, the same-owner default no longer wakes a recipient that has no owner policy; your user's next prompt resets it, or the owner can grant the recipient a collaborate or autonomous policy, or make it an entry point (agentmbx policy wake <agent> --from-agents '*' --any-depth).`] : [];
-    return { draft, warnings: [...externalWarning(origin, taint), ...source] };
+  const relay = (origin: "agent" | "external" | undefined, to: string[], taskProject?: string) => {
+    const state = current(), now = Date.now(), taint = taintOf(state, now);
+    state.parent ??= { hops: new Map(), external: null };
+    const rel = mailRelay(node, state.agent, sendScope(), to, taskProject, { project, hops: state.parent.hops }, now);
+    const draft = { hop: rel.hop, origin: origin === "external" || taint ? "external" as const : "agent" as const,
+      ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project: rel.project, project_key: rel.task ? undefined : crossHostKey(project) };
+    return { draft, warnings: [...externalWarning(origin, taint), ...rel.warnings] };
   };
   /** Opening mail marks the reader's own copies read (delivered/notified → read; never past acked), for sender receipts (T207). */
   const markRead = (rows: { id: string }[], agent: string, mode: "full" | "metadata" | "quarantine" = "full") => node.markRead(rows, agent, { mode }); // its own copy, else a project copy it may read (T493)

@@ -13,7 +13,7 @@ import { declaredOriginWarning, readSessionTaint, refuseAgentOrigin, taintSendWa
 import { assertKnownRecipients, offlineWarnings, recipientReceipts } from "./receipts.js";
 import { hasReceiptToken, issueReceiptToken } from "./receipt-query.js";
 import { rosterWarnings } from "./peer-directory.js";
-import { assertUrgent, observeMailRead, urgentWarnings, wakeWarnings } from "./mcp.js";
+import { assertUrgent, depthWarning, mailRelay, observeMailRead, urgentWarnings, wakeWarnings } from "./mcp.js";
 import { findIdentityControl, identityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { listIdentityStatus } from "./identity-status.js";
 import { relayFor } from "./relay-client.js";
@@ -140,17 +140,19 @@ function sendMessageImpl(node, input) {
         usage("--idempotency-key must be 1-100 characters");
     const sources = input.sources?.length ? input.sources : undefined;
     // T345: a live taint:<cli>:<session_id> record sends as inherited external. origin external declares this body first-hand.
-    const send = (from, unverified = false, taint = null, scope) => {
+    const send = (from, unverified = false, scope) => {
+        const reply = input.replyTo ? node.read(input.replyTo, from.split("@")[0]) : undefined;
+        const taint = scope ? reply ? observeMailRead(node, reply, from, scope, "full", true) : readSessionTaint(node.store, scope.cli, scope.session_id) : null;
+        const relay = scope ? mailRelay(node, from, scope, toList, input.project) : undefined;
         if (originArg === "agent" && taint)
             usage(refuseAgentOrigin(taint));
         // T738: outside content needs evidence (a declared outside payload); a bare origin external is agent mail.
         const declared = originArg === "external" && (payload === "firsthand-outside" || payload === "derived-outside");
-        const reply = input.replyTo ? node.read(input.replyTo, from.split("@")[0]) : undefined;
         // T649: a long subject is truncated (with a warning), not refused
         const fit = fitSubject(input.subject ?? (reply ? (reply.subject.startsWith("Re: ") ? reply.subject : `Re: ${reply.subject}`) : usage("--subject is required")));
         if (fit.truncated && [...(input.subject ?? "")].length > MAX_SUBJECT_INPUT)
             usage(`--subject is over ${MAX_SUBJECT_INPUT} characters`);
-        const sent = node.send({ from, to: toList, project: input.project, subject: fit.subject,
+        const sent = node.send({ from, to: toList, project: input.project, subject: fit.subject, hop: relay?.hop,
             body, kind, reply_to: reply?.id ?? null, thread: reply?.thread,
             needs_reply: !!input.needsReply, urgent: !!input.urgent, ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}), refs: input.refs ?? [], unverifiedSender: unverified,
             ...(declared || taint ? { origin: "external" } : originArg === "agent" ? { origin: originArg } : {}),
@@ -159,9 +161,8 @@ function sendMessageImpl(node, input) {
             sent.warnings.unshift(fit.warning);
         if (originArg === "external" && !declared)
             sent.warnings.push(UNEVIDENCED_EXTERNAL);
-        return sent;
-    };
-    const noteOrigin = (sent, taint) => {
+        if (relay)
+            sent.warnings.push(...depthWarning(sent.envelope), ...relay.warnings);
         if (originArg === "external" && (payload === "firsthand-outside" || payload === "derived-outside"))
             sent.warnings.push(declaredOriginWarning(taint));
         else if (taint)
@@ -193,10 +194,9 @@ function sendMessageImpl(node, input) {
                     entered = true;
                     stage("send: caller identity and lease checks");
                     duplicateOf(me);
-                    const taint = readSessionTaint(node.store, descriptor.cli, descriptor.session_id);
-                    stage("send: idempotency key and taint");
-                    const sent = noteOrigin(send(me, false, taint, { cli: descriptor.cli, session_id: descriptor.session_id,
-                        context: input.context, payload, sources }), taint);
+                    stage("send: idempotency key");
+                    const sent = send(me, false, { cli: descriptor.cli, session_id: descriptor.session_id,
+                        context: input.context, payload, sources });
                     if (input.receiptToken)
                         receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
                     return sent;
@@ -222,7 +222,7 @@ function sendMessageImpl(node, input) {
                     if (!node.agents().some(a => a.name === name && a.host === node.host))
                         node.registerAgent(name, { cli: "cli" });
                     duplicateOf(sender);
-                    const sent = noteOrigin(send(sender, true, null), null);
+                    const sent = send(sender, true);
                     // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
                     receiptToken = issueReceiptToken(node, sent.envelope.id);
                     return sent;

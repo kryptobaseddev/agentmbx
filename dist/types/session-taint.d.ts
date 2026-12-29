@@ -10,8 +10,8 @@ export interface SessionTaintHop {
     id?: string;
 }
 /**
- * The live outside exposure for one conversation. `relay_depth` is that conversation's
- * hop history, not a single counter: a co-using sibling shares this same record.
+ * The live outside exposure for one conversation. Older writers kept hop history in
+ * `relay_depth`. New reads use a separate record even when there is no external exposure.
  */
 export interface SessionTaint {
     v: 1;

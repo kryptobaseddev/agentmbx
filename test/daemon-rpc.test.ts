@@ -4,7 +4,7 @@ import { test } from "node:test";
 import threads from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -13,7 +13,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
 import { buildEnvelope, signEnvelope } from "../src/envelope.ts";
-import { readSessionTaint, writeSessionTaint } from "../src/session-taint.ts";
+import { readSessionTaint, relayHistory, writeSessionTaint, type SessionTaintHop } from "../src/session-taint.ts";
+import { humanPromptKey } from "../src/wake.ts";
 import { noteProject } from "../src/registry.ts";
 import { setSessionPresence } from "../src/presence.ts";
 import { launcherScript } from "../src/launcher.ts";
@@ -177,7 +178,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 }`;
 
 // T1038: on Linux too, with no lsof anywhere in the daemon (the seam points at nothing, so any lsof call would refuse the caller).
-test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own lease", { skip: process.platform !== "darwin" && process.platform !== "linux" }, async (t) => {
+test("T1157 T1155 T1160: MBXRPC1 serves every verb with the CLI's --json data for the peer's own lease", { skip: process.platform !== "darwin" && process.platform !== "linux" }, async (t) => {
   if (process.platform === "linux") {
     const { peerSeams } = await import("../src/mcp-relay.ts"), saved = peerSeams.lsof;
     peerSeams.lsof = "/nonexistent/lsof";
@@ -301,6 +302,27 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.equal((await rpc("task.threads", { as: "relayed", task: "T7", limit: 500 })).error?.code, "USAGE_ERROR");
   assert.equal((await rpc("task.threads", { as: "peer", task: "T7" })).ok, false, "another mailbox without its lease is refused");
 
+  // T1160: a CLI read survives its process. The next CLI, socket worker and MCP client all see the same chain.
+  node.registerAgent("third");
+  const source = node.send({ from: "peer", to: ["relayed"], subject: "chain", body: "handoff", hop: 5 }).envelope;
+  const opened = await cli("read", source.id, "--as", "relayed");
+  assert.equal(opened.code, 0, opened.stderr);
+  const hop = (result: unknown) => JSON.parse(node.message((result as { id: string }).id)!.envelope).meta.hop ?? 0;
+  const onward = { ...sendArgs, to: "third" };
+  const cliSend = (to: string, ...extra: string[]) => cliJson("send", "--as", "relayed", "--to", to, "--subject", "relay", "-m", "ok", "--json", ...extra);
+  assert.equal(hop(await cliSend("third")), 6);
+  assert.equal(hop(data(await rpc("send", onward))), 6);
+  const mcpSent = await client.callTool({ name: "mbx_send", arguments: { to: ["third"], subject: "relay", body: "ok" } });
+  assert.equal(hop(mcpSent.structuredContent), 6);
+  assert.equal(hop(data(await rpc("reply", { id: source.id, body: "ok", idempotency_key: "chain" }))), 0);
+  assert.equal(hop(await cliSend("peer", "--reply-to", source.id)), 0);
+  const other = node.send({ from: "third", to: ["relayed"], subject: "other", body: "question" }).envelope;
+  assert.equal(hop(data(await rpc("reply", { id: other.id, body: "ok", idempotency_key: "other" }))), 6);
+  assert.equal(hop(await cliSend("third", "--reply-to", other.id)), 6);
+  node.store.set(humanPromptKey("relayed"), new Date().toISOString());
+  assert.equal(hop(data(await rpc("send", onward))), 0);
+  assert.equal(hop(await cliSend("third")), 0);
+
   // T1155: compare the worker's restricted view with MCP for the same holder, then follow up on our own reply.
   const mail = node.send({ from: "peer", to: ["relayed"], subject: "review", body: "check this", kind: "request" }).envelope;
   const parent = { as: "relayed", id: mail.id };
@@ -315,17 +337,22 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.deepEqual(data(await rpc("ack", parent)), { acked: [mail.id], warning: null });
   assert.equal(readSessionTaint(node.store, lease.cli, lease.session_id), null);
   const rootTime = Date.now() - 1000;
-  const seed = () => writeSessionTaint(node.store, { v: 1, cli: lease.cli, session_id: lease.session_id, root: rootTime,
-    from: "peer@alpha", id: mail.id, how: "malformed", relay_depth: [] });
+  const seed = () => {
+    node.store.set(`relay-depth:claude:${encodeURIComponent(lease.session_id)}`, "[]");
+    writeSessionTaint(node.store, { v: 1, cli: lease.cli, session_id: lease.session_id, root: rootTime,
+      from: "peer@alpha", id: mail.id, how: "malformed", relay_depth: [] });
+  };
   const record = () => {
     const taint = readSessionTaint(node.store, lease.cli, lease.session_id)!;
-    return { ...taint, relay_depth: taint.relay_depth.map(({ at, ...hop }) => hop) };
+    assert.deepEqual(taint.relay_depth, [], "T754: reads do not populate the external fence with relay history");
+    const hops = relayHistory(node.store, lease.cli, lease.session_id, Date.now(), 0);
+    return { taint, hops: hops.map(({ at, ...hop }) => hop) };
   };
   for (const mode of ["metadata", "quarantine", "full"]) {
     seed();
     const answer = data(await rpc("read", { ...parent, mode })) as { text: string; view: Record<string, unknown> };
     const actual = record();
-    assert.equal(actual.relay_depth[0]?.id, mode === "metadata" ? undefined : mail.id);
+    assert.equal(actual.hops[0]?.id, mode === "metadata" ? undefined : mail.id);
     seed();
     const printed = await cli("read", mail.id, "--as", "relayed", "--mode", mode);
     assert.equal(printed.code, 0, printed.stderr);
@@ -879,18 +906,61 @@ test("T1155: a reply key binds the operation and normalized request, even when s
   assert.deepEqual([node.inbox("peer").length, node.inbox("other").length], [1, 1]);
 });
 
-test("T1155: a lost office ack stays on that copy and distinct actions with the same preview are audited", async t => {
-  const { node, rpc, held } = await mailFixture(t);
+async function designateReader(node: MbxNode) {
   const { createOwnerKey, unlockOwnerKey } = await import("../src/owner.ts");
   const { makeLead, storeLead } = await import("../src/lead-record.ts");
   const { canonical, signData } = await import("../src/crypto.ts");
   const { slotFor } = await import("../src/project-slot.ts");
-  const project = join(node.home, "office");
+  const project = join(realpathSync(node.home), "office");
   mkdirSync(project);
   createOwnerKey(node.home, "test-only-passphrase");
   const owner = unlockOwnerKey(node.home, "test-only-passphrase");
   const lead = makeLead({ project, agent: "reader", host: node.host, ownerPub: owner.publicKey });
   storeLead(node, lead, signData(owner.privateKey, canonical(lead)));
+  return { project, slotFor };
+}
+
+test("T1160: a project lead starts a new chain in its session's project without clearing external origin", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const { project } = await designateReader(node);
+  node.bindSession({ agent: "reader", cli: "claude", session_id: "mail-session", cwd: project, pid: process.pid });
+  const { id } = node.send({ from: "scout", to: ["reader"], subject: "chain", body: "look", hop: 5 }).envelope;
+  writeSessionTaint(node.store, { v: 1, cli: "claude", session_id: "mail-session", root: Date.now(), from: "scout@alpha", id, how: "malformed", relay_depth: [] });
+  assert.equal((await rpc("read", { id })).ok, true);
+  assert.equal((await rpc("send", { to: "peer", subject: "next", body: "ok" })).ok, true);
+  const { meta } = JSON.parse(node.inbox("peer")[0].envelope);
+  assert.deepEqual([meta.hop ?? 0, meta.origin], [0, "external"]);
+});
+
+test("T1160: relay history expires in an hour, isolates sessions, caps the lowest depths first and ignores corruption", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const now = Date.now(), cli = "claude", sid = "mail-session";
+  const reads = Array.from({ length: 502 }, (_, i) => ({ from: `sender${i}@alpha`, hop: i ? 1 : 999, at: now }));
+  const memory = new Map<string, SessionTaintHop>();
+  relayHistory(node.store, cli, sid, now, 0, memory, reads);
+  assert.equal(memory.size, 502);
+  const saved = relayHistory(node.store, cli, sid, now, 0);
+  assert.equal(saved.length, 500);
+  assert.equal(saved[0].hop, 999);
+  assert.deepEqual(relayHistory(node.store, cli, "other", now, 0), []);
+  assert.deepEqual(relayHistory(node.store, cli, sid, now + 3_600_000, 0), []);
+  assert.equal(readSessionTaint(node.store, cli, sid), null);
+  const send = () => rpc("send", { to: "peer", subject: "next", body: "ok" });
+  assert.equal((await send()).ok, true);
+  assert.equal(JSON.parse(node.inbox("peer")[0].envelope).meta.hop, 1000);
+  node.store.set("relay-depth:claude:mail-session", "{bad");
+  assert.equal((await send()).ok, true);
+  const get = node.store.get.bind(node.store);
+  t.mock.method(node.store, "get", (key: string) => {
+    if (key.startsWith("relay-depth:")) throw new Error("history unavailable");
+    return get(key);
+  });
+  assert.equal((await send()).ok, true);
+});
+
+test("T1155: a lost office ack stays on that copy and distinct actions with the same preview are audited", async t => {
+  const { node, rpc, held } = await mailFixture(t);
+  const { project, slotFor } = await designateReader(node);
   // CLI, MCP and core have no personal selector. Their next ack must still prefer a newly arrived personal copy.
   const legacy = node.send({ from: "peer", to: ["office"], subject: "legacy", body: "please check" }).envelope.id;
   held(() => node.ack(legacy, "reader"));

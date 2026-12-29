@@ -36,6 +36,31 @@ function hopsOf(value, now) {
     }
     return hops;
 }
+/** @internal Merge the conversation's live read history, retaining every live hop in MCP memory. */
+export function relayHistory(store, cli, sessionId, now, after, memory = new Map(), reads = []) {
+    const key = `relay-depth:${encodeURIComponent(cli)}:${encodeURIComponent(sessionId)}`;
+    for (const [k, h] of memory)
+        if (!liveAt(h.at, now))
+            memory.delete(k);
+    let saved = [];
+    try {
+        const raw = store.get(key);
+        saved = raw === undefined ? readSessionTaint(store, cli, sessionId, now)?.relay_depth ?? [] : hopsOf(JSON.parse(raw), now) ?? [];
+    }
+    catch { /* An unreadable history cannot prevent a send or clear the process's own observations. */ }
+    for (const h of [...saved, ...reads]) {
+        // A lower-depth read cannot renew a higher one from the same sender (T104).
+        const k = `${h.from}\u0000${h.hop}`, old = memory.get(k);
+        if (!old || old.at <= h.at)
+            memory.set(k, h);
+    }
+    const live = [...memory.values()].filter(h => h.at > after);
+    if (reads.length) {
+        const keep = live.length <= MAX_HOPS ? live : [...live].sort((a, b) => b.hop - a.hop || b.at - a.at).slice(0, MAX_HOPS);
+        store.set(key, JSON.stringify(keep));
+    }
+    return live;
+}
 function normalize(value, cli, sessionId, now) {
     if (!value || typeof value !== "object")
         return null;

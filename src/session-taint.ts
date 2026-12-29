@@ -16,8 +16,8 @@ const MAX_HOPS = 500;
 export interface SessionTaintHop { hop: number; from: string; at: number; id?: string }
 
 /**
- * The live outside exposure for one conversation. `relay_depth` is that conversation's
- * hop history, not a single counter: a co-using sibling shares this same record.
+ * The live outside exposure for one conversation. Older writers kept hop history in
+ * `relay_depth`. New reads use a separate record even when there is no external exposure.
  */
 export interface SessionTaint {
   v: 1;
@@ -54,6 +54,29 @@ function hopsOf(value: unknown, now: number): SessionTaintHop[] | null {
     if (liveAt(hop.at, now)) hops.push({ hop: hop.hop, from: hop.from, at: hop.at, ...(id ? { id } : {}) });
   }
   return hops;
+}
+
+/** @internal Merge the conversation's live read history, retaining every live hop in MCP memory. */
+export function relayHistory(store: Store, cli: string, sessionId: string, now: number, after: number,
+  memory = new Map<string, SessionTaintHop>(), reads: SessionTaintHop[] = []): SessionTaintHop[] {
+  const key = `relay-depth:${encodeURIComponent(cli)}:${encodeURIComponent(sessionId)}`;
+  for (const [k, h] of memory) if (!liveAt(h.at, now)) memory.delete(k);
+  let saved: SessionTaintHop[] = [];
+  try {
+    const raw = store.get(key);
+    saved = raw === undefined ? readSessionTaint(store, cli, sessionId, now)?.relay_depth ?? [] : hopsOf(JSON.parse(raw), now) ?? [];
+  } catch { /* An unreadable history cannot prevent a send or clear the process's own observations. */ }
+  for (const h of [...saved, ...reads]) {
+    // A lower-depth read cannot renew a higher one from the same sender (T104).
+    const k = `${h.from}\u0000${h.hop}`, old = memory.get(k);
+    if (!old || old.at <= h.at) memory.set(k, h);
+  }
+  const live = [...memory.values()].filter(h => h.at > after);
+  if (reads.length) {
+    const keep = live.length <= MAX_HOPS ? live : [...live].sort((a, b) => b.hop - a.hop || b.at - a.at).slice(0, MAX_HOPS);
+    store.set(key, JSON.stringify(keep));
+  }
+  return live;
 }
 
 function normalize(value: unknown, cli: string, sessionId: string, now: number): SessionTaint | null {
