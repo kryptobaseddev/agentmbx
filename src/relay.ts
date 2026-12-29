@@ -9,6 +9,8 @@ import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { canonical, generateKeyPair, keyPairFromPrivate, signData, verifyData, nonce as newNonce, type KeyPair } from "./crypto.ts";
 import { checkEncAd, type EncAdRecord } from "./enc-ad.ts";
 import { checkShape, type Envelope } from "./envelope.ts";
+import { NEXUS_MAIL_ASK } from "./nexus-sender.ts";
+import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { checkRotation, type SignedRotation } from "./key-rotation.ts";
 import { ReceiptRecord } from "./remote-receipts.ts";
 import { SqliteRelayStore, type Enrolment, type ItemKind, type RelayStore, type StoredItem } from "./relay-store.ts";
@@ -41,6 +43,9 @@ export interface ServedEncAd { host: string; host_pubkey: string; enc_pub: strin
 export interface SenderList { v: 1; type: "relay-senders"; host_pubkey: string; senders: string[]; iat: string }
 export const MAX_SENDERS = 1024;
 const IP_TABLE_MAX = 50_000;
+const senderRefusal = (sender: Enrolment, target: string) => NEXUS_HOST_RE.test(sender.host)
+  ? `The receiving computer has not listed this Cleo Nexus sender key. ${NEXUS_MAIL_ASK}`
+  : `sender not accepted by ${target}`;
 
 export type { Enrolment } from "./relay-store.ts";
 
@@ -320,7 +325,7 @@ export class RelayCore {
         if (r.ambiguous) return { stored, error: `recipient host ambiguous: ${hostPart} (several hosts use that name here; upgrade to address hosts by key)` };
         const target = r.enrolment;
         if (!target) return { stored, error: `recipient host not enrolled: ${hostPart}` };
-        if (!this.senderAllowed(target, sender.pubkey)) return { stored, error: `sender not accepted by ${hostPart}` };
+        if (!this.senderAllowed(target, sender.pubkey)) return { stored, error: senderRefusal(sender, hostPart) };
         if (!targets.some((t) => t.pubkey === target.pubkey)) targets.push(target);
       }
       // v1 dedup: an envelope id this sender already stored counts as stored for every target (exactly-once storage)
@@ -372,7 +377,7 @@ export class RelayCore {
       for (const t of it.targets) {
         const target = typeof t?.host_pubkey === "string" ? this.store.getEnrolment(t.host_pubkey) : null;
         if (!target || target.revoked_at) return reject("target not enrolled");
-        if (!this.senderAllowed(target, sender.pubkey)) return reject("sender not accepted by target");
+        if (!this.senderAllowed(target, sender.pubkey)) return reject(senderRefusal(sender, "target"));
         if (prepared.some((p) => p.target.pubkey === target.pubkey)) return reject("duplicate target"); // the sender merges a host's recipients
         if (typeof t.wire_b64 !== "string" || !B64_RE.test(t.wire_b64)) return reject("bad wire");
         const wire = Buffer.from(t.wire_b64, "base64"), bytes = wire.length;

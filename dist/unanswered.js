@@ -24,18 +24,21 @@ export function autoAckRead(store, ids, agent, now = Date.now()) {
     return n;
 }
 /** Work mail `agent` read at least `age` ago (within the lookback), still unacked and with no reply from it. Newest first,
- *  at most 20; `unreported` leaves out copies already reported, so a longer backlog is reported 20 at a time. */
+ *  at most 20; `unreported` leaves out copies already reported, so a longer backlog is reported 20 at a time. T1166: `slots` adds
+ *  the project mailboxes it leads; a project copy is answered once anyone but its sender replied (a lead before this one counts). */
 export function unansweredMail(node, agent, age, now = Date.now(), o = {}) {
+    const slots = o.slots ?? [];
     return node.store.db.prepare(`SELECT m.id id, m.kind kind, m.from_addr "from", d.updated_at read_at, d.note note
     FROM deliveries d JOIN messages m ON m.id=d.msg_id
-    WHERE d.agent=? AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'') NOT IN ('unanswered','metadata')" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK} AND ${LIVE_DELIVERY_SQL}
-      AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to=m.id AND r.from_addr=?)
-    ORDER BY d.updated_at DESC LIMIT 20`).all(agent, iso(now - age), iso(now - LOOKBACK_MS), `${agent}@${node.host}`);
+    WHERE d.agent IN (?${",?".repeat(slots.length)}) AND d.state='read' ${o.unreported ? "AND coalesce(d.note,'') NOT IN ('unanswered','metadata')" : ""} AND d.updated_at<=? AND d.updated_at>=? AND m.from_addr NOT LIKE 'mbx@%' AND ${WORK} AND ${LIVE_DELIVERY_SQL}
+      AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to=m.id AND (r.from_addr=? OR (d.agent<>? AND r.from_addr<>m.from_addr)))
+    ORDER BY d.updated_at DESC LIMIT 20`).all(agent, ...slots, iso(now - age), iso(now - LOOKBACK_MS), `${agent}@${node.host}`, agent);
 }
 const idList = (rows, n) => `${rows.slice(0, n).map((u) => u.id).join(", ")}${rows.length > n ? ", …" : ""}`;
-/** The 30 min reminder for one session, at most once per REMIND_AFTER_MS per session; null when nothing is due. */
-export function unansweredReminder(node, agent, session, now = Date.now()) {
-    const due = unansweredMail(node, agent, REMIND_AFTER_MS, now);
+/** The 30 min reminder for one session, at most once per REMIND_AFTER_MS per session; null when nothing is due. `slots` are the
+ *  project mailboxes the agent leads (T1166): work it read there and left unanswered is named with its own. */
+export function unansweredReminder(node, agent, session, now = Date.now(), slots = []) {
+    const due = unansweredMail(node, agent, REMIND_AFTER_MS, now, { slots });
     if (!due.length)
         return null;
     const key = `unanswered-nag:${session}:${agent}`, last = Date.parse(node.store.get(key) ?? "");

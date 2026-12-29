@@ -5,7 +5,8 @@
 //   - the default view is the session's project plus the leads of other projects, plus any live or idle persona whose
 //     verified session works in this folder (`seen_here`: visibility only, never a membership write, T538);
 //     project "*" lists every project;
-//   - retired and generated names are left out unless a session holds them (or all:true).
+//   - only live, idle and persistent personas are listed (T1162); the dormant rest, ended workers and retired names are
+//     counted, unless all:true. A designated lead and the caller are always listed.
 // Rows are built from an explicit field list. IdentityStatus carries unread and message counts; they never reach a
 // roster row (T308 AC2). A paired-host row stays `remote` unless a signed directory stored a verified state (T546).
 import { basename } from "node:path";
@@ -24,7 +25,7 @@ export interface RosterOptions {
   project?: string;
   /** The `project` argument of the tool: `"*"` or the session's own folder. Anything else is refused. */
   ask?: string;
-  /** List retired and generated names too. */
+  /** List the names nobody holds too (dormant, ended, retired). */
   all?: boolean;
   /** The calling session's own persona, when it holds one. */
   self?: string | null;
@@ -129,9 +130,10 @@ export function buildRoster(node: MbxNode, o: RosterOptions = {}): AgentsV1 {
   const local = (r: AgentsV1Row) => r.host === node.host;
   const inScope = (r: AgentsV1Row) => everyProject || r.self || r.lead_of.length > 0
     || (local(r) && !!o.project && (r.projects.includes(o.project) || r.seen_here));
-  // Retired and generated names stay out unless something holds them or they are a designated lead or the caller.
+  // T1162: a local name that nothing holds stays out unless it is persistent (and not retired), a designated lead or the caller.
   // `unknown` counts as held: a holder exists and may be live.
-  const hiddenByDefault = (r: AgentsV1Row) => local(r) && (r.retired === true || r.registered === false)
+  const persistent = new Set(status.identities.filter((i) => i.lifetime === "persistent" && !i.retired).map((i) => i.name));
+  const hiddenByDefault = (r: AgentsV1Row) => local(r) && !persistent.has(r.name)
     && r.state !== "live" && r.state !== "idle" && r.state !== "unknown" && r.lead_of.length === 0 && !r.self;
   const scoped = rows.filter(inScope);
   const hidden = o.all ? 0 : scoped.filter(hiddenByDefault).length;
@@ -165,7 +167,7 @@ export function rosterText(r: AgentsV1): string {
       + `  last seen ${a.last_seen ?? "never"}${a.description ? `  — ${oneLine(a.description)}` : ""}${reason}`;
   });
   const leadLine = !r.scope.project ? "lead: no project" : r.lead ? `lead: ${r.lead.address} until ${r.lead.exp}` : "lead: none";
-  const hidden = r.scope.hidden ? `\n${r.scope.hidden} retired or generated name(s) hidden; pass all:true to list them.` : "";
+  const hidden = r.scope.hidden ? `\n+ ${r.scope.hidden} more (not live and not persistent; all:true shows them)` : "";
   const scope = r.scope.all_projects ? "all projects" : r.scope.project ? `project ${r.scope.project}, plus the leads of other projects` : "the leads of other projects";
   return `${lines.join("\n") || "No agents in scope."}\n${leadLine}${hidden}\n(scope: ${scope}; pass project:"*" for every project)`;
 }

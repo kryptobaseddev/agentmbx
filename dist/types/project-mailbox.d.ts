@@ -82,6 +82,19 @@ export declare const projectsLedBy: (node: MbxNode, agent: string, now?: Date) =
 export declare function leadingReaders(node: MbxNode, agent: string, now?: Date): (ProjectReader & {
     lead: EffectiveLead;
 })[];
+/** A project mailbox whose mail a session must be told about, with the name a notice uses for it. */
+export interface NoticeBox {
+    slot: string;
+    label: string;
+}
+/**
+ * The project mailboxes whose mail a session of `agent` must hear about beside its own (T1166): the ones it leads on this host
+ * right now, from the lookup that decides who reads and who is woken (`leadingReaders`). So a new lead hears about the waiting mail
+ * at once and the one it replaced hears nothing more. Database reads only, no process probe; empty for an agent that leads nothing.
+ * Hooks call this on every prompt, tool call and stop of every agent, so an agent no lead record names pays one statement: the
+ * verified lookup (three statements and a signature check per project mailbox on this host) runs only for a named one.
+ */
+export declare function projectNoticeBoxes(node: MbxNode, agent: string, now?: Date): NoticeBox[];
 /** A project mailbox named by its bare name, its slot or its key. */
 export declare function resolveProjectMailbox(store: Store, ref: string): ProjectMailbox | undefined;
 /** How a person should read a slot: the bare name when it has one, otherwise the key's source. */

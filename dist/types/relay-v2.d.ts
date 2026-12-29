@@ -1,5 +1,6 @@
 import { type Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
+import type { NexusSender } from "./nexus-types.ts";
 export interface RelayInfo {
     v: number;
     relay_pubkey: string;
@@ -30,6 +31,10 @@ export interface RelaySession {
     f: typeof fetch;
     grant?: string; /** the status of the answer grantAnswer recorded as grant-refused this session, so a later check does not overwrite it */
     grantNote?: number;
+    /** False when the changed sender list still needs a retry. */
+    sendersPublished?: boolean;
+    /** Only this sender may exchange mail over the organization route. */
+    nexus?: NexusSender;
 }
 /** A LAN row moves to the relay after this many failed LAN attempts (spec §10). */
 export declare const RELAY_AFTER_ATTEMPTS = 2;
@@ -64,7 +69,10 @@ export declare function relayInfo(relay: string, f?: typeof fetch): Promise<Rela
  * to us (no pinned key): v1 has no signed storage receipt, so falling back after a key change, an enrolment failure
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
-export declare function relayRoute(node: MbxNode, relay: string, f?: typeof fetch): Promise<{
+export declare function relayRoute(node: MbxNode, relay: string, f?: typeof fetch, mail?: {
+    sender: NexusSender;
+    token: string;
+}): Promise<{
     mode: "v2";
     session: RelaySession;
 } | {
@@ -93,7 +101,7 @@ export declare function relayPin(node: MbxNode, relay: string, key?: string, f?:
  * goes over the relay this tick, and relayState says why.
  */
 /** checkedGrant: relayRoute already settled the grant (re-read and one retry done); a direct caller checks here. */
-export declare function relayOpen(node: MbxNode, relay: string, f?: typeof fetch, given?: RelayInfo, checkedGrant?: string): Promise<RelaySession | null>;
+export declare function relayOpen(node: MbxNode, relay: string, f?: typeof fetch, given?: RelayInfo, checkedGrant?: string, nexus?: NexusSender): Promise<RelaySession | null>;
 /** Enrolment retries after a likely clock skew: 1 min, doubling, at most 1 h. */
 export declare const ENROL_BACKOFF_BASE_MS = 60000, ENROL_BACKOFF_MAX_MS = 3600000;
 /** The reason prefix doctor reports as a replayed (rolled-back) enc-key ad. */

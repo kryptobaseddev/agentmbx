@@ -158,6 +158,9 @@ CREATE TABLE IF NOT EXISTS remote_receipts (  -- what paired hosts reported for 
   msg_id TEXT NOT NULL, recipient TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, note TEXT, did TEXT, seq INTEGER NOT NULL,
   record TEXT NOT NULL, sig TEXT NOT NULL, received_at TEXT NOT NULL, PRIMARY KEY (msg_id, recipient));
 -- Durable relay client (T166, docs/spec/relay-durability.md §3, §4). Additive: older runtimes ignore them.
+-- Nexus mail must keep its original route and approved key even across a sender change.
+CREATE TABLE IF NOT EXISTS nexus_mail (
+  msg_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, host TEXT NOT NULL, pubkey TEXT NOT NULL, relay TEXT NOT NULL);
 -- relay_wire: the exact sealed bytes for one (message, host, relay), written before the first push and reused on every
 -- retry, so a retry is a duplicate at the relay, never a conflict.
 CREATE TABLE IF NOT EXISTS relay_wire (

@@ -25,6 +25,7 @@ import { opencodeProviderPid } from "./opencode-provider.ts";
 import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
+import { settleEphemeral } from "./persona-gc.ts";
 import { agyAdoptionKey, consumeIdentityControl, heldByResumedConversation, heldByResumedMessage, HELD_BY_RESUMED, type RecordedConversation, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
@@ -1855,6 +1856,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       });
       state.leaseToken = undefined; state.released = true; state.parent = null; state.pending = undefined; state.pendingReason = undefined; state.lostTo = undefined;
       restoreSessionTaint(state);
+      // T1162: a worker that releases its ephemeral mailbox is done: hand the unread mail of that one mailbox to the project mailbox
+      // now, outside the release transaction. The daemon's sweep does the same within 60 s, and alone handles dead holders, so a
+      // failure here is dropped. settleEphemeral itself leaves a mailbox that is not ephemeral alone.
+      if (released && state.agent) try { settleEphemeral(node, Date.now(), { only: state.agent }); } catch { /* the sweep retries */ }
       const handoffSaved = saved ? { saved_at: new Date((saved as { saved_at: number }).saved_at).toISOString(), dropped: draft!.dropped } : withNote ? null : undefined;
       // T833: a release with open threads and no note, while no saved note exists, hands the next holder raw threads with no triage. Say so.
       const open = released && !withNote && state.agent && !handoffPointer(node.store, state.agent) ? openThreadCount(node.store, state.agent) : 0;
@@ -2463,10 +2468,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_agents", {
     title: "List mbx agents",
-    description: "Who you can reach and whether they are there. state: live (a verified session holds it), idle (shared process quiet 10 min), unknown (holder unverifiable now), offline, or remote (a paired host's listing). Rows show role, task, lane, harness, projects and lead_of. Default: this project plus other projects' leads plus live/idle personas working in this folder (seen_here; visibility only); project:\"*\" lists every project; all:true adds retired and generated names. Next: mbx_send to a name, name@host, role:<role> or task:<id>.",
+    description: "Who you can reach and whether they are there. state: live (a verified session holds it), idle (shared process quiet 10 min), unknown (holder unverifiable now), offline, or remote (a paired host's listing). Rows show role, task, lane, harness, projects and lead_of. Default: this project plus other projects' leads plus live/idle personas working in this folder (seen_here; visibility only); project:\"*\" lists every project. Personas nobody holds are only counted unless persistent or a lead; all:true lists them. Next: mbx_send to a name, name@host, role:<role> or task:<id>.",
     inputSchema: {
       project: z.string().max(1024).optional().describe("\"*\" for every project, or this session's own folder (the default view)"),
-      all: z.boolean().optional().describe("also list retired and generated names"),
+      all: z.boolean().optional().describe("also list the personas nobody holds (dormant, ended, retired)"),
     },
     annotations: { readOnlyHint: true },
   }, ({ project: asked, all }) => {

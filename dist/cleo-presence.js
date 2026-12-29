@@ -42,7 +42,7 @@ export function fillCleoPresence(node, s) {
         const env = s.env ?? process.env;
         const fromEnv = env.CLEO_TASK_ID;
         if (typeof fromEnv === "string" && TASK_RE.test(fromEnv)) {
-            setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, task: fromEnv });
+            setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, held: s.held, task: fromEnv });
             return;
         }
         const which = s.which ?? defaultWhich;
@@ -56,7 +56,7 @@ export function fillCleoPresence(node, s) {
         const lane = phase && ROLE_RE.test(phase) ? phase : undefined;
         if (!task && !lane)
             return;
-        setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
+        setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, held: s.held, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
     }
     catch { /* CLEO is optional */ }
 }

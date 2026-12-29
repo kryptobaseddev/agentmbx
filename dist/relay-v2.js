@@ -15,6 +15,7 @@ import { canonical, fingerprint, signData, verifyData } from "./crypto.js";
 import { encFromRelayAnswer, ENC_AD_REFRESH_MS, signEncAd } from "./enc-ad.js";
 import { sealEnvelope } from "./envelope.js";
 import { rotationLog } from "./key-rotation.js";
+import { admittedNexusSender, nexusSenderAdmitted } from "./nexus-sender.js";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.js";
 import { createHash } from "node:crypto";
 import { rememberMinPoll } from "./relay-pace.js";
@@ -61,6 +62,8 @@ async function call(s, node, method, pathAndQuery, obj) {
     if (res.status === 401)
         node.store.db.prepare("DELETE FROM kv WHERE k LIKE ?").run(`relay-enrolled-v2:${s.relay}:%`); // re-enrol next pass (G6)
     const json = await res.json().catch(() => ({}));
+    if (s.nexus && res.status !== 200)
+        return { status: res.status, json: {} }; // never persist a reflected grant in a relay error
     if (s.grant)
         grantAnswer(node, s, res.status, json);
     return { status: res.status, json, date: res.headers.get("date") };
@@ -118,7 +121,11 @@ export async function relayInfo(relay, f = fetch) { return (await fetchInfo(rela
  * to us (no pinned key): v1 has no signed storage receipt, so falling back after a key change, an enrolment failure
  * or an error would lose mail silently. Anything else that is not a usable v2 session skips the relay for this tick.
  */
-export async function relayRoute(node, relay, f = fetch) {
+export async function relayRoute(node, relay, f = fetch, mail) {
+    if (mail) {
+        const session = await relayOpen(node, relay, f, undefined, mail.token, mail.sender);
+        return session ? { mode: "v2", session } : { mode: "skip", why: "Nexus mail route unavailable" };
+    }
     let gate = grantGate(node, relay);
     if (!gate.ok)
         return { mode: "skip", why: gate.problem.message }; // a grant that would be refused is not sent; the state says why
@@ -240,7 +247,7 @@ export async function relayPin(node, relay, key, f = fetch) {
  * goes over the relay this tick, and relayState says why.
  */
 /** checkedGrant: relayRoute already settled the grant (re-read and one retry done); a direct caller checks here. */
-export async function relayOpen(node, relay, f = fetch, given, checkedGrant) {
+export async function relayOpen(node, relay, f = fetch, given, checkedGrant, nexus) {
     let gate = checkedGrant ? { ok: true, token: checkedGrant } : grantGate(node, relay);
     if (!gate.ok)
         return null;
@@ -266,7 +273,7 @@ export async function relayOpen(node, relay, f = fetch, given, checkedGrant) {
     if (!checkRelayKey(node, relay, info.relay_pubkey))
         return null;
     rememberMinPoll(node, relay, info.limits.min_poll_ms); // H1: the daemon paces its relay pass by this floor
-    const s = { relay, info, f, ...(gate.token ? { grant: gate.token } : {}) };
+    const s = { relay, info, f, nexus, ...(gate.token ? { grant: gate.token } : {}) };
     const known = kv(node, `relay-epoch:${relay}`);
     if (known !== info.epoch) {
         if (known)
@@ -274,7 +281,8 @@ export async function relayOpen(node, relay, f = fetch, given, checkedGrant) {
         else
             node.store.set(`relay-epoch:${relay}`, info.epoch);
     }
-    await announceRotationsToRelay(node, s);
+    if (!nexus)
+        await announceRotationsToRelay(node, s);
     const enrolled = await ensureEnrolled(node, s);
     if (!enrolled)
         return null;
@@ -290,7 +298,7 @@ export async function relayOpen(node, relay, f = fetch, given, checkedGrant) {
         return null;
     }
     delKv(node, `relay-enrol-backoff:${relay}`);
-    await publishSenders(node, s);
+    s.sendersPublished = await publishSenders(node, s);
     setState(node, relay, { state: "ok", relay_fp: fingerprint(info.relay_pubkey), epoch: info.epoch, enc_ad_exp: ad.exp, v1_stale: ad.v1_stale, v1_down: ad.v1_down });
     return s;
 }
@@ -335,6 +343,8 @@ async function ensureEnrolled(node, s) {
         delKv(node, `relay-enrol-backoff:${s.relay}`); // a signed answer confirming the enrolment ends any backoff episode
         return "confirmed";
     }
+    if (s.nexus)
+        return false; // A mail grant admits this computer on the info hop. Never try legacy enrolment.
     // a likely clock skew stopped the last attempt: wait out the backoff (a signed answer above ends it at once)
     try {
         const bo = JSON.parse(kv(node, `relay-enrol-backoff:${s.relay}`) ?? "null");
@@ -397,7 +407,7 @@ async function ensureEncAd(node, s) {
     catch { /* retry v1 */ }
     const served = s.info.you?.enc_ad; // undefined: a relay older than T168 does not say
     // the v2 record (enc_pub, exp) and, unless the relay's /v1 is down, the v1 pair must name this host's current key
-    const drift = served === null || (served !== undefined && (served.enc_pub !== mine || (!down && served.v1 !== mine) || !served.exp || Date.parse(served.exp) <= now));
+    const drift = served === null || (served !== undefined && (served.enc_pub !== mine || (!s.nexus && !down && served.v1 !== mine) || !served.exp || Date.parse(served.exp) <= now));
     const stale = (v1Published) => !v1Published && served?.v1 && served.v1 !== mine ? fingerprint(served.v1) : null;
     if (cur && !drift && cur.host_pubkey === node.key.publicKey && cur.enc_pub === mine && cur.epoch === s.info.epoch && now - Date.parse(cur.iat) < ENC_AD_REFRESH_MS)
         return { ok: true, exp: cur.exp, v1_stale: stale(false), v1_down: down?.status ?? null };
@@ -409,9 +419,11 @@ async function ensureEncAd(node, s) {
         node.store.audit("relay.enc_publish_failed", { relay: s.relay, shape, status: r.status, error: String(r.json.error ?? "") });
         return { ok: false, status: r.status, detail: `${r.status}: ${String(r.json.error ?? "refused")}`.slice(0, 300), date: r.date };
     };
+    if (s.nexus && v2.status !== 200)
+        return refused(v2, "v2");
     if (v2.status !== 200 && v2.status !== 404)
         return refused(v2, "v2"); // 404: a relay older than T168
-    const v1 = await call(s, node, "POST", "/v1/relay/enc-key", { enc_pub: mine, sig: signData(node.key.privateKey, canonical({ v: 1, host: node.host, enc_pub: mine })) });
+    const v1 = s.nexus ? v2 : await call(s, node, "POST", "/v1/relay/enc-key", { enc_pub: mine, sig: signData(node.key.privateKey, canonical({ v: 1, host: node.host, enc_pub: mine })) });
     if (v1.status === 200) {
         if (down)
             delKv(node, downK);
@@ -451,22 +463,24 @@ async function announceRotationsToRelay(node, s) {
         }
     }
 }
-/** Tell the relay which sender keys we accept: our approved peers (spec §2). Only fake keys are kept out; republished
- *  whenever the peer set changes. */
+/** Tell the relay which sender keys we accept: our approved peers (spec §2) and the Cleo Nexus sender the owner admitted
+ *  (T1141). Only fake keys are kept out; republished whenever that set changes. */
 async function publishSenders(node, s) {
-    const all = [...new Set(node.peers().filter((p) => p.state === "approved").map((p) => p.pubkey))].sort();
+    const nexus = admittedNexusSender(node);
+    const all = s.nexus ? [s.nexus.pubkey] : [...new Set([...node.peers().filter((p) => p.state === "approved").map((p) => p.pubkey), ...(nexus ? [nexus.pubkey] : [])])].sort();
     if (all.length > 1024)
         node.store.audit("relay.senders_truncated", { relay: s.relay, peers: all.length, kept: 1024 });
     const senders = all.slice(0, 1024);
     const digest = createHash("sha256").update(`${node.key.publicKey}:${senders.join(",")}`).digest("hex"), k = `relay-senders:${s.relay}`;
     if (kv(node, k) === digest)
-        return;
+        return true;
     const list = { v: 1, type: "relay-senders", host_pubkey: node.key.publicKey, senders, iat: new Date().toISOString() };
     const r = await call(s, node, "POST", "/v2/relay/senders", { list, sig: signData(node.key.privateKey, canonical(list)) });
     if (r.status === 200)
         node.store.set(k, digest);
     else
         node.store.audit("relay.senders_failed", { relay: s.relay, status: r.status, error: String(r.json.error ?? "") });
+    return r.status === 200;
 }
 /** The reason prefix doctor reports as a replayed (rolled-back) enc-key ad. */
 export const ROLLBACK_REASON = "rolled back";
@@ -511,10 +525,8 @@ export function relayEncVerdict(node, peer, status, got) {
 }
 /** A peer's enc key: the pinned one, else the relay's copy only as a signed, current v2 ad by the peer's pinned host key
  *  naming that key and host (T032, T168). Tampered, expired, wrong-peer, unsigned and unexpiring v1 ads are refused. */
-async function peerEnc(node, s, host) {
-    const p = node.approvedPeer(host);
-    if (!p)
-        return null;
+async function peerEnc(node, s, p) {
+    const { host } = p;
     if (p.enc_pub)
         return relayEncVerdict(node, p, 200, { enc_pub: p.enc_pub }); // pinned (LAN or rotation): no relay ad needed
     const r = await call(s, node, "GET", `/v2/relay/enc-key?pubkey=${encodeURIComponent(p.pubkey)}`);
@@ -541,19 +553,24 @@ function validAccept(s, node, r, itemId, target, wireHash) {
 export async function relayPushOutbox(node, s, now = Date.now(), only) {
     // only: push just this message's rows (owner relay-move --via); the daemon passes none.
     const rows = node.store.db.prepare(`SELECT o.msg_id, o.host, o.created_at, m.envelope FROM outbox o JOIN messages m ON m.id=o.msg_id
-    WHERE o.attempts >= ? AND o.next_at <= ? AND (? IS NULL OR o.msg_id = ?) ORDER BY o.created_at LIMIT ?`).all(RELAY_AFTER_ATTEMPTS, iso(now), only ?? null, only ?? null, s.info.limits.max_batch);
+    LEFT JOIN nexus_mail n ON n.msg_id=o.msg_id AND n.host=o.host
+    WHERE ${s.nexus ? "n.relay=? AND n.pubkey=?" : "n.msg_id IS NULL AND o.attempts>=?"}
+    AND o.next_at <= ? AND (? IS NULL OR o.msg_id = ?) ORDER BY o.created_at LIMIT ?`)
+        .all(...(s.nexus ? [s.relay, s.nexus.pubkey] : [RELAY_AFTER_ATTEMPTS]), iso(now), only ?? null, only ?? null, s.info.limits.max_batch);
     const batch = [];
     for (const row of rows) {
-        const peer = node.approvedPeer(row.host);
-        if (!peer)
+        const peer = s.nexus ?? node.approvedPeer(row.host);
+        if (!peer || peer.host !== row.host)
             continue;
+        if (s.nexus)
+            node.store.db.prepare("UPDATE outbox SET attempts=attempts+1 WHERE msg_id=? AND host=?").run(row.msg_id, row.host);
         let w = node.store.db.prepare("SELECT target_pubkey, wire, wire_hash FROM relay_wire WHERE msg_id=? AND host=? AND relay=?").get(row.msg_id, row.host, s.relay);
         if (w && w.target_pubkey !== peer.pubkey) { // the peer rotated its key: seal again for the new key
             node.store.db.prepare("DELETE FROM relay_wire WHERE msg_id=? AND host=? AND relay=?").run(row.msg_id, row.host, s.relay);
             w = undefined;
         }
         if (!w) {
-            const enc = await peerEnc(node, s, row.host);
+            const enc = await peerEnc(node, s, peer);
             if (!enc)
                 continue; // never push a plaintext body (ADR-035)
             const wire = Buffer.from(JSON.stringify(sealEnvelope(JSON.parse(row.envelope), enc, node.host, node.key.publicKey, node.key.privateKey)));
@@ -576,7 +593,7 @@ export async function relayPushOutbox(node, s, now = Date.now(), only) {
         if (!a) {
             if (res?.status?.startsWith("rejected")) {
                 rejected++;
-                node.store.audit("relay.push_rejected", { relay: s.relay, msg: b.row.msg_id, host: b.row.host, status: res.status });
+                node.store.audit("relay.push_rejected", { relay: s.relay, msg: b.row.msg_id, host: b.row.host, status: s.nexus ? "rejected" : res.status });
             }
             continue; // the LAN pass applies the shared backoff; the row stays until a valid accept
         }
@@ -595,13 +612,18 @@ export async function relayPushOutbox(node, s, now = Date.now(), only) {
 }
 /** Delivery receipts owed to hosts the LAN could not reach go over the relay as `receipt` items (spec §9). */
 export async function relayPushReceipts(node, s, now = Date.now()) {
-    const rows = node.store.db.prepare(`SELECT seq,msg_id,agent,host,state,note,at FROM receipt_outbox WHERE attempts >= ? AND next_at <= ? ORDER BY seq LIMIT ?`)
-        .all(RELAY_AFTER_ATTEMPTS, iso(now), s.info.limits.max_batch);
+    const sender = admittedNexusSender(node);
+    const rows = node.store.db.prepare(`SELECT o.seq,o.msg_id,o.agent,o.host,o.state,o.note,o.at,n.pubkey FROM receipt_outbox o
+    LEFT JOIN nexus_mail n USING(msg_id,host) WHERE o.next_at<=? AND
+    ((n.relay=? AND n.pubkey=? AND n.host=?) OR (? AND n.msg_id IS NULL AND o.attempts>=?)) ORDER BY o.seq LIMIT ?`)
+        .all(iso(now), s.relay, sender?.pubkey ?? null, sender?.host ?? null, Number(!s.nexus), RELAY_AFTER_ATTEMPTS, s.info.limits.max_batch);
     const items = [];
     for (const row of rows) {
-        const peer = node.approvedPeer(row.host);
-        if (!peer)
+        const peer = row.pubkey ? sender : node.approvedPeer(row.host);
+        if (!peer || peer.host !== row.host || (row.pubkey && row.pubkey !== peer.pubkey))
             continue;
+        if (row.pubkey)
+            node.store.db.prepare("UPDATE receipt_outbox SET attempts=attempts+1 WHERE seq=?").run(row.seq);
         // signed once and kept: a re-signed receipt (e.g. a did recorded later) would be a conflict at the relay
         let w = node.store.db.prepare("SELECT item_id, wire FROM relay_receipt_wire WHERE seq=?").get(row.seq);
         if (!w) {
@@ -665,19 +687,22 @@ function resendReceipts(node, msgId) {
       AND d.state IN ${DELIVERED} AND NOT EXISTS (SELECT 1 FROM receipt_outbox r WHERE r.msg_id=d.msg_id AND r.agent=d.agent)`).run(iso(Date.now()), msgId);
 }
 /** Process one relay item. True when it is done (accepted, duplicate or quarantined). */
-function processItem(node, relay, epoch, it) {
+function processItem(node, relay, epoch, it, nexus) {
     const wire = Buffer.from(it.wire_b64, "base64");
     let result;
     try {
         const v = JSON.parse(wire.toString("utf8"));
-        if (it.kind === "envelope") {
+        if (nexus && it.kind !== "expired" && (it.sender_pubkey !== nexus.pubkey || !nexusSenderAdmitted(node, nexus.host, nexus.pubkey)))
+            result = "rejected:unapproved Nexus sender";
+        else if (it.kind === "envelope") {
             const e = v;
-            result = node.receive(e, envelopeHost(e));
+            result = nexus && (envelopeHost(e) !== nexus.host || node.approvedPeer(nexus.host))
+                ? "rejected:wrong Nexus sender" : node.receive(e, envelopeHost(e), relay);
             if (result === "duplicate")
                 resendReceipts(node, e.id);
         }
         else if (it.kind === "receipt")
-            result = acceptReceipt(node, v, null);
+            result = acceptReceipt(node, v, null, nexus && { ...nexus, relay });
         else if (it.kind === "expired")
             result = applyExpiryNotice(node, relay, v, it.sender_pubkey);
         else
@@ -812,7 +837,7 @@ export function retryUnpairedQuarantine(node, relay) {
 }
 /** Pull, process in seq order, checkpoint, then ack (spec §4). Returns how many items were accepted. */
 export async function relayReceive(node, s) {
-    let accepted = retryUnpairedQuarantine(node, s.relay);
+    let accepted = s.nexus ? 0 : retryUnpairedQuarantine(node, s.relay);
     for (let page = 0; page < PAGES_PER_TICK; page++) {
         const pos = position(node, s);
         const r = await call(s, node, "GET", `/v2/relay/items?after=${pos.through}&limit=${s.info.limits.max_pull}&epoch=${encodeURIComponent(pos.epoch)}`);
@@ -836,7 +861,7 @@ export async function relayReceive(node, s) {
         for (const it of [...(body.items ?? [])].sort((a, b) => a.seq - b.seq)) {
             if (it.seq <= through)
                 continue;
-            const res = processItem(node, s.relay, body.epoch, it);
+            const res = processItem(node, s.relay, body.epoch, it, s.nexus);
             if (res === "accepted")
                 accepted++;
             through = it.seq;

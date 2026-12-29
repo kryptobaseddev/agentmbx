@@ -117,6 +117,17 @@ test("the CLI refuses a never-held name unless the owner deliberately creates th
   const r = JSON.parse(made.stdout) as SendOut;
   assert.equal(byAddr(r, "later-agent@alpha").state, "offline");
   assert.equal(n.inbox("later-agent").length, 1);
+  // T1162: what the new mailbox is travels with its first message. The options need --new-mailbox; a refused kind sends nothing.
+  const worker = ["send", "--as", "shell-boss", "--to", "t77-worker", "--subject", "s", "-m", "b"];
+  const bare = cli(...worker, "--mailbox-task", "T77");
+  assert.equal(bare.status, 2); assert.match(bare.stderr, /need --new-mailbox/);
+  const denied = cli(...worker, "--new-mailbox", "--mailbox-lifetime", "persistent");
+  assert.equal(denied.status, 1, denied.stderr); assert.match(denied.stderr, /only the lead of t77-worker's project or the owner/);
+  assert.deepEqual([n.inbox("t77-worker").length, n.mailboxKind("t77-worker").lifetime], [0, null]);
+  const prepared = cli(...worker, "--new-mailbox", "--mailbox-role", "worker", "--mailbox-task", "T77", "--json");
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.deepEqual(n.mailboxKind("t77-worker"), { lifetime: "ephemeral", role: "worker", task: "T77" });
+  assert.equal(n.inbox("t77-worker").length, 1);
 });
 
 test("a crashed or silent holder reads offline at send time, and a quiet shared conversation says so (T204 review)", async (t) => {

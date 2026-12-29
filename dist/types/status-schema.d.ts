@@ -128,9 +128,9 @@ export interface AgentsV1 {
         project: string | null;
         /** `project: "*"` was asked: personas of every project. */
         all_projects: boolean;
-        /** `all: true` was asked: retired and generated names are listed too. */
+        /** `all: true` was asked: the names nobody holds are listed too. */
         include_hidden: boolean;
-        /** Rows in scope that the default view left out (retired or generated, and not live or idle). */
+        /** Rows in scope that the default view left out (local, neither live nor idle, and not persistent). */
         hidden: number;
     };
     /** This session's project lead only, as before; other projects' leads are rows with `lead_of`. */

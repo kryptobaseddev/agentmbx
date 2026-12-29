@@ -127,23 +127,36 @@ export function resolveRelayGrant(node: MbxNode, relay: string, o: { env?: NodeJ
     }
     token = r.token;
   } else token = src.literal!;
+  const view = checkRelayGrant(node, token, here.project, o.now ?? Date.now(), false, src.file);
+  return "code" in view ? { kind: "bad", problem: view, source: src.kind, refreshable }
+    : { kind: "ok", token, source: src.kind, refreshable, view };
+}
+
+/** Check local grant claims before use. Organization mail requires one project, an exact host and at most one day. */
+export function checkRelayGrant(node: MbxNode, token: string, project: string, nowMs: number, mail: boolean, file?: string): GrantView | GrantProblem {
+  const bad = (code: GrantProblemCode, message: string, fix: string): GrantProblem => ({ code, message, fix });
   if (token.length > RELAY_LIMITS.maxGrantChars) return bad("too-long", "the grant is longer than the relay's " + RELAY_LIMITS.maxGrantChars + " character limit", fixMint);
   const c = JWS.test(token) ? peekGrant(token) : null;
-  if (!c) return bad("malformed", "the configured value is not a grant_v1 (compact JWS with typ grant_v1)", src.file ? "rewrite " + src.file + ": " + fixMint : "set MBX_RELAY_GRANT to a grant_v1, or use MBX_RELAY_GRANT_FILE");
-  const now = Math.floor((o.now ?? Date.now()) / 1000), exp = c.exp, iat = c.iat;
-  if (typeof exp !== "number" || typeof iat !== "number") return bad("malformed", "the grant has no usable iat/exp", fixMint);
+  if (!c) return bad("malformed", "the configured value is not a grant_v1 (compact JWS with typ grant_v1)", file ? "rewrite " + file + ": " + fixMint : "set MBX_RELAY_GRANT to a grant_v1, or use MBX_RELAY_GRANT_FILE");
+  const now = Math.floor(nowMs / 1000), exp = c.exp, iat = c.iat;
+  if (typeof exp !== "number" || typeof iat !== "number" || Math.abs(exp) > 8.64e12 || Math.abs(iat) > 8.64e12) return bad("malformed", "the grant has no usable iat/exp", fixMint);
+  if (mail && (!Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) || exp <= iat || exp - iat > 86_400 ||
+    (c.nbf !== undefined && (!Number.isSafeInteger(c.nbf) || Number(c.nbf) >= exp)) ||
+    c.host_name !== node.host || !Array.isArray(c.project_ids) || c.project_ids.length !== 1 || c.project_ids[0] !== project))
+    return bad("malformed", "invalid Nexus mail grant", fixMint);
   const stamp = (s: number) => new Date(s * 1000).toISOString();
-  const refreshNote = src.file ? "; the daemon re-reads " + src.file + " on every relay pass, so a refreshed grant takes effect by itself" : "; MBX_RELAY_GRANT is a fixed value, so replace it (or switch to MBX_RELAY_GRANT_FILE so it refreshes)";
+  const refreshNote = file ? "; the daemon re-reads " + file + " on every relay pass, so a refreshed grant takes effect by itself" : "; MBX_RELAY_GRANT is a fixed value, so replace it (or switch to MBX_RELAY_GRANT_FILE so it refreshes)";
   if (exp <= now) return bad("expired", "the Nexus grant expired at " + stamp(exp) + refreshNote, fixMint);
   const nbf = c.nbf;
+  if (typeof nbf === "number" && Math.abs(nbf) > 8.64e12) return bad("malformed", "the grant has no usable nbf", fixMint);
   if ((typeof nbf === "number" && nbf > now + GRANT_SKEW_S) || iat > now + GRANT_SKEW_S)
     return bad("not-yet-valid", "the Nexus grant is not valid until " + stamp(typeof nbf === "number" ? Math.max(nbf, iat) : iat) + " by this host's clock", "check this host's clock (it must agree with the relay's within 60 s)");
   const projects = Array.isArray(c.project_ids) ? c.project_ids.filter((x): x is string => typeof x === "string") : [];
-  if (!projects.includes(here.project)) return bad("wrong-project", "the grant admits " + (projects.join(", ") || "no project") + ", not " + here.project, "ask Nexus for a grant that covers project " + here.project);
+  if (!projects.includes(project)) return bad("wrong-project", "the grant admits " + (projects.join(", ") || "no project") + ", not " + project, "ask Nexus for a grant that covers project " + project);
   if (c.ed25519_pub !== node.key.publicKey) return bad("wrong-key", "the grant certifies a different host key than this daemon's (the relay requires the hop to be signed by the key the grant names)",
     "use the grant Nexus issued for this daemon's host enrolment (this host's key is " + node.key.publicKey.slice(0, 8) + "…), or run the CLEO listener, whose key is the one Nexus enrolled");
   if (typeof c.host_name === "string" && c.host_name !== node.host) return bad("wrong-host", "the grant is for host name " + c.host_name + ", but this daemon's host is " + node.host, "rename this host to " + c.host_name + " (config.json host) or use the grant issued for " + node.host);
-  return { kind: "ok", token, source: src.kind, refreshable, view: { exp, iat, projects, ...(typeof c.trust_class === "string" ? { trust_class: c.trust_class } : {}), ...(typeof c.host_name === "string" ? { host_name: c.host_name } : {}) } };
+  return { exp, iat, projects, ...(typeof c.trust_class === "string" ? { trust_class: c.trust_class } : {}), ...(typeof c.host_name === "string" ? { host_name: c.host_name } : {}) };
 }
 
 /** Wire codes relay-cf answers on a grant hop (relay-do.ts), mapped to what the owner should do. */

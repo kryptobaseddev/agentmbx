@@ -3,7 +3,8 @@
 import { canonical, fingerprint } from "./crypto.ts";
 import { pushPolicy } from "./http.ts";
 import type { MbxNode } from "./node.ts";
-import { approveOnPhone, type NexusDeps } from "./owner-approval-nexus.ts";
+import type { NexusDeps } from "./nexus-types.ts";
+import { approveOnPhone } from "./owner-approval-nexus.ts";
 import { toB64u } from "./owner-approval.ts";
 import { ownerAutonomy, ownerInfo, ownerSignCanonical } from "./owner.ts";
 import { issueSigned, latestDevice, latestDeviceByHost, makeDevice, policySummary, type DeviceRecordV2 } from "./policy.ts";

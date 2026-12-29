@@ -79,7 +79,9 @@ test("AC1: state comes from verified holder processes, not from last_seen", (t) 
   w.node.store.set(activityKey("p-quiet"), JSON.stringify({ at: w.NOW - 11 * 60_000, shared: true }));
   void live; void quiet;
 
-  const r = w.roster({ project: A });
+  // T1162: the default view lists who is there and counts the offline one; all:true lists it with the reason.
+  assert.deepEqual([names(w.roster({ project: A })), w.roster({ project: A }).scope.hidden], [["p-live", "p-quiet", "p-unsure"], 1]);
+  const r = w.roster({ project: A, all: true });
   // Every row was registered just now, so a last_seen-based roster would call all four live.
   for (const n of ["p-live", "p-dead", "p-quiet", "p-unsure"]) assert.ok(Date.parse(row(r, n).last_seen!) > w.NOW - 60_000, `${n} was seen a moment ago`);
   assert.deepEqual(Object.fromEntries(r.agents.map((a) => [a.name, a.state])),
@@ -164,11 +166,12 @@ test("AC4: retired and generated names are hidden unless live or idle; all:true 
   assert.equal(r.scope.hidden, 2);
   assert.equal(r.scope.include_hidden, false);
   assert.equal(row(r, "agent-9f8e7d6c5b").registered, false);
-  assert.match(rosterText(r), /2 retired or generated name\(s\) hidden; pass all:true/);
+  assert.match(rosterText(r), /\n\+ 2 more \(not live and not persistent; all:true shows them\)\n/);
 
   const all = w.roster({ project: A, all: true });
   assert.deepEqual(names(all).sort(), ["agent-9f8e7d6c5b", "agent-a1b2c3d4e5", "kept", "old-retired"]);
   assert.equal(all.scope.hidden, 0);
+  assert.doesNotMatch(rosterText(all), /more \(/, "nothing hidden: no count line");
   assert.equal(all.scope.include_hidden, true);
   assert.deepEqual([row(all, "old-retired").retired, row(all, "old-retired").state], [true, "offline"]);
   assert.equal(row(all, "agent-a1b2c3d4e5").registered, false);
@@ -224,12 +227,14 @@ test("seen_here (lead decision): a live or idle holder working in this folder is
   const before = members();
 
   const r = w.roster({ project: A, self: "a-dev" });
-  assert.deepEqual(names(r).sort(), ["a-dev", "idle-visitor", "me", "sleeper", "visitor"], "members plus the live or idle holders working here (me is one of them unless it is the caller)");
+  assert.deepEqual(names(r).sort(), ["a-dev", "idle-visitor", "me", "visitor"], "live members plus the live or idle holders working here (me is one of them unless it is the caller); T1162: the member nobody holds is counted");
+  assert.equal(r.scope.hidden, 1);
+  assert.ok(names(w.roster({ project: A, self: "a-dev", all: true })).includes("sleeper"));
   assert.equal(row(r, "me").seen_here, true);
   assert.deepEqual([row(r, "visitor").state, row(r, "visitor").seen_here, row(r, "visitor").projects], ["live", true, [B]], "flagged, and still only a member of B");
   assert.deepEqual([row(r, "idle-visitor").state, row(r, "idle-visitor").seen_here], ["idle", true]);
   assert.equal(row(r, "a-dev").seen_here, false, "a member is not flagged");
-  assert.equal(row(r, "sleeper").seen_here, false);
+  assert.equal(row(w.roster({ project: A, self: "a-dev", all: true }), "sleeper").seen_here, false);
   assert.deepEqual(members(), before, "nothing was written to identity_projects (T538 stands)");
   assert.match(rosterText(r).split("\n").find((l) => l.startsWith("visitor@alpha"))!, /seen here \(not a member\)/);
   assert.doesNotMatch(rosterText(r).split("\n").find((l) => l.startsWith("a-dev@alpha"))!, /seen here/);
@@ -237,7 +242,7 @@ test("seen_here (lead decision): a live or idle holder working in this folder is
   assert.deepEqual(validateAgentsV1(r), [], "still conforms to mbx.agents/v1");
   const mine = w.roster({ project: A, self: "me" });
   assert.deepEqual([row(mine, "me").self, row(mine, "me").seen_here], [true, false], "the same persona as the caller is (you), not flagged");
-  const all = w.roster({ project: A, ask: "*" });
+  const all = w.roster({ project: A, ask: "*", all: true }); // all: the offline rows below are otherwise only counted (T1162)
   assert.equal(row(all, "visitor").seen_here, true, "the flag does not depend on the view");
   assert.equal(row(all, "once-here").seen_here, false);
   assert.equal(row(all, "elsewhere").seen_here, false);
@@ -266,7 +271,7 @@ test("T497: a live local row shows the session task and lane; a remote row leave
   setSessionPresence(w.node, { cli: "claude", sessionId: "s-was-on-task", task: "T497", lane: "implementation" });
   w.node.store.db.prepare("INSERT INTO agents (name,host,role) VALUES ('far-dev','beta','builder')").run();
 
-  const r = w.roster({ project: A, ask: "*" });
+  const r = w.roster({ project: A, ask: "*", all: true }); // all: the offline row is otherwise only counted (T1162)
   assert.deepEqual([row(r, "on-task").task, row(r, "on-task").lane], ["T497", "implementation"]);
   assert.equal(row(r, "plain").task, undefined);
   assert.equal(row(r, "plain").lane, undefined);

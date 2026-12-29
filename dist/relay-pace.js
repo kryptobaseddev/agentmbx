@@ -64,22 +64,25 @@ const idleFactor = (env = process.env) => bounded(env.MBX_RELAY_IDLE_FACTOR, 1, 
 export const DEFAULT_RELAY_IDLE_MAX_MS = 60_000;
 const idleMax = (env = process.env) => bounded(env.MBX_RELAY_IDLE_MAX_MS, 500, 24 * MAX_POLL_MS) ?? DEFAULT_RELAY_IDLE_MAX_MS;
 /** Outbound rows the relay should take now (the same selection relayPushOutbox / relayPushReceipts make). */
-export function relayWorkDue(node, now = Date.now()) {
+export function relayWorkDue(node, now = Date.now(), relay, mail) {
     const at = iso(now);
-    return !!node.store.db.prepare("SELECT 1 FROM outbox WHERE attempts >= ? AND next_at <= ? LIMIT 1").get(RELAY_AFTER_ATTEMPTS, at)
-        || !!node.store.db.prepare("SELECT 1 FROM receipt_outbox WHERE attempts >= ? AND next_at <= ? LIMIT 1").get(RELAY_AFTER_ATTEMPTS, at);
+    return ["outbox", "receipt_outbox"].some(table => mail
+        ? !!node.store.db.prepare(`SELECT 1 FROM ${table} o JOIN nexus_mail n USING(msg_id,host)
+      WHERE n.relay=? AND n.pubkey=? AND o.attempts=0 AND o.next_at<=? LIMIT 1`).get(relay, mail.pubkey, at)
+        : !!node.store.db.prepare(`SELECT 1 FROM ${table} o LEFT JOIN nexus_mail n USING(msg_id,host)
+      WHERE n.msg_id IS NULL AND o.attempts>=? AND o.next_at<=? LIMIT 1`).get(RELAY_AFTER_ATTEMPTS, at));
 }
-export function relayDue(node, relay, now = Date.now(), env = process.env) {
+export function relayDue(node, relay, now = Date.now(), env = process.env, mail) {
     const p = paceOf(node, relay);
     const base = relayPollMs(node, relay, env);
-    const interval = Math.min(base * 2 ** p.idle, base * idleFactor(env), Math.max(base, idleMax(env)));
+    const interval = mail ? base : Math.min(base * 2 ** p.idle, base * idleFactor(env), Math.max(base, idleMax(env)));
     if (now < p.retryAfter)
         return { due: false, why: "retry-after", interval_ms: interval, next_at: p.retryAfter };
     if (p.last === -Infinity)
         return { due: true, why: "first", interval_ms: interval, next_at: now };
     if (now - p.last >= interval)
         return { due: true, why: "interval", interval_ms: interval, next_at: now };
-    if (relayWorkDue(node, now))
+    if (relayWorkDue(node, now, relay, mail))
         return { due: true, why: "outbound", interval_ms: interval, next_at: now };
     return { due: false, why: "wait", interval_ms: interval, next_at: p.last + interval };
 }
@@ -96,7 +99,7 @@ export function retryAfterMs(v, now = Date.now()) {
  */
 export async function relayTick(node, relay, o = {}) {
     const now = o.now ?? Date.now(), env = o.env ?? process.env, f0 = o.f ?? fetch;
-    const due = relayDue(node, relay, now, env);
+    const due = relayDue(node, relay, now, env, o.mail?.sender);
     if (!due.due)
         return { ran: false, due };
     const p = paceOf(node, relay);
@@ -109,7 +112,7 @@ export async function relayTick(node, relay, o = {}) {
             limited = Math.max(limited ?? 0, retryAfterMs(res.headers.get("retry-after"), now) ?? relayPollMs(node, relay, env) * idleFactor(env));
         return res;
     };
-    const route = await relayRoute(node, relay, f).catch((e) => ({ mode: "skip", why: e.message }));
+    const route = await relayRoute(node, relay, f, o.mail).catch((e) => ({ mode: "skip", why: o.mail ? "Nexus mail route unavailable" : e.message }));
     let moved = 0;
     if (route.mode === "v2") {
         const pushed = await relayPushOutbox(node, route.session, now);

@@ -16,6 +16,9 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
+import { bindNexusMail, nexusMailRoute } from "./nexus-mail.ts";
+import { admittedNexusSender, NEXUS_MAIL_ASK, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.ts";
+import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.ts";
@@ -122,6 +125,60 @@ export const AGY_NO_PUSH =
 /** Adapter boundary (T067): node core never imports kimi-web; the adapter registers the real check in wake-check. */
 const sessionWakeable = (x: { cli: string; session_id: string; pid?: number | null; channel?: number | boolean }): boolean =>
   !!x.channel || ((WAKEABLE.has(x.cli) || (x.cli === "kimi" && kimiHostedCheck(x.pid))) && !x.session_id.startsWith("mcp-"));
+
+// ---- mailbox lifetime (T1162) ------------------------------------------------------------------------------------------
+/** A mailbox is persistent (a named, long-lived role) or ephemeral (short-lived: a task worker's). */
+export const MAILBOX_LIFETIMES = ["persistent", "ephemeral"] as const;
+export type MailboxLifetime = (typeof MAILBOX_LIFETIMES)[number];
+/** The agreed limits of the two labels (CLEO T16374, cleo-nexus T468). */
+export const MAILBOX_ROLE_MAX = 64;
+export const MAILBOX_TASK_RE = /^T[0-9]{1,7}$/;
+/**
+ * What the lead or the owner recorded for one mailbox. `lifetime` null means not set. `ended` is written when an ephemeral
+ * mailbox was handed over: what presence still needs once the mailbox's own rows are retired.
+ */
+export interface MailboxKind {
+  lifetime: MailboxLifetime | null; role: string | null; task: string | null; by: string | null; at: string | null;
+  ended?: { at: string; harness: string | null; project_ids: string[] };
+}
+export const mailboxKindKey = (name: string) => `mailbox-kind:${name}`;
+
+/** One stored record; null for a missing or unusable one (the mailbox then reads as not set). */
+export function parseMailboxKind(raw: string | null | undefined): MailboxKind | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!v || typeof v !== "object") return null;
+    const text = (x: unknown) => (typeof x === "string" && x ? x : null);
+    const e = v.ended as { at?: unknown; harness?: unknown; project_ids?: unknown } | undefined;
+    return {
+      lifetime: (MAILBOX_LIFETIMES as readonly unknown[]).includes(v.lifetime) ? v.lifetime as MailboxLifetime : null,
+      role: text(v.role)?.slice(0, MAILBOX_ROLE_MAX) ?? null, task: typeof v.task === "string" && MAILBOX_TASK_RE.test(v.task) ? v.task : null,
+      by: text(v.by), at: text(v.at),
+      ...(e && typeof e.at === "string" && Number.isFinite(Date.parse(e.at)) ? { ended: { at: e.at, harness: text(e.harness),
+        project_ids: Array.isArray(e.project_ids) ? e.project_ids.filter((p): p is string => typeof p === "string") : [] } } : {}),
+    };
+  } catch { return null; }
+}
+
+/**
+ * The lifetime lists show: the recorded one, else persistent for an appointed lead (appointedLeads), else null (not set).
+ * A role never decides it: a session gives itself its role (mbx_identity register), so "lead" there is only a label.
+ */
+export const mailboxLifetime = (kind: Pick<MailboxKind, "lifetime"> | null | undefined, appointedLead: boolean): MailboxLifetime | null =>
+  kind?.lifetime ?? (appointedLead ? "persistent" : null);
+
+/**
+ * The agents that a lead record or a lead seat names as a lead on `host`: the owner-signed records (project_leads) and the
+ * seat appointments (lead_seats), each verified when it was stored. One read for a whole pass over mailboxes. Only the listing
+ * default above rests on it, so a lead whose term ended still reads as persistent; who leads now, and what a lead may do, stays
+ * with leadFor and projectsLedBy.
+ */
+export function appointedLeads(db: Store["db"], host: string): Set<string> {
+  const rows = db.prepare(`SELECT json_extract(record,'$.agent') a FROM project_leads WHERE json_extract(record,'$.host')=?1
+    UNION SELECT json_extract(record,'$.agent') FROM lead_seats WHERE record IS NOT NULL AND json_extract(record,'$.host')=?1`).all(host) as { a: string | null }[];
+  return new Set(rows.map((r) => r.a).filter((a): a is string => typeof a === "string"));
+}
 
 export const defaultHome = () => process.env.MBX_HOME || join(homedir(), ".local", "share", "agentmbx");
 
@@ -891,6 +948,12 @@ export class MbxNode {
       }
       if (host) {
         if (host === this.host) { local.add(name); targets.push({ to: t, name, ...renamed, ...(forReceive || this.knownLocalName(name) ? {} : { unknown: true as const }) }); }
+        else if (!forReceive && NEXUS_HOST_RE.test(host) && (!approved.includes(host) || admittedNexusSender(this)?.host === host)) {
+          if (approved.includes(host)) throw new Error(`Conflicting paired host and Cleo Nexus sender for ${host}`);
+          if (!NAME_RE.test(name) || t !== `${name}@${host}` || nexusMailRoute(this)?.host !== host)
+            throw new Error(`No approved Cleo Nexus mail route for ${t}. ${NEXUS_MAIL_ASK}`);
+          remote.add(host); targets.push({ to: t, name, host });
+        }
         else if (!forReceive) { if (approved.includes(host)) { remote.add(host); targets.push({ to: t, name, host }); } else warnings.push(`${t}: host ${host} is not paired`); }
         continue;
       }
@@ -967,6 +1030,60 @@ export class MbxNode {
       || q("SELECT 1 FROM project_mailboxes WHERE slot=?", name);
   }
 
+  // ---- mailbox lifetime (T1162) --------------------------------------------------------------
+  /** Every recorded mailbox kind, by mailbox name. */
+  mailboxKinds(): Map<string, MailboxKind> {
+    const out = new Map<string, MailboxKind>();
+    for (const r of this.store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'mailbox-kind:*'").all() as { k: string; v: string }[]) {
+      const kind = parseMailboxKind(r.v);
+      if (kind) out.set(r.k.slice(mailboxKindKey("").length), kind);
+    }
+    return out;
+  }
+
+  /** One mailbox's lifetime, role and task as lists show them. A role the lead or the owner recorded wins over the registered one. */
+  mailboxKind(name: string): { lifetime: MailboxLifetime | null; role: string | null; task: string | null } {
+    const kind = parseMailboxKind(this.store.get(mailboxKindKey(name)));
+    const registered = this.store.db.prepare("SELECT (SELECT role FROM identities WHERE name=?1) i, (SELECT role FROM agents WHERE name=?1 AND host=?2) a").get(name, this.host) as { i: string | null; a: string | null };
+    const role = kind?.role ?? registered.i ?? registered.a ?? null;
+    return { lifetime: mailboxLifetime(kind, appointedLeads(this.store.db, this.host).has(name)), role, task: kind?.task ?? null };
+  }
+
+  /**
+   * Record a mailbox's lifetime, role and task. `by` is who asks; the calling surface establishes it, exactly as it does a
+   * send's `from`, and says `unverified` for a name nobody proved with a lease (it then counts as nobody's lead).
+   * The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
+   * mailbox that does not exist yet. Anyone else may only prepare a mailbox that does not exist yet as ephemeral (the mailbox
+   * of a worker it starts): a worker never makes itself, or any other mailbox, persistent, and never changes a recorded kind.
+   * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it. A role set here is
+   * a label like any other: only an appointment or a recorded lifetime makes a mailbox persistent.
+   * No wake, claim or permission reads this record.
+   */
+  setMailboxKind(name: string, set: { lifetime?: MailboxLifetime; role?: string; task?: string | null }, by: { owner: true } | { agent: string; unverified?: boolean }, now = new Date()): { lifetime: MailboxLifetime | null; role: string | null; task: string | null } {
+    const refuse = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
+    if (!NAME_RE.test(name) || name === "owner" || isSlotName(name)) refuse("USAGE_ERROR", `"${name}" is not a mailbox that can be persistent or ephemeral`);
+    if (set.lifetime !== undefined && !MAILBOX_LIFETIMES.includes(set.lifetime)) refuse("USAGE_ERROR", `a mailbox lifetime is ${MAILBOX_LIFETIMES.join(" or ")}`);
+    if (set.role !== undefined && (!set.role.trim() || set.role.length > MAILBOX_ROLE_MAX || /\p{Cc}/u.test(set.role))) refuse("USAGE_ERROR", `a mailbox role is 1 to ${MAILBOX_ROLE_MAX} characters on one line`);
+    if (typeof set.task === "string" && !MAILBOX_TASK_RE.test(set.task)) refuse("USAGE_ERROR", `"${set.task}" is not a task id (T and 1 to 7 digits)`);
+    const actor = "owner" in by ? "owner" : by.agent;
+    return this.store.tx(() => {
+      const prior = parseMailboxKind(this.store.get(mailboxKindKey(name)));
+      const lifetime = set.lifetime ?? prior?.lifetime ?? (set.task ? "ephemeral" : null);
+      if (!("owner" in by)) {
+        const isNew = !prior && !this.establishedLocalName(name);
+        const led = new Set(by.unverified ? [] : projectsLedBy(this, by.agent, now).map((p) => p.key)), keys = projectKeysOf(this.store, name);
+        const lead = led.size > 0 && (isNew || (keys.length === 1 && led.has(keys[0]!)));
+        if (!lead && !(isNew && lifetime === "ephemeral")) {
+          refuse("MAILBOX_KIND_DENIED", `only the lead of ${name}'s project or the owner sets whether it is persistent or ephemeral; ${actor} may only prepare a new mailbox as ephemeral`);
+        }
+      }
+      const next = { lifetime, role: set.role ?? prior?.role ?? null, task: set.task === undefined ? prior?.task ?? null : set.task };
+      this.store.set(mailboxKindKey(name), JSON.stringify({ ...next, by: actor, at: now.toISOString(), ...(prior?.ended ? { ended: prior.ended } : {}) }));
+      this.store.audit("mailbox.kind", { name, ...next, by: actor });
+      return this.mailboxKind(name);
+    });
+  }
+
   // ---- send / receive ----------------------------------------------------------------------
   revoked(): Set<string> { return new Set((this.store.db.prepare("SELECT id FROM grants WHERE revoked=1").all() as { id: string }[]).map((r) => r.id)); }
 
@@ -995,8 +1112,14 @@ export class MbxNode {
     const lead = prebuilt ? { to: d.to, leadAddress: null } : resolveLeadRecipients(this, fromName, d.to, d.project);
     // T493: a bare project name becomes the project mailbox's slot here, before the envelope is signed (a prebuilt one already is).
     // T806: the sender of the message being answered, looked up only among messages this sender can see.
-    let replySender: string | null = null;
-    if (!prebuilt && d.reply_to) try { replySender = this.message(d.reply_to, fromName)?.from_addr ?? null; } catch { /* unknown or ambiguous parent: no exemption */ }
+    let parent: MessageRow | undefined;
+    if (!prebuilt && d.reply_to) try { parent = this.message(d.reply_to, fromName); } catch { /* unknown or ambiguous parent: no exemption */ }
+    const replySender = parent?.from_addr ?? null;
+    if (!prebuilt && d.reply_to && lead.to.some(t => NEXUS_HOST_RE.test(t.split("@")[1]) && !this.approvedPeer(t.split("@")[1]))) {
+      if (!parent || !lead.to.includes(parent.from_addr)) throw new Error("A Nexus reply must address the sender of a visible message");
+      const { project, project_key } = (JSON.parse(parent.envelope) as Envelope).meta;
+      d = { ...d, reply_to: parent.id, thread: parent.thread, project, project_key };
+    }
     const project = prebuilt ? { to: lead.to, notes: [] as string[] } : rewriteProjectAliases(this, lead.to, d.project, replySender);
     const to = project.to;
     let e = prebuilt ?? buildEnvelope({ ...this.taskDraft(d, fromName), to, from: `${fromName}@${this.host}`, known_projects: d.known_projects ?? this.knownProjects() });
@@ -1073,8 +1196,15 @@ export class MbxNode {
         && (scope.payload === "firsthand-outside" || (scope.payload !== "derived-outside" && d.origin === "external" && !d.external_since)))))
         this.rememberProvenanceInput(this.read(e.id, fromName), scope.cli, scope.session_id, "full");
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
-      for (const h of r.remote) this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
-        .run(e.id, h, new Date().toISOString(), new Date().toISOString());
+      for (const h of r.remote) {
+        if (NEXUS_HOST_RE.test(h) && !this.approvedPeer(h)) {
+          const route = nexusMailRoute(this);
+          if (route?.host !== h) throw new Error(`No approved Cleo Nexus mail route for ${h}. ${NEXUS_MAIL_ASK}`);
+          bindNexusMail(this, e.id, route, route.relay);
+        }
+        this.store.db.prepare("INSERT OR IGNORE INTO outbox (msg_id,host,next_at,created_at) VALUES (?,?,?,?)")
+          .run(e.id, h, new Date().toISOString(), new Date().toISOString());
+      }
       stage("send: recipient rows");
     });
     // T342: the post-tool hook's fast path must notice this delivery without starting node.
@@ -1085,18 +1215,38 @@ export class MbxNode {
       ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope, undefined, true), context_id: provenance.context_id } } : {}) };
   }
 
-  /** Accept an envelope that arrived over the LAN from paired host `via`. */
-  receive(x: unknown, via: string): ReceiveResult {
+  /** Accept mail from a paired host or the phone-approved Cleo Nexus sender. */
+  receive(x: unknown, via: string, relay?: string): ReceiveResult {
     const bad = checkShape(x);
     if (bad) return `rejected:${bad}`;
     const e = x as Envelope;
-    const peer = this.approvedPeer(via);
-    if (!peer) return "rejected:host not paired";
+    // T1141: a host that is not paired is accepted only as the one admitted Cleo Nexus sender: this exact name, under its
+    // key, and as cloud-delegated mail. It gets no owner key, so it is never a peer, an owner device or the same owner.
+    const paired = this.approvedPeer(via), nexus = paired ? null : admittedNexusSender(this);
+    const peer = paired ?? (nexus?.host === via ? { pubkey: nexus.pubkey, owner_pubkey: null } : undefined);
+    if (!peer) {
+      if (NEXUS_HOST_RE.test(via)) {
+        nexusMailRefused(this, e, "this sender is not admitted on this computer");
+        return `rejected:This computer has no phone approval for ${via}. ${NEXUS_MAIL_ASK}`;
+      }
+      return "rejected:host not paired";
+    }
     if (e.sig?.host !== via || !e.from.endsWith(`@${via}`)) return "rejected:sender host mismatch";
     // one agent name at the sending host (T032): the sender reaches wake prompts and headers outside the framed body
     if (!NAME_RE.test(e.from.slice(0, -via.length - 1))) return "rejected:bad sender address";
-    try { if (!verifyEnvelope(e, peer.pubkey)) return "rejected:bad signature"; }
-    catch { return "rejected:envelope cannot be canonicalized (too deeply nested or non-finite numbers)"; }
+    try {
+      if (!verifyEnvelope(e, peer.pubkey)) {
+        if (!paired) {
+          nexusMailRefused(this, e, "signed by another key than the admitted one");
+          return `rejected:The signature from ${via} does not match the approved key. ${NEXUS_MAIL_ASK}`;
+        }
+        return "rejected:bad signature";
+      }
+    } catch { return "rejected:envelope cannot be canonicalized (too deeply nested or non-finite numbers)"; }
+    if (!paired && e.meta.sender_verification !== "cloud-delegated") {
+      nexusMailRefused(this, e, "not cloud-delegated mail");
+      return "rejected:Cleo Nexus cannot claim a local agent identity. Resend as cloud-delegated mail.";
+    }
     let storedEnv = e;
     if (e.enc) { // sealed bodies (untrusted-hop encryption, T028) open with this host's static enc key
       // retired enc keys still open mail sealed before this host rotated (T030)
@@ -1132,10 +1282,14 @@ export class MbxNode {
     const closed = skipped.filter((w) => w.includes(CLOSED_NOTE)).map((w) => w.slice(0, w.indexOf(CLOSED_NOTE)));
     if (!r.local.size && closed.length) return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
     const stored = this.store.tx(() => {
+      // A concurrent 'nexus mail off' may have committed while we verified and routed the envelope.
+      if (!paired && !nexusSenderAdmitted(this, via, peer.pubkey)) return null;
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
+      if (relay && nexus) bindNexusMail(this, e.id, nexus, relay);
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       return true;
     });
+    if (stored === null) return `rejected:The phone approval for ${via} changed. ${NEXUS_MAIL_ASK}`;
     // T342: the post-tool hook's fast path must notice this delivery without starting node.
     if (stored) for (const a of r.local) bumpPostToolMarkersForAgent(this.store.db, this.home, a);
     this.store.db.prepare("INSERT INTO agents (name,host,last_seen) VALUES (?,?,?) ON CONFLICT(name,host) DO UPDATE SET last_seen=excluded.last_seen")
@@ -1664,7 +1818,8 @@ export class MbxNode {
    *  1. verified owner authority on the message: wake;
    *  2. relay depth over MAX_HOP: no wake;
    *  3. an owner-signed wake deny (deny list, or opt-out with from "*"): no wake;
-   *  4. an owner policy or lead grant above ask: wake;
+   *  4. for the unpaired Nexus sender, require current phone approval, signature, depth and rate checks;
+   *     otherwise an owner policy or lead grant above ask: wake;
    *  5. an owner-signed wake-only policy for this sender, within its rate: wake;
    *  6. SAME OWNER BY DEFAULT: the sending host is this host, or a paired host whose pinned owner key is this host's owner
    *     (own or adopted), and the envelope's host signature verifies: wake within the default per-sender rate. A local
@@ -1681,6 +1836,21 @@ export class MbxNode {
     if (!w) return { allowed: false, via: null, reason: "the stored message is malformed" };
     const deny = wakeDenyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost });
     if (deny) return { allowed: false, via: null, policy: deny, reason: `owner wake deny ${deny} stops ${fromAgent}@${fromHost} from waking ${agent}; it is seen on the next prompt` };
+    if (fromHost !== this.host && NEXUS_HOST_RE.test(fromHost) && !this.approvedPeer(fromHost)) {
+      const sender = admittedNexusSender(this);
+      if (!sender) return { allowed: false, via: null, reason: nexusMailStatus(this).detail };
+      if (envelope.meta.sender_verification !== "cloud-delegated" || m.origin !== fromHost || m.trust !== "verified"
+        || sender.host !== fromHost || envelope.from !== m.from_addr
+        || envelope.sig?.host !== fromHost || !verifyEnvelope(envelope, sender.pubkey))
+        return { allowed: false, via: null, reason: `This message does not match the approved Cleo Nexus sender. ${NEXUS_MAIL_ASK}` };
+      const hop = envelope.meta.hop ?? 0;
+      if (hop > MAX_HOP) return { allowed: false, via: null, reason: `The relay depth ${hop} exceeds ${MAX_HOP}. The sender's next typed prompt resets it.` };
+      const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
+      if (rate.used > rate.limit) return { allowed: false, via: null, rate,
+        reason: `${m.from_addr} reached the wake limit of ${rate.limit} messages in ${rate.window_s} seconds. The mail waits for the next prompt.` };
+      return { allowed: true, via: "nexus", rate,
+        reason: `Phone approval lets ${m.from_addr} wake ${agent} (message ${rate.used} of ${rate.limit} in ${rate.window_s} seconds). It grants no other authority.` };
+    }
     if (p.level !== "ask") return { allowed: true, via: p.lead && !p.ids.length ? "lead-grant" : "policy", reason: `owner policy ${p.level}${p.lead && !p.ids.length ? " (project lead grant)" : ""} lets this sender wake ${agent}`, ...(p.ids.length ? { policy: p.ids[0] } : {}) };
     const unverified = envelope.meta.sender_verification !== "leased" || !senderVerified;
     if (w.ok) {
@@ -1887,7 +2057,7 @@ export type MessageReadMode = "full" | "metadata" | "quarantine";
 /** TBD-WAKE: the dispatcher's wake-authority answer with its reason, shared by wakes, send receipts and `doctor wake`. */
 export interface WakeDecision {
   allowed: boolean;
-  via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | null;
+  via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | "nexus" | null;
   reason: string;
   policy?: string;
   /** same-owner: the evidence (same host, or paired host under the same owner key). */

@@ -1,3 +1,4 @@
+import type { NexusSender } from "./nexus-types.ts";
 import type { MbxNode } from "./node.ts";
 export declare const DEFAULT_RELAY_POLL_MS = 2000;
 export declare const DEFAULT_RELAY_IDLE_FACTOR = 4;
@@ -10,14 +11,14 @@ export declare function relayPollMs(node: MbxNode, relay: string, env?: NodeJS.P
 /** Absolute ceiling on the idle interval (MBX_RELAY_IDLE_MAX_MS, default 60 s). The poll floor itself is never exceeded by this cap. */
 export declare const DEFAULT_RELAY_IDLE_MAX_MS = 60000;
 /** Outbound rows the relay should take now (the same selection relayPushOutbox / relayPushReceipts make). */
-export declare function relayWorkDue(node: MbxNode, now?: number): boolean;
+export declare function relayWorkDue(node: MbxNode, now?: number, relay?: string, mail?: NexusSender): boolean;
 export interface RelayDue {
     due: boolean;
     why: "first" | "interval" | "outbound" | "wait" | "retry-after";
     interval_ms: number;
     next_at: number;
 }
-export declare function relayDue(node: MbxNode, relay: string, now?: number, env?: NodeJS.ProcessEnv): RelayDue;
+export declare function relayDue(node: MbxNode, relay: string, now?: number, env?: NodeJS.ProcessEnv, mail?: NexusSender): RelayDue;
 /** Seconds or an HTTP date; capped at 1 h. */
 export declare function retryAfterMs(v: string | null, now?: number): number | null;
 export type RelayTick = {
@@ -37,4 +38,8 @@ export declare function relayTick(node: MbxNode, relay: string, o?: {
     now?: number;
     f?: typeof fetch;
     env?: NodeJS.ProcessEnv;
+    mail?: {
+        sender: NexusSender;
+        token: string;
+    };
 }): Promise<RelayTick>;

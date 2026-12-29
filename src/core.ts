@@ -4,7 +4,7 @@
 // unverified-sender fallback. Every function is synchronous except identity claim/release, which wait for the holder.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fitSubject, MAX_SUBJECT_INPUT, taskHintFields, type Envelope } from "./envelope.ts";
+import { fitSubject, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields, type Envelope } from "./envelope.ts";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel, type InboxOptions, type SendProvenanceScope } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { stage } from "./rpc-stages.ts";
@@ -114,6 +114,10 @@ export interface SendInput extends Selection {
   receiptToken?: boolean;
   /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
   newMailbox?: boolean;
+  /** T1162: what the recipient mailbox is (CLI --mailbox-lifetime, --mailbox-role, --mailbox-task). Needs newMailbox and exactly
+   *  one plain recipient on this host. Recorded with the message in one transaction under MbxNode.setMailboxKind's rules: a
+   *  refused kind sends nothing. */
+  mailbox?: { lifetime?: string; role?: string; task?: string };
   /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
    *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
   busyDeadlineMs?: number;
@@ -149,6 +153,10 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
   // T583: --urgent mentions the resolved recipients so message/reply mail wakes them; refused with status or * before any write
   assertUrgent(!!input.urgent, kind, toList);
   // T205: never create a mailbox by typo; newMailbox deliberately leaves mail for an agent that has not started yet
+  // T1162: the kind of the mailbox this send prepares.
+  const mailbox = input.mailbox && Object.values(input.mailbox).some((v) => v !== undefined) ? input.mailbox : undefined;
+  if (mailbox && !input.newMailbox) usage("--mailbox-lifetime, --mailbox-role and --mailbox-task need --new-mailbox");
+  if (mailbox && (toList.length !== 1 || !NAME_RE.test(toList[0]!))) usage("--mailbox-lifetime, --mailbox-role and --mailbox-task describe one mailbox on this host: give exactly one recipient, by its name");
   if (!input.replyTo && !input.newMailbox) assertKnownRecipients(node, toList);
   const idemKey = input.idempotencyKey;
   if (idemKey !== undefined && (!idemKey || idemKey.length > 100)) usage("--idempotency-key must be 1-100 characters");
@@ -164,11 +172,16 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
     // T649: a long subject is truncated (with a warning), not refused
     const fit = fitSubject(input.subject ?? (reply ? (reply.subject.startsWith("Re: ") ? reply.subject : `Re: ${reply.subject}`) : usage("--subject is required")));
     if (fit.truncated && [...(input.subject ?? "")].length > MAX_SUBJECT_INPUT) usage(`--subject is over ${MAX_SUBJECT_INPUT} characters`);
-    const sent = node.send({ from, to: toList, project: input.project, subject: fit.subject, hop: relay?.hop,
+    const post = () => node.send({ from, to: toList, project: input.project, subject: fit.subject, hop: relay?.hop,
       body, kind, reply_to: reply?.id ?? null, thread: reply?.thread,
       needs_reply: !!input.needsReply, urgent: !!input.urgent, ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}), refs: input.refs ?? [], unverifiedSender: unverified,
       ...(declared || taint ? { origin: "external" as const } : originArg === "agent" ? { origin: originArg } : {}),
       ...(!declared && taint ? { external_since: new Date(taint.root).toISOString() } : {}) }, undefined, undefined, undefined, scope, idemKey ? { key: idemKey } : undefined);
+    // T1162: the kind first, in the message's transaction. A refused kind throws before anything is sent; a failed send takes the kind back.
+    const sent = mailbox ? node.store.tx(() => {
+      node.setMailboxKind(toList[0]!, mailbox as Parameters<MbxNode["setMailboxKind"]>[1], { agent: from.split("@")[0]!, unverified });
+      return post();
+    }) : post();
     if (fit.warning) sent.warnings.unshift(fit.warning);
     if (originArg === "external" && !declared) sent.warnings.push(UNEVIDENCED_EXTERNAL);
     if (relay) sent.warnings.push(...depthWarning(sent.envelope), ...relay.warnings);

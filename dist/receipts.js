@@ -9,6 +9,7 @@ import { hasWakeAuthority, liveWatcher, queuedBehindTurnAt, watcherKey } from ".
 import { captureWakeIdentity } from "./wake-identity.js";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
 import { connectorKey, retryErrorClass } from "./diagnostics.js";
+import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { remoteReceipts } from "./remote-receipts.js";
 import { isSlotName } from "./project-slot.js";
 import { projectLabel, projectReader } from "./project-mailbox.js";
@@ -104,7 +105,7 @@ export function recipientReceipts(node, msgId, targets, now = Date.now()) {
     for (const t of targets) {
         if (t.host) {
             const p = node.peer(t.host);
-            out.push({ to: t.to, address: `${t.name ?? "*"}@${t.host}`, state: "remote", detail: `${projectBoxNote(node, t.name, t.host)}queued for paired host ${t.host}${p ? ` at ${p.addr}` : ""}; its daemon decides wake and liveness` });
+            out.push({ to: t.to, address: `${t.name ?? "*"}@${t.host}`, state: "remote", detail: NEXUS_HOST_RE.test(t.host) ? `queued for Cleo Nexus ${t.host}` : `${projectBoxNote(node, t.name, t.host)}queued for paired host ${t.host}${p ? ` at ${p.addr}` : ""}; its daemon decides wake and liveness` });
             continue;
         }
         const destination = t.name;
@@ -293,15 +294,15 @@ function remoteDeliveryReceipts(node, m) {
     const hosts = new Set([...e.to.filter((t) => t.includes("@") && !t.endsWith(`@${node.host}`)).map((t) => t.split("@")[1]), ...outbox.keys(),
         ...signed.map((r) => r.recipient.split("@")[1])]);
     return [...hosts].sort().flatMap((h) => {
-        const o = outbox.get(h);
+        const o = outbox.get(h), target = NEXUS_HOST_RE.test(h) ? `Cleo Nexus ${h}` : `paired host ${h}`;
         const names = e.to.filter((t) => t.endsWith(`@${h}`));
         // A signed receipt proves delivery even while the outbox still retries (the peer's answer to the push was lost).
         const got = signed.filter((r) => r.recipient.endsWith(`@${h}`));
         const pending = names.filter((n) => !got.some((r) => r.recipient === n));
         return [
-            ...got.map((r) => ({ address: r.recipient, state: r.state, updated_at: r.at, note: r.note, did: r.did, liveness: `${projectBoxNote(node, r.recipient.split("@")[0], h)}on paired host ${h} (signed receipt)` })),
+            ...got.map((r) => ({ address: r.recipient, state: r.state, updated_at: r.at, note: r.note, did: r.did, liveness: `${projectBoxNote(node, r.recipient.split("@")[0], h)}on ${target} (signed receipt)` })),
             ...(got.length && !pending.length ? [] : [{ address: (got.length ? pending : names).join(",") || `*@${h}`, state: o ? "queued" : "handed-over", updated_at: null, note: null, did: null,
-                    liveness: o ? `paired host ${h}: not accepted yet` : `accepted by paired host ${h}; no receipt from it yet`,
+                    liveness: o ? `${target}: not accepted yet` : `accepted by ${target}; no receipt from it yet`,
                     ...(o ? { outbox: { attempts: o.attempts, last_error_code: retryErrorClass(o.last_error), next_at: o.next_at } } : {}) }]),
         ];
     });

@@ -12,8 +12,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signData, type KeyPair } from "./crypto.ts";
-import type { MbxNode } from "./node.ts";
-import { notSlot } from "./project-slot.ts";
+import { appointedLeads, MAILBOX_ROLE_MAX, mailboxLifetime, type MailboxLifetime, type MbxNode } from "./node.ts";
+import { nexusMailRefusal } from "./nexus-mail.ts";
+import { admittedNexusSender, removeNexusSender } from "./nexus-sender.ts";
+import type { NexusDeps } from "./nexus-types.ts";
+import { APPROVAL_MAX_TTL_MS } from "./owner-approval.ts";
+import { isSlotName, notSlot } from "./project-slot.ts";
 import { privatePath } from "./private-files.ts";
 import { version } from "./version.ts";
 import { tolerateBusy } from "./daemon-guard.ts";
@@ -50,7 +54,11 @@ export const LINK_COMMAND = "cleo login (it enrols this host's key, then runs: a
 
 export interface NexusLink { enrolment_id: string; api_url: string; linked_at: string }
 export type PresenceStatus = "online" | "busy" | "idle" | "away";
-export interface PresenceAgent { name: string; harness?: string; status: PresenceStatus; note?: string; ttl_seconds: number; project_ids: string[] }
+/** T1162: lifetime, role and task are optional on the wire (cleo-nexus T468); an ephemeral mailbox that is away has ended. */
+export interface PresenceAgent { name: string; harness?: string; status: PresenceStatus; note?: string; ttl_seconds: number; project_ids: string[];
+  lifetime?: MailboxLifetime; role?: string; task?: string }
+/** The three fields an older Nexus refuses; without them a post has the old form. */
+const KIND_FIELDS = ["lifetime", "role", "task"] as const;
 export interface PresenceState {
   last_attempt_at: string | null; last_ok_at: string | null;
   last_result: "ok" | "error" | null; last_error: string | null; failures: number; next_attempt_ms: number;
@@ -91,6 +99,7 @@ export function writeNexusLink(home: string, enrolmentId: string, apiUrl: string
 /** Remove the link (and the post state). True when there was one. */
 export function removeNexusLink(node: MbxNode): boolean {
   const path = join(node.home, NEXUS_LINK_FILE), had = existsSync(path);
+  if (admittedNexusSender(node)) removeNexusSender(node, "unlinked");
   rmSync(path, { force: true });
   try { node.store.db.prepare("DELETE FROM kv WHERE k=?").run(STATE_KEY); } catch { /* best effort */ }
   return had;
@@ -136,8 +145,19 @@ function noteOf(role: string | null, description: string | null): string | undef
   return text.length > NOTE_MAX ? text.slice(0, NOTE_MAX - 3).trimEnd() + "..." : text;
 }
 
-/** Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away. Never-held and long-released mailboxes are left out. */
-export function presenceAgents(node: MbxNode, nowMs = Date.now()): PresenceAgent[] {
+/** The role as Nexus takes it: one line, at most MAILBOX_ROLE_MAX characters. */
+function roleOf(role: string | null): string | undefined {
+  return role?.replace(/\p{Cc}+/gu, " ").trim().slice(0, MAILBOX_ROLE_MAX).trimEnd() || undefined;
+}
+
+/**
+ * Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away.
+ * A persistent mailbox is always listed (away when nobody holds it). Never-held and long-released mailboxes are left out and
+ * counted in `hidden`. Presence stays partial, so a missing name never means gone: a released or dead worker's ephemeral
+ * mailbox is posted as away for RECENT_RELEASE_MS like any other, also after its handover retired it, and that is how Nexus
+ * learns that it ended.
+ */
+export function presenceView(node: MbxNode, nowMs = Date.now()): { agents: PresenceAgent[]; hidden: number } {
   const db = node.store.db;
   const ids = db.prepare(`SELECT name, role, description FROM identities WHERE ${notSlot("name")}`).all() as { name: string; role: string | null; description: string | null }[];
   const local = db.prepare(`SELECT name, role, cli, description FROM agents WHERE host=? AND ${notSlot("name")}`).all(node.host) as { name: string; role: string | null; cli: string | null; description: string | null }[];
@@ -151,17 +171,29 @@ export function presenceAgents(node: MbxNode, nowMs = Date.now()): PresenceAgent
   const byName = new Map<string, { role: string | null; description: string | null; cli: string | null }>();
   for (const r of local) byName.set(r.name, { role: r.role, description: r.description, cli: r.cli });
   for (const r of ids) byName.set(r.name, { role: r.role ?? byName.get(r.name)?.role ?? null, description: r.description ?? byName.get(r.name)?.description ?? null, cli: byName.get(r.name)?.cli ?? null });
+  const kinds = node.mailboxKinds(), leads = appointedLeads(db, node.host);
+  // A handed-over ephemeral mailbox has no agents row left; its record still names it.
+  for (const [name, kind] of kinds) if (kind.ended && !byName.has(name) && !isSlotName(name)) byName.set(name, { role: null, description: null, cli: null });
   const out: PresenceAgent[] = [];
+  let hidden = 0;
   for (const [name, a] of [...byName].sort(([x], [y]) => x.localeCompare(y))) {
     if (!NAME_RE.test(name) || name === "cleo-rpc") continue; // Nexus lists the host's cleo-rpc mailbox itself
+    const kind = kinds.get(name), role = roleOf(kind?.role ?? a.role), lifetime = mailboxLifetime(kind, leads.has(name));
     const lease = leases.get(name);
-    if (!lease || (lease.released_at != null && nowMs - lease.released_at > RECENT_RELEASE_MS)) continue;
-    const status: PresenceStatus = lease.released_at != null ? "away" : nowMs - lease.heartbeat_at < LIVE_MS ? "online" : "idle";
-    const harness = harnessOf(lease.cli ?? a.cli), note = noteOf(a.role, a.description);
-    out.push({ name, ...(harness ? { harness } : {}), status, ...(note ? { note } : {}), ttl_seconds: TTL_SECONDS, project_ids: (projects.get(name) ?? []).slice(0, MAX_PROJECT_IDS) });
+    // The handover deleted the released lease: the record's `ended` then says when the mailbox was released, and what held it.
+    const ended = !lease && lifetime === "ephemeral" ? kind?.ended : undefined;
+    const releasedAt = lease ? lease.released_at : ended ? Date.parse(ended.at) : null;
+    if (lifetime !== "persistent" && ((!lease && !ended) || (releasedAt != null && nowMs - releasedAt > RECENT_RELEASE_MS))) { hidden++; continue; }
+    const status: PresenceStatus = !lease || lease.released_at != null ? "away" : nowMs - lease.heartbeat_at < LIVE_MS ? "online" : "idle";
+    const harness = harnessOf(lease?.cli ?? ended?.harness ?? a.cli), note = noteOf(a.role, a.description);
+    out.push({ name, ...(harness ? { harness } : {}), status, ...(note ? { note } : {}), ttl_seconds: TTL_SECONDS,
+      project_ids: (projects.get(name) ?? ended?.project_ids ?? []).slice(0, MAX_PROJECT_IDS),
+      ...(lifetime ? { lifetime } : {}), ...(role ? { role } : {}), ...(kind?.task ? { task: kind.task } : {}) });
   }
-  return out;
+  return { agents: out, hidden };
 }
+/** The mailboxes one post lists (presenceView without the count). */
+export const presenceAgents = (node: MbxNode, nowMs = Date.now()): PresenceAgent[] => presenceView(node, nowMs).agents;
 
 // A previous enrolment's success, backoff or schema fallback says nothing about a new link.
 // linked_at distinguishes an unlink/relink to the same enrolment while a post is in flight.
@@ -185,9 +217,13 @@ function writeState(node: MbxNode, link: NexusLink, s: PresenceState): void {
 
 /** nowMs is the scheduler clock (backoff, debounce, state); requests are always signed with the real clock. */
 export interface PostDeps { fetch?: typeof fetch; nowMs?: number; timeoutMs?: number }
-export interface PostOutcome { ok: boolean; posts: number; accepted: number; error?: string; projectIdsDropped: boolean; hostStatusDropped: boolean }
+export interface PostOutcome { ok: boolean; posts: number; accepted: number; error?: string; projectIdsDropped: boolean; hostStatusDropped: boolean;
+  /** T1162: a 400 answered a post that carried lifetime, role or task, and the old form was sent instead (remembered when it went through). */
+  kindDropped: boolean }
 
 const reasonOf = (text: string): string => /"reason"\s*:\s*"([A-Za-z0-9_-]{1,64})"/.exec(text)?.[1] ?? /"code"\s*:\s*"([A-Za-z0-9_-]{1,64})"/.exec(text)?.[1] ?? "";
+/** T1162: the link whose Nexus refused lifetime, role and task. Process memory only: the old form is posted until a restart or a new link. */
+const oldFormLink = new WeakMap<MbxNode, string>();
 /** A 400 that names the project ids field: the deployed schema refuses unknown keys. */
 export const rejectsProjectIds = (status: number, text: string): boolean => status === 400 && text.includes(PROJECT_IDS_FIELD);
 const rejectsHostStatus = (status: number, text: string): boolean => status === 400 && text.includes(HOST_STATUS_FIELD);
@@ -198,11 +234,13 @@ export async function postPresence(node: MbxNode, link: NexusLink, agents: Prese
   const refused = (at: string | null) => !!at && nowMs - Date.parse(at) < PROJECT_IDS_RETRY_MS;
   let withIds = !refused(state.project_ids_rejected_at), withStatus = !refused(state.host_status_rejected_at);
   let dropped = false, statusDropped = false, accepted = 0, posts = 0;
+  let withKind = oldFormLink.get(node) !== linkIdentity(link), kindDropped = false;
+  const withoutKind = ({ lifetime, role, task, ...old }: Omit<PresenceAgent, "project_ids">) => old;
   const batches: PresenceAgent[][] = [];
   for (let i = 0; i < agents.length; i += MAX_AGENTS_PER_POST) batches.push(agents.slice(i, i + MAX_AGENTS_PER_POST));
   if (!batches.length) batches.push([]);
   const send = async (batch: PresenceAgent[]): Promise<{ status: number; text: string }> => {
-    const body = { agents: batch.map(({ project_ids, ...a }) => (withIds ? { ...a, [PROJECT_IDS_FIELD]: project_ids } : a)),
+    const body = { agents: batch.map(({ project_ids, ...all }) => { const a = withKind ? all : withoutKind(all); return withIds ? { ...a, [PROJECT_IDS_FIELD]: project_ids } : a; }),
       ...(withStatus ? { [HOST_STATUS_FIELD]: { version: version(), daemon: "running" } } : {}) }; // only the daemon posts
     const headers = { "content-type": "application/json", ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method: "POST", target: PRESENCE_PATH, nowMs: Date.now() }) /* the real clock: Nexus checks it */ };
     posts++;
@@ -214,7 +252,11 @@ export async function postPresence(node: MbxNode, link: NexusLink, agents: Prese
       let r = await send(batch);
       for (;;) { // a server may name the refused fields one at a time, in either order; each is dropped at most once
         const noStatus = withStatus && rejectsHostStatus(r.status, r.text), noIds = withIds && rejectsProjectIds(r.status, r.text);
-        if (!noStatus && !noIds) break;
+        // T1162: an older Nexus answers 400 to lifetime, role and task: a 400 that names one of them, or names neither other field.
+        const noKind = withKind && r.status === 400 && batch.some((a) => KIND_FIELDS.some((f) => a[f] !== undefined))
+          && (KIND_FIELDS.some((f) => r.text.includes(f)) || !(r.text.includes(PROJECT_IDS_FIELD) || r.text.includes(HOST_STATUS_FIELD)));
+        if (!noStatus && !noIds && !noKind) break;
+        if (noKind) { withKind = false; kindDropped = true; }
         if (noStatus) { withStatus = false; statusDropped = true; }
         if (noIds) {
           withIds = false; dropped = true;
@@ -222,13 +264,14 @@ export async function postPresence(node: MbxNode, link: NexusLink, agents: Prese
         }
         r = await send(batch);
       }
-      if (r.status < 200 || r.status >= 300) return { ok: false, posts, accepted, error: `HTTP ${r.status}${reasonOf(r.text) ? " " + reasonOf(r.text) : ""}`, projectIdsDropped: dropped, hostStatusDropped: statusDropped };
+      if (r.status < 200 || r.status >= 300) return { ok: false, posts, accepted, error: `HTTP ${r.status}${reasonOf(r.text) ? " " + reasonOf(r.text) : ""}`, projectIdsDropped: dropped, hostStatusDropped: statusDropped, kindDropped };
       try { const n = (JSON.parse(r.text) as { data?: { accepted?: unknown }; accepted?: unknown }); const a = n.data?.accepted ?? n.accepted; accepted += typeof a === "number" ? a : batch.length; } catch { accepted += batch.length; }
     }
-    return { ok: true, posts, accepted, projectIdsDropped: dropped, hostStatusDropped: statusDropped };
+    if (kindDropped) oldFormLink.set(node, linkIdentity(link)); // the old form went through: the refusal was about these fields
+    return { ok: true, posts, accepted, projectIdsDropped: dropped, hostStatusDropped: statusDropped, kindDropped };
   } catch (e) {
     const name = (e as Error)?.name === "TimeoutError" ? "timeout" : "network error";
-    return { ok: false, posts, accepted, error: name, projectIdsDropped: dropped, hostStatusDropped: statusDropped };
+    return { ok: false, posts, accepted, error: name, projectIdsDropped: dropped, hostStatusDropped: statusDropped, kindDropped };
   }
 }
 
@@ -277,9 +320,18 @@ export async function presenceTick(node: MbxNode, timer: PresenceTimer, deps: Po
 }
 
 /** The daemon's presence timer (unref'd). Nothing it does can throw into the daemon or delay mail. */
-export function armNexusPresence(node: MbxNode, deps: PostDeps = {}): void {
+export function armNexusPresence(node: MbxNode, deps: PostDeps & NexusDeps = {}): void {
   const timer = newPresenceTimer();
-  const run = tolerateBusy("nexus presence", () => presenceTick(node, timer, deps).then(() => undefined, (e: unknown) => {
+  let asking = false;
+  const run = tolerateBusy("nexus presence", () => presenceTick(node, timer, deps).then(async result => {
+    // Recheck the sender on heartbeats for key changes. Waiting for the phone never holds up presence or mail.
+    if (asking || (result !== "posted" && result !== "failed")) return;
+    asking = true;
+    try {
+      const { connectNexusSender } = await import("./nexus-sender.ts");
+      await connectNexusSender(node, { agent: "agentmbx-daemon", ttlMs: APPROVAL_MAX_TTL_MS }, deps);
+    } finally { asking = false; }
+  }).catch((e: unknown) => {
     process.stderr.write(`[mbx] nexus presence: ${(e as Error)?.message ?? "failed"}\n`);
   }));
   setInterval(run, CHECK_MS).unref();
@@ -296,6 +348,7 @@ export function nexusStatus(node: MbxNode) {
     x25519_pub: Buffer.from(node.encKey.publicKey, "base64").toString("base64url"),
     last_attempt_at: s.last_attempt_at, last_ok_at: s.last_ok_at, last_result: s.last_result, last_error: s.last_error,
     failures: s.failures, accepted: s.accepted, project_ids_rejected_at: s.project_ids_rejected_at,
+    hidden: presenceView(node).hidden, // T1162: local mailboxes a post leaves out
   };
 }
 
@@ -303,11 +356,13 @@ export function nexusStatus(node: MbxNode) {
 export function nexusPresenceCheck(node: MbxNode): { id: "nexus-presence"; level: "ok" | "info" | "warn"; label: string; fix?: string } {
   const st = nexusStatus(node);
   if (!st.linked) return { id: "nexus-presence", level: "info", label: "Cleo Nexus presence: this host is not linked, so its agents are not published to cleocode.dev", fix: LINK_COMMAND };
+  const refusal = nexusMailRefusal(node);
+  if (refusal && st.last_result !== "error") return { id: "nexus-presence", level: "warn", label: refusal };
   const ids = st.project_ids_rejected_at ? `; Nexus refused ${PROJECT_IDS_FIELD} at ${st.project_ids_rejected_at}, so posts leave it out for now` : "";
   if (!st.last_attempt_at) return { id: "nexus-presence", level: "info", label: `Cleo Nexus presence: linked to ${st.api_url} (enrolment ${st.enrolment_id}); no post yet (the daemon posts within seconds of starting)` };
   if (st.last_result === "ok") return { id: "nexus-presence", level: "ok", label: `Cleo Nexus presence: last post ${st.last_ok_at} ok (${st.accepted ?? 0} mailbox(es)) to ${st.api_url}${ids}` };
   const last = st.last_ok_at ? `last success ${st.last_ok_at}` : "never succeeded";
-  return { id: "nexus-presence", level: st.failures >= 3 ? "warn" : "info",
-    label: `Cleo Nexus presence: last post ${st.last_attempt_at} failed (${st.last_error}), ${st.failures} failure(s) in a row, ${last}; mail is not affected${ids}`,
+  return { id: "nexus-presence", level: refusal || st.failures >= 3 ? "warn" : "info",
+    label: `Cleo Nexus presence: last post ${st.last_attempt_at} failed (${st.last_error}), ${st.failures} failure(s) in a row, ${last}${refusal ? ". " + refusal : "; mail is not affected"}${ids}`,
     ...(st.failures >= 3 ? { fix: /host-revoked|host-pending|enrolment-not-active/.test(st.last_error ?? "") ? `the enrolment is not active: re-enrol with ${LINK_COMMAND}` : /expired/.test(st.last_error ?? "") ? "fix this host's clock (Nexus accepts 300 s of skew)" : "check the network and the API URL (agentmbx nexus status)" } : {}) };
 }

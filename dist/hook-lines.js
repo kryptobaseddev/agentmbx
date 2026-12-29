@@ -1,6 +1,7 @@
 import { AGY_NAG_MS, AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER, agyHookOutput } from "./agy-hook.js";
 import { selfWatchInstruction } from "./mcp.js";
 import { policyBrief } from "./policy.js";
+import { projectNoticeBoxes } from "./project-mailbox.js";
 import { LIVE_DELIVERY_SQL, unreadPhrase } from "./store.js";
 import { unansweredReminder } from "./unanswered.js";
 import { humanPromptKey, isHumanPrompt, isWakePrompt, liveWatcher } from "./wake.js";
@@ -16,6 +17,22 @@ export function hookText(cli, event, context) {
 export function unackedDeliveries(node, agent) {
     return node.store.db.prepare(`SELECT d.msg_id, d.state FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' AND ${LIVE_DELIVERY_SQL} ORDER BY d.msg_id`).all(agent);
 }
+/** T1166: one notice part per project mailbox in `boxes` that holds mail not read yet ("3 unread for project cleocode"), with its
+ *  ids as `<slot>:<id>`. Nothing for an empty box, so an agent that leads nothing (or whose project has no mail) reads as before. */
+export function projectUnread(node, boxes) {
+    const parts = [], ids = [];
+    for (const box of boxes) {
+        const rows = unackedDeliveries(node, box.slot).filter((r) => r.state !== "read");
+        if (rows.length)
+            parts.push(`${rows.length} unread for project ${box.label}`);
+        for (const r of rows)
+            ids.push(`${box.slot}:${r.msg_id}`);
+    }
+    return { parts, ids };
+}
+/** The unread mail a session of `agent` is told about, as `<mailbox>:<id>`: its own, then each project mailbox it leads (T1166).
+ *  Hooks compare this set with the one they last saw, so mail to a project counts as a new arrival for its lead and for nobody else. */
+export const unreadNoticeIds = (node, agent, boxes = projectNoticeBoxes(node, agent)) => [...unackedDeliveries(node, agent).filter((r) => r.state !== "read").map((r) => `${agent}:${r.msg_id}`), ...projectUnread(node, boxes).ids];
 /** T670: read-but-unacked mail, named apart from unread mail in the hook notices. */
 export const readAckLine = (n) => `${n} read, unacked`;
 /**
@@ -27,6 +44,9 @@ export function hookMailLines(node, cli, event, agent, key, input) {
     if (event === "prompt" && isHumanPrompt(input.prompt))
         node.store.set(humanPromptKey(agent), new Date().toISOString());
     const n = node.newCount(agent), lines = [];
+    // T1166: mail to a project this agent leads is said apart, after its own ("2 unread · 3 unread for project cleocode").
+    const boxes = projectNoticeBoxes(node, agent), office = projectUnread(node, boxes);
+    const unreadLine = () => `[mbx] ${[...(n ? [unreadPhrase(n, node.importedCount(agent))] : []), ...office.parts].join(" · ")}`;
     // A wake prompt is itself the notice: don't repeat it in the same turn (owner, 2026-10-02).
     const wakePrompt = event === "prompt" && isWakePrompt(input.prompt);
     // The policy recap is sent once per session, and again only when the policies change.
@@ -37,18 +57,18 @@ export function hookMailLines(node, cli, event, agent, key, input) {
     if (event === "prompt") {
         const promptKey = `promptseen:${cli}:${key}:${agent}`;
         const previous = new Set(JSON.parse(node.store.get(promptKey) ?? "[]"));
-        const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+        const ids = [...unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`), ...office.ids];
         const snapshot = JSON.stringify(ids);
         if (snapshot !== (node.store.get(promptKey) ?? "[]"))
             node.store.set(promptKey, snapshot);
-        if (n && !wakePrompt && ids.some((id) => !previous.has(id))) {
-            lines.push(`[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}`);
+        if ((n || office.ids.length) && !wakePrompt && ids.some((id) => !previous.has(id))) {
+            lines.push(`${unreadLine()}${newBrief ? brief : ""}`);
             if (newBrief)
                 node.store.set(briefKey, brief);
         }
     }
-    else if (n && !wakePrompt) {
-        lines.push(`[mbx] ${unreadPhrase(n, node.importedCount(agent))}${newBrief ? brief : ""}`);
+    else if ((n || office.ids.length) && !wakePrompt) {
+        lines.push(`${unreadLine()}${newBrief ? brief : ""}`);
         if (newBrief)
             node.store.set(briefKey, brief);
     }
@@ -63,7 +83,7 @@ export function hookMailLines(node, cli, event, agent, key, input) {
                 lines.push(`[mbx] ${readAckLine(readIds.length)}`);
         }
         // T765: work mail read 30+ min ago with no reply or ack is named by id (shares its throttle with the Stop reminder).
-        const due = unansweredReminder(node, agent, `${cli}:${key}`);
+        const due = unansweredReminder(node, agent, `${cli}:${key}`, Date.now(), boxes.map((b) => b.slot));
         if (due)
             lines.push(due);
     }

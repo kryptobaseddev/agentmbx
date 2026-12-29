@@ -64,6 +64,8 @@ export declare function resolveRelayGrant(node: MbxNode, relay: string, o?: {
     now?: number;
     force?: boolean;
 }): GrantResolution;
+/** Check local grant claims before use. Organization mail requires one project, an exact host and at most one day. */
+export declare function checkRelayGrant(node: MbxNode, token: string, project: string, nowMs: number, mail: boolean, file?: string): GrantView | GrantProblem;
 /** Wire codes relay-cf answers on a grant hop (relay-do.ts), mapped to what the owner should do. */
 export declare const GRANT_RELAY_CODES: Record<string, string>;
 export {};

@@ -76,7 +76,8 @@ export async function relayPeerEnc(node: MbxNode, relay: string, peerHost: strin
 export async function relayDrainOutbox(node: MbxNode, relay: string, f: typeof fetch = fetch, dueAt?: number): Promise<{ pushed: number; failed: number }> {
   if (!await relayEnrol(node, relay, f)) return { pushed: 0, failed: 0 };
   const due = node.store.db.prepare(`SELECT o.msg_id, o.host, m.envelope FROM outbox o JOIN messages m ON m.id=o.msg_id
-    WHERE ? IS NULL OR (o.attempts >= ? AND o.next_at <= ?) ORDER BY o.created_at LIMIT 200`)
+    WHERE NOT EXISTS (SELECT 1 FROM nexus_mail n WHERE n.msg_id=o.msg_id AND n.host=o.host)
+    AND (? IS NULL OR (o.attempts >= ? AND o.next_at <= ?)) ORDER BY o.created_at LIMIT 200`)
     .all(dueAt ?? null, RELAY_AFTER_ATTEMPTS, dueAt === undefined ? null : new Date(dueAt).toISOString()) as { msg_id: string; host: string; envelope: string }[];
   let pushed = 0, failed = 0;
   for (const row of due) {
@@ -130,7 +131,7 @@ export async function relayPull(node: MbxNode, relay: string, f: typeof fetch = 
   let through = after;
   for (const { seq, envelope } of items) {
     try {
-      const result = node.receive(envelope, envelopeHost(envelope));
+      const result = node.receive(envelope, envelopeHost(envelope), relay);
       if (result === "accepted" || result === "duplicate") received++;
       else {
         const item_id = typeof envelope?.id === "string" ? envelope.id : "";

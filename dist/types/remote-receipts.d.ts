@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { NexusSender } from "./nexus-types.ts";
 import { type MbxNode } from "./node.ts";
 export declare const RECEIPT_STATES: readonly ["delivered", "notified", "read", "acked"];
 export type ReceiptState = typeof RECEIPT_STATES[number];
@@ -51,7 +52,9 @@ export type AcceptResult = "accepted" | "duplicate" | "stale" | `rejected:${stri
  * must be the recipient's host. The signature is checked against that host's pinned key either way, so a relay that
  * forwards the record can't change it. Receipts apply by state rank, then seq; anything else is a duplicate or stale.
  */
-export declare function acceptReceipt(node: MbxNode, item: unknown, hop: string | null): AcceptResult;
+export declare function acceptReceipt(node: MbxNode, item: unknown, hop: string | null, nexus?: NexusSender & {
+    relay: string;
+}): AcceptResult;
 export interface RemoteReceiptRow {
     recipient: string;
     state: ReceiptState;

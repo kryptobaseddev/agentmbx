@@ -1,5 +1,6 @@
 import { type KeyPair } from "./crypto.ts";
-import type { MbxNode } from "./node.ts";
+import { type MailboxLifetime, type MbxNode } from "./node.ts";
+import type { NexusDeps } from "./nexus-types.ts";
 export declare const NEXUS_LINK_FILE = "nexus.json";
 export declare const PRESENCE_PATH = "/v1/host/presence";
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */
@@ -29,6 +30,7 @@ export interface NexusLink {
     linked_at: string;
 }
 export type PresenceStatus = "online" | "busy" | "idle" | "away";
+/** T1162: lifetime, role and task are optional on the wire (cleo-nexus T468); an ephemeral mailbox that is away has ended. */
 export interface PresenceAgent {
     name: string;
     harness?: string;
@@ -36,6 +38,9 @@ export interface PresenceAgent {
     note?: string;
     ttl_seconds: number;
     project_ids: string[];
+    lifetime?: MailboxLifetime;
+    role?: string;
+    task?: string;
 }
 export interface PresenceState {
     last_attempt_at: string | null;
@@ -85,8 +90,19 @@ export declare function enrolProof(node: MbxNode, o: {
 };
 /** agentmbx cli names to Nexus harness names; anything that is not a known harness is left out. */
 export declare function harnessOf(cli: string | null | undefined): string | undefined;
-/** Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away. Never-held and long-released mailboxes are left out. */
-export declare function presenceAgents(node: MbxNode, nowMs?: number): PresenceAgent[];
+/**
+ * Local mailboxes worth listing: live lease = online, held but silent = idle, released within RECENT_RELEASE_MS = away.
+ * A persistent mailbox is always listed (away when nobody holds it). Never-held and long-released mailboxes are left out and
+ * counted in `hidden`. Presence stays partial, so a missing name never means gone: a released or dead worker's ephemeral
+ * mailbox is posted as away for RECENT_RELEASE_MS like any other, also after its handover retired it, and that is how Nexus
+ * learns that it ended.
+ */
+export declare function presenceView(node: MbxNode, nowMs?: number): {
+    agents: PresenceAgent[];
+    hidden: number;
+};
+/** The mailboxes one post lists (presenceView without the count). */
+export declare const presenceAgents: (node: MbxNode, nowMs?: number) => PresenceAgent[];
 export declare function readPresenceState(node: MbxNode): PresenceState;
 /** nowMs is the scheduler clock (backoff, debounce, state); requests are always signed with the real clock. */
 export interface PostDeps {
@@ -101,6 +117,8 @@ export interface PostOutcome {
     error?: string;
     projectIdsDropped: boolean;
     hostStatusDropped: boolean;
+    /** T1162: a 400 answered a post that carried lifetime, role or task, and the old form was sent instead (remembered when it went through). */
+    kindDropped: boolean;
 }
 /** A 400 that names the project ids field: the deployed schema refuses unknown keys. */
 export declare const rejectsProjectIds: (status: number, text: string) => boolean;
@@ -120,7 +138,7 @@ export declare const newPresenceTimer: () => PresenceTimer;
  */
 export declare function presenceTick(node: MbxNode, timer: PresenceTimer, deps?: PostDeps): Promise<"unlinked" | "skipped" | "posted" | "failed">;
 /** The daemon's presence timer (unref'd). Nothing it does can throw into the daemon or delay mail. */
-export declare function armNexusPresence(node: MbxNode, deps?: PostDeps): void;
+export declare function armNexusPresence(node: MbxNode, deps?: PostDeps & NexusDeps): void;
 /** What `nexus status` and doctor show. Public keys only: what CLEO enrols. */
 export declare function nexusStatus(node: MbxNode): {
     linked: boolean;
@@ -137,6 +155,7 @@ export declare function nexusStatus(node: MbxNode): {
     failures: number;
     accepted: number | null;
     project_ids_rejected_at: string | null;
+    hidden: number;
 };
 /** doctor's nexus-presence line. */
 export declare function nexusPresenceCheck(node: MbxNode): {

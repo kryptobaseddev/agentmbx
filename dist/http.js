@@ -683,11 +683,11 @@ async function post(node, addr, path, obj) {
 }
 /** Push due outbox rows to their hosts. Network errors back off; rejections and 72 h expiry alert the sender. */
 export async function flushOutbox(node, now = Date.now()) {
-    const due = node.store.db.prepare(`SELECT o.msg_id, o.host, o.attempts, o.created_at, m.envelope FROM outbox o JOIN messages m ON m.id=o.msg_id
-    WHERE o.next_at <= ? ORDER BY o.created_at LIMIT 200`).all(new Date(now).toISOString());
+    const due = node.store.db.prepare(`SELECT o.msg_id, o.host, o.attempts, o.created_at, m.envelope, n.relay FROM outbox o JOIN messages m ON m.id=o.msg_id
+    LEFT JOIN nexus_mail n ON n.msg_id=o.msg_id AND n.host=o.host
+    WHERE o.next_at <= ? AND (n.relay IS NULL OR o.created_at < ?) ORDER BY o.created_at LIMIT 200`)
+        .all(new Date(now).toISOString(), new Date(now - RETRY_HOURS * 3_600_000).toISOString());
     const byHost = new Map();
-    for (const r of due)
-        byHost.set(r.host, [...(byHost.get(r.host) ?? []), r]);
     let sent = 0, failed = 0;
     // A row the relay accepted before a restore is back here for a re-push (state `repush`, T167). A LAN delivery settles
     // it; a LAN rejection ends it `rejected` (its sender is alerted below, doctor shows it); the relay deadline
@@ -702,6 +702,15 @@ export async function flushOutbox(node, now = Date.now()) {
         const e = JSON.parse(r.envelope);
         node.send({ from: "mbx", to: [e.from.split("@")[0]], kind: "alert", subject: `Undelivered to ${r.host}: ${e.subject}`, body: `Message ${e.id} could not be delivered to host ${r.host}: ${why}` });
     };
+    for (const r of due) {
+        if (!r.relay)
+            byHost.set(r.host, [...(byHost.get(r.host) ?? []), r]);
+        else if (!heldByRelay(r.msg_id, r.host)) {
+            done(r.msg_id, r.host);
+            failed++;
+            alertSender(r, `Nexus mail was not accepted within ${RETRY_HOURS} h`);
+        }
+    }
     for (const [host, rows] of byHost) {
         let peer = node.approvedPeer(host);
         try {

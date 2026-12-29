@@ -109,6 +109,43 @@ export declare const GROK_NO_PUSH = "the session has no push path: Grok has no i
 export declare const HERMES_NO_PUSH = "no push: Hermes has no idle-session inject. Run `agentmbx watch` with terminal(background=true, notify=true): its exit starts your next turn (start it again after each wake). Without it, new mail shows on your user's next prompt";
 /** T725: Antigravity has no idle-session inject. A background `agentmbx watch` run via run_command completes and wakes the turn. */
 export declare const AGY_NO_PUSH = "no push: Antigravity has no idle-session inject. Run `agentmbx watch` with run_command: its exit wakes your next turn via a system notification. Without it, new mail shows on your user's next prompt";
+/** A mailbox is persistent (a named, long-lived role) or ephemeral (short-lived: a task worker's). */
+export declare const MAILBOX_LIFETIMES: readonly ["persistent", "ephemeral"];
+export type MailboxLifetime = (typeof MAILBOX_LIFETIMES)[number];
+/** The agreed limits of the two labels (CLEO T16374, cleo-nexus T468). */
+export declare const MAILBOX_ROLE_MAX = 64;
+export declare const MAILBOX_TASK_RE: RegExp;
+/**
+ * What the lead or the owner recorded for one mailbox. `lifetime` null means not set. `ended` is written when an ephemeral
+ * mailbox was handed over: what presence still needs once the mailbox's own rows are retired.
+ */
+export interface MailboxKind {
+    lifetime: MailboxLifetime | null;
+    role: string | null;
+    task: string | null;
+    by: string | null;
+    at: string | null;
+    ended?: {
+        at: string;
+        harness: string | null;
+        project_ids: string[];
+    };
+}
+export declare const mailboxKindKey: (name: string) => string;
+/** One stored record; null for a missing or unusable one (the mailbox then reads as not set). */
+export declare function parseMailboxKind(raw: string | null | undefined): MailboxKind | null;
+/**
+ * The lifetime lists show: the recorded one, else persistent for an appointed lead (appointedLeads), else null (not set).
+ * A role never decides it: a session gives itself its role (mbx_identity register), so "lead" there is only a label.
+ */
+export declare const mailboxLifetime: (kind: Pick<MailboxKind, "lifetime"> | null | undefined, appointedLead: boolean) => MailboxLifetime | null;
+/**
+ * The agents that a lead record or a lead seat names as a lead on `host`: the owner-signed records (project_leads) and the
+ * seat appointments (lead_seats), each verified when it was stored. One read for a whole pass over mailboxes. Only the listing
+ * default above rests on it, so a lead whose term ended still reads as persistent; who leads now, and what a lead may do, stays
+ * with leadFor and projectsLedBy.
+ */
+export declare function appointedLeads(db: Store["db"], host: string): Set<string>;
 export declare const defaultHome: () => string;
 /** One directory row. `state` is null when this host has not verified it (an older or unsigned directory). */
 export interface AgentRecord {
@@ -356,6 +393,38 @@ export declare class MbxNode {
     establishedLocalName(name: string): boolean;
     /** Has `name` ever existed on this host: an agents row, a delivery, a lease or a rename alias (T205)? */
     knownLocalName(name: string): boolean;
+    /** Every recorded mailbox kind, by mailbox name. */
+    mailboxKinds(): Map<string, MailboxKind>;
+    /** One mailbox's lifetime, role and task as lists show them. A role the lead or the owner recorded wins over the registered one. */
+    mailboxKind(name: string): {
+        lifetime: MailboxLifetime | null;
+        role: string | null;
+        task: string | null;
+    };
+    /**
+     * Record a mailbox's lifetime, role and task. `by` is who asks; the calling surface establishes it, exactly as it does a
+     * send's `from`, and says `unverified` for a name nobody proved with a lease (it then counts as nobody's lead).
+     * The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
+     * mailbox that does not exist yet. Anyone else may only prepare a mailbox that does not exist yet as ephemeral (the mailbox
+     * of a worker it starts): a worker never makes itself, or any other mailbox, persistent, and never changes a recorded kind.
+     * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it. A role set here is
+     * a label like any other: only an appointment or a recorded lifetime makes a mailbox persistent.
+     * No wake, claim or permission reads this record.
+     */
+    setMailboxKind(name: string, set: {
+        lifetime?: MailboxLifetime;
+        role?: string;
+        task?: string | null;
+    }, by: {
+        owner: true;
+    } | {
+        agent: string;
+        unverified?: boolean;
+    }, now?: Date): {
+        lifetime: MailboxLifetime | null;
+        role: string | null;
+        task: string | null;
+    };
     revoked(): Set<string>;
     /** One message signed by the owner key. `sign` gets the exact canonical bytes: pass ownerSignCanonical. */
     sendAsOwner(d: Draft, sign: (canonicalJson: string) => Promise<{
@@ -419,8 +488,8 @@ export declare class MbxNode {
             };
         } | undefined;
     };
-    /** Accept an envelope that arrived over the LAN from paired host `via`. */
-    receive(x: unknown, via: string): ReceiveResult;
+    /** Accept mail from a paired host or the phone-approved Cleo Nexus sender. */
+    receive(x: unknown, via: string, relay?: string): ReceiveResult;
     /** Current authority is distinct from the immutable receipt stored when mail arrived. */
     authorityFor(m: MessageRow): AuthorityCheck | null;
     currentAuthority(m: MessageRow): MessageRow;
@@ -569,7 +638,8 @@ export declare class MbxNode {
      *  1. verified owner authority on the message: wake;
      *  2. relay depth over MAX_HOP: no wake;
      *  3. an owner-signed wake deny (deny list, or opt-out with from "*"): no wake;
-     *  4. an owner policy or lead grant above ask: wake;
+     *  4. for the unpaired Nexus sender, require current phone approval, signature, depth and rate checks;
+     *     otherwise an owner policy or lead grant above ask: wake;
      *  5. an owner-signed wake-only policy for this sender, within its rate: wake;
      *  6. SAME OWNER BY DEFAULT: the sending host is this host, or a paired host whose pinned owner key is this host's owner
      *     (own or adopted), and the envelope's host signature verifies: wake within the default per-sender rate. A local
@@ -660,7 +730,7 @@ export type MessageReadMode = "full" | "metadata" | "quarantine";
 /** TBD-WAKE: the dispatcher's wake-authority answer with its reason, shared by wakes, send receipts and `doctor wake`. */
 export interface WakeDecision {
     allowed: boolean;
-    via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | null;
+    via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | "nexus" | null;
     reason: string;
     policy?: string;
     /** same-owner: the evidence (same host, or paired host under the same owner key). */

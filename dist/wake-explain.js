@@ -1,4 +1,6 @@
-import { effectivePolicy, policySummary, sameOwnerWakeRate, storedPolicies, wakeDenyFor, wakePolicyFor, policyUnexpired } from "./policy.js";
+import { effectivePolicy, MAX_HOP, policySummary, sameOwnerWakeRate, storedPolicies, wakeDenyFor, wakePolicyFor, policyUnexpired } from "./policy.js";
+import { nexusMailStatus } from "./nexus-sender.js";
+import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { leadGrantForSender } from "./lead-grants.js";
 import { mailboxLiveness } from "./receipts.js";
 /** What-if for a sender with no message yet: the same rules the dispatcher applies (wakeDecision), without the per-message rate count. */
@@ -6,6 +8,17 @@ function hypothetical(node, agent, fromAgent, fromHost, verified) {
     const deny = wakeDenyFor(node.store.db, { agent, host: node.host, fromAgent, fromHost });
     if (deny)
         return { allowed: false, via: null, policy: deny, reason: `owner wake deny ${deny} stops ${fromAgent}@${fromHost} from waking ${agent}` };
+    if (verified === "nexus") {
+        const mail = nexusMailStatus(node);
+        if (!mail.enabled)
+            return { allowed: false, via: null, reason: mail.detail };
+        if (mail.host !== fromHost)
+            return { allowed: false, via: null,
+                reason: `Phone approval covers only ${mail.host}. Send from that organization.` };
+        const r = sameOwnerWakeRate();
+        return { allowed: true, via: "nexus", rate: { used: 0, limit: r.per_sender, window_s: r.window_s },
+            reason: `${mail.detail} Up to ${r.per_sender} messages per sender in ${r.window_s} seconds, at most ${MAX_HOP} relay hops. It grants no other authority.` };
+    }
     if (verified) {
         const lead = leadGrantForSender(node, agent, fromAgent, fromHost);
         const p = effectivePolicy(node.store.db, { agent, host: node.host, fromAgent, fromHost, lead });
@@ -27,6 +40,7 @@ function hypothetical(node, agent, fromAgent, fromHost, verified) {
 }
 export function explainWake(node, recipient, sender) {
     const [fromAgent, fromHost] = sender ? [sender.split("@")[0], sender.split("@")[1] || node.host] : [null, null];
+    const nexus = fromHost && fromHost !== node.host && NEXUS_HOST_RE.test(fromHost) && !node.approvedPeer(fromHost);
     const live = mailboxLiveness(node, recipient);
     const rows = node.store.db.prepare(`SELECT m.*, d.state FROM deliveries d JOIN messages m ON m.id=d.msg_id
     WHERE d.agent=? AND d.state <> 'acked' ${fromAgent ? "AND m.from_addr=?" : ""} ORDER BY m.received_at DESC LIMIT 5`)
@@ -37,9 +51,10 @@ export function explainWake(node, recipient, sender) {
     return {
         recipient, host: node.host, sender: fromAgent ? `${fromAgent}@${fromHost}` : null,
         path: { live: live.live, state: live.state, mode: node.deliveryMode(recipient), detail: live.detail },
-        same_owner: fromHost ? node.sameOwner(fromHost) : null,
-        if_leased: fromAgent ? hypothetical(node, recipient, fromAgent, fromHost, true) : null,
-        if_unverified: fromAgent ? hypothetical(node, recipient, fromAgent, fromHost, false) : null,
+        same_owner: fromHost && !nexus ? node.sameOwner(fromHost) : null,
+        if_leased: fromAgent && !nexus ? hypothetical(node, recipient, fromAgent, fromHost, true) : null,
+        if_unverified: fromAgent && !nexus ? hypothetical(node, recipient, fromAgent, fromHost, false) : null,
+        ...(fromAgent && nexus ? { if_cloud_delegated: hypothetical(node, recipient, fromAgent, fromHost, "nexus") } : {}),
         recent: rows.map(m => ({ id: m.id, from: m.from_addr, kind: m.kind, wants_wake: node.wantsWake(recipient, m), decision: node.wakeDecision(m, recipient) })),
         wake_policies,
     };
@@ -58,6 +73,8 @@ export function formatWakeExplanation(x) {
         lines.push(`  sent from a leased session: ${mark(x.if_leased)}`);
     if (x.if_unverified)
         lines.push(`  sent with no lease (unverified): ${mark(x.if_unverified)}`);
+    if (x.if_cloud_delegated)
+        lines.push(`  from Cleo Nexus: ${mark(x.if_cloud_delegated)}`);
     for (const r of x.recent)
         lines.push(`  unacked ${r.id} from ${r.from} (${r.kind}): ${r.wants_wake ? mark(r.decision) : "this kind does not wake (status, or no needs_reply/mention/urgent)"}`);
     lines.push(x.wake_policies.length ? `  wake policies and denies: ${x.wake_policies.map(p => `${p.id.slice(-6)} ${p.summary}`).join("; ")}` : "  wake policies: none for this recipient");

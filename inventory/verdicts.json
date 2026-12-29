@@ -251,6 +251,14 @@
     "retention.test.ts"
    ]
   },
+  "cli:identity kind": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1162: the lead of a mailbox's project sets or changes its lifetime, role and task inside its own held lease (withCliIdentity, MbxNode.setMailboxKind); a worker cannot make itself persistent.",
+   "tests": [
+    "identity-status.test.ts"
+   ]
+  },
   "cli:identity list": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -469,6 +477,14 @@
    "reason": "src/cli.ts:1244–1251 links a host for Cleo login. test/nexus-presence.test.ts runs the CLI against two loopback servers and checks that a new destination starts with no successful post.",
    "tests": [
     "nexus-presence.test.ts"
+   ]
+  },
+  "cli:nexus mail": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1161: nexus mail shows the phone approval, asks again or turns off both delivery and waking and updates the relay.",
+   "tests": [
+    "wake-explain.test.ts"
    ]
   },
   "cli:nexus status": {
@@ -1311,6 +1327,14 @@
     "prune-lock-time.test.ts"
    ]
   },
+  "daemon-job:nexusMailTick@2s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The daemon checks the approved organization mail route on its own timer so a stalled relay cannot delay the other. Each route keeps its own polling floor.",
+   "tests": [
+    "nexus-mail.test.ts"
+   ]
+  },
   "daemon-job:pruneDeadSessions@60s": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -1400,6 +1424,14 @@
    "reason": "Targeted presence to just-healed stuck hosts (sendPresence(node, fetch, stuckHosts), src/cli.ts:1356); same function as the 10 s beacon but a different trigger and target set.",
    "tests": [
     "peer-addr-heal.test.ts"
+   ]
+  },
+  "daemon-job:settleEphemeral@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1162 hands a released ephemeral mailbox's unread mail to its project mailbox through the T595 forward-retire cutover and retires it (src/persona-gc.ts).",
+   "tests": [
+    "identity-status.test.ts"
    ]
   },
   "daemon-job:surfaceStrandedToLead@60s": {
@@ -3023,12 +3055,37 @@
     "watch.test.ts"
    ]
   },
+  "module:src/nexus-mail.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1165 binds the organization route to the admitted sender and live enrolment, renews the host grant, and stops relay requests when approval ends.",
+   "tests": [
+    "nexus-mail.test.ts"
+   ]
+  },
   "module:src/nexus-presence.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
    "reason": "Imported by cli.ts, core.ts, doctor.ts; T827 signed host presence posts to Cleo Nexus with backoff and its doctor check.",
    "tests": [
     "nexus-presence.test.ts"
+   ]
+  },
+  "module:src/nexus-sender.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1141/T1161: the daemon and nexus mail command ask the owner's phone once about this account's sender. The verified name and key control receipt, waking, doctor wake and relay sender publication.",
+   "tests": [
+    "nexus-sender.test.ts",
+    "wake-explain.test.ts"
+   ]
+  },
+  "module:src/nexus-types.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1165: the two Cleo Nexus shapes the public types mention, types only. Apart from the approval code so that the published .d.ts files import no bundled package (zod).",
+   "tests": [
+    "npm-pack.test.ts"
    ]
   },
   "module:src/node.ts": {
@@ -4336,6 +4393,7 @@
    "review": "source-reviewed",
    "reason": "Read-only `agentmbx doctor wake` explanation (explainWake, formatWakeExplanation) reusing policy.ts and node.wakeDecision; imported by cli.ts.",
    "tests": [
+    "wake-explain.test.ts",
     "wake-policy.test.ts"
    ]
   },

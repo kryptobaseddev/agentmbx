@@ -84,7 +84,7 @@ test("mbx_agents advertises project and all, and answers in mbx.agents/v1", asyn
   assert.match(textOf(r), /agentmbx-lead@alpha {2}offline {2}LEAD of proj-a/);
   assert.match(textOf(r), /worker@alpha {2}live {2}\(you\)/);
   assert.match(textOf(r), /lead: agentmbx-lead@alpha until /);
-  assert.match(textOf(r), /1 retired or generated name\(s\) hidden/);
+  assert.match(textOf(r), /\n\+ 1 more \(not live and not persistent; all:true shows them\)\n/);
   for (const a of roster.agents) for (const k of ["unread", "messages"]) assert.equal(Object.hasOwn(a, k), false);
 
   const all = body(await c.callTool({ name: "mbx_agents", arguments: { all: true } }));
@@ -103,9 +103,12 @@ test("mbx_agents: another project's lead is a row, project * lists everyone, an 
   assert.deepEqual(def.agents.find((a) => a.name === "a-lead")!.lead_of, [w.projA]);
   assert.equal(def.lead, null, "the top-level lead stays this project's: B has none");
 
+  // T1162: a-dev is held by nobody and is not persistent, so it is counted; all:true lists it.
   const everyone = body(await b.callTool({ name: "mbx_agents", arguments: { project: "*" } }));
-  assert.deepEqual(everyone.agents.map((a) => a.name).sort(), ["a-dev", "a-lead", "b-dev"]);
+  assert.deepEqual([everyone.agents.map((a) => a.name).sort(), everyone.scope.hidden], [["a-lead", "b-dev"], 1]);
   assert.equal(everyone.scope.all_projects, true);
+  const listed = body(await b.callTool({ name: "mbx_agents", arguments: { project: "*", all: true } }));
+  assert.deepEqual(listed.agents.map((a) => a.name).sort(), ["a-dev", "a-lead", "b-dev"]);
 
   const refused = await b.callTool({ name: "mbx_agents", arguments: { project: w.projA } });
   assert.equal((refused as { isError?: boolean }).isError, true);
@@ -121,7 +124,7 @@ test("mbx_agents works for a session that holds no identity yet", async (t) => {
   const u = await w.connect(w.projA);
   const roster = body(await u.callTool({ name: "mbx_agents", arguments: {} }));
   assert.deepEqual(validateAgentsV1(roster), []);
-  assert.deepEqual(roster.agents.map((a) => a.name).sort(), ["a-dev", "a-lead"]);
+  assert.deepEqual([roster.agents.map((a) => a.name), roster.scope.hidden], [["a-lead"], 1], "T1162: the member nobody holds is counted");
   assert.equal(roster.agents.some((a) => a.self), false, "an unbound session has no row of its own");
   assert.equal(roster.lead?.address, "a-lead@alpha");
 });

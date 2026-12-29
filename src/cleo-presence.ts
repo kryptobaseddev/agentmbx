@@ -2,7 +2,7 @@
 // and a failure here never fails the hook.
 import { execFileSync, spawnSync } from "node:child_process";
 import type { MbxNode } from "./node.ts";
-import { setSessionPresence, TASK_RE } from "./presence.ts";
+import { setSessionPresence, TASK_RE, type HeldAs } from "./presence.ts";
 import { ROLE_RE } from "./registry.ts";
 
 const CLEO_BUDGET_MS = 1500;
@@ -47,6 +47,8 @@ export function fillCleoPresence(node: MbxNode, s: {
   cli: string;
   sessionId: string;
   cwd?: string;
+  /** Who held the mailbox when the lookup began: nothing is written if that lease ended meanwhile. */
+  held?: HeldAs;
   env?: NodeJS.ProcessEnv;
   which?: (bin: string) => string | null;
   current?: (cwd: string | undefined, env: NodeJS.ProcessEnv) => CleoCurrentData | null;
@@ -55,7 +57,7 @@ export function fillCleoPresence(node: MbxNode, s: {
     const env = s.env ?? process.env;
     const fromEnv = env.CLEO_TASK_ID;
     if (typeof fromEnv === "string" && TASK_RE.test(fromEnv)) {
-      setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, task: fromEnv });
+      setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, held: s.held, task: fromEnv });
       return;
     }
     const which = s.which ?? defaultWhich;
@@ -66,6 +68,6 @@ export function fillCleoPresence(node: MbxNode, s: {
     const phase = typeof data.currentPhase === "string" ? data.currentPhase : "";
     const lane = phase && ROLE_RE.test(phase) ? phase : undefined;
     if (!task && !lane) return;
-    setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
+    setSessionPresence(node, { cli: s.cli, sessionId: s.sessionId, held: s.held, ...(task ? { task } : {}), ...(lane ? { lane } : {}) });
   } catch { /* CLEO is optional */ }
 }

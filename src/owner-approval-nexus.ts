@@ -6,6 +6,8 @@ import { z } from "zod";
 import { applyApproval, createApproval, requestHash, type ApprovalAction, type ApprovalContext, type ApprovalInput, type ApprovalResult, type Approver } from "./owner-approval.ts";
 import { readNexusLink, signHostRequest, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
+import type { NexusDeps } from "./nexus-types.ts";
+export type { NexusDeps } from "./nexus-types.ts";
 
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
@@ -22,21 +24,19 @@ const Policy = z.object({ account_id: TEXT, origin: TEXT.optional(), rp_id: TEXT
 const Status = z.object({ account_id: TEXT, id: TEXT, request_hash: TEXT, status: z.enum(["pending", "approved", "denied", "expired", "cancelled"]), proof: z.unknown() });
 const Proof = z.object({ answer: z.object({ request: TEXT, request_hash: TEXT, decision: TEXT }) });
 
-/** The response body, given up as soon as it is larger than MAX_BODY. */
-async function bodyOf(res: Response): Promise<string> {
+/** The response body, given up as soon as it is larger than the limit. */
+async function bodyOf(res: Response, limit = MAX_BODY): Promise<string> {
   const parts: Uint8Array[] = [];
   let size = 0;
   if (res.body) for await (const part of res.body as unknown as AsyncIterable<Uint8Array>) {
-    if ((size += part.length) > MAX_BODY) throw new Error("Nexus sent too much");
+    if ((size += part.length) > limit) throw new Error("Nexus sent too much");
     parts.push(part);
   }
   return Buffer.concat(parts).toString("utf8");
 }
 
-export interface NexusDeps { fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; now?: () => number; sites?: Record<string, Site> }
-
 /** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
-async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown> {
+export async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown> {
   const left = until - (deps.now ?? Date.now)();
   if (!(left > 0)) throw new Error("expired");
   const res = await (deps.fetch ?? fetch)(link.api_url + target, {
@@ -44,7 +44,14 @@ async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", targ
     headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...signHostRequest(node.key, { enrolmentId: link.enrolment_id, method, target, nowMs: Date.now() }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (res.status < 200 || res.status >= 300) { await res.body?.cancel().catch(() => {}); throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status }); }
+  if (res.status < 200 || res.status >= 300) {
+    let reason: string | undefined;
+    try {
+      const value: unknown = JSON.parse(await bodyOf(res, 16 * 1024))?.error?.details?.reason;
+      if (typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value)) reason = value;
+    } catch { /* Only a bounded Nexus reason may accompany the status. */ }
+    throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status, reason });
+  }
   return (JSON.parse(await bodyOf(res)) as { data?: unknown }).data;
 }
 
@@ -63,7 +70,13 @@ export async function nexusApprovers(node: MbxNode, link: NexusLink, site: Site,
   return p.approvers.map((a) => ({ id: a.id, credential_id: a.raw_id, public_key: a.public_key_spki, revoked: false }));
 }
 
-export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & { agent: string; state?: () => string | null };
+/** A caller that keeps a pending request may resume polling it without uploading it again. */
+export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & {
+  agent: string; state?: () => string | null;
+  resume?: { id: string; exp: string; hash: string };
+  onCreated?: (id: string) => void;
+  cancelled?: () => boolean;
+};
 
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
@@ -71,15 +84,23 @@ export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a
   if (!link || !site) return { ok: false, reason: "this computer is not signed in to CLEO" };
   if (!ownerKey) return { ok: false, reason: "this computer has no owner" };
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
-  const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
-  const { id, exp } = signed.request, until = Date.parse(exp), hash = requestHash(signed.request);
-  let posted = false;
+  const approval = o.resume ? { ...o.resume, signed: null } : node.store.tx(() => {
+    if (o.cancelled?.()) return null; // another process may have asked while we waited for the write lock
+    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+    const { id, exp } = signed.request;
+    o.onCreated?.(id);
+    return { id, exp, hash: requestHash(signed.request), signed };
+  });
+  if (!approval) return { ok: false, reason: "cancelled" };
+  const { id, exp, hash } = approval, until = Date.parse(exp);
+  let upload = approval.signed;
   for (; now() < until; await sleep(Math.max(0, Math.min(POLL_MS, until - now())))) {
+    if (o.cancelled?.()) return { ok: false, reason: "cancelled" };
     let s: z.infer<typeof Status>;
     try {
       // The same signed bytes each time: Nexus keeps one record and sends one push per request ID.
-      if (!posted) { await call(node, link, "POST", APPROVALS, signed, until, deps); posted = true; }
-      s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${id}`, undefined, until, deps));
+      if (upload) { await call(node, link, "POST", APPROVALS, upload, until, deps); upload = null; }
+      s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${encodeURIComponent(id)}`, undefined, until, deps));
       sameAccount(node, link, s.account_id);
       if (s.id !== id || s.request_hash !== hash) throw new Error("Nexus answered for another request");
     } catch (e) {

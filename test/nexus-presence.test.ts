@@ -26,6 +26,8 @@ const agentShape = {
   status: z.enum(["online", "busy", "idle", "away"]),
   note: z.string().max(140).regex(/^[^\p{Cc}]*$/u).optional(),
   ttl_seconds: z.number().int().min(30).max(3600).default(300),
+  // T1162 (cleo-nexus T468): optional; an older Nexus that refuses them is covered in identity-status.test.ts
+  lifetime: z.enum(["persistent", "ephemeral"]).optional(), role: z.string().max(64).optional(), task: z.string().regex(/^T[0-9]{1,7}$/).optional(),
 };
 const bodyOf = (agent: z.ZodType<{ name: string }>) => z.object({
   agents: z.array(agent).max(50).refine((a) => new Set(a.map((x) => x.name)).size === a.length, "duplicate agent names"),
@@ -218,7 +220,7 @@ test("every mailbox is posted with harness, status, note and project ids; the bo
   assert.equal(nexus.seen.length, 1);
   const byName = Object.fromEntries(nexus.seen[0]!.body.agents.map((a) => [a.name, a]));
   assert.deepEqual(Object.keys(byName), ["claude-dev", "codex-dev", "kimi-old"], "cleo-rpc is Nexus's own; never-held mailboxes are left out");
-  assert.deepEqual(byName["claude-dev"], { name: "claude-dev", harness: "claude-code", status: "online", note: "dev: works on T827", ttl_seconds: 180, project_ids: ["019a1b2c3d4e"] });
+  assert.deepEqual(byName["claude-dev"], { name: "claude-dev", harness: "claude-code", status: "online", note: "dev: works on T827", ttl_seconds: 180, project_ids: ["019a1b2c3d4e"], role: "dev" });
   assert.equal(byName["codex-dev"]!.status, "idle");
   assert.equal(byName["kimi-old"]!.status, "away");
   const st = readPresenceState(node);
