@@ -34,7 +34,7 @@ import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStranded
 import { closeIdlePersonas, settleEphemeral } from "./persona-gc.ts";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.ts";
 import { stopDecision, freshStopMail } from "./stop-hook.ts";
-import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.ts";
+import { agyWatcherNote, hookMailLines, hookText, projectUnread, readAckLine, unreadNoticeIds } from "./hook-lines.ts";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.ts";
 import { leadHistory, sendLeadReminders } from "./lead-record.ts";
 import { backlogLine, projectBacklog } from "./project-backlog.ts";
@@ -52,7 +52,7 @@ import { installKind, version } from "./version.ts";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
-import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
+import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, wakeTextFor, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
 import { kimiMultiHost } from "./kimi-web.ts";
 import { bindInstruction, issueBindTicket } from "./bind-ticket.ts";
 import { activityKey, identityAvailability, parseActivity } from "./identity-availability.ts";
@@ -86,7 +86,7 @@ import { connectNexusSender, nexusMailStatus, removeNexusSender } from "./nexus-
 import { armConversationLoopReports } from "./loop-detector.ts";
 import { mcpStarting } from "./mcp-startup.ts";
 import { hookDisconnectedNote, hookResumingNote, hookSessionIdentity } from "./hook-connection.ts";
-import { projectLabel, projectMailboxBySlot, projectsLedBy } from "./project-mailbox.ts";
+import { projectLabel, projectMailboxBySlot, projectNoticeBoxes, projectsLedBy } from "./project-mailbox.ts";
 import { isSlotName } from "./project-slot.ts";
 import { sendMessage } from "./core.ts";
 
@@ -2368,9 +2368,9 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         if (!node.store.get(noticed)) {
           // The shared helper records provenance, but its per-PID last-sid value cannot dedup interleaved conversations.
           enteredNow(sid);
-          const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed;
-          if (unread || missed) {
-            const identity = held(agent) + (unread ? `\n[mbx] ${unreadPhrase(unread, node.importedCount(agent))}` : "");
+          const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed, office = projectUnread(node, projectNoticeBoxes(node, agent)).parts; // T1166
+          if (unread || missed || office.length) {
+            const identity = held(agent) + (unread || office.length ? `\n[mbx] ${[...(unread ? [unreadPhrase(unread, node.importedCount(agent))] : []), ...office].join(" · ")}` : "");
             console.log(JSON.stringify({ mbx_resume: { session_id: sid, text: resumeNotice(node.store, agent, identity) } }));
           }
           node.store.set(noticed, "created"); // emitted or deliberately silent (D7), not a read/ACK or delivery receipt
@@ -2387,9 +2387,9 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         && node.store.get(`resume-noticed:opencode:${sid}:${agent}`)) {
         const gen = sessionPid(sid);
         if (gen?.pid && takeServeEntry(node.store, cli, sid, gen.pid, gen.pid_start)) {
-          const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed;
-          if (unread || missed) {
-            const identity = held(agent) + (unread ? `\n[mbx] ${unreadPhrase(unread, node.importedCount(agent))}` : "");
+          const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed, office = projectUnread(node, projectNoticeBoxes(node, agent)).parts; // T1166
+          if (unread || missed || office.length) {
+            const identity = held(agent) + (unread || office.length ? `\n[mbx] ${[...(unread ? [unreadPhrase(unread, node.importedCount(agent))] : []), ...office].join(" · ")}` : "");
             console.log(JSON.stringify({ mbx_resume: { session_id: sid, text: resumeNotice(node.store, agent, identity) } }));
           }
         }
@@ -2407,10 +2407,10 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         if (claude || codex || agy) enteredNow(sid!);
         // T670: "unread" counts only mail not read yet; read-but-unacked mail is named apart, so a restart does not call it unread.
         // T913: imported backlog (forwarded or owner-transferred) is counted apart: "N live / M forwarded unread".
-        const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n, forwarded = node.importedCount(agent);
+        const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n, forwarded = node.importedCount(agent), office = projectUnread(node, projectNoticeBoxes(node, agent)).parts; // T1166
         const lines = [(claude && input.source !== "fork") || codex || agy ? resumeNotice(node.store, agent, held(agent)) : held(agent)];
         const age = node.ageSplit(agent); // T927: say how much of it is older than a day
-        if (n || readOnly || forwarded) lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", readOnly ? readAckLine(readOnly) : "", age.older ? `${age.last_24h} from the last 24h, ${age.older} older` : ""].filter(Boolean).join(" · ")}`);
+        if (n || readOnly || forwarded || office.length) lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", ...office, readOnly ? readAckLine(readOnly) : "", age.older ? `${age.last_24h} from the last 24h, ${age.older} older` : ""].filter(Boolean).join(" · ")}`);
         const covered = sessionStartLeadAudit(node, agent, cli);
         const note = delegationNote(node.store.db, agent, node.host, covered);
         if (note) lines.push(note);
@@ -2456,7 +2456,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         const key = `toolseen:${cli}:${sid ?? process.ppid}:${agent}`;
         const previous = new Set<string>(JSON.parse(node.store.get(key) ?? "[]"));
         // T670: only mail not read yet triggers, so a new session id (restart, reopen) does not re-alert for mail already read.
-        const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+        const ids = unreadNoticeIds(node, agent); // T1166: project mail is a new arrival for its lead
         const snapshot = JSON.stringify(ids);
         if (snapshot !== node.store.get(key)) node.store.set(key, snapshot);
         if (!ids.some((id) => !previous.has(id))) { posttoolDone(); return; }
@@ -2533,7 +2533,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         if (!fresh.length) {
           // T765: before going idle, name work mail read 30+ min ago with no reply or ack. OpenCode has no prompt hook,
           // so this Stop is where its agents hear about it. Bounded by the reminder's own throttle and allowContinue.
-          const due = unansweredReminder(node, agent, `${cli}:${sid ?? process.ppid}`);
+          const due = unansweredReminder(node, agent, `${cli}:${sid ?? process.ppid}`, Date.now(), projectNoticeBoxes(node, agent).map((b) => b.slot));
           if (due && node.allowContinue(agent, null)) {
             if (cli === "kimi") { process.stderr.write(`${due}\n`); process.exitCode = 2; return; }
             console.log(JSON.stringify({ decision: "block", reason: due }));
@@ -2555,7 +2555,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         node.store.set(mark, fresh.map((m) => m.received_at).sort().at(-1)!);
         if (!node.allowContinue(agent, fresh[0].thread)) return;
         // Lean: the same one-line form as a wake (ids for dedupe); how to handle mail lives in the MCP instructions and each mbx_read header.
-        const reason = `${wakeText(agent, fresh, undefined, { owner: ownerMarker(node) })} Before stopping: read, act, reply, ack.`;
+        const reason = `${wakeTextFor(node, agent, fresh)} Before stopping: read, act, reply, ack.`;
         if (cli === "kimi") {
           const w = kimiNagText();
           if (w) node.store.set(kimiNagKey, new Date().toISOString());
