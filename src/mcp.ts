@@ -25,6 +25,7 @@ import { opencodeProviderPid } from "./opencode-provider.ts";
 import { sharedConversationCli } from "./cli-identity.ts";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.ts";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.ts";
+import { settleEphemeral } from "./persona-gc.ts";
 import { agyAdoptionKey, consumeIdentityControl, heldByResumedConversation, heldByResumedMessage, HELD_BY_RESUMED, type RecordedConversation, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl, type IdentityControlDescriptor } from "./identity-control.ts";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS, type MessageReadMode, type RouteTarget, type SendProvenanceScope, type Session } from "./node.ts";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.ts";
@@ -1855,6 +1856,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       });
       state.leaseToken = undefined; state.released = true; state.parent = null; state.pending = undefined; state.pendingReason = undefined; state.lostTo = undefined;
       restoreSessionTaint(state);
+      // T1162: a worker that releases its ephemeral mailbox is done: hand its unread mail to the project mailbox now, outside the
+      // release transaction. The daemon's sweep does the same within 60 s, and alone handles dead holders, so a failure here is dropped.
+      if (released && state.agent && node.mailboxKind(state.agent).lifetime === "ephemeral") try { settleEphemeral(node); } catch { /* the sweep retries */ }
       const handoffSaved = saved ? { saved_at: new Date((saved as { saved_at: number }).saved_at).toISOString(), dropped: draft!.dropped } : withNote ? null : undefined;
       // T833: a release with open threads and no note, while no saved note exists, hands the next holder raw threads with no triage. Say so.
       const open = released && !withNote && state.agent && !handoffPointer(node.store, state.agent) ? openThreadCount(node.store, state.agent) : 0;
