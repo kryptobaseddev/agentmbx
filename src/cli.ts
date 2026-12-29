@@ -81,6 +81,7 @@ import { readCloudEnrolment } from "./cloud-key.ts";
 import { buildIdentityTakeover, type IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { heldByResumedConversation, heldByResumedMessage, publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl, type IdentityControlReceipt } from "./identity-control.ts";
 import { armNexusPresence, enrolProof, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.ts";
+import { connectNexusSender, nexusMailStatus, removeNexusSender } from "./nexus-sender.ts";
 import { armConversationLoopReports } from "./loop-detector.ts";
 import { mcpStarting } from "./mcp-startup.ts";
 import { hookDisconnectedNote, hookResumingNote, hookSessionIdentity } from "./hook-connection.ts";
@@ -169,6 +170,8 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   publish this host's mailboxes to Cleo Nexus (cleocode.dev) under that host enrolment;
                   cleo login runs it after enrolling this host's key (T827); nothing secret is passed
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
+  agentmbx nexus mail [status|ask|off] [--json]     show, request again, or turn off phone approval for mail and waking
+                  after linking, the daemon asks once for each sender key, covering all projects on this computer
   agentmbx nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>
                   sign the fixed enrolment text with this host's key, for cleo login (T1147); prints one JSON line
   agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus
@@ -1318,6 +1321,24 @@ If the codes differ, do not approve: someone is in the middle.`);
     }
     case "nexus": { // T827: Cleo Nexus host presence (nexus-presence.ts)
       const sub = pos[0] ?? "status";
+      if (sub === "mail") {
+        const action = pos[1] ?? "status";
+        if (pos.length > 2 || !["status", "ask", "off"].includes(action)) die("nexus mail [status|ask|off] [--json]");
+        if (action === "off") removeNexusSender(node);
+        if (action === "ask") {
+          if (!o.json) console.error("Checking Cleo Nexus. If your phone asks for approval, answer there.");
+          const result = await connectNexusSender(node, { again: true });
+          if (!result.ok) {
+            process.exitCode = 1;
+            return console.log(o.json ? JSON.stringify({ ...nexusMailStatus(node), ...result }) : result.reason);
+          }
+        }
+        const relay = action !== "status" && relayFor(node);
+        const pending = relay && !(await relayOpen(node, relay).catch(() => null))?.sendersPublished;
+        const state = nexusMailStatus(node);
+        if (pending) state.detail += " The relay has not confirmed the sender list. The daemon will retry.";
+        return console.log(o.json ? JSON.stringify(state) : state.detail);
+      }
       if (sub === "link") {
         const link = writeNexusLink(node.home, str("enrolment") ?? die("nexus link --enrolment <id> --api-url <url>"), str("api-url") ?? die("nexus link --enrolment <id> --api-url <url>"));
         node.store.audit("nexus.linked", { enrolment_id: link.enrolment_id, api_url: link.api_url });
@@ -1337,7 +1358,7 @@ If the codes differ, do not approve: someone is in the middle.`);
         if (o.json) return console.log(JSON.stringify({ ...nexusStatus(node), unlinked: had }));
         return console.log(had ? "unlinked from Cleo Nexus: no more presence posts" : "this host was not linked to Cleo Nexus");
       }
-      if (sub !== "status") return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json] | nexus enrol-proof");
+      if (sub !== "status") return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus mail [status|ask|off] [--json] | nexus unlink [--json] | nexus enrol-proof");
       const st = nexusStatus(node);
       if (o.json) return console.log(JSON.stringify(st, null, 2));
       if (!readNexusLink(node.home)) console.log("not linked: cleo login links it (agentmbx nexus link --enrolment <id> --api-url <url>)");

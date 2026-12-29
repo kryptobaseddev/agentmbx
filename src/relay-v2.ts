@@ -32,7 +32,10 @@ export interface RelayInfo {
 interface AcceptStatement { v: 1; type: "relay-accept"; relay_pubkey: string; epoch: string; sender_pubkey: string; item_id: string; targets: { host_pubkey: string; seq: number; wire_hash: string }[]; at: string }
 interface PushResult { item_id: string; status: string; accept?: AcceptStatement; sig?: string }
 /** grant: the Nexus grant_v1 every hop of this session carries as x-mbx-grant (relay-grant.ts), when one is configured for this relay. */
-export interface RelaySession { relay: string; info: RelayInfo; f: typeof fetch; grant?: string; /** the status of the answer grantAnswer recorded as grant-refused this session, so a later check does not overwrite it */ grantNote?: number }
+export interface RelaySession { relay: string; info: RelayInfo; f: typeof fetch; grant?: string; /** the status of the answer grantAnswer recorded as grant-refused this session, so a later check does not overwrite it */ grantNote?: number;
+  /** False when the changed sender list still needs a retry. */
+  sendersPublished?: boolean;
+}
 
 /** A LAN row moves to the relay after this many failed LAN attempts (spec §10). */
 export const RELAY_AFTER_ATTEMPTS = 2;
@@ -275,7 +278,7 @@ export async function relayOpen(node: MbxNode, relay: string, f: typeof fetch = 
     return null;
   }
   delKv(node, `relay-enrol-backoff:${relay}`);
-  await publishSenders(node, s);
+  s.sendersPublished = await publishSenders(node, s);
   setState(node, relay, { state: "ok", relay_fp: fingerprint(info.relay_pubkey), epoch: info.epoch, enc_ad_exp: ad.exp, v1_stale: ad.v1_stale, v1_down: ad.v1_down });
   return s;
 }
@@ -419,11 +422,12 @@ async function publishSenders(node: MbxNode, s: RelaySession) {
   if (all.length > 1024) node.store.audit("relay.senders_truncated", { relay: s.relay, peers: all.length, kept: 1024 });
   const senders = all.slice(0, 1024);
   const digest = createHash("sha256").update(`${node.key.publicKey}:${senders.join(",")}`).digest("hex"), k = `relay-senders:${s.relay}`;
-  if (kv(node, k) === digest) return;
+  if (kv(node, k) === digest) return true;
   const list = { v: 1, type: "relay-senders", host_pubkey: node.key.publicKey, senders, iat: new Date().toISOString() };
   const r = await call(s, node, "POST", "/v2/relay/senders", { list, sig: signData(node.key.privateKey, canonical(list)) });
   if (r.status === 200) node.store.set(k, digest);
   else node.store.audit("relay.senders_failed", { relay: s.relay, status: r.status, error: String(r.json.error ?? "") });
+  return r.status === 200;
 }
 
 /** The reason prefix doctor reports as a replayed (rolled-back) enc-key ad. */

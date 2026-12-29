@@ -1,0 +1,170 @@
+// T1161: one phone approval covers delivery and waking on this computer, across projects.
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { main } from "../src/cli.ts";
+import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
+import { armNexusPresence, HEARTBEAT_MS, removeNexusLink, writeNexusLink } from "../src/nexus-presence.ts";
+import { admittedNexusSender, removeNexusSender } from "../src/nexus-sender.ts";
+import { unlockOwnerKey } from "../src/owner.ts";
+import { requestHash } from "../src/owner-approval.ts";
+import { acceptSigned, makeWakePolicy, MAX_HOP } from "../src/policy.ts";
+import { noteProject, registerIdentity } from "../src/registry.ts";
+import { RelayCore, startRelayServer } from "../src/relay.ts";
+import { dispatchWakes } from "../src/wake.ts";
+import { explainWake, formatWakeExplanation } from "../src/wake-explain.ts";
+import { API, ENROLMENT, setup } from "./fixtures/nexus-sender.ts";
+import { bindWakeLease } from "./helpers/wake-lease.ts";
+import { writeCodexQueueStub } from "./helpers/codex-queue.ts";
+
+const host = "nexus-acme", from = "kimi-dev@" + host;
+process.env.MBX_NO_DESKTOP = "1";
+
+function useEnv(t: TestContext, values: Record<string, string>) {
+  const old = { ...process.env };
+  Object.assign(process.env, values);
+  t.after(() => { for (const k of Object.keys(values)) if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; });
+}
+
+test("T1161: one approval wakes live sessions in two projects without a policy or action authority", async t => {
+  const f = setup(t), { node } = f;
+  const bin = join(node.home, "codex"), log = join(node.home, "calls");
+  writeCodexQueueStub(bin);
+  useEnv(t, { MBX_CODEX_BIN: bin, MBX_TEST_WAKE_LOG: log });
+  node.syncOwner();
+  for (const agent of ["bob", "eve"]) {
+    const cwd = join(node.home, agent);
+    mkdirSync(cwd);
+    registerIdentity(node.store, { name: agent, role: "dev" });
+    noteProject(node.store, agent, cwd, true);
+    bindWakeLease(node, { agent, cli: "codex", session_id: agent + "-session", pid: process.pid, cwd });
+  }
+  node.store.db.exec("DELETE FROM policies"); // Remove bindWakeLease's fixture delegation.
+  assert.equal((await f.connect()).ok, true);
+  const e = await f.mail({ kind: "request", to: ["bob@beta", "eve@beta"], hop: MAX_HOP });
+  assert.equal(node.receive(e, host), "accepted");
+  for (const agent of ["bob", "eve"]) {
+    const row = node.message(e.id, agent)!;
+    const d = node.wakeDecision(row, agent), p = node.policyFor(row, agent);
+    assert.deepEqual([d.allowed, d.via, p.level, p.classes], [true, "nexus", "ask", []]);
+    assert.notEqual(node.authorityFor(row)?.ok, true);
+  }
+  const sent = await dispatchWakes(node);
+  assert.deepEqual(sent.filter(r => r.result.ok).map(r => r.agent).sort(), ["bob", "eve"], JSON.stringify(sent));
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").sort(), ["bob-session", "eve-session"]);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("T1161: rate, depth, sender signature, key changes and owner denies constrain the phone approval", async t => {
+  const f = setup(t), { node } = f;
+  node.syncOwner();
+  useEnv(t, { MBX_SAME_OWNER_WAKE_RATE: "1/3600" });
+  assert.equal((await f.connect()).ok, true);
+  const deliver = async (sender: string, hop = 0) => {
+    const e = await f.mail({ from: sender, kind: "request", hop });
+    assert.equal(node.receive(e, host), "accepted");
+    return node.message(e.id, "bob")!;
+  };
+  const first = await deliver(from);
+  assert.equal(node.wakeDecision(first, "bob").via, "nexus");
+  assert.equal(node.wakeDecision({ ...first, origin: "local" }, "bob").allowed, false);
+  const tampered = { ...JSON.parse(first.envelope), subject: "changed" };
+  assert.equal(node.wakeDecision({ ...first, envelope: JSON.stringify(tampered) }, "bob").allowed, false);
+  const limited = node.wakeDecision(await deliver(from), "bob");
+  assert.equal(limited.allowed, false);
+  assert.deepEqual(limited.rate, { used: 2, limit: 1, window_s: 3600 });
+  const other = await deliver("another@" + host);
+  assert.equal(node.wakeDecision(other, "bob").allowed, true);
+  const deep = node.wakeDecision(await deliver("relay@" + host, MAX_HOP + 1), "bob");
+  assert.equal(deep.allowed, false);
+  assert.match(deep.reason, /relay depth/);
+  assert.doesNotMatch(deep.reason, /policy/);
+  const owner = unlockOwnerKey(node.home, "test-only-passphrase");
+  const rec = makeWakePolicy({ agents: ["bob"], hosts: ["beta"], fromAgents: ["kimi-dev"], fromHosts: [host], deny: true, ownerPub: owner.publicKey });
+  assert.equal(acceptSigned(node.store.db, { rec, sig: signData(owner.privateKey, canonical(rec)) }, "beta"), null);
+  assert.equal(node.wakeDecision(first, "bob").policy, rec.id);
+  assert.equal(explainWake(node, "bob", from).if_cloud_delegated?.policy, rec.id);
+  f.n.sender = f.named(generateKeyPair().publicKey);
+  assert.equal((await f.connect()).ok, true);
+  assert.equal(node.wakeDecision(other, "bob").allowed, false, "an old key cannot wake from queued mail");
+});
+
+test("T1161: a running daemon asks once after link, remembers a refusal and asks for a changed key", async t => {
+  const f = setup(t);
+  removeNexusLink(f.node);
+  f.n.respond = u => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+  armNexusPresence(f.node, f.deps);
+  const tick = async (ms: number) => { t.mock.timers.tick(ms); await setImmediate(); };
+  await tick(3000);
+  assert.deepEqual(f.calls, []);
+  writeNexusLink(f.node.home, ENROLMENT, API);
+  await tick(5000);
+  assert.equal(f.uploads[0]?.request.requester.agent, "agentmbx-daemon");
+  f.n.respond = f.yes;
+  await tick(HEARTBEAT_MS);
+  assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [1, null]);
+  const key = generateKeyPair().publicKey;
+  f.n.sender = f.named(key);
+  await tick(HEARTBEAT_MS);
+  await tick(HEARTBEAT_MS);
+  assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [2, { host, pubkey: key }]);
+});
+
+test("T1161: off wins even while a valid phone answer is on its way", async t => {
+  const f = setup(t);
+  f.n.respond = u => { removeNexusSender(f.node); return f.yes(u); };
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(admittedNexusSender(f.node), null);
+  f.n.sender = f.named(generateKeyPair().publicKey);
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("T1161: nexus mail status, ask and off update the relay and doctor wake without suggesting policy", async t => {
+  const f = setup(t, "https://api.staging.cleocode.dev", { origin: "https://staging.cleocode.dev", rpId: "staging.cleocode.dev" });
+  const { node } = f, core = new RelayCore(), server = await startRelayServer(core, 0, "127.0.0.1");
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const relay = "http://127.0.0.1:" + (server.address() as AddressInfo).port, realFetch = fetch;
+  useEnv(t, { MBX_HOME: node.home, MBX_RELAY_URL: relay, MBX_NO_UPDATE_CHECK: "1" });
+  t.mock.method(globalThis, "fetch", (url: string | URL | Request, init?: RequestInit) =>
+    String(url).startsWith(relay + "/") ? realFetch(url, init) : f.deps.fetch!(url, init));
+  let output = "";
+  t.mock.method(console, "log", (line: string) => { output = line; });
+  const cli = async (...args: string[]) => {
+    output = "";
+    await main(args);
+    assert.equal(Number(process.exitCode ?? 0), 0, output);
+    assert.doesNotMatch(output, /agentmbx policy|only an owner policy/);
+    return output;
+  };
+  const doctor = () => cli("doctor", "wake", "bob", "--from", from);
+  const mail = (action: string) => cli("nexus", "mail", action, "--json").then(s => JSON.parse(s));
+  const list = () => core.store.senderList(node.key.publicKey)?.senders;
+  assert.match(await doctor(), /phone approval.*agentmbx nexus mail ask/);
+  assert.equal((await mail("status")).enabled, false);
+  assert.equal(f.calls.length, 0, "status and doctor are read-only");
+  f.n.respond = u => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) },
+    { decision: "deny", client: { origin: "https://staging.cleocode.dev" }, rpId: "staging.cleocode.dev" }) });
+  assert.deepEqual(await f.connect(), { ok: false, reason: "denied by the owner" });
+  assert.match(await doctor(), /declined.*agentmbx nexus mail ask/);
+  f.n.respond = f.yes;
+  assert.equal((await mail("ask")).enabled, true);
+  assert.equal(f.uploads.length, 2);
+  assert.deepEqual(list(), [f.cloud.publicKey]);
+  assert.equal((await mail("status")).fingerprint, fingerprint(f.cloud.publicKey));
+  const e = await f.mail({ kind: "request" });
+  assert.equal(node.receive(e, host), "accepted");
+  assert.match(await doctor(), /would wake.*Phone approval/);
+  const other = formatWakeExplanation(explainWake(node, "bob", "bot@nexus-other"));
+  assert.match(other, /would not wake.*only nexus-acme/);
+  assert.doesNotMatch(other, /agentmbx policy/);
+  assert.equal((await mail("off")).enabled, false);
+  assert.deepEqual(list(), [], "no daemon pass needed");
+  assert.match(node.receive(await f.mail(), host), /rejected:.*phone approval.*agentmbx nexus mail ask/);
+  assert.equal(node.wakeDecision(node.message(e.id, "bob")!, "bob").allowed, false);
+  assert.match(await doctor(), /would not wake.*mail and waking are off/);
+});

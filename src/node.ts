@@ -16,7 +16,7 @@ import {
 } from "./envelope.ts";
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
-import { admittedNexusSender, nexusMailRefused } from "./nexus-sender.ts";
+import { admittedNexusSender, NEXUS_MAIL_ASK, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
 import { attachRelayLease, checkRelayLease, currentLease, type RelayLeaseCheck } from "./relay-lease.ts";
@@ -1087,7 +1087,7 @@ export class MbxNode {
       ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope, undefined, true), context_id: provenance.context_id } } : {}) };
   }
 
-  /** Accept an envelope that arrived over the LAN from paired host `via`. */
+  /** Accept mail from a paired host or the phone-approved Cleo Nexus sender. */
   receive(x: unknown, via: string): ReceiveResult {
     const bad = checkShape(x);
     if (bad) return `rejected:${bad}`;
@@ -1097,7 +1097,10 @@ export class MbxNode {
     const paired = this.approvedPeer(via), nexus = paired ? null : admittedNexusSender(this);
     const peer = paired ?? (nexus?.host === via ? { pubkey: nexus.pubkey, owner_pubkey: null } : undefined);
     if (!peer) {
-      if (NEXUS_HOST_RE.test(via)) nexusMailRefused(this, e, "this sender is not admitted on this computer");
+      if (NEXUS_HOST_RE.test(via)) {
+        nexusMailRefused(this, e, "this sender is not admitted on this computer");
+        return `rejected:This computer has no phone approval for ${via}. ${NEXUS_MAIL_ASK}`;
+      }
       return "rejected:host not paired";
     }
     if (e.sig?.host !== via || !e.from.endsWith(`@${via}`)) return "rejected:sender host mismatch";
@@ -1105,13 +1108,16 @@ export class MbxNode {
     if (!NAME_RE.test(e.from.slice(0, -via.length - 1))) return "rejected:bad sender address";
     try {
       if (!verifyEnvelope(e, peer.pubkey)) {
-        if (!paired) nexusMailRefused(this, e, "signed by another key than the admitted one");
+        if (!paired) {
+          nexusMailRefused(this, e, "signed by another key than the admitted one");
+          return `rejected:The signature from ${via} does not match the approved key. ${NEXUS_MAIL_ASK}`;
+        }
         return "rejected:bad signature";
       }
     } catch { return "rejected:envelope cannot be canonicalized (too deeply nested or non-finite numbers)"; }
     if (!paired && e.meta.sender_verification !== "cloud-delegated") {
       nexusMailRefused(this, e, "not cloud-delegated mail");
-      return "rejected:a Cleo Nexus sender sends cloud-delegated mail only";
+      return "rejected:Cleo Nexus cannot claim a local agent identity. Resend as cloud-delegated mail.";
     }
     let storedEnv = e;
     if (e.enc) { // sealed bodies (untrusted-hop encryption, T028) open with this host's static enc key
@@ -1148,10 +1154,13 @@ export class MbxNode {
     const closed = skipped.filter((w) => w.includes(CLOSED_NOTE)).map((w) => w.slice(0, w.indexOf(CLOSED_NOTE)));
     if (!r.local.size && closed.length) return `rejected:${closed.slice(0, 5).join(", ")}${CLOSED_NOTE}`;
     const stored = this.store.tx(() => {
+      // A concurrent 'nexus mail off' may have committed while we verified and routed the envelope.
+      if (!paired && !nexusSenderAdmitted(this, via, peer.pubkey)) return null;
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       return true;
     });
+    if (stored === null) return `rejected:The phone approval for ${via} changed. ${NEXUS_MAIL_ASK}`;
     // T342: the post-tool hook's fast path must notice this delivery without starting node.
     if (stored) for (const a of r.local) bumpPostToolMarkersForAgent(this.store.db, this.home, a);
     this.store.db.prepare("INSERT INTO agents (name,host,last_seen) VALUES (?,?,?) ON CONFLICT(name,host) DO UPDATE SET last_seen=excluded.last_seen")
@@ -1680,7 +1689,8 @@ export class MbxNode {
    *  1. verified owner authority on the message: wake;
    *  2. relay depth over MAX_HOP: no wake;
    *  3. an owner-signed wake deny (deny list, or opt-out with from "*"): no wake;
-   *  4. an owner policy or lead grant above ask: wake;
+   *  4. for the unpaired Nexus sender, require current phone approval, signature, depth and rate checks;
+   *     otherwise an owner policy or lead grant above ask: wake;
    *  5. an owner-signed wake-only policy for this sender, within its rate: wake;
    *  6. SAME OWNER BY DEFAULT: the sending host is this host, or a paired host whose pinned owner key is this host's owner
    *     (own or adopted), and the envelope's host signature verifies: wake within the default per-sender rate. A local
@@ -1697,6 +1707,21 @@ export class MbxNode {
     if (!w) return { allowed: false, via: null, reason: "the stored message is malformed" };
     const deny = wakeDenyFor(this.store.db, { agent, host: this.host, fromAgent, fromHost });
     if (deny) return { allowed: false, via: null, policy: deny, reason: `owner wake deny ${deny} stops ${fromAgent}@${fromHost} from waking ${agent}; it is seen on the next prompt` };
+    if (fromHost !== this.host && NEXUS_HOST_RE.test(fromHost) && !this.approvedPeer(fromHost)) {
+      const sender = admittedNexusSender(this);
+      if (!sender) return { allowed: false, via: null, reason: nexusMailStatus(this).detail };
+      if (envelope.meta.sender_verification !== "cloud-delegated" || m.origin !== fromHost || m.trust !== "verified"
+        || sender.host !== fromHost || envelope.from !== m.from_addr
+        || envelope.sig?.host !== fromHost || !verifyEnvelope(envelope, sender.pubkey))
+        return { allowed: false, via: null, reason: `This message does not match the approved Cleo Nexus sender. ${NEXUS_MAIL_ASK}` };
+      const hop = envelope.meta.hop ?? 0;
+      if (hop > MAX_HOP) return { allowed: false, via: null, reason: `The relay depth ${hop} exceeds ${MAX_HOP}. The sender's next typed prompt resets it.` };
+      const rate = this.wakeRateUse(m, agent, sameOwnerWakeRate());
+      if (rate.used > rate.limit) return { allowed: false, via: null, rate,
+        reason: `${m.from_addr} reached the wake limit of ${rate.limit} messages in ${rate.window_s} seconds. The mail waits for the next prompt.` };
+      return { allowed: true, via: "nexus", rate,
+        reason: `Phone approval lets ${m.from_addr} wake ${agent} (message ${rate.used} of ${rate.limit} in ${rate.window_s} seconds). It grants no other authority.` };
+    }
     if (p.level !== "ask") return { allowed: true, via: p.lead && !p.ids.length ? "lead-grant" : "policy", reason: `owner policy ${p.level}${p.lead && !p.ids.length ? " (project lead grant)" : ""} lets this sender wake ${agent}`, ...(p.ids.length ? { policy: p.ids[0] } : {}) };
     const unverified = envelope.meta.sender_verification !== "leased" || !senderVerified;
     if (w.ok) {
@@ -1903,7 +1928,7 @@ export type MessageReadMode = "full" | "metadata" | "quarantine";
 /** TBD-WAKE: the dispatcher's wake-authority answer with its reason, shared by wakes, send receipts and `doctor wake`. */
 export interface WakeDecision {
   allowed: boolean;
-  via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | null;
+  via: "policy" | "lead-grant" | "owner-authority" | "wake-policy" | "same-owner" | "nexus" | null;
   reason: string;
   policy?: string;
   /** same-owner: the evidence (same host, or paired host under the same owner key). */

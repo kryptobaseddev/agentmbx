@@ -2,67 +2,20 @@
 // Nexus (a fake fetch) names the sender, a software passkey answers, and a relay on loopback carries the mail.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, sha256, signData, verifyData } from "../src/crypto.ts";
 import { externalExposure, type Envelope } from "../src/envelope.ts";
-import { hostRequestMessage, writeNexusLink } from "../src/nexus-presence.ts";
-import { admittedNexusSender, connectNexusSender, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
-import { MbxNode } from "../src/node.ts";
-import type { NexusDeps } from "../src/owner-approval-nexus.ts";
+import { admittedNexusSender, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
+import type { MbxNode } from "../src/node.ts";
 import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
-import { createOwnerKey } from "../src/owner.ts";
-import { buildStatelessEnvelope, sealStatelessEnvelope, type BuildEnvelopeInput } from "../src/relay-stateless.ts";
+import { buildStatelessEnvelope, sealStatelessEnvelope } from "../src/relay-stateless.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import { relayOpen, relayReceive } from "../src/relay-v2.ts";
+import { ENROLMENT, ROUTE, setup } from "./fixtures/nexus-sender.ts";
 import { phone, SITE } from "./fixtures/phone.ts";
 
 process.env.MBX_NO_DESKTOP = "1"; // delivered mail must not raise a desktop notification from a test
-const ENROLMENT = "0f0e0d0c-1111-4222-8333-000000000001", API = "https://nexus.example.test", ROUTE = `/v1/host/enrolments/${ENROLMENT}/mail-sender`;
-type Upload = { request: ApprovalRequest; sig: string };
-type After = { after: (f: () => unknown) => void };
 const audits = (n: MbxNode, event: string) => (n.store.db.prepare("SELECT detail FROM audit WHERE event=? ORDER BY rowid").all(event) as { detail: string }[]).map((r) => JSON.parse(r.detail) as Record<string, unknown>);
-
-/** This computer ("beta"), its owner's phone and a stand-in Nexus whose answers each test changes. */
-function setup(t: After) {
-  const home = mkdtempSync(join(tmpdir(), "mbx-nexus-sender-")), node = new MbxNode(home, { host: "beta" });
-  t.after(() => { node.close(); rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
-  createOwnerKey(home, "test-only-passphrase");
-  node.registerAgent("bob");
-  writeNexusLink(home, ENROLMENT, API);
-  const cloud = generateKeyPair(), p = phone(), uploads: Upload[] = [], calls: string[] = [], unsigned: string[] = [];
-  const named = (key = cloud.publicKey, org = "acme") => ({ organizationSlug: org, senderHost: `nexus-${org}`, publicKey: key, fingerprint: fingerprint(key) });
-  const yes = (u: Upload) => ({ status: "approved", proof: p.answer({ id: u.request.id, hash: requestHash(u.request) }) as unknown });
-  const n = { sender: named() as unknown | number, post: 201, respond: yes as (u: Upload) => { status: string; proof: unknown } };
-  const fake = (async (url: string | URL | Request, init?: RequestInit) => {
-    const target = String(url).slice(API.length), method = init?.method ?? "GET", h = init?.headers as Record<string, string>;
-    const send = (status: number, data?: unknown) => new Response(JSON.stringify({ success: status < 300, data }), { status });
-    calls.push(`${method} ${target}`);
-    const message = hostRequestMessage({ method, target, timestamp: h["x-nexus-host-timestamp"]!, nonce: h["x-nexus-host-nonce"]! });
-    if (!String(url).startsWith(API + "/") || h["x-nexus-host-enrolment"] !== ENROLMENT || init?.redirect !== "manual"
-      || !verifyData(node.key.publicKey, Buffer.from(message), Buffer.from(h["x-nexus-host-signature"]!, "base64url").toString("base64"))) { unsigned.push(target); return send(401); }
-    if (target === ROUTE) return typeof n.sender === "number" ? send(n.sender) : send(200, n.sender);
-    if (target === "/v1/host/owner-authenticators") return send(200, { account_id: "acct-1", origin: SITE.origin, rp_id: SITE.rpId, approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
-    if (method === "POST" && target === "/v1/host/owner-approvals") {
-      if (n.post >= 300) return send(n.post);
-      uploads.push(JSON.parse(String(init?.body)) as Upload);
-      return send(n.post, {});
-    }
-    const u = uploads.at(-1)!;
-    return send(200, { account_id: "acct-1", id: u.request.id, request_hash: requestHash(u.request), ...n.respond(u) });
-  }) as typeof fetch;
-  let clock = Date.now();
-  const deps: NexusDeps = { fetch: fake, sites: { [API]: SITE }, now: () => clock, sleep: async (ms) => { clock += ms; } };
-  const connect = (o: { again?: boolean } = {}) => connectNexusSender(node, { ...o, ttlMs: 30_000 }, deps);
-  /** Mail as Nexus signs it: sealed for this computer and signed with `key` under `host`. */
-  const mail = (o: Partial<BuildEnvelopeInput> & { host?: string; key?: typeof cloud } = {}) => {
-    const { host = "nexus-acme", key = cloud, ...rest } = o;
-    return sealStatelessEnvelope(buildStatelessEnvelope(host, { from: `kimi-dev@${host}`, to: ["bob@beta"], subject: "from the cloud", body: "hello", ...rest }), node.encKey.publicKey, host, key);
-  };
-  return { node, cloud, p, n, named, yes, uploads, calls, unsigned, deps, connect, mail };
-}
 
 test("T1141: mail.connect names one computer and one sender in one fixed sentence; anything else is refused", async (t) => {
   const f = setup(t), key = toB64u(f.cloud.publicKey), base = { requester: { agent: "agentmbx-cli", host: "beta" }, ownerKey: f.node.ownerPub!, executor: f.node.key };
@@ -151,7 +104,7 @@ test("T1141: a no, no answer in time, or an answer this computer cannot verify a
     assert.equal(first.ok, false, what);
     assert.match((first as { reason: string }).reason, reason, what);
     assert.deepEqual([f.uploads.length, admittedNexusSender(f.node), nexusSenderAdmitted(f.node, "nexus-acme", f.cloud.publicKey)], [1, null, false], what);
-    assert.equal(f.node.receive(await f.mail(), "nexus-acme"), "rejected:host not paired", what);
+    assert.match(f.node.receive(await f.mail(), "nexus-acme"), /rejected:.*phone approval.*agentmbx nexus mail ask/, what);
     assert.equal(audits(f.node, "nexus.sender.not_admitted").length, 1, what);
     f.n.respond = f.yes; // even if the phone would now say yes
     const second = await f.connect();
@@ -173,8 +126,8 @@ test("T1141: after admission the relay's sender list holds the sender and its ma
   enrol("nexus-acme");
   await open();
   assert.deepEqual(list(), [], "nobody is accepted yet");
-  assert.equal(push(await f.mail()), "rejected:sender not accepted by target");
-  assert.equal(node.receive(await f.mail(), "nexus-acme"), "rejected:host not paired", "and this computer refuses it too");
+  assert.match(push(await f.mail()), /rejected:.*not listed.*agentmbx nexus mail ask/);
+  assert.match(node.receive(await f.mail(), "nexus-acme"), /rejected:.*phone approval.*agentmbx nexus mail ask/, "and this computer refuses it too");
 
   assert.equal((await f.connect()).ok, true);
   let s = await open();
@@ -188,12 +141,12 @@ test("T1141: after admission the relay's sender list holds the sender and its ma
   const evil = await f.mail({ host: "nexus-evil" });
   assert.equal(push(evil), "accepted", "the relay knows the key only");
   assert.equal(await relayReceive(node, s), 0);
-  assert.equal((node.store.db.prepare("SELECT reason FROM relay_quarantine WHERE item_id=?").get(evil.id) as { reason: string }).reason, "rejected:host not paired");
+  assert.match((node.store.db.prepare("SELECT reason FROM relay_quarantine WHERE item_id=?").get(evil.id) as { reason: string }).reason, /rejected:.*phone approval.*nexus-evil/);
   // A changed key: the relay does not take it, and this computer refuses the approved name signed by it.
   const rotated = generateKeyPair(), forged = await f.mail({ key: rotated });
   enrol("nexus-acme-2", rotated);
-  assert.equal(push(forged, rotated), "rejected:sender not accepted by target");
-  assert.equal(node.receive(forged, "nexus-acme"), "rejected:bad signature");
+  assert.match(push(forged, rotated), /rejected:.*not listed.*agentmbx nexus mail ask/);
+  assert.match(node.receive(forged, "nexus-acme"), /rejected:.*signature.*agentmbx nexus mail ask/);
   assert.equal(node.inbox("bob").length, 1);
   assert.deepEqual(audits(node, "nexus.sender.refused").map((a) => [a.host, a.msg, a.reason]).slice(-2), [
     ["nexus-evil", evil.id, "this sender is not admitted on this computer"], ["nexus-acme", forged.id, "signed by another key than the admitted one"]]);
@@ -204,12 +157,12 @@ test("T1141: after admission the relay's sender list holds the sender and its ma
   assert.deepEqual(await f.connect(), { ok: false, reason: "denied by the owner" });
   assert.equal(f.uploads.at(-1)!.request.summary, `Let the agents of everyone in this organization write to agents on beta and wake them. Sender: nexus-acme (${fingerprint(rotated.publicKey)}).`);
   assert.deepEqual(admittedNexusSender(node), { host: "nexus-acme", pubkey: cloud.publicKey });
-  assert.equal(node.receive(forged, "nexus-acme"), "rejected:bad signature");
+  assert.match(node.receive(forged, "nexus-acme"), /rejected:.*signature.*agentmbx nexus mail ask/);
   f.n.respond = f.yes; // a new approval admits the new key and ends the old one
   assert.equal((await f.connect({ again: true })).ok, true);
   assert.deepEqual(admittedNexusSender(node), { host: "nexus-acme", pubkey: rotated.publicKey });
   assert.equal(node.receive(forged, "nexus-acme"), "accepted");
-  assert.equal(node.receive(await f.mail(), "nexus-acme"), "rejected:bad signature", "the old key is no longer admitted");
+  assert.match(node.receive(await f.mail(), "nexus-acme"), /rejected:.*signature.*agentmbx nexus mail ask/, "the old key is no longer admitted");
   s = await open();
   assert.deepEqual(list(), [rotated.publicKey]);
 
@@ -217,10 +170,10 @@ test("T1141: after admission the relay's sender list holds the sender and its ma
   assert.equal(removeNexusSender(node), true);
   assert.equal(removeNexusSender(node), false);
   assert.equal(admittedNexusSender(node), null);
-  assert.equal(node.receive(await f.mail({ key: rotated }), "nexus-acme"), "rejected:host not paired");
+  assert.match(node.receive(await f.mail({ key: rotated }), "nexus-acme"), /rejected:.*phone approval.*agentmbx nexus mail ask/);
   await open();
   assert.deepEqual(list(), []);
-  assert.equal(push(await f.mail({ key: rotated }), rotated), "rejected:sender not accepted by target");
+  assert.match(push(await f.mail({ key: rotated }), rotated), /rejected:.*not listed.*agentmbx nexus mail ask/);
   const asked = f.uploads.length;
   assert.equal((await f.connect()).ok, false);
   assert.equal(f.uploads.length, asked);
@@ -239,18 +192,18 @@ test("T1141: admitted mail stays cloud-delegated: no owner authority, never the 
     assert.equal(e.meta.sender_verification, "cloud-delegated");
     assert.equal(node.receive(e, "nexus-acme"), "accepted", kind);
     const d = node.wakeDecision(row(e.id), "bob");
-    assert.deepEqual([d.allowed, d.via], [false, null], d.reason);
-    assert.match(d.reason, /cloud-delegated sender kimi-dev@nexus-acme is never treated as the same owner/);
+    assert.deepEqual([d.allowed, d.via], [true, "nexus"], d.reason);
+    assert.match(d.reason, /grants no other authority/);
     const pol = node.policyFor(row(e.id), "bob");
     assert.deepEqual([pol.level, pol.classes], ["ask", []], "it lands under the receiver's ask policy");
     assert.notEqual(node.authorityFor(row(e.id))?.ok, true, "no owner authority");
     assert.equal(externalExposure(JSON.parse((row(e.id) as { envelope: string }).envelope), Date.now()), null, "agent mail is not made outside content");
   }
   // Mail that claims more than cloud-delegated is refused: the admission never covers a lease or a plain host sender.
-  assert.equal(node.receive(await f.mail({ sender_verification: "unverified" }), "nexus-acme"), "rejected:a Cleo Nexus sender sends cloud-delegated mail only");
+  assert.match(node.receive(await f.mail({ sender_verification: "unverified" }), "nexus-acme"), /rejected:.*Resend as cloud-delegated mail/);
   const plain = buildStatelessEnvelope("nexus-acme", { from: "kimi-dev@nexus-acme", to: ["bob@beta"], subject: "leased", body: "x" });
   const asLeased = await sealStatelessEnvelope({ ...plain, meta: { ...plain.meta, sender_verification: "leased" } }, node.encKey.publicKey, "nexus-acme", f.cloud);
-  assert.equal(node.receive(asLeased, "nexus-acme"), "rejected:a Cleo Nexus sender sends cloud-delegated mail only");
+  assert.match(node.receive(asLeased, "nexus-acme"), /rejected:.*Resend as cloud-delegated mail/);
   assert.equal(audits(node, "nexus.sender.refused").filter((a) => a.reason === "not cloud-delegated mail").length, 2);
   // Outside content it relays keeps its mark.
   const outside = await f.mail({ origin: "external", subject: "an issue comment" });
