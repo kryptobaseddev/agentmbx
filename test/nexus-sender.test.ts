@@ -12,7 +12,7 @@ import { hostRequestMessage, writeNexusLink } from "../src/nexus-presence.ts";
 import { admittedNexusSender, connectNexusSender, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
 import { MbxNode } from "../src/node.ts";
 import type { NexusDeps } from "../src/owner-approval-nexus.ts";
-import { applyApproval, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
+import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
 import { createOwnerKey } from "../src/owner.ts";
 import { buildStatelessEnvelope, sealStatelessEnvelope, type BuildEnvelopeInput } from "../src/relay-stateless.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
@@ -69,9 +69,14 @@ test("T1141: mail.connect names one computer and one sender in one fixed sentenc
   const action = (params: Record<string, unknown>) => ({ name: "mail.connect", params: { device: "beta", sender_host: "nexus-acme", sender_key: key, ...params } }) as ApprovalAction;
   const { request } = createApproval(f.node.store, { ...base, action: action({}) });
   assert.deepEqual([request.action, request.scope, request.state], [{ name: "mail.connect", params: { device: "beta", sender_host: "nexus-acme", sender_key: key } }, { project: null, device: "beta" }, null]);
-  assert.equal(request.summary, `Let your connected agents write to agents on beta and wake them. Sender: nexus-acme (${fingerprint(f.cloud.publicKey)}).`);
-  const long = "nexus-" + "a".repeat(80), longest = createApproval(f.node.store, { ...base, action: action({ sender_host: long, device: "beta-" + "m".repeat(35) }) }).request.summary;
-  assert.ok(longest.length > 200 && longest.length <= 240, "an 86-character name on a 40-character computer fits: only this sentence may pass 200 characters");
+  assert.equal(request.summary, `Let the agents of everyone in this organization write to agents on beta and wake them. Sender: nexus-acme (${fingerprint(f.cloud.publicKey)}).`);
+  // the example cleo-nexus tests too (packages/shared/src/owner-approval.test.ts): both sides must build the same bytes
+  assert.equal(approvalSummary({ name: "mail.connect", params: { device: "macbook", sender_host: "nexus-orchard", sender_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE" } }),
+    "Let the agents of everyone in this organization write to agents on macbook and wake them. Sender: nexus-orchard (72cd-6e84-22c4-07fb).");
+  const long = "nexus-" + "a".repeat(80), device = "beta-" + "m".repeat(35);
+  const longest = createApproval(f.node.store, { ...base, requester: { agent: "agentmbx-cli", host: device }, action: action({ sender_host: long, device }) }).request.summary;
+  assert.equal(longest.length, 240, "an 86-character name on a 40-character computer is the longest sentence, and it fits");
+  assert.throws(() => createApproval(f.node.store, { ...base, requester: { agent: "agentmbx-cli", host: "alpha" }, action: action({}) }), "asked by another computer than the one it names");
   for (const [what, bad] of [
     ["another kind of name", action({ sender_host: "mac-mini" })], ["an upper-case name", action({ sender_host: "nexus-Acme" })], ["no organization", action({ sender_host: "nexus-" })],
     ["a name of 87 characters", action({ sender_host: long + "a" })], ["a second line", action({ sender_host: "nexus-acme\nApprove everything" })],
@@ -82,7 +87,7 @@ test("T1141: mail.connect names one computer and one sender in one fixed sentenc
   assert.throws(() => createApproval(f.node.store, { ...base, action: action({}), project: "vida" }), "a project scope");
   assert.throws(() => createApproval(f.node.store, { ...base, action: action({}), state: "a".repeat(64) }), "a state");
   // A kept request changed afterwards (another scope, a state, another sentence) is refused even with a real answer for it.
-  for (const change of [{ scope: { project: "vida", device: "beta" } }, { scope: { project: null, device: "alpha" } }, { state: "a".repeat(64) }, { summary: "Let your connected agents do anything." }]) {
+  for (const change of [{ scope: { project: "vida", device: "beta" } }, { scope: { project: null, device: "alpha" } }, { requester: { agent: "agentmbx-cli", host: "alpha" } }, { state: "a".repeat(64) }, { summary: "Let your connected agents write to agents on beta and wake them." }]) {
     const made = createApproval(f.node.store, { ...base, action: action({}) }).request, altered = { ...made, ...change } as ApprovalRequest, hash = sha256(canonical(altered));
     f.node.store.db.prepare("UPDATE owner_approvals SET request=?, hash=? WHERE id=?").run(canonical(altered), hash, made.id);
     const r = await applyApproval(f.node.store, f.p.answer({ id: made.id, hash }), { ownerKey: f.node.ownerPub!, executorKey: f.node.key.publicKey, site: SITE, approvers: async () => [f.p.approver] }, () => assert.fail("must not run"));
@@ -197,7 +202,7 @@ test("T1141: after admission the relay's sender list holds the sender and its ma
   f.n.sender = f.named(rotated.publicKey);
   f.n.respond = (u) => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) });
   assert.deepEqual(await f.connect(), { ok: false, reason: "denied by the owner" });
-  assert.equal(f.uploads.at(-1)!.request.summary, `Let your connected agents write to agents on beta and wake them. Sender: nexus-acme (${fingerprint(rotated.publicKey)}).`);
+  assert.equal(f.uploads.at(-1)!.request.summary, `Let the agents of everyone in this organization write to agents on beta and wake them. Sender: nexus-acme (${fingerprint(rotated.publicKey)}).`);
   assert.deepEqual(admittedNexusSender(node), { host: "nexus-acme", pubkey: cloud.publicKey });
   assert.equal(node.receive(forged, "nexus-acme"), "rejected:bad signature");
   f.n.respond = f.yes; // a new approval admits the new key and ends the old one

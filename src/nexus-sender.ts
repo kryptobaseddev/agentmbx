@@ -1,7 +1,7 @@
 // T1141: the Cleo Nexus sender of this computer's own account, admitted by one yes on the owner's phone.
 // Cloud agents write as <agent>@nexus-<organization>, and Nexus signs for every organization with ONE key. So an admission
-// is the exact name plus the key: this computer asks Nexus who the sender of its own account is, shows the owner that name
-// and the key's fingerprint, and keeps them only after it checked the phone's answer itself (owner-approval.ts).
+// is the exact name plus the key: this computer asks Nexus who the sender of its own account is, tells the owner that it
+// covers the agents of everyone in that organization, shows that name and the key's fingerprint, and keeps them only after it checked the phone's answer itself (owner-approval.ts).
 // The sender is never a paired peer, an owner device or the same owner: its mail is cloud-delegated and nothing more.
 // One kv record holds the admission; the requests this computer made (owner_approvals) say whether the owner was asked.
 import { fingerprint } from "./crypto.ts";
@@ -61,7 +61,7 @@ export async function fetchNexusSender(node: MbxNode, link: NexusLink, deps: Nex
   catch (e) { throw new Error((e as { status?: number }).status === 404 ? NEXUS_UPDATING : `Nexus did not name the mail sender (${(e as Error).message})`); }
   const { organizationSlug: org, senderHost: host, publicKey: pubkey, fingerprint: fp } = (data ?? {}) as Record<string, unknown>;
   if (typeof org !== "string" || typeof host !== "string" || typeof pubkey !== "string" || typeof fp !== "string") throw new Error("Nexus named no usable mail sender");
-  if (host !== `nexus-${org}` || host.length > 86 || !NEXUS_HOST_RE.test(host)) throw new Error("Nexus named a sender that is not this account's organization");
+  if (host !== `nexus-${org}` || !NEXUS_HOST_RE.test(host)) throw new Error("Nexus named a sender that is not this account's organization");
   if (!/^[A-Za-z0-9+/]{43}=$/.test(pubkey)) throw new Error("Nexus named a sender key that is not an Ed25519 key");
   if (fingerprint(pubkey) !== fp) throw new Error("the sender key does not match the fingerprint Nexus gave");
   return { host, pubkey };
