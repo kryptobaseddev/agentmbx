@@ -7,7 +7,7 @@ import { leadFor, type EffectiveLead } from "./lead-record.ts";
 import type { MbxNode } from "./node.ts";
 import { resolveProject } from "./project-key.ts";
 import { assertSingleHome, resolveRemoteProject } from "./project-directory.ts";
-import { isSlotName, RESERVED_ALIASES, slotFor } from "./project-slot.ts";
+import { isSlotName, LEAD_CANDIDATE_SLOTS_SQL, RESERVED_ALIASES, slotFor } from "./project-slot.ts";
 import type { Store } from "./store.ts";
 
 export { isSlotName, slotFor } from "./project-slot.ts";
@@ -200,6 +200,21 @@ export function leadingReaders(node: MbxNode, agent: string, now = new Date()): 
     if (lead && lead.host === node.host && lead.agent === agent) out.push({ mailbox: { ...row }, lead });
   }
   return out;
+}
+
+/** A project mailbox whose mail a session must be told about, with the name a notice uses for it. */
+export interface NoticeBox { slot: string; label: string }
+
+/**
+ * The project mailboxes whose mail a session of `agent` must hear about beside its own (T1166): the ones it leads on this host
+ * right now, from the lookup that decides who reads and who is woken (`leadingReaders`). So a new lead hears about the waiting mail
+ * at once and the one it replaced hears nothing more. Database reads only, no process probe; empty for an agent that leads nothing.
+ * Hooks call this on every prompt, tool call and stop of every agent, so an agent no lead record names pays one statement: the
+ * verified lookup (three statements and a signature check per project mailbox on this host) runs only for a named one.
+ */
+export function projectNoticeBoxes(node: MbxNode, agent: string, now = new Date()): NoticeBox[] {
+  if (!node.store.db.prepare(`${LEAD_CANDIDATE_SLOTS_SQL} LIMIT 1`).get({ $host: node.host, $agent: agent })) return [];
+  return leadingReaders(node, agent, now).map((r) => ({ slot: r.mailbox.slot, label: projectLabel(r.mailbox) }));
 }
 
 /** A project mailbox named by its bare name, its slot or its key. */

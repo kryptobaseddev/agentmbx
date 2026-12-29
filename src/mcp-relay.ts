@@ -20,7 +20,7 @@ export { relaySessionDir };
 import { expireProcTables, LSOF, procTable, readProcsFreshAsync, recordedStartEpochMs } from "./proc.ts";
 import { boundHookAgent, controlKey, runPromptFastPath } from "./prompt-hook.ts";
 import { agyHookInput, agyStopEligible } from "./agy-hook.ts";
-import { agyWatcherNote, hookMailLines, hookText, unackedDeliveries } from "./hook-lines.ts";
+import { agyWatcherNote, hookMailLines, hookText, unreadNoticeIds } from "./hook-lines.ts";
 import { readPostToolMarker, writePostToolLast } from "./posttool.ts";
 import { activityKey } from "./identity-availability.ts";
 import { delegationNote } from "./policy.ts";
@@ -151,7 +151,7 @@ export function providerHookAnswer(node: MbxNode, line: string, acceptedAt = Dat
         after = () => { if (marker !== null) writePostToolLast(node.home, cli, sid, marker); };
         const key = `toolseen:${cli}:${sid}:${agent}`;
         const previous = new Set<string>(JSON.parse(node.store.get(key) ?? "[]"));
-        const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+        const ids = unreadNoticeIds(node, agent); // T1166: project mail is a new arrival for its lead
         const snapshot = JSON.stringify(ids);
         if (snapshot !== node.store.get(key)) node.store.set(key, snapshot);
         if (ids.some((id) => !previous.has(id))) {
