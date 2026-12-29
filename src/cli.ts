@@ -2296,7 +2296,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
   }
   // Lean: the release rule stays as one short clause because /clear and /compact do not re-send the MCP instructions.
   const held = (agent: string) => `[mbx] You are ${agent}@${node.host}${((r) => r ? ` (role: ${r.role})` : "")(registeredIdentity(node.store, agent))}; call mbx_identity release only when the session ends, not per turn.`;
-  if (sid && (event === "session-start" || event === "prompt")) try { recordPane(node, cli, sid); await markStalePane(node, cli, sid); } catch { /* T1154: a title is advisory */ }
+  if (sid && (event === "session-start" || event === "prompt")) try { if (recordPane(node, cli, sid)) await markStalePane(node, cli, sid); } catch { /* T1154: a title is advisory */ }
   // T187: only native session.created establishes an entry. Ordinary shared-serve activity is NOT resume.
   const ocEntry = cli === "opencode" && sid && /^[A-Za-z0-9_-]{1,128}$/.test(sid) ? `resume-pending:opencode:${sid}` : null;
   if (ocEntry && event === "session-start" && input.mbx_entry === "created") node.store.set(ocEntry, "created");

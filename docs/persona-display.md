@@ -48,11 +48,14 @@ title** at the `.name` text plus the new-mail count: `mbx drum`, `mbx drum 2↑`
 
 - **Who writes.** Hooks have no tty and the daemon never writes to a terminal. The session's own hook records its pane from
   `ORCA_TERMINAL_HANDLE` and `ORCA_PANE_KEY`, and only when the harness is the foreground program of a terminal Orca hosts
-  (a harness started by another agent's tool, inside tmux, or served by a shared Codex daemon is refused). The daemon then runs
+  (a harness started by another agent's tool, inside tmux, or served by a shared Codex daemon is refused) and its own session
+  record says the conversation was opened in its TUI (a Codex rollout with `source: "cli"`, a Kimi `state.json` with
+  `clientKind: "cli"`). Without that proof, for example a subagent thread, the pane keeps the session it had. The daemon then runs
   `orca terminal show` and `orca terminal set-pane-title`, only when the text changes.
 - **Your titles stay.** The pane title is separate from a tab name you set, which is never touched. If the pane already has a
-  title AgentMBX did not write, it is left alone. While ours is set, Orca may show it in place of the harness's automatic title.
-- **When it changes.** The pane follows the session whose hook last ran in it. Release, exit or `/new` clears it, and a rebind
+  title AgentMBX did not write, it is left alone. This is best effort: Orca has no conditional write, so a title you set in
+  the moment between AgentMBX's read and its write can be overwritten. While ours is set, Orca may show it in place of the harness's automatic title.
+- **When it changes.** The pane follows the top-level session whose hook last ran in it. Release, exit or `/new` clears it, and a rebind
   shows the new name, on the next tick. While the daemon is down a title at rest keeps its last text; the session's next
   prompt turns it into `mbx (unknown)`, and the daemon corrects it when it is back.
 - **Start.** A session appears after its first hook: a new session, or the first prompt that runs the full hook.

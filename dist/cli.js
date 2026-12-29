@@ -2815,8 +2815,8 @@ async function hook(node, event, cli) {
     const held = (agent) => `[mbx] You are ${agent}@${node.host}${((r) => r ? ` (role: ${r.role})` : "")(registeredIdentity(node.store, agent))}; call mbx_identity release only when the session ends, not per turn.`;
     if (sid && (event === "session-start" || event === "prompt"))
         try {
-            recordPane(node, cli, sid);
-            await markStalePane(node, cli, sid);
+            if (recordPane(node, cli, sid))
+                await markStalePane(node, cli, sid);
         }
         catch { /* T1154: a title is advisory */ }
     // T187: only native session.created establishes an entry. Ordinary shared-serve activity is NOT resume.

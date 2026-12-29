@@ -6,13 +6,13 @@
 // environment. A plain terminal has no such API and its current title cannot be read back, so nothing is written there:
 // hud/<cli>-<session>.name stays the source for it (docs/persona-display.md).
 //
-// kv holds only addresses and memory, never mailbox state: `pane:<leaf>` is the session whose hook last ran in that pane;
+// kv holds only addresses and memory, never mailbox state: `pane:<leaf>` is the top-level session whose hook last ran in that pane;
 // `pane-title:<leaf>` is the text last settled and the titles this host may have written there. Any other title is the owner's.
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, globSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { detectCli } from "./harness/registry.ts";
+import { codexRolloutPath } from "./codex-home.ts";
 import { HUD_ALIVE_MAX_MS, HUD_NAME_UNKNOWN, hudAlivePath, type HudTitles } from "./hud.ts";
 import type { MbxNode } from "./node.ts";
 import { procSeams } from "./proc.ts";
@@ -24,7 +24,8 @@ const ORCA_TIMEOUT_MS = 1500, RETRY_MS = 60_000, FORGET_MS = 30 * 24 * 3_600_000
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 interface Pane { cli: string; sid: string; handle: string; orca: string; data: string | null; at: number }
-interface Written { seen: string; ours: string[] }
+/** `dirty`: a write was started and its result is not known yet, so `seen` cannot be trusted until the title is read back. */
+interface Written { seen: string; ours: string[]; dirty?: boolean }
 type OrcaReply = { ok?: boolean; error?: { code?: string }; result?: { terminal?: { leafId?: string; paneTitle?: string } } } | null;
 
 const parse = <T>(v: string | undefined): T | null => { try { return v ? JSON.parse(v) as T : null; } catch { return null; } };
@@ -37,9 +38,15 @@ function orcaSupported(version: string | undefined): boolean {
   return true;
 }
 
+/** Which program a command line runs, by its executable only: Codex's arguments carry paths and text that name other CLIs. */
+function program(args: string): { name: string; script: boolean } {
+  const [exe = "", script = ""] = args.split(" ").map(a => basename(a)), viaNode = exe === "node" || exe === "bun";
+  return { name: (viaNode ? script.replace(/\.[cm]?js$/, "") : exe).replace(/^kimi-code$/, "kimi"), script: viaNode };
+}
+
 /**
  * Is `pid` the program in the foreground of a terminal that Orca itself hosts? The environment alone does not say so: a harness
- * started by another agent's tool, or inside tmux, inherits the outer pane's ids. So the provider (or the same CLI's launcher
+ * started by another agent's tool, or inside tmux, inherits the outer pane's ids. So the provider (or its npm launcher
  * right above it) must lead its terminal's foreground process group, and the first ancestor off that terminal must be Orca.
  */
 export function foregroundInOrca(cli: string, pid: number): boolean {
@@ -55,30 +62,60 @@ export function foregroundInOrca(cli: string, pid: number): boolean {
   }
   const p = table.get(pid);
   if (!p || /^\?+$/.test(p.tty) || p.pgid !== p.tpgid) return false;
+  const self = program(p.args);
+  if (self.name !== cli) return false;
   if (p.pgid !== pid) { // an npm install: `node …/codex` leads and the real binary is its child
     const leader = p.ppid === p.pgid ? table.get(p.pgid) : undefined;
-    if (!leader || detectCli(basename(leader.args.split(" ")[0]!), leader.args) !== cli) return false;
+    const above = leader && program(leader.args);
+    if (self.script || !above?.script || above.name !== cli) return false;
   }
   let up = table.get(p.ppid);
   for (let i = 0; up && up.tty === p.tty && i < 16; i++) up = table.get(up.ppid);
   return !!up && /^\?+$/.test(up.tty) && /^\/.*\/orca-terminal-host(?: |$)/.test(up.args);
 }
 
-/** From the session's own hook: remember which Orca pane it runs in. The latest session in a pane replaces the one before it. */
-export function recordPane(node: MbxNode, cli: string, sid: string, env: NodeJS.ProcessEnv = process.env, pid = process.ppid): void {
-  if (!PANE_CLIS.includes(cli)) return;
+/**
+ * Did the user open this conversation in the harness's own TUI? Subagent threads run hooks in the same process with their own
+ * session id, so the process cannot say; the harness's own record of the conversation can. No readable record: no proof.
+ */
+function topLevel(cli: string, sid: string, env: NodeJS.ProcessEnv): boolean {
+  if (!/^[\w-]{1,128}$/.test(sid)) return false;
+  try {
+    if (cli === "kimi") { // Kimi subagents share the session id of their conversation
+      const root = join(env.KIMI_CODE_HOME || join(homedir(), ".kimi-code"), "sessions"), found = globSync(`*/${sid}/state.json`, { cwd: root });
+      const s = found.length === 1 ? JSON.parse(readFileSync(join(root, found[0]!), "utf8")) as { id?: unknown; clientKind?: unknown } : null;
+      return s?.id === sid && s.clientKind === "cli";
+    }
+    const path = codexRolloutPath(env.CODEX_HOME || join(homedir(), ".codex"), sid);
+    if (!path) return false;
+    const fd = openSync(path, "r"), head = Buffer.alloc(1 << 18);
+    try {
+      const line = head.toString("utf8", 0, readSync(fd, head, 0, head.length, 0)).split("\n", 1)[0]!;
+      const meta = (JSON.parse(line) as { payload?: { id?: unknown; session_id?: unknown; source?: unknown } }).payload;
+      return meta?.id === sid && meta.session_id === sid && meta.source === "cli";
+    } finally { closeSync(fd); }
+  } catch { return false; }
+}
+
+/**
+ * From the session's own hook: remember which Orca pane it runs in. A later top-level conversation in the pane replaces the one
+ * before it; without that proof the old record stays. True when the pane's record is this session.
+ */
+export function recordPane(node: MbxNode, cli: string, sid: string, env: NodeJS.ProcessEnv = process.env, pid = process.ppid): boolean {
+  if (!PANE_CLIS.includes(cli)) return false;
   const handle = env.ORCA_TERMINAL_HANDLE ?? "", leaf = env.ORCA_PANE_KEY?.split(":")[1] ?? "", bin = env.ORCA_CLI_BIN_DIR ?? "";
-  if (!/^term_[0-9a-f-]{36}$/i.test(handle) || !UUID.test(leaf) || !isAbsolute(bin) || !orcaSupported(env.ORCA_APP_VERSION)) return;
-  if (env.ORCA_ENVIRONMENT || env.ORCA_PAIRING_CODE) return; // the handle belongs to another machine's Orca
+  if (!/^term_[0-9a-f-]{36}$/i.test(handle) || !UUID.test(leaf) || !isAbsolute(bin) || !orcaSupported(env.ORCA_APP_VERSION)) return false;
+  if (env.ORCA_ENVIRONMENT || env.ORCA_PAIRING_CODE) return false; // the handle belongs to another machine's Orca
   const orca = join(bin, "orca"), data = env.ORCA_USER_DATA_PATH || null;
   const prior = parse<Pane>(node.store.get(`pane:${leaf}`));
-  if (prior?.cli === cli && prior.sid === sid && prior.handle === handle && prior.orca === orca && prior.data === data) return;
-  if (!existsSync(orca) || !foregroundInOrca(cli, pid)) return;
+  if (prior?.cli === cli && prior.sid === sid && prior.handle === handle && prior.orca === orca && prior.data === data) return true;
+  if (!existsSync(orca) || !topLevel(cli, sid, env) || !foregroundInOrca(cli, pid)) return false;
   node.store.set(`pane:${leaf}`, JSON.stringify({ cli, sid, handle, orca, data, at: Date.now() } satisfies Pane));
+  return true;
 }
 
 const orcaCall = (p: Pane, verb: string, ...args: string[]): Promise<OrcaReply> => new Promise((resolve) =>
-  execFile(p.orca, ["terminal", verb, "--terminal", p.handle, ...args, "--json"], { timeout: ORCA_TIMEOUT_MS, encoding: "utf8",
+  execFile(p.orca, ["terminal", verb, "--terminal", p.handle, ...args, "--json"], { timeout: ORCA_TIMEOUT_MS, killSignal: "SIGKILL", encoding: "utf8",
     env: { HOME: homedir(), PATH: "/usr/bin:/bin", ...(p.data ? { ORCA_USER_DATA_PATH: p.data } : {}) } },
   (_error, out) => resolve(parse<NonNullable<OrcaReply>>(out)))); // a refusal exits 1 and still prints its JSON
 
@@ -88,7 +125,7 @@ function enabled(home: string): boolean {
 }
 
 const running = new WeakSet<MbxNode>();
-const retryAt = new Map<string, number>();
+const retries = new WeakMap<MbxNode, Map<string, number>>();
 
 /**
  * Bring each recorded pane's title to its session's text from this tick (writeHud's result). No text (released, exited, pid
@@ -99,6 +136,8 @@ export async function paneTitlePass(node: MbxNode, titles: HudTitles, only?: str
   const rows = node.store.db.prepare("SELECT k,v FROM kv WHERE k >= 'pane:' AND k < 'pane;'").all() as { k: string; v: string }[];
   if (!rows.length) return;
   running.add(node);
+  const retryAt = retries.get(node) ?? new Map<string, number>();
+  retries.set(node, retryAt);
   try {
     const on = enabled(node.home);
     for (const { k, v } of rows) {
@@ -109,7 +148,7 @@ export async function paneTitlePass(node: MbxNode, titles: HudTitles, only?: str
       const title = on ? titles.get(`${p.cli}-${p.sid}`) : undefined;
       if (title === null) continue;
       const want = title ?? "", was = written(node, leaf);
-      if (was.seen === want) { if (!want && now - p.at > FORGET_MS) forget(); continue; }
+      if (was.seen === want && !was.dirty) { if (!want && now - p.at > FORGET_MS) forget(); continue; }
       const shown = await orcaCall(p, "show");
       const terminal = shown?.ok ? shown.result?.terminal : undefined;
       if (!terminal) {
@@ -122,7 +161,7 @@ export async function paneTitlePass(node: MbxNode, titles: HudTitles, only?: str
       // Not ours: the owner (or another program) named this pane. Leave it, and look again only when our text changes.
       if (current && !was.ours.includes(current)) { save({ seen: want, ours: [] }); continue; }
       if (current !== want) {
-        save({ seen: was.seen, ours: [...new Set([...was.ours, want])].filter(Boolean) }); // before the write: a lost answer still leaves it known as ours
+        save({ seen: was.seen, ours: [...new Set([...was.ours, want])].filter(Boolean), dirty: true }); // before the write: if its answer is lost, the title is still known as ours and read back
         if (!(await orcaCall(p, "set-pane-title", "--title", want))?.ok) { retryAt.set(leaf, now + RETRY_MS); continue; }
       }
       save({ seen: want, ours: want ? [want] : [] });
@@ -133,8 +172,8 @@ export async function paneTitlePass(node: MbxNode, titles: HudTitles, only?: str
 
 /** From the session's own hook: with the daemon down nobody updates the title, so ours says the state is unknown. The next daemon tick corrects it. */
 export async function markStalePane(node: MbxNode, cli: string, sid: string, env: NodeJS.ProcessEnv = process.env, now = Date.now()): Promise<void> {
-  const leaf = env.ORCA_PANE_KEY?.split(":")[1];
-  if (!leaf || !PANE_CLIS.includes(cli) || !written(node, leaf).ours.length) return;
+  const leaf = env.ORCA_PANE_KEY?.split(":")[1], p = parse<Pane>(node.store.get(`pane:${leaf}`));
+  if (!leaf || p?.cli !== cli || p.sid !== sid || p.handle !== env.ORCA_TERMINAL_HANDLE || !written(node, leaf).ours.length) return;
   let alive = 0; try { alive = Number(readFileSync(hudAlivePath(node.home), "utf8")); } catch { /* no heartbeat */ }
   if (now - alive > HUD_ALIVE_MAX_MS) await paneTitlePass(node, new Map([[`${cli}-${sid}`, `mbx ${HUD_NAME_UNKNOWN}`]]), leaf, now);
 }
