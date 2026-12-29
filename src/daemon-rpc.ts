@@ -18,11 +18,12 @@ import { Worker } from "node:worker_threads";
 import { agentsLines, identityRequest, identityReceiptJson, inboxJson, leadRefusalCode, sendJson, statusHudJson } from "./cli-ops.ts";
 import { resolveIdentityControlReceipt } from "./identity-control.ts";
 import { withCliIdentity } from "./cli-identity.ts";
-import { sendMessage } from "./core.ts";
-import type { Envelope } from "./envelope.ts";
+import { readMessage, sendMessage, type ReadMode } from "./core.ts";
+import { KINDS, MAX_BODY, type Envelope } from "./envelope.ts";
 import { withCaller } from "./identity-leases.ts";
 import { listIdentityStatus } from "./identity-status.ts";
-import { idempotencyKvKey, type MbxNode } from "./node.ts";
+import { assertUrgent, replyTarget } from "./mcp.ts";
+import { didWarning, idempotencyKvKey, type MbxNode } from "./node.ts";
 import { ancestors, ProcView, readProcsFreshAsync, recordedStartEpochMs, withProcView } from "./proc.ts";
 import { projectOf } from "./registry.ts";
 import type { ProjectBacklog } from "./project-backlog.ts";
@@ -31,14 +32,17 @@ import { sessionJoin } from "./session-join.ts";
 import { busyTimeoutMs, isStoreBusy } from "./store.ts";
 import { version } from "./version.ts";
 
-export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join"] as const;
+/** Socket methods in discovery order. Append new methods without reordering older ones. */
+export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join", "read", "reply", "ack"] as const;
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 (T1067) adds task.threads; revision 4 (T1065) adds session.join; revision 5 (T1084) scopes send by project. */
-export const RPC_PROTOCOL = 1, RPC_REVISION = 5;
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply and ack (T1155). */
+export const RPC_PROTOCOL = 1, RPC_REVISION = 6;
+/** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export const RPC_METHOD_VERSIONS: Record<RpcVerb, number> = {
   version: 1, send: 2, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
+  read: 1, reply: 1, ack: 1,
 };
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export const RPC_DEADLINE_MAX_MS = 8_000, RPC_DEADLINE_DEFAULT_MS = 3_000;
@@ -70,6 +74,9 @@ const ARGS: Record<RpcVerb, Record<string, ArgType>> = {
   "rpc.methods": {},
   send: { ...SELECT, to: "list", project: "string", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
   inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
+  read: { ...SELECT, id: "string", mode: "string" },
+  reply: { ...SELECT, id: "string", body: "string", kind: "string", needs_reply: "boolean", urgent: "boolean", idempotency_key: "string" },
+  ack: { ...SELECT, id: "string", ids: "list", note: "string", did: "string", project: "string" },
   status: { cli: "string", session: "string" },
   "identity.list": { project: "string", all: "boolean", release_for: "string" },
   "identity.claim": { name: "string", cli: "string", session: "string", wait_ms: "int", expected_epoch: "int" },
@@ -80,9 +87,13 @@ const ARGS: Record<RpcVerb, Record<string, ArgType>> = {
   "task.threads": { ...SELECT, task: "string", project: "string", limit: "int", cursor: "string" },
   "session.join": { harness_session_id: "string", cleo_session_id: "string", cli: "string" },
 };
+/** A lost answer after dispatch can hide a commit. Even read records exposure and can auto-ack. */
+export const WRITE_VERBS = new Set<RpcVerb>(["send", "identity.claim", "identity.release", "session.join", "read", "reply", "ack"]);
 /** Verbs that act for the caller: they need its pid. The rest read the store as any process of this user can. */
-const CALLER_VERBS = new Set<RpcVerb>(["send", "inbox", "status", "identity.claim", "identity.release", "search.tasks", "task.threads", "session.join"]);
-export const WRITE_VERBS = new Set<RpcVerb>(["send", "identity.claim", "identity.release", "session.join"]);
+const CALLER_VERBS = new Set<RpcVerb>([...WRITE_VERBS, "inbox", "status", "search.tasks", "task.threads"]);
+const retryFix = (verb: WorkerJob["verb"]) => verb === "send" || verb === "reply"
+  ? "retry with the same idempotency_key: a committed message answers with its original id"
+  : verb === "ack" ? "retry with the same message ids and action" : undefined;
 
 /** T966: an answer the RPC worker already serialized (its JSON text, stages apart), so the hop moves one string, not the answer's
  *  object graph (an inbox page of 500 rows cost about 0.8 ms to clone). The line is byte for byte what encoding the object gives. */
@@ -135,6 +146,7 @@ export function parseRpcLine(line: string): RpcRequest {
 
 const list = (v: unknown) => Array.isArray(v) ? v.join(",") : v as string | undefined;
 const usage = (msg: string): never => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
+const messageId = (id?: string) => id && id.length >= 6 ? id : usage("expected a message id or prefix of at least 6 characters");
 
 /** Test seam: runs after a verb's body succeeded (after any commit), before the answer; a throw there is a post-commit failure. */
 export const rpcSeams: { afterVerb: ((req: RpcRequest) => void | Promise<void>) | null } = { afterVerb: null };
@@ -172,6 +184,8 @@ async function runPeerVerb(node: MbxNode, req: RpcRequest, pid: number, deadline
 
 async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: number): Promise<RpcResponse> {
   const a = req.args as Record<string, string | boolean | number | string[] | undefined>, s = (k: string) => a[k] as string | undefined;
+  const selection = { as: s("as"), cli: s("cli"), session: s("session") };
+  let completed = false;
   // Store waits end RPC_BUSY_MARGIN_MS before the deadline, so a held store answers E_BUSY before the daemon's deadline answer.
   const left = () => Math.max(1, deadlineAt - Date.now() - RPC_BUSY_MARGIN_MS);
   // The busy waits are bounded by the caller's deadline, never the store's 5 s default.
@@ -182,12 +196,49 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
         case "version": return versionData();
         case "rpc.methods": return methodsData();
         case "send": return sendJson(sendMessage(node, { to: list(a.to) ?? "", project: s("project"), subject: s("subject"), body: s("body") ?? "", kind: s("kind") as Envelope["kind"] | undefined,
-          replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), as: s("as"), cli: s("cli"), session: s("session"),
+          replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
           // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
           fallbackSender: () => s("as") ?? node.callerAgent([pid, ...ancestors(pid)])?.agent ?? usage("--as <agent> is required (or run this from inside an agent session with mbx set up)"),
           busyDeadlineMs: left() }));
-        case "inbox": return withCliIdentity(node, { as: s("as"), cli: s("cli"), session: s("session"), readOnly: true }, (me) => inboxJson(node, me,
+        case "inbox": return withCliIdentity(node, { ...selection, readOnly: true }, (me) => inboxJson(node, me,
           { all: !!a.all, newest: !!a.newest, since: s("since"), limit: a.limit === undefined ? undefined : String(a.limit), needsReply: !!a.needs_reply, from: s("from") }));
+        case "read": {
+          // Never serialize the core's raw message alongside a restricted view or outside the policy frame.
+          const { id, text, view } = readMessage(node, messageId(s("id")), { ...selection, mode: s("mode") as ReadMode | undefined });
+          return { id, text, view };
+        }
+        case "reply": {
+          const id = messageId(s("id")), key = s("idempotency_key") ?? usage("reply requires idempotency_key");
+          if (!key || key.length > 100) usage("idempotency_key must be 1-100 characters");
+          const body = s("body") ?? "", kind = (s("kind") ?? "reply") as Envelope["kind"];
+          if (!KINDS.includes(kind)) usage(`reply kind must be one of ${KINDS.join("|")}`);
+          if (!body.trim() || Buffer.byteLength(body) > MAX_BODY) usage(`reply requires a nonblank body of at most ${MAX_BODY} bytes`);
+          return node.withAudience(() => withCliIdentity(node, selection, (me, scope) => {
+            const { m, to, fit, ownNote } = replyTarget(node, me, id);
+            const previous = node.store.get(idempotencyKvKey(me, key));
+            if (previous) {
+              if (node.message(previous, me)?.reply_to !== m.id) usage("idempotency_key already used for another message");
+              return { id: previous, thread: m.thread, reply_to: m.id, duplicate: true };
+            }
+            assertUrgent(!!a.urgent, kind, to);
+            node.observeRead(m, scope.cli, scope.session_id, "full", Date.now(), true);
+            const sent = node.send({ from: me, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread,
+              needs_reply: !!a.needs_reply, urgent: !!a.urgent, refs: [] }, undefined, undefined, undefined,
+              { cli: scope.cli, session_id: scope.session_id }, { key });
+            return { id: sent.envelope.id, thread: m.thread, reply_to: m.id, to, local: sent.local, remote: sent.remote,
+              warnings: [...(fit.warning ? [fit.warning] : []), ...(ownNote ? [ownNote] : []), ...sent.warnings] };
+          }));
+        }
+        case "ack": {
+          if (a.id !== undefined && a.ids !== undefined) usage("ack takes either id or ids");
+          const ids = Array.isArray(a.ids) ? a.ids : [s("ids") ?? s("id")];
+          const note = s("note"), did = s("did"), project = s("project");
+          if (!ids.length || ids.length > 50 || (note && note.length > 500) || (did && did.length > 10_000)
+            || (project !== undefined && (!project || project.length > 200))) usage("invalid ack ids, note, did or project");
+          return withCliIdentity(node, selection, (me) => ({
+            acked: ids.map((id) => node.ack(messageId(id), me, note ?? null, did, { project })), warning: didWarning(did),
+          }));
+        }
         case "status": return statusHudJson(node, s("cli"), s("session"));
         case "identity.list": {
           const project = s("project");
@@ -212,20 +263,24 @@ async function runVerb(node: MbxNode, req: RpcRequest, pid: number, deadlineAt: 
         case "agents": return agentsLines(node).map((l) => `${l}\n`).join("");
         case "search.tasks": {
           const tasks = list(a.tasks) ?? usage("search.tasks needs tasks"), project = s("project") ?? usage("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
-          return withCliIdentity(node, { as: s("as"), cli: s("cli"), session: s("session"), readOnly: true }, (me) => node.searchTasks(tasks.split(","), me, project));
+          return withCliIdentity(node, { ...selection, readOnly: true }, (me) => node.searchTasks(tasks.split(","), me, project));
         }
         // T1067: the same proven caller and visibility as search.tasks; project is optional here.
-        case "task.threads": return withCliIdentity(node, { as: s("as"), cli: s("cli"), session: s("session"), readOnly: true },
+        case "task.threads": return withCliIdentity(node, { ...selection, readOnly: true },
           (me) => node.taskThreads(s("task") ?? usage("task.threads needs task"), me, { project: s("project"), limit: a.limit as number | undefined, cursor: s("cursor") }));
         // T1065: confirms the proven caller's harness session's mailbox and records its CLEO session id; claims nothing.
         case "session.join": return sessionJoin(node, s("cli") ?? usage("session.join needs cli"), s("harness_session_id") ?? usage("session.join needs harness_session_id"),
           s("cleo_session_id") ?? usage("session.join needs cleo_session_id"));
       }
     });
+    completed = true;
     await rpcSeams.afterVerb?.(req);
     stage("worker: answer");
     return { v: 1, id: req.id, ok: true, data };
   } catch (e) {
+    // These verbs return only after their lease transaction commits. Never infer that from a caller-supplied name.
+    if (completed && (req.verb === "reply" || req.verb === "ack" || req.verb === "read"))
+      return failure(req.id, "E_RPC_WORKER", String(e), "committed", retryFix(req.verb));
     return failure(req.id, ...errorOf(node, req, e));
   } finally {
     try { node.store.setBusyTimeout(busyTimeoutMs()); } catch { /* a closed store keeps its error */ }
@@ -246,7 +301,7 @@ function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, R
   if (isStoreBusy(err) || err?.code === "STORE_BUSY") return ["E_BUSY", err.message, "none", "retry later; a send with the same idempotency_key is never sent twice"];
   const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
   if (err?.outcome) return [code, message, err.outcome, err.fix, err.details];
-  const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_)/.test(code);
+  const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "NOT_RECIPIENT" || code === "AMBIGUOUS" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_)/.test(code);
   if (!WRITE_VERBS.has(req.verb) || refused) return [code, message, "none"];
   const key = req.args.idempotency_key, as = req.args.as;
   if (req.verb === "send" && typeof key === "string" && typeof as === "string") {
@@ -255,7 +310,7 @@ function errorOf(node: MbxNode, req: RpcRequest, e: unknown): [string, string, R
       return id ? [code, `${message} (message ${id} was committed)`, "committed"] : [code, message, "none"];
     } catch { /* unreadable: unknown */ }
   }
-  return [code, message, "unknown", req.verb === "send" ? "retry with the same idempotency_key: a committed send answers with its original id" : undefined];
+  return [code, message, "unknown", retryFix(req.verb)];
 }
 
 /** The daemon side: parse, read the caller from the socket, run on the worker within the deadline, answer one line. */
@@ -278,7 +333,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       pending.delete(k);
       // A timed-out worker can still take queued work until terminate() finishes.
       const started = Atomics.compareExchange(p.flag, 0, 0, 2) === 1;
-      p.resolve(failure(p.req.id, "E_RPC_WORKER", `the RPC worker stopped: ${why}`, started && writes(p.req) ? "unknown" : "none"));
+      p.resolve(failure(p.req.id, "E_RPC_WORKER", `the RPC worker stopped: ${why}`, started && writes(p.req) ? "unknown" : "none", retryFix(p.req.verb)));
     }
     worker = null;
   };
@@ -321,8 +376,7 @@ export function startRpcHost(node: MbxNode, peerPid: (sock: import("node:net").S
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return;
         if (Atomics.compareExchange(flag, 0, 0, 2) === 0) resolve(failure(req.id, "E_BUSY", `the daemon's RPC worker stayed busy past the ${req.deadline_ms} ms deadline; nothing ran`, "none", "retry later"));
-        else resolve(failure(req.id, "E_DEADLINE", `the ${req.verb} did not finish within ${req.deadline_ms} ms`, writes(req) ? "unknown" : "none",
-          req.verb === "send" ? "retry with the same idempotency_key: a committed send answers with its original id" : undefined));
+        else resolve(failure(req.id, "E_DEADLINE", `the ${req.verb} did not finish within ${req.deadline_ms} ms`, writes(req) ? "unknown" : "none", retryFix(req.verb)));
       }, Math.max(1, deadlineAt - RPC_ANSWER_MARGIN_MS - Date.now()));
       timer.unref();
       pending.set(id, { req, flag, peer, resolve: (r) => { clearTimeout(timer); resolve(r); } });

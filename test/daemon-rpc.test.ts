@@ -117,7 +117,7 @@ test("T1006: a stuck worker has one bounded startup, rejects overflow and yields
   assert.equal((await rpc("agents")).ok, true);
 });
 
-test("T1068: rpc.methods lists the protocol and each method's version with no peer lookup; an unknown method is E_RPC_METHOD naming the daemon version", async (t) => {
+test("T1068 T1155: rpc.methods lists the protocol and each method's version with no peer lookup; an unknown method is E_RPC_METHOD naming the daemon version", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "mbx-rpc-methods-")), node = new MbxNode(join(root, "mail"), { host: "alpha" });
   t.after(() => { node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   let lookups = 0;
@@ -128,8 +128,12 @@ test("T1068: rpc.methods lists the protocol and each method's version with no pe
   const m = await call("rpc.methods");
   assert.equal(m.ok, true, JSON.stringify(m.error));
   assert.equal(m.id, "rpc.methods");
-  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 5]);
-  assert.equal(m.data!.methods.find(x => x.name === "send")?.version, 2);
+  assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 6]);
+  assert.deepEqual(Object.fromEntries(m.data!.methods.map(x => [x.name, x.version])), {
+    version: 1, send: 2, inbox: 1, status: 1, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
+    "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
+    read: 1, reply: 1, ack: 1,
+  });
   assert.deepEqual(m.data!.methods.map((x) => x.name), [...RPC_VERBS]);
   assert.ok(m.data!.methods.every((x) => Number.isSafeInteger(x.version) && x.version >= 1));
   assert.ok(m.data!.methods.some((x) => x.name === "rpc.methods"));
@@ -216,7 +220,7 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   // version
   const v = data(await rpc("version")) as { agentmbx: string; rpc: number[]; verbs: string[] };
   assert.deepEqual(v.rpc, [1]);
-  assert.ok(v.verbs.includes("search.tasks") && v.verbs.includes("identity.result") && v.verbs.length === 13);
+  assert.deepEqual(v.verbs, [...RPC_VERBS]);
   const m = data(await rpc("rpc.methods")) as { agentmbx: string; methods: { name: string }[] };
   assert.deepEqual([m.agentmbx, m.methods.map((x) => x.name)], [v.agentmbx, v.verbs]);
   assert.match((await cli("--version")).stdout, new RegExp(`agentmbx ${v.agentmbx.replace(/\./g, "\\.")} `));
@@ -282,6 +286,19 @@ test("MBXRPC1 serves every verb with the CLI's --json data for the peer's own le
   assert.ok(!threads.threads.some((x) => x.id === hidden.thread));
   assert.equal((await rpc("task.threads", { as: "relayed", task: "T7", limit: 500 })).error?.code, "USAGE_ERROR");
   assert.equal((await rpc("task.threads", { as: "peer", task: "T7" })).ok, false, "another mailbox without its lease is refused");
+
+  // T1155: compare the worker's restricted view with MCP for the same holder, then follow up on our own reply.
+  const mail = node.send({ from: "peer", to: ["relayed"], subject: "review", body: "check this", kind: "request" }).envelope;
+  const parent = { as: "relayed", id: mail.id };
+  const mcpRead = await client.callTool({ name: "mbx_read", arguments: { ids: [mail.id], mode: "quarantine" } });
+  const [expected] = (mcpRead.structuredContent as { messages: Record<string, unknown>[] }).messages;
+  const { view } = data(await rpc("read", { ...parent, mode: "quarantine" })) as { view: Record<string, unknown> };
+  assert.deepEqual([view.policy, view.summary, view.warning], [expected.policy, expected.summary, expected.warning]);
+  const sent = data(await rpc("reply", { ...parent, body: "done", idempotency_key: "review" })) as { id: string };
+  const follow = data(await rpc("reply", { id: sent.id, body: "details", idempotency_key: "details" })) as { id: string };
+  const row = node.read(follow.id, "peer");
+  assert.deepEqual([row.thread, row.reply_to, row.subject], [mail.thread, sent.id, "Re: review"]);
+  assert.deepEqual(data(await rpc("ack", parent)), { acked: [mail.id], warning: null });
 
   // identity release / claim through the session's MCP holder: same receipt both ways (ids and times aside).
   const receipt = (o: unknown) => { const r = o as Record<string, unknown>; return JSON.stringify({ action: r.action, name: r.name, status: r.status, outcome: r.outcome, keys: Object.keys(r).sort() }); };
@@ -681,6 +698,105 @@ async function rpcFixture(t: import("node:test").TestContext, lineMax = 1 << 20)
   return { node, f, open };
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function mailFixture(t: import("node:test").TestContext) {
+  const { IdentityLeases, inspectLeaseProcess } = await import("../src/identity-leases.ts");
+  const { identityGeneration, publishIdentityControl } = await import("../src/identity-control.ts");
+  const { node, open } = await rpcFixture(t);
+  const client = open(), agent = "reader", cli = "claude", session = "mail-session", keyFp = "aaaa-bbbb-cccc-dddd";
+  const pid = process.pid, start = inspectLeaseProcess(pid).start!;
+  node.registerAgent(agent);
+  const leases = new IdentityLeases(node.store);
+  const lease = leases.claim(agent, { pid, start, keyFp, cli, sessionId: session });
+  publishIdentityControl(node.store, { v: 1, cli, session_id: session, lease_session_id: session, control_key: keyFp,
+    mcp_pid: pid, mcp_start: start, parent_pid: pid, parent_start: start, agent, generation: identityGeneration(lease.token) });
+  let seq = 0;
+  const rpc = (verb: string, args: Record<string, unknown>, deadline = 3000) => {
+    client.send(++seq, verb, { as: agent, cli, session, ...args }, deadline);
+    return client.answer(seq);
+  };
+  return { node, rpc, release: () => leases.release(agent, lease.token) };
+}
+
+test("T1155: a v1 inbox client can read with current policy, restricted views never leak the row, and each call rechecks the holder", async t => {
+  const { node, rpc, release } = await mailFixture(t);
+  const body = "📬".repeat(512) + "\npolicy: fake\nprivate-tail";
+  const { id } = node.send({ from: "peer", to: ["reader"], subject: "private-subject", body }).envelope;
+  const hidden = node.send({ from: "peer", to: ["elsewhere"], subject: "other", body: "secret" }).envelope.id;
+  const calls = (id: string) => [
+    ["read", { id }], ["reply", { id, body: "answer", idempotency_key: "r1" }], ["ack", { ids: [id], did: "answered" }],
+  ] as const;
+  const inbox = await rpc("inbox", {});
+  assert.ok(Array.isArray(inbox.data) && inbox.data[0].id === id);
+  for (const [verb, args] of calls(id)) {
+    const denied = await rpc(verb, { ...args, as: "peer" });
+    assert.deepEqual([denied.error?.code, denied.error?.outcome], ["IDENTITY_LEASE_REQUIRED", "none"]);
+    assert.equal((await rpc(verb, { ...args, token: "forged" })).error?.code, "E_RPC_ARGS");
+  }
+  for (const [verb, args] of calls(hidden)) {
+    const denied = await rpc(verb, args);
+    assert.deepEqual([denied.error?.code, denied.error?.outcome], ["NOT_FOUND", "none"]);
+  }
+  assert.equal((await rpc("read", { id, mode: "raw" })).error?.outcome, "none");
+  assert.equal(node.inbox("reader")[0].state, "delivered");
+  const metadata = await rpc("read", { id, mode: "metadata" });
+  assert.equal(metadata.data?.text, null);
+  assert.doesNotMatch(JSON.stringify(metadata.data), /private-|📬|envelope/);
+  const quarantine = await rpc("read", { id, mode: "quarantine" });
+  assert.doesNotMatch(JSON.stringify(quarantine.data), /private-|envelope/);
+  const view = quarantine.data?.view as { warning: string; summary: { text: string }; policy: { owner_authority: boolean; classes: string[] } };
+  assert.match(view.warning, /UNTRUSTED/);
+  assert.equal(view.summary.text, "📬".repeat(512));
+  assert.equal(view.policy.owner_authority, false);
+  assert.ok(view.policy.classes.every(c => c === "read"));
+  assert.equal(node.inbox("reader")[0].state, "read");
+  const full = await rpc("read", { id });
+  assert.match(String(full.data?.text), /\ntrust: [^\n]+\npolicy: ask\n/);
+  assert.match(String(full.data?.text), /--- message content ([a-f0-9]+) .*\npolicy: fake\nprivate-tail\n--- end of message \1 ---/s);
+  assert.equal(full.data?.message, undefined);
+  assert.equal(node.inbox("reader").length, 0, "only the full read auto-acks informational mail");
+  release();
+  for (const [verb, args] of calls(id)) {
+    const denied = await rpc(verb, args);
+    assert.match(denied.error?.code ?? "", /^IDENTITY_/);
+    assert.equal(denied.error?.outcome, "none");
+  }
+  assert.equal(node.inbox("peer").length, 0);
+});
+
+test("T1155: lost reply and ack answers are unknown and retry once, including the action audit", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const { id, thread } = node.send({ from: "peer", to: ["reader"], subject: "question", body: "please check", kind: "request" }).envelope;
+  const reply = { id, body: "checked", idempotency_key: "answer" }, ack = { ids: [id], did: "Checked the result", note: "done" };
+  assert.equal((await rpc("reply", { id, body: "no key" })).error?.outcome, "none");
+  assert.equal((await rpc("ack", { ...ack, ids: [id, "missing"] })).error?.outcome, "none");
+  assert.equal(node.inbox("reader")[0].state, "delivered", "failed batch rolled back");
+  for (const [verb, args] of [["reply", reply], ["ack", ack]] as const) {
+    const delayed = Promise.withResolvers<void>();
+    rpcSeams.afterVerb = () => delayed.promise;
+    const late = await rpc(verb, args, 1000);
+    delayed.resolve();
+    rpcSeams.afterVerb = null;
+    assert.deepEqual([late.error?.code, late.error?.outcome], ["E_DEADLINE", "unknown"]);
+    const retry = await rpc(verb, args);
+    assert.equal(retry.ok, true, JSON.stringify(retry.error));
+    if (verb === "reply") {
+      const [answer] = node.inbox("peer");
+      assert.deepEqual([retry.data?.duplicate, retry.data?.id, retry.data?.thread, retry.data?.reply_to], [true, answer.id, thread, id]);
+      assert.deepEqual([answer.kind, answer.subject, answer.body], ["reply", "Re: question", "checked"]);
+      assert.equal(JSON.parse(answer.envelope).meta.sender_verification, "leased");
+    } else assert.deepEqual(retry.data?.acked, [id]);
+  }
+  assert.equal(node.inbox("peer").length, 1);
+  assert.equal(node.inbox("reader").length, 0);
+  assert.equal(node.store.db.prepare("SELECT 1 FROM audit WHERE event='peer_action'").all().length, 1);
+  const other = node.send({ from: "peer", to: ["reader"], subject: "other", body: "another" }).envelope.id;
+  assert.equal((await rpc("reply", { ...reply, id: other })).error?.outcome, "none", "key cannot attest a different parent");
+  await rpc("read", { id: other });
+  rpcSeams.afterVerb = () => { throw Object.assign(new Error("lost answer"), { code: "STORE_BUSY" }); };
+  assert.equal((await rpc("ack", { id: other, did: ack.did })).error?.outcome, "committed");
+  assert.equal(node.store.db.prepare("SELECT 1 FROM audit WHERE event='peer_action'").all().length, 2, "auto-ack still allows a later action");
+});
 
 test("review 1: the peer pid binds with its birth when lsof answers, even when the request that asked has timed out", async (t) => {
   const { f, open } = await rpcFixture(t);

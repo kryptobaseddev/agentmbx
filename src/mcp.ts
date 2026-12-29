@@ -507,6 +507,19 @@ const historyError = (e: unknown) => {
   return { ...text(JSON.stringify({ error: { code: error.code, message: error.message, ...(error.resync_required ? { resync_required: error.resync_required } : {}) } })), isError: true as const };
 };
 
+/** Resolve a visible parent inside the caller's lease. Follow-ups to our own mail go to its other recipients (T780). */
+export function replyTarget(node: MbxNode, agent: string, id: string): {
+  m: MessageRow; to: string[]; ownNote?: string; fit: ReturnType<typeof fitSubject>;
+} {
+  const m = node.read(id, agent);
+  const self = `${agent}@${node.host}`;
+  const others = m.from_addr === self ? (JSON.parse(m.envelope) as Envelope).to.filter((a) => a !== agent && a !== self) : [];
+  const to = others.length ? others : [m.from_addr];
+  const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+  const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`);
+  return { m, to, ownNote, fit };
+}
+
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
 /** T583: refused before anything is stored. Status never wakes, so urgent can't change it; a broadcast has no names to mention. */
 export function assertUrgent(urgent: boolean | undefined, kind: Envelope["kind"], to: string[]): void {
@@ -2156,16 +2169,9 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   const sendReply = (id: string, body: string, kind: Envelope["kind"], needs_reply: boolean, origin: "agent" | "external" | undefined,
     provenance: Omit<SendProvenanceScope, "cli" | "session_id">, note?: string, urgent = false, onBehalfOf?: string, once?: { key: string }, metadata?: Record<string, unknown>) => {
     const { agent } = current();
-    const m = node.read(id, agent);
-    // T780: following up on a message you sent goes to its recipients, not back to yourself. A note you
-    // addressed only to yourself stays with you.
-    const self = `${agent}@${node.host}`;
-    const others = m.from_addr === self ? (JSON.parse(m.envelope) as Envelope).to.filter((a) => a !== agent && a !== self) : [];
-    const to = others.length ? others : [m.from_addr];
-    const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+    const { m, to, ownNote, fit } = replyTarget(node, agent, id);
     assertUrgent(urgent, kind, to);
     noteRead([m], { reply: true });
-    const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
     const ev = evidencedOrigin(origin, provenance.payload);
     const rel = relay(ev.origin, to);
     const r = node.send({ from: agent, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}), ...(metadata !== undefined ? { metadata } : {}) }, session(), undefined, undefined, sendScope(provenance), once);

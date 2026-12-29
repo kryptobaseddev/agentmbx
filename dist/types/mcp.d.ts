@@ -1,9 +1,10 @@
 import { z } from "zod";
-import { type Envelope, type ExternalExposure } from "./envelope.ts";
+import { fitSubject, type Envelope, type ExternalExposure } from "./envelope.ts";
 import { MCP_HEARTBEAT_MS } from "./identity-availability.ts";
 import { MbxNode, type RouteTarget } from "./node.ts";
 import { type RecipientReceipt } from "./receipts.ts";
 import { type ProjectBacklog } from "./project-backlog.ts";
+import { type MessageRow } from "./store.ts";
 /** The session process an MCP server answers for (T836). In-process it is this process; under the daemon's relay it
  *  is the session's shim, whose pid, parent, environment, folder and byte streams the relay carries. */
 export interface McpProc {
@@ -142,6 +143,13 @@ export declare function shimWake(path: string, count: number): Promise<void>;
 export declare function agentName(_cwd?: string, env?: NodeJS.ProcessEnv): string | null;
 /** A mailbox that does not exist yet may not be the project folder or end in a harness id (T492). */
 export declare function reservedNewName(name: string, cwd: string): boolean;
+/** Resolve a visible parent inside the caller's lease. Follow-ups to our own mail go to its other recipients (T780). */
+export declare function replyTarget(node: MbxNode, agent: string, id: string): {
+    m: MessageRow;
+    to: string[];
+    ownNote?: string;
+    fit: ReturnType<typeof fitSubject>;
+};
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
 /** T583: refused before anything is stored. Status never wakes, so urgent can't change it; a broadcast has no names to mention. */
 export declare function assertUrgent(urgent: boolean | undefined, kind: Envelope["kind"], to: string[]): void;

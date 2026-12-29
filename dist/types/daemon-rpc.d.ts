@@ -1,11 +1,13 @@
 import { type MbxNode } from "./node.ts";
 import type { ProjectBacklog } from "./project-backlog.ts";
-export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join"];
+/** Socket methods in discovery order. Append new methods without reordering older ones. */
+export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join", "read", "reply", "ack"];
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 (T1067) adds task.threads; revision 4 (T1065) adds session.join; revision 5 (T1084) scopes send by project. */
-export declare const RPC_PROTOCOL = 1, RPC_REVISION = 5;
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply and ack (T1155). */
+export declare const RPC_PROTOCOL = 1, RPC_REVISION = 6;
+/** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export declare const RPC_METHOD_VERSIONS: Record<RpcVerb, number>;
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
 export declare const RPC_DEADLINE_MAX_MS = 8000, RPC_DEADLINE_DEFAULT_MS = 3000;
@@ -59,7 +61,8 @@ export type WorkerJob = RpcRequest | {
     token: string;
     project: string;
 };
-export declare const WRITE_VERBS: Set<"agents" | "identity.claim" | "identity.list" | "identity.release" | "identity.result" | "inbox" | "rpc.methods" | "search.tasks" | "send" | "session.join" | "status" | "task.threads" | "version">;
+/** A lost answer after dispatch can hide a commit. Even read records exposure and can auto-ack. */
+export declare const WRITE_VERBS: Set<"ack" | "agents" | "identity.claim" | "identity.list" | "identity.release" | "identity.result" | "inbox" | "read" | "reply" | "rpc.methods" | "search.tasks" | "send" | "session.join" | "status" | "task.threads" | "version">;
 /** T966: an answer the RPC worker already serialized (its JSON text, stages apart), so the hop moves one string, not the answer's
  *  object graph (an inbox page of 500 rows cost about 0.8 ms to clone). The line is byte for byte what encoding the object gives. */
 export type RpcEncoded = {

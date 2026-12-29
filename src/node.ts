@@ -1571,11 +1571,17 @@ export class MbxNode {
       if (!recipients.length) throw Object.assign(new Error(`message ${m.id} was not delivered to ${agent}; there is no recipient acknowledgement to record`), { code: "NOT_RECIPIENT" });
       if (recipients.length > 1) throw Object.assign(new Error(`message ${m.id} has multiple linked recipients (${recipients.join(", ")}); choose one with agentmbx ack --as <recipient> ${m.id}`), { code: "AMBIGUOUS_RECIPIENT" });
       const recipient = recipients[0];
-      this.store.setDelivery(m.id, recipient, "acked", note);
+      const advanced = this.store.setDelivery(m.id, recipient, "acked", note);
       if (did) {
+        const action = did.slice(0, DID_MAX);
+        // A full read may have auto-acked this copy. Keep a later action, but never audit the same retry twice.
+        if (!advanced && this.store.db.prepare(`SELECT 1 FROM audit WHERE event='peer_action' AND json_valid(detail)
+          AND json_extract(detail,'$.msg')=? AND json_extract(detail,'$.recipient')=? AND json_extract(detail,'$.agent')=?
+          AND json_extract(detail,'$.did')=? AND json_extract(detail,'$.did_length') IS ?`)
+          .get(m.id, recipient, agent, action, did.length > DID_MAX ? did.length : null)) return m.id;
         const p = this.policyFor(m, agent);
         // One bounded line, never a reason to lose the ack; a cut is marked so the owner sees it (council 2026-10-01).
-        this.store.audit("peer_action", { agent, recipient, msg: m.id, thread: m.thread, from: m.from_addr, did: did.slice(0, DID_MAX),
+        this.store.audit("peer_action", { agent, recipient, msg: m.id, thread: m.thread, from: m.from_addr, did: action,
           ...(did.length > DID_MAX ? { did_truncated: true, did_length: did.length } : {}), level: p.level, classes: p.classes, policies: p.ids });
       }
       return m.id;

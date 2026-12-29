@@ -559,6 +559,16 @@ const historyError = (e) => {
     // T943: RESYNC_REQUIRED carries its typed detail (away_ms, horizon_ms, position, missed) beside the message.
     return { ...text(JSON.stringify({ error: { code: error.code, message: error.message, ...(error.resync_required ? { resync_required: error.resync_required } : {}) } })), isError: true };
 };
+/** Resolve a visible parent inside the caller's lease. Follow-ups to our own mail go to its other recipients (T780). */
+export function replyTarget(node, agent, id) {
+    const m = node.read(id, agent);
+    const self = `${agent}@${node.host}`;
+    const others = m.from_addr === self ? JSON.parse(m.envelope).to.filter((a) => a !== agent && a !== self) : [];
+    const to = others.length ? others : [m.from_addr];
+    const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+    const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`);
+    return { m, to, ownNote, fit };
+}
 /** A status that looks like it wants attention will not get it: say so to the sender (owner decision 2026-09-30). */
 /** T583: refused before anything is stored. Status never wakes, so urgent can't change it; a broadcast has no names to mention. */
 export function assertUrgent(urgent, kind, to) {
@@ -2510,16 +2520,9 @@ async function configureMcp(server, node, startupClosed, p) {
         ? { origin: "agent", warnings: [UNEVIDENCED_EXTERNAL] } : { origin, warnings: [] };
     const sendReply = (id, body, kind, needs_reply, origin, provenance, note, urgent = false, onBehalfOf, once, metadata) => {
         const { agent } = current();
-        const m = node.read(id, agent);
-        // T780: following up on a message you sent goes to its recipients, not back to yourself. A note you
-        // addressed only to yourself stays with you.
-        const self = `${agent}@${node.host}`;
-        const others = m.from_addr === self ? JSON.parse(m.envelope).to.filter((a) => a !== agent && a !== self) : [];
-        const to = others.length ? others : [m.from_addr];
-        const ownNote = others.length ? `you sent ${m.id}, so this follow-up goes to its recipients: ${others.join(", ")}` : undefined;
+        const { m, to, ownNote, fit } = replyTarget(node, agent, id);
         assertUrgent(urgent, kind, to);
         noteRead([m], { reply: true });
-        const fit = fitSubject(/^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`); // T649: never split a character at the cut
         const ev = evidencedOrigin(origin, provenance.payload);
         const rel = relay(ev.origin, to);
         const r = node.send({ from: agent, to, subject: fit.subject, body, kind, reply_to: m.id, thread: m.thread, needs_reply, refs: [], urgent, ...rel.draft, ...(onBehalfOf ? { onBehalfOf } : {}), ...(metadata !== undefined ? { metadata } : {}) }, session(), undefined, undefined, sendScope(provenance), once);
