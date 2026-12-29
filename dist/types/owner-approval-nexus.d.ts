@@ -1,13 +1,9 @@
 import { type ApprovalAction, type ApprovalContext, type ApprovalInput, type ApprovalResult, type Approver } from "./owner-approval.ts";
 import { type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
+import type { NexusDeps } from "./nexus-types.ts";
+export type { NexusDeps } from "./nexus-types.ts";
 type Site = ApprovalContext["site"];
-export interface NexusDeps {
-    fetch?: typeof fetch;
-    sleep?: (ms: number) => Promise<void>;
-    now?: () => number;
-    sites?: Record<string, Site>;
-}
 /** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
 export declare function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown>;
 /** The owner's current approvers, read now. Throws when that fails; there is no cached copy. */
@@ -26,4 +22,3 @@ export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> 
 };
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export declare function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps?: NexusDeps): Promise<ApprovalResult<T>>;
-export {};

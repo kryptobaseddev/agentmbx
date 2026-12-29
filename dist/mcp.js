@@ -2161,11 +2161,12 @@ async function configureMcp(server, node, startupClosed, p) {
             state.pendingReason = undefined;
             state.lostTo = undefined;
             restoreSessionTaint(state);
-            // T1162: a worker that releases its ephemeral mailbox is done: hand its unread mail to the project mailbox now, outside the
-            // release transaction. The daemon's sweep does the same within 60 s, and alone handles dead holders, so a failure here is dropped.
-            if (released && state.agent && node.mailboxKind(state.agent).lifetime === "ephemeral")
+            // T1162: a worker that releases its ephemeral mailbox is done: hand the unread mail of that one mailbox to the project mailbox
+            // now, outside the release transaction. The daemon's sweep does the same within 60 s, and alone handles dead holders, so a
+            // failure here is dropped. settleEphemeral itself leaves a mailbox that is not ephemeral alone.
+            if (released && state.agent)
                 try {
-                    settleEphemeral(node);
+                    settleEphemeral(node, Date.now(), { only: state.agent });
                 }
                 catch { /* the sweep retries */ }
             const handoffSaved = saved ? { saved_at: new Date(saved.saved_at).toISOString(), dropped: draft.dropped } : withNote ? null : undefined;
@@ -2832,10 +2833,10 @@ async function configureMcp(server, node, startupClosed, p) {
     });
     server.registerTool("mbx_agents", {
         title: "List mbx agents",
-        description: "Who you can reach and whether they are there. state: live (a verified session holds it), idle (shared process quiet 10 min), unknown (holder unverifiable now), offline, or remote (a paired host's listing). Rows show role, task, lane, harness, projects and lead_of. Default: this project plus other projects' leads plus live/idle personas working in this folder (seen_here; visibility only); project:\"*\" lists every project; all:true adds retired and generated names. Next: mbx_send to a name, name@host, role:<role> or task:<id>.",
+        description: "Who you can reach and whether they are there. state: live (a verified session holds it), idle (shared process quiet 10 min), unknown (holder unverifiable now), offline, or remote (a paired host's listing). Rows show role, task, lane, harness, projects and lead_of. Default: this project plus other projects' leads plus live/idle personas working in this folder (seen_here; visibility only); project:\"*\" lists every project. Personas nobody holds are only counted unless persistent or a lead; all:true lists them. Next: mbx_send to a name, name@host, role:<role> or task:<id>.",
         inputSchema: {
             project: z.string().max(1024).optional().describe("\"*\" for every project, or this session's own folder (the default view)"),
-            all: z.boolean().optional().describe("also list retired and generated names"),
+            all: z.boolean().optional().describe("also list the personas nobody holds (dormant, ended, retired)"),
         },
         annotations: { readOnlyHint: true },
     }, ({ project: asked, all }) => {

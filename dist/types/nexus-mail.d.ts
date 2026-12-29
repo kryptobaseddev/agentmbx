@@ -1,7 +1,6 @@
 import { type NexusLink } from "./nexus-presence.ts";
-import { type NexusSender } from "./nexus-sender.ts";
+import type { NexusDeps, NexusSender } from "./nexus-types.ts";
 import type { MbxNode } from "./node.ts";
-import { type NexusDeps } from "./owner-approval-nexus.ts";
 interface Route extends NexusSender {
     relay: string;
     link: NexusLink;

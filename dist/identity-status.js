@@ -13,7 +13,7 @@ import { repoAssociation, repoIdentity, storedRepoAssociations } from "./repo-as
 import { SCHEMA_VERSION } from "./store.js";
 import { NAME_RE } from "./envelope.js";
 import { identityClaim } from "./identity-control.js";
-import { MAILBOX_LIFETIMES, mailboxKindKey, mailboxLifetime, parseMailboxKind } from "./node.js";
+import { appointedLeads, MAILBOX_LIFETIMES, mailboxKindKey, mailboxLifetime, parseMailboxKind } from "./node.js";
 export function listIdentityStatus(home, options = {}) {
     const { releaseFor } = options;
     if (releaseFor !== undefined && (!options.project || !NAME_RE.test(releaseFor) || options.includeRetired))
@@ -41,6 +41,7 @@ export function listIdentityStatus(home, options = {}) {
     const serverStartByPid = new Map();
     const sessionServer = new Map();
     const inProject = new Set(), retired = new Set(), kinds = new Map();
+    let leads = new Set();
     let schema;
     const row = (name) => {
         let value = rows.get(name);
@@ -127,6 +128,8 @@ export function listIdentityStatus(home, options = {}) {
         for (const r of db.prepare(`SELECT name,role FROM agents WHERE host=? AND role IS NOT NULL${releaseFor ? " AND name=?" : ""}`).all(config.host, ...args))
             row(r.name).role = r.role;
         const has = (table) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+        if (has("project_leads") && has("lead_seats"))
+            leads = appointedLeads(db, config.host); // T1162: read once for every row
         if (has("identities"))
             for (const r of db.prepare(`SELECT name,role,description FROM identities${byName}`).all(...args)) {
                 const item = row(r.name);
@@ -261,19 +264,23 @@ export function listIdentityStatus(home, options = {}) {
         // T1162: lifetime, role and task. A mailbox without a record keeps its registered role and reads as not set.
         const kind = kinds.get(item.name);
         item.role = kind?.role ?? item.role;
-        item.lifetime = mailboxLifetime(kind, item.role);
+        item.lifetime = mailboxLifetime(kind, leads.has(item.name));
         item.task = kind?.task ?? null;
         // An ephemeral mailbox nobody holds (released, its holder dead, or not started yet) is out of the listing at once.
         item.retired = retired.has(item.name) || (item.lifetime === "ephemeral" && (item.state === "available" || item.state === "legacy"));
     }
     // Retired mailboxes (identity prune, T209) and ephemeral ones nobody holds leave listings unless asked for, and are counted;
-    // their history is still in the store.
+    // their history is still in the store. The current view also leaves out every dormant name that is not persistent. A lookup
+    // by name (release_for) is never narrowed.
+    const dormant = (i) => !!options.current && !releaseFor && (i.state === "available" || i.state === "legacy") && i.lifetime !== "persistent";
     const scoped = [...rows.values()].filter(i => (!options.project || inProject.has(i.name)) && (!releaseFor || i.name === releaseFor)).sort((a, b) => a.name.localeCompare(b.name));
-    const identities = scoped.filter(i => options.includeRetired || !i.retired || i.state === "held");
+    const identities = scoped.filter(i => options.includeRetired || i.state === "held" || !(i.retired || dormant(i)));
+    const left = scoped.filter(i => !identities.includes(i));
     const selected = identities[0];
     return { host: config.host, schema_version: schema, observed_at: new Date(now).toISOString(), advisory: true,
         ...(options.project ? { project: options.project } : {}),
-        mailbox_lifetimes: MAILBOX_LIFETIMES, hidden: scoped.length - identities.length,
+        // hidden_with_unread: how many of the mailboxes left out hold unread mail, so no unread mail drops out of sight unnoticed.
+        mailbox_lifetimes: MAILBOX_LIFETIMES, hidden: left.length, hidden_with_unread: left.filter(i => i.unread > 0).length,
         ...(releaseFor && { release_request_id: true, release_proof: selected?.state === "held" && !selected.retired && selected.registered ? proof : null }),
         identities };
 }

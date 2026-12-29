@@ -170,6 +170,7 @@ export declare function identityList(home?: string, opts?: {
     project?: string | undefined;
     mailbox_lifetimes: readonly ["persistent", "ephemeral"];
     hidden: number;
+    hidden_with_unread: number;
     release_request_id?: boolean | undefined;
     release_proof?: {
         generation: string;
@@ -285,6 +286,7 @@ export declare class Mailbox {
         project?: string | undefined;
         mailbox_lifetimes: readonly ["persistent", "ephemeral"];
         hidden: number;
+        hidden_with_unread: number;
         release_request_id?: boolean | undefined;
         release_proof?: {
             generation: string;

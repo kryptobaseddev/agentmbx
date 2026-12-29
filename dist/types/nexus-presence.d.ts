@@ -1,6 +1,6 @@
 import { type KeyPair } from "./crypto.ts";
 import { type MailboxLifetime, type MbxNode } from "./node.ts";
-import type { NexusDeps } from "./owner-approval-nexus.ts";
+import type { NexusDeps } from "./nexus-types.ts";
 export declare const NEXUS_LINK_FILE = "nexus.json";
 export declare const PRESENCE_PATH = "/v1/host/presence";
 /** The per-agent CLEO project ids. One constant, so the field can be renamed when cleo-nexus fixes its name. */

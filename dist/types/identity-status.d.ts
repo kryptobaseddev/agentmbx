@@ -15,7 +15,7 @@ export interface IdentityStatus {
     registered: boolean;
     /** Retired by identity prune (T209), or an ephemeral mailbox nobody holds (T1162): hidden from the default listing. */
     retired: boolean;
-    /** T1162: persistent, ephemeral, or null when the lead or the owner has not set it (the role lead reads as persistent). */
+    /** T1162: persistent, ephemeral, or null when the lead or the owner has not set it (an appointed lead reads as persistent; a role never does). */
     lifetime: MailboxLifetime | null;
     /** T1162: the task an ephemeral mailbox was made for. */
     task: string | null;
@@ -44,6 +44,9 @@ export declare function listIdentityStatus(home: string, options?: {
         canonicalHarness?: boolean;
     };
     includeRetired?: boolean;
+    /** T1162: the view `identity list` prints: held, idle and persistent mailboxes; the dormant rest is counted in `hidden`.
+     *  Without it every name that is not retired or ended is listed, as the callers that need the inventory expect. */
+    current?: boolean;
     processTable?: () => Map<number, {
         ppid: number;
     }>;
@@ -55,6 +58,7 @@ export declare function listIdentityStatus(home: string, options?: {
     project?: string | undefined;
     mailbox_lifetimes: readonly ["persistent", "ephemeral"];
     hidden: number;
+    hidden_with_unread: number;
     release_request_id?: boolean | undefined;
     release_proof?: {
         generation: string;

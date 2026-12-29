@@ -12,7 +12,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signData } from "./crypto.js";
-import { MAILBOX_ROLE_MAX, mailboxLifetime } from "./node.js";
+import { appointedLeads, MAILBOX_ROLE_MAX, mailboxLifetime } from "./node.js";
 import { nexusMailRefusal } from "./nexus-mail.js";
 import { admittedNexusSender, removeNexusSender } from "./nexus-sender.js";
 import { APPROVAL_MAX_TTL_MS } from "./owner-approval.js";
@@ -172,7 +172,7 @@ export function presenceView(node, nowMs = Date.now()) {
         byName.set(r.name, { role: r.role, description: r.description, cli: r.cli });
     for (const r of ids)
         byName.set(r.name, { role: r.role ?? byName.get(r.name)?.role ?? null, description: r.description ?? byName.get(r.name)?.description ?? null, cli: byName.get(r.name)?.cli ?? null });
-    const kinds = node.mailboxKinds();
+    const kinds = node.mailboxKinds(), leads = appointedLeads(db, node.host);
     // A handed-over ephemeral mailbox has no agents row left; its record still names it.
     for (const [name, kind] of kinds)
         if (kind.ended && !byName.has(name) && !isSlotName(name))
@@ -182,7 +182,7 @@ export function presenceView(node, nowMs = Date.now()) {
     for (const [name, a] of [...byName].sort(([x], [y]) => x.localeCompare(y))) {
         if (!NAME_RE.test(name) || name === "cleo-rpc")
             continue; // Nexus lists the host's cleo-rpc mailbox itself
-        const kind = kinds.get(name), role = roleOf(kind?.role ?? a.role), lifetime = mailboxLifetime(kind, role);
+        const kind = kinds.get(name), role = roleOf(kind?.role ?? a.role), lifetime = mailboxLifetime(kind, leads.has(name));
         const lease = leases.get(name);
         // The handover deleted the released lease: the record's `ended` then says when the mailbox was released, and what held it.
         const ended = !lease && lifetime === "ephemeral" ? kind?.ended : undefined;

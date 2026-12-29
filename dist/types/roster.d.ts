@@ -6,7 +6,7 @@ export interface RosterOptions {
     project?: string;
     /** The `project` argument of the tool: `"*"` or the session's own folder. Anything else is refused. */
     ask?: string;
-    /** List retired and generated names too. */
+    /** List the names nobody holds too (dormant, ended, retired). */
     all?: boolean;
     /** The calling session's own persona, when it holds one. */
     self?: string | null;

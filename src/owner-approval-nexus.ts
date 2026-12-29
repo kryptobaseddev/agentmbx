@@ -6,6 +6,8 @@ import { z } from "zod";
 import { applyApproval, createApproval, requestHash, type ApprovalAction, type ApprovalContext, type ApprovalInput, type ApprovalResult, type Approver } from "./owner-approval.ts";
 import { readNexusLink, signHostRequest, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
+import type { NexusDeps } from "./nexus-types.ts";
+export type { NexusDeps } from "./nexus-types.ts";
 
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
@@ -32,8 +34,6 @@ async function bodyOf(res: Response, limit = MAX_BODY): Promise<string> {
   }
   return Buffer.concat(parts).toString("utf8");
 }
-
-export interface NexusDeps { fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; now?: () => number; sites?: Record<string, Site> }
 
 /** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
 export async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown> {

@@ -1,6 +1,6 @@
 import { type Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
-import { type NexusSender } from "./nexus-sender.ts";
+import type { NexusSender } from "./nexus-types.ts";
 export interface RelayInfo {
     v: number;
     relay_pubkey: string;

@@ -1,9 +1,10 @@
 // T1165: one organization mailbox alongside the configured relay, independent of local project membership.
 import { nonce } from "./crypto.ts";
 import { HEARTBEAT_MS, parseApiUrl, readNexusLink, type NexusLink } from "./nexus-presence.ts";
-import { nexusSenderAdmitted, removeNexusSender, type NexusSender } from "./nexus-sender.ts";
+import { nexusSenderAdmitted, removeNexusSender } from "./nexus-sender.ts";
+import type { NexusDeps, NexusSender } from "./nexus-types.ts";
 import type { MbxNode } from "./node.ts";
-import { call, type NexusDeps } from "./owner-approval-nexus.ts";
+import { call } from "./owner-approval-nexus.ts";
 import { checkRelayGrant } from "./relay-grant.ts";
 
 const ROUTE = "nexus.mail-route", GRANT = "nexus.mail-grant", RETRY = "nexus.mail-retry", REFUSED = "nexus.mail-refused";

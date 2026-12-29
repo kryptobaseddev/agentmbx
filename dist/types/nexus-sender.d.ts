@@ -1,16 +1,11 @@
 import type { Envelope } from "./envelope.ts";
 import { type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
-import { type NexusDeps } from "./owner-approval-nexus.ts";
+import type { NexusDeps, NexusSender } from "./nexus-types.ts";
 /** What the caller is told when the linked Nexus does not know the route or the approval kind yet. */
 export declare const NEXUS_UPDATING = "Cleo Nexus is being updated";
 /** The next step for a missing or changed sender approval. */
 export declare const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving computer to request phone approval.";
-/** A Cleo Nexus sender: the exact host name and its Ed25519 key (base64, like a paired host's). */
-export interface NexusSender {
-    host: string;
-    pubkey: string;
-}
 /** The one sender the owner admitted on this computer, or null. */
 export declare function admittedNexusSender(node: MbxNode): NexusSender | null;
 /** Is exactly this name under exactly this key admitted? Another nexus-* name under the same key is not. */

@@ -6,7 +6,8 @@
 import { z } from "zod";
 import { canonical, signData, verifyData } from "./crypto.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
-import { nexusSenderAdmitted, type NexusSender } from "./nexus-sender.ts";
+import { nexusSenderAdmitted } from "./nexus-sender.ts";
+import type { NexusSender } from "./nexus-types.ts";
 import { NAME_RE } from "./envelope.ts";
 import { DID_MAX, RETRY_HOURS, type MbxNode } from "./node.ts";
 import { isSlotName } from "./project-slot.ts";

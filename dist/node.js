@@ -136,8 +136,22 @@ export function parseMailboxKind(raw) {
         return null;
     }
 }
-/** The lifetime lists show: the recorded one, else persistent for the role lead, else null (not set). */
-export const mailboxLifetime = (kind, role) => kind?.lifetime ?? (role === "lead" ? "persistent" : null);
+/**
+ * The lifetime lists show: the recorded one, else persistent for an appointed lead (appointedLeads), else null (not set).
+ * A role never decides it: a session gives itself its role (mbx_identity register), so "lead" there is only a label.
+ */
+export const mailboxLifetime = (kind, appointedLead) => kind?.lifetime ?? (appointedLead ? "persistent" : null);
+/**
+ * The agents that a lead record or a lead seat names as a lead on `host`: the owner-signed records (project_leads) and the
+ * seat appointments (lead_seats), each verified when it was stored. One read for a whole pass over mailboxes. Only the listing
+ * default above rests on it, so a lead whose term ended still reads as persistent; who leads now, and what a lead may do, stays
+ * with leadFor and projectsLedBy.
+ */
+export function appointedLeads(db, host) {
+    const rows = db.prepare(`SELECT json_extract(record,'$.agent') a FROM project_leads WHERE json_extract(record,'$.host')=?1
+    UNION SELECT json_extract(record,'$.agent') FROM lead_seats WHERE record IS NOT NULL AND json_extract(record,'$.host')=?1`).all(host);
+    return new Set(rows.map((r) => r.a).filter((a) => typeof a === "string"));
+}
 export const defaultHome = () => process.env.MBX_HOME || join(homedir(), ".local", "share", "agentmbx");
 function parseProjectKeys(raw) {
     if (raw == null)
@@ -1121,7 +1135,7 @@ export class MbxNode {
         const kind = parseMailboxKind(this.store.get(mailboxKindKey(name)));
         const registered = this.store.db.prepare("SELECT (SELECT role FROM identities WHERE name=?1) i, (SELECT role FROM agents WHERE name=?1 AND host=?2) a").get(name, this.host);
         const role = kind?.role ?? registered.i ?? registered.a ?? null;
-        return { lifetime: mailboxLifetime(kind, role), role, task: kind?.task ?? null };
+        return { lifetime: mailboxLifetime(kind, appointedLeads(this.store.db, this.host).has(name)), role, task: kind?.task ?? null };
     }
     /**
      * Record a mailbox's lifetime, role and task. `by` is who asks; the calling surface establishes it, exactly as it does a
@@ -1129,7 +1143,8 @@ export class MbxNode {
      * The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
      * mailbox that does not exist yet. Anyone else may only prepare a mailbox that does not exist yet as ephemeral (the mailbox
      * of a worker it starts): a worker never makes itself, or any other mailbox, persistent, and never changes a recorded kind.
-     * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it.
+     * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it. A role set here is
+     * a label like any other: only an appointment or a recorded lifetime makes a mailbox persistent.
      * No wake, claim or permission reads this record.
      */
     setMailboxKind(name, set, by, now = new Date()) {

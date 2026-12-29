@@ -9,7 +9,8 @@ import type { Envelope } from "./envelope.ts";
 import { forgetNexusMail, mailRelayUrl, nexusMailRefusal, refuseNexusMail, rememberNexusMail } from "./nexus-mail.ts";
 import { readNexusLink, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
-import { approveOnPhone, call, type NexusDeps } from "./owner-approval-nexus.ts";
+import type { NexusDeps, NexusSender } from "./nexus-types.ts";
+import { approveOnPhone, call } from "./owner-approval-nexus.ts";
 import { NEXUS_HOST_RE, toB64u } from "./owner-approval.ts";
 
 /** What the caller is told when the linked Nexus does not know the route or the approval kind yet. */
@@ -19,9 +20,6 @@ export const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving comp
 const ADMITTED = "nexus.mail-sender", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000;
 const DEVICE_CONNECT = `json_extract(request,'$.action.name')='mail.connect' AND json_extract(request,'$.action.params.device')=?`;
 const MAIL_CONNECT = `${DEVICE_CONNECT} AND json_extract(request,'$.action.params.sender_host')=? AND json_extract(request,'$.action.params.sender_key')=?`;
-
-/** A Cleo Nexus sender: the exact host name and its Ed25519 key (base64, like a paired host's). */
-export interface NexusSender { host: string; pubkey: string }
 
 /** The one sender the owner admitted on this computer, or null. */
 export function admittedNexusSender(node: MbxNode): NexusSender | null {

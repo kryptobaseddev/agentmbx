@@ -1,4 +1,4 @@
-import type { NexusSender } from "./nexus-sender.ts";
+import type { NexusSender } from "./nexus-types.ts";
 import type { MbxNode } from "./node.ts";
 export declare const DEFAULT_RELAY_POLL_MS = 2000;
 export declare const DEFAULT_RELAY_IDLE_FACTOR = 4;

@@ -134,8 +134,18 @@ export interface MailboxKind {
 export declare const mailboxKindKey: (name: string) => string;
 /** One stored record; null for a missing or unusable one (the mailbox then reads as not set). */
 export declare function parseMailboxKind(raw: string | null | undefined): MailboxKind | null;
-/** The lifetime lists show: the recorded one, else persistent for the role lead, else null (not set). */
-export declare const mailboxLifetime: (kind: Pick<MailboxKind, "lifetime"> | null | undefined, role: string | null | undefined) => MailboxLifetime | null;
+/**
+ * The lifetime lists show: the recorded one, else persistent for an appointed lead (appointedLeads), else null (not set).
+ * A role never decides it: a session gives itself its role (mbx_identity register), so "lead" there is only a label.
+ */
+export declare const mailboxLifetime: (kind: Pick<MailboxKind, "lifetime"> | null | undefined, appointedLead: boolean) => MailboxLifetime | null;
+/**
+ * The agents that a lead record or a lead seat names as a lead on `host`: the owner-signed records (project_leads) and the
+ * seat appointments (lead_seats), each verified when it was stored. One read for a whole pass over mailboxes. Only the listing
+ * default above rests on it, so a lead whose term ended still reads as persistent; who leads now, and what a lead may do, stays
+ * with leadFor and projectsLedBy.
+ */
+export declare function appointedLeads(db: Store["db"], host: string): Set<string>;
 export declare const defaultHome: () => string;
 /** One directory row. `state` is null when this host has not verified it (an older or unsigned directory). */
 export interface AgentRecord {
@@ -397,7 +407,8 @@ export declare class MbxNode {
      * The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
      * mailbox that does not exist yet. Anyone else may only prepare a mailbox that does not exist yet as ephemeral (the mailbox
      * of a worker it starts): a worker never makes itself, or any other mailbox, persistent, and never changes a recorded kind.
-     * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it.
+     * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it. A role set here is
+     * a label like any other: only an appointment or a recorded lifetime makes a mailbox persistent.
      * No wake, claim or permission reads this record.
      */
     setMailboxKind(name: string, set: {

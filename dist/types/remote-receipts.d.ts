@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type NexusSender } from "./nexus-sender.ts";
+import type { NexusSender } from "./nexus-types.ts";
 import { type MbxNode } from "./node.ts";
 export declare const RECEIPT_STATES: readonly ["delivered", "notified", "read", "acked"];
 export type ReceiptState = typeof RECEIPT_STATES[number];

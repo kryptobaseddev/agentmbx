@@ -3080,6 +3080,14 @@
     "wake-explain.test.ts"
    ]
   },
+  "module:src/nexus-types.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1165: the two Cleo Nexus shapes the public types mention, types only. Apart from the approval code so that the published .d.ts files import no bundled package (zod).",
+   "tests": [
+    "npm-pack.test.ts"
+   ]
+  },
   "module:src/node.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

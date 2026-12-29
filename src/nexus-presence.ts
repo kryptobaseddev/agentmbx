@@ -15,7 +15,7 @@ import { signData, type KeyPair } from "./crypto.ts";
 import { appointedLeads, MAILBOX_ROLE_MAX, mailboxLifetime, type MailboxLifetime, type MbxNode } from "./node.ts";
 import { nexusMailRefusal } from "./nexus-mail.ts";
 import { admittedNexusSender, removeNexusSender } from "./nexus-sender.ts";
-import type { NexusDeps } from "./owner-approval-nexus.ts";
+import type { NexusDeps } from "./nexus-types.ts";
 import { APPROVAL_MAX_TTL_MS } from "./owner-approval.ts";
 import { isSlotName, notSlot } from "./project-slot.ts";
 import { privatePath } from "./private-files.ts";

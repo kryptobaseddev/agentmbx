@@ -7,7 +7,7 @@
 //    send never waits for the idle interval;
 //  - never before a 429's Retry-After (capped at 1 h), outbound work included.
 // relaySettle is local-only and stays on every tick (the caller runs it).
-import type { NexusSender } from "./nexus-sender.ts";
+import type { NexusSender } from "./nexus-types.ts";
 import type { MbxNode } from "./node.ts";
 import { relayDrainOutbox, relayPull } from "./relay-client.ts";
 import { RELAY_AFTER_ATTEMPTS, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute } from "./relay-v2.ts";
