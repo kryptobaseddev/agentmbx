@@ -30,7 +30,7 @@ async function bodyOf(res) {
     return Buffer.concat(parts).toString("utf8");
 }
 /** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
-async function call(node, link, method, target, body, until, deps) {
+export async function call(node, link, method, target, body, until, deps) {
     const left = until - (deps.now ?? Date.now)();
     if (!(left > 0))
         throw new Error("expired");

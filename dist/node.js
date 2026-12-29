@@ -13,6 +13,8 @@ import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-ro
 import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, taskRefSuffix, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
+import { admittedNexusSender, nexusMailRefused } from "./nexus-sender.js";
+import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
 import { readSessionExposure, readSessionTaint, recordSessionExposure, sessionUntainted, taintKey, writeSessionTaint } from "./session-taint.js";
@@ -1211,20 +1213,33 @@ export class MbxNode {
         if (bad)
             return `rejected:${bad}`;
         const e = x;
-        const peer = this.approvedPeer(via);
-        if (!peer)
+        // T1141: a host that is not paired is accepted only as the one admitted Cleo Nexus sender: this exact name, under its
+        // key, and as cloud-delegated mail. It gets no owner key, so it is never a peer, an owner device or the same owner.
+        const paired = this.approvedPeer(via), nexus = paired ? null : admittedNexusSender(this);
+        const peer = paired ?? (nexus?.host === via ? { pubkey: nexus.pubkey, owner_pubkey: null } : undefined);
+        if (!peer) {
+            if (NEXUS_HOST_RE.test(via))
+                nexusMailRefused(this, e, "this sender is not admitted on this computer");
             return "rejected:host not paired";
+        }
         if (e.sig?.host !== via || !e.from.endsWith(`@${via}`))
             return "rejected:sender host mismatch";
         // one agent name at the sending host (T032): the sender reaches wake prompts and headers outside the framed body
         if (!NAME_RE.test(e.from.slice(0, -via.length - 1)))
             return "rejected:bad sender address";
         try {
-            if (!verifyEnvelope(e, peer.pubkey))
+            if (!verifyEnvelope(e, peer.pubkey)) {
+                if (!paired)
+                    nexusMailRefused(this, e, "signed by another key than the admitted one");
                 return "rejected:bad signature";
+            }
         }
         catch {
             return "rejected:envelope cannot be canonicalized (too deeply nested or non-finite numbers)";
+        }
+        if (!paired && e.meta.sender_verification !== "cloud-delegated") {
+            nexusMailRefused(this, e, "not cloud-delegated mail");
+            return "rejected:a Cleo Nexus sender sends cloud-delegated mail only";
         }
         let storedEnv = e;
         if (e.enc) { // sealed bodies (untrusted-hop encryption, T028) open with this host's static enc key
