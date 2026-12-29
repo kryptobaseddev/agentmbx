@@ -17,20 +17,20 @@ const Policy = z.object({ account_id: TEXT, origin: TEXT.optional(), rp_id: TEXT
     approvers: z.array(z.object({ id: TEXT, raw_id: TEXT, public_key_spki: TEXT })).max(100) });
 const Status = z.object({ account_id: TEXT, id: TEXT, request_hash: TEXT, status: z.enum(["pending", "approved", "denied", "expired", "cancelled"]), proof: z.unknown() });
 const Proof = z.object({ answer: z.object({ request: TEXT, request_hash: TEXT, decision: TEXT }) });
-/** The response body, given up as soon as it is larger than MAX_BODY. */
-async function bodyOf(res) {
+/** The response body, given up as soon as it is larger than the limit. */
+async function bodyOf(res, limit = MAX_BODY) {
     const parts = [];
     let size = 0;
     if (res.body)
         for await (const part of res.body) {
-            if ((size += part.length) > MAX_BODY)
+            if ((size += part.length) > limit)
                 throw new Error("Nexus sent too much");
             parts.push(part);
         }
     return Buffer.concat(parts).toString("utf8");
 }
 /** One host-signed call, body included, that never outlives `until`. Throws on anything but a 2xx answer with data. */
-async function call(node, link, method, target, body, until, deps) {
+export async function call(node, link, method, target, body, until, deps) {
     const left = until - (deps.now ?? Date.now)();
     if (!(left > 0))
         throw new Error("expired");
@@ -40,8 +40,14 @@ async function call(node, link, method, target, body, until, deps) {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (res.status < 200 || res.status >= 300) {
-        await res.body?.cancel().catch(() => { });
-        throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status });
+        let reason;
+        try {
+            const value = JSON.parse(await bodyOf(res, 16 * 1024))?.error?.details?.reason;
+            if (typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value))
+                reason = value;
+        }
+        catch { /* Only a bounded Nexus reason may accompany the status. */ }
+        throw Object.assign(new Error(`Nexus answered HTTP ${res.status}`), { status: res.status, reason });
     }
     return JSON.parse(await bodyOf(res)).data;
 }
@@ -69,18 +75,29 @@ export async function approveOnPhone(node, o, act, deps = {}) {
     if (!ownerKey)
         return { ok: false, reason: "this computer has no owner" };
     const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms) => new Promise((r) => { setTimeout(r, ms); }));
-    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
-    const { id, exp } = signed.request, until = Date.parse(exp), hash = requestHash(signed.request);
-    let posted = false;
+    const approval = o.resume ? { ...o.resume, signed: null } : node.store.tx(() => {
+        if (o.cancelled?.())
+            return null; // another process may have asked while we waited for the write lock
+        const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+        const { id, exp } = signed.request;
+        o.onCreated?.(id);
+        return { id, exp, hash: requestHash(signed.request), signed };
+    });
+    if (!approval)
+        return { ok: false, reason: "cancelled" };
+    const { id, exp, hash } = approval, until = Date.parse(exp);
+    let upload = approval.signed;
     for (; now() < until; await sleep(Math.max(0, Math.min(POLL_MS, until - now())))) {
+        if (o.cancelled?.())
+            return { ok: false, reason: "cancelled" };
         let s;
         try {
             // The same signed bytes each time: Nexus keeps one record and sends one push per request ID.
-            if (!posted) {
-                await call(node, link, "POST", APPROVALS, signed, until, deps);
-                posted = true;
+            if (upload) {
+                await call(node, link, "POST", APPROVALS, upload, until, deps);
+                upload = null;
             }
-            s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${id}`, undefined, until, deps));
+            s = Status.parse(await call(node, link, "GET", `${APPROVALS}/${encodeURIComponent(id)}`, undefined, until, deps));
             sameAccount(node, link, s.account_id);
             if (s.id !== id || s.request_hash !== hash)
                 throw new Error("Nexus answered for another request");

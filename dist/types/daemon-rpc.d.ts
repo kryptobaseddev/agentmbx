@@ -5,8 +5,10 @@ export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", 
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack, status schemas and new_mailbox. */
-export declare const RPC_PROTOCOL = 1, RPC_REVISION = 6;
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack, status schemas and new_mailbox.
+ *  Revision 7 (send version 4, T1162) adds send's mailbox_lifetime, mailbox_role and mailbox_task, and lists every method's
+ *  arguments in rpc.methods, so a client sees an optional argument before it uses it. */
+export declare const RPC_PROTOCOL = 1, RPC_REVISION = 7;
 /** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export declare const RPC_METHOD_VERSIONS: Record<RpcVerb, number>;
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */

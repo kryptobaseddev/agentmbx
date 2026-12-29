@@ -36,11 +36,13 @@ import { version } from "./version.js";
 export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join", "read", "reply", "ack"];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack, status schemas and new_mailbox. */
-export const RPC_PROTOCOL = 1, RPC_REVISION = 6;
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack, status schemas and new_mailbox.
+ *  Revision 7 (send version 4, T1162) adds send's mailbox_lifetime, mailbox_role and mailbox_task, and lists every method's
+ *  arguments in rpc.methods, so a client sees an optional argument before it uses it. */
+export const RPC_PROTOCOL = 1, RPC_REVISION = 7;
 /** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export const RPC_METHOD_VERSIONS = {
-    version: 1, send: 3, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
+    version: 1, send: 4, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
     read: 1, reply: 1, ack: 1,
 };
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
@@ -59,7 +61,7 @@ const SELECT = { as: "string", cli: "string", session: "string" };
 const ARGS = {
     version: {},
     "rpc.methods": {},
-    send: { ...SELECT, to: "list", project: "string", new_mailbox: "boolean", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
+    send: { ...SELECT, to: "list", project: "string", new_mailbox: "boolean", mailbox_lifetime: "string", mailbox_role: "string", mailbox_task: "string", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     read: { ...SELECT, id: "string", mode: "string" },
     reply: { ...SELECT, id: "string", body: "string", kind: "string", needs_reply: "boolean", urgent: "boolean", idempotency_key: "string" },
@@ -192,7 +194,7 @@ async function runVerb(node, req, pid, deadlineAt) {
                 case "rpc.methods": return methodsData();
                 case "send": {
                     const sent = sendMessage(node, { to: list(a.to) ?? "", project: s("project"), subject: s("subject"), body: s("body") ?? "", kind: s("kind"),
-                        replyTo: s("reply_to"), needsReply: !!a.needs_reply, newMailbox: !!a.new_mailbox, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
+                        replyTo: s("reply_to"), needsReply: !!a.needs_reply, newMailbox: !!a.new_mailbox, mailbox: { lifetime: s("mailbox_lifetime"), role: s("mailbox_role"), task: s("mailbox_task") }, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
                         // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
                         fallbackSender: () => s("as") ?? node.callerAgent([pid, ...ancestors(pid)])?.agent ?? usage("--as <agent> is required (or run this from inside an agent session with mbx set up)"),
                         busyDeadlineMs: left() });
@@ -310,7 +312,7 @@ async function runVerb(node, req, pid, deadlineAt) {
 /** rpc_revision (additive, see RPC_REVISION). Version 1 requests and answers are unchanged. */
 const versionData = () => ({ agentmbx: version(), rpc: [RPC_PROTOCOL], rpc_revision: RPC_REVISION, verbs: [...RPC_VERBS] });
 /** T1068: the method list. Static, like version: no caller, lease or store read. */
-const methodsData = () => ({ agentmbx: version(), rpc: RPC_PROTOCOL, rpc_revision: RPC_REVISION, methods: RPC_VERBS.map((name) => ({ name, version: RPC_METHOD_VERSIONS[name] })) });
+const methodsData = () => ({ agentmbx: version(), rpc: RPC_PROTOCOL, rpc_revision: RPC_REVISION, methods: RPC_VERBS.map((name) => ({ name, version: RPC_METHOD_VERSIONS[name], args: Object.keys(ARGS[name]) })) });
 /** code, message, outcome, fix for a failed verb. A refusal or a busy store wrote nothing; any other failure of a write is unknown,
  *  unless the send's idempotency key shows the message committed. */
 function errorOf(node, req, e) {
@@ -323,7 +325,7 @@ function errorOf(node, req, e) {
     const code = typeof err?.code === "string" ? err.code : "ERROR", message = err instanceof Error ? err.message : String(e);
     if (err?.outcome)
         return [code, message, err.outcome, err.fix, err.details];
-    const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "NOT_RECIPIENT" || code === "AMBIGUOUS" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_)/.test(code);
+    const refused = code === "USAGE_ERROR" || code === "NOT_FOUND" || code === "NOT_RECIPIENT" || code === "AMBIGUOUS" || code === "EMPTY_BODY" || /^(IDENTITY_|UNKNOWN_RECIPIENT|AMBIGUOUS_RECIPIENT|URGENT_|OWNER_GRANT_|MAILBOX_KIND_)/.test(code);
     if (!WRITE_VERBS.has(req.verb) || refused)
         return [code, message, "none"];
     const key = req.args.idempotency_key, as = req.args.as;

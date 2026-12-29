@@ -24,6 +24,7 @@ import { opencodeProviderPid } from "./opencode-provider.js";
 import { sharedConversationCli } from "./cli-identity.js";
 import { AGY_WATCHER_INSTRUCTION, AGY_WATCHER_REMINDER } from "./agy-hook.js";
 import { formatUnboundStart, listIdentityStatus, suggestedIdentityName } from "./identity-status.js";
+import { settleEphemeral } from "./persona-gc.js";
 import { agyAdoptionKey, consumeIdentityControl, heldByResumedConversation, heldByResumedMessage, HELD_BY_RESUMED, identityControlAliases, identityControlKey, identityClaim, identityGeneration, rememberIdentityClaim, inspectIdentityControlCaller, pendingAgyAdoptions, pendingIdentityControls, publishIdentityControl, removeIdentityControl } from "./identity-control.js";
 import { alive, defaultHome, didWarning, formatFor, LIVE_AGENT_MS, messageReadView, MbxNode, searchHit, sourceFields, summaryLine, trustLabel, WAKE_LIMITS } from "./node.js";
 import { auditLeadGrantUse, leadGrantCovering } from "./lead-grants.js";
@@ -2160,6 +2161,13 @@ async function configureMcp(server, node, startupClosed, p) {
             state.pendingReason = undefined;
             state.lostTo = undefined;
             restoreSessionTaint(state);
+            // T1162: a worker that releases its ephemeral mailbox is done: hand its unread mail to the project mailbox now, outside the
+            // release transaction. The daemon's sweep does the same within 60 s, and alone handles dead holders, so a failure here is dropped.
+            if (released && state.agent && node.mailboxKind(state.agent).lifetime === "ephemeral")
+                try {
+                    settleEphemeral(node);
+                }
+                catch { /* the sweep retries */ }
             const handoffSaved = saved ? { saved_at: new Date(saved.saved_at).toISOString(), dropped: draft.dropped } : withNote ? null : undefined;
             // T833: a release with open threads and no note, while no saved note exists, hands the next holder raw threads with no triage. Say so.
             const open = released && !withNote && state.agent && !handoffPointer(node.store, state.agent) ? openThreadCount(node.store, state.agent) : 0;

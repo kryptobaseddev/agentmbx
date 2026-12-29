@@ -145,7 +145,7 @@ export function rosterText(r) {
             + `  last seen ${a.last_seen ?? "never"}${a.description ? `  — ${oneLine(a.description)}` : ""}${reason}`;
     });
     const leadLine = !r.scope.project ? "lead: no project" : r.lead ? `lead: ${r.lead.address} until ${r.lead.exp}` : "lead: none";
-    const hidden = r.scope.hidden ? `\n${r.scope.hidden} retired or generated name(s) hidden; pass all:true to list them.` : "";
+    const hidden = r.scope.hidden ? `\n+ ${r.scope.hidden} more (ended, retired or generated names; all:true shows them)` : "";
     const scope = r.scope.all_projects ? "all projects" : r.scope.project ? `project ${r.scope.project}, plus the leads of other projects` : "the leads of other projects";
     return `${lines.join("\n") || "No agents in scope."}\n${leadLine}${hidden}\n(scope: ${scope}; pass project:"*" for every project)`;
 }

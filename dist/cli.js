@@ -11,6 +11,7 @@ import { buildGrant, CAPS, grantPayload, NAME_RE } from "./envelope.js";
 import { relayFor } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
+import { nexusMailTick } from "./nexus-mail.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy, inTurns } from "./daemon-guard.js";
 import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, writeHud } from "./hud.js";
@@ -28,10 +29,10 @@ import { readStdin, stdinIsTTY } from "./stdin.js";
 import { connectorGuidance, OWN_DELIVERY_LIMIT, ownDelivery } from "./receipts.js";
 import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.js";
-import { closeIdlePersonas } from "./persona-gc.js";
+import { closeIdlePersonas, settleEphemeral } from "./persona-gc.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { stopDecision, freshStopMail } from "./stop-hook.js";
-import { agyWatcherNote, hookMailLines, hookText, readAckLine, unackedDeliveries } from "./hook-lines.js";
+import { agyWatcherNote, hookMailLines, hookText, projectUnread, readAckLine, unreadNoticeIds } from "./hook-lines.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
 import { leadHistory, sendLeadReminders } from "./lead-record.js";
 import { backlogLine, projectBacklog } from "./project-backlog.js";
@@ -48,7 +49,7 @@ import { installKind, version } from "./version.js";
 import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.js";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin } from "./setup.js";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.js";
-import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.js";
+import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, wakeTextFor, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.js";
 import { kimiMultiHost } from "./kimi-web.js";
 import { bindInstruction, issueBindTicket } from "./bind-ticket.js";
 import { activityKey, identityAvailability, parseActivity } from "./identity-availability.js";
@@ -78,10 +79,11 @@ import { readCloudEnrolment } from "./cloud-key.js";
 import { buildIdentityTakeover } from "./identity-takeover.js";
 import { heldByResumedConversation, heldByResumedMessage, publishIdentityControl, findIdentityControl, identityControlReceipt, resolveIdentityControlReceipt, submitIdentityControl } from "./identity-control.js";
 import { armNexusPresence, enrolProof, nexusStatus, readNexusLink, removeNexusLink, writeNexusLink } from "./nexus-presence.js";
+import { connectNexusSender, nexusMailStatus, removeNexusSender } from "./nexus-sender.js";
 import { armConversationLoopReports } from "./loop-detector.js";
 import { mcpStarting } from "./mcp-startup.js";
 import { hookDisconnectedNote, hookResumingNote, hookSessionIdentity } from "./hook-connection.js";
-import { projectLabel, projectMailboxBySlot, projectsLedBy } from "./project-mailbox.js";
+import { projectLabel, projectMailboxBySlot, projectNoticeBoxes, projectsLedBy } from "./project-mailbox.js";
 import { isSlotName } from "./project-slot.js";
 import { sendMessage } from "./core.js";
 const HELP = `agentmbx (AgentMBX) — signed messages between AI coding agents, on this machine and across paired machines
@@ -98,7 +100,7 @@ Start here
 
 Messages
   agentmbx send --as <agent> --to <a,b,role:x,task:T123,*,owner> [--project <dir|key>] --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
-           [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox]
+           [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox [--mailbox-lifetime persistent|ephemeral] [--mailbox-role <role>] [--mailbox-task T123]]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
   agentmbx agent-key init --as <name>          remote agent: create its long-term key (0600) and print the public key for enrolment
@@ -141,6 +143,7 @@ Messages
   agentmbx statusline suggest [--cli <provider>] [--session <id>] [--json] [--apply]   preview a status line change, write only with --apply
   agentmbx probe [--project <dir>] [--deadline 120s] [--require-idle-wake] [--only a,b] [--exclude glob] [--plan] [--json]   autonomy probe: every live leased identity must answer the [mbx-probe] request with no human prompt (T388 gate; T392, T445)
   agentmbx identity list [--project <dir> [--release-for <name>]] [--all] [--json]   identities with role, holder, claimable and unread (read-only)
+  agentmbx identity kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> [--json]   set what a mailbox is; only the lead of its project may (a worker cannot make itself persistent)
   agentmbx identity prune [--days 7] [--apply]   retire mailboxes older versions generated that nobody holds (dry run by default)
   agentmbx identity bindings [--apply]           remove project bindings older than a newer project for the same identity (dry run by default)
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
@@ -165,6 +168,8 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   publish this host's mailboxes to Cleo Nexus (cleocode.dev) under that host enrolment;
                   cleo login runs it after enrolling this host's key (T827); nothing secret is passed
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
+  agentmbx nexus mail [status|ask|off] [--json]     show, request again, or turn off phone approval for mail and waking
+                  after linking, the daemon asks once for each sender key, covering all projects on this computer
   agentmbx nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>
                   sign the fixed enrolment text with this host's key, for cleo login (T1147); prints one JSON line
   agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus
@@ -512,7 +517,7 @@ async function run(argv) {
             ...(cmd === "owner" ? { agent: { type: "string" }, phone: { type: "boolean" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
-            "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" },
+            "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" }, "mailbox-lifetime": { type: "string" }, "mailbox-role": { type: "string" }, "mailbox-task": { type: "string" }, lifetime: { type: "string" }, task: { type: "string" },
             ref: { type: "string", multiple: true }, all: { type: "boolean" }, tasks: { type: "string" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
             context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
             mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
@@ -723,6 +728,8 @@ async function run(argv) {
                 console.log("No local identities.");
             for (const row of result.identities)
                 console.log(`${row.name}\t${row.role ?? (row.registered ? "" : "unregistered")}\t${row.state}${row.claimable ? " (claimable)" : ""}\t${row.unread} unread\t${row.last_activity ?? "no activity"}\t${row.reason}`);
+            if (result.hidden)
+                console.log(`+ ${result.hidden} more (--all shows them)`); // T1162: ended workers and retired names
             return;
         }
         if (pos[0] === "prune" && pos.length === 1) {
@@ -843,9 +850,25 @@ async function run(argv) {
                 node.close();
             }
         }
+        if (pos[0] === "kind" && pos.length === 2) {
+            // T1162: the lead sets or changes a mailbox's kind inside its own held lease; MbxNode.setMailboxKind decides.
+            const lifetime = str("lifetime"), role = str("role"), task = str("task");
+            if (lifetime === undefined && role === undefined && task === undefined)
+                die("identity kind <name> needs --lifetime persistent|ephemeral, --role <role> or --task T123|none");
+            const node = new MbxNode();
+            try {
+                const kind = withCliIdentity(node, { as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session") }, (me) => node.setMailboxKind(pos[1], { ...(lifetime !== undefined ? { lifetime: lifetime } : {}), ...(role !== undefined ? { role } : {}),
+                    ...(task !== undefined ? { task: task === "none" ? null : task } : {}) }, { agent: me.split("@")[0] }));
+                return console.log(o.json ? JSON.stringify({ name: pos[1], ...kind }, null, 2)
+                    : `${pos[1]}: ${kind.lifetime ?? "lifetime not set"}${kind.role ? `, role ${kind.role}` : ""}${kind.task ? `, task ${kind.task}` : ""}`);
+            }
+            finally {
+                node.close();
+            }
+        }
         if ((pos[0] === "export" || pos[0] === "import") && pos.length === 2)
             return identityBackup(pos[0], pos[1], !!o.force);
-        die("identity list [--project <dir>] [--all] | prune [--days 7] [--apply] | bindings [--apply] | forward <from> <to> | migrate-basename --project <dir> [--apply] [--json] | export <file> | import <file> | claim [name] --cli <provider> --session <id> | release --cli <provider> --session <id> | takeover <name> --force --cli <provider> --session <id> | result <request-id>");
+        die("identity list [--project <dir>] [--all] | kind <name> [--lifetime persistent|ephemeral] [--role <role>] [--task T123|none] --as <lead> | prune [--days 7] [--apply] | bindings [--apply] | forward <from> <to> | migrate-basename --project <dir> [--apply] [--json] | export <file> | import <file> | claim [name] --cli <provider> --session <id> | release --cli <provider> --session <id> | takeover <name> --force --cli <provider> --session <id> | result <request-id>");
     }
     if (cmd === "statusline") {
         // T369: `statusline suggest` — a dry-run placement proposal (JSON + human text) for the MBX
@@ -1298,7 +1321,7 @@ async function run(argv) {
             const r = sendMessage(node, { to: str("to"), project: sendProject(o), subject: str("subject"), body, kind: str("kind"),
                 replyTo: str("reply-to"), needsReply: !!o["needs-reply"], urgent: !!o.urgent, onBehalfOf: str("on-behalf-of"), refs: o.ref ?? [],
                 origin: originArg, payload, context: str("context"), sources: o.source, idempotencyKey: str("idempotency-key"),
-                receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"],
+                receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"], mailbox: { lifetime: str("mailbox-lifetime"), role: str("mailbox-role"), task: str("mailbox-task") },
                 as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), fallbackSender: as });
             if (r.duplicate) {
                 process.stderr.write(`warning: already sent as ${r.id} (same idempotency key); nothing new was sent\n`);
@@ -1570,6 +1593,28 @@ If the codes differ, do not approve: someone is in the middle.`);
         }
         case "nexus": { // T827: Cleo Nexus host presence (nexus-presence.ts)
             const sub = pos[0] ?? "status";
+            if (sub === "mail") {
+                const action = pos[1] ?? "status";
+                if (pos.length > 2 || !["status", "ask", "off"].includes(action))
+                    die("nexus mail [status|ask|off] [--json]");
+                if (action === "off")
+                    removeNexusSender(node);
+                if (action === "ask") {
+                    if (!o.json)
+                        console.error("Checking Cleo Nexus. If your phone asks for approval, answer there.");
+                    const result = await connectNexusSender(node, { again: true });
+                    if (!result.ok) {
+                        process.exitCode = 1;
+                        return console.log(o.json ? JSON.stringify({ ...nexusMailStatus(node), ...result }) : result.reason);
+                    }
+                }
+                const relay = action !== "status" && relayFor(node);
+                const pending = relay && !(await relayOpen(node, relay).catch(() => null))?.sendersPublished;
+                const state = nexusMailStatus(node);
+                if (pending)
+                    state.detail += " The relay has not confirmed the sender list. The daemon will retry.";
+                return console.log(o.json ? JSON.stringify(state) : state.detail);
+            }
             if (sub === "link") {
                 const link = writeNexusLink(node.home, str("enrolment") ?? die("nexus link --enrolment <id> --api-url <url>"), str("api-url") ?? die("nexus link --enrolment <id> --api-url <url>"));
                 node.store.audit("nexus.linked", { enrolment_id: link.enrolment_id, api_url: link.api_url });
@@ -1593,7 +1638,7 @@ If the codes differ, do not approve: someone is in the middle.`);
                 return console.log(had ? "unlinked from Cleo Nexus: no more presence posts" : "this host was not linked to Cleo Nexus");
             }
             if (sub !== "status")
-                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus unlink [--json] | nexus enrol-proof");
+                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus mail [status|ask|off] [--json] | nexus unlink [--json] | nexus enrol-proof");
             const st = nexusStatus(node);
             if (o.json)
                 return console.log(JSON.stringify(st, null, 2));
@@ -1752,6 +1797,7 @@ If the codes differ, do not approve: someone is in the middle.`);
                 });
             }
             setInterval(tick, 2000);
+            setInterval(() => void nexusMailTick(node).catch(() => { }), 2000).unref();
             armDaemonSync(node);
             armNexusPresence(node); // T827: no-op (no network) until agentmbx nexus link
             armConversationLoopReports(node);
@@ -1768,7 +1814,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             setTimeout(() => { lastBeacon = 0; beacon(); }, 2_000).unref();
             // T1060: one sweep per event-loop turn; run back to back they held every arriving send for up to half a second.
             // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
-            setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
+            setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => settleEphemeral(node), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
                 () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
                 () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
             setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); }, 60_000);
@@ -2841,8 +2887,6 @@ async function hook(node, event, cli) {
                 const row = node.store.db.prepare("SELECT agent,session_key FROM sessions WHERE cli=? AND session_id=?").get(cli, sid);
                 if (bound !== agent || !row?.session_key || fingerprint(row.session_key) !== descriptor.control_key)
                     throw new Error("hook binding does not match the current lease");
-                if (event === "session-start")
-                    fillCleoPresence(node, { cli, sessionId: sid, cwd });
                 if (source)
                     node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?")
                         .run(cli, process.ppid, source.session_key, sid);
@@ -2858,9 +2902,9 @@ async function hook(node, event, cli) {
                 if (!node.store.get(noticed)) {
                     // The shared helper records provenance, but its per-PID last-sid value cannot dedup interleaved conversations.
                     enteredNow(sid);
-                    const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed;
-                    if (unread || missed) {
-                        const identity = held(agent) + (unread ? `\n[mbx] ${unreadPhrase(unread, node.importedCount(agent))}` : "");
+                    const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed, office = projectUnread(node, projectNoticeBoxes(node, agent)).parts; // T1166
+                    if (unread || missed || office.length) {
+                        const identity = held(agent) + (unread || office.length ? `\n[mbx] ${[...(unread ? [unreadPhrase(unread, node.importedCount(agent))] : []), ...office].join(" · ")}` : "");
                         console.log(JSON.stringify({ mbx_resume: { session_id: sid, text: resumeNotice(node.store, agent, identity) } }));
                     }
                     node.store.set(noticed, "created"); // emitted or deliberately silent (D7), not a read/ACK or delivery receipt
@@ -2878,9 +2922,9 @@ async function hook(node, event, cli) {
                 && node.store.get(`resume-noticed:opencode:${sid}:${agent}`)) {
                 const gen = sessionPid(sid);
                 if (gen?.pid && takeServeEntry(node.store, cli, sid, gen.pid, gen.pid_start)) {
-                    const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed;
-                    if (unread || missed) {
-                        const identity = held(agent) + (unread ? `\n[mbx] ${unreadPhrase(unread, node.importedCount(agent))}` : "");
+                    const unread = node.newCount(agent), missed = missedCount(node.store, agent).missed, office = projectUnread(node, projectNoticeBoxes(node, agent)).parts; // T1166
+                    if (unread || missed || office.length) {
+                        const identity = held(agent) + (unread || office.length ? `\n[mbx] ${[...(unread ? [unreadPhrase(unread, node.importedCount(agent))] : []), ...office].join(" · ")}` : "");
                         console.log(JSON.stringify({ mbx_resume: { session_id: sid, text: resumeNotice(node.store, agent, identity) } }));
                     }
                 }
@@ -2899,11 +2943,11 @@ async function hook(node, event, cli) {
                     enteredNow(sid);
                 // T670: "unread" counts only mail not read yet; read-but-unacked mail is named apart, so a restart does not call it unread.
                 // T913: imported backlog (forwarded or owner-transferred) is counted apart: "N live / M forwarded unread".
-                const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n, forwarded = node.importedCount(agent);
+                const n = node.newCount(agent), readOnly = node.unreadCount(agent) - n, forwarded = node.importedCount(agent), office = projectUnread(node, projectNoticeBoxes(node, agent)).parts; // T1166
                 const lines = [(claude && input.source !== "fork") || codex || agy ? resumeNotice(node.store, agent, held(agent)) : held(agent)];
                 const age = node.ageSplit(agent); // T927: say how much of it is older than a day
-                if (n || readOnly || forwarded)
-                    lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", readOnly ? readAckLine(readOnly) : "", age.older ? `${age.last_24h} from the last 24h, ${age.older} older` : ""].filter(Boolean).join(" · ")}`);
+                if (n || readOnly || forwarded || office.length)
+                    lines.push(`[mbx] ${[n || forwarded ? unreadPhrase(n, forwarded) : "", ...office, readOnly ? readAckLine(readOnly) : "", age.older ? `${age.last_24h} from the last 24h, ${age.older} older` : ""].filter(Boolean).join(" · ")}`);
                 const covered = sessionStartLeadAudit(node, agent, cli);
                 const note = delegationNote(node.store.db, agent, node.host, covered);
                 if (note)
@@ -2961,7 +3005,7 @@ async function hook(node, event, cli) {
                 const key = `toolseen:${cli}:${sid ?? process.ppid}:${agent}`;
                 const previous = new Set(JSON.parse(node.store.get(key) ?? "[]"));
                 // T670: only mail not read yet triggers, so a new session id (restart, reopen) does not re-alert for mail already read.
-                const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+                const ids = unreadNoticeIds(node, agent); // T1166: project mail is a new arrival for its lead
                 const snapshot = JSON.stringify(ids);
                 if (snapshot !== node.store.get(key))
                     node.store.set(key, snapshot);
@@ -3057,7 +3101,7 @@ async function hook(node, event, cli) {
                 if (!fresh.length) {
                     // T765: before going idle, name work mail read 30+ min ago with no reply or ack. OpenCode has no prompt hook,
                     // so this Stop is where its agents hear about it. Bounded by the reminder's own throttle and allowContinue.
-                    const due = unansweredReminder(node, agent, `${cli}:${sid ?? process.ppid}`);
+                    const due = unansweredReminder(node, agent, `${cli}:${sid ?? process.ppid}`, Date.now(), projectNoticeBoxes(node, agent).map((b) => b.slot));
                     if (due && node.allowContinue(agent, null)) {
                         if (cli === "kimi") {
                             process.stderr.write(`${due}\n`);
@@ -3084,7 +3128,7 @@ async function hook(node, event, cli) {
                 if (!node.allowContinue(agent, fresh[0].thread))
                     return;
                 // Lean: the same one-line form as a wake (ids for dedupe); how to handle mail lives in the MCP instructions and each mbx_read header.
-                const reason = `${wakeText(agent, fresh, undefined, { owner: ownerMarker(node) })} Before stopping: read, act, reply, ack.`;
+                const reason = `${wakeTextFor(node, agent, fresh)} Before stopping: read, act, reply, ack.`;
                 if (cli === "kimi") {
                     const w = kimiNagText();
                     if (w)
@@ -3108,7 +3152,11 @@ async function hook(node, event, cli) {
     try {
         for (;;) {
             try {
-                return resolveHeld();
+                resolveHeld();
+                // T1156: only now, with the store's write lock released: `cleo current` runs up to 1.5 s, and every other mailbox waited for it.
+                if (event === "session-start" && sid && entered)
+                    fillCleoPresence(node, { cli, sessionId: sid, cwd });
+                return;
             }
             catch (error) {
                 if (entered || !sid || !(["session-start", "prompt"].includes(event) || grokUnboundPost) || !mcpStarting(node.home, cli, process.ppid))

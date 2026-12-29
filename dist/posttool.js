@@ -8,6 +8,7 @@
 // in a sibling `.last` file; the wrapper runs node only when marker ≠ last.
 import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isSlotName, SLOT_LEAD_CANDIDATES_SQL } from "./project-slot.js";
 import { bumpWake } from "./wake-bump.js";
 export const posttoolDir = (home) => join(home, "posttool");
 export const posttoolMarkerPath = (home, cli, sessionId) => join(posttoolDir(home), `${cli}-${sessionId}.marker`);
@@ -38,8 +39,11 @@ export const POSTTOOL_FAST_CLIS = ["claude", "opencode"];
 export function bumpPostToolMarkersForAgent(db, home, agent) {
     bumpWake(db, home, agent);
     try {
-        const rows = db.prepare(`SELECT cli,session_id FROM sessions WHERE agent=? AND cli IN (${POSTTOOL_FAST_CLIS.map(() => "?").join(",")}) AND session_id NOT LIKE 'mcp-%'`)
-            .all(agent, ...POSTTOOL_FAST_CLIS);
+        // T1166: a project mailbox has no session of its own. Its mail is told to its lead, so the sessions of every agent a lead
+        // record names for it re-check (a superset: the hook itself verifies who leads, and a spare bump costs one node run).
+        const fast = POSTTOOL_FAST_CLIS.map((_, i) => `$cli${i}`).join(","), clis = Object.fromEntries(POSTTOOL_FAST_CLIS.map((c, i) => [`$cli${i}`, c]));
+        const rows = db.prepare(`SELECT cli,session_id FROM sessions WHERE ${isSlotName(agent) ? `agent IN (${SLOT_LEAD_CANDIDATES_SQL})` : "agent=$slot"}
+      AND cli IN (${fast}) AND session_id NOT LIKE 'mcp-%'`).all({ $slot: agent, ...clis });
         for (const row of rows)
             bumpPostToolMarker(home, row.cli, row.session_id);
     }

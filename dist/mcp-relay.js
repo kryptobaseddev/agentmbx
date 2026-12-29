@@ -19,7 +19,7 @@ export { relaySessionDir };
 import { expireProcTables, LSOF, procTable, readProcsFreshAsync, recordedStartEpochMs } from "./proc.js";
 import { boundHookAgent, controlKey, runPromptFastPath } from "./prompt-hook.js";
 import { agyHookInput, agyStopEligible } from "./agy-hook.js";
-import { agyWatcherNote, hookMailLines, hookText, unackedDeliveries } from "./hook-lines.js";
+import { agyWatcherNote, hookMailLines, hookText, unreadNoticeIds } from "./hook-lines.js";
 import { readPostToolMarker, writePostToolLast } from "./posttool.js";
 import { activityKey } from "./identity-availability.js";
 import { delegationNote } from "./policy.js";
@@ -175,7 +175,7 @@ export function providerHookAnswer(node, line, acceptedAt = Date.now()) {
                     writePostToolLast(node.home, cli, sid, marker); };
                 const key = `toolseen:${cli}:${sid}:${agent}`;
                 const previous = new Set(JSON.parse(node.store.get(key) ?? "[]"));
-                const ids = unackedDeliveries(node, agent).filter((r) => r.state !== "read").map(r => `${agent}:${r.msg_id}`);
+                const ids = unreadNoticeIds(node, agent); // T1166: project mail is a new arrival for its lead
                 const snapshot = JSON.stringify(ids);
                 if (snapshot !== node.store.get(key))
                     node.store.set(key, snapshot);

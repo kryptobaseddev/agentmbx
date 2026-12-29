@@ -9,6 +9,8 @@ import { createServer } from "node:http";
 import { canonical, generateKeyPair, keyPairFromPrivate, signData, verifyData, nonce as newNonce } from "./crypto.js";
 import { checkEncAd } from "./enc-ad.js";
 import { checkShape } from "./envelope.js";
+import { NEXUS_MAIL_ASK } from "./nexus-sender.js";
+import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { checkRotation } from "./key-rotation.js";
 import { ReceiptRecord } from "./remote-receipts.js";
 import { SqliteRelayStore } from "./relay-store.js";
@@ -22,6 +24,9 @@ export const DEFAULT_QUOTA = {
 };
 export const MAX_SENDERS = 1024;
 const IP_TABLE_MAX = 50_000;
+const senderRefusal = (sender, target) => NEXUS_HOST_RE.test(sender.host)
+    ? `The receiving computer has not listed this Cleo Nexus sender key. ${NEXUS_MAIL_ASK}`
+    : `sender not accepted by ${target}`;
 /** The self-hosted default: any host that answers the challenge with its key may enrol; key and sender quotas bound it. */
 export const hostKeyChallengeAuthority = { name: "host-key-challenge", authorize: () => ({ ok: true }) };
 export const HEARTBEAT_MS = 30_000;
@@ -328,7 +333,7 @@ export class RelayCore {
                 if (!target)
                     return { stored, error: `recipient host not enrolled: ${hostPart}` };
                 if (!this.senderAllowed(target, sender.pubkey))
-                    return { stored, error: `sender not accepted by ${hostPart}` };
+                    return { stored, error: senderRefusal(sender, hostPart) };
                 if (!targets.some((t) => t.pubkey === target.pubkey))
                     targets.push(target);
             }
@@ -393,7 +398,7 @@ export class RelayCore {
                 if (!target || target.revoked_at)
                     return reject("target not enrolled");
                 if (!this.senderAllowed(target, sender.pubkey))
-                    return reject("sender not accepted by target");
+                    return reject(senderRefusal(sender, "target"));
                 if (prepared.some((p) => p.target.pubkey === target.pubkey))
                     return reject("duplicate target"); // the sender merges a host's recipients
                 if (typeof t.wire_b64 !== "string" || !B64_RE.test(t.wire_b64))

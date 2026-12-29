@@ -11,17 +11,25 @@ const KEY = z.string().regex(/^[A-Za-z0-9_-]{43}$/); // 32 bytes, base64url with
 const HASH = z.string().regex(/^[0-9a-f]{64}$/);
 const B64U = z.string().regex(/^[A-Za-z0-9_-]+$/).max(8192);
 const TIME = z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+/** The host name Cleo Nexus sends mail under for one organization: nexus-<organization>. */
+export const NEXUS_HOST_RE = /^nexus-[a-z0-9][a-z0-9-]{0,79}$/;
+const NEXUS_HOST = z.string().regex(NEXUS_HOST_RE);
 /** The actions AgentMBX carries out. CLEO and Nexus own the others; an unknown name or parameter is refused. */
 const Action = z.discriminatedUnion("name", [
     z.object({ name: z.literal("device.add"), params: z.object({ device: NAME, device_key: KEY }).strict() }).strict(),
     z.object({ name: z.literal("account-key.takeover"), params: z.object({ old_key: KEY, new_key: KEY }).strict() }).strict(),
+    // T1141: one yes per computer lets the organization's Cleo Nexus sender write to the agents on it and wake them.
+    z.object({ name: z.literal("mail.connect"), params: z.object({ device: NAME, sender_host: NEXUS_HOST, sender_key: KEY }).strict() }).strict(),
 ]);
 const Request = z.object({
-    v: z.literal(1), type: z.literal("owner-approval-request"), id: ULID, owner_key: KEY, action: Action, summary: z.string().min(1).max(200),
+    v: z.literal(1), type: z.literal("owner-approval-request"), id: ULID, owner_key: KEY, action: Action, summary: z.string().min(1).max(240),
     requester: z.object({ agent: NAME, host: NAME }).strict(), executor_key: KEY,
     scope: z.object({ project: z.string().min(1).max(200).nullable(), device: NAME.nullable() }).strict(),
     state: HASH.nullable(), iat: TIME, exp: TIME,
-}).strict();
+}).strict().refine((r) => r.action.name === "mail.connect"
+    // mail.connect is about the computer that asks and replaces nothing; only its sentence may pass 200 characters
+    ? r.scope.project === null && r.state === null && r.action.params.device === r.scope.device && r.scope.device === r.requester.host
+    : r.summary.length <= 200);
 const Answer = z.object({
     v: z.literal(1), type: z.literal("owner-approval-answer"), request: ULID, request_hash: HASH, decision: z.enum(["approve", "deny"]),
     approver: z.string().min(1).max(200), rp_nonce: KEY,
@@ -37,7 +45,8 @@ export const answerChallenge = (a) => digest(a).toString("base64url");
 export function approvalSummary(a) {
     const fp = (key) => fingerprint(Buffer.from(key, "base64url").toString("base64"));
     return a.name === "device.add" ? `Add the device ${a.params.device} (${fp(a.params.device_key)}) to your account.`
-        : `Replace your account key ${fp(a.params.old_key)} with ${fp(a.params.new_key)}.`;
+        : a.name === "mail.connect" ? `Let the agents of everyone in this organization write to agents on ${a.params.device} and wake them. Sender: ${a.params.sender_host} (${fp(a.params.sender_key)}).`
+            : `Replace your account key ${fp(a.params.old_key)} with ${fp(a.params.new_key)}.`;
 }
 /** Create, sign and keep a request. ownerKey and executor keys are this host's usual base64 keys. */
 export function createApproval(store, o) {
@@ -48,7 +57,7 @@ export function createApproval(store, o) {
         throw new Error("a request that replaces something names what it replaces (state)");
     const request = Request.parse({
         v: 1, type: "owner-approval-request", id: ulid(now), owner_key: toB64u(o.ownerKey), action: o.action, summary: approvalSummary(Action.parse(o.action)),
-        requester: o.requester, executor_key: toB64u(o.executor.publicKey), scope: { project: o.project ?? null, device: o.action.name === "device.add" ? o.action.params.device : null }, state: o.state ?? null,
+        requester: o.requester, executor_key: toB64u(o.executor.publicKey), scope: { project: o.project ?? null, device: "device" in o.action.params ? o.action.params.device : null }, state: o.state ?? null,
         iat: new Date(now).toISOString(), exp: new Date(now + ttl).toISOString(),
     });
     const hash = requestHash(request);

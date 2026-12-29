@@ -1,3 +1,14 @@
+// T841: finished worker personas close themselves. An Orca or cleo worker persona (t14xxx-worker, -reviewer) outlives its task:
+// its session ends, its name stays a project member and any mail it never read is surfaced to the lead office (T835/T840) for
+// good. Once a member persona has had no holder and no activity for the configured days, and the lead office has already been
+// shown everything still unread in it, the daemon closes it through the journaled T595 cutover under the project's signed mode
+// (authority "home", like succession): new mail to it is refused with a reason naming the project office, accepted mail and
+// history stay, and `agentmbx lead inbox reopen` undoes it; so does the persona's next claim (T842). The same close is the on-demand API a merge sweep calls for one
+// persona: agentmbx lead inbox close <persona> --project <dir> --apply.
+// Never closed: the owner, project offices, any name a lead record names, a persona with a live or unknown holder (the cutover's
+// own liveness boundary), a mailbox in more than one project, and a project whose mode needs the owner (strict or unsigned).
+import { mailboxKindKey } from "./node.js";
+import { isRetired } from "./identity-cleanup.js";
 import { mailboxActivity, protectedLeadNames } from "./identity-cleanup.js";
 import { applyCutover, closedKey, planCutover } from "./project-inbox.js";
 import { projectKeysOf, projectMailboxByKey } from "./project-mailbox.js";
@@ -59,6 +70,43 @@ export function closeIdlePersonas(node, now = Date.now(), o = {}) {
             out.push({ name, project: box.key, unread: Number(stats.unacked), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id });
         }
         catch { /* one persona never stops the sweep; the next run retries it */ }
+    }
+    return out;
+}
+/**
+ * T1162: hand over every ephemeral mailbox whose lease is released, by its holder or by the dead-holder sweep. The journaled
+ * forward-retire cutover moves its unread mail to its project's mailbox, which the lead reads, with the same message ids and
+ * senders, and retires the mailbox; nothing is deleted, and claiming the name brings it back. The cutover's boundaries stand:
+ * a mailbox that is held, a session that still runs (its lease can come back), a project whose mode needs the owner, and mail
+ * outside the project's ledger leave everything where it is, and the next pass tries again. So does a mailbox of no single
+ * project, or of a project without a mailbox on this host. Lists and presence do not wait for this: they read the released
+ * lease. Runs in the daemon's sweep, after the dead-holder sweep. Returns what was handed over; a second run hands over nothing.
+ */
+export function settleEphemeral(node, now = Date.now(), o = {}) {
+    const db = node.store.db, out = [];
+    for (const [name, kind] of node.mailboxKinds()) {
+        try {
+            if (kind.lifetime !== "ephemeral" || isRetired(node, name))
+                continue;
+            const lease = db.prepare("SELECT cli, released_at FROM identity_leases WHERE name=?").get(name);
+            if (!lease || lease.released_at === null)
+                continue; // held, or prepared for a worker that has not started yet
+            const keys = projectKeysOf(node.store, name), box = keys.length === 1 ? projectMailboxByKey(node.store, keys[0]) : undefined;
+            if (!box || box.home_host !== node.host || !box.folder)
+                continue;
+            // What presence still posts for an ended worker; retiring removes the rows it is read from.
+            const projectIds = db.prepare("SELECT DISTINCT project_key FROM identity_projects WHERE name=? AND project_key IS NOT NULL ORDER BY project_key").all(name).map((r) => r.project_key);
+            const { plan, decision } = planCutover(node, { project: box.folder, op: "forward-retire", source: name, dest: box.slot, now: new Date(now), inspect: o.inspect });
+            if (plan.preview.blocked.length || decision.approval !== "mode")
+                continue;
+            const r = applyCutover(node, plan, { kind: "home" }, { now: new Date(now), inspect: o.inspect });
+            if (r.step !== "finalized" || !isRetired(node, name))
+                continue;
+            node.store.set(mailboxKindKey(name), JSON.stringify({ ...kind, ended: { at: new Date(now).toISOString(), harness: lease.cli, project_ids: projectIds } }));
+            node.store.audit("mailbox.ephemeral.ended", { name, task: kind.task, moved: r.moved.length, to: box.slot, cutover: r.id });
+            out.push({ name, moved: r.moved.length });
+        }
+        catch { /* one mailbox never stops the pass; the next one retries it */ }
     }
     return out;
 }

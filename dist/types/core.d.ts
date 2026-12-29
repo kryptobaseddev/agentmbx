@@ -69,6 +69,14 @@ export interface SendInput extends Selection {
     receiptToken?: boolean;
     /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
     newMailbox?: boolean;
+    /** T1162: what the recipient mailbox is (CLI --mailbox-lifetime, --mailbox-role, --mailbox-task). Needs newMailbox and exactly
+     *  one plain recipient on this host. Recorded with the message in one transaction under MbxNode.setMailboxKind's rules: a
+     *  refused kind sends nothing. */
+    mailbox?: {
+        lifetime?: string;
+        role?: string;
+        task?: string;
+    };
     /** Overall budget for the busy-store retry (default: busyDeadlineMs()); the daemon RPC passes the caller's deadline (T929).
      *  T938: a given budget is kept on the clock: SQLite waits at most BUSY_SLICE_MS per attempt, retried until the budget ends. */
     busyDeadlineMs?: number;
@@ -160,6 +168,8 @@ export declare function identityList(home?: string, opts?: {
     observed_at: string;
     advisory: boolean;
     project?: string | undefined;
+    mailbox_lifetimes: readonly ["persistent", "ephemeral"];
+    hidden: number;
     release_request_id?: boolean | undefined;
     release_proof?: {
         generation: string;
@@ -273,6 +283,8 @@ export declare class Mailbox {
         observed_at: string;
         advisory: boolean;
         project?: string | undefined;
+        mailbox_lifetimes: readonly ["persistent", "ephemeral"];
+        hidden: number;
         release_request_id?: boolean | undefined;
         release_proof?: {
             generation: string;

@@ -6,7 +6,7 @@ import { NAME_RE } from "./envelope.js";
 import { leadFor } from "./lead-record.js";
 import { resolveProject } from "./project-key.js";
 import { assertSingleHome, resolveRemoteProject } from "./project-directory.js";
-import { isSlotName, RESERVED_ALIASES, slotFor } from "./project-slot.js";
+import { isSlotName, LEAD_CANDIDATE_SLOTS_SQL, RESERVED_ALIASES, slotFor } from "./project-slot.js";
 export { isSlotName, slotFor } from "./project-slot.js";
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 export const projectMailboxByKey = (store, key) => store.db.prepare("SELECT key,slot,alias,home_host,source,folder,created_at FROM project_mailboxes WHERE key=?").get(key);
@@ -177,6 +177,18 @@ export function leadingReaders(node, agent, now = new Date()) {
             out.push({ mailbox: { ...row }, lead });
     }
     return out;
+}
+/**
+ * The project mailboxes whose mail a session of `agent` must hear about beside its own (T1166): the ones it leads on this host
+ * right now, from the lookup that decides who reads and who is woken (`leadingReaders`). So a new lead hears about the waiting mail
+ * at once and the one it replaced hears nothing more. Database reads only, no process probe; empty for an agent that leads nothing.
+ * Hooks call this on every prompt, tool call and stop of every agent, so an agent no lead record names pays one statement: the
+ * verified lookup (three statements and a signature check per project mailbox on this host) runs only for a named one.
+ */
+export function projectNoticeBoxes(node, agent, now = new Date()) {
+    if (!node.store.db.prepare(`${LEAD_CANDIDATE_SLOTS_SQL} LIMIT 1`).get({ $host: node.host, $agent: agent }))
+        return [];
+    return leadingReaders(node, agent, now).map((r) => ({ slot: r.mailbox.slot, label: projectLabel(r.mailbox) }));
 }
 /** A project mailbox named by its bare name, its slot or its key. */
 export function resolveProjectMailbox(store, ref) {

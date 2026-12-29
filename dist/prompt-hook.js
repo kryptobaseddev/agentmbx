@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, fingerprint } from "./crypto.js";
 import { policyBrief } from "./policy.js";
+import { LEAD_CANDIDATE_SLOTS_SQL } from "./project-slot.js";
 import { primeStdin, readStdin } from "./stdin.js";
 /** The store layout this path understands (src/store.ts SCHEMA_VERSION). A different version always takes the full path. */
 export const FAST_SCHEMA_VERSION = 3;
@@ -160,7 +161,17 @@ export function runPromptFastPath(opts) {
             return false;
         }
         // Work mail read 30+ min ago with no reply is named by the full hook (and throttled there); look again every 10 minutes.
-        const oldRead = db.prepare("SELECT 1 FROM deliveries WHERE agent=? AND state='read' AND updated_at<=? LIMIT 1").get(agent, new Date(now - REMIND_AFTER_MS).toISOString());
+        // T1166: mail in a project mailbox is told to the project's lead, and only the full hook can verify who that is. The project
+        // mailboxes a lead record names this agent for (none for nearly every agent: this one lookup is all they pay) are watched
+        // here, and anything new in them goes to the full hook.
+        let slots;
+        try {
+            slots = db.prepare(LEAD_CANDIDATE_SLOTS_SQL).all({ $host: host, $agent: agent }).map(r => r.slot);
+        }
+        catch {
+            return false;
+        } // a store without the lead tables: the full hook decides
+        const oldRead = db.prepare(`SELECT 1 FROM deliveries WHERE agent IN (?${",?".repeat(slots.length)}) AND state='read' AND updated_at<=? LIMIT 1`).get(agent, ...slots, new Date(now - REMIND_AFTER_MS).toISOString());
         if (oldRead && now - (state.fullAt ?? 0) > FULL_RECHECK_MS) {
             markFull(file, saved, now, true);
             return false;
@@ -174,6 +185,21 @@ export function runPromptFastPath(opts) {
         const archived = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_archive'").get()
             ? "AND NOT EXISTS (SELECT 1 FROM delivery_archive da WHERE da.msg_id=d.msg_id AND da.agent=d.agent)" : "";
         unacked = db.prepare(`SELECT d.msg_id, d.state, ${imported} imported FROM deliveries d WHERE d.agent=? AND d.state <> 'acked' ${archived} ORDER BY d.msg_id`).all(agent);
+        if (slots.length) {
+            const waiting = db.prepare(`SELECT d.agent || ':' || d.msg_id id FROM deliveries d WHERE d.agent IN (${slots.map(() => "?").join(",")})
+        AND d.state NOT IN ('acked','read') AND NOT ${imported} ${archived} ORDER BY d.agent, d.msg_id`).all(...slots).map(r => r.id);
+            // The full hook records what it told in the store (promptseen). Ask it once per new id, and again every 10 minutes while
+            // an id stays untold (a hook that was cut off, or an agent a record names that does not lead the project now).
+            const told = new Set(waiting.length ? list(kv(`promptseen:claude:${sid}:${agent}`)) ?? [] : []);
+            const untold = waiting.filter(id => !told.has(id)), asked = state.slotAsked ?? [];
+            if (untold.length && (untold.some(id => !asked.includes(id)) || now - (state.fullAt ?? 0) > FULL_RECHECK_MS)) {
+                try {
+                    writeState(file, { ...(saved ?? {}), reseed: true, fullAt: now, slotAsked: waiting });
+                }
+                catch { /* the next prompt asks again */ }
+                return false;
+            }
+        }
         forwarded = unacked.filter(r => r.imported && r.state !== "read").length;
         unacked = unacked.filter(r => !r.imported);
         brief = policyBrief(db, agent, host);
