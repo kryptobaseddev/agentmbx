@@ -7,8 +7,9 @@
 // persona: agentmbx lead inbox close <persona> --project <dir> --apply.
 // Never closed: the owner, project offices, any name a lead record names, a persona with a live or unknown holder (the cutover's
 // own liveness boundary), a mailbox in more than one project, and a project whose mode needs the owner (strict or unsigned).
-import type { MbxNode } from "./node.ts";
+import { mailboxKindKey, type MbxNode } from "./node.ts";
 import type { ProcessEvidence } from "./identity-leases.ts";
+import { isRetired } from "./identity-cleanup.ts";
 import { mailboxActivity, protectedLeadNames } from "./identity-cleanup.ts";
 import { applyCutover, closedKey, planCutover } from "./project-inbox.ts";
 import { projectKeysOf, projectMailboxByKey } from "./project-mailbox.ts";
@@ -60,6 +61,38 @@ export function closeIdlePersonas(node: MbxNode, now = Date.now(), o: { force?: 
       node.store.audit("persona.closed", { name, project: box.key, unread: Number(stats.unacked), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id, by: "daemon" });
       out.push({ name, project: box.key, unread: Number(stats.unacked), idle_days: Math.floor((now - last) / 86_400_000), cutover: r.id });
     } catch { /* one persona never stops the sweep; the next run retries it */ }
+  }
+  return out;
+}
+
+/**
+ * T1162: hand over every ephemeral mailbox whose lease is released, by its holder or by the dead-holder sweep. The journaled
+ * forward-retire cutover moves its unread mail to its project's mailbox, which the lead reads, with the same message ids and
+ * senders, and retires the mailbox; nothing is deleted, and claiming the name brings it back. The cutover's boundaries stand:
+ * a mailbox that is held, a session that still runs (its lease can come back), a project whose mode needs the owner, and mail
+ * outside the project's ledger leave everything where it is, and the next pass tries again. So does a mailbox of no single
+ * project, or of a project without a mailbox on this host. Lists and presence do not wait for this: they read the released
+ * lease. Runs in the daemon's sweep, after the dead-holder sweep. Returns what was handed over; a second run hands over nothing.
+ */
+export function settleEphemeral(node: MbxNode, now = Date.now(), o: { inspect?: (pid: number) => ProcessEvidence } = {}): { name: string; moved: number }[] {
+  const db = node.store.db, out: { name: string; moved: number }[] = [];
+  for (const [name, kind] of node.mailboxKinds()) {
+    try {
+      if (kind.lifetime !== "ephemeral" || isRetired(node, name)) continue;
+      const lease = db.prepare("SELECT cli, released_at FROM identity_leases WHERE name=?").get(name) as { cli: string; released_at: number | null } | undefined;
+      if (!lease || lease.released_at === null) continue; // held, or prepared for a worker that has not started yet
+      const keys = projectKeysOf(node.store, name), box = keys.length === 1 ? projectMailboxByKey(node.store, keys[0]!) : undefined;
+      if (!box || box.home_host !== node.host || !box.folder) continue;
+      // What presence still posts for an ended worker; retiring removes the rows it is read from.
+      const projectIds = (db.prepare("SELECT DISTINCT project_key FROM identity_projects WHERE name=? AND project_key IS NOT NULL ORDER BY project_key").all(name) as { project_key: string }[]).map((r) => r.project_key);
+      const { plan, decision } = planCutover(node, { project: box.folder, op: "forward-retire", source: name, dest: box.slot, now: new Date(now), inspect: o.inspect });
+      if (plan.preview.blocked.length || decision.approval !== "mode") continue;
+      const r = applyCutover(node, plan, { kind: "home" }, { now: new Date(now), inspect: o.inspect });
+      if (r.step !== "finalized" || !isRetired(node, name)) continue;
+      node.store.set(mailboxKindKey(name), JSON.stringify({ ...kind, ended: { at: new Date(now).toISOString(), harness: lease.cli, project_ids: projectIds } }));
+      node.store.audit("mailbox.ephemeral.ended", { name, task: kind.task, moved: r.moved.length, to: box.slot, cutover: r.id });
+      out.push({ name, moved: r.moved.length });
+    } catch { /* one mailbox never stops the pass; the next one retries it */ }
   }
   return out;
 }

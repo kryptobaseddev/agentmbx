@@ -125,6 +125,45 @@ export const AGY_NO_PUSH =
 const sessionWakeable = (x: { cli: string; session_id: string; pid?: number | null; channel?: number | boolean }): boolean =>
   !!x.channel || ((WAKEABLE.has(x.cli) || (x.cli === "kimi" && kimiHostedCheck(x.pid))) && !x.session_id.startsWith("mcp-"));
 
+// ---- mailbox lifetime (T1162) ------------------------------------------------------------------------------------------
+/** A mailbox is persistent (a named, long-lived role) or ephemeral (short-lived: a task worker's). */
+export const MAILBOX_LIFETIMES = ["persistent", "ephemeral"] as const;
+export type MailboxLifetime = (typeof MAILBOX_LIFETIMES)[number];
+/** The agreed limits of the two labels (CLEO T16374, cleo-nexus T468). */
+export const MAILBOX_ROLE_MAX = 64;
+export const MAILBOX_TASK_RE = /^T[0-9]{1,7}$/;
+/**
+ * What the lead or the owner recorded for one mailbox. `lifetime` null means not set. `ended` is written when an ephemeral
+ * mailbox was handed over: what presence still needs once the mailbox's own rows are retired.
+ */
+export interface MailboxKind {
+  lifetime: MailboxLifetime | null; role: string | null; task: string | null; by: string | null; at: string | null;
+  ended?: { at: string; harness: string | null; project_ids: string[] };
+}
+export const mailboxKindKey = (name: string) => `mailbox-kind:${name}`;
+
+/** One stored record; null for a missing or unusable one (the mailbox then reads as not set). */
+export function parseMailboxKind(raw: string | null | undefined): MailboxKind | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!v || typeof v !== "object") return null;
+    const text = (x: unknown) => (typeof x === "string" && x ? x : null);
+    const e = v.ended as { at?: unknown; harness?: unknown; project_ids?: unknown } | undefined;
+    return {
+      lifetime: (MAILBOX_LIFETIMES as readonly unknown[]).includes(v.lifetime) ? v.lifetime as MailboxLifetime : null,
+      role: text(v.role)?.slice(0, MAILBOX_ROLE_MAX) ?? null, task: typeof v.task === "string" && MAILBOX_TASK_RE.test(v.task) ? v.task : null,
+      by: text(v.by), at: text(v.at),
+      ...(e && typeof e.at === "string" && Number.isFinite(Date.parse(e.at)) ? { ended: { at: e.at, harness: text(e.harness),
+        project_ids: Array.isArray(e.project_ids) ? e.project_ids.filter((p): p is string => typeof p === "string") : [] } } : {}),
+    };
+  } catch { return null; }
+}
+
+/** The lifetime lists show: the recorded one, else persistent for the role lead, else null (not set). */
+export const mailboxLifetime = (kind: Pick<MailboxKind, "lifetime"> | null | undefined, role: string | null | undefined): MailboxLifetime | null =>
+  kind?.lifetime ?? (role === "lead" ? "persistent" : null);
+
 export const defaultHome = () => process.env.MBX_HOME || join(homedir(), ".local", "share", "agentmbx");
 
 /** One directory row. `state` is null when this host has not verified it (an older or unsigned directory). */
@@ -967,6 +1006,58 @@ export class MbxNode {
     return name === "owner" || q("SELECT 1 FROM agents WHERE name=? AND host=?", name, this.host) || q("SELECT 1 FROM deliveries WHERE agent=? LIMIT 1", name)
       || q("SELECT 1 FROM identity_leases WHERE name=?", name) || this.store.get(`alias:${name}`) !== undefined
       || q("SELECT 1 FROM project_mailboxes WHERE slot=?", name);
+  }
+
+  // ---- mailbox lifetime (T1162) --------------------------------------------------------------
+  /** Every recorded mailbox kind, by mailbox name. */
+  mailboxKinds(): Map<string, MailboxKind> {
+    const out = new Map<string, MailboxKind>();
+    for (const r of this.store.db.prepare("SELECT k,v FROM kv WHERE k GLOB 'mailbox-kind:*'").all() as { k: string; v: string }[]) {
+      const kind = parseMailboxKind(r.v);
+      if (kind) out.set(r.k.slice(mailboxKindKey("").length), kind);
+    }
+    return out;
+  }
+
+  /** One mailbox's lifetime, role and task as lists show them. A role the lead or the owner recorded wins over the registered one. */
+  mailboxKind(name: string): { lifetime: MailboxLifetime | null; role: string | null; task: string | null } {
+    const kind = parseMailboxKind(this.store.get(mailboxKindKey(name)));
+    const registered = this.store.db.prepare("SELECT (SELECT role FROM identities WHERE name=?1) i, (SELECT role FROM agents WHERE name=?1 AND host=?2) a").get(name, this.host) as { i: string | null; a: string | null };
+    const role = kind?.role ?? registered.i ?? registered.a ?? null;
+    return { lifetime: mailboxLifetime(kind, role), role, task: kind?.task ?? null };
+  }
+
+  /**
+   * Record a mailbox's lifetime, role and task. `by` is who asks; the calling surface establishes it, exactly as it does a
+   * send's `from`. The owner may set and change anything. So may the current lead of the mailbox's one project, also for a
+   * mailbox that does not exist yet. Anyone else may only prepare a mailbox that does not exist yet as ephemeral (the mailbox
+   * of a worker it starts): a worker never makes itself, or any other mailbox, persistent, and never changes a recorded kind.
+   * A task given without a lifetime means ephemeral. An omitted field keeps its value; task null clears it.
+   * No wake, claim or permission reads this record.
+   */
+  setMailboxKind(name: string, set: { lifetime?: MailboxLifetime; role?: string; task?: string | null }, by: { owner: true } | { agent: string }, now = new Date()): { lifetime: MailboxLifetime | null; role: string | null; task: string | null } {
+    const refuse = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
+    if (!NAME_RE.test(name) || name === "owner" || isSlotName(name)) refuse("USAGE_ERROR", `"${name}" is not a mailbox that can be persistent or ephemeral`);
+    if (set.lifetime !== undefined && !MAILBOX_LIFETIMES.includes(set.lifetime)) refuse("USAGE_ERROR", `a mailbox lifetime is ${MAILBOX_LIFETIMES.join(" or ")}`);
+    if (set.role !== undefined && (!set.role.trim() || set.role.length > MAILBOX_ROLE_MAX || /\p{Cc}/u.test(set.role))) refuse("USAGE_ERROR", `a mailbox role is 1 to ${MAILBOX_ROLE_MAX} characters on one line`);
+    if (typeof set.task === "string" && !MAILBOX_TASK_RE.test(set.task)) refuse("USAGE_ERROR", `"${set.task}" is not a task id (T and 1 to 7 digits)`);
+    const actor = "owner" in by ? "owner" : by.agent;
+    return this.store.tx(() => {
+      const prior = parseMailboxKind(this.store.get(mailboxKindKey(name)));
+      const lifetime = set.lifetime ?? prior?.lifetime ?? (set.task ? "ephemeral" : null);
+      if (!("owner" in by)) {
+        const isNew = !prior && !this.establishedLocalName(name);
+        const led = new Set(projectsLedBy(this, by.agent, now).map((p) => p.key)), keys = projectKeysOf(this.store, name);
+        const lead = led.size > 0 && (isNew || (keys.length === 1 && led.has(keys[0]!)));
+        if (!lead && !(isNew && lifetime === "ephemeral")) {
+          refuse("MAILBOX_KIND_DENIED", `only the lead of ${name}'s project or the owner sets whether it is persistent or ephemeral; ${actor} may only prepare a new mailbox as ephemeral`);
+        }
+      }
+      const next = { lifetime, role: set.role ?? prior?.role ?? null, task: set.task === undefined ? prior?.task ?? null : set.task };
+      this.store.set(mailboxKindKey(name), JSON.stringify({ ...next, by: actor, at: now.toISOString(), ...(prior?.ended ? { ended: prior.ended } : {}) }));
+      this.store.audit("mailbox.kind", { name, ...next, by: actor });
+      return this.mailboxKind(name);
+    });
   }
 
   // ---- send / receive ----------------------------------------------------------------------

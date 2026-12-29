@@ -1402,6 +1402,14 @@
     "peer-addr-heal.test.ts"
    ]
   },
+  "daemon-job:settleEphemeral@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1162 hands a released ephemeral mailbox's unread mail to its project mailbox through the T595 forward-retire cutover and retires it (src/persona-gc.ts).",
+   "tests": [
+    "identity-status.test.ts"
+   ]
+  },
   "daemon-job:surfaceStrandedToLead@60s": {
    "verdict": "keep",
    "review": "source-reviewed",
