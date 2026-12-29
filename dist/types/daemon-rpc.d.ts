@@ -5,7 +5,7 @@ export declare const RPC_VERBS: readonly ["version", "send", "inbox", "status", 
 export type RpcVerb = typeof RPC_VERBS[number];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack and status schemas. */
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack, status schemas and new_mailbox. */
 export declare const RPC_PROTOCOL = 1, RPC_REVISION = 6;
 /** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export declare const RPC_METHOD_VERSIONS: Record<RpcVerb, number>;

@@ -132,7 +132,7 @@ test("T1068 T1155: rpc.methods lists the protocol and each method's version with
   assert.equal(m.id, "rpc.methods");
   assert.deepEqual([m.data!.agentmbx, m.data!.rpc, m.data!.rpc_revision], [version(), 1, 6]);
   assert.deepEqual(Object.fromEntries(m.data!.methods.map(x => [x.name, x.version])), {
-    version: 1, send: 2, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
+    version: 1, send: 3, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1,
     "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
     read: 1, reply: 1, ack: 1,
   });
@@ -763,6 +763,22 @@ async function mailFixture(t: import("node:test").TestContext) {
   };
   return { node, rpc, held: <T>(fn: () => T) => leases.withHeld(agent, lease.token, fn), release: () => leases.release(agent, lease.token) };
 }
+
+test("T1158: send refuses an unknown recipient unless new_mailbox is true, then retries leave one first message", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const mail = { to: "future-worker", subject: "assignment", body: "welcome", idempotency_key: "first" };
+  for (const args of [mail, { ...mail, new_mailbox: false }]) {
+    const denied = await rpc("send", args);
+    assert.deepEqual([denied.error?.code, denied.error?.outcome], ["UNKNOWN_RECIPIENT", "none"]);
+  }
+  assert.equal((await rpc("send", { ...mail, new_mailbox: "true" })).error?.code, "E_RPC_ARGS");
+  assert.equal(node.inbox(mail.to).length, 0);
+  const first = await rpc("send", { ...mail, new_mailbox: true });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  const again = await rpc("send", { ...mail, new_mailbox: true });
+  assert.deepEqual([again.data?.duplicate, again.data?.id], [true, first.data?.id]);
+  assert.deepEqual(node.inbox(mail.to).map(m => m.id), [first.data?.id]);
+});
 
 test("T1155: a v1 inbox client can read with current policy, restricted views never leak the row, and each call rechecks the holder", async t => {
   const { node, rpc, release } = await mailFixture(t);

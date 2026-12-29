@@ -36,11 +36,11 @@ import { version } from "./version.js";
 export const RPC_VERBS = ["version", "send", "inbox", "status", "identity.list", "identity.claim", "identity.release", "identity.result", "agents", "search.tasks", "rpc.methods", "task.threads", "session.join", "read", "reply", "ack"];
 /** T1068: the request protocol (`v`), its additive revision (T935: 1 = many requests per connection; 2 = rpc.methods), and each
  *  method's version, bumped when its args or data change incompatibly. A client checks rpc.methods to refuse cleanly.
- *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack and status schemas. */
+ *  Revision 3 adds task.threads, 4 adds session.join, 5 scopes send by project, 6 adds read, reply, ack, status schemas and new_mailbox. */
 export const RPC_PROTOCOL = 1, RPC_REVISION = 6;
 /** Versions advertised by rpc.methods for clients negotiating individual methods. */
 export const RPC_METHOD_VERSIONS = {
-    version: 1, send: 2, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
+    version: 1, send: 3, inbox: 1, status: 2, "identity.list": 1, "identity.claim": 1, "identity.release": 1, "identity.result": 1, agents: 1, "search.tasks": 1, "rpc.methods": 1, "task.threads": 1, "session.join": 1,
     read: 1, reply: 1, ack: 1,
 };
 /** deadline_ms is capped here (and defaults to 3 s, CLEO's CLI timeout); the control socket's 10 s idle timeout stays above it. */
@@ -59,7 +59,7 @@ const SELECT = { as: "string", cli: "string", session: "string" };
 const ARGS = {
     version: {},
     "rpc.methods": {},
-    send: { ...SELECT, to: "list", project: "string", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
+    send: { ...SELECT, to: "list", project: "string", new_mailbox: "boolean", subject: "string", kind: "string", reply_to: "string", needs_reply: "boolean", body: "string", idempotency_key: "string" },
     inbox: { ...SELECT, all: "boolean", newest: "boolean", since: "string", limit: "int", needs_reply: "boolean", from: "string" },
     read: { ...SELECT, id: "string", mode: "string" },
     reply: { ...SELECT, id: "string", body: "string", kind: "string", needs_reply: "boolean", urgent: "boolean", idempotency_key: "string" },
@@ -192,7 +192,7 @@ async function runVerb(node, req, pid, deadlineAt) {
                 case "rpc.methods": return methodsData();
                 case "send": {
                     const sent = sendMessage(node, { to: list(a.to) ?? "", project: s("project"), subject: s("subject"), body: s("body") ?? "", kind: s("kind"),
-                        replyTo: s("reply_to"), needsReply: !!a.needs_reply, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
+                        replyTo: s("reply_to"), needsReply: !!a.needs_reply, newMailbox: !!a.new_mailbox, refs: [], idempotencyKey: s("idempotency_key"), ...selection,
                         // The CLI's lease-free fallback: --as, else the agent of a session up the caller's process tree.
                         fallbackSender: () => s("as") ?? node.callerAgent([pid, ...ancestors(pid)])?.agent ?? usage("--as <agent> is required (or run this from inside an agent session with mbx set up)"),
                         busyDeadlineMs: left() });
