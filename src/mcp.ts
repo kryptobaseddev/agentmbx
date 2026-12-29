@@ -807,7 +807,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     coUseHolder?: Pick<IdentityLease, "holder_pid" | "holder_start" | "claimed_at">;
     activityAt?: number;
     controlAliases?: string[];
-    parent: { hops: Map<string, SessionTaintHop>; external: Taint | null } | null };
+    parent: (Conversation & { hops: Map<string, SessionTaintHop>; external: Taint | null }) | null };
   // T930: a relay handover of this same process leaves its session keys, so the leases it holds stay exactly as they are.
   // T1063: so does a daemon restart: the shim registers again (resumed), or falls back in-process with MBX_MCP_RESUMED=1.
   let carried = (p.env[REEXEC_ENV] && p.env[HANDOVER_AT_ENV]) || p.resumed ? takeCarriedKeys(node.home, p.pid, holderStart()) : null;
@@ -1056,15 +1056,21 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       relay_depth: readSessionTaint(node.store, env.cli, state.sessionId, now)?.relay_depth ?? [],
     }, now);
   };
+  const relayParent = (state: State) => {
+    if (state.parent?.cli !== env.cli || state.parent.session_id !== state.sessionId) {
+      state.parent = { cli: env.cli, session_id: state.sessionId, hops: new Map(), external: state.parent?.external ?? null };
+    }
+    return state.parent;
+  };
   const restoreSessionTaint = (state: State, now = Date.now()) => {
     const record = readSessionTaint(node.store, env.cli, state.sessionId, now);
     if (!record) return;
-    state.parent ??= { hops: new Map(), external: null };
+    const parent = relayParent(state);
     for (const hop of record.relay_depth) {
-      const key = `${hop.from}\u0000${hop.hop}`, old = state.parent.hops.get(key);
-      if (!old || old.at < hop.at) state.parent.hops.set(key, hop);
+      const key = `${hop.from}\u0000${hop.hop}`, old = parent.hops.get(key);
+      if (!old || old.at < hop.at) parent.hops.set(key, hop);
     }
-    if (record.root > (state.parent.external?.root ?? -Infinity)) state.parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
+    if (record.root > (parent.external?.root ?? -Infinity)) parent.external = { how: record.how, root: record.root, from: record.from, id: record.id };
   };
   let connectorChanged = false;
   const adoptCoUse = (state: State, co: { agent: string; token: string }) => {
@@ -1131,6 +1137,11 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     return !!endpoint && endpoint.control_key !== controlKey && Number.isSafeInteger(endpoint.parent_pid)
       && endpoint.parent_pid !== env.ppid && alive(endpoint.parent_pid as number);
   };
+  const promotesSession = (state: State, id: string) => state.sessionId.startsWith("mcp-") && !id.startsWith("mcp-");
+  const adoptProviderId = (state: State, id: string) => {
+    if (promotesSession(state, id)) relayParent(state).session_id = id;
+    state.sessionId = env.sessionId = id;
+  };
   /** Move this server's binding and control endpoint to `id`; nothing on `state` changes until the move commits. */
   const followSession = (state: State, id: string) => {
     const previous = state.sessionId, controlKey = fingerprint(state.key.publicKey);
@@ -1147,6 +1158,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
           session_key: state.key.publicKey, channel: env.channel || env.socket, mcp_pid: p.pid });
         node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?").run(env.cli, env.ppid, state.key.publicKey, id);
         node.keepName(env.cli, id, state.agent);
+        if (promotesSession(state, id)) {
+          const now = Date.now(), after = lastPrompt(node, state.agent);
+          const parent = state.parent;
+          const memory = parent?.cli === env.cli && parent.session_id === previous ? new Map(parent.hops) : undefined;
+          const reads = relayHistory(node.store, env.cli, previous, now, after, memory);
+          if (reads.length) relayHistory(node.store, env.cli, id, now, after, undefined, reads);
+        }
       }
       // The control endpoint published under the old id (an unbound session publishes one too) stops answering for it;
       // only this server's own endpoint is removed.
@@ -1157,7 +1175,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       return true;
     });
     });
-    if (moved) { state.sessionId = env.sessionId = id; state.controlAliases = controlAliases; }
+    if (moved) { adoptProviderId(state, id); state.controlAliases = controlAliases; }
   };
   const followProvider = (state: State) => {
     // A stat of the session file; the process table is read only when the id it names differs from this session's.
@@ -1176,7 +1194,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (state.coUse) {
       if (node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=? AND released_at IS NULL AND cli=? AND session_id=?")
         .get(state.agent, state.leaseToken!, env.cli, id)) {
-        state.sessionId = env.sessionId = id;
+        adoptProviderId(state, id);
         connectorChanged = true;
       }
       return;
@@ -1472,8 +1490,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       node.observeRead(r, env.cli, state.sessionId, mode, now, reply);
       restoreSessionTaint(state, now);
     }
-    state.parent ??= { hops: new Map(), external: null };
-    rememberReads(node, agent, { cli: env.cli, session_id: state.sessionId }, rows, now, state.parent.hops);
+    const parent = relayParent(state);
+    rememberReads(node, agent, parent, rows, now, parent.hops);
     persistSessionTaint(state, now);
   };
   const sendScope = (options: Omit<SendProvenanceScope, "cli" | "session_id"> = {}): SendProvenanceScope =>
@@ -1491,8 +1509,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   };
   const relay = (origin: "agent" | "external" | undefined, to: string[], taskProject?: string) => {
     const state = current(), now = Date.now(), taint = taintOf(state, now);
-    state.parent ??= { hops: new Map(), external: null };
-    const rel = mailRelay(node, state.agent, sendScope(), to, taskProject, { project, hops: state.parent.hops }, now);
+    const rel = mailRelay(node, state.agent, sendScope(), to, taskProject, { project, hops: relayParent(state).hops }, now);
     const draft = { hop: rel.hop, origin: origin === "external" || taint ? "external" as const : "agent" as const,
       ...(origin !== "external" && taint ? { external_since: isoAt(taint.root) } : {}), project: rel.project, project_key: rel.task ? undefined : crossHostKey(project) };
     return { draft, warnings: [...externalWarning(origin, taint), ...rel.warnings] };

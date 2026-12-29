@@ -193,7 +193,7 @@ test("T1157 T1155 T1160: MBXRPC1 serves every verb with the CLI's --json data fo
   const relay = startMcpRelay(node);
   const client = new Client({ name: "rpc-test", version: "1" });
   const iso = { HOME: join(root, "home"), XDG_CONFIG_HOME: join(root, "xdg", "config"), XDG_DATA_HOME: join(root, "xdg", "data"), XDG_STATE_HOME: join(root, "xdg", "state"),
-    MBX_HOME: home, MBX_NO_DESKTOP: "1", AGENTMBX_DEV: "1" };
+    CLAUDE_CONFIG_DIR: join(root, "claude"), MBX_HOME: home, MBX_NO_DESKTOP: "1", AGENTMBX_DEV: "1" };
   let caller: ChildProcessWithoutNullStreams | undefined;
   t.after(async () => { caller?.kill(); await client.close().catch(() => {}); relay.stop(); node.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const env = { ...process.env, ...iso, MBX_MCP_RELAY: "1", MBX_AGENT: "relayed", MBX_CLI: "claude" } as Record<string, string>;
@@ -439,6 +439,37 @@ test("T1157 T1155 T1160: MBXRPC1 serves every verb with the CLI's --json data fo
   }
   assert.equal((node.store.db.prepare("SELECT count(*) n FROM messages").get() as { n: number }).n, before);
   for (const k of ["k-busy", "k-busy-2", "k-busy-3", "k-busy-4", "k-busy-5"]) assert.equal(node.store.get(`idem:relayed:${k}`), undefined);
+
+  // T1160: the provider first names this conversation, then switches conversations in the same process.
+  assert.match(lease.session_id, /^mcp-/);
+  const sessions = join(iso.CLAUDE_CONFIG_DIR, "sessions");
+  mkdirSync(sessions, { recursive: true });
+  const followProvider = async (sessionId: string) => {
+    writeFileSync(join(sessions, `${process.pid}.json`), JSON.stringify({ sessionId }));
+    await client.callTool({ name: "mbx_whoami", arguments: {} });
+    assert.equal(node.store.db.prepare("SELECT session_id FROM identity_leases WHERE name='relayed' AND released_at IS NULL").get()?.session_id, sessionId);
+  };
+  const readHop = async (depth: number) => {
+    const { id } = node.send({ from: "peer", to: ["relayed"], subject: "handoff", body: "next", hop: depth }).envelope;
+    const read = await client.callTool({ name: "mbx_read", arguments: { ids: [id] } });
+    assert.ok(!read.isError, JSON.stringify(read.content));
+  };
+  const checkDepth = async (depth: number) => {
+    const sent = await client.callTool({ name: "mbx_send", arguments: { to: ["third"], subject: "relay", body: "ok" } });
+    assert.ok(!sent.isError, JSON.stringify(sent.content));
+    assert.equal(hop(sent.structuredContent), depth, "MCP");
+    assert.equal(hop(data(await rpc("send", onward))), depth, "RPC");
+  };
+  await readHop(5);
+  await checkDepth(6);
+  await followProvider("first");
+  await checkDepth(6);
+  await followProvider("second");
+  await checkDepth(0);
+  await readHop(1);
+  await checkDepth(2);
+  await followProvider("first");
+  await checkDepth(6);
 });
 
 // The caller is the provider parent itself (CLEO standalone, owning its MCP child): send succeeds with an explicit cli/session.
@@ -930,6 +961,25 @@ test("T1160: a project lead starts a new chain in its session's project without 
   assert.equal((await rpc("send", { to: "peer", subject: "next", body: "ok" })).ok, true);
   const { meta } = JSON.parse(node.inbox("peer")[0].envelope);
   assert.deepEqual([meta.hop ?? 0, meta.origin], [0, "external"]);
+});
+
+test("T1160: failure to load relay history rolls back a read without replacing a higher hop", async t => {
+  const { node, rpc } = await mailFixture(t);
+  const key = "relay-depth:claude:mail-session", get = node.store.get.bind(node.store);
+  const high = JSON.stringify([{ from: "prior@alpha", hop: 17, at: Date.now() }]);
+  node.store.set(key, high);
+  const { id } = node.send({ from: "peer", to: ["reader"], subject: "low", body: "next", hop: 1 }).envelope;
+  let fail = true;
+  t.mock.method(node.store, "get", (k: string) => {
+    if (k === key && fail) { fail = false; throw new Error("history unavailable"); }
+    return get(k);
+  });
+  assert.equal((await rpc("read", { id })).ok, false);
+  assert.equal(fail, false);
+  assert.equal(get(key), high);
+  assert.equal(node.inbox("reader")[0].state, "delivered");
+  assert.equal((await rpc("read", { id })).ok, true);
+  assert.deepEqual(JSON.parse(get(key)!).map((h: SessionTaintHop) => h.hop), [17, 1]);
 });
 
 test("T1160: relay history expires in an hour, isolates sessions, caps the lowest depths first and ignores corruption", async t => {
