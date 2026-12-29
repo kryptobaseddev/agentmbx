@@ -25,6 +25,8 @@ export interface Config {
     host: string;
     port: number;
     bind: string;
+    /** T1154: false stops writing Orca pane titles and clears the ones written (pane-title.ts). */
+    pane_title?: boolean;
     /** Observational only; defaults to >50 automated messages in 10 minutes. */
     loop_detector?: {
         message_threshold?: number;

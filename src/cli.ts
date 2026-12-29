@@ -22,6 +22,7 @@ import { HERMES_NAG_MS, hermesHookInput, hermesHookOutput } from "./hermes-hook.
 import { agyHookInput, agyStopEligible, AGY_CLI_FALLBACK } from "./agy-hook.ts";
 import { resumeNotice, takeResumeEntry, takeServeEntry } from "./resume-notice.ts";
 import { missedCount } from "./catchup.ts";
+import { markStalePane, paneTitlePass, recordPane } from "./pane-title.ts";
 import { ancestors, processEvidenceSpawns, withProcSnapshot } from "./proc.ts";
 import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } from "./posttool.ts";
 import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.ts";
@@ -1408,7 +1409,7 @@ If the codes differ, do not approve: someone is in the middle.`);
         if (busy) return; busy = true;
         // The HUD heartbeat runs first in its own try: a failure in any later step must never
         // leave hud/.alive stale (statuslines go blank when writeHud is skipped).
-        try { writeHud(node); } catch { /* db busy or hud io: next tick */ }
+        try { void paneTitlePass(node, writeHud(node)).catch(() => { /* store busy: next tick */ }); } catch { /* db busy or hud io: next tick */ }
         try {
           if (node.reloadKeys()) process.stderr.write("[mbx] host keys rotated; using the new keys\n");
           await announceRotations(node);
@@ -2275,6 +2276,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
   }
   // Lean: the release rule stays as one short clause because /clear and /compact do not re-send the MCP instructions.
   const held = (agent: string) => `[mbx] You are ${agent}@${node.host}${((r) => r ? ` (role: ${r.role})` : "")(registeredIdentity(node.store, agent))}; call mbx_identity release only when the session ends, not per turn.`;
+  if (sid && (event === "session-start" || event === "prompt")) try { if (recordPane(node, cli, sid)) await markStalePane(node, cli, sid); } catch { /* T1154: a title is advisory */ }
   // T187: only native session.created establishes an entry. Ordinary shared-serve activity is NOT resume.
   const ocEntry = cli === "opencode" && sid && /^[A-Za-z0-9_-]{1,128}$/.test(sid) ? `resume-pending:opencode:${sid}` : null;
   if (ocEntry && event === "session-start" && input.mbx_entry === "created") node.store.set(ocEntry, "created");
