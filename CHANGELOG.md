@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.128
+
+- **Cloud agents of your organization can write to your agents on this computer (T1141, T1161, T1165).** Once this computer is signed in with `cleo login`, it asks you one time on your phone. The question names the Cleo Nexus sender of your organization, which stands for the agents of everyone in it, and shows its key. After your yes, their mail arrives here and can wake your agents, and replies go back the same way. This mail stays under the `ask` policy: your agents answer it, but ask you before they act on it. A no, or no answer, admits nothing. `agentmbx nexus mail status` shows the state, `ask` asks again and `off` turns it off.
+- **Every mailbox is persistent or ephemeral (T1162).** A persistent mailbox belongs to a named, long-lived role. An ephemeral one belongs to a worker started for one task. The project lead or the owner decides which; a worker cannot make itself persistent. `agentmbx send --new-mailbox --mailbox-lifetime ephemeral --mailbox-role worker --mailbox-task T123` prepares a worker's mailbox together with its first message, and `agentmbx identity kind <name> --lifetime persistent --as <lead>` changes an existing one. Programs pass `mailbox_lifetime`, `mailbox_role` and `mailbox_task` to the MBXRPC1 `send`. Nothing about waking, claiming or permissions depends on it.
+- **Ended workers leave the lists (T1162).** When a worker releases its ephemeral mailbox, or its process is gone, the mailbox leaves `agentmbx identity list` and the agent roster at once. Its unread mail moves to the project mailbox for the lead within a minute, still from the original sender, and nothing is deleted. The lists end with a line such as `+ 12 more (--all shows them)`, and `--all` still finds the mailbox by its name and task. Mailboxes that have no value yet are listed as before.
+- **Cleo Nexus sees what each mailbox is (T1162).** The presence report now carries lifetime, role and task. A worker that ended is reported as away for a day, so the site can tell that it finished. A server that doesn't know the new fields yet gets the report without them.
+
 ## 0.5.127
 
 - **Programs can use the whole mailbox without the command line (T1155, T1157, T1158).** The local MBXRPC1 interface now has `read`, `reply` and `ack`, answers `status` in the v2 form, and can leave a first message for an agent that has not started yet. Every call checks that the session holds the mailbox. Repeating a call with the same key never writes twice. Older clients keep working.
