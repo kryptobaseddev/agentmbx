@@ -7,19 +7,22 @@ import { canonical, fingerprint, verifyData } from "./crypto.ts";
 import { NAME_RE } from "./envelope.ts";
 import { countOutsideLedger, inLedger } from "./project-ledger.ts";
 import { leadingReaders, projectKeysOf, projectLabel, projectMailboxByKey } from "./project-mailbox.ts";
-import { isSlotName, notSlot } from "./project-slot.ts";
+import { isSlotName, notSlot, RESERVED_ALIASES } from "./project-slot.ts";
 import { identityAvailability, activityKey, parseActivity } from "./identity-availability.ts";
-import { hasHeldIdentity, inspectLeaseProcess, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
+import { hasHeldIdentity, inspectLeaseProcess, processGone, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
 import { bumpPostToolMarkersForAgent } from "./posttool.ts";
 import { AUTO_NAME_RE, registeredIdentity } from "./registry.ts";
-import type { MbxNode } from "./node.ts";
+import { appointedLeads, mailboxKindKey, parseMailboxKind, SHELL_AGENT_MS, type MbxNode } from "./node.ts";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { sameProcessState } from "./proc.ts";
+import { SETUP_CLIS } from "./harness/registry.ts";
+import { basename, join } from "node:path";
 import { resolveProject } from "./project-key.ts";
 import { ARCHIVED_DELIVERY_SQL, isImportedSource, SCHEMA_VERSION, type Store } from "./store.ts";
 
 type CleanupReadContext = { store: Pick<Store, "db">; host: string };
+type PruneContext = { store: Pick<Store, "db" | "get">; host: string };
 export interface BasenameMigrationPlan {
   project: string; key: string; source: string | null; target: string | null;
   ids: string[]; preserved: number; aliasCorrect: boolean; reason: string | null;
@@ -52,7 +55,7 @@ export function basenameMigrationPlan(node: CleanupReadContext, project: string,
 }
 
 /** Existing-store read snapshot: never construct MbxNode, initialize keys, repair schema or allocate a slot. */
-export function readBasenameMigrationPlan(home: string, project: string): BasenameMigrationPlan {
+function readCleanup<T>(home: string, read: (node: PruneContext) => T): T {
   const path = join(home, "mbx.db");
   if (!existsSync(path)) throw new Error("mailbox is not initialized; run setup before previewing migration");
   const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { host?: unknown };
@@ -61,8 +64,14 @@ export function readBasenameMigrationPlan(home: string, project: string): Basena
   try {
     db.exec("PRAGMA busy_timeout=5000; PRAGMA query_only=ON; BEGIN");
     if (Number(db.prepare("PRAGMA user_version").get()!.user_version) !== SCHEMA_VERSION) throw new Error("mailbox schema is not compatible with this preview; update/setup first");
-    return basenameMigrationPlan({ store: { db }, host: config.host }, project);
+    const get = (k: string) => db.prepare("SELECT v FROM kv WHERE k=?").get(k)?.v as string | undefined;
+    return read({ store: { db, get }, host: config.host });
   } finally { db.close(); }
+}
+
+/** Preview one basename migration without opening a writable node. */
+export function readBasenameMigrationPlan(home: string, project: string): BasenameMigrationPlan {
+  return readCleanup(home, node => basenameMigrationPlan(node, project));
 }
 
 /** Lead-only migration under its existing write lease; use the shared mover, never bootstrap a second route. */
@@ -82,7 +91,8 @@ export function migrateBasename(node: MbxNode, caller: string, project: string, 
 }
 
 export const retiredKey = (name: string) => `retired:${name}`;
-export const isRetired = (node: MbxNode, name: string) => node.store.get(retiredKey(name)) !== undefined;
+/** Whether this local name has a retirement marker. */
+export const isRetired = (node: PruneContext, name: string) => node.store.get(retiredKey(name)) !== undefined;
 
 /** Where a pruned mailbox's unread mail goes: its project's mailbox (T495). */
 export interface PruneForward { slot: string; label: string; unread: number }
@@ -91,9 +101,6 @@ export interface PruneRow { name: string; reason: string; messages: number; last
 // Lease and project changes need not advance last_activity. Keep the scan's preconditions local to the
 // candidate, out of CLI output. A serialized preview cannot authorize an apply in another process.
 const pruneChecks = new WeakMap<PruneRow, string>();
-function pruneState(node: MbxNode, name: string, lease: IdentityLease | undefined, activity: string | undefined) {
-  return JSON.stringify([lease, activity, projectKeysOf(node.store, name)]);
-}
 
 /**
  * The project mailbox that takes over a dead generated mailbox's unread mail, or the reason it cannot. It needs exactly ONE project
@@ -101,20 +108,20 @@ function pruneState(node: MbxNode, name: string, lease: IdentityLease | undefine
  * the ledger already includes whatever was delivered to a bound member, so this is implied by the binding and is why nothing newly
  * reaches the lead (it reads the ledger anyway); it stays as an assertion so a later change to the ledger cannot widen what moves.
  */
-function projectForwardFor(node: MbxNode, name: string, unread: number): PruneForward | string {
+function projectForwardFor(node: CleanupReadContext, name: string, unread: number): PruneForward | string {
   const hint = `forward it first (agentmbx identity forward ${name} <to>)`;
   const keys = projectKeysOf(node.store, name);
   if (!keys.length) return hint;
   if (keys.length > 1) return `bound to ${keys.length} projects: ${hint}`;
   const box = projectMailboxByKey(node.store, keys[0]);
   if (!box || box.home_host !== node.host) return `its project has no project mailbox on ${node.host} yet (agentmbx lead set), or ${hint}`;
-  const outside = countOutsideLedger(node, box.key, name);
+  const outside = unread ? countOutsideLedger(node, box.key, name) : 0;
   if (outside) return `${outside} of ${unread} unread message(s) are outside the project's ledger: ${hint} with your owner signature`;
   return { slot: box.slot, label: projectLabel(box), unread };
 }
 
 /** A mailbox's delivery counts, lease and last activity (deliveries, mail it sent, agents.last_seen, lease heartbeat or release). */
-export function mailboxActivity(node: MbxNode, name: string) {
+export function mailboxActivity(node: CleanupReadContext, name: string) {
   const db = node.store.db;
   // T927: unread is actionable (archived copies are retired); unacked keeps every unacked copy, archived or not, for cleanup safety.
   const stats = db.prepare(`SELECT COUNT(*) total, COALESCE(SUM(d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}),0) unread, COALESCE(SUM(d.state<>'acked'),0) unacked,
@@ -127,52 +134,183 @@ export function mailboxActivity(node: MbxNode, name: string) {
   return { stats, lease, last: times.length ? Math.max(...times) : null };
 }
 
-// Owner records and succession seats both protect lead mail across session changes.
-const leadNamesSql = "SELECT json_extract(record,'$.agent') a FROM project_leads UNION ALL SELECT json_extract(record,'$.agent') FROM lead_seats WHERE record IS NOT NULL";
-export function protectedLeadNames(node: MbxNode) {
-  return new Set((node.store.db.prepare(leadNamesSql).all() as { a: string | null }[]).map(r => r.a));
+/** The same local lead appointments protect mail here and in the identity inventory. */
+export function protectedLeadNames(node: CleanupReadContext) {
+  return appointedLeads(node.store.db, node.host);
 }
 
-/**
- * Mailboxes `prune` would retire: names an older version generated (never a chosen or registered one) that no session
- * holds, with no traffic for `days` and a safe destination for any unread mail. Everything else is listed with the reason it is kept.
- */
-export function pruneCandidates(node: MbxNode, o: { days?: number; now?: number; inspect?: (pid: number) => ProcessEvidence } = {}) {
-  const now = o.now ?? Date.now(), cutoff = now - (o.days ?? 7) * 86_400_000, inspect = o.inspect ?? inspectLeaseProcess;
-  const db = node.store.db;
-  const names = new Set<string>([
-    ...(db.prepare("SELECT name FROM agents WHERE host=?").all(node.host) as { name: string }[]).map(r => r.name),
-    // T493: a project mailbox slot is never a prune candidate; forwarding into or out of one is T495's, not this path's.
-    ...(db.prepare(`SELECT DISTINCT agent name FROM deliveries WHERE ${notSlot("agent")}`).all() as { name: string }[]).map(r => r.name),
-    ...(db.prepare("SELECT name FROM identity_leases").all() as { name: string }[]).map(r => r.name),
-  ]);
-  const leads = protectedLeadNames(node);
-  const retire: PruneRow[] = [], kept: PruneRow[] = [];
-  for (const name of [...names].sort()) {
-    if (isRetired(node, name)) continue;
-    const { stats, lease, last } = mailboxActivity(node, name);
-    const row = { name, messages: Number(stats.total), last_activity: last === null ? null : new Date(last).toISOString() };
-    const keep = (reason: string) => kept.push({ ...row, reason });
-    if (!AUTO_NAME_RE.test(name)) { keep("chosen name"); continue; }
-    if (registeredIdentity(node.store, name)) { keep("registered"); continue; }
-    if (leads.has(name)) { keep("project lead"); continue; }
-    // T495: unread mail no longer keeps a dead mailbox alive when its project has a mailbox to take it; the rest of the gates still apply.
+const planRow = z.object({
+  name: z.string().regex(NAME_RE), decision: z.enum(["keep", "ephemeral", "retire"]),
+  last_activity: z.iso.datetime().nullable(), reason: z.string(), facts: z.string().regex(/^[a-f0-9]{64}$/),
+  unread: z.number().int().nonnegative(), notices: z.number().int().nonnegative(), would_move: z.number().int().nonnegative(),
+}).strict();
+const planSchema = z.object({
+  host: z.string().regex(NAME_RE), days: z.number().min(1),
+  projects: z.array(z.object({ key: z.string().nullable(), label: z.string(), rows: z.array(planRow) }).strict()),
+}).strict();
+type Plan = z.infer<typeof planSchema>;
+type Decision = z.infer<typeof planRow>["decision"];
+type PruneOptions = { days?: number; now?: number; inspect?: (pid: number) => ProcessEvidence };
+
+function pruneState(node: PruneContext, name: string, lead: boolean) {
+  const { store, host } = node, { db } = store;
+  const keys = projectKeysOf(store, name), box = keys.length === 1 ? projectMailboxByKey(store, keys[0]) : undefined;
+  const agent = db.prepare("SELECT * FROM agents WHERE name=? AND host=?").get(name, host);
+  const bindings = db.prepare("SELECT * FROM identity_projects WHERE name=? ORDER BY project").all(name);
+  const sessions = db.prepare("SELECT * FROM sessions WHERE agent=? ORDER BY cli,session_id").all(name) as
+    { pid: number | null; pid_start: string | null; updated_at: string }[];
+  // notice: AgentMBX's own status lines ("Project X: no live lead"). They are not work.
+  const deliveries = db.prepare(`SELECT d.msg_id,d.state,d.updated_at,s.source,s.origin,s.at,a.batch,a.at archived,
+      EXISTS (SELECT 1 FROM messages m WHERE m.id=d.msg_id AND m.kind='status' AND m.from_addr=?) notice
+    FROM deliveries d LEFT JOIN delivery_sources s USING(msg_id,agent) LEFT JOIN delivery_archive a USING(msg_id,agent)
+    WHERE d.agent=? AND d.state<>'acked' ORDER BY d.msg_id`).all(`mbx@${host}`, name);
+  const kind = store.get(mailboxKindKey(name)), alias = store.get(`alias:${name}`);
+  const reserved = !!db.prepare("SELECT 1 FROM project_mailboxes WHERE alias=? OR slot=? OR alias||'-lead'=?").get(name, name, name);
+  const conflict = store.get(`identity-conflict:${name}`), activity = store.get(activityKey(name));
+  const registration = registeredIdentity(store, name), retired = store.get(retiredKey(name));
+  const remembered = db.prepare("SELECT k FROM kv WHERE k GLOB 'name:*' AND v=? ORDER BY k").all(name);
+  const { stats, lease, last } = mailboxActivity(node, name);
+  // Only a digest leaves the store. In particular, never put lease tokens or session keys in plans or journals.
+  const facts = createHash("sha256").update(JSON.stringify([host, store.get("replay:epoch"), name, agent, bindings, box,
+    sessions, deliveries, kind, alias, reserved, conflict, activity, registration, retired, lead, stats, lease, last, remembered])).digest("hex");
+  return { keys, box, agent, bindings, sessions, deliveries, kind, alias, reserved, conflict, activity, registration, stats, lease, last, facts };
+}
+
+/** T1163: what a reviewed retire does with unread work. `move` goes to the project mailbox. A copy that mailbox already has, not
+ *  archived, is with the lead. `blocked` counts work no lead would see: such a mailbox is kept. */
+function unreadWork(node: PruneContext, { box, deliveries }: PruneState): { move: string[]; blocked: number } {
+  const office = box?.home_host === node.host ? box : undefined, move: string[] = [];
+  const copy = node.store.db.prepare(`SELECT EXISTS (SELECT 1 FROM delivery_archive a WHERE a.msg_id=d.msg_id AND a.agent=d.agent) archived
+    FROM deliveries d WHERE d.msg_id=? AND d.agent=?`);
+  let blocked = 0;
+  for (const d of deliveries) {
+    if (d.state === "read" || d.notice) continue;
+    const id = String(d.msg_id), there = office && copy.get(id, office.slot);
+    if (there && !there.archived) continue;
+    if (!there && office && inLedger(node, office.key, id)) move.push(id);
+    else blocked++;
+  }
+  return { move, blocked };
+}
+const blockedReason = (n: number) => `${n} unread have no project mailbox to go to`;
+
+// Only legacy prune and the snapshot include incoming delivery times.
+function lastOwnActivity(node: PruneContext, name: string, { agent, sessions, lease }: PruneState) {
+  const sent = node.store.db.prepare("SELECT MAX(ts) at FROM messages WHERE from_addr=?").get(`${name}@${node.host}`);
+  const times = [agent?.last_seen, sent?.at, ...sessions.map(s => s.updated_at)].map(t => Date.parse(String(t)));
+  if (lease) times.push(lease.claimed_at, lease.heartbeat_at, lease.released_at ?? NaN);
+  const last = Math.max(...times.filter(Number.isFinite));
+  return Number.isFinite(last) ? last : null;
+}
+
+// The operator can correct an uncertain name. No edit can overrule ownership, liveness or the project's mail boundary.
+function assessPrune(node: PruneContext, name: string, lead: boolean, review: boolean, o: PruneOptions) {
+  const state = pruneState(node, name, lead);
+  const { stats, lease, registration, box, keys, kind, sessions, bindings, agent } = state;
+  const last = review ? lastOwnActivity(node, name, state) : state.last;
+  const now = o.now ?? Date.now(), days = o.days ?? 7;
+  const pending = review ? state.deliveries.filter(d => d.state !== "read") : [];
+  const unread = review ? pending.length : stats.unacked;
+  const key = keys.length === 1 ? keys[0] : null;
+  const label = box ? projectLabel(box) : key ?? (keys.length ? "Multiple projects" : "Unbound");
+  let move: string[] = [];
+  const result = (decision: Decision, reason: string, editable = false, forward?: PruneForward) => {
+    const row: PruneRow = { name, reason, messages: stats.total, last_activity: last === null ? null : new Date(last).toISOString(), ...(forward ? { forward } : {}) };
+    if (decision === "retire") pruneChecks.set(row, state.facts);
+    return { key, label, row, editable, move, plan: { name, decision, reason, last_activity: row.last_activity, unread,
+      notices: pending.filter(d => d.notice).length, facts: state.facts } };
+  };
+  const keep = (why: string) => result("keep", why);
+  if (isSlotName(name) || state.reserved) return keep("project mailbox or alias");
+  if (RESERVED_ALIASES.has(name) || SETUP_CLIS.some(cli => name.endsWith(`-${cli}`))
+    || bindings.some(b => basename(String(b.project)).toLowerCase() === name)) return keep("reserved name");
+  if (lead) return keep("project lead");
+  if (kind !== undefined) {
+    const recorded = parseMailboxKind(kind);
+    if (recorded?.lifetime === "ephemeral") return keep("already ephemeral, handled by the session cleanup");
+    return keep(recorded?.lifetime === "persistent" ? "recorded as persistent" : "recorded role or uncertain mailbox kind");
+  }
+  if (state.conflict !== undefined || state.alias !== undefined) return keep("ownership conflict or existing forwarding route");
+  const generated = AUTO_NAME_RE.test(name) && !registration;
+  if (!review && !generated) return keep(AUTO_NAME_RE.test(name) ? "registered" : "chosen name");
+  if (review && lease?.released_at === null) return keep("held, idle or unverified lease");
+  if (lease?.released_at === null) {
+    const a = identityAvailability({ lease, evidence: (o.inspect ?? inspectLeaseProcess)(lease.holder_pid),
+      activity: parseActivity(state.activity), now, homes: { codexStore: node.store } });
+    return keep(`${a.state === "idle" ? "idle" : "unreleased lease"} — ${a.reason}`);
+  }
+  if (lease?.release_reason === "idle" && !processGone(lease.holder_start, (o.inspect ?? inspectLeaseProcess)(lease.holder_pid)))
+    return keep("idle lease, holder exit unconfirmed");
+  if (sessions.some(s => !s.pid || sameProcessState(s.pid, s.pid_start) !== false)) return keep("idle session or process exit unconfirmed");
+  if (agent?.cli === "cli" && last !== null && now - last < SHELL_AGENT_MS) return keep("active shell sender");
+  if (!review) {
     let forward: PruneForward | undefined;
-    if (Number(stats.unacked)) {
-      const f = projectForwardFor(node, name, Number(stats.unacked));
-      if (typeof f === "string") { keep(`${stats.unacked} unread: ${f}`); continue; }
+    if (unread) {
+      const f = projectForwardFor(node, name, unread);
+      if (typeof f === "string") return keep(`${unread} unread: ${f}`);
       forward = f;
     }
-    if (last !== null && last > cutoff) { keep(`active within ${o.days ?? 7} days`); continue; }
-    const evidence = lease && lease.released_at === null ? inspect(lease.holder_pid) : { alive: null, start: null };
-    const activity = node.store.get(activityKey(name));
-    const a = identityAvailability({ lease, evidence, activity: parseActivity(activity), now, homes: { codexStore: node.store } });
-    if (!a.claimable) { keep(a.reason); continue; }
-    const candidate = { ...row, reason: forward ? `generated name, unheld, inactive; its ${forward.unread} unread message(s) go to the project mailbox ${forward.label}` : "generated name, unheld, no unread mail, inactive", ...(forward ? { forward } : {}) };
-    pruneChecks.set(candidate, pruneState(node, name, lease, activity));
-    retire.push(candidate);
+    if (last !== null && last > now - days * 86_400_000) return keep(`active within ${days} days`);
+    return result("retire", forward ? `generated name, unheld, inactive; its ${unread} unread message(s) go to the project mailbox ${forward.label}`
+      : "generated name, unheld, no unread mail, inactive", true, forward);
   }
+  const work = unreadWork(node, state);
+  if (work.blocked) return keep(blockedReason(work.blocked));
+  move = work.move;
+  const task = /(?:^|-)t[0-9]{1,7}(?:-[a-z][a-z0-9]*)?(?:-worker)?$/.test(name);
+  const threshold = generated || task ? days : Math.max(days, 14);
+  const window = `${threshold} day${threshold === 1 ? "" : "s"}`;
+  if (last === null) return move.length ? result("keep", "no own activity date and unread mail", true)
+    : result("retire", "no own activity date", true);
+  if (last > now - threshold * 86_400_000) {
+    if ((generated || task) && !lease && !unread)
+      return result("ephemeral", `${generated ? "generated name" : "task mailbox"}, recent and not yet leased`, true);
+    return result("keep", `own activity within ${window}`, true);
+  }
+  return result("retire", `no own activity for ${window}`, true);
+}
+
+function scanPrune(node: PruneContext, o: PruneOptions, review: boolean) {
+  const rows = node.store.db.prepare(`SELECT name FROM agents WHERE host=?
+    UNION SELECT agent FROM deliveries WHERE ${notSlot("agent")}
+    UNION SELECT name FROM identity_leases
+    ${review ? `UNION SELECT name FROM identities UNION SELECT agent FROM sessions UNION SELECT name FROM identity_projects
+      UNION SELECT substr(k,length('identity-conflict:')+1) FROM kv WHERE k GLOB 'identity-conflict:*'
+      UNION SELECT slot FROM project_mailboxes WHERE home_host=?` : ""}
+    ORDER BY 1`).all(node.host, ...(review ? [node.host] : []));
+  const leads = protectedLeadNames(node);
+  return rows.map(r => String(r.name)).filter(name => !isRetired(node, name))
+    .map(name => assessPrune(node, name, leads.has(name), review, o));
+}
+
+/** The original generated-name prune stays opt-in and accepts only in-process candidates. */
+export function pruneCandidates(node: PruneContext | string, o: PruneOptions = {}): { retire: PruneRow[]; kept: PruneRow[] } {
+  if (typeof node === "string") return readCleanup(node, ctx => pruneCandidates(ctx, o));
+  const retire: PruneRow[] = [], kept: PruneRow[] = [];
+  for (const { row, plan } of scanPrune(node, o, false)) (plan.decision === "retire" ? retire : kept).push(row);
   return { retire, kept };
+}
+
+/** Review all local mailboxes by project without initializing a store. */
+export function readPrunePlan(home: string, days: number): Plan {
+  return readCleanup(home, node => {
+    const groups = new Map<string, Plan["projects"][number]>();
+    const moves = new Set<string>();
+    for (const { key, label, plan, move } of scanPrune(node, { days }, true)) {
+      const id = JSON.stringify([key, label]);
+      if (!groups.has(id)) groups.set(id, { key, label, rows: [] });
+      let would_move = 0;
+      if (plan.decision === "retire" && plan.unread) {
+        // A group message can reach the office through another retiring member first.
+        for (const msg of move) if (!moves.has(`${key}:${msg}`)) { moves.add(`${key}:${msg}`); would_move++; }
+        const there = plan.unread - plan.notices - would_move;
+        plan.reason += [would_move && `${would_move} unread go to the project mailbox ${label}`, there && `${there} are there already`,
+          plan.notices && `${plan.notices} AgentMBX notices stay with the name`].filter(Boolean).map(s => `, ${s}`).join("");
+      }
+      groups.get(id)!.rows.push({ ...plan, would_move });
+    }
+    return { host: node.host, days, projects: [...groups.values()].sort((a, b) => a.label.localeCompare(b.label)) };
+  });
 }
 
 /**
@@ -192,30 +330,159 @@ export function retireMailbox(node: MbxNode, name: string, by: string) {
   });
 }
 
-/**
- * Apply a prune: each row's unread mail moves to its project mailbox and the mailbox is retired, in one transaction per mailbox.
- * Authority is the user running `--apply`, exactly like retiring today; only a generated, unheld, inactive name's mail moves, and only
- * into its own project's mailbox.
- */
-export function applyPrune(node: MbxNode, rows: PruneRow[], by: string): { retired: number; forwarded: number } {
-  let forwarded = 0;
-  for (const r of rows) node.store.tx(() => {
-    // Another process can deliver, claim or rebind a name after the scan. Check again under the write lock
-    // before touching either mailbox. A retry rescans and skips any earlier, already retired rows.
-    const { stats, last, lease } = mailboxActivity(node, r.name);
-    const current = r.forward && projectForwardFor(node, r.name, Number(stats.unacked));
-    if (!AUTO_NAME_RE.test(r.name) || isRetired(node, r.name) || registeredIdentity(node.store, r.name)
-      || node.store.db.prepare(`SELECT 1 FROM (${leadNamesSql}) WHERE a=? LIMIT 1`).get(r.name)
-      || Number(stats.total) !== r.messages || Number(stats.unacked) !== (r.forward?.unread ?? 0)
-      || (last === null ? null : new Date(last).toISOString()) !== r.last_activity
-      || pruneChecks.get(r) !== pruneState(node, r.name, lease, node.store.get(activityKey(r.name)))
-      || typeof current === "string" || current?.slot !== r.forward?.slot) {
-      throw new Error(`Mailbox ${r.name} changed after the prune scan. Rerun agentmbx identity prune to refresh the plan.`);
+type PruneState = ReturnType<typeof pruneState>;
+type UndoRow = Pick<PruneState, "agent" | "bindings" | "deliveries"> & {
+  name: string; decision: Decision; slot?: string; at: string; after: string; undone?: boolean;
+};
+type PruneAction = { name: string; decision: Decision; facts: string; skip?: string };
+
+function runPrune(node: MbxNode, actions: PruneAction[], by: string, review: boolean, run: string = randomUUID()) {
+  const { store } = node, prefix = `prune-run:${run}`;
+  const result = { run, retired: 0, ephemeral: 0, forwarded: 0, skipped: [] as { name: string; reason: string }[] };
+  store.audit("identity.prune", { run, by, count: actions.length });
+  try {
+    for (const { name, decision, facts, skip } of actions) {
+      if (decision === "keep") continue;
+      if (skip) { result.skipped.push({ name, reason: skip }); continue; }
+      // No process discovery or filesystem work while holding the writer. Recheck the exact snapshot in each transaction.
+      store.tx(() => {
+        const current = pruneState(node, name, protectedLeadNames(node).has(name));
+        if (current.facts !== facts) {
+          if (!review) throw new Error(`Mailbox ${name} changed after the prune scan. Rerun agentmbx identity prune to refresh the plan.`);
+          result.skipped.push({ name, reason: "mailbox changed after review" });
+          return;
+        }
+        const { agent, bindings, box, deliveries } = current;
+        if (decision === "ephemeral" && current.lease) {
+          result.skipped.push({ name, reason: "a released lease would trigger immediate retirement" });
+          return;
+        }
+        const at = new Date().toISOString();
+        const undo: UndoRow = { name, decision, at, after: "", agent, bindings, deliveries: [] };
+        if (decision === "ephemeral") {
+          node.setMailboxKind(name, { lifetime: "ephemeral" }, { owner: true }, new Date(at));
+          result.ephemeral++;
+        } else {
+          // The ledger and the office's own copies are outside the snapshot: judge them again here.
+          const work = review ? unreadWork(node, current) : undefined;
+          if (work?.blocked) { result.skipped.push({ name, reason: blockedReason(work.blocked) }); return; }
+          if (box && (work ? work.move.length : deliveries.length)) {
+            const moved = moveUnread(node, name, box.slot, { authority: "prune", project: box.key, prune: { at, only: work?.move } });
+            const ids = new Set(moved.ids);
+            undo.slot = box.slot;
+            undo.deliveries = deliveries.filter(d => ids.has(String(d.msg_id)));
+            result.forwarded += moved.moved;
+          }
+          retireMailbox(node, name, `${by} (${run})`);
+          result.retired++;
+        }
+        undo.after = pruneState(node, name, false).facts;
+        store.set(`${prefix}:${name}`, JSON.stringify(undo));
+        store.audit("identity.prune.applied", { run, name, decision, moved: undo.deliveries.length });
+      });
     }
-    if (r.forward) forwarded += moveUnread(node, r.name, r.forward.slot, { authority: "prune", project: projectKeysOf(node.store, r.name)[0] }).moved;
-    retireMailbox(node, r.name, by);
+  } catch (e) {
+    throw new Error(`Prune run ${run} stopped. Undo committed rows with agentmbx identity prune --undo ${run}. ${String(e)}`, { cause: e });
+  }
+  return result;
+}
+
+/** Apply only the generated names this process scanned. A stale candidate still aborts the legacy operation. */
+export function applyPrune(node: MbxNode, rows: PruneRow[], by: string, run = randomUUID()): { retired: number; forwarded: number } {
+  const actions = rows.map(row => {
+    const facts = pruneChecks.get(row);
+    if (!facts) throw new Error(`Mailbox ${row.name} changed or was not scanned in this process`);
+    return { name: row.name, decision: "retire" as const, facts };
   });
-  return { retired: rows.length, forwarded };
+  const { retired, forwarded } = runPrune(node, actions, by, false, run);
+  return { retired, forwarded };
+}
+
+/** Validate the entire edited file before writing. Only the decision is input, never a destination or an exemption. */
+export function applyPrunePlan(node: MbxNode, file: unknown, run?: string) {
+  const plan = planSchema.parse(file);
+  if (plan.host !== node.host) throw new Error("prune plan belongs to another host");
+  const current = node.store.readTx(() => new Map(scanPrune(node, { days: plan.days }, true).map(r => [r.row.name, r])));
+  const actions: PruneAction[] = [], seen = new Set<string>();
+  for (const group of plan.projects) for (const row of group.rows) {
+    if (seen.has(row.name)) throw new Error(`duplicate mailbox ${row.name} in prune plan`);
+    seen.add(row.name);
+    const fresh = current.get(row.name);
+    const skip = !fresh || fresh.key !== group.key || fresh.label !== group.label || fresh.plan.facts !== row.facts
+      || fresh.plan.unread !== row.unread || fresh.plan.last_activity !== row.last_activity ? "mailbox changed after review"
+      : !fresh.editable ? fresh.plan.reason
+      : row.decision === "ephemeral" && row.unread ? "cannot hide unread mail" : undefined;
+    actions.push({ ...row, skip });
+  }
+  return runPrune(node, actions, "agentmbx identity prune --plan", true, run);
+}
+
+/** The recorded runs, newest first: what --undo can bring back. */
+export function pruneRuns(node: MbxNode): { run: string; at: string; retired: number; ephemeral: number; undone: number }[] {
+  return node.store.db.prepare(`SELECT substr(k,11,36) run, MIN(json_extract(v,'$.at')) at, SUM(json_extract(v,'$.decision')='retire') retired,
+    SUM(json_extract(v,'$.decision')='ephemeral') ephemeral, SUM(COALESCE(json_extract(v,'$.undone'),0)) undone
+    FROM kv WHERE k GLOB 'prune-run:*' GROUP BY 1 ORDER BY 2 DESC`).all() as ReturnType<typeof pruneRuns>;
+}
+
+/** Restore one mailbox or a run. Never overwrite a reclaimed name, new routing or mail already handled at the office. */
+export function undoPrune(node: MbxNode, run: string, mailbox?: string) {
+  z.string().uuid().parse(run);
+  if (mailbox !== undefined) z.string().regex(NAME_RE).parse(mailbox);
+  const { store } = node, { db } = store;
+  const keys = db.prepare("SELECT k FROM kv WHERE k GLOB ? ORDER BY k").all(`prune-run:${run}:${mailbox ?? "*"}`);
+  if (!keys.length && (mailbox || !db.prepare("SELECT 1 FROM audit WHERE event='identity.prune' AND json_extract(detail,'$.run')=?").get(run)))
+    throw new Error("no matching prune run or mailbox");
+  const open = "('queued','delivered','notified')";
+  // Take back an unhandled office copy that a now undone row brought there, once no retired name with the same message relies on it.
+  const takeBack = (name: string) => {
+    for (const { msg_id, slot } of db.prepare(`SELECT o.msg_id,o.agent slot FROM deliveries o JOIN deliveries d USING(msg_id) JOIN delivery_sources s ON s.msg_id=o.msg_id AND s.agent=o.agent
+      WHERE d.agent=? AND d.state IN ${open} AND o.state IN ${open} AND s.source='forwarded'
+        AND NOT EXISTS (SELECT 1 FROM delivery_archive a WHERE a.msg_id=o.msg_id AND a.agent=o.agent)
+        AND EXISTS (SELECT 1 FROM kv, json_each(kv.v,'$.deliveries') m WHERE kv.k GLOB 'prune-run:*' AND json_extract(kv.v,'$.undone')=1
+          AND json_extract(kv.v,'$.at')=s.at AND json_extract(kv.v,'$.slot')=o.agent AND json_extract(m.value,'$.msg_id')=o.msg_id)`).all(name) as { msg_id: string; slot: string }[]) {
+      const holders = db.prepare(`SELECT agent FROM deliveries WHERE msg_id=? AND state IN ${open}`).all(msg_id) as { agent: string }[];
+      if (holders.some(h => isRetired(node, h.agent))) continue;
+      db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(msg_id, slot);
+      db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(msg_id, slot);
+    }
+  };
+  const restored: string[] = [], skipped: string[] = [], left: { name: string; id: string; reason: string }[] = [];
+  let returned = 0;
+  for (const { k } of keys) store.tx(() => {
+    const undo = JSON.parse(store.get(String(k))!) as UndoRow;
+    const { name, agent, bindings, slot, decision } = undo;
+    if (undo.undone) return;
+    if (pruneState(node, name, protectedLeadNames(node).has(name)).facts !== undo.after) { skipped.push(name); return; }
+    if (decision === "ephemeral") db.prepare("DELETE FROM kv WHERE k=?").run(mailboxKindKey(name));
+    else {
+      reviveMailbox(node, name);
+      if (agent) db.prepare(`INSERT INTO agents (name,host,role,cli,description,last_seen,state,harness,project_keys)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(name, node.host, agent.role, agent.cli, agent.description, agent.last_seen, agent.state, agent.harness, agent.project_keys);
+      for (const b of bindings) db.prepare("INSERT INTO identity_projects (name,project,project_key,first_seen,last_seen) VALUES (?,?,?,?,?)")
+        .run(name, b.project, b.project_key, b.first_seen, b.last_seen);
+      if (slot) db.prepare("DELETE FROM kv WHERE k=? AND v=?").run(`alias:${name}`, slot);
+      if (slot) for (const d of undo.deliveries) {
+        const id = String(d.msg_id);
+        const copy = db.prepare(`SELECT d.state,d.updated_at,d.note,s.source,s.at,a.batch FROM deliveries d
+          LEFT JOIN delivery_sources s USING(msg_id,agent) LEFT JOIN delivery_archive a USING(msg_id,agent)
+          WHERE d.msg_id=? AND d.agent=?`).get(id, slot);
+        if (!copy || copy.source !== "forwarded" || copy.at !== undo.at || copy.batch || !["queued", "delivered", "notified"].includes(String(copy.state))) {
+          left.push({ name, id, reason: !copy || copy.source !== "forwarded" || copy.at !== undo.at ? "moved or replaced"
+            : copy.batch ? "archived" : String(copy.state) });
+          continue;
+        }
+        db.prepare("INSERT INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)").run(id, name, copy.state, copy.updated_at, copy.note);
+        if (d.source) db.prepare("INSERT INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(id, name, d.source, d.origin, d.at);
+        if (d.batch) db.prepare("INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES (?,?,?,?)").run(id, name, d.batch, d.archived);
+        returned++;
+      }
+    }
+    store.set(String(k), JSON.stringify({ ...undo, undone: true }));
+    takeBack(name);
+    store.audit("identity.prune.undone", { run, name, decision });
+    restored.push(name);
+  });
+  return { run, restored, returned, skipped, left };
 }
 
 /** Un-retire a name that a session explicitly claims or registers again. */
@@ -262,8 +529,10 @@ export interface MoveOptions {
   lead?: { agent: string; record: string };
   /** Audit fields that belong to one path only (the owner's signature). */
   extra?: Record<string, unknown>;
-  /** T494 alone leaves read/acked source copies in place and records every migrated copy. */
+  /** T494 preserves read and acknowledged copies and records every migrated copy. */
   basenameMigration?: boolean;
+  /** Keep pre-existing target copies separate and mark new ones for exact undo. */
+  prune?: { at: string; only?: string[] };
   /** T595: false leaves `from`'s routing alone (a transfer moves the mail, not the name). */
   route?: boolean;
 }
@@ -276,16 +545,20 @@ export interface MoveOptions {
  *
  * T913: every moved copy is recorded as imported backlog (`owner-transferred` under the owner's authority, else `forwarded`) with
  * the mailbox it originally came from, so it never wakes the target or counts as new work, and stays listed, searchable and
- * readable in its own state. A copy the target already had keeps the target's state and source, and is counted as deduplicated.
+ * readable in its own state. A pre-existing target copy keeps its state and source. Reversible pruning leaves both copies in place.
  * Nothing is acked and no state is reset. The audit row counts and hashes every id, so a backlog of any size is attributable.
  */
 export function moveUnread(node: MbxNode, from: string, to: string, o: MoveOptions): { moved: number; ids: string[]; deduplicated: number } {
   const pending = node.store.db.prepare("SELECT msg_id,state,updated_at,note FROM deliveries WHERE agent=? AND "
-    + (o.basenameMigration ? "state IN ('queued','delivered','notified') ORDER BY msg_id" : "state<>'acked' ORDER BY msg_id")).all(from) as { msg_id: string; state: string; updated_at: string; note: string | null }[];
-  const source = o.authority === "owner" ? "owner-transferred" : "forwarded", at = new Date().toISOString();
+    + (o.basenameMigration || o.prune?.only ? "state IN ('queued','delivered','notified') ORDER BY msg_id" : "state<>'acked' ORDER BY msg_id")).all(from) as { msg_id: string; state: string; updated_at: string; note: string | null }[];
+  const source = o.authority === "owner" ? "owner-transferred" : "forwarded", at = o.prune?.at ?? new Date().toISOString();
+  const ids: string[] = [];
   let deduplicated = 0;
   for (const row of pending) {
+    if (o.prune?.only && !o.prune.only.includes(row.msg_id)) continue;
     const existing = node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent=?").get(row.msg_id, to) as { state: string } | undefined;
+    if (existing && o.prune) continue; // this run owns neither copy
+    ids.push(row.msg_id);
     if (existing) deduplicated += 1;
     else {
       // A copy already imported into `from` keeps the mailbox it first came from.
@@ -301,11 +574,10 @@ export function moveUnread(node: MbxNode, from: string, to: string, o: MoveOptio
       outcome: existing ? "deduplicated" : "moved", source_state: row.state, target_state: existing?.state ?? row.state });
   }
   if (!isSlotName(from) && o.route !== false) node.store.set(`alias:${from}`, to);
-  const ids = pending.map((r) => r.msg_id);
-  node.store.audit("identity.forward", { from, to, moved: pending.length, deduplicated, source, authority: o.authority, ...(o.project ? { project: o.project } : {}),
+  node.store.audit("identity.forward", { from, to, moved: ids.length, deduplicated, source, authority: o.authority, ...(o.project ? { project: o.project } : {}),
     ...(o.lead ? { lead: `${o.lead.agent}@${node.host}`, lead_record: o.lead.record } : {}), ...o.extra,
     ids: ids.slice(0, 50), ids_count: ids.length, ids_sha256: createHash("sha256").update(ids.join("\n")).digest("hex") });
-  return { moved: pending.length, ids, deduplicated };
+  return { moved: ids.length, ids, deduplicated };
 }
 
 /** Apply an owner-signed forward: unread mail moves (acked history stays), and `from` routes to `to` from now on. */

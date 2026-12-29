@@ -14,6 +14,7 @@ import type { MbxNode } from "./node.ts";
 import { ARCHIVED_DELIVERY_SQL, LIVE_DELIVERY_SQL } from "./store.ts";
 import { escalationLadder, leadState, LEAD_STALE_MS, provenDead, type EscalationLadder, type LeadState, type LivenessProbe } from "./lead-seat.ts";
 import { passProbe, successionCandidates } from "./lead-succession.ts";
+import { processGone } from "./identity-leases.ts";
 import { applyCutover, cutoverSummary, membersOf, planCutover } from "./project-inbox.ts";
 import { projectLabel, projectMailboxByKey, reservedByProjectMailbox, type ProjectMailbox } from "./project-mailbox.ts";
 import { resolveProject } from "./project-key.ts";
@@ -237,6 +238,13 @@ export function runLeadEscalation(node: MbxNode, o: { now?: Date; notify?: (subt
 /** T1031: why a stale lead keeps its seat and mail (also marks a reassign rung that runs again once the holder is proven gone). */
 const NOT_PROVEN_GONE = "not proven gone";
 
+/** T1170: may somebody be reading `name`? A held lease or a session whose process is not known to be gone. A notice to every name a
+ *  project ever had left thousands of unread copies in mailboxes nobody uses. */
+const running = (node: MbxNode, name: string, probe: Required<LivenessProbe>): boolean =>
+  (node.store.db.prepare(`SELECT holder_pid pid, holder_start start FROM identity_leases WHERE name=? AND released_at IS NULL
+    UNION SELECT pid, pid_start FROM sessions WHERE agent=? AND pid IS NOT NULL`).all(name, name) as { pid: number; start: string }[])
+    .some((r) => !processGone(r.start, probe.inspect(r.pid)));
+
 /** Run one rung. Returns its final outcome, or "due" when its notice could not be confirmed (retried next pass). */
 function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: ProjectMailbox; backlog: OfficeBacklog | null; now: Date; probe: Required<LivenessProbe>; notify?: (subtitle: string, body: string) => void }): string {
   const { rung, ep, s, box, backlog } = a, t = a.now.getTime(), label = projectLabel(box);
@@ -262,7 +270,7 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
     const head = s.head && s.head.host === node.host ? s.head.agent : null;
     // Send rewrites bare project names first, then follows mailbox renames.
     const to = ep.reason === "backlog" ? (head ? [head] : [])
-      : membersOf(node, ep.key).filter((m) => m !== head && m !== "owner" && m !== FROM && node.knownLocalName(m)
+      : membersOf(node, ep.key).filter((m) => running(node, m, a.probe) && m !== head && m !== "owner" && m !== FROM && node.knownLocalName(m)
         && !reservedByProjectMailbox(node.store, m) && !isSlotName(node.resolveAlias(m)));
     if (!to.length) return "no recipients";
     // T597: inbox.pileup-alerts off silences the backlog alert to a live lead only; member and owner notices stay on.

@@ -5,14 +5,14 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, signData } from "../src/crypto.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { activityKey } from "../src/identity-availability.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
-import { applyPrune, authorizeLeadForward, isRetired, leadForward, pruneCandidates, reviveMailbox } from "../src/identity-cleanup.ts";
+import { applyPrune, applyPrunePlan, readPrunePlan, undoPrune, authorizeLeadForward, isRetired, leadForward, pruneCandidates, reviveMailbox } from "../src/identity-cleanup.ts";
 import { makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { MbxNode } from "../src/node.ts";
 import { pruneSummary } from "../src/doctor.ts";
@@ -48,6 +48,8 @@ function world(t: TestContext) {
   /** A lease held by a live process, as an open session holds one. */
   const hold = (name: string, sid: string, pid = process.pid) => new IdentityLeases(n.store).claim(name, { pid, start: inspectLeaseProcess(pid).start!, keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId: sid });
   const mail = (to: string, subject = "m", from = "boss") => n.send({ from, to: [to], subject, body: subject }).envelope.id;
+  /** AgentMBX's own status line, as the lead escalation sends it. */
+  const notice = (to: string) => n.send({ from: "mbx", to: [to], kind: "status", subject: "Project alpha: no live lead", body: "notice" }).envelope.id;
   const deliveriesOf = (id: string) => n.store.db.prepare("SELECT agent,state FROM deliveries WHERE msg_id=? ORDER BY agent").all(id).map((r) => ({ ...r })) as { agent: string; state: string }[];
   const audits = (kind: string) => (n.store.db.prepare("SELECT detail FROM audit WHERE event=? ORDER BY rowid").all(kind) as { detail: string }[]).map((r) => JSON.parse(r.detail) as Record<string, unknown>);
   /** Everything a mailbox name appears in; the long inactive period makes it prune-eligible. */
@@ -58,10 +60,355 @@ function world(t: TestContext) {
     n.store.db.prepare("UPDATE messages SET ts=?, received_at=?").run(at, at);
   };
   const member = (name: string, folder: string) => { n.registerAgent(name); noteProject(n.store, name, folder, true); };
-  return { n, owner, A, B, sign, lead, hold, mail, deliveriesOf, audits, age, member };
+  return { n, owner, A, B, sign, lead, hold, mail, notice, deliveriesOf, audits, age, member };
 }
 
 // ── AC1: prune hands unread mail to the project mailbox ──────────────────────────────────────────────────
+
+test("T1163 reviewed prune CLI groups projects, honors edits, and reverses only its still-unread deliveries", t => {
+  const w = world(t), { n } = w;
+  w.lead(w.A, "office");
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  allocateProjectMailbox(n, w.B);
+  const worker = "t123-worker", kept = "t321-reviewer", other = GEN("c"), fresh = "t987-worker";
+  for (const name of [worker, kept, fresh, "office", "staff"]) w.member(name, w.A);
+  w.member(other, w.B);
+  const unread = w.mail(worker), read = w.mail(worker), acked = w.mail(worker), shared = w.mail(worker);
+  n.store.addDelivery(shared, mailbox.slot);
+  n.ack(acked, worker);
+  for (const name of [worker, other, kept]) w.age(name);
+  const before = n.store.db.prepare("SELECT * FROM audit").all(), file = join(n.home, "plan.json");
+  const cli = (...args: string[]) => {
+    const r = spawnSync(process.execPath, [join(import.meta.dirname, "../bin/agentmbx.js"), "identity", "prune", ...args], {
+      cwd: w.B, timeout: 60_000, encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: n.home, MBX_HOME: n.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const preview = cli("--plan", file, "--days", "1");
+  assert.match(preview, /alpha .*?\n/);
+  assert.match(preview, /retire\tt123-worker\t3 unread/);
+  assert.match(preview, /ephemeral\tt987-worker/);
+  assert.match(preview, /keep\toffice\t0 unread\tproject lead/);
+  const plan: ReturnType<typeof readPrunePlan> = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(plan, JSON.parse(cli("--plan", "--days", "1", "--json")));
+  assert.match(preview, /4 keep, 1 ephemeral, 3 retire.*2 unread would move to project mailboxes and 0 AgentMBX notices/);
+  assert.ok(preview.includes(`last activity ${plan.projects.flatMap(p => p.rows).find(r => r.name === worker)!.last_activity}`));
+  assert.deepEqual(n.store.db.prepare("SELECT * FROM audit").all(), before);
+  assert.equal(n.store.get(`alias:${worker}`), undefined);
+  const alpha = plan.projects.find(p => p.key === CLEO_A)!;
+  assert.ok(plan.projects.find(p => p.key === CLEO_B)!.rows.some(r => r.name === other));
+  alpha.rows.find(r => r.name === kept)!.decision = "keep";
+  alpha.rows.find(r => r.name === "staff")!.decision = "retire";
+  writeFileSync(file, JSON.stringify(plan));
+  const applied = JSON.parse(cli("--plan", file, "--apply", "--json"));
+  assert.equal(applied.retired, 3);
+  assert.equal(applied.ephemeral, 1);
+  assert.equal(applied.forwarded, 2);
+  assert.deepEqual(applied.skipped, []);
+  assert.equal(w.audits("identity.prune").length, 1);
+  assert.equal(w.audits("identity.prune")[0].run, applied.run);
+  assert.equal(isRetired(n, worker), true);
+  assert.equal(isRetired(n, kept), false);
+  assert.equal(n.mailboxKind(fresh).lifetime, "ephemeral");
+  const office = w.hold("office", "lead-session");
+  new IdentityLeases(n.store).withHeld("office", office.token, () => {
+    assert.equal(n.read(unread, "office").from_addr, "boss@testhost");
+    n.markRead([{ id: read }], "office", { mode: "metadata" });
+  });
+  assert.deepEqual(w.deliveriesOf(acked), [{ agent: worker, state: "acked" }]);
+  assert.deepEqual(w.deliveriesOf(unread), [{ agent: mailbox.slot, state: "delivered" }]);
+  const later = w.mail(worker, "after retirement");
+  const one = JSON.parse(cli("--undo", applied.run, "--mailbox", worker, "--json"));
+  assert.deepEqual(one.restored, [worker]);
+  assert.equal(one.returned, 1);
+  assert.deepEqual(one.left, [{ name: worker, id: read, reason: "read" }]);
+  assert.deepEqual(w.deliveriesOf(read), [{ agent: mailbox.slot, state: "read" }]);
+  assert.deepEqual(w.deliveriesOf(later), [{ agent: mailbox.slot, state: "delivered" }]);
+  assert.deepEqual(w.deliveriesOf(unread), [{ agent: worker, state: "delivered" }]);
+  assert.equal(n.store.deliverySource(unread, worker)?.source, "direct");
+  assert.equal(w.deliveriesOf(shared).length, 2);
+  assert.equal(n.store.deliverySource(shared, mailbox.slot)?.source, "direct");
+  assert.deepEqual(projectKeysOf(n.store, worker), [CLEO_A]);
+  assert.equal(n.store.get(`alias:${worker}`), undefined);
+  assert.equal(isRetired(n, other), true);
+  const all = JSON.parse(cli("--undo", applied.run, "--json"));
+  assert.deepEqual(all.restored, [other, "staff", fresh].sort());
+  assert.equal(n.mailboxKind(fresh).lifetime, null);
+  assert.equal(isRetired(n, other), false);
+  assert.deepEqual(undoPrune(n, applied.run).restored, []);
+  for (const id of [unread, read, acked, shared, later]) assert.ok(n.message(id));
+});
+
+test("T1163 edited plans cannot bypass protection, change the destination or act on stale names", t => {
+  const w = world(t), { n } = w;
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  const held = "t1-worker", idle = "t2-worker", chosen = "t3-worker", leader = "t4-worker", role = "t5-worker";
+  const changed = ["t6-worker", "t7-worker", "t8-worker", "t9-worker"];
+  const protectedNames = [held, idle, chosen, leader, role, "owner", "lead", "alpha", "alpha-codex"];
+  for (const name of [...protectedNames, ...changed, "t10-worker", "t11-worker", "t12-worker", "t13-worker"]) {
+    w.member(name, name === "t10-worker" ? w.B : w.A);
+    w.age(name);
+  }
+  w.lead(w.A, leader);
+  const lease = w.hold(held, "held-session");
+  const released = w.hold(idle, "idle-session");
+  new IdentityLeases(n.store).release(idle, released.token);
+  n.bindSession({ agent: idle, cli: "claude", session_id: "idle-session", pid: process.pid });
+  n.setMailboxKind(chosen, { lifetime: "persistent" }, { agent: leader });
+  n.setMailboxKind(role, { role: "release-review" }, { owner: true });
+  noteProject(n.store, "t11-worker", w.B, true);
+  n.store.db.prepare("UPDATE agents SET role='lead' WHERE name='t12-worker'").run();
+  const plan = readPrunePlan(n.home, 7);
+  assert.ok(!JSON.stringify(plan).includes(lease.token));
+  const rows = plan.projects.flatMap(p => p.rows);
+  for (const name of [...protectedNames, mailbox.slot]) {
+    const row = rows.find(r => r.name === name)!;
+    assert.equal(row.decision, "keep", name);
+    row.decision = "retire";
+  }
+  assert.equal(rows.find(r => r.name === "t12-worker")!.decision, "retire", "a self-reported role gives no protection");
+  assert.match(rows.find(r => r.name === idle)!.reason, /idle/);
+  for (const name of ["t10-worker", "t11-worker"]) assert.equal(rows.find(r => r.name === name)!.decision, "retire", name);
+  assert.throws(() => applyPrunePlan(n, { ...plan, host: "other" }), /another host/);
+  assert.throws(() => applyPrunePlan(n, { ...plan, projects: plan.projects.concat(plan.projects) }), /duplicate/);
+  assert.throws(() => applyPrunePlan(n, { ...plan, target: "other" }), /target/);
+  assert.deepEqual(w.audits("identity.prune"), []);
+  w.hold(changed[0], "late");
+  const mail = w.mail(changed[1]);
+  w.lead(w.A, changed[2]);
+  n.setMailboxKind(changed[3], { lifetime: "persistent" }, { owner: true });
+  w.member("t14-worker", w.A); w.age("t14-worker");
+  const r = applyPrunePlan(n, plan);
+  assert.deepEqual(r.skipped.map(x => x.name).sort(), [...protectedNames, mailbox.slot, ...changed].sort());
+  assert.equal(r.retired, 4);
+  assert.deepEqual(w.deliveriesOf(mail), [{ agent: changed[1], state: "delivered" }]);
+  for (const name of [...protectedNames, mailbox.slot, ...changed, "t14-worker"]) assert.equal(isRetired(n, name), false, name);
+  reviveMailbox(n, "t13-worker");
+  w.member("t13-worker", w.B);
+  assert.deepEqual(undoPrune(n, r.run).skipped, ["t13-worker"]);
+  assert.deepEqual(projectKeysOf(n.store, "t13-worker"), [CLEO_B]);
+});
+
+test("T1163 reviewed task names use --days and only their own activity, even after a group delivery", t => {
+  const w = world(t), { n } = w;
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  const tasks = ["cleocode-t15182-worker", "t298-designer", "t040-audio-worker"];
+  const ago = new Date(Date.now() - 2 * DAY).toISOString();
+  for (const name of tasks) {
+    w.member(name, w.A);
+    n.store.db.prepare("UPDATE agents SET last_seen=? WHERE name=?").run(ago, name);
+  }
+  const group = n.send({ from: "boss", to: tasks, subject: "project update", body: "update" }).envelope.id;
+  const before = w.deliveriesOf(group);
+  const plan = readPrunePlan(n.home, 1);
+  const rows = plan.projects.flatMap(p => p.rows).filter(r => tasks.includes(r.name));
+  assert.equal(rows.length, tasks.length);
+  for (const row of rows) {
+    assert.equal(row.last_activity, ago);
+    assert.equal(row.decision, "retire", row.name);
+    assert.match(row.reason, /no own activity for 1 day/);
+  }
+  assert.equal(rows.reduce((n, r) => n + r.would_move, 0), 1);
+  const applied = applyPrunePlan(n, plan);
+  assert.equal(applied.retired, tasks.length);
+  assert.equal(applied.forwarded, 1);
+  assert.ok(w.deliveriesOf(group).some(d => d.agent === mailbox.slot));
+  assert.equal(undoPrune(n, applied.run).returned, 1);
+  assert.deepEqual(w.deliveriesOf(group), before);
+});
+
+test("T1163 reviewed dates include local sends, sessions and all three lease timestamps", t => {
+  const w = world(t), { n } = w, { db } = n.store;
+  const recent = Date.now() - DAY, old = recent - 30 * DAY;
+  const iso = new Date(recent).toISOString();
+  w.member("sender", w.A);
+  w.member("reader", w.A);
+  n.bindSession({ agent: "reader", cli: "claude", session_id: "reader-session", pid: process.pid });
+  db.prepare("UPDATE sessions SET updated_at=? WHERE agent='reader'").run(iso);
+  for (const column of ["claimed_at", "heartbeat_at", "released_at"]) {
+    const name = column.split("_")[0], lease = w.hold(name, name);
+    new IdentityLeases(n.store).release(name, lease.token);
+    db.prepare("UPDATE identity_leases SET claimed_at=?, heartbeat_at=?, released_at=? WHERE name=?").run(old, old, old, name);
+    db.prepare(`UPDATE identity_leases SET ${column}=? WHERE name=?`).run(recent, name);
+  }
+  const sent = w.mail("reader", "one", "sender");
+  w.mail("reader", "two", "sender");
+  w.age("sender");
+  w.age("reader");
+  db.prepare("UPDATE messages SET ts=? WHERE id=?").run(iso, sent);
+  const remote = w.mail("reader");
+  db.prepare("UPDATE messages SET from_addr='sender@elsewhere' WHERE id=?").run(remote);
+  const rows = readPrunePlan(n.home, 7).projects.flatMap(p => p.rows);
+  for (const name of ["sender", "reader", "claimed", "heartbeat", "released"]) {
+    const row = rows.find(r => r.name === name)!;
+    assert.equal(row.last_activity, iso, name);
+    assert.equal(row.decision, "keep", name);
+  }
+});
+
+test("T1163 registered and unregistered names use at least 14 days, and an undated name with notices only retires", t => {
+  const w = world(t), { n } = w;
+  for (const name of ["registered", "chosen", "younger", "t12-many-role-words"]) {
+    n.registerAgent(name);
+    w.age(name, ["registered", "chosen"].includes(name) ? 16 : 12);
+  }
+  for (const name of ["registered", "empty", "undated"]) registerIdentity(n.store, { name, role: "builder" });
+  const id = w.notice("chosen");
+  n.store.addDelivery(id, "undated");
+  const plan = readPrunePlan(n.home, 1);
+  const rows = Object.fromEntries(plan.projects.flatMap(p => p.rows).map(r => [r.name, r]));
+  for (const name of ["registered", "chosen"]) {
+    assert.equal(rows[name].decision, "retire");
+    assert.match(rows[name].reason, /^no own activity for 14 days/);
+  }
+  assert.equal(rows.empty.last_activity, null);
+  assert.equal(rows.empty.decision, "retire");
+  assert.equal(rows.undated.last_activity, null);
+  assert.equal(rows.undated.decision, "retire", "a notice is not work");
+  for (const name of ["younger", "t12-many-role-words"]) {
+    assert.equal(rows[name].decision, "keep");
+    assert.match(rows[name].reason, /within 14 days/);
+  }
+  const older = readPrunePlan(n.home, 21).projects.flatMap(p => p.rows).find(r => r.name === "registered")!;
+  assert.equal(older.decision, "keep");
+  assert.match(older.reason, /within 21 days/);
+  rows.younger.decision = "retire";
+  rows.chosen.decision = "ephemeral";
+  const applied = applyPrunePlan(n, plan);
+  assert.deepEqual(applied.skipped, [{ name: "chosen", reason: "cannot hide unread mail" }]);
+  for (const name of ["registered", "empty", "undated", "younger"]) assert.equal(isRetired(n, name), true, name);
+  assert.equal(n.unreadCount("undated"), 1);
+});
+
+test("T1163 stored undo preserves AgentMBX notices and bindings without a safe local ledger destination", t => {
+  const w = world(t), { n } = w, { db } = n.store;
+  allocateProjectMailbox(n, w.A);
+  allocateProjectMailbox(n, w.B);
+  db.prepare("UPDATE project_mailboxes SET home_host='elsewhere' WHERE key=?").run(CLEO_B);
+  n.registerAgent("unbound");
+  w.member("remote", w.B);
+  w.member("multiple", w.A);
+  noteProject(n.store, "multiple", w.B, true);
+  // A stale folder key still finds a local mailbox, but its current CLEO ledger excludes this binding.
+  w.member("outside", w.B);
+  db.prepare("UPDATE project_mailboxes SET key=?, slot=? WHERE key=?").run(w.A, slotFor(w.A), CLEO_A);
+  db.prepare("UPDATE identity_projects SET project_key=? WHERE name='outside'").run(w.A);
+  const names = ["unbound", "remote", "multiple", "outside"];
+  for (const name of names) { w.age(name); w.notice(name); }
+  assert.equal(countOutsideLedger(n, w.A, "outside"), 1);
+  const mail = () => ["deliveries", "delivery_sources", "delivery_archive"].map(table => db.prepare(`SELECT * FROM ${table} ORDER BY msg_id,agent`).all());
+  const bindings = () => db.prepare("SELECT * FROM identity_projects ORDER BY name,project").all();
+  const before = mail(), projects = bindings();
+  const plan = readPrunePlan(n.home, 7);
+  for (const name of names) {
+    const row = plan.projects.flatMap(p => p.rows).find(r => r.name === name)!;
+    assert.equal(row.decision, "retire", name);
+    assert.match(row.reason, /1 AgentMBX notices stay with the name/);
+    assert.equal(row.would_move, 0);
+    row.would_move = row.unread; // The edited preview cannot authorize a move.
+  }
+  const applied = applyPrunePlan(n, plan);
+  assert.equal(applied.retired, names.length);
+  assert.equal(applied.forwarded, 0);
+  assert.deepEqual(mail(), before);
+  for (const name of names) {
+    assert.equal(isRetired(n, name), true);
+    assert.equal(n.store.get(`alias:${name}`), undefined);
+  }
+  const undo = undoPrune(n, applied.run);
+  assert.deepEqual(undo.restored, names.sort());
+  assert.equal(undo.returned, 0);
+  assert.deepEqual(mail(), before);
+  assert.deepEqual(bindings(), projects);
+  for (const name of names) assert.equal(isRetired(n, name), false);
+});
+
+test("T1163 a mailbox with unread work no lead would see is kept, also when the file says retire", t => {
+  const w = world(t), { n } = w, { db } = n.store;
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  const archive = (id: string) => db.prepare("INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES (?,?,?,?)").run(id, mailbox.slot, "b1", new Date().toISOString());
+  const at = (id: string, state: string) => { n.store.addDelivery(id, mailbox.slot); db.prepare("UPDATE deliveries SET state=? WHERE msg_id=? AND agent=?").run(state, id, mailbox.slot); };
+  n.registerAgent("unbound");
+  for (const name of ["shelved", "handled", "mixed", "late"]) w.member(name, w.A);
+  w.mail("unbound");
+  const shelved = w.mail("shelved"); at(shelved, "delivered"); archive(shelved);
+  for (const state of ["delivered", "read", "acked"]) at(w.mail("handled"), state);
+  w.notice("mixed"); const work = w.mail("mixed"), alert = n.send({ from: "mbx", to: ["mixed"], kind: "alert", subject: "a", body: "a" }).envelope.id;
+  const late = w.mail("late"); at(late, "delivered");
+  for (const name of ["unbound", "shelved", "handled", "mixed", "late"]) w.age(name);
+  const plan = readPrunePlan(n.home, 7), rows = Object.fromEntries(plan.projects.flatMap(p => p.rows).map(r => [r.name, r]));
+  for (const name of ["unbound", "shelved"]) {
+    assert.deepEqual([rows[name].decision, rows[name].reason], ["keep", "1 unread have no project mailbox to go to"]);
+    rows[name].decision = "retire";
+  }
+  assert.deepEqual([rows.handled.decision, rows.handled.would_move, rows.handled.notices], ["retire", 0, 0]);
+  assert.match(rows.handled.reason, /3 are there already$/);
+  assert.deepEqual([rows.mixed.decision, rows.mixed.unread, rows.mixed.would_move, rows.mixed.notices], ["retire", 3, 2, 1], "an alert is work");
+  assert.equal(rows.late.decision, "retire");
+  // The office copy of "late" is archived after the scan and before its own transaction.
+  db.exec(`CREATE TRIGGER late_archive AFTER INSERT ON audit WHEN NEW.event='identity.prune' BEGIN
+    INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES ('${late}','${mailbox.slot}','b2','2026-01-01T00:00:00.000Z'); END`);
+  const applied = applyPrunePlan(n, plan);
+  assert.deepEqual(applied.skipped.map(s => s.name).sort(), ["late", "shelved", "unbound"]);
+  for (const s of applied.skipped) assert.equal(s.reason, "1 unread have no project mailbox to go to");
+  assert.deepEqual([applied.retired, applied.forwarded], [2, 2]);
+  for (const id of [work, alert]) assert.deepEqual(w.deliveriesOf(id), [{ agent: mailbox.slot, state: "delivered" }]);
+  assert.equal(n.unreadCount("unbound"), 1);
+});
+
+test("T1163 the office copy of a group message stays until the last retired name that relies on it is back", t => {
+  const w = world(t), { n } = w;
+  const { mailbox } = allocateProjectMailbox(n, w.A);
+  for (const name of ["t1-worker", "t2-worker"]) w.member(name, w.A);
+  const id = n.send({ from: "boss", to: ["t1-worker", "t2-worker"], subject: "m", body: "m" }).envelope.id;
+  for (const name of ["t1-worker", "t2-worker"]) w.age(name);
+  const before = w.deliveriesOf(id), agents = () => w.deliveriesOf(id).map(d => d.agent);
+  const whole = applyPrunePlan(n, readPrunePlan(n.home, 7));
+  assert.deepEqual([whole.retired, whole.forwarded], [2, 1]);
+  assert.deepEqual(agents(), [mailbox.slot, "t2-worker"].sort());
+  // The undo stops after the first name.
+  n.store.db.exec("CREATE TRIGGER stop_undo BEFORE INSERT ON audit WHEN NEW.event='identity.prune.undone' AND json_extract(NEW.detail,'$.name')='t2-worker' BEGIN SELECT RAISE(ABORT,'stopped'); END");
+  assert.throws(() => undoPrune(n, whole.run), /stopped/);
+  n.store.db.exec("DROP TRIGGER stop_undo");
+  assert.deepEqual([isRetired(n, "t1-worker"), isRetired(n, "t2-worker")], [false, true]);
+  assert.deepEqual(agents(), [mailbox.slot, "t1-worker", "t2-worker"].sort());
+  assert.deepEqual(undoPrune(n, whole.run).restored, ["t2-worker"]);
+  assert.deepEqual(w.deliveriesOf(id), before);
+  const one = applyPrunePlan(n, readPrunePlan(n.home, 7));
+  undoPrune(n, one.run, "t1-worker");
+  assert.deepEqual(agents(), [mailbox.slot, "t1-worker", "t2-worker"].sort(), "t2-worker is still retired: the lead keeps the copy");
+  undoPrune(n, one.run, "t2-worker");
+  assert.deepEqual([isRetired(n, "t1-worker"), isRetired(n, "t2-worker")], [false, false]);
+  assert.deepEqual(w.deliveriesOf(id), before, "no extra office copy is left");
+  // Work the lead has read in the meantime is not taken back.
+  const last = applyPrunePlan(n, readPrunePlan(n.home, 7));
+  n.store.db.prepare("UPDATE deliveries SET state='read' WHERE msg_id=? AND agent=?").run(id, mailbox.slot);
+  undoPrune(n, last.run);
+  assert.ok(w.deliveriesOf(id).some(d => d.agent === mailbox.slot && d.state === "read"));
+});
+
+test("T1163 a killed run names itself first, is listed, and undo restores exactly the names it had retired", t => {
+  const w = world(t), { n } = w;
+  const names = ["t1-worker", "t2-worker", "t3-worker", "t4-worker"];
+  for (const name of names) { w.member(name, w.A); w.age(name); }
+  const file = join(n.home, "plan.json"), preload = join(n.home, "kill.mjs");
+  writeFileSync(preload, `import { Store } from ${JSON.stringify(new URL("../src/store.ts", import.meta.url).href)};
+let n = 0; const audit = Store.prototype.audit;
+Store.prototype.audit = function (event, detail) { if (event === "identity.prune.applied" && ++n === 3) process.kill(process.pid, "SIGKILL"); return audit.call(this, event, detail); };`);
+  const cli = (...args: string[]) => spawnSync(process.execPath, ["--import", preload, join(import.meta.dirname, "../bin/agentmbx.js"), "identity", "prune", ...args], {
+    cwd: w.B, timeout: 60_000, encoding: "utf8", env: { PATH: process.env.PATH, HOME: n.home, MBX_HOME: n.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } });
+  assert.equal(cli("--plan", file).status, 0);
+  const killed = cli("--plan", file, "--apply", "--json");
+  assert.equal(killed.signal, "SIGKILL");
+  const run = killed.stderr.match(/Prune run ([0-9a-f-]{36})/)![1]!;
+  assert.deepEqual(names.map(name => isRetired(n, name)), [true, true, false, false]);
+  const runs = JSON.parse(cli("--undo", "list", "--json").stdout);
+  assert.deepEqual(runs.map((r: { run: string; retired: number; undone: number }) => [r.run, r.retired, r.undone]), [[run, 2, 0]]);
+  assert.deepEqual(undoPrune(n, run).restored, names.slice(0, 2));
+  assert.deepEqual(names.map(name => isRetired(n, name)), [false, false, false, false]);
+});
 
 test("T1011 prune keeps an inactive generated mailbox designated as project lead", (t) => {
   const w = world(t), name = GEN("c");

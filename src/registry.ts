@@ -30,7 +30,8 @@ export function projectOf(dir: string): string | undefined {
   try { return realpathSync(dir); } catch { return resolve(dir); }
 }
 
-export function registeredIdentity(store: Store, name: string): RegisteredIdentity | null {
+/** Read a chosen identity without creating or updating its registration. */
+export function registeredIdentity(store: Pick<Store, "db">, name: string): RegisteredIdentity | null {
   return (store.db.prepare("SELECT name,role,description,registered_at,registered_by FROM identities WHERE name=?").get(name) as RegisteredIdentity | undefined) ?? null;
 }
 
