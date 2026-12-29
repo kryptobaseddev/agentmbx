@@ -358,7 +358,7 @@ test("T1163 a mailbox with unread work no lead would see is kept, also when the 
   assert.equal(n.unreadCount("unbound"), 1);
 });
 
-test("T1163 undo of one name leaves the lead the copy another retired name relies on; undo of the run restores both", t => {
+test("T1163 the office copy of a group message stays until the last retired name that relies on it is back", t => {
   const w = world(t), { n } = w;
   const { mailbox } = allocateProjectMailbox(n, w.A);
   for (const name of ["t1-worker", "t2-worker"]) w.member(name, w.A);
@@ -368,13 +368,25 @@ test("T1163 undo of one name leaves the lead the copy another retired name relie
   const whole = applyPrunePlan(n, readPrunePlan(n.home, 7));
   assert.deepEqual([whole.retired, whole.forwarded], [2, 1]);
   assert.deepEqual(agents(), [mailbox.slot, "t2-worker"].sort());
-  assert.deepEqual(undoPrune(n, whole.run).restored, ["t1-worker", "t2-worker"]);
+  // The undo stops after the first name.
+  n.store.db.exec("CREATE TRIGGER stop_undo BEFORE INSERT ON audit WHEN NEW.event='identity.prune.undone' AND json_extract(NEW.detail,'$.name')='t2-worker' BEGIN SELECT RAISE(ABORT,'stopped'); END");
+  assert.throws(() => undoPrune(n, whole.run), /stopped/);
+  n.store.db.exec("DROP TRIGGER stop_undo");
+  assert.deepEqual([isRetired(n, "t1-worker"), isRetired(n, "t2-worker")], [false, true]);
+  assert.deepEqual(agents(), [mailbox.slot, "t1-worker", "t2-worker"].sort());
+  assert.deepEqual(undoPrune(n, whole.run).restored, ["t2-worker"]);
   assert.deepEqual(w.deliveriesOf(id), before);
   const one = applyPrunePlan(n, readPrunePlan(n.home, 7));
   undoPrune(n, one.run, "t1-worker");
   assert.deepEqual(agents(), [mailbox.slot, "t1-worker", "t2-worker"].sort(), "t2-worker is still retired: the lead keeps the copy");
   undoPrune(n, one.run, "t2-worker");
   assert.deepEqual([isRetired(n, "t1-worker"), isRetired(n, "t2-worker")], [false, false]);
+  assert.deepEqual(w.deliveriesOf(id), before, "no extra office copy is left");
+  // Work the lead has read in the meantime is not taken back.
+  const last = applyPrunePlan(n, readPrunePlan(n.home, 7));
+  n.store.db.prepare("UPDATE deliveries SET state='read' WHERE msg_id=? AND agent=?").run(id, mailbox.slot);
+  undoPrune(n, last.run);
+  assert.ok(w.deliveriesOf(id).some(d => d.agent === mailbox.slot && d.state === "read"));
 });
 
 test("T1163 a killed run names itself first, is listed, and undo restores exactly the names it had retired", t => {

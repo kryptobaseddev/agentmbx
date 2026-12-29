@@ -432,18 +432,27 @@ export function undoPrune(node: MbxNode, run: string, mailbox?: string) {
   const keys = db.prepare("SELECT k FROM kv WHERE k GLOB ? ORDER BY k").all(`prune-run:${run}:${mailbox ?? "*"}`);
   if (!keys.length && (mailbox || !db.prepare("SELECT 1 FROM audit WHERE event='identity.prune' AND json_extract(detail,'$.run')=?").get(run)))
     throw new Error("no matching prune run or mailbox");
-  const intact = (undo: UndoRow) => pruneState(node, undo.name, protectedLeadNames(node).has(undo.name)).facts === undo.after;
-  const returning = new Set(keys.map(({ k }) => JSON.parse(store.get(String(k))!) as UndoRow).filter(u => !u.undone && intact(u)).map(u => u.name));
-  // A name that stays retired may rely on the office copy another name brought there. That copy then stays with the lead too.
-  const reliedOn = (id: string, slot: string, name: string) => (db.prepare(`SELECT agent FROM deliveries WHERE msg_id=? AND agent NOT IN (?,?)
-    AND state IN ('queued','delivered','notified')`).all(id, slot, name) as { agent: string }[]).some(d => isRetired(node, d.agent) && !returning.has(d.agent));
+  const open = "('queued','delivered','notified')";
+  // Take back an unhandled office copy that a now undone row brought there, once no retired name with the same message relies on it.
+  const takeBack = (name: string) => {
+    for (const { msg_id, slot } of db.prepare(`SELECT o.msg_id,o.agent slot FROM deliveries o JOIN deliveries d USING(msg_id) JOIN delivery_sources s ON s.msg_id=o.msg_id AND s.agent=o.agent
+      WHERE d.agent=? AND d.state IN ${open} AND o.state IN ${open} AND s.source='forwarded'
+        AND NOT EXISTS (SELECT 1 FROM delivery_archive a WHERE a.msg_id=o.msg_id AND a.agent=o.agent)
+        AND EXISTS (SELECT 1 FROM kv, json_each(kv.v,'$.deliveries') m WHERE kv.k GLOB 'prune-run:*' AND json_extract(kv.v,'$.undone')=1
+          AND json_extract(kv.v,'$.at')=s.at AND json_extract(kv.v,'$.slot')=o.agent AND json_extract(m.value,'$.msg_id')=o.msg_id)`).all(name) as { msg_id: string; slot: string }[]) {
+      const holders = db.prepare(`SELECT agent FROM deliveries WHERE msg_id=? AND state IN ${open}`).all(msg_id) as { agent: string }[];
+      if (holders.some(h => isRetired(node, h.agent))) continue;
+      db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(msg_id, slot);
+      db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(msg_id, slot);
+    }
+  };
   const restored: string[] = [], skipped: string[] = [], left: { name: string; id: string; reason: string }[] = [];
   let returned = 0;
   for (const { k } of keys) store.tx(() => {
     const undo = JSON.parse(store.get(String(k))!) as UndoRow;
     const { name, agent, bindings, slot, decision } = undo;
     if (undo.undone) return;
-    if (!intact(undo)) { returning.delete(name); skipped.push(name); return; }
+    if (pruneState(node, name, protectedLeadNames(node).has(name)).facts !== undo.after) { skipped.push(name); return; }
     if (decision === "ephemeral") db.prepare("DELETE FROM kv WHERE k=?").run(mailboxKindKey(name));
     else {
       reviveMailbox(node, name);
@@ -465,14 +474,11 @@ export function undoPrune(node: MbxNode, run: string, mailbox?: string) {
         db.prepare("INSERT INTO deliveries (msg_id,agent,state,updated_at,note) VALUES (?,?,?,?,?)").run(id, name, copy.state, copy.updated_at, copy.note);
         if (d.source) db.prepare("INSERT INTO delivery_sources (msg_id,agent,source,origin,at) VALUES (?,?,?,?,?)").run(id, name, d.source, d.origin, d.at);
         if (d.batch) db.prepare("INSERT INTO delivery_archive (msg_id,agent,batch,at) VALUES (?,?,?,?)").run(id, name, d.batch, d.archived);
-        if (!reliedOn(id, slot, name)) {
-          db.prepare("DELETE FROM deliveries WHERE msg_id=? AND agent=?").run(id, slot);
-          db.prepare("DELETE FROM delivery_sources WHERE msg_id=? AND agent=?").run(id, slot);
-        }
         returned++;
       }
     }
     store.set(String(k), JSON.stringify({ ...undo, undone: true }));
+    takeBack(name);
     store.audit("identity.prune.undone", { run, name, decision });
     restored.push(name);
   });
