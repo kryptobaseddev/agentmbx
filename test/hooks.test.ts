@@ -417,16 +417,22 @@ test("session-start asks cleo for the task without holding the store's write loc
   const { n, sid, run } = await holder(t, "claude"), dir = mkdtempSync(join(tmpdir(), "mbx-fake-cleo-")), out = join(dir, "lock");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.equal(run("prompt").status, 0);
-  // This cleo writes to the same store without waiting, which fails while the hook holds the write lock.
+  // This cleo writes to the same store without waiting, which fails while the hook holds the write lock. On its second run the
+  // mailbox passes to a new lease under the same session id while cleo is still answering.
   writeFileSync(join(dir, "cleo"), `#!${process.execPath}
 const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(join(n.home, "mbx.db"))}, { timeout: 0 });
 let lock = "free"; try { db.exec("BEGIN IMMEDIATE; ROLLBACK"); } catch { lock = "held"; }
+if (require("node:fs").existsSync(${JSON.stringify(out)})) {
+  db.exec("UPDATE identity_leases SET token='successor'; UPDATE sessions SET task='T7', lane='theirs'");
+}
 require("node:fs").writeFileSync(${JSON.stringify(out)}, lock);
 console.log(JSON.stringify({ data: { currentTask: { id: "T1156" } } }));
 `, { mode: 0o755 });
   const r = run("session-start", sid, "claude", { PATH: `${dir}:${process.env.PATH}`, CLEO_TASK_ID: "" }); assert.equal(r.status, 0, r.stderr);
   assert.equal(readFileSync(out, "utf8"), "free");
   assert.equal(n.store.db.prepare("SELECT task FROM sessions WHERE cli='claude' AND session_id=?").get(sid)?.task, "T1156");
+  const lost = run("session-start", sid, "claude", { PATH: `${dir}:${process.env.PATH}`, CLEO_TASK_ID: "" }); assert.equal(lost.status, 0, lost.stderr);
+  assert.deepEqual({ ...n.store.db.prepare("SELECT task,lane FROM sessions WHERE cli='claude' AND session_id=?").get(sid) }, { task: "T7", lane: "theirs" });
 });
 
 test("Claude clear changes only the session alias of one current holder", async t => {

@@ -16,5 +16,6 @@ export function setSessionPresence(node, s) {
     }
     if (!sets.length)
         return;
-    node.store.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE cli=? AND session_id=?`).run(...args, s.cli, s.sessionId);
+    const guard = s.held ? " AND agent=? AND EXISTS (SELECT 1 FROM identity_leases l WHERE l.name=sessions.agent AND l.token=? AND l.released_at IS NULL)" : "";
+    node.store.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE cli=? AND session_id=?${guard}`).run(...args, s.cli, s.sessionId, ...(s.held ? [s.held.agent, s.held.token] : []));
 }

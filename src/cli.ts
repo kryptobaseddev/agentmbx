@@ -57,6 +57,7 @@ import { kimiMultiHost } from "./kimi-web.ts";
 import { bindInstruction, issueBindTicket } from "./bind-ticket.ts";
 import { activityKey, identityAvailability, parseActivity } from "./identity-availability.ts";
 import { fillCleoPresence } from "./cleo-presence.ts";
+import type { HeldAs } from "./presence.ts";
 import { identityLeaseStatus, inspectLeaseProcess, type IdentityLease } from "./identity-leases.ts";
 import { AUTO_NAME_RE, identityProjects, linkedKey, projectOf, recordSessionHint, registeredIdentity, removeStaleProjectBindings, staleProjectBindings } from "./registry.ts";
 import { applyForward, applyPrune, buildForward, leadForward, migrateBasename, pruneCandidates, readBasenameMigrationPlan, type LeadForward } from "./identity-cleanup.ts";
@@ -2339,7 +2340,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
   const host = cli === "claude" ? detectHost(process.ppid) : null;
   const watch = event === "session-start" && noPush(cli, !!host && (host.channel || host.socket),
     cli === "kimi" && kimiMultiHost(process.ppid));
-  let entered = false;
+  let entered = false, heldAs: HeldAs | undefined;
   const resolveHeld = () => {
     return withProcSnapshot(() => withHookIdentity(node, cli, sid, (agent, descriptor, bootstrap) => {
       entered = true;
@@ -2356,6 +2357,7 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
         const row = node.store.db.prepare("SELECT agent,session_key FROM sessions WHERE cli=? AND session_id=?").get(cli, sid);
         if (bound !== agent || !row?.session_key || fingerprint(row.session_key as string) !== descriptor.control_key)
           throw new Error("hook binding does not match the current lease");
+        if (event === "session-start") heldAs = { agent, token: (node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(agent) as { token: string }).token };
         if (source) node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?")
           .run(cli, process.ppid, source.session_key!, sid);
         publishIdentityControl(node.store, { ...descriptor, session_id: sid });
@@ -2579,7 +2581,8 @@ async function hook(node: MbxNode, event: string | undefined, cli: string) {
       try {
         resolveHeld();
         // T1156: only now, with the store's write lock released: `cleo current` runs up to 1.5 s, and every other mailbox waited for it.
-        if (event === "session-start" && sid && entered) fillCleoPresence(node, { cli, sessionId: sid, cwd });
+        // The write names the lease held above, so a successor under the same session id does not inherit the task.
+        if (heldAs && sid) fillCleoPresence(node, { cli, sessionId: sid, cwd, held: heldAs });
         return;
       } catch (error) {
         if (entered || !sid || !(["session-start", "prompt"].includes(event!) || grokUnboundPost) || !mcpStarting(node.home, cli, process.ppid)) throw error;

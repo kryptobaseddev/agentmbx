@@ -2869,7 +2869,7 @@ async function hook(node, event, cli) {
     // Inspect provider capabilities and processes before the lease transaction. No directory-based session discovery.
     const host = cli === "claude" ? detectHost(process.ppid) : null;
     const watch = event === "session-start" && noPush(cli, !!host && (host.channel || host.socket), cli === "kimi" && kimiMultiHost(process.ppid));
-    let entered = false;
+    let entered = false, heldAs;
     const resolveHeld = () => {
         return withProcSnapshot(() => withHookIdentity(node, cli, sid, (agent, descriptor, bootstrap) => {
             entered = true;
@@ -2887,6 +2887,8 @@ async function hook(node, event, cli) {
                 const row = node.store.db.prepare("SELECT agent,session_key FROM sessions WHERE cli=? AND session_id=?").get(cli, sid);
                 if (bound !== agent || !row?.session_key || fingerprint(row.session_key) !== descriptor.control_key)
                     throw new Error("hook binding does not match the current lease");
+                if (event === "session-start")
+                    heldAs = { agent, token: node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(agent).token };
                 if (source)
                     node.store.db.prepare("DELETE FROM sessions WHERE cli=? AND pid=? AND session_key=? AND session_id<>?")
                         .run(cli, process.ppid, source.session_key, sid);
@@ -3154,8 +3156,9 @@ async function hook(node, event, cli) {
             try {
                 resolveHeld();
                 // T1156: only now, with the store's write lock released: `cleo current` runs up to 1.5 s, and every other mailbox waited for it.
-                if (event === "session-start" && sid && entered)
-                    fillCleoPresence(node, { cli, sessionId: sid, cwd });
+                // The write names the lease held above, so a successor under the same session id does not inherit the task.
+                if (heldAs && sid)
+                    fillCleoPresence(node, { cli, sessionId: sid, cwd, held: heldAs });
                 return;
             }
             catch (error) {
