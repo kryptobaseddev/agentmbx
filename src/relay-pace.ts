@@ -7,6 +7,7 @@
 //    send never waits for the idle interval;
 //  - never before a 429's Retry-After (capped at 1 h), outbound work included.
 // relaySettle is local-only and stays on every tick (the caller runs it).
+import type { NexusSender } from "./nexus-sender.ts";
 import type { MbxNode } from "./node.ts";
 import { relayDrainOutbox, relayPull } from "./relay-client.ts";
 import { RELAY_AFTER_ATTEMPTS, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute } from "./relay-v2.ts";
@@ -66,21 +67,24 @@ export const DEFAULT_RELAY_IDLE_MAX_MS = 60_000;
 const idleMax = (env = process.env) => bounded(env.MBX_RELAY_IDLE_MAX_MS, 500, 24 * MAX_POLL_MS) ?? DEFAULT_RELAY_IDLE_MAX_MS;
 
 /** Outbound rows the relay should take now (the same selection relayPushOutbox / relayPushReceipts make). */
-export function relayWorkDue(node: MbxNode, now = Date.now()): boolean {
+export function relayWorkDue(node: MbxNode, now = Date.now(), relay?: string, mail?: NexusSender): boolean {
   const at = iso(now);
-  return !!node.store.db.prepare("SELECT 1 FROM outbox WHERE attempts >= ? AND next_at <= ? LIMIT 1").get(RELAY_AFTER_ATTEMPTS, at)
-    || !!node.store.db.prepare("SELECT 1 FROM receipt_outbox WHERE attempts >= ? AND next_at <= ? LIMIT 1").get(RELAY_AFTER_ATTEMPTS, at);
+  return ["outbox", "receipt_outbox"].some(table => mail
+    ? !!node.store.db.prepare(`SELECT 1 FROM ${table} o JOIN nexus_mail n USING(msg_id,host)
+      WHERE n.relay=? AND n.pubkey=? AND o.attempts=0 AND o.next_at<=? LIMIT 1`).get(relay!, mail.pubkey, at)
+    : !!node.store.db.prepare(`SELECT 1 FROM ${table} o LEFT JOIN nexus_mail n USING(msg_id,host)
+      WHERE n.msg_id IS NULL AND o.attempts>=? AND o.next_at<=? LIMIT 1`).get(RELAY_AFTER_ATTEMPTS, at));
 }
 
 export interface RelayDue { due: boolean; why: "first" | "interval" | "outbound" | "wait" | "retry-after"; interval_ms: number; next_at: number }
-export function relayDue(node: MbxNode, relay: string, now = Date.now(), env = process.env): RelayDue {
+export function relayDue(node: MbxNode, relay: string, now = Date.now(), env = process.env, mail?: NexusSender): RelayDue {
   const p = paceOf(node, relay);
   const base = relayPollMs(node, relay, env);
-  const interval = Math.min(base * 2 ** p.idle, base * idleFactor(env), Math.max(base, idleMax(env)));
+  const interval = mail ? base : Math.min(base * 2 ** p.idle, base * idleFactor(env), Math.max(base, idleMax(env)));
   if (now < p.retryAfter) return { due: false, why: "retry-after", interval_ms: interval, next_at: p.retryAfter };
   if (p.last === -Infinity) return { due: true, why: "first", interval_ms: interval, next_at: now };
   if (now - p.last >= interval) return { due: true, why: "interval", interval_ms: interval, next_at: now };
-  if (relayWorkDue(node, now)) return { due: true, why: "outbound", interval_ms: interval, next_at: now };
+  if (relayWorkDue(node, now, relay, mail)) return { due: true, why: "outbound", interval_ms: interval, next_at: now };
   return { due: false, why: "wait", interval_ms: interval, next_at: p.last + interval };
 }
 
@@ -97,9 +101,9 @@ export type RelayTick = { ran: false; due: RelayDue } | { ran: true; due: RelayD
 /**
  * Both protocols try due rows before the LAN pass advances their backoff. Watch every fetch for Retry-After.
  */
-export async function relayTick(node: MbxNode, relay: string, o: { now?: number; f?: typeof fetch; env?: NodeJS.ProcessEnv } = {}): Promise<RelayTick> {
+export async function relayTick(node: MbxNode, relay: string, o: { now?: number; f?: typeof fetch; env?: NodeJS.ProcessEnv; mail?: { sender: NexusSender; token: string } } = {}): Promise<RelayTick> {
   const now = o.now ?? Date.now(), env = o.env ?? process.env, f0 = o.f ?? fetch;
-  const due = relayDue(node, relay, now, env);
+  const due = relayDue(node, relay, now, env, o.mail?.sender);
   if (!due.due) return { ran: false, due };
   const p = paceOf(node, relay);
   const first = p.last === -Infinity; // the first pass enrols; it does not count as idle
@@ -110,7 +114,7 @@ export async function relayTick(node: MbxNode, relay: string, o: { now?: number;
     if (res.status === 429) limited = Math.max(limited ?? 0, retryAfterMs(res.headers.get("retry-after"), now) ?? relayPollMs(node, relay, env) * idleFactor(env));
     return res;
   };
-  const route = await relayRoute(node, relay, f).catch((e) => ({ mode: "skip" as const, why: (e as Error).message }));
+  const route = await relayRoute(node, relay, f, o.mail).catch((e) => ({ mode: "skip" as const, why: o.mail ? "Nexus mail route unavailable" : (e as Error).message }));
   let moved = 0;
   if (route.mode === "v2") {
     const pushed = await relayPushOutbox(node, route.session, now);

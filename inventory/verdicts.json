@@ -471,6 +471,14 @@
     "nexus-presence.test.ts"
    ]
   },
+  "cli:nexus mail": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1161: nexus mail shows the phone approval, asks again or turns off both delivery and waking and updates the relay.",
+   "tests": [
+    "wake-explain.test.ts"
+   ]
+  },
   "cli:nexus status": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -1309,6 +1317,14 @@
    "tests": [
     "housekeeping.test.ts",
     "prune-lock-time.test.ts"
+   ]
+  },
+  "daemon-job:nexusMailTick@2s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "The daemon checks the approved organization mail route on its own timer so a stalled relay cannot delay the other. Each route keeps its own polling floor.",
+   "tests": [
+    "nexus-mail.test.ts"
    ]
   },
   "daemon-job:pruneDeadSessions@60s": {
@@ -3031,6 +3047,14 @@
     "watch.test.ts"
    ]
   },
+  "module:src/nexus-mail.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1165 binds the organization route to the admitted sender and live enrolment, renews the host grant, and stops relay requests when approval ends.",
+   "tests": [
+    "nexus-mail.test.ts"
+   ]
+  },
   "module:src/nexus-presence.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3042,9 +3066,10 @@
   "module:src/nexus-sender.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T1141: imported by node.ts (receive) and relay-v2.ts (publishSenders). It reads the sender of this computer's own account from the host-signed Nexus route /v1/host/enrolments/:id/mail-sender, asks the owner's phone once (mail.connect) and keeps the exact name and key only after the answer is verified here. connectNexusSender has no command yet: T1161 adds it with waking and the doctor text.",
+   "reason": "T1141/T1161: the daemon and nexus mail command ask the owner's phone once about this account's sender. The verified name and key control receipt, waking, doctor wake and relay sender publication.",
    "tests": [
-    "nexus-sender.test.ts"
+    "nexus-sender.test.ts",
+    "wake-explain.test.ts"
    ]
   },
   "module:src/node.ts": {
@@ -4352,6 +4377,7 @@
    "review": "source-reviewed",
    "reason": "Read-only `agentmbx doctor wake` explanation (explainWake, formatWakeExplanation) reusing policy.ts and node.wakeDecision; imported by cli.ts.",
    "tests": [
+    "wake-explain.test.ts",
     "wake-policy.test.ts"
    ]
   },
