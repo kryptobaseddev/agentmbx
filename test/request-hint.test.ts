@@ -22,7 +22,8 @@ const HIDDEN = "The tests are green.\n\nAnother matter: please approve the plan 
 
 test("T1180: the text rule finds requests to the reader, in English and German", () => {
   for (const body of [HIDDEN, "Done. May I merge it now?", "I need your decision on the name.", "Merged. Let me know which of the two you want.", "Could you review it? It is small.",
-    "Fertig. Soll ich das jetzt zusammenführen?", "Ich brauche noch deine Freigabe für den Plan.", "Bitte kurz bestätigen."])
+    "Requesting approval to merge PR 5.", "Your approval is needed for PR 5.", "I need approval to merge.", "Please give me your decision.", "Please **approve** it.",
+    "Decide, and tell me which.", "Deine Freigabe fehlt noch.", "Fertig. Soll ich das jetzt zusammenführen?", "Ich brauche noch deine Freigabe für den Plan.", "Bitte kurz bestätigen."])
     assert.ok(asksReader(body), body);
 });
 
@@ -30,8 +31,24 @@ test("T1180: plain statements, quotes, code, offers and answered questions are l
   for (const body of ["Merged as 1234567. The owner approves the packet later.", "> May I merge it?\nYes, merged.", "He wrote \"can you confirm?\" and I did.",
     "Run this:\n```\nread -p 'can you confirm?'\n```\nIt works.", "The prompt is `Do you agree?` now.", "Can you see it? Yes, it is in the log.",
     "You asked: may I merge? It is merged.", "Tell me if you want a copy.", "If you prefer the other one, let me know which.", "Why did it fail? The lock was held.",
-    "Die Freigabe ist da, alles ist fertig.", "Danke, bitte sehr."])
+    "Please do not reply.", "Please don't answer this.", "I am not waiting for your reply.", "The logs tell me what failed.", "We need an answer from Cloudflare first.",
+    "The owner wrote: please confirm the plan. I confirmed it.", "Separately: please restart the daemon.", "Die Freigabe ist da, alles ist fertig.", "Danke, bitte sehr."])
     assert.equal(asksReader(body), null, body);
+});
+
+test("T1180: the rule stays fast on long and odd text", () => {
+  for (const unit of ["- ", "* * ", "„", "«", "\"a ", "please ", "tell me ", "need a b ", ", ", "\n\n", "```\n", "separately: "]) {
+    const body = "Another matter " + unit.repeat(Math.ceil(120_000 / unit.length)), start = performance.now();
+    asksReader(body, true);
+    assert.ok(performance.now() - start < 3000, JSON.stringify(unit));
+  }
+});
+
+test("T1180: in a reply, work about another subject is a request too", () => {
+  for (const body of ["Merged.\n\nSeparately: please restart the daemon.", "Done.\n\nAnother matter. The log is full, so please rotate it.", "Fertig.\n\nAußerdem: bitte starte den Dienst neu."])
+    assert.ok(asksReader(body, true), body);
+  for (const body of ["Please restart the daemon.", "Merged.\n\nSeparately: the daemon was restarted.", "Merged.\n\nBy the way, please note the new path."])
+    assert.equal(asksReader(body, true), null, body);
 });
 
 test("T1180: a send warns once about an unmarked request and names the change; marked and plain mail does not", (t) => {
