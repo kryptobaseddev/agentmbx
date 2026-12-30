@@ -13,7 +13,7 @@ import { canonical, signData, ulid } from "../src/crypto.ts";
 import { runRpcVerb } from "../src/daemon-rpc.ts";
 import { identityReceiptJson } from "../src/cli-ops.ts";
 import type { IdentityControlReceipt } from "../src/identity-control.ts";
-import { inspectLeaseProcess } from "../src/identity-leases.ts";
+import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { GLOBAL_SCOPE, leadState, localLeadSeat, makeLeadMode, storeLeadMode } from "../src/lead-seat.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
@@ -25,7 +25,7 @@ import { registerIdentity } from "../src/registry.ts";
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
 const DEAD = 2_000_000_000; // no such pid: the holder's process is gone
 
-function fixture(t: { after: (fn: () => Promise<void>) => void }, cli: "claude" | "codex") {
+function fixture(t: { after: (fn: () => Promise<void>) => void }, cli: "claude" | "codex" | "kimi") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-seat-epoch-")));
   const home = join(root, "home"), project = join(root, "project");
   mkdirSync(project);
@@ -417,6 +417,20 @@ test("T1183: a co-using sibling, a renamed mailbox and a replaced lease cannot u
   f.node.store.db.prepare("UPDATE identity_leases SET token='replaced' WHERE name='seat-renamed'").run();
   assert.equal((await m.release("mcp", holder, "seat-renamed", own.seat_epoch, own.generation)).code, "LEAD_CLAIM_STALE");
   assert.equal(lease(f, "seat-renamed").released_at, null);
+});
+
+test("T1185: a mailbox claimed under a provisional session keeps the proof of its claim when the session gets its real id", async t => {
+  const f = fixture(t, "kimi"), c = await f.connect(), name = "seat-moved", m = moving(f);
+  await f.call(c, "mbx_identity", { action: "register", name, role: "lead" });
+  const proof = await m.proofOf(c, name), row = lease(f, name);
+  assert.equal(proof.seat_epoch, 0);
+  const { token } = f.node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(name) as { token: string };
+  new IdentityLeases(f.node.store).moveSession(name, token, "session-real");
+  assert.notEqual(row.session_id, "session-real");
+  assert.deepEqual(await m.proofOf(c, name), proof);
+  assert.equal((await m.release("mcp", c, name, 0, "0".repeat(64))).code, "LEAD_CLAIM_STALE", "another generation is still refused");
+  assert.equal(lease(f, name).released_at, null);
+  assert.deepEqual(await m.release("mcp", c, name, 0, proof.generation), { code: null, released: true, seat_epoch: 0 });
 });
 
 test("T1033: missing original proof stays missing and never backfills from the current head", async t => {

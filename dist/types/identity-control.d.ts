@@ -61,8 +61,9 @@ export declare function heldByResumedConversation(store: Store, name: string, cl
 export declare const heldByResumedMessage: (name: string, rec: RecordedConversation) => string;
 /** T1033. One local record per name, written only when a new lease is minted. */
 export declare function rememberIdentityClaim(store: Store, name: string, token: string, cli: string, session: string, project: string, epoch: number): void;
-/** Read the original issue, never today's seat. A missing or displaced binding has no release proof. */
-export declare function identityClaim(db: DatabaseSync, name: string, token: string, cli: string, session: string, project: string): {
+/** Read the original issue, never today's seat. A missing or displaced binding has no release proof. The token names the lease.
+ *  Its session may have moved since: a mailbox is often claimed before the harness has named its session (T1185). */
+export declare function identityClaim(db: DatabaseSync, name: string, token: string, cli: string, project: string): {
     generation: string;
     seat_epoch: number;
 } | null;

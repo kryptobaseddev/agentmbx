@@ -77,13 +77,14 @@ export function rememberIdentityClaim(store: Store, name: string, token: string,
   store.set(`identity-claim:${name}`, JSON.stringify({ name, cli, session, project, generation: identityGeneration(token), seat_epoch: epoch }));
 }
 
-/** Read the original issue, never today's seat. A missing or displaced binding has no release proof. */
-export function identityClaim(db: DatabaseSync, name: string, token: string, cli: string, session: string, project: string): { generation: string; seat_epoch: number } | null {
+/** Read the original issue, never today's seat. A missing or displaced binding has no release proof. The token names the lease.
+ *  Its session may have moved since: a mailbox is often claimed before the harness has named its session (T1185). */
+export function identityClaim(db: DatabaseSync, name: string, token: string, cli: string, project: string): { generation: string; seat_epoch: number } | null {
   const raw = db.prepare("SELECT v FROM kv WHERE k=?").get(`identity-claim:${name}`)?.v;
   if (typeof raw !== "string") return null;
   let proof: Record<string, unknown> | null;
   try { proof = JSON.parse(raw); } catch { return null; }
-  if (proof?.name !== name || proof.cli !== cli || proof.session !== session || proof.project !== project
+  if (proof?.name !== name || proof.cli !== cli || proof.project !== project
     || typeof proof.generation !== "string" || proof.generation !== identityGeneration(token)
     || typeof proof.seat_epoch !== "number" || !Number.isSafeInteger(proof.seat_epoch) || proof.seat_epoch < 0) return null;
   return { generation: proof.generation, seat_epoch: proof.seat_epoch };
