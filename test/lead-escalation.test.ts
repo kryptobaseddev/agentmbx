@@ -778,11 +778,38 @@ test("T1182: owner-signed mail never goes quiet by age; a backlog that only grew
   assert.deepEqual(pass(later), []);
   assert.equal(readEpisode(w.n, w.key), null);
   const digest = w.fromMbx("owner").at(-1)!.body;
-  assert.match(digest, /1 forwarded copies older than 7 days are still unread and only counted \(backlog episode closed\)/);
+  assert.match(digest, /still unread and only counted: 1 forwarded, older than 7 days \(backlog episode closed\)/);
   assert.doesNotMatch(digest, /recovered/);
 
   const signed = copy(30 * OLD_COPY_MS);
   assert.deepEqual([copies(later).escalating, copies(later).old], [0, 2]);
   w.n.store.db.prepare("UPDATE messages SET authority='{\"ok\":true}' WHERE id=?").run(signed);
   assert.deepEqual([copies(later).escalating, copies(later).old], [1, 1]);
+});
+
+test("T1182: the digest does not call it recovered without a lead, or when another problem follows", (t) => {
+  const none = world(t);
+  none.mode("balanced");
+  const id = none.mail(none.office, {}).envelope.id;
+  none.n.store.setDeliverySource(id, none.office, "forwarded", "gone", new Date(none.T0 - OLD_COPY_MS + 7200 * S).toISOString());
+  for (const s of [0, 600, 1800, 3600, 3660]) { none.set(none.T0 + s * S); none.esc(none.T0 + s * S); }
+  assert.deepEqual([readEpisode(none.n, none.key)!.reason, readEpisode(none.n, none.key)!.rungs.owner!.outcome], ["vacant", "sent"]);
+  none.set(none.T0 + 10_800 * S); none.esc(none.T0 + 10_800 * S);
+  assert.equal(readEpisode(none.n, none.key), null);
+  assert.match(none.fromMbx("owner").at(-1)!.body, /only counted: 1 forwarded, older than 7 days \(vacant episode closed\)/);
+
+  const w = world(t), at = w.T0 + 4000 * S;
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const pass = (ms: number, beat = true) => { if (beat) w.beat("boss", ms); w.set(ms); return w.fired(ms); };
+  pass(w.T0);
+  w.mail(w.office, { kind: "alert" });
+  pass(at); pass(at + 60 * S);
+  assert.equal(readEpisode(w.n, w.key)!.rungs.owner!.outcome, "sent");
+  pass(at + 1000 * S, false);
+  assert.equal(readEpisode(w.n, w.key)!.reason, "stale");
+  const digest = w.fromMbx("owner").at(-1)!.body;
+  assert.match(digest, /not over: backlog episode closed, now stale/);
+  assert.doesNotMatch(digest, /recovered/);
 });

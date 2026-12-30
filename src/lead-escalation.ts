@@ -219,8 +219,8 @@ export function runLeadEscalation(node: MbxNode, o: { now?: Date; notify?: (subt
       node.store.tx(() => {
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(episodeKey(box.key));
         node.store.audit("lead.episode", { key: box.key, project, id: prior.id, reason: prior.reason, outcome: c ? "superseded" : "closed", rungs: Object.keys(prior.rungs),
-          // T1182: copies that only grew old are not a recovery.
-          ...(!c && prior.reason === "backlog" && backlog?.copies.old ? { old: backlog.copies.old } : {}),
+          // T1182: another problem in its place, or copies that only grew old, is no recovery. A lead that came back is one.
+          ...(c ? { next: c.reason } : (prior.reason === "backlog" || s.state === "none") && backlog?.copies.old ? { old: backlog.copies.old } : {}),
           // The owner hears that a problem it was told about ended (in the digest); otherwise this is audit only.
           notify: prior.rungs.owner?.outcome === "sent" ? "digest" : "audit" });
       });
@@ -387,7 +387,8 @@ export function deliverOwnerDigest(node: MbxNode, now = Date.now()): string | nu
     const p = String(d.project ?? d.key ?? "");
     const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
       : r.event === "project.cutover" ? `${p}: ${d.op} ${d.source}${d.dest ? ` -> ${d.dest}` : ""}: ${d.outcome}`
-        : r.event === "lead.episode" && d.old ? `${p}: no unread mail raises the alarm any more; ${d.old} forwarded copies older than 7 days are still unread and only counted (${d.reason} episode closed)`
+        : r.event === "lead.episode" && d.next ? `${p}: not over: ${d.reason} episode closed, now ${d.next}`
+          : r.event === "lead.episode" && d.old ? `${p}: no unread mail raises the alarm any more; still unread and only counted: ${d.old} forwarded, older than 7 days (${d.reason} episode closed)`
           : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
           : r.event === "lead.control" ? `${p}: ${d.control} ${d.before ?? "default"} -> ${d.after ?? "office"} by ${d.by ?? "the mode"}`
           : `${p}: ${d.summary ?? d.outcome}${d.command ? ` Approve: ${d.command}` : ""}`;
