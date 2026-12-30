@@ -50,7 +50,7 @@ export type NexusConnect = {
  * computer's link; the owner is asked on the phone, and the sender is kept only after this computer verified the
  * phone's answer. A denied, expired, failed or missing answer admits nothing. After a no the owner is not asked about the
  * same sender again unless `again` is set (a person asked for it). A request that ran out without a valid answer is made
- * again a day after it was made (T1176). Returns when it is answered or expired.
+ * again a day after it was made, seven times at most until a new link, a new passkey or a person starts it again (T1176). Returns when it is answered or expired.
  */
 export declare function connectNexusSender(node: MbxNode, o?: {
     agent?: string;

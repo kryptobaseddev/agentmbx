@@ -67,6 +67,13 @@ export async function nexusApprovers(node, link, site, until, deps = {}) {
         throw new Error("Nexus named another site");
     return p.approvers.map((a) => ({ id: a.id, credential_id: a.raw_id, public_key: a.public_key_spki, revoked: false }));
 }
+/** The ids of the passkeys that may answer now. Throws when they cannot be read. */
+export async function approverIds(node, link, deps = {}) {
+    const site = (deps.sites ?? SITES)[link.api_url];
+    if (!site)
+        throw new Error("this computer is not signed in to CLEO");
+    return (await nexusApprovers(node, link, site, (deps.now ?? Date.now)() + 30_000, deps)).map((a) => a.id);
+}
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export async function approveOnPhone(node, o, act, deps = {}) {
     const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];

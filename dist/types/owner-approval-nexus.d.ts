@@ -8,6 +8,8 @@ type Site = ApprovalContext["site"];
 export declare function call(node: MbxNode, link: NexusLink, method: "GET" | "POST", target: string, body: unknown, until: number, deps: NexusDeps): Promise<unknown>;
 /** The owner's current approvers, read now. Throws when that fails; there is no cached copy. */
 export declare function nexusApprovers(node: MbxNode, link: NexusLink, site: Site, until: number, deps?: NexusDeps): Promise<Approver[]>;
+/** The ids of the passkeys that may answer now. Throws when they cannot be read. */
+export declare function approverIds(node: MbxNode, link: NexusLink, deps?: NexusDeps): Promise<string[]>;
 /** A caller that keeps a pending request may resume polling it without uploading it again. */
 export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & {
     agent: string;

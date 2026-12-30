@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { canonical, fingerprint, generateKeyPair, sha256, signData, verifyData } from "../src/crypto.ts";
 import { externalExposure, type Envelope } from "../src/envelope.ts";
 import { admittedNexusSender, nexusMailStatus, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
+import { writeNexusLink } from "../src/nexus-presence.ts";
 import type { MbxNode } from "../src/node.ts";
 import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
 import { buildStatelessEnvelope, sealStatelessEnvelope } from "../src/relay-stateless.ts";
@@ -180,6 +181,29 @@ test("T1176: a request nobody answered is made again after a day, once a day, an
   f.n.respond = (u) => ({ status: "approved", proof: late.answer({ id: u.request.id, hash: requestHash(u.request) }) });
   assert.equal((await f.connect()).ok, true);
   assert.equal(f.uploads.length, 3);
+});
+
+test("T1176: after seven requests without an answer the phone is left alone until a new passkey, a new link or a person starts it again", async (t) => {
+  const f = noOwner(t), day = async () => { await f.deps.sleep!(DAY); return f.connect(); };
+  const silent = async (from: number) => {
+    for (let i = from; i <= 7; i++) await day();
+    const n = f.uploads.length;
+    for (let i = 0; i < 3; i++) assert.match(((await day()) as { reason: string }).reason, /did not answer 7 requests/);
+    assert.equal(f.uploads.length, n, "nobody is asked any more");
+    assert.match(nexusMailStatus(f.node).detail, /asked 7 times .* agentmbx nexus mail ask/);
+    return n;
+  };
+  f.n.respond = () => ({ status: "pending", proof: null });
+  await f.connect();
+  assert.equal(await silent(2), 7);
+  Object.assign(f.p.approver, phone("phone-2").approver); // a passkey made later
+  assert.deepEqual(await day(), { ok: false, reason: "expired" });
+  assert.equal(await silent(2), 14, "it is asked seven times again");
+  writeNexusLink(f.node.home, ENROLMENT, "https://nexus.example.test", new Date(f.deps.now!())); // signed in again
+  await day();
+  assert.equal(await silent(2), 21);
+  assert.equal((await f.connect({ again: true })).ok, false); // a person asks
+  assert.equal(await silent(2), 28);
 });
 
 test("T1176: after a no, also one that could not be checked, or after off, a later day asks nobody", async (t) => {

@@ -70,6 +70,13 @@ export async function nexusApprovers(node: MbxNode, link: NexusLink, site: Site,
   return p.approvers.map((a) => ({ id: a.id, credential_id: a.raw_id, public_key: a.public_key_spki, revoked: false }));
 }
 
+/** The ids of the passkeys that may answer now. Throws when they cannot be read. */
+export async function approverIds(node: MbxNode, link: NexusLink, deps: NexusDeps = {}): Promise<string[]> {
+  const site = (deps.sites ?? SITES)[link.api_url];
+  if (!site) throw new Error("this computer is not signed in to CLEO");
+  return (await nexusApprovers(node, link, site, (deps.now ?? Date.now)() + 30_000, deps)).map((a) => a.id);
+}
+
 /** A caller that keeps a pending request may resume polling it without uploading it again. */
 export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & {
   agent: string; state?: () => string | null;
