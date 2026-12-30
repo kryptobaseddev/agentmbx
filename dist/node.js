@@ -14,7 +14,7 @@ import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScop
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { bindNexusMail, nexusMailRoute } from "./nexus-mail.js";
-import { addressesHere, addressesUnder, admittedNexusSender, nexusHostName, NEXUS_MAIL_ASK, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.js";
+import { addressesHere, addressesUnder, admittedNexusSender, nexusHostName, NEXUS_MAIL_ASK, nexusMailMisnamed, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.js";
 import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
@@ -1393,6 +1393,17 @@ export class MbxNode {
         const auth = storedEnv.authority ? checkAuthority(storedEnv, peer.owner_pubkey, this.revoked()) : null;
         const ourName = paired ? this.host : nexusHostName(this);
         const r = this.route(addressesUnder(this, ourName, e.to), true, new Set(e.meta.local_names ?? []), e.meta);
+        if (!paired && nexusMailMisnamed(this, ourName, e, r.local.size > 0)) {
+            // T1181: the relay has accepted it, so only a message tells the sender. Once, also when the relay hands it out again.
+            const key = `name-refused:${sha256(e.from + ":" + e.id)}`;
+            nexusMailRefused(this, e, "not certain that it is for this computer under its present name");
+            if (nexusMailRoute(this)?.host === via && !this.store.get(idempotencyKvKey("mbx", key)))
+                this.send({
+                    from: "mbx", to: [e.from], kind: "alert", subject: `Not delivered: ${e.subject}`,
+                    body: `Message ${e.id} was not delivered on this computer. Cleo Nexus calls it ${ourName} now, and it is not certain that the message was meant for it. Send it again to <agent>@${ourName} if it was.`,
+                }, undefined, undefined, undefined, undefined, { key });
+            return "rejected:Addressed to a name that is not certain to mean this computer. Resend to its present name.";
+        }
         const refusal = r.warnings.find(w => w.startsWith("TASK_PROJECT_"));
         if (refusalKey && refusal === "TASK_PROJECT_AMBIGUOUS") {
             // Relay acceptance precedes routing, so return the refusal to the verified sender once, even after replay.

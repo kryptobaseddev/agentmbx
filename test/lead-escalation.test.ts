@@ -756,3 +756,72 @@ test("T1179: the lookup of answered originals reads the covering index messages_
   const plan = w.n.store.db.prepare("EXPLAIN QUERY PLAN " + sql).all(w.n.host, w.office, "", "").map((r) => r.detail).join("\n");
   assert.match(plan, /SEARCH messages USING COVERING INDEX messages_reply \(from_addr=\?/, plan);
 });
+
+test("T1182: owner-signed mail never goes quiet by age; a backlog that only grew old is not called recovered", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const at = w.T0 + 900 * S, later = at + 3 * 3600 * S;
+  const copy = (age: number) => {
+    const id = w.mail(w.office, {}).envelope.id;
+    w.n.store.setDeliverySource(id, w.office, "forwarded", "gone", new Date(at - age).toISOString());
+    return id;
+  };
+  const copies = (ms: number) => projectLeadSignal(w.n, w.project, new Date(ms), { inspect: w.inspect }).backlog!.copies;
+  const pass = (ms: number) => { w.beat("boss", ms); w.set(ms); return w.fired(ms); };
+  pass(w.T0);
+  copy(OLD_COPY_MS - 2 * 3600 * S);
+  assert.deepEqual([...pass(at), ...pass(at + 60 * S)], ["notice", "reassign", "owner"]);
+  assert.equal(readEpisode(w.n, w.key)!.rungs.owner!.outcome, "sent");
+  // nobody opened it; it only passed seven days
+  assert.deepEqual(pass(later), []);
+  assert.equal(readEpisode(w.n, w.key), null);
+  const digest = w.fromMbx("owner").at(-1)!.body;
+  assert.match(digest, /still unread and only counted: 1 forwarded, older than 7 days \(backlog episode closed\)/);
+  assert.doesNotMatch(digest, /recovered/);
+
+  const signed = copy(30 * OLD_COPY_MS);
+  assert.deepEqual([copies(later).escalating, copies(later).old], [0, 2]);
+  w.n.store.db.prepare("UPDATE messages SET authority='{\"ok\":true}' WHERE id=?").run(signed);
+  assert.deepEqual([copies(later).escalating, copies(later).old], [1, 1]);
+});
+
+test("T1182: the digest does not call it recovered without a lead, or when another problem follows", (t) => {
+  const none = world(t);
+  none.mode("balanced");
+  allocateProjectMailbox(none.n, none.project);
+  const id = none.mail(none.office, {}).envelope.id;
+  none.n.store.setDeliverySource(id, none.office, "forwarded", "gone", new Date(none.T0 - OLD_COPY_MS + 7200 * S).toISOString());
+  for (const s of [0, 600, 1800, 3600, 3660]) { none.set(none.T0 + s * S); none.esc(none.T0 + s * S); }
+  assert.deepEqual([readEpisode(none.n, none.key)!.reason, readEpisode(none.n, none.key)!.rungs.owner!.outcome], ["vacant", "sent"]);
+  none.set(none.T0 + 10_800 * S); none.esc(none.T0 + 10_800 * S);
+  assert.equal(readEpisode(none.n, none.key), null);
+  assert.match(none.fromMbx("owner").at(-1)!.body, /only counted: 1 forwarded, older than 7 days \(vacant episode closed\)/);
+
+  const w = world(t), at = w.T0 + 4000 * S;
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const pass = (ms: number, beat = true) => { if (beat) w.beat("boss", ms); w.set(ms); return w.fired(ms); };
+  const alert = (received: number) => w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?")
+    .run(new Date(received).toISOString(), w.mail(w.office, { kind: "alert" }).envelope.id);
+  pass(w.T0);
+  alert(w.T0 + 100 * S);
+  pass(at); pass(at + 60 * S);
+  assert.equal(readEpisode(w.n, w.key)!.rungs.owner!.outcome, "sent");
+  pass(at + 1000 * S, false);
+  assert.equal(readEpisode(w.n, w.key)!.reason, "stale");
+  const digest = w.fromMbx("owner").at(-1)!.body;
+  assert.match(digest, /not over: backlog episode closed, now stale/);
+  assert.doesNotMatch(digest, /recovered/);
+
+  // The lead comes back while mail of a few seconds waits: ordinary mail is no new problem.
+  for (const s of [2000, 3800, 3900]) pass(at + s * S, false);
+  assert.equal(readEpisode(w.n, w.key)!.rungs.owner!.outcome, "sent");
+  w.n.store.db.prepare("UPDATE deliveries SET state='read' WHERE agent=?").run(w.office);
+  alert(at + 4990 * S);
+  pass(at + 5000 * S);
+  assert.equal(readEpisode(w.n, w.key), null);
+  assert.match(w.fromMbx("owner").at(-1)!.body, /recovered \(stale episode closed\)/);
+});

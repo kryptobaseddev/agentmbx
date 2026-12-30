@@ -19,6 +19,12 @@ export declare function addressesHere(node: MbxNode, e: {
 }, addresses: string[]): string[];
 /** The same for mail that comes in now, under the name `name`. */
 export declare function addressesUnder(node: MbxNode, name: string, addresses: string[]): string[];
+/**
+ * T1181: may mail that came in for `name` mean this computer by a name it no longer has? Nexus can give a former name, and
+ * the one we have now, to another computer. The relay queue is bound to our key, so mail for one name only is ours. Mail for
+ * several from before the last change does not say which of them was us. `reached`: a mailbox here gets it.
+ */
+export declare function nexusMailMisnamed(node: MbxNode, name: string, e: Envelope, reached: boolean): boolean;
 /** The one sender the owner admitted on this computer, or null. */
 export declare function admittedNexusSender(node: MbxNode): NexusSender | null;
 /** Is exactly this name under exactly this key admitted? Another nexus-* name under the same key is not. */

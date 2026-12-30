@@ -42,8 +42,8 @@ export const backlogPending = (b) => b ? b.pending + b.copies.escalating : 0;
 const LIVE_OTHER_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "o.");
 /** An unread copy nobody handled at its source. */
 const OPEN_COPY_SQL = "x.copy AND x.unread AND x.alone AND a.reply_to IS NULL";
-/** T1179: a request, task, decision or alert wants somebody, also without needs_reply. CASE short-circuits, so only an old open copy's envelope is read. */
-const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? AND m.kind IN ('message','reply','status') THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
+/** T1179: a request, task, decision, alert or owner-signed mail wants somebody, also without needs_reply (unanswered.ts). CASE short-circuits, so only an old open copy's envelope is read. */
+const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? AND m.kind IN ('message','reply','status') AND m.authority IS NULL THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
  *  T1173: group replies once per source using messages_reply. Multiple replies must not multiply a delivery. */
 export function officeBacklog(node, slot, now = Date.now()) {
@@ -202,11 +202,16 @@ export function runLeadEscalation(node, o = {}) {
         const res = { key: box.key, project, episode: null, reason: c?.reason ?? null, fired: [] };
         out.push(res);
         const same = prior && c && prior.reason === c.reason && prior.epoch === c.epoch && prior.holder === c.holder;
+        const ladder = escalationLadder(node, box.key), age = c ? t - c.since : 0;
+        // Unread office mail under a live lead is ordinary until the notice rung; only then is it an episode.
+        const ordinary = !same && c?.reason === "backlog" && age < ladder.notice_s * 1000;
         if (prior && !same) {
             // Recovery (or a new head/holder): the episode closes; a new one never inherits its timer or its sent rungs.
             node.store.tx(() => {
                 node.store.db.prepare("DELETE FROM kv WHERE k=?").run(episodeKey(box.key));
                 node.store.audit("lead.episode", { key: box.key, project, id: prior.id, reason: prior.reason, outcome: c ? "superseded" : "closed", rungs: Object.keys(prior.rungs),
+                    // T1182: another problem in its place, or copies that only grew old, is no recovery. A lead that came back is one.
+                    ...(c && !ordinary ? { next: c.reason } : (prior.reason === "backlog" || s.state === "none") && backlog?.copies.old ? { old: backlog.copies.old } : {}),
                     // The owner hears that a problem it was told about ended (in the digest); otherwise this is audit only.
                     notify: prior.rungs.owner?.outcome === "sent" ? "digest" : "audit" });
             });
@@ -214,9 +219,7 @@ export function runLeadEscalation(node, o = {}) {
         }
         if (!c)
             continue;
-        const ladder = escalationLadder(node, box.key), age = t - c.since;
-        // Unread office mail under a live lead is ordinary until the notice rung; only then is it an episode.
-        if (!same && c.reason === "backlog" && age < ladder.notice_s * 1000) {
+        if (ordinary) {
             res.reason = null;
             continue;
         }
@@ -414,9 +417,11 @@ export function deliverOwnerDigest(node, now = Date.now()) {
         const p = String(d.project ?? d.key ?? "");
         const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
             : r.event === "project.cutover" ? `${p}: ${d.op} ${d.source}${d.dest ? ` -> ${d.dest}` : ""}: ${d.outcome}`
-                : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
-                    : r.event === "lead.control" ? `${p}: ${d.control} ${d.before ?? "default"} -> ${d.after ?? "office"} by ${d.by ?? "the mode"}`
-                        : `${p}: ${d.summary ?? d.outcome}${d.command ? ` Approve: ${d.command}` : ""}`;
+                : r.event === "lead.episode" && d.next ? `${p}: not over: ${d.reason} episode closed, now ${d.next}`
+                    : r.event === "lead.episode" && d.old ? `${p}: no unread mail raises the alarm any more; still unread and only counted: ${d.old} forwarded, older than 7 days (${d.reason} episode closed)`
+                        : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
+                            : r.event === "lead.control" ? `${p}: ${d.control} ${d.before ?? "default"} -> ${d.after ?? "office"} by ${d.by ?? "the mode"}`
+                                : `${p}: ${d.summary ?? d.outcome}${d.command ? ` Approve: ${d.command}` : ""}`;
         items.push({ request: d.notify === "owner-request", line });
     }
     const advance = () => node.store.tx(() => { node.store.set(cursorKey, String(last)); node.store.set(atKey, iso(now)); });

@@ -17,7 +17,9 @@ import { NEXUS_HOST_RE, toB64u } from "./owner-approval.ts";
 export const NEXUS_UPDATING = "Cleo Nexus is being updated";
 /** The next step for a missing or changed sender approval. */
 export const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving computer to request phone approval.";
-const ADMITTED = "nexus.mail-sender", NAME = "nexus.host-name", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000, DAY_MS = 86_400_000;
+const ADMITTED = "nexus.mail-sender", NAME = "nexus.host-name", NAMED_AT = "nexus.host-name-since", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000, DAY_MS = 86_400_000;
+/** T1181: an off that came from Nexus and not from a person. The next look at Nexus says whether only a new name caused it. */
+const REVOKED = "nexus:";
 /** T1176: after this many requests in a row without an answer the owner is left alone. */
 const ASKS = "nexus.mail-asks", MAX_UNANSWERED = 7;
 /** from: only later requests count. approvers: the passkeys when the last request before the pause was made. stopped: that request. */
@@ -58,6 +60,21 @@ export function addressesUnder(node: MbxNode, name: string, addresses: string[])
   });
 }
 
+/** The clocks of Nexus and this computer may differ by as much as the relay allows. */
+const CLOCK_SKEW_MS = 300_000;
+
+/**
+ * T1181: may mail that came in for `name` mean this computer by a name it no longer has? Nexus can give a former name, and
+ * the one we have now, to another computer. The relay queue is bound to our key, so mail for one name only is ours. Mail for
+ * several from before the last change does not say which of them was us. `reached`: a mailbox here gets it.
+ */
+export function nexusMailMisnamed(node: MbxNode, name: string, e: Envelope, reached: boolean): boolean {
+  const hosts = new Set(e.to.map((x) => x.split("@")[1]).filter((h) => !h || !NEXUS_HOST_RE.test(h))); // undefined: a role, a task or everyone
+  if (!reached && !hosts.has(name) && [...hosts].some(Boolean)) return true;
+  const since = node.store.get(NAMED_AT);
+  return hosts.size > 1 && since !== undefined && !(Date.parse(e.ts) >= Date.parse(since) + CLOCK_SKEW_MS);
+}
+
 /** Every step towards Nexus carries the name, so a new one ends the approval, the route and what was signed under the old one. */
 function renameForNexus(node: MbxNode, name: string, reason = "renamed"): void {
   removeNexusSender(node, reason);
@@ -68,6 +85,7 @@ function renameForNexus(node: MbxNode, name: string, reason = "renamed"): void {
   if (name === nexusHostName(node)) return;
   if (name === node.host) db.prepare("DELETE FROM kv WHERE k=?").run(NAME);
   else node.store.set(NAME, name);
+  node.store.set(NAMED_AT, new Date().toISOString());
   node.store.audit("nexus.host-name", { name });
 }
 
@@ -122,7 +140,7 @@ export function removeNexusSender(node: MbxNode, reason = "removed"): boolean {
   return node.store.tx(() => {
     // Even with no sender yet, off must invalidate a phone answer still in flight.
     if (!["replaced", "unlinked", "renamed", "unusable-name"].includes(reason)) {
-      node.store.set(OFF, nonce());
+      node.store.set(OFF, (reason === "mail-approval-required" ? REVOKED : "") + nonce());
       node.store.db.prepare("DELETE FROM kv WHERE k=?").run(PENDING);
     }
     forgetNexusMail(node);
@@ -177,9 +195,10 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   if (!link) return { ok: false, reason: "this computer is not signed in to CLEO" };
   let context = mailContext(node, link);
   const changed = () => mailContext(node) !== context;
-  const off = node.store.get(OFF);
+  let off = node.store.get(OFF);
+  const revoked = !!off?.startsWith(REVOKED);
   let pending = node.store.get(PENDING);
-  if (off && !o.again && !pending) return { ok: false, reason: "Cleo Nexus mail and waking are off" };
+  if (off && !revoked && !o.again && !pending) return { ok: false, reason: "Cleo Nexus mail and waking are off" };
   const stale = { ok: false, reason: "The Nexus link or mail setting changed. No approval was applied." } as const;
   let namedSender: Awaited<ReturnType<typeof fetchNexusSender>>;
   try { namedSender = await fetchNexusSender(node, link, deps); } catch (e) {
@@ -196,11 +215,15 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
     return { ok: false, reason: (e as Error).message };
   }
   const { relay, name, ...s } = namedSender;
-  if (name !== nexusHostName(node)) node.store.tx(() => {
+  const renamed = name !== nexusHostName(node);
+  if (renamed || revoked) node.store.tx(() => {
     if (changed()) return;
-    renameForNexus(node, name);
+    // T1181: Nexus ended the approval because of the new name: ask under it. Under the same name it was the owner: stay off.
+    if (revoked && renamed) node.store.db.prepare("DELETE FROM kv WHERE k=?").run(OFF);
+    else if (revoked) node.store.set(OFF, nonce());
+    if (renamed) { renameForNexus(node, name); pending = undefined; }
+    off = node.store.get(OFF);
     context = mailContext(node, link);
-    pending = undefined;
   });
   if (changed() || name !== nexusHostName(node)) return stale;
   if (admittedNexusSender(node)) node.store.tx(() => {
