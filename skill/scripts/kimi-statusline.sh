@@ -11,8 +11,8 @@
 # A session never sees another session's line: the render is one cat of its own kimi-<sid>.line.
 set -f
 json=$(cat 2>/dev/null) || exit 0
-# Only the TOP-LEVEL "session_id" counts, and only when its value is a string (same scanner as the
-# statusline adapter: a nested key never selects another session's snapshot).
+# Only the TOP-LEVEL "session_id" or "sessionId" (Kimi 2.11, T1174) counts, and only when its value is a
+# string (same scanner as the statusline adapter: a nested key never selects another session's snapshot).
 sid=$(printf '%s' "$json" | LC_ALL=C awk '
 BEGIN { RS = "\001" }
 {
@@ -33,7 +33,7 @@ BEGIN { RS = "\001" }
     if (c == "{" || c == "[") { d++; if (d == 1 && c == "{") expectkey = 1; continue }
     if (c == "}" || c == "]") { d--; continue }
     if (d == 1 && c == ",") { expectkey = 1; key = ""; continue }
-    if (d == 1 && c == ":" && key == "session_id") want = 1
+    if (d == 1 && c == ":" && (key == "session_id" || key == "sessionId")) want = 1
   }
 }')
 # T1083: never blank. No usable session id: unknown. A stale or absent daemon heartbeat: (unknown).
