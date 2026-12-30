@@ -12,7 +12,7 @@ import { IdentityLeases, inspectLeaseProcess, type ProcessEvidence } from "../sr
 import { makeLead, storeLead } from "../src/lead-record.ts";
 import { GLOBAL_SCOPE, LEAD_ESCALATION_DEFAULT, effectiveMode, escalationLadder, makeLeadMode, modeGeneration, storeLeadMode, type EscalationLadder, type LeadMode } from "../src/lead-seat.ts";
 import { LEAD_REPLACE_STALE_MS, runLeadSuccession } from "../src/lead-succession.ts";
-import { deliverOwnerDigest, projectLeadSignal, readEpisode, runLeadEscalation } from "../src/lead-escalation.ts";
+import { deliverOwnerDigest, officeBacklog, OLD_COPY_MS, projectLeadSignal, readEpisode, runLeadEscalation } from "../src/lead-escalation.ts";
 import { projectLeadChecks } from "../src/doctor.ts";
 import { MbxNode } from "../src/node.ts";
 import { allocateProjectMailbox, slotFor } from "../src/project-mailbox.ts";
@@ -613,7 +613,7 @@ test("T970 AC2: BACKLOG and the lead escalation count original requests apart fr
   old(owned); old(fwd);
   const quiet = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.equal(quiet.signal, "ok", quiet.summary);
-  assert.deepEqual([quiet.backlog?.pending, quiet.backlog?.copies], [0, { pending: 2, unread: 2, escalating: 0, oldest_unread_at: null }]);
+  assert.deepEqual([quiet.backlog?.pending, quiet.backlog?.copies], [0, { pending: 2, unread: 2, escalating: 0, old: 0, oldest_unread_at: null }]);
   assert.match(quiet.summary, /2 forwarded copies apart \(2 unread, 0 escalating\)/);
   assert.deepEqual(w.fired(at), [], "copies alone never escalate");
   // One original request, unread past the notice rung: BACKLOG, with both counts.
@@ -662,7 +662,7 @@ test("T972 AC1/AC2: unread work forwarded from a dead mailbox into the office (i
   const forwardedAt = new Date(w.T0 + 100 * S).toISOString();
   w.n.store.db.prepare("UPDATE delivery_sources SET at=? WHERE msg_id=? AND agent=?").run(forwardedAt, sent, w.office);
   const sig = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
-  assert.deepEqual([sig.signal, sig.backlog?.pending, sig.backlog?.copies], ["backlog", 0, { pending: 1, unread: 1, escalating: 1, oldest_unread_at: forwardedAt }]);
+  assert.deepEqual([sig.signal, sig.backlog?.pending, sig.backlog?.copies], ["backlog", 0, { pending: 1, unread: 1, escalating: 1, old: 0, oldest_unread_at: forwardedAt }]);
   assert.match(sig.summary, new RegExp(`^BACKLOG: .*unread since ${forwardedAt} \\(0 original request\\(s\\) unread, 0 pending; 1 forwarded copies apart \\(1 unread, 1 escalating: no other live copy\\)\\)$`));
   const check = projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!;
   assert.match(check.label, /1 forwarded copies apart \(1 unread, 1 escalating: no other live copy\)$/);
@@ -671,12 +671,12 @@ test("T972 AC1/AC2: unread work forwarded from a dead mailbox into the office (i
   assert.match(w.fromMbx("boss")[0]!.body, /1 escalating: no other live copy/);
   // The original recipient gets a live copy back (unacked): the office copy no longer counts, so nothing counts twice.
   w.n.store.addDelivery(sent, "gone");
-  assert.deepEqual(projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }).backlog?.copies, { pending: 1, unread: 1, escalating: 0, oldest_unread_at: null });
+  assert.deepEqual(projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }).backlog?.copies, { pending: 1, unread: 1, escalating: 0, old: 0, oldest_unread_at: null });
   // T1173: acknowledging the original must not reopen the forwarded request.
   w.n.setDelivery(sent, "gone", "acked");
   const after = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.equal(after.signal, "ok", after.summary);
-  assert.deepEqual(after.backlog?.copies, { pending: 1, unread: 1, escalating: 0, oldest_unread_at: null });
+  assert.deepEqual(after.backlog?.copies, { pending: 1, unread: 1, escalating: 0, old: 0, oldest_unread_at: null });
 });
 
 test("T1173: handled forwards stay visible but only a distinct unanswered request ages and escalates", (t) => {
@@ -696,7 +696,7 @@ test("T1173: handled forwards stay visible but only a distinct unanswered reques
   reply("prior", answered, "result");
   w.n.store.tx(() => moveUnread(w.n, "prior", w.office, { authority: "owner", route: false }));
   const status = () => projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
-  assert.deepEqual(status().backlog?.copies, { pending: 2, unread: 1, escalating: 0, oldest_unread_at: null });
+  assert.deepEqual(status().backlog?.copies, { pending: 2, unread: 1, escalating: 0, old: 0, oldest_unread_at: null });
   assert.deepEqual(w.fired(at), []);
 
   const open = request();
@@ -704,9 +704,55 @@ test("T1173: handled forwards stay visible but only a distinct unanswered reques
   w.n.store.tx(() => moveUnread(w.n, "prior", w.office, { authority: "prune", project: w.key }));
   const forwardedAt = new Date(w.T0 + 100 * S).toISOString();
   w.n.store.setDeliverySource(open, w.office, "forwarded", "prior", forwardedAt);
-  assert.deepEqual(status().backlog?.copies, { pending: 3, unread: 2, escalating: 1, oldest_unread_at: forwardedAt });
+  assert.deepEqual(status().backlog?.copies, { pending: 3, unread: 2, escalating: 1, old: 0, oldest_unread_at: forwardedAt });
   const check = projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!;
   assert.match(check.label, /3 forwarded copies apart \(2 unread, 1 escalating: no other live copy\)/);
   assert.deepEqual(w.fired(at), ["notice"]);
   assert.deepEqual(w.fired(at), [], "each read of the same backlog must not re-fire the notice");
+});
+
+test("T1179: an old forwarded copy that asks for no reply is counted, not escalated; one that asks keeps escalating; no mail changes", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const at = w.T0 + 900 * S;
+  w.beat("boss", at); w.set(at);
+  // Forwarded copies without a delivery left at their source; `age` counts from the forward.
+  const copy = (age: number, needs_reply: boolean, kind?: "alert" | "request") => {
+    const id = w.mail(w.office, { needs_reply, kind }).envelope.id, since = new Date(at - age).toISOString();
+    w.n.store.setDeliverySource(id, w.office, "forwarded", "gone", since);
+    return { id, since };
+  };
+  const table = (name: string) => w.n.store.db.prepare(`SELECT * FROM ${name} ORDER BY msg_id, agent`).all();
+  const mail = () => ["deliveries", "delivery_sources", "delivery_archive"].map(table);
+  const status = () => projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
+
+  copy(OLD_COPY_MS + 1, false); copy(3 * OLD_COPY_MS, false);
+  const before = mail(), quiet = status();
+  assert.equal(quiet.signal, "ok", quiet.summary);
+  assert.deepEqual(quiet.backlog?.copies, { pending: 2, unread: 2, escalating: 0, old: 2, oldest_unread_at: null });
+  const line = /2 forwarded copies apart \(2 unread, 0 escalating; 2 older than 7 days that ask for nothing do not escalate: .*mbx_inbox \{"limit":200\}, then mbx_read or mbx_ack\)/;
+  assert.match(quiet.summary, line);
+  assert.match(projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!.label, line);
+  assert.deepEqual(w.fired(at), []);
+  assert.deepEqual(mail(), before, "nothing is marked read, archived or deleted");
+
+  const edge = copy(OLD_COPY_MS, false); // exactly seven days is not older than seven days
+  assert.deepEqual(status().backlog?.copies, { pending: 3, unread: 3, escalating: 1, old: 2, oldest_unread_at: edge.since });
+  const asks = copy(10 * OLD_COPY_MS, true);
+  assert.deepEqual(status().backlog?.copies, { pending: 4, unread: 4, escalating: 2, old: 2, oldest_unread_at: asks.since });
+  assert.equal(status().signal, "backlog");
+  assert.deepEqual(w.fired(at), ["notice", "reassign"], "its age never silences a copy that asks for a reply");
+  const alert = copy(20 * OLD_COPY_MS, false, "alert"), request = copy(30 * OLD_COPY_MS, false, "request");
+  assert.deepEqual(status().backlog?.copies, { pending: 6, unread: 6, escalating: 4, old: 2, oldest_unread_at: request.since }, `nor an alert or a request without needs_reply (${alert.id})`);
+});
+
+test("T1179: the lookup of answered originals reads the covering index messages_reply", (t) => {
+  const w = world(t);
+  let sql = "";
+  const db = { prepare: (q: string) => { sql = q; return w.n.store.db.prepare(q); } };
+  officeBacklog({ host: w.n.host, store: { db } } as never, w.office);
+  const plan = w.n.store.db.prepare("EXPLAIN QUERY PLAN " + sql).all(w.n.host, w.office, "", "").map((r) => r.detail).join("\n");
+  assert.match(plan, /SEARCH messages USING COVERING INDEX messages_reply \(from_addr=\?/, plan);
 });

@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread, ts);
 CREATE INDEX IF NOT EXISTS messages_received ON messages(received_at);
 CREATE INDEX IF NOT EXISTS messages_sender ON messages(from_addr, id);
+-- T1179: which messages one sender answered (officeBacklog), without reading each of its messages' rows. Additive: an older
+-- reader ignores it (no version change).
+CREATE INDEX IF NOT EXISTS messages_reply ON messages(from_addr, reply_to) WHERE reply_to IS NOT NULL;
 -- T961: the inbox pages by (ts, id) over a mailbox's deliveries; this covers that sort and the --from and --since filters, so the
 -- page is chosen without reading each message's row. Additive: an older reader ignores it (no version change).
 CREATE INDEX IF NOT EXISTS messages_page ON messages(id, ts, from_addr);

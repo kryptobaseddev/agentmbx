@@ -63,7 +63,7 @@ export function projectBacklog(node, caller, project, now = Date.now()) {
     const { deliveries, messages, urgent, unknownScope, digestCovered } = total;
     const result = { project, deliveries, messages, urgent, unknownScope, digestCovered };
     if (office) {
-        const { unread, copies } = officeBacklog(node, office);
+        const { unread, copies } = officeBacklog(node, office, now);
         const holders = memberMailboxStates(node, members.map(m => m.agent), now);
         // Keep conflicts, unconfirmed processes and overflow unknown. An idle binding
         // can resume on its next turn and must not count as offline.
