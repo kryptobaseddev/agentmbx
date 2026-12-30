@@ -50,7 +50,7 @@ import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocati
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
-import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
+import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, NoUserServiceManager, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
 import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, wakeTextFor, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
@@ -3019,7 +3019,10 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
         console.error(`daemon: ${check.label}; automatic daemon installation skipped. Run 'agentmbx doctor' and inspect the listener before installing or restarting.`);
         process.exitCode = 1;
       } else if (dryRun) console.log("would install and start the daemon service");
-      else { try { installService(node.home); } catch (e) { console.log(`daemon: install failed (${(e as Error).message}); run 'agentmbx daemon install' later`); process.exitCode = 1; } }
+      else { try { installService(node.home); } catch (e) {
+        if (e instanceof NoUserServiceManager) console.log(`daemon: ${e.message}. Start it yourself and keep it running, for example from your container or init system:\n    ${shJoin(ctx.cmd)} daemon`);
+        else { console.log(`daemon: install failed (${(e as Error).message}); run 'agentmbx daemon install' later`); process.exitCode = 1; }
+      } }
       node.close();
     }
   }

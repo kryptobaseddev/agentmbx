@@ -69,7 +69,9 @@ export async function nexusApprovers(node, link, site, until, deps = {}) {
 }
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export async function approveOnPhone(node, o, act, deps = {}) {
-    const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url], ownerKey = node.ownerPub;
+    const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];
+    // T1176: connecting mail uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
+    const ownerKey = node.ownerPub ?? (o.action.name === "mail.connect" ? node.key.publicKey : null);
     if (!link || !site)
         return { ok: false, reason: "this computer is not signed in to CLEO" };
     if (!ownerKey)
@@ -110,13 +112,20 @@ export async function approveOnPhone(node, o, act, deps = {}) {
         }
         if (s.status === "pending")
             continue;
+        // A no that cannot be checked changes nothing either, but it is kept as a no: the owner is not asked again by itself.
+        const end = (reason) => {
+            if (s.status === "denied")
+                node.store.db.prepare("UPDATE owner_approvals SET status='denied' WHERE id=? AND status='pending'").run(id);
+            return { ok: false, reason };
+        };
         if (s.status === "cancelled" || s.status === "expired" || !s.proof)
-            return { ok: false, reason: s.status === "approved" ? "Nexus sent no proof of the approval" : s.status };
+            return end(s.status === "approved" ? "Nexus sent no proof of the approval" : s.status);
         // What Nexus says and what the phone signed must be about this request and agree. applyApproval checks the signature.
         const a = Proof.safeParse(s.proof).data?.answer;
         if (!a || a.request !== id || a.request_hash !== hash || a.decision !== (s.status === "approved" ? "approve" : "deny"))
-            return { ok: false, reason: "the answer does not match the request" };
-        return applyApproval(node.store, s.proof, { ownerKey, executorKey: node.key.publicKey, site, state: o.state, now, approvers: () => nexusApprovers(node, link, site, until, deps) }, act);
+            return end("the answer does not match the request");
+        const r = await applyApproval(node.store, s.proof, { ownerKey, executorKey: node.key.publicKey, site, state: o.state, now, approvers: () => nexusApprovers(node, link, site, until, deps) }, act);
+        return r.ok ? r : end(r.reason);
     }
     return { ok: false, reason: "expired" };
 }

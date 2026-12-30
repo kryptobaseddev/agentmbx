@@ -10,7 +10,7 @@ import { generateKeyPair, verifyData } from "../src/crypto.ts";
 import { hostRequestMessage, writeNexusLink } from "../src/nexus-presence.ts";
 import { MbxNode } from "../src/node.ts";
 import { approveOnPhone, type NexusDeps } from "../src/owner-approval-nexus.ts";
-import { requestHash, toB64u, type ApprovalRequest } from "../src/owner-approval.ts";
+import { requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
 import { createOwnerKey } from "../src/owner.ts";
 import { phone, SITE } from "./fixtures/phone.ts";
 
@@ -19,9 +19,9 @@ type Upload = { request: ApprovalRequest; sig: string };
 /** What the stand-in Nexus does; each test changes one thing. */
 interface Behaviour { account: string; origin: string; revoked: boolean; failPosts: number; policyDown: boolean; respond: (u: Upload) => { status: string; proof: unknown } | number }
 
-async function setup(t: { after: (f: () => unknown) => void }) {
+async function setup(t: { after: (f: () => unknown) => void }, owner = true) {
   const home = mkdtempSync(join(tmpdir(), "mbx-phone-")), node = new MbxNode(home, { host: "alpha" });
-  createOwnerKey(home, "test-only-passphrase");
+  if (owner) createOwnerKey(home, "test-only-passphrase");
   const p = phone(), uploads: Upload[] = [], unsigned: string[] = [];
   const yes = (u: Upload) => ({ status: "approved", proof: p.answer({ id: u.request.id, hash: requestHash(u.request) }) as unknown });
   const n: Behaviour = { account: "acct-1", origin: SITE.origin, revoked: false, failPosts: 0, policyDown: false, respond: yes };
@@ -131,6 +131,18 @@ test("T16034: nothing waits past the expiry: not the pause, the upload, the poll
     assert.ok(Date.now() - began < 12_000, stuck);
   }
   assert.deepEqual(f.ran, []);
+});
+
+test("T1176: without an owner key everything but connecting mail still refuses, before anyone is asked", async (t) => {
+  const f = await setup(t, false), key = toB64u(generateKeyPair().publicKey), project = { project_id: "p1", project: "Trial", mode: "replace" as const };
+  const refused = { ok: false, reason: "this computer has no owner" };
+  assert.deepEqual(await f.ask(), refused);
+  for (const action of [
+    { name: "account-key.takeover", params: { old_key: key, new_key: toB64u(generateKeyPair().publicKey) } },
+    { name: "project-store.replace", params: { ...project, source: "backup", source_sha256: "a".repeat(64), changes_lost: 0 } },
+    { name: "project-cloud-key.replace", params: { ...project, old_fp: "a".repeat(64), new_fp: "b".repeat(64), sealed_items: 1, unreadable_after: 0 } },
+  ] as ApprovalAction[]) assert.deepEqual(await approveOnPhone(f.node, { action, agent: "trial-lead" }, () => assert.fail("must not run"), f.deps), refused, action.name);
+  assert.deepEqual([f.uploads, f.ran], [[], []]);
 });
 
 test("T16034: another account than the first one is refused, and an unlinked host makes no call", async (t) => {

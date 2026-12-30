@@ -69,7 +69,7 @@ Then restart your agent sessions so they load the `mbx` MCP server.
 
 `agentmbx setup`:
 1. Initializes this host if needed (host name: `scutil --get LocalHostName` on macOS, the hostname on Linux; override with `--host <name>`) and creates the host key.
-2. Installs and starts the daemon (launchd on macOS, systemd `--user` on Linux).
+2. Installs and starts the daemon (launchd on macOS, systemd `--user` on Linux). Without a systemd user session it prints the command to start the daemon yourself.
 3. Finds the agent CLIs on this machine (Claude Code, Codex, OpenCode, Kimi Code, Hermes, and Grok) and wires the MCP server and hooks into each.
 4. Installs the `agentmbx` skill, which teaches any agent the mailbox loop and the trust rules.
 

@@ -63,5 +63,8 @@ export declare function systemdUnit(o: {
 /** The daemon's PATH (T729): system Node first, so anything it spawns via `env node` never resolves a
  *  version manager's Node; mise shims stay last so CLIs installed only there still resolve for wakes. */
 export declare function servicePathEnv(home?: string): string;
+/** Linux without a systemd user session (a container, another init system): there is nothing to install the service into. */
+export declare class NoUserServiceManager extends Error {
+}
 export declare function installService(mbxHome: string): void;
 export declare function uninstallService(): void;
