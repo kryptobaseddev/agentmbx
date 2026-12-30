@@ -214,22 +214,23 @@ export function runLeadEscalation(node: MbxNode, o: { now?: Date; notify?: (subt
     const res: EscalationOutcome = { key: box.key, project, episode: null, reason: c?.reason ?? null, fired: [] };
     out.push(res);
     const same = prior && c && prior.reason === c.reason && prior.epoch === c.epoch && prior.holder === c.holder;
+    const ladder = escalationLadder(node, box.key), age = c ? t - c.since : 0;
+    // Unread office mail under a live lead is ordinary until the notice rung; only then is it an episode.
+    const ordinary = !same && c?.reason === "backlog" && age < ladder.notice_s * 1000;
     if (prior && !same) {
       // Recovery (or a new head/holder): the episode closes; a new one never inherits its timer or its sent rungs.
       node.store.tx(() => {
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(episodeKey(box.key));
         node.store.audit("lead.episode", { key: box.key, project, id: prior.id, reason: prior.reason, outcome: c ? "superseded" : "closed", rungs: Object.keys(prior.rungs),
           // T1182: another problem in its place, or copies that only grew old, is no recovery. A lead that came back is one.
-          ...(c ? { next: c.reason } : (prior.reason === "backlog" || s.state === "none") && backlog?.copies.old ? { old: backlog.copies.old } : {}),
+          ...(c && !ordinary ? { next: c.reason } : (prior.reason === "backlog" || s.state === "none") && backlog?.copies.old ? { old: backlog.copies.old } : {}),
           // The owner hears that a problem it was told about ended (in the digest); otherwise this is audit only.
           notify: prior.rungs.owner?.outcome === "sent" ? "digest" : "audit" });
       });
       res.closed = prior.id;
     }
     if (!c) continue;
-    const ladder = escalationLadder(node, box.key), age = t - c.since;
-    // Unread office mail under a live lead is ordinary until the notice rung; only then is it an episode.
-    if (!same && c.reason === "backlog" && age < ladder.notice_s * 1000) { res.reason = null; continue; }
+    if (ordinary) { res.reason = null; continue; }
     // The id names the project by a hash of its key (keys are long paths or uuids; a prefix is not unique), the epoch and the open time.
     let ep: Episode = same ? prior! : { id: `${createHash("sha256").update(box.key).digest("hex").slice(0, 16)}:${c.epoch}:${t}`, key: box.key, project, reason: c.reason, epoch: c.epoch, holder: c.holder, since: iso(c.since), opened_at: iso(t), rungs: {} };
     if (!same) node.store.tx(() => { writeEpisode(node, ep); node.store.audit("lead.episode", { key: box.key, project, id: ep.id, reason: ep.reason, outcome: "opened", since: ep.since, epoch: ep.epoch, notify: "audit" }); });
