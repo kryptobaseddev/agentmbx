@@ -18,6 +18,7 @@ export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> 
         id: string;
         exp: string;
         hash: string;
+        owner_key?: string;
     };
     onCreated?: (id: string) => void;
     cancelled?: () => boolean;

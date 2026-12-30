@@ -3,7 +3,7 @@
 // Nexus cannot sign for a phone, and anything unexpected from it ends in "nothing changed". It is trusted for one thing: the
 // list of approvers. Whoever controls the owner's account (or Nexus) can add a phone of their own.
 import { z } from "zod";
-import { applyApproval, createApproval, requestHash, type ApprovalAction, type ApprovalContext, type ApprovalInput, type ApprovalResult, type Approver } from "./owner-approval.ts";
+import { applyApproval, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalContext, type ApprovalInput, type ApprovalResult, type Approver } from "./owner-approval.ts";
 import { readNexusLink, signHostRequest, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
 import type { NexusDeps } from "./nexus-types.ts";
@@ -80,7 +80,7 @@ export async function approverIds(node: MbxNode, link: NexusLink, deps: NexusDep
 /** A caller that keeps a pending request may resume polling it without uploading it again. */
 export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> & {
   agent: string; state?: () => string | null;
-  resume?: { id: string; exp: string; hash: string };
+  resume?: { id: string; exp: string; hash: string; owner_key?: string };
   onCreated?: (id: string) => void;
   cancelled?: () => boolean;
 };
@@ -89,7 +89,9 @@ export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> 
 export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
   const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];
   // T1176: connecting mail uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
-  const ownerKey = node.ownerPub ?? (o.action.name === "mail.connect" ? node.key.publicKey : null);
+  // Such a request stays good when an owner key is made while it waits.
+  const mail = o.action.name === "mail.connect", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
+  const ownerKey = (ownNamed ? null : node.ownerPub) ?? (mail ? node.key.publicKey : null);
   if (!link || !site) return { ok: false, reason: "this computer is not signed in to CLEO" };
   if (!ownerKey) return { ok: false, reason: "this computer has no owner" };
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));

@@ -162,7 +162,7 @@ export async function connectNexusSender(node, o = {}, deps = {}) {
     const pendingId = pending?.split(":", 1)[0];
     if (pendingId && pending !== binding(pendingId))
         markUnsent(pendingId);
-    const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
+    const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.owner_key') AS owner_key, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
     WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named);
     const now = (deps.now ?? Date.now)(), waiting = last?.status === "pending";
     const resume = !o.again && last && waiting && Date.parse(last.exp) > now && pending === binding(last.id) ? last : undefined;
@@ -176,7 +176,10 @@ export async function connectNexusSender(node, o = {}, deps = {}) {
     else if (last && due) {
         const asks = readAsks(node), { n } = node.store.db.prepare(`SELECT count(*) AS n FROM owner_approvals WHERE status='pending' AND ${MAIL_CONNECT}
       AND json_extract(request,'$.iat')>=? AND json_extract(request,'$.iat')>?`).get(...named, link.linked_at, asks.from ?? "");
-        if (n >= MAX_UNANSWERED) {
+        // Read before the last request goes out, so that a passkey made at any time after it counts as new.
+        if (n === MAX_UNANSWERED - 1)
+            node.store.set(ASKS, JSON.stringify({ from: asks.from, approvers: await approverIds(node, link, deps).catch(() => []) }));
+        else if (n >= MAX_UNANSWERED) {
             let approvers;
             try {
                 approvers = await approverIds(node, link, deps);
@@ -186,10 +189,9 @@ export async function connectNexusSender(node, o = {}, deps = {}) {
             }
             if (changed())
                 return stale;
-            const known = asks.stopped === last.id ? asks.approvers ?? [] : approvers;
-            if (approvers.every((a) => known.includes(a))) {
+            if (approvers.every((a) => asks.approvers?.includes(a))) {
                 if (asks.stopped !== last.id)
-                    node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id, approvers }));
+                    node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id }));
                 return { ok: false, reason: `the owner did not answer ${MAX_UNANSWERED} requests about ${s.host} and is not asked again by itself` };
             }
             node.store.set(ASKS, JSON.stringify({ from: last.iat }));

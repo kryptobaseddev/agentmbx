@@ -9,6 +9,7 @@ import { admittedNexusSender, nexusMailStatus, nexusSenderAdmitted, NEXUS_UPDATI
 import { writeNexusLink } from "../src/nexus-presence.ts";
 import type { MbxNode } from "../src/node.ts";
 import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
+import { createOwnerKey } from "../src/owner.ts";
 import { buildStatelessEnvelope, sealStatelessEnvelope } from "../src/relay-stateless.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import { relayOpen, relayReceive } from "../src/relay-v2.ts";
@@ -204,6 +205,29 @@ test("T1176: after seven requests without an answer the phone is left alone unti
   assert.equal(await silent(2), 21);
   assert.equal((await f.connect({ again: true })).ok, false); // a person asks
   assert.equal(await silent(2), 28);
+  // A passkey made after the seventh request, but before the daily look that would have stopped, counts as new too.
+  await f.connect({ again: true });
+  for (let i = 2; i <= 7; i++) await day();
+  assert.equal(f.uploads.length, 35);
+  const late = phone("phone-3");
+  Object.assign(f.p.approver, late.approver);
+  f.n.respond = (u) => ({ status: "approved", proof: late.answer({ id: u.request.id, hash: requestHash(u.request) }) });
+  assert.equal((await day()).ok, true);
+  assert.equal(f.uploads.length, 36);
+});
+
+test("T1176: a yes still counts when an owner key was made while the request waited and AgentMBX restarted", async (t) => {
+  const f = noOwner(t), { sleep } = f.deps;
+  f.n.respond = () => ({ status: "pending", proof: null });
+  f.deps.sleep = async () => { throw new Error("stopped"); };
+  await assert.rejects(f.connect(), /stopped/);
+  createOwnerKey(f.node.home, "test-only-passphrase");
+  assert.ok(f.node.ownerPub);
+  Object.assign(f.deps, { sleep });
+  f.n.respond = f.yes;
+  assert.equal((await f.connect()).ok, true);
+  assert.equal(f.uploads.length, 1, "nobody is asked twice");
+  assert.equal(f.uploads[0]!.request.owner_key, toB64u(f.node.key.publicKey));
 });
 
 test("T1176: after a no, also one that could not be checked, or after off, a later day asks nobody", async (t) => {

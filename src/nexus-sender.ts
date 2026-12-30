@@ -20,7 +20,7 @@ export const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving comp
 const ADMITTED = "nexus.mail-sender", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000, DAY_MS = 86_400_000;
 /** T1176: after this many requests in a row without an answer the owner is left alone. */
 const ASKS = "nexus.mail-asks", MAX_UNANSWERED = 7;
-/** from: only later requests count. stopped: the last request before the pause, with the passkeys known then. */
+/** from: only later requests count. approvers: the passkeys when the last request before the pause was made. stopped: that request. */
 interface Asks { from?: string; stopped?: string; approvers?: string[] }
 const readAsks = (node: MbxNode): Asks => { try { return JSON.parse(node.store.get(ASKS) ?? "{}") as Asks; } catch { return {}; } };
 const DEVICE_CONNECT = `json_extract(request,'$.action.name')='mail.connect' AND json_extract(request,'$.action.params.device')=?`;
@@ -150,8 +150,8 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   // A new login invalidates the old link's pending request. A recorded denial still counts.
   const pendingId = pending?.split(":", 1)[0];
   if (pendingId && pending !== binding(pendingId)) markUnsent(pendingId);
-  const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
-    WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named) as { id: string; hash: string; status: string; iat: string; exp: string } | undefined;
+  const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.owner_key') AS owner_key, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
+    WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named) as { id: string; hash: string; status: string; owner_key: string; iat: string; exp: string } | undefined;
   const now = (deps.now ?? Date.now)(), waiting = last?.status === "pending";
   const resume = !o.again && last && waiting && Date.parse(last.exp) > now && pending === binding(last.id) ? last : undefined;
   const due = last && waiting && now >= Math.max(Date.parse(last.exp), Date.parse(last.iat) + DAY_MS);
@@ -163,13 +163,14 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   else if (last && due) {
     const asks = readAsks(node), { n } = node.store.db.prepare(`SELECT count(*) AS n FROM owner_approvals WHERE status='pending' AND ${MAIL_CONNECT}
       AND json_extract(request,'$.iat')>=? AND json_extract(request,'$.iat')>?`).get(...named, link.linked_at, asks.from ?? "") as { n: number };
-    if (n >= MAX_UNANSWERED) {
+    // Read before the last request goes out, so that a passkey made at any time after it counts as new.
+    if (n === MAX_UNANSWERED - 1) node.store.set(ASKS, JSON.stringify({ from: asks.from, approvers: await approverIds(node, link, deps).catch(() => []) }));
+    else if (n >= MAX_UNANSWERED) {
       let approvers: string[];
       try { approvers = await approverIds(node, link, deps); } catch (e) { return { ok: false, reason: (e as Error).message }; }
       if (changed()) return stale;
-      const known = asks.stopped === last.id ? asks.approvers ?? [] : approvers;
-      if (approvers.every((a) => known.includes(a))) {
-        if (asks.stopped !== last.id) node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id, approvers }));
+      if (approvers.every((a) => asks.approvers?.includes(a))) {
+        if (asks.stopped !== last.id) node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id }));
         return { ok: false, reason: `the owner did not answer ${MAX_UNANSWERED} requests about ${s.host} and is not asked again by itself` };
       }
       node.store.set(ASKS, JSON.stringify({ from: last.iat }));

@@ -3,7 +3,7 @@
 // Nexus cannot sign for a phone, and anything unexpected from it ends in "nothing changed". It is trusted for one thing: the
 // list of approvers. Whoever controls the owner's account (or Nexus) can add a phone of their own.
 import { z } from "./vendor/zod.js";
-import { applyApproval, createApproval, requestHash } from "./owner-approval.js";
+import { applyApproval, createApproval, requestHash, toB64u } from "./owner-approval.js";
 import { readNexusLink, signHostRequest } from "./nexus-presence.js";
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
@@ -78,7 +78,9 @@ export async function approverIds(node, link, deps = {}) {
 export async function approveOnPhone(node, o, act, deps = {}) {
     const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];
     // T1176: connecting mail uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
-    const ownerKey = node.ownerPub ?? (o.action.name === "mail.connect" ? node.key.publicKey : null);
+    // Such a request stays good when an owner key is made while it waits.
+    const mail = o.action.name === "mail.connect", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
+    const ownerKey = (ownNamed ? null : node.ownerPub) ?? (mail ? node.key.publicKey : null);
     if (!link || !site)
         return { ok: false, reason: "this computer is not signed in to CLEO" };
     if (!ownerKey)
