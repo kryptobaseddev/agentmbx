@@ -77,8 +77,8 @@ const LIVE_OTHER_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "o.");
 
 /** An unread copy nobody handled at its source. */
 const OPEN_COPY_SQL = "x.copy AND x.unread AND x.alone AND a.reply_to IS NULL";
-/** T1179: a request, task, decision or alert wants somebody, also without needs_reply. CASE short-circuits, so only an old open copy's envelope is read. */
-const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? AND m.kind IN ('message','reply','status') THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
+/** T1179: a request, task, decision, alert or owner-signed mail wants somebody, also without needs_reply (unanswered.ts). CASE short-circuits, so only an old open copy's envelope is read. */
+const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? AND m.kind IN ('message','reply','status') AND m.authority IS NULL THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
 
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
  *  T1173: group replies once per source using messages_reply. Multiple replies must not multiply a delivery. */
@@ -219,6 +219,8 @@ export function runLeadEscalation(node: MbxNode, o: { now?: Date; notify?: (subt
       node.store.tx(() => {
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(episodeKey(box.key));
         node.store.audit("lead.episode", { key: box.key, project, id: prior.id, reason: prior.reason, outcome: c ? "superseded" : "closed", rungs: Object.keys(prior.rungs),
+          // T1182: copies that only grew old are not a recovery.
+          ...(!c && prior.reason === "backlog" && backlog?.copies.old ? { old: backlog.copies.old } : {}),
           // The owner hears that a problem it was told about ended (in the digest); otherwise this is audit only.
           notify: prior.rungs.owner?.outcome === "sent" ? "digest" : "audit" });
       });
@@ -385,7 +387,8 @@ export function deliverOwnerDigest(node: MbxNode, now = Date.now()): string | nu
     const p = String(d.project ?? d.key ?? "");
     const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
       : r.event === "project.cutover" ? `${p}: ${d.op} ${d.source}${d.dest ? ` -> ${d.dest}` : ""}: ${d.outcome}`
-        : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
+        : r.event === "lead.episode" && d.old ? `${p}: no unread mail raises the alarm any more; ${d.old} forwarded copies older than 7 days are still unread and only counted (${d.reason} episode closed)`
+          : r.event === "lead.episode" ? `${p}: recovered (${d.reason} episode closed)`
           : r.event === "lead.control" ? `${p}: ${d.control} ${d.before ?? "default"} -> ${d.after ?? "office"} by ${d.by ?? "the mode"}`
           : `${p}: ${d.summary ?? d.outcome}${d.command ? ` Approve: ${d.command}` : ""}`;
     items.push({ request: d.notify === "owner-request", line });

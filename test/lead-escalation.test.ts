@@ -756,3 +756,33 @@ test("T1179: the lookup of answered originals reads the covering index messages_
   const plan = w.n.store.db.prepare("EXPLAIN QUERY PLAN " + sql).all(w.n.host, w.office, "", "").map((r) => r.detail).join("\n");
   assert.match(plan, /SEARCH messages USING COVERING INDEX messages_reply \(from_addr=\?/, plan);
 });
+
+test("T1182: owner-signed mail never goes quiet by age; a backlog that only grew old is not called recovered", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const at = w.T0 + 900 * S, later = at + 3 * 3600 * S;
+  const copy = (age: number) => {
+    const id = w.mail(w.office, {}).envelope.id;
+    w.n.store.setDeliverySource(id, w.office, "forwarded", "gone", new Date(at - age).toISOString());
+    return id;
+  };
+  const copies = (ms: number) => projectLeadSignal(w.n, w.project, new Date(ms), { inspect: w.inspect }).backlog!.copies;
+  const pass = (ms: number) => { w.beat("boss", ms); w.set(ms); return w.fired(ms); };
+  pass(w.T0);
+  copy(OLD_COPY_MS - 2 * 3600 * S);
+  assert.deepEqual([...pass(at), ...pass(at + 60 * S)], ["notice", "reassign", "owner"]);
+  assert.equal(readEpisode(w.n, w.key)!.rungs.owner!.outcome, "sent");
+  // nobody opened it; it only passed seven days
+  assert.deepEqual(pass(later), []);
+  assert.equal(readEpisode(w.n, w.key), null);
+  const digest = w.fromMbx("owner").at(-1)!.body;
+  assert.match(digest, /1 forwarded copies older than 7 days are still unread and only counted \(backlog episode closed\)/);
+  assert.doesNotMatch(digest, /recovered/);
+
+  const signed = copy(30 * OLD_COPY_MS);
+  assert.deepEqual([copies(later).escalating, copies(later).old], [0, 2]);
+  w.n.store.db.prepare("UPDATE messages SET authority='{\"ok\":true}' WHERE id=?").run(signed);
+  assert.deepEqual([copies(later).escalating, copies(later).old], [1, 1]);
+});
