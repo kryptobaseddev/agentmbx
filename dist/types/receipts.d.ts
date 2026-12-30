@@ -1,4 +1,5 @@
 import { type ProcessEvidence } from "./identity-leases.ts";
+import { type AnswerWait } from "./answer-wait.ts";
 import { type LivenessState } from "./liveness.ts";
 import { type MbxNode, type RouteTarget } from "./node.ts";
 import { type MessageRow, type Store } from "./store.ts";
@@ -53,6 +54,8 @@ export interface DeliveryReceipt {
     liveness: string;
     /** T642: the wake was admitted into a turn already running, so it waits for that turn (or the session's next tool result). */
     wake?: string;
+    /** T1175: unread while the session waits for its person; "unknown" only on untaken mail whose harness does not say. */
+    waiting?: AnswerWait;
     outbox?: {
         attempts: number;
         last_error_code: string | null;
@@ -66,7 +69,9 @@ export declare const receiptRank: (s: ReceiptTruth) => number;
 /** What a receipt row proves, never more: metadata reads and administrative returns are named for what they are. */
 export declare function receiptTruth(r: Pick<DeliveryReceipt, "state" | "note">): ReceiptTruth;
 /** `live` shares each mailbox's liveness between the messages of one answer: working it out can read processes and files. */
-export declare function deliveryReceipts(node: MbxNode, m: MessageRow, now?: number, live?: Map<string, Pick<MailboxLiveness, "detail" | "state">>): DeliveryReceipt[];
+export declare function deliveryReceipts(node: MbxNode, m: MessageRow, now?: number, live?: Map<string, Pick<MailboxLiveness, "detail" | "state"> & {
+    waiting?: AnswerWait;
+}>): DeliveryReceipt[];
 /** One line per recipient, for thread views. */
 export declare const receiptLine: (r: DeliveryReceipt) => string;
 export declare const OWN_DELIVERY_LIMIT = 100;

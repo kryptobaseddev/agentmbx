@@ -6,6 +6,7 @@
 // Access: the sender's own identity lease, or the per-message receipt token a lease-free send returns. Read-only.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonical, fingerprint, signData, verifyData } from "./crypto.js";
+import { answerWaitText } from "./answer-wait.js";
 import { deliveryReceipts, receiptRank as rank, receiptTruth } from "./receipts.js";
 const tokenKey = (id) => `receipt-token:${id}`;
 const hash = (t) => createHash("sha256").update(t).digest("hex");
@@ -91,6 +92,6 @@ export async function waitForReceipts(look, state, waitMs, busy, sleep = (ms) =>
 }
 export function receiptsText(x) {
     return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
-        ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
+        ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}${r.waiting ? `; ${answerWaitText(r.waiting)}` : ""}`
             + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`)].join("\n");
 }

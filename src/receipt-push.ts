@@ -8,13 +8,16 @@
 // Truth is stricter than the raw state: a metadata (body-withheld) read is "inspected", not read; an administrative return or
 // a stranded-mail cleanup is "returned", not an agent ACK; forwarding keeps the copy's state. Nothing here is proof of work.
 import { createHash } from "node:crypto";
+import { answerWait, type AnswerWait } from "./answer-wait.ts";
 import { ulid } from "./crypto.ts";
 import type { Envelope } from "./envelope.ts";
 import { sendOnce, takeBudget } from "./lead-escalation.ts";
 import type { MbxNode } from "./node.ts";
 import { deliveryReceipts, type DeliveryReceipt, receiptRank as rank, receiptTruth, type ReceiptTruth } from "./receipts.ts";
 export { receiptTruth, type ReceiptTruth, TRUTH_ORDER } from "./receipts.ts";
-import type { MessageRow } from "./store.ts";
+import { leadAgentOf } from "./project-mailbox.ts";
+import { isSlotName } from "./project-slot.ts";
+import { LIVE_DELIVERY_SQL, type MessageRow } from "./store.ts";
 
 const fail = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
 export const PUSH_STATES = ["delivered", "read", "acked"] as const;
@@ -130,4 +133,48 @@ export function outstandingReceipts(node: MbxNode, agent: string, limit = 20): {
       if (rank(t) < rank("read") || t === "returned") items.push({ id: m.id, recipient: r.address, truth: t, at: r.updated_at, note: r.note, on_behalf_of: label(m) });
     }
   return { total: items.length, items: items.slice(0, limit), truncated: items.length > limit };
+}
+
+/** T1175: how long a dialog is open and a request unread before its sender is told. Most dialogs are answered sooner. */
+export const ANSWER_WAIT_AFTER_MS = 5 * 60_000;
+/**
+ * Tell the sender of an unread request once per message that the recipient's session waits for its person. One status (it wakes
+ * nobody and never reaches the owner) lists every such message of a sender, within the T596 budget; what the budget holds back is
+ * told later if it is still true. Only a sender on this host or on a paired host of the same owner is told.
+ */
+export function runAnswerWaitNotices(node: MbxNode, now = Date.now()): string[] {
+  const at = (ms: number) => new Date(ms).toISOString();
+  const rows = node.store.db.prepare(`SELECT m.id, m.from_addr sender, d.agent mailbox FROM deliveries d JOIN messages m ON m.id=d.msg_id
+    WHERE d.state IN ('delivered','notified') AND d.agent<>'owner' AND m.received_at BETWEEN ? AND ? AND ${LIVE_DELIVERY_SQL}
+      AND (m.kind IN ('request','task','decision') OR json_extract(m.envelope,'$.needs_reply')=1) ORDER BY m.id`)
+    .all(at(now - 86_400_000), at(now - ANSWER_WAIT_AFTER_MS)) as { id: string; sender: string; mailbox: string }[];
+  const waits = new Map<string, AnswerWait>(), due = new Map<string, { id: string; reader: string; since: string; marker: string }[]>();
+  for (const r of rows) {
+    const [name, host] = r.sender.split("@"), marker = `answer-wait-told:${r.id}:${r.mailbox}`;
+    if (name === "mbx" || name === "owner" || node.store.get(marker) !== undefined) continue;
+    if (host === node.host ? !node.knownLocalName(name) : !node.sameOwner(host).ok) continue;
+    const reader = isSlotName(r.mailbox) ? leadAgentOf(node, r.mailbox, new Date(now)) : r.mailbox;
+    if (!reader || r.sender === `${reader}@${node.host}`) continue;
+    let w = waits.get(reader);
+    if (!w) waits.set(reader, w = answerWait(node, reader, now));
+    if (w.state !== "waiting" || now - Date.parse(w.since) < ANSWER_WAIT_AFTER_MS) continue;
+    due.set(r.sender, [...(due.get(r.sender) ?? []), { id: r.id, reader, since: w.since, marker }]);
+  }
+  const out: string[] = [];
+  for (const [sender, all] of due) {
+    if (!takeBudget(node, sender, "answer-wait", now)) continue;
+    const list = all.slice(0, PUSH_LINES), key = createHash("sha256").update(list.map((x) => x.marker).join("\n")).digest("hex").slice(0, 32);
+    node.store.tx(() => {
+      list.forEach((x) => node.store.set(x.marker, at(now))); // before the notice: at most one per message
+      node.store.db.prepare("DELETE FROM kv WHERE k GLOB 'answer-wait-told:*' AND v<?").run(at(now - 2 * 86_400_000)); // only mail of one day is looked at
+    });
+    try {
+      sendOnce(node, `answer-wait:${key}`, { to: [sender], kind: "status", subject: `Not read yet: ${list[0].reader}@${node.host} waits for an answer from its person`,
+        body: `These messages of yours are stored but unread, because the recipient's session has a question or permission dialog open:\n${list.map((x) => `- ${x.id} to ${x.reader}@${node.host}, waiting since ${x.since.slice(0, 19)}Z`).join("\n")}\n`
+          + "It reads mail once its person has answered. Do not send them again. This notice comes once per message." });
+    } catch { node.store.tx(() => list.forEach((x) => node.store.db.prepare("DELETE FROM kv WHERE k=?").run(x.marker))); continue; } // not sent: a later pass tries again
+    node.store.audit("answer_wait.notice", { to: sender, count: list.length, notify: "audit" });
+    out.push(sender);
+  }
+  return out;
 }

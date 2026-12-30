@@ -2,6 +2,7 @@
 
 ## 0.5.134
 
+- **A session that waits for its person is shown as such (T1175).** A Claude Code session with an open question or permission dialog reads no mail, but its mailbox looked healthy. `agentmbx doctor wake` and the receipt of an unread message now say that it waits for an answer, and since when. The sender of a request that stays unread gets one quiet notice per message after five minutes, at most three a day. The state comes from Claude Code itself and ends with the dialog; no text of the question is read or stored. From the other harnesses AgentMBX gets no such signal yet, so it reports them as unknown, never as waiting. No hook or setting changes.
 - **A worker can hand back its mailbox after the project's lead changed (T1183).** A worker that ended after a new lead took over got `LEAD_EPOCH_STALE` and kept its mailbox. A release that carries the proof of its own claim (`expected_generation` with the epoch of that claim) now works over MCP, the command line and daemon RPC, and its result names that epoch. The mailbox of the present lead is still released only at the present epoch, also when the lead record cannot be verified. A name that was claimed again answers `LEAD_CLAIM_STALE`, and a release without the proof is checked as before.
 
 ## 0.5.133

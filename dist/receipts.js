@@ -2,6 +2,7 @@
 // "stored in a mailbox" for "an agent will see it". Liveness is one answer from liveness.ts (T699): the lease, the
 // session binding and the serve kind together. Native push eligibility uses the dispatcher's exact lease/binding guard.
 import { identityLeaseStatus, inspectLeaseProcess } from "./identity-leases.js";
+import { answerWait, answerWaitText } from "./answer-wait.js";
 import { agentLiveness, agentLivenessBatch } from "./liveness.js";
 import { GROK_NO_PUSH } from "./node.js";
 import { LIVE_DELIVERY_SQL } from "./store.js";
@@ -276,10 +277,13 @@ export function deliveryReceipts(node, m, now = Date.now(), live = new Map()) {
         let seen = live.get(d.agent);
         if (!seen)
             live.set(d.agent, seen = d.agent === "owner" ? { state: "live", detail: "the owner" } : mailboxLiveness(node, d.agent, now));
-        const behind = d.state === "delivered" || d.state === "notified" ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
+        const unread = d.state === "delivered" || d.state === "notified";
+        const behind = unread ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
+        const waiting = unread && d.agent !== "owner" && seen.state !== "offline" && seen.state !== "conflict" ? seen.waiting ??= answerWait(node, d.agent, now) : null;
         return { address: `${d.agent}@${node.host}`, state: d.state, updated_at: d.updated_at, note: d.note, did: dids.get(d.agent) ?? null,
             liveness: `${seen.state}: ${seen.detail}`,
-            ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}) };
+            ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}),
+            ...(waiting?.state === "waiting" || (waiting?.state === "unknown" && d.note === "untaken") ? { waiting } : {}) };
     });
     const rows = [...local, ...remoteDeliveryReceipts(node, m)];
     for (const row of rows) {
@@ -316,7 +320,7 @@ function remoteDeliveryReceipts(node, m) {
 // Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice. "untaken" (T801) means a session
 // wake was accepted but the session has not read the mail for UNTAKEN_AFTER_MS.
 export const receiptLine = (r) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
-    + `${r.wake ? ` · ${r.wake}` : ""}`
+    + `${r.wake ? ` · ${r.wake}` : ""}${r.waiting ? ` · ${answerWaitText(r.waiting)}` : ""}`
     + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 const DELIVERY_RANKS = new Set(["queued", "delivered", "notified", "read", "acked"]);
 export const OWN_DELIVERY_LIMIT = 100;

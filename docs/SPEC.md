@@ -209,7 +209,10 @@ for owner policy. Older receivers ignore the field.
 [--rate 12/1h]` signs a wake-only capability (level ask, no classes): matching
 mail may wake the recipient on any provider within the per-sender rate, and
 grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
-decision read-only.
+decision read-only. It also says whether the session waits for its person
+(`waiting_for_answer`: `waiting` with `since`, `not-waiting` or `unknown`; T1175).
+Only Claude Code's own session status can say `waiting`; other harnesses are
+`unknown`. An unread message's receipt carries the same as `waiting`.
 
 Same owner wakes by default (TBD-WAKE). With no wake policy, a sender may wake
 the recipient when it is under this host's owner on verifiable evidence: this

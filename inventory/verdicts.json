@@ -1400,6 +1400,14 @@
     "lead-controls.test.ts"
    ]
   },
+  "daemon-job:runAnswerWaitNotices@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1175 tells the sender of an unread request once per message that the recipient's session waits for its person (src/receipt-push.ts).",
+   "tests": [
+    "answer-wait.test.ts"
+   ]
+  },
   "daemon-job:runLeadEscalation@60s": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -2063,6 +2071,14 @@
    "reason": "Imported by cli.ts and mcp.ts; holds the Antigravity hook wire translation (agyHookInput, agyStopEligible, agyHookOutput, watcher texts). It has the same shape as hermes-hook.ts, but each maps a different provider protocol.",
    "tests": [
     "agy-harness.test.ts"
+   ]
+  },
+  "module:src/answer-wait.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1175 reads whether a session waits for its person. Imported by receipts.ts, receipt-push.ts, receipt-query.ts, wake-explain.ts and mcp.ts.",
+   "tests": [
+    "answer-wait.test.ts"
    ]
   },
   "module:src/bind-ticket.ts": {
