@@ -634,7 +634,7 @@ export async function relayPushReceipts(node, s, now = Date.now()) {
         // signed once and kept: a re-signed receipt (e.g. a did recorded later) would be a conflict at the relay
         let w = node.store.db.prepare("SELECT item_id, wire FROM relay_receipt_wire WHERE seq=?").get(row.seq);
         if (!w) {
-            const signed = signReceipt(node, row, nameAt(node, s.nexus));
+            const signed = signReceipt(node, row, row.pubkey ? nexusHostName(node) : node.host);
             w = { item_id: `receipt:${signed.rec.msg}:${signed.rec.recipient}:${signed.rec.seq}`, wire: Buffer.from(canonical(signed)) };
             node.store.db.prepare("INSERT INTO relay_receipt_wire (seq,item_id,wire,created_at) VALUES (?,?,?,?)").run(row.seq, w.item_id, w.wire, iso(now));
         }
