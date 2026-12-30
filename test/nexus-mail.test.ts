@@ -28,6 +28,9 @@ const project = "mail-0123456789abcdef01234567", host = "nexus-acme";
 const origin = "https://relay.example.test", relay = origin + "/p/" + project;
 const encode = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
 
+/** Certainly sent after the last change of the name, whatever the two clocks say. */
+const later = () => new Date(Date.now() + 360_000);
+
 function world(t: TestContext) {
   const f = setup(t), { node, n } = f, api = f.deps.fetch!;
   const requests: string[] = [];
@@ -321,7 +324,7 @@ test("T1178: the name Nexus gave is used towards Nexus only, also beside a paire
   node.addApprovedPeer({ host: "beta-2", pubkey: generateKeyPair().publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
   called("beta-2");
   assert.ok((await f.connect()).ok);
-  const parent = await f.mail({ to: ["bob@beta-2", "carol@beta"], body: "@bob@beta-2 please look" }), other = await f.mail({ to: ["bob@beta"], body: "for the other beta" });
+  const parent = await f.mail({ to: ["bob@beta-2", "carol@beta"], body: "@bob@beta-2 please look", ts: later() }), other = await f.mail({ to: ["bob@beta"], body: "for the other beta" });
   org.send(parent);
   org.send(other);
   await tick();
@@ -387,7 +390,7 @@ test("T1178: a message keeps the addresses it came with when Nexus gives another
   const under = async (hostName: string | undefined, to: string[], shown: string[]) => {
     n.sender = { ...f.named(), relayBaseUrl: origin, mailRoute: project, hostName };
     assert.ok((await f.connect({ again: true })).ok);
-    const mail = await f.mail({ to, body: `@${to[0]} please look` });
+    const mail = await f.mail({ to, body: `@${to[0]} please look`, ts: later() });
     assert.equal(node.receive(mail, host, relay), "accepted");
     came.push({ id: mail.id, to: shown });
     // every message so far, under whatever name it came
@@ -405,4 +408,123 @@ test("T1178: a message keeps the addresses it came with when Nexus gives another
   await under(paired, ["bob@beta-2", "carol@beta"], ["bob@beta", other]);
   await under("beta-3", ["bob@beta-3", "carol@beta"], ["bob@beta", other]);
   await under(undefined, ["bob@beta"], ["bob@beta"]);
+});
+
+/** From now on Nexus calls this computer `hostName`, in its answers and in its grants. */
+function calls(f: ReturnType<typeof world>, hostName: string) {
+  f.n.sender = { ...f.named(), relayBaseUrl: origin, mailRoute: project, hostName };
+  f.n.grant = () => Response.json({ data: { grant: f.mint({ host_name: hostName }) } });
+}
+const alerts = (f: ReturnType<typeof world>) => f.node.store.db.prepare("SELECT envelope FROM messages WHERE origin='local' ORDER BY rowid").all()
+  .map(r => JSON.parse(String(r.envelope)) as Envelope).filter(e => e.from === "mbx@beta" && e.kind === "alert");
+
+test("T1181: mail queued under a former name is refused and its sender told once; only mail that is certainly ours is delivered", async t => {
+  const f = world(t), { node, tick } = f, org = await loopback(t, f, "beta-2");
+  f.w.respond = org.serve;
+  node.registerAgent("carol");
+  calls(f, "beta-2");
+  assert.ok((await f.connect()).ok);
+  await tick();
+  // sent before the change, collected after it
+  const old = await f.mail({ to: ["bob@beta-2"], subject: "old name" });
+  // beta-3 was another computer when this was sent, and is our name when it is read
+  const swapped = await f.mail({ to: ["bob@beta-2", "carol@beta-3"], subject: "both names" });
+  org.send(old);
+  org.send(swapped);
+  calls(f, "beta-3");
+  assert.ok((await f.connect()).ok);
+  org.enrol("beta-3", node.key);
+  // sent after it: the former name is another computer now
+  const fresh = await f.mail({ to: ["bob@beta-3", "carol@beta-2"], ts: later() });
+  org.send(fresh);
+  await tick(HEARTBEAT_MS);
+  assert.deepEqual([node.inbox("bob").map(m => m.id), node.inbox("carol").length], [[fresh.id], 0]);
+  assert.deepEqual([node.message(old.id), node.message(swapped.id)], [undefined, undefined], "nothing is stored without a mailbox");
+  const told = alerts(f);
+  assert.deepEqual(told.map(e => [e.to, e.subject]), [[[old.from], "Not delivered: old name"], [[swapped.from], "Not delivered: both names"]]);
+  assert.ok(told[0]!.body.includes(old.id) && told[0]!.body.includes("<agent>@beta-3"));
+  await tick(30_000);
+  assert.ok(told.every(e => org.pending().some(x => x.item_id === e.id)), "the refusal reaches Nexus");
+  // handed out again after a relay restore: refused again, told once
+  assert.match(node.receive(old, host, relay), /^rejected:/);
+  assert.equal(alerts(f).length, 2);
+
+  // the former name comes back: mail for it alone was ours, mail that also names beta-3 may not be
+  calls(f, "beta-2");
+  assert.ok((await f.connect()).ok);
+  assert.equal(node.receive(await f.mail({ to: ["bob@beta-2"] }), host, relay), "accepted");
+  assert.match(node.receive(await f.mail({ to: ["bob@beta-2", "carol@beta-3"] }), host, relay), /^rejected:/);
+  assert.match(node.receive(await f.mail({ to: ["bob@beta-2", "role:reviewer"] }), host, relay), /^rejected:/);
+  assert.equal(node.receive(await f.mail({ to: ["bob@beta-2", "kimi@" + host] }), host, relay), "accepted", "a cloud agent is no computer");
+  assert.equal(alerts(f).length, 4);
+});
+
+test("T1181: a grant refused because of a new name asks the phone under it; a refusal under the same name, an off or a no does not", async t => {
+  const f = world(t), { node, n, tick } = f;
+  const refuse = () => { n.grant = () => Response.json({ error: { details: { reason: "mail-approval-required" } } }, { status: 403 }); };
+  const devices = () => f.uploads.map(u => (u.request.action.params as { device: string }).device);
+  calls(f, "beta-2");
+  assert.ok((await f.connect()).ok);
+  calls(f, "beta-3");
+  refuse(); // the mail pass hears of it before the heartbeat reads the name
+  await tick();
+  assert.equal(admittedNexusSender(node), null, "no approval survives");
+  assert.ok((await f.connect()).ok);
+  assert.deepEqual(devices(), ["beta-2", "beta-3"]);
+  // the same name: the owner ended it, and a later name changes nothing
+  await tick(HEARTBEAT_MS);
+  assert.equal(admittedNexusSender(node), null);
+  assert.equal((await f.connect()).ok, false);
+  calls(f, "beta-4");
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(devices().length, 2);
+  // a person turned it off after the refusal
+  assert.ok((await f.connect({ again: true })).ok);
+  calls(f, "beta-5");
+  refuse();
+  await tick(HEARTBEAT_MS);
+  removeNexusSender(node);
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(devices().length, 3);
+  // a no to the new question stays a no
+  assert.ok((await f.connect({ again: true })).ok);
+  calls(f, "beta-6");
+  refuse();
+  await tick(HEARTBEAT_MS);
+  n.respond = u => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) });
+  assert.equal((await f.connect()).ok, false);
+  calls(f, "beta-7");
+  n.respond = f.yes;
+  assert.equal((await f.connect()).ok, false);
+  assert.deepEqual(devices(), ["beta-2", "beta-3", "beta-4", "beta-5", "beta-6"]);
+});
+
+test("T1181: a message the relay took without its answer arriving ends with one notice after a new name, not in a conflict", async t => {
+  const f = world(t), { node, tick } = f, org = await loopback(t, f, "beta-2");
+  calls(f, "beta-2");
+  assert.ok((await f.connect()).ok);
+  const lost = node.send({ from: "bob", to: ["kimi@" + host], subject: "lost answer", body: "one" }).envelope;
+  f.w.respond = async (input, init) => {
+    const res = await org.serve(input, init);
+    return init?.method === "POST" && String(input).endsWith("/items") ? new Response(null, { status: 503 }) : res;
+  };
+  await tick();
+  const copies = () => org.pending().filter(x => x.item_id === lost.id).map(x => (JSON.parse(Buffer.from(x.wire_b64, "base64").toString()) as Envelope).from);
+  const queued = () => node.store.db.prepare("SELECT count(*) n FROM outbox WHERE msg_id=?").get(lost.id)!.n;
+  assert.deepEqual([copies(), queued()], [["bob@beta-2"], 1]);
+  calls(f, "beta-3");
+  assert.ok((await f.connect()).ok);
+  org.enrol("beta-3", node.key);
+  f.w.respond = org.serve;
+  // a relay lease is signed over our own addresses, so it does not go along under another name
+  const leased = node.send({ from: "bob", to: ["kimi@" + host], subject: "leased", body: "two" }).envelope;
+  node.store.db.prepare("UPDATE messages SET envelope=json_set(envelope,'$.meta.relay_lease',json('{\"v\":1}')) WHERE id=?").run(leased.id);
+  await tick(HEARTBEAT_MS);
+  await tick(30_000);
+  assert.deepEqual([copies(), queued()], [["bob@beta-2"], 0], "the copy that went out stays the only one");
+  const told = alerts(f);
+  assert.deepEqual(told.map(e => [e.to, e.subject]), [[["bob"], `Unconfirmed to ${host}: lost answer`]]);
+  assert.ok(told[0]!.body.includes(lost.id));
+  const wire = JSON.parse(Buffer.from(org.pending().find(x => x.item_id === leased.id)!.wire_b64, "base64").toString()) as Envelope;
+  assert.deepEqual([wire.from, "relay_lease" in wire.meta, verifyEnvelope(wire, node.key.publicKey)], ["bob@beta-3", false, true]);
 });

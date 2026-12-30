@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { canonical, fingerprint, generateKeyPair, sha256, signData, verifyData } from "../src/crypto.ts";
 import { externalExposure, type Envelope } from "../src/envelope.ts";
 import { admittedNexusSender, nexusMailStatus, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
-import { nexusStatus, writeNexusLink } from "../src/nexus-presence.ts";
+import { nexusStatus, readNexusLink, writeNexusLink } from "../src/nexus-presence.ts";
 import type { MbxNode } from "../src/node.ts";
 import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
 import { createOwnerKey } from "../src/owner.ts";
@@ -430,4 +430,26 @@ test("T1178: new names do not start the seven requests without an answer over", 
     assert.equal((await f.connect()).ok, false);
   }
   assert.equal(f.uploads.length, 7);
+});
+
+test("T1181: a request that waits on the phone while AgentMBX is updated counts under the same name and never under another", async (t) => {
+  for (const hostName of ["beta", "beta-2"]) {
+    const f = setup(t), { sleep } = f.deps;
+    f.n.respond = () => ({ status: "pending", proof: null });
+    f.deps.sleep = async () => { throw new Error("stopped"); };
+    await assert.rejects(f.connect(), /stopped/);
+    const first = f.uploads[0]!.request.id;
+    assert.equal(f.node.store.get("nexus.mail-pending"), `${first}:${JSON.stringify([readNexusLink(f.node.home), null, null])}`, "as versions before T1178 kept it");
+    // the updated version reads the name; meanwhile the owner said yes to the first request
+    Object.assign(f.deps, { sleep });
+    f.n.sender = { ...f.named(), hostName };
+    f.n.respond = (u) => u.request.id === first ? f.yes(u) : { status: "pending", proof: null };
+    const same = hostName === "beta";
+    assert.equal((await f.connect()).ok, same);
+    assert.equal(!!admittedNexusSender(f.node), same);
+    assert.deepEqual(f.uploads.map((u) => (u.request.action.params as { device: string }).device), same ? ["beta"] : ["beta", "beta-2"]);
+    if (same) continue;
+    assert.equal((await f.connect()).ok, false);
+    assert.equal(f.uploads.length, 2, "one new question, not one a heartbeat");
+  }
 });
