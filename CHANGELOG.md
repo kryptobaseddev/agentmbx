@@ -2,7 +2,7 @@
 
 ## 0.5.133
 
-- **Old forwarded mail stops raising the alarm (T1179).** A forwarded copy in a project's mailbox that nobody opened kept escalating for as long as it lay there, one by one. A copy that asks for no reply now stops seven days after it was forwarded. `agentmbx doctor` and the lead's status count these copies in one line and say how to list and read them. A copy that asks for a reply keeps escalating, whatever its age. Nothing is marked read or deleted.
+- **Old forwarded mail stops raising the alarm (T1179).** A forwarded copy in a project's mailbox that nobody opened kept escalating for as long as it lay there, one by one. A message, reply or status that asks for no reply now stops seven days after it was forwarded. `agentmbx doctor` and the lead's status count these copies in one line and say how to list and read them. A request, task, decision or alert, and every copy that asks for a reply, keeps escalating, whatever its age. Nothing is marked read or deleted.
 
 ## 0.5.132
 

@@ -719,8 +719,8 @@ test("T1179: an old forwarded copy that asks for no reply is counted, not escala
   const at = w.T0 + 900 * S;
   w.beat("boss", at); w.set(at);
   // Forwarded copies without a delivery left at their source; `age` counts from the forward.
-  const copy = (age: number, needs_reply: boolean) => {
-    const id = w.mail(w.office, { needs_reply }).envelope.id, since = new Date(at - age).toISOString();
+  const copy = (age: number, needs_reply: boolean, kind?: "alert" | "request") => {
+    const id = w.mail(w.office, { needs_reply, kind }).envelope.id, since = new Date(at - age).toISOString();
     w.n.store.setDeliverySource(id, w.office, "forwarded", "gone", since);
     return { id, since };
   };
@@ -732,7 +732,7 @@ test("T1179: an old forwarded copy that asks for no reply is counted, not escala
   const before = mail(), quiet = status();
   assert.equal(quiet.signal, "ok", quiet.summary);
   assert.deepEqual(quiet.backlog?.copies, { pending: 2, unread: 2, escalating: 0, old: 2, oldest_unread_at: null });
-  const line = /2 forwarded copies apart \(2 unread, 0 escalating; 2 older than 7 days that ask for no reply do not escalate: .*inbox --as <lead> --office, then mbx_read or mbx_ack\)/;
+  const line = /2 forwarded copies apart \(2 unread, 0 escalating; 2 older than 7 days that ask for nothing do not escalate: .*mbx_inbox \{"limit":200\}, then mbx_read or mbx_ack\)/;
   assert.match(quiet.summary, line);
   assert.match(projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!.label, line);
   assert.deepEqual(w.fired(at), []);
@@ -744,6 +744,8 @@ test("T1179: an old forwarded copy that asks for no reply is counted, not escala
   assert.deepEqual(status().backlog?.copies, { pending: 4, unread: 4, escalating: 2, old: 2, oldest_unread_at: asks.since });
   assert.equal(status().signal, "backlog");
   assert.deepEqual(w.fired(at), ["notice", "reassign"], "its age never silences a copy that asks for a reply");
+  const alert = copy(20 * OLD_COPY_MS, false, "alert"), request = copy(30 * OLD_COPY_MS, false, "request");
+  assert.deepEqual(status().backlog?.copies, { pending: 6, unread: 6, escalating: 4, old: 2, oldest_unread_at: request.since }, `nor an alert or a request without needs_reply (${alert.id})`);
 });
 
 test("T1179: the lookup of answered originals reads the covering index messages_reply", (t) => {

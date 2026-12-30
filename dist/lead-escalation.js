@@ -23,7 +23,7 @@ export const RUNGS = ["notice", "reassign", "owner"];
 /** Notification budget per project and channel (members, lead, owner, urgent): one per 15 minutes, three per UTC day. */
 export const NOTICE_GAP_MS = 15 * 60_000;
 export const NOTICES_PER_DAY = 3;
-/** T1179: a forwarded copy that asks for no reply stops escalating this long after it reached the office. */
+/** T1179: a forwarded copy that asks for nothing stops escalating this long after it reached the office. */
 export const OLD_COPY_MS = 7 * 86_400_000;
 /** Owner digests (balanced successes, strict approval requests) go out at most this often; requests are not held back by it. */
 export const DIGEST_GAP_MS = 15 * 60_000;
@@ -42,8 +42,8 @@ export const backlogPending = (b) => b ? b.pending + b.copies.escalating : 0;
 const LIVE_OTHER_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "o.");
 /** An unread copy nobody handled at its source. */
 const OPEN_COPY_SQL = "x.copy AND x.unread AND x.alone AND a.reply_to IS NULL";
-/** T1179: CASE short-circuits, so only an old open copy's envelope is read. */
-const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
+/** T1179: a request, task, decision or alert wants somebody, also without needs_reply. CASE short-circuits, so only an old open copy's envelope is read. */
+const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? AND m.kind IN ('message','reply','status') THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
  *  T1173: group replies once per source using messages_reply. Multiple replies must not multiply a delivery. */
 export function officeBacklog(node, slot, now = Date.now()) {
@@ -159,7 +159,7 @@ function headline(s, ep, now) {
 /** T970: forwarded copies, named apart from the original requests ("" when there are none). */
 export const copiesNote = (b) => b.copies.pending
     ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread, ${b.copies.escalating} escalating${b.copies.escalating ? ": no other live copy" : ""}${b.copies.old
-        ? `; ${b.copies.old} older than 7 days that ask for no reply do not escalate: the lead lists them with agentmbx inbox --as <lead> --office, then mbx_read or mbx_ack` : ""})` : "";
+        ? `; ${b.copies.old} older than 7 days that ask for nothing do not escalate: the lead lists them, oldest first, with mbx_inbox {"limit":200}, then mbx_read or mbx_ack` : ""})` : "";
 const backlogLine = (b) => b
     ? `office backlog: ${b.pending} unacked original request(s) (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}${copiesNote(b)}`
     : "no office mailbox";

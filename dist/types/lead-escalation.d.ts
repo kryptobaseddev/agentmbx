@@ -6,7 +6,7 @@ export type EpisodeReason = "stale" | "vacant" | "backlog";
 /** Notification budget per project and channel (members, lead, owner, urgent): one per 15 minutes, three per UTC day. */
 export declare const NOTICE_GAP_MS: number;
 export declare const NOTICES_PER_DAY = 3;
-/** T1179: a forwarded copy that asks for no reply stops escalating this long after it reached the office. */
+/** T1179: a forwarded copy that asks for nothing stops escalating this long after it reached the office. */
 export declare const OLD_COPY_MS: number;
 /** Owner digests (balanced successes, strict approval requests) go out at most this often; requests are not held back by it. */
 export declare const DIGEST_GAP_MS: number;
@@ -42,7 +42,7 @@ export interface OfficeBacklog {
     /** T970: forwarded and owner-transferred copies (imported backlog), counted apart from the original requests.
      *  T1173: only unread copies without another live original or evidence of handling at the source escalate.
      *  Their clock starts at the forward time. Read and answered copies stay visible in the office.
-     *  T1179: `old` copies would escalate too, but ask for no reply and came more than OLD_COPY_MS ago. They are only counted. */
+     *  T1179: `old` copies would escalate too, but ask for nothing and came more than OLD_COPY_MS ago. They are only counted. */
     copies: {
         pending: number;
         unread: number;
