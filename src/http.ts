@@ -427,7 +427,8 @@ export function startServer(node: MbxNode, port = node.config.port, bind = node.
           }));
         }
         const challenge = url.searchParams.get("challenge");
-        if (challenge === null) return send(200, runtime);
+        // Only this computer hears which address the daemon took (T1177).
+        if (challenge === null) return send(200, isLoopbackRemote(req.socket.remoteAddress ?? "") ? { ...runtime, bind } : runtime);
         if (!isStr(challenge, 64)) return send(400, { error: "bad challenge" });
         return send(200, signedStatus(node, challenge)); // proves this host's key and its own addresses (T151)
       }

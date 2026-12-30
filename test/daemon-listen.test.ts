@@ -2,7 +2,8 @@
 // leaves an existing address alone. The service manager is a stand-in that really starts the daemon in a home of its own.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -34,7 +35,17 @@ esac
     .then((r) => ({ ...r, code: 0 }), (e: { stdout: string; stderr: string; code: number }) => e);
   const config = () => JSON.parse(readFileSync(join(mbx, "config.json"), "utf8")) as Record<string, unknown>;
   const listening = async () => (JSON.parse((await cli(["doctor", "--json"])).stdout) as { checks: { id: string; severity: string; label: string }[] }).checks.find((c) => c.id === "listening");
-  return { home, mbx, port, cli, config, listening, installed: () => { mkdirSync(dirname(service), { recursive: true }); writeFileSync(service, `MBX_HOME=${mbx}`); } };
+  /** A daemon somebody started in a terminal. */
+  const byHand = async () => {
+    const d = spawn(process.execPath, [entry, "daemon"], { cwd: home, env, stdio: ["ignore", "pipe", "ignore"] }), gone = once(d, "exit");
+    const end = async () => { if (d.exitCode === null && d.signalCode === null) d.kill(); await gone; };
+    t.after(end);
+    let out = "";
+    d.stdout.on("data", (x) => { out += x; });
+    await t.waitFor(() => assert.match(out, / listening on /), { timeout: 20_000 });
+    return { stop: end };
+  };
+  return { home, mbx, byHand, port, cli, config, listening, installed: () => { mkdirSync(dirname(service), { recursive: true }); writeFileSync(service, `MBX_HOME=${mbx}`); } };
 }
 
 test("which addresses only this computer can reach", () => {
@@ -77,9 +88,29 @@ test("pair and join stop with the command while this computer listens only to it
     assert.match(r.stderr, /listens only to itself .* agentmbx daemon listen lan/, args.join(" "));
     assert.doesNotMatch(r.stdout, /agentmbx join/);
   }
-  assert.match((await c.cli(["pair"], { MBX_ADVERTISE: "tunnel.example.test:7373" })).stdout, /agentmbx join tunnel\.example\.test:7373/, "an address somebody named is used");
+  // An address somebody named is the only one that leads here: no address of the local network and no mDNS name beside it.
+  const { stdout } = await c.cli(["pair"], { MBX_ADVERTISE: "tunnel.example.test:7373" });
+  assert.deepEqual(stdout.match(/agentmbx join \S+/g), ["agentmbx join tunnel.example.test:7373"]);
+  assert.doesNotMatch(stdout, /mDNS/);
   await c.cli(["daemon", "listen", "lan"]);
   assert.match((await c.cli(["pair"])).stdout, /agentmbx join /);
+});
+
+test("a saved address that is not in force yet does not open pairing: the running daemon says where it listens", { timeout: 120_000 }, async (t) => {
+  const c = await computer(t, "127.0.0.1"), daemon = await c.byHand();
+  const saved = await c.cli(["daemon", "listen", "lan"]);
+  assert.match(saved.stdout, /until then the old address stays in force/);
+  assert.equal(c.config().bind, "0.0.0.0");
+  for (const args of [["pair"], ["join", "127.0.0.1:1", "7K3M-QX9D-4HTR"]]) {
+    const r = await c.cli(args);
+    assert.notEqual(r.code, 0, args.join(" "));
+    assert.match(r.stderr, /listens only to itself \(127\.0\.0\.1\).*stop it and start it again/, args.join(" "));
+    assert.doesNotMatch(r.stdout, /agentmbx join/);
+  }
+  assert.deepEqual((await c.cli(["pair"], { MBX_ADVERTISE: "tunnel.example.test:7373" })).stdout.match(/agentmbx join \S+/g), ["agentmbx join tunnel.example.test:7373"]);
+  await daemon.stop();
+  await c.byHand();
+  assert.match((await c.cli(["pair"])).stdout, /mDNS/, "after the restart the new address is in force");
 });
 
 test("setup --bind sets a new computer up closed, never changes an existing address, and fails when no daemon runs", { timeout: 180_000 }, async (t) => {

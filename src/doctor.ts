@@ -26,8 +26,9 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { ENVELOPE_VERSION } from "./envelope.ts";
 import { loadavg } from "node:os";
+import { isIP } from "node:net";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.ts";
-import { appVersionWarning, DAEMON_BIND, listensLocally, listenText } from "./service.ts";
+import { appVersionWarning, listensLocally, listenText } from "./service.ts";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.ts";
 import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired, type CliId, type SetupCtx } from "./setup.ts";
 import { MCP_TIMEOUT_CLIS } from "./harness/registry.ts";
@@ -210,7 +211,9 @@ export async function daemonAnswers(port: number, timeoutMs = 1500): Promise<boo
   try { await fetch(`http://127.0.0.1:${port}/v1/agents`, { signal: AbortSignal.timeout(timeoutMs) }); return true; } catch { return false; }
 }
 
-export interface DaemonReadiness extends Check { state: "matching" | "unverified" | "unreachable" }
+export interface DaemonReadiness extends Check { state: "matching" | "unverified" | "unreachable";
+  /** The address a matching daemon really listens on (T1177). */
+  bind?: string }
 
 /** Diagnostic identity comparison, not authentication or proof of message receipt. No pairing side effects. */
 export async function daemonReadiness(node: MbxNode, timeoutMs = 1500): Promise<DaemonReadiness> {
@@ -247,7 +250,7 @@ export async function daemonReadiness(node: MbxNode, timeoutMs = 1500): Promise<
     if (r.host !== node.host || r.host_pubkey !== node.key.publicKey) return unknown("reported host or key differs from this mailbox");
     if (r.version !== version()) return { state: "unverified", id: "daemon", level: "warn", label: `daemon reports expected host ${r.host} on ${address}, but version ${r.version} differs from CLI ${version()}`,
       fix: "restart the daemon after updating; existing MCP sessions may also need restarting" };
-    return { state: "matching", id: "daemon", level: "ok", label: `daemon reports expected host ${r.host} on ${address} (version ${r.version}, started ${r.started_at}); receipt not tested` };
+    return { state: "matching", ...(typeof r.bind === "string" && isIP(r.bind) ? { bind: r.bind } : {}), id: "daemon", level: "ok", label: `daemon reports expected host ${r.host} on ${address} (version ${r.version}, started ${r.started_at}); receipt not tested` };
   } catch { return unknown("malformed, interrupted, or timed-out status response"); }
 }
 
@@ -980,9 +983,9 @@ export async function doctor(ctx: SetupCtx, mbxHome: string, opts: { peerTimeout
     catch (error) { if (!looksBusy(error)) throw error; out.push(...storeBusyChecks(mbxHome, error)); }
     if (node) {
       add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
-      const daemon = await daemonReadiness(node), { bind, port } = node.config, live = node.store.get(DAEMON_BIND);
-      out.push(daemon);
-      if (daemon.state === "matching" && live && live !== bind)
+      const daemon = await daemonReadiness(node), { bind, port } = node.config, { bind: live, ...check } = daemon;
+      out.push(check);
+      if (live && live !== bind)
         add("listening", "warn", `the running daemon listens on ${listenText(live, port)}, but config.json says ${listenText(bind, port)}`, `agentmbx daemon listen ${listensLocally(bind) ? "local" : "lan"}`);
       else add("listening", "ok", `listening is set to ${listenText(bind, port)}; change it with agentmbx daemon listen lan|local`);
     }

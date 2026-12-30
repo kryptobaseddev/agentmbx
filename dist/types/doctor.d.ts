@@ -47,6 +47,8 @@ export declare const VERSION: string;
 export declare function daemonAnswers(port: number, timeoutMs?: number): Promise<boolean>;
 export interface DaemonReadiness extends Check {
     state: "matching" | "unverified" | "unreachable";
+    /** The address a matching daemon really listens on (T1177). */
+    bind?: string;
 }
 /** Diagnostic identity comparison, not authentication or proof of message receipt. No pairing side effects. */
 export declare function daemonReadiness(node: MbxNode, timeoutMs?: number): Promise<DaemonReadiness>;

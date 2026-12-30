@@ -66,8 +66,6 @@ export declare function servicePathEnv(home?: string): string;
 /** Whether a daemon bound to this address can be reached from this computer only. */
 export declare const listensLocally: (bind: string) => boolean;
 export declare const listenText: (bind: string, port: number) => string;
-/** The address the running daemon took at its start; config.json may have changed since. */
-export declare const DAEMON_BIND = "daemon.bind";
 /** Linux without a systemd user session (a container, another init system): there is nothing to install the service into. */
 export declare class NoUserServiceManager extends Error {
 }

@@ -51,7 +51,7 @@ import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocati
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
 import { periodicUpdateCheck, restartDaemon, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
-import { accountHome, APP_NAME, appVersion, appVersionWarning, DAEMON_BIND, installedAppPath, installService, listensLocally, listenText, NoUserServiceManager, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
+import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, listensLocally, listenText, NoUserServiceManager, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
 import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, wakeTextFor, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
@@ -1358,7 +1358,7 @@ version ${version()} (${installKind()})`);
         node.approvePeer(host, pos[2] ?? die("give the 6-digit code you compared: pair approve <host> <code>"));
         return console.log(`paired with ${host}. Messages from ${host} are now accepted on this host. Approve on ${host} too.`);
       }
-      requireReachable(node);
+      await requireReachable(node);
       const compareAddr = str("compare") ?? pos[0];
       if (!compareAddr) return pairToken(node, str("ttl"));
       if (!str("compare")) process.stderr.write("note: 'pair <addr>' is the manual code-compare flow ('pair --compare <addr>'); plain 'agentmbx pair' prints a one-time token instead\n");
@@ -1373,7 +1373,7 @@ If the codes differ, do not approve: someone is in the middle.`);
     case "join": {
       const target = pos[0] ?? die("join <host|host:port> <TOKEN>");
       const token = pos.slice(1).join("") || die("join <host|host:port> <TOKEN>   (the token 'agentmbx pair' printed on the other machine)");
-      requireReachable(node);
+      await requireReachable(node);
       const addr = await resolveJoinAddr(node, target);
       const r = await (await import("./http.ts")).pairJoin(node, addr, token).catch((e: Error) => die(e.message));
       console.log(`paired with ${r.host} (${addr})\n  its host key:  ${r.key}\n  its owner key: ${r.owner ?? "none"}\nBoth hosts now accept each other's messages. Try: agentmbx agents`);
@@ -1527,7 +1527,6 @@ If the codes differ, do not approve: someone is in the middle.`);
         } catch (e) { process.stderr.write(`[mbx] ${(e as Error).message}\n`); } finally { busy = false; }
       };
       await startServer(node, node.config.port, node.config.bind, () => void tick());
-      try { node.store.set(DAEMON_BIND, node.config.bind); } catch { /* store busy: doctor then names the configured address */ }
       // T836: sessions' MCP servers live here; their shims relay stdio. macOS only: the peer check reads lsof's unix-socket peers.
       if (process.platform === "darwin") {
         const relay = startMcpRelay(node);
@@ -1707,17 +1706,26 @@ const relayPins = (node: MbxNode) => node.store.db.prepare("SELECT k, v FROM kv 
 const stuckHosts = (node: MbxNode) => (node.store.db.prepare("SELECT DISTINCT host FROM outbox WHERE attempts>=2").all() as { host: string }[]).map((r) => r.host);
 const withPort = (a: string) => (/:\d+$/.test(a) ? a : `${a}:${DEFAULT_PORT}`);
 
-/** Pairing needs both computers to reach each other: stop before printing an address nobody can use (T1177). */
-function requireReachable(node: MbxNode): void {
-  if (listensLocally(node.config.bind) && !process.env.MBX_ADVERTISE)
-    die(`this computer listens only to itself (${node.config.bind}), so no other computer can reach it. Run: agentmbx daemon listen lan`);
+/** The address in force: the running daemon's own, which a saved change does not move, else the configured one. */
+async function boundTo(node: MbxNode): Promise<string> {
+  return (await (await import("./doctor.ts")).daemonReadiness(node)).bind ?? node.config.bind;
 }
 
-/** Wait until this mailbox's daemon answers and `ready` holds. */
-async function daemonAnswers(node: MbxNode, ready = () => true, ms = 15_000): Promise<boolean> {
+/** Pairing needs both computers to reach each other: stop before printing an address nobody can use (T1177). */
+async function requireReachable(node: MbxNode): Promise<void> {
+  if (process.env.MBX_ADVERTISE) return;
+  const bind = await boundTo(node);
+  if (!listensLocally(bind)) return;
+  die(`this computer listens only to itself (${bind}), so no other computer can reach it. ${listensLocally(node.config.bind) ? "Run: agentmbx daemon listen lan"
+    : "The local network is saved, but the running daemon was started before that: stop it and start it again, or run agentmbx daemon listen lan if it is a service"}`);
+}
+
+/** Wait until this mailbox's daemon answers, on `bind` when it is given. */
+async function daemonAnswers(node: MbxNode, bind?: string, ms = 15_000): Promise<boolean> {
   const { daemonReadiness } = await import("./doctor.ts");
   for (const end = Date.now() + ms; ; await new Promise((r) => setTimeout(r, 250))) {
-    if ((await daemonReadiness(node, 500)).state === "matching" && ready()) return true;
+    const d = await daemonReadiness(node, 500);
+    if (d.state === "matching" && (bind === undefined || d.bind === bind)) return true;
     if (Date.now() >= end) return false;
   }
 }
@@ -1725,16 +1733,16 @@ async function daemonAnswers(node: MbxNode, ready = () => true, ms = 15_000): Pr
 /** `daemon listen lan|local`: keep the address in config.json, restart the service, and say which address is in force. */
 async function daemonListen(node: MbxNode, to: string | undefined): Promise<void> {
   const bind = to === "lan" ? "0.0.0.0" : to === "local" ? "127.0.0.1" : die("daemon listen lan|local");
-  const cfg = join(node.home, "config.json"), where = listenText(bind, node.config.port), inForce = () => node.store.get(DAEMON_BIND) === bind;
+  const cfg = join(node.home, "config.json"), where = listenText(bind, node.config.port);
   const c = JSON.parse(readFileSync(cfg, "utf8")) as { bind?: string }, same = c.bind === bind;
   if (!same) writeFileSync(cfg, JSON.stringify({ ...c, bind }, null, 2) + "\n", { mode: 0o600 });
-  if (same && await daemonAnswers(node, inForce, 0)) return console.log(`AgentMBX already listens on ${where}`);
+  if (same && await daemonAnswers(node, bind, 0)) return console.log(`AgentMBX already listens on ${where}`);
   const restarted = restartDaemon(node.home);
   if (restarted === null) {
     console.log(await daemonAnswers(node, undefined, 0)
       ? `saved: ${where}. The running daemon is not a service of this computer: stop it and start it again, until then the old address stays in force`
       : `saved: ${where}. No daemon runs; it applies when one starts (agentmbx daemon install)`);
-  } else if (await daemonAnswers(node, inForce)) console.log(`AgentMBX now listens on ${where}`);
+  } else if (await daemonAnswers(node, bind)) console.log(`AgentMBX now listens on ${where}`);
   else {
     console.log(`saved: ${where}, but the daemon does not listen there yet (${restarted}). Run: agentmbx doctor`);
     process.exitCode = 1;
@@ -1750,14 +1758,15 @@ async function pairToken(node: MbxNode, ttl = "10m") {
   const local = node.config.bind === "0.0.0.0" ? "127.0.0.1" : node.config.bind;
   const up = await fetch(`http://${local}:${port}/v1/pair/hello`, { signal: AbortSignal.timeout(1_500) }).then((r) => r.ok, () => false);
   const [{ advertisedAddr }, { lanIPv4 }] = await Promise.all([import("./http.ts"), import("./discovery.ts")]);
-  const lines = [`agentmbx join ${withPort(advertisedAddr(node))} ${token}`, ...lanIPv4().map((ip) => `agentmbx join ${ip}:${port} ${token}`)];
+  // Only an address somebody named (MBX_ADVERTISE) leads to a daemon that listens to itself.
+  const lan = !listensLocally(await boundTo(node));
+  const lines = [`agentmbx join ${withPort(advertisedAddr(node))} ${token}`, ...(lan ? lanIPv4().map((ip) => `agentmbx join ${ip}:${port} ${token}`) : [])];
   console.log(`Pairing token for ${node.host} (single use, expires ${new Date(expires_at).toLocaleTimeString()}):
 
     ${token}
 
-On the other machine run ONE of:
-${[...new Set(lines)].map((l) => `  ${l}`).join("\n")}
-  agentmbx join ${node.host} ${token}      (finds this host on the LAN via mDNS)
+On the other machine run${lan ? " ONE of" : ""}:
+${[...new Set(lines)].map((l) => `  ${l}`).join("\n")}${lan ? `\n  agentmbx join ${node.host} ${token}      (finds this host on the LAN via mDNS)` : ""}
 
 Whoever holds this token can pair with ${node.host} until it is used or expires. Don't paste it anywhere shared.`);
   if (!up) process.stderr.write(`\nwarning: no AgentMBX daemon answered on ${local}:${port}; start it (agentmbx daemon install) or the join will fail\n`);

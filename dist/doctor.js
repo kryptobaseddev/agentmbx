@@ -26,8 +26,9 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { ENVELOPE_VERSION } from "./envelope.js";
 import { loadavg } from "node:os";
+import { isIP } from "node:net";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.js";
-import { appVersionWarning, DAEMON_BIND, listensLocally, listenText } from "./service.js";
+import { appVersionWarning, listensLocally, listenText } from "./service.js";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.js";
 import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
 import { MCP_TIMEOUT_CLIS } from "./harness/registry.js";
@@ -294,7 +295,7 @@ export async function daemonReadiness(node, timeoutMs = 1500) {
         if (r.version !== version())
             return { state: "unverified", id: "daemon", level: "warn", label: `daemon reports expected host ${r.host} on ${address}, but version ${r.version} differs from CLI ${version()}`,
                 fix: "restart the daemon after updating; existing MCP sessions may also need restarting" };
-        return { state: "matching", id: "daemon", level: "ok", label: `daemon reports expected host ${r.host} on ${address} (version ${r.version}, started ${r.started_at}); receipt not tested` };
+        return { state: "matching", ...(typeof r.bind === "string" && isIP(r.bind) ? { bind: r.bind } : {}), id: "daemon", level: "ok", label: `daemon reports expected host ${r.host} on ${address} (version ${r.version}, started ${r.started_at}); receipt not tested` };
     }
     catch {
         return unknown("malformed, interrupted, or timed-out status response");
@@ -1147,9 +1148,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         }
         if (node) {
             add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
-            const daemon = await daemonReadiness(node), { bind, port } = node.config, live = node.store.get(DAEMON_BIND);
-            out.push(daemon);
-            if (daemon.state === "matching" && live && live !== bind)
+            const daemon = await daemonReadiness(node), { bind, port } = node.config, { bind: live, ...check } = daemon;
+            out.push(check);
+            if (live && live !== bind)
                 add("listening", "warn", `the running daemon listens on ${listenText(live, port)}, but config.json says ${listenText(bind, port)}`, `agentmbx daemon listen ${listensLocally(bind) ? "local" : "lan"}`);
             else
                 add("listening", "ok", `listening is set to ${listenText(bind, port)}; change it with agentmbx daemon listen lan|local`);

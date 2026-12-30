@@ -193,8 +193,6 @@ export function servicePathEnv(home = homedir()) {
 /** Whether a daemon bound to this address can be reached from this computer only. */
 export const listensLocally = (bind) => /^(127\.|::1$|localhost$)/.test(bind);
 export const listenText = (bind, port) => `${listensLocally(bind) ? "this computer only" : "the local network"} (${bind}:${port})`;
-/** The address the running daemon took at its start; config.json may have changed since. */
-export const DAEMON_BIND = "daemon.bind";
 /** Linux without a systemd user session (a container, another init system): there is nothing to install the service into. */
 export class NoUserServiceManager extends Error {
 }
