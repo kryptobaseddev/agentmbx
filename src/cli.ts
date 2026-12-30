@@ -72,7 +72,7 @@ import { runLeadSuccession } from "./lead-succession.ts";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.ts";
 import { applyControl, controlCatalog, controlSummary, planControl } from "./lead-controls.ts";
 import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-context.ts";
-import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.ts";
+import { receiptSubscription, runAnswerWaitNotices, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.ts";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover, type CutoverAuth, type CutoverOp, type CutoverPlan, type CutoverResult } from "./project-inbox.ts";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.ts";
 import { SHARED_PROCESS_CLIS, STATUSLINE_CLIS, STOP_HOOK_CLIS } from "./harness/registry.ts";
@@ -1558,7 +1558,7 @@ If the codes differ, do not approve: someone is in the middle.`);
       // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
       setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => settleEphemeral(node), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
         () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
-        () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
+        () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node), () => runAnswerWaitNotices(node)]), 60_000);
       setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => {}); }, 60_000); void refreshDir(node); void pullPol(node); void refreshEnc(node);
       // a policy about to lapse: one desktop reminder, 48 h ahead, with the renew command (only where the owner key is)
       const remind = () => { try { if (!node.ownerPub) return; for (const p of dueReminders(node.store.db)) void notifyDesktop({ subtitle: "Policy expires soon",

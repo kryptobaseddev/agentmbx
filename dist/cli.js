@@ -68,7 +68,7 @@ import { runLeadSuccession } from "./lead-succession.js";
 import { projectLeadSignal, runLeadEscalation } from "./lead-escalation.js";
 import { applyControl, controlCatalog, controlSummary, planControl } from "./lead-controls.js";
 import { cleoResume, leadContext, leadContextText, runCleo } from "./lead-context.js";
-import { receiptSubscription, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.js";
+import { receiptSubscription, runAnswerWaitNotices, runReceiptPush, subscribeReceipts, unsubscribeReceipts } from "./receipt-push.js";
 import { DISPOSITIONS, MEMBERSHIP_OPS, applyCutover, cutoverJournal, cutoverSummary, planCutover, readCutover, resumeCutover } from "./project-inbox.js";
 import { formatUnboundStart, listIdentityStatus } from "./identity-status.js";
 import { SHARED_PROCESS_CLIS, STATUSLINE_CLIS, STOP_HOOK_CLIS } from "./harness/registry.js";
@@ -1889,7 +1889,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
             setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => settleEphemeral(node), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
                 () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
-                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node)]), 60_000);
+                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node), () => runAnswerWaitNotices(node)]), 60_000);
             setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); }, 60_000);
             void refreshDir(node);
             void pullPol(node);

@@ -2,6 +2,7 @@
 // "stored in a mailbox" for "an agent will see it". Liveness is one answer from liveness.ts (T699): the lease, the
 // session binding and the serve kind together. Native push eligibility uses the dispatcher's exact lease/binding guard.
 import { identityLeaseStatus, inspectLeaseProcess, type IdentityLease, type ProcessEvidence } from "./identity-leases.ts";
+import { answerWait, answerWaitText, type AnswerWait } from "./answer-wait.ts";
 import { agentLiveness, agentLivenessBatch, type LivenessState } from "./liveness.ts";
 import type { Envelope } from "./envelope.ts";
 import { GROK_NO_PUSH, type MbxNode, type RouteTarget } from "./node.ts";
@@ -264,6 +265,8 @@ export interface DeliveryReceipt {
   address: string; state: string; updated_at: string | null; note: string | null; did: string | null; liveness: string;
   /** T642: the wake was admitted into a turn already running, so it waits for that turn (or the session's next tool result). */
   wake?: string;
+  /** T1175: unread while the session waits for its person; "unknown" only on untaken mail whose harness does not say. */
+  waiting?: AnswerWait;
   outbox?: { attempts: number; last_error_code: string | null; next_at: string };
 }
 
@@ -295,17 +298,20 @@ function localDeliveryRows(node: MbxNode, id: string, summary = false) {
 }
 
 /** `live` shares each mailbox's liveness between the messages of one answer: working it out can read processes and files. */
-export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(), live = new Map<string, Pick<MailboxLiveness, "state" | "detail">>()): DeliveryReceipt[] {
+export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(), live = new Map<string, Pick<MailboxLiveness, "state" | "detail"> & { waiting?: AnswerWait }>()): DeliveryReceipt[] {
   const dids = new Map((node.store.db.prepare(`SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d
     FROM audit INDEXED BY audit_peer_message WHERE event='peer_action' AND json_valid(detail) AND json_extract(detail,'$.msg')=? ORDER BY at`)
     .all(m.id) as { r: string; d: string }[]).map((x) => [x.r, x.d]));
   const local = localDeliveryRows(node, m.id).map((d) => {
     let seen = live.get(d.agent);
     if (!seen) live.set(d.agent, seen = d.agent === "owner" ? { state: "live", detail: "the owner" } : mailboxLiveness(node, d.agent, now));
-    const behind = d.state === "delivered" || d.state === "notified" ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
+    const unread = d.state === "delivered" || d.state === "notified";
+    const behind = unread ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
+    const waiting = unread && d.agent !== "owner" && seen.state !== "offline" && seen.state !== "conflict" ? seen.waiting ??= answerWait(node, d.agent, now) : null;
     return { address: `${d.agent}@${node.host}`, state: d.state, updated_at: d.updated_at, note: d.note, did: dids.get(d.agent) ?? null,
       liveness: `${seen.state}: ${seen.detail}`,
-      ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}) };
+      ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}),
+      ...(waiting?.state === "waiting" || (waiting?.state === "unknown" && d.note === "untaken") ? { waiting } : {}) };
   });
   const rows: DeliveryReceipt[] = [...local, ...remoteDeliveryReceipts(node, m)];
   for (const row of rows) {
@@ -344,7 +350,7 @@ function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envel
 // Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice. "untaken" (T801) means a session
 // wake was accepted but the session has not read the mail for UNTAKEN_AFTER_MS.
 export const receiptLine = (r: DeliveryReceipt) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
-  + `${r.wake ? ` · ${r.wake}` : ""}`
+  + `${r.wake ? ` · ${r.wake}` : ""}${r.waiting ? ` · ${answerWaitText(r.waiting)}` : ""}`
   + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 
 const DELIVERY_RANKS = new Set(["queued", "delivered", "notified", "read", "acked"]);
