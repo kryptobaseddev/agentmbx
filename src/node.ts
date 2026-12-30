@@ -35,7 +35,8 @@ import { backfillProjectKeys, backfillRegistry, projectOf, resolveProject } from
 import { ensureRepoTable, recordRepoAssociation, repoAssociation } from "./repo-association.ts";
 import { resolveLeadRecipients } from "./lead-record.ts";
 import { isSlotName } from "./project-slot.ts";
-import { autoAckRead } from "./unanswered.ts";
+import { AUTO_READ, autoAckRead } from "./unanswered.ts";
+import { hiddenRequestHint } from "./request-hint.ts";
 import { projectKeysOf, projectLabel, projectMailboxByKey, projectMailboxBySlot, projectsLedBy, resolveProjectMailbox, rewriteProjectAliases, type ProjectMailbox } from "./project-mailbox.ts";
 import { stage } from "./rpc-stages.ts";
 import { ARCHIVED_DELIVERY_SQL, isImportedSource, LIVE_DELIVERY_ROW_SQL, LIVE_DELIVERY_SQL, REPLY_EXPIRED_SQL, REPLY_RESOLVED_SQL, Store, type DeliveryState, type MessageRow } from "./store.ts";
@@ -213,6 +214,8 @@ export interface InboxOptions {
   since?: string;
   /** T913: live work only (direct, routed or unknown), leaving out imported backlog. */
   live?: boolean;
+  /** T1180: only mail that a read closed by itself in the last 24 hours and that got no answer. Marks nothing. */
+  closed?: boolean;
 }
 
 /** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
@@ -1211,6 +1214,9 @@ export class MbxNode {
     for (const a of r.local) bumpPostToolMarkersForAgent(this.store.db, this.home, a);
     stage("send: post-tool markers");
     if (auth && !auth.ok) r.warnings.push(`owner authority not attached: ${auth.reason}`);
+    // T1180: every sending path comes through here. Owner-signed mail stays open after a read, and AgentMBX's own notices have no reader of warnings.
+    const hidden = prebuilt || e.authority || fromName === "mbx" ? null : hiddenRequestHint(e);
+    if (hidden) r.warnings.push(hidden);
     return { envelope: e, local: [...r.local], remote: [...r.remote], warnings: r.warnings, targets: r.targets,
       ...(provenance ? { provenance: { ...this.provenanceStatus(e, scope, undefined, true), context_id: provenance.context_id } } : {}) };
   }
@@ -1338,7 +1344,13 @@ export class MbxNode {
   /** Which copies an inbox call lists, before order and limit. */
   private inboxFilter(agent: string, opts: InboxOptions): { where: string[]; args: string[] } {
     const where = ["d.agent=?"], args = [agent];
-    if (!opts.all) where.push("d.state <> 'acked'");
+    if (opts.closed) {
+      // A project copy is answered once anyone but its sender replied (as in unansweredMail).
+      const slot = isSlotName(agent);
+      where.push(`d.state='acked' AND d.note='${AUTO_READ}' AND d.updated_at>=?
+        AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.thread=m.thread AND r.reply_to=m.id AND r.from_addr${slot ? "<>m.from_addr" : "=?"})`);
+      args.push(new Date(Date.now() - 24 * 3600_000).toISOString(), ...(slot ? [] : [`${agent}@${this.host}`]));
+    } else if (!opts.all) where.push("d.state <> 'acked'");
     if (opts.since !== undefined) {
       const ms = Date.parse(opts.since);
       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(opts.since) ||

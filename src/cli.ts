@@ -126,7 +126,7 @@ Messages
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
                   bounded JSON; current provider lease required; bodies are data and record disclosure, without marking mail read
-  agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--from <agent>]      agentmbx read <id> --as <agent>
+  agentmbx inbox --as <agent> [--all] [--json] [--newest] [--since <UTC timestamp>] [--limit N] [--needs-reply] [--closed] [--from <agent>]      agentmbx read <id> --as <agent>
   agentmbx inbox --as <lead> --office [--project <dir>] [--limit N] [--json]   the lead's project office, newest first, metadata only; marks nothing read
   agentmbx inbox --as <agent> --backlog [--json]   unresolved deliveries and urgency for the current project, counts only
   agentmbx inbox --as <agent> --owner-grant [--json] …   agentmbx read <id> --as <agent> --owner-grant [--mode metadata|full]   lease-free and read-only under the owner's inbox-read grant (exit 6 without one)
@@ -483,7 +483,7 @@ async function run(argv: string[]) {
     help: { type: "boolean", short: "h" }, force: { type: "boolean" },
     as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
     "body-file": { type: "string" }, "idempotency-key": { type: "string" }, kind: { type: "string" }, origin: { type: "string" }, schema: { type: "string" }, "reply-to": { type: "string" }, "needs-reply": { type: "boolean" }, urgent: { type: "boolean" }, "on-behalf-of": { type: "string" }, "new-mailbox": { type: "boolean" }, "mailbox-lifetime": { type: "string" }, "mailbox-role": { type: "string" }, "mailbox-task": { type: "string" }, lifetime: { type: "string" }, task: { type: "string" },
-    ref: { type: "string", multiple: true }, all: { type: "boolean" }, tasks: { type: "string" }, newest: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
+    ref: { type: "string", multiple: true }, all: { type: "boolean" }, tasks: { type: "string" }, newest: { type: "boolean" }, closed: { type: "boolean" }, json: { type: "boolean" }, note: { type: "string" },
     context: { type: "string" }, payload: { type: "string" }, source: { type: "string", multiple: true },
     mailbox: { type: "string" }, limit: { type: "string" }, host: { type: "string" }, port: { type: "string" }, cli: { type: "string" }, session: { type: "string" }, caps: { type: "string" },
     ttl: { type: "string" }, mode: { type: "string" }, reason: { type: "string" }, bind: { type: "string" }, role: { type: "string" }, description: { type: "string" }, thread: { type: "string" }, from: { type: "string" }, check: { type: "boolean" }, yes: { type: "boolean", short: "y" },
@@ -500,6 +500,7 @@ async function run(argv: string[]) {
   if (o.tasks !== undefined && (cmd !== "search" || pos.length || !o.json || o.project?.length !== 1 || o.limit !== undefined))
     die("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
   if (o.newest && cmd !== "inbox") die("--newest is for inbox only");
+  if (o.closed && (cmd !== "inbox" || o.office || o.backlog || o["owner-grant"])) die("--closed is for your own inbox only (without --office, --backlog or --owner-grant)");
   if (o.backlog && (cmd !== "inbox" || pos.length || o.office || o["owner-grant"] || o.all || o.newest || o.since !== undefined || o["needs-reply"] || o.from !== undefined || o.limit !== undefined || (o.project?.length ?? 0) > 1))
     die("use inbox --backlog for unfiltered counts in the current project");
   if (o.office && (cmd !== "inbox" || o["owner-grant"] || o.all || o.since !== undefined || o["needs-reply"] || o.from !== undefined)) die("--office is for inbox only, with --limit, --project and --json");
@@ -1084,7 +1085,7 @@ async function run(argv: string[]) {
           }
           const known = node.agents().filter((a) => a.host === node.host).map((a) => a.name);
           if (!known.includes(me) && !node.unreadCount(me)) process.stderr.write(`warning: "${me}" is not a known agent here (known: ${known.join(", ") || "none"}). Typo? Register with: agentmbx whoami --as ${me}\n`);
-          const flags = { all: !!o.all, newest: !!o.newest, since: str("since"), limit: str("limit"), needsReply: !!o["needs-reply"], from: str("from") };
+          const flags = { all: !!o.all, newest: !!o.newest || !!o.closed, closed: !!o.closed, since: str("since"), limit: str("limit"), needsReply: !!o["needs-reply"], from: str("from") };
           if (o.json) return console.log(JSON.stringify(inboxJson(node, me, flags), null, 2));
           const limit = Number(str("limit") ?? 500);
           if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) die("--limit must be between 1 and 500");
@@ -1092,7 +1093,7 @@ async function run(argv: string[]) {
           rows.forEach((m) => console.log(summaryLine(m, undefined, node)));
           // T927: how much of the live backlog is from the last 24 hours (stderr, so the listing itself is unchanged).
           const age = node.ageSplit(me);
-          if (age.older) process.stderr.write(`${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older (retire old mail with: agentmbx archive --before <UTC> --preview)\n`);
+          if (age.older && !o.closed) process.stderr.write(`${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older (retire old mail with: agentmbx archive --before <UTC> --preview)\n`);
           return;
         }
         case "read": {

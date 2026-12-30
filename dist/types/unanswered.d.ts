@@ -2,6 +2,8 @@ import type { MbxNode } from "./node.ts";
 import { type Store } from "./store.ts";
 export declare const REMIND_AFTER_MS: number;
 export declare const ALERT_AFTER_MS: number;
+/** The delivery note of mail that a read closed by itself. */
+export declare const AUTO_READ = "auto: read";
 /** Ack read copies of informational mail: `ids` after a full read, or (no ids) every one not merely peeked at with a
  *  metadata read. One audit row per call; returns the count. */
 export declare function autoAckRead(store: Store, ids?: string[], agent?: string, now?: number): number;

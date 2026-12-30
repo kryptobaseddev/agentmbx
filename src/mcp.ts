@@ -2336,11 +2336,13 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
   server.registerTool("mbx_inbox", {
     title: "Read my mbx inbox",
     description: "Start here: list messages for this agent that are not acked yet (or all with all=true), oldest first unless newest=true, with trust labels. A line's policy classes mean: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. Needs an identity: a session without one gets {agent: null, unbound: true, messages: [], next} (not an error); follow `next` (mbx_whoami, then mbx_identity claim or register) first. Next: mbx_read the ids for full content, then mbx_reply and mbx_ack.",
-    inputSchema: { ...inboxWindow, all: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(30) },
+    inputSchema: { ...inboxWindow, all: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(30),
+      closed: z.boolean().default(false).describe("only mail that asked for no reply, was closed by your read in the last 24 hours and got no answer, newest first: find a request hidden in it") },
     annotations: { readOnlyHint: true },
-  }, (options) => {
+  }, (asked) => {
     const { agent } = current();
-    const { all } = options;
+    const options = asked.closed ? { ...asked, newest: true } : asked;
+    const which = options.closed ? "unanswered self-closed " : options.all ? "" : "unread ";
     const rows = node.inbox(agent, options);
     // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
     const sections = node.projectInboxes(agent, options);
@@ -2361,10 +2363,10 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, options, s.messages, agent)]));
     const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectName(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(officeLeft.get(s.project.slot)!) })) } : {};
     const projectText = sections.map((s) => `Project mailbox ${projectName(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map(describe).join("\n")}${leftText(officeLeft.get(s.project.slot)!)}` : "\n(nothing)"}`);
-    if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${all ? "" : "unread "}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
+    if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${which}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
     const age = node.ageSplit(agent); // T927: the live backlog by age, when any of it is older than a day
-    const ageText = age.older ? ` (${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older)` : "";
-    const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}${leftText(left)}` : `No ${all ? "" : "unread "}personal messages for ${agent}@${node.host}.`;
+    const ageText = options.closed ? ", closed by a read in the last 24 hours and unanswered" : age.older ? ` (${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older)` : "";
+    const personal = rows.length ? `${rows.length} message(s) for ${agent}@${node.host}${ageText}:\n${rows.map(describe).join("\n")}${leftText(left)}` : `No ${which}personal messages for ${agent}@${node.host}.`;
     return text(`${[personal, ...projectText].join("\n\n")}\n\nRead one with mbx_read {"ids": ["<id>"]}.`, { messages: rows.map(brief), ...leftOut(left), ...projectOut });
   });
 

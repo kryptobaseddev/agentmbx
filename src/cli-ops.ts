@@ -22,14 +22,14 @@ export function sendJson(r: SendResult): Record<string, unknown> {
   return { id: r.id, thread: r.thread, ref: r.ref, recipients: r.recipients, local: r.local, remote: r.remote, warnings: r.warnings, ...(r.provenance ? { provenance: r.provenance } : {}), ...(r.receipt_token ? { receipt_token: r.receipt_token } : {}) };
 }
 
-export interface InboxFlags { all?: boolean; newest?: boolean; since?: string; limit?: string; needsReply?: boolean; from?: string }
+export interface InboxFlags { all?: boolean; newest?: boolean; closed?: boolean; since?: string; limit?: string; needsReply?: boolean; from?: string }
 
 /** `inbox --json` for `me` (call inside its lease). */
 export function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<string, unknown>[] {
   const limit = Number(f.limit ?? 500);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) usage("--limit must be between 1 and 500");
   stage("inbox: caller identity and lease checks");
-  const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
+  const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, closed: !!f.closed, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
     const e = JSON.parse(m.envelope) as Envelope;
     return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, e, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
       needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };

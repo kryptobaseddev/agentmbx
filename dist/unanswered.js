@@ -6,6 +6,8 @@ export const ALERT_AFTER_MS = 2 * 3600_000;
 /** Older reads are left alone: the alert is for work going stale now, not for archaeology. */
 const LOOKBACK_MS = 7 * 24 * 3600_000;
 const iso = (ms) => new Date(ms).toISOString();
+/** The delivery note of mail that a read closed by itself. */
+export const AUTO_READ = "auto: read";
 const INFORMATIONAL = `m.kind IN ('message','reply','status') AND m.authority IS NULL AND coalesce(json_extract(m.envelope,'$.needs_reply'),0)=0`;
 const WORK = `(m.kind IN ('request','task','decision','alert') OR m.authority IS NOT NULL OR json_extract(m.envelope,'$.needs_reply')=1)`;
 /** Ack read copies of informational mail: `ids` after a full read, or (no ids) every one not merely peeked at with a
@@ -14,7 +16,7 @@ export function autoAckRead(store, ids, agent, now = Date.now()) {
     if (ids && !ids.length)
         return 0;
     const only = ids ? `AND m.id IN (${ids.map(() => "?").join(",")})` : "";
-    const r = store.db.prepare(`UPDATE deliveries SET state='acked', note='auto: read', updated_at=?
+    const r = store.db.prepare(`UPDATE deliveries SET state='acked', note='${AUTO_READ}', updated_at=?
     WHERE state='read' ${agent ? "AND agent=?" : ""} ${ids ? "" : "AND coalesce(note,'')<>'metadata'"} AND msg_id IN (SELECT m.id FROM messages m WHERE ${INFORMATIONAL} ${only})
       AND ${LIVE_DELIVERY_ROW_SQL}`)
         .run(iso(now), ...(agent ? [agent] : []), ...(ids ?? []));

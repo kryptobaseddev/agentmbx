@@ -3,6 +3,7 @@
 ## 0.5.134
 
 - **A worker can hand back its mailbox after the project's lead changed (T1183).** A worker that ended after a new lead took over got `LEAD_EPOCH_STALE` and kept its mailbox. A release that carries the proof of its own claim (`expected_generation` with the epoch of that claim) now works over MCP, the command line and daemon RPC, and its result names that epoch. The mailbox of the present lead is still released only at the present epoch, also when the lead record cannot be verified. A name that was claimed again answers `LEAD_CLAIM_STALE`, and a release without the proof is checked as before.
+- **A request hidden in ordinary mail is caught (T1180).** A message, reply or status without `needs_reply` closes itself when it is read, also when its text asks for an approval, a decision or an answer. The mail is still sent, but the sender now gets a warning that names the change to make: `needs_reply: true`, or `kind: request` for a status. The rule reads English and German, and leaves out quotes, code, offers and questions the text answers itself. `mbx_inbox` with `closed: true`, or `agentmbx inbox --closed`, lists the mail your reads closed in the last 24 hours without an answer from you, newest first. It marks nothing.
 
 ## 0.5.133
 
