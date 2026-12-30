@@ -164,7 +164,10 @@ export function runAnswerWaitNotices(node: MbxNode, now = Date.now()): string[] 
   for (const [sender, all] of due) {
     if (!takeBudget(node, sender, "answer-wait", now)) continue;
     const list = all.slice(0, PUSH_LINES), key = createHash("sha256").update(list.map((x) => x.marker).join("\n")).digest("hex").slice(0, 32);
-    node.store.tx(() => list.forEach((x) => node.store.set(x.marker, at(now)))); // before the notice: at most one per message
+    node.store.tx(() => {
+      list.forEach((x) => node.store.set(x.marker, at(now))); // before the notice: at most one per message
+      node.store.db.prepare("DELETE FROM kv WHERE k GLOB 'answer-wait-told:*' AND v<?").run(at(now - 2 * 86_400_000)); // only mail of one day is looked at
+    });
     try {
       sendOnce(node, `answer-wait:${key}`, { to: [sender], kind: "status", subject: `Not read yet: ${list[0].reader}@${node.host} waits for an answer from its person`,
         body: `These messages of yours are stored but unread, because the recipient's session has a question or permission dialog open:\n${list.map((x) => `- ${x.id} to ${x.reader}@${node.host}, waiting since ${x.since.slice(0, 19)}Z`).join("\n")}\n`

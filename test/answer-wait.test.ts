@@ -54,11 +54,19 @@ test("AC1: the state ends with the dialog, the conversation, the process and the
   }
   const open = { status: "waiting", waitingFor: "input needed" };
   for (const stale of [{ sessionId: "thread-0" }, { procStart: "Sat Jan  3 05:03:22 2026" }, { waitingFor: "dialog open" }, { waitingFor: undefined },
-    { statusUpdatedAt: undefined }, { statusUpdatedAt: Date.now() + 60 * MIN }, { status: undefined }]) {
+    { statusUpdatedAt: undefined }, { statusUpdatedAt: Date.now() + 60 * MIN }, { status: undefined }, { status: "shell" }]) {
     w.status({ ...open, ...stale });
     assert.equal(answerWait(w.n, "worker").state, "unknown", JSON.stringify(stale));
   }
+  w.status({ ...open, status: "shell" });
+  assert.match(JSON.stringify(answerWait(w.n, "worker")), /neither yes nor no/, "a state we do not know is not blamed on the version");
   w.status(open);
+  assert.equal(answerWait(w.n, "worker").state, "waiting");
+  // another conversation holds the mailbox now: this one, still bound and still waiting, does not answer for it
+  const holder = (id: string) => w.n.store.db.prepare("UPDATE identity_leases SET session_id=? WHERE name='worker'").run(id);
+  holder("thread-2");
+  assert.equal(answerWait(w.n, "worker").state, "unknown");
+  holder("thread-1");
   assert.equal(answerWait(w.n, "worker").state, "waiting");
   w.lease.release();
   assert.equal(answerWait(w.n, "worker").state, "unknown");
@@ -97,5 +105,9 @@ test("AC2: the sender of an unread request is told once per message, quietly and
   w.request();
   w.status({ status: "busy" });
   assert.deepEqual(runAnswerWaitNotices(w.n, T + 60 * MIN), [], "answered: nothing to tell");
+  w.status({ status: "waiting", waitingFor: "input needed" });
+  w.n.store.set("answer-wait-told:old:worker", new Date(T - 3 * 24 * 60 * MIN).toISOString());
+  assert.deepEqual(runAnswerWaitNotices(w.n, T + 60 * MIN), ["boss@alpha"]);
+  assert.equal(w.n.store.get("answer-wait-told:old:worker"), undefined, "old markers go");
   assert.equal((w.n.store.db.prepare("SELECT count(*) c FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE d.agent='owner' AND m.from_addr='mbx@alpha'").get() as { c: number }).c, 0);
 });

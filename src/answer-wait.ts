@@ -31,11 +31,12 @@ export function rememberClaudeDir(store: Store, pid: number, env: NodeJS.Process
 export function answerWait(node: MbxNode, name: string, now = Date.now()): AnswerWait {
   const unknown = (reason: string): AnswerWait => ({ state: "unknown", reason });
   const agent = isSlotName(name) ? leadAgentOf(node, name, new Date(now)) : name;
-  const lease = agent && node.store.db.prepare("SELECT cli FROM identity_leases WHERE name=? AND released_at IS NULL").get(agent) as { cli: string } | undefined;
+  const lease = agent && node.store.db.prepare("SELECT cli, session_id FROM identity_leases WHERE name=? AND released_at IS NULL").get(agent) as { cli: string; session_id: string } | undefined;
   if (!agent || !lease) return unknown("no session holds this mailbox");
   if (lease.cli !== "claude") return unknown(`AgentMBX gets no signal from ${lease.cli} that says when a dialog opens and closes`);
-  const s = node.sessionsFor(agent).find((x) => x.cli === "claude" && !x.session_id.startsWith("mcp-") && !!x.pid && node.sameSession(x.pid, x));
-  if (!s) return unknown("no running Claude Code session is bound to it");
+  // Only the session that holds the lease answers: an older one still bound to this name says nothing about the holder.
+  const s = node.sessionsFor(agent).find((x) => x.cli === "claude" && x.session_id === lease.session_id && !!x.pid && node.sameSession(x.pid, x));
+  if (!s) return unknown("the Claude Code session that holds it was not found running");
   const dir = node.store.get(dirKey(s.pid!)) ?? defaultDir();
   // The file must name this conversation and this process birth: one that an earlier process left behind proves nothing.
   if (claudeSessionId(s.pid!, s.pid_start, { env: { CLAUDE_CONFIG_DIR: dir }, cwd: "/" }) !== s.session_id) return unknown("Claude Code's own record of this session was not found");
@@ -43,7 +44,7 @@ export function answerWait(node: MbxNode, name: string, now = Date.now()): Answe
     const f = JSON.parse(readFileSync(join(dir, "sessions", `${s.pid}.json`), "utf8")) as Record<string, unknown>;
     if (f.sessionId !== s.session_id) return unknown("the session changed while it was read");
     if (f.status === "busy" || f.status === "idle") return { state: "not-waiting" };
-    if (f.status !== "waiting") return unknown("this Claude Code version records no session status");
+    if (f.status !== "waiting") return unknown(typeof f.status === "string" ? "Claude Code reports a state that says neither yes nor no" : "this Claude Code version records no session status");
     if (typeof f.waitingFor !== "string" || !ASKS.has(f.waitingFor)) return unknown("a dialog is open that Claude Code does not name as a question or a permission prompt");
     const at = f.statusUpdatedAt;
     if (typeof at !== "number" || !Number.isSafeInteger(at) || at <= 0 || at > now + 60_000) return unknown("Claude Code did not record since when it waits");
