@@ -27,7 +27,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ENVELOPE_VERSION } from "./envelope.js";
 import { loadavg } from "node:os";
 import { authHelperPath, keychainOwnerStatus, ownerInfo } from "./owner.js";
-import { appVersionWarning } from "./service.js";
+import { appVersionWarning, DAEMON_BIND, listensLocally, listenText } from "./service.js";
 import { claudePluginChecks, installedClaudePluginVersion } from "./claude-plugin.js";
 import { codexDir, currentHookNode, detect, edits, grokMcpConfiguredCommand, hermesAllowlistPath, hermesConfigPath, hermesConsent, mcpConfiguredCmd, mcpConfiguredTimeout, NODE_ENGINES_FLOOR, opencodeWiredNode, skillDest, skillStatus, statuslineConfiguredCommand, statuslineCurrent, statuslineState, wired } from "./setup.js";
 import { MCP_TIMEOUT_CLIS } from "./harness/registry.js";
@@ -1147,7 +1147,12 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         }
         if (node) {
             add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
-            out.push(await daemonReadiness(node));
+            const daemon = await daemonReadiness(node), { bind, port } = node.config, live = node.store.get(DAEMON_BIND);
+            out.push(daemon);
+            if (daemon.state === "matching" && live && live !== bind)
+                add("listening", "warn", `the running daemon listens on ${listenText(live, port)}, but config.json says ${listenText(bind, port)}`, `agentmbx daemon listen ${listensLocally(bind) ? "local" : "lan"}`);
+            else
+                add("listening", "ok", `listening is set to ${listenText(bind, port)}; change it with agentmbx daemon listen lan|local`);
         }
     }
     if (!inventory.unavailable)

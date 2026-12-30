@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.132
+
+- **Open or close the local network with one command (T1177).** `agentmbx daemon listen lan` lets paired computers in your network reach this one, `agentmbx daemon listen local` keeps it to this computer. Both restart the service and say which address is in force; `agentmbx doctor` names it too. `agentmbx pair` and `agentmbx join` now stop with that command when nobody could reach this computer. `agentmbx setup --bind 127.0.0.1` sets a new computer up closed. Setup ends with an error, and says so, when no daemon runs afterwards.
+
 ## 0.5.131
 
 - **A new computer asks your phone without an owner key (T1176).** After `cleo login` the question whether the agents of your organization may write to this computer needed `agentmbx owner init` first, and without it nothing was asked and nothing said so. The question now goes to the phone under the computer's own key, and the answer still counts only with your passkey. A question nobody answered comes back once a day, seven times at most; a new approval passkey or a new sign-in starts it again. A no is final until you run `agentmbx nexus mail ask`. Everything that needs your signature still needs the owner key. On Linux without a systemd user session, `agentmbx setup` no longer fails and prints the command that starts the daemon.

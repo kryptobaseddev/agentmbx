@@ -296,7 +296,7 @@ them (`cleo doctor`, install adoption; ADR-100 sections 2.1 and 2.2).
   document: an exit without one is an error, not a warning). `doctor --processes --json` uses the same schema.
 
 Check ids: `agentmbx-version`, `mcp-orphans`, `mcp-startup-errors`, `node-version`, `launcher`, `legacy-mbx-shim`,
-`host-initialized`, `daemon`, `store-busy`, `store-files`, `load-average`, `store-busy-processes`, `store-busy-hooks`,
+`host-initialized`, `daemon`, `listening`, `store-busy`, `store-files`, `load-average`, `store-busy-processes`, `store-busy-hooks`,
 `store-busy-open-files`, `hook-skips`; per harness (`subject` = cli): `harness-detect`, `harness-mcp`, `harness-hooks`,
 `harness-sidebar`, `hook-interpreter-drift`, `statusline`, `mcp-startup-timeout`, `mcp-command`, `session-readiness`;
 `claude-plugin`, `codex-hooks`, `hermes-hooks`, `grok-no-push`, `grok-watcher`, `grok-mcp-command`, `opencode-service`,

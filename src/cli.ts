@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import { constants as osConstants, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData, type KeyPair } from "./crypto.ts";
@@ -48,9 +49,9 @@ import { storedPolicies, activePolicies, dueReminders, issueSigned, makeDeviceRe
   makeInboxReadGrant, INBOX_READ_MODES, makeWakePolicy, type InboxReadMode, type Level, type PolicyClass, type PolicyRecord, type Revocation } from "./policy.ts";
 import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocation as makeEnrolmentRevocation, pinnedRelayKey, postOwnerRecord, relayUrlKey, projectOf as relayProjectOf, renewDue, renewLease, storedLease, type StoredLease } from "./relay-lease.ts";
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY, type OwnerBackend } from "./owner.ts";
-import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.ts";
+import { periodicUpdateCheck, restartDaemon, updateAvailable, updateCommand } from "./update.ts";
 import { installKind, version } from "./version.ts";
-import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, NoUserServiceManager, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
+import { accountHome, APP_NAME, appVersion, appVersionWarning, DAEMON_BIND, installedAppPath, installService, listensLocally, listenText, NoUserServiceManager, refreshAppBundle, serviceLabel, uninstallService } from "./service.ts";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin, type SetupCtx } from "./setup.ts";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.ts";
 import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, wakeTextFor, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.ts";
@@ -98,7 +99,7 @@ Start here
   agentmbx help                                     show this guide (-h, --help)
   agentmbx codex-hooks inspect   print a redacted native hook review manifest
   agentmbx codex-hooks enroll --manifest <file> --sha256 <digest>   enroll four reviewed AgentMBX hooks
-  agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
+  agentmbx setup [--yes] [--dry-run] [--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner] [--host <name>] [--bind 127.0.0.1] [--no-owner] [--policy ask|collaborate|autonomous|yolo] [--uninstall]
                   init this host, install the daemon, wire every detected agent CLI (MCP + hooks + skill), create the owner key
   agentmbx doctor [--fix] [--processes] [--json]   checklist; --processes lists MCP/watch pid, ppid, birth, client liveness and RSS (read-only; excludes --fix); --json prints agentmbx.doctor/v1 (read-only; exit 0 ok, 2 warn, 1 fail)
   agentmbx doctor wake <recipient> [--from <sender>[@host]] [--json]   why mail from that sender would or would not wake the recipient (read-only)
@@ -192,6 +193,7 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx watch [--cli <cli> --session <id>]       wait for mail for this session, print the hint and exit (run in the background)
   agentmbx wake mute <agent> [--minutes 60]          pause wake hints and notices for an agent (mail keeps arriving)   agentmbx wake unmute <agent>
   agentmbx daemon                                   agentmbx daemon install|uninstall   (launchd / systemd user service)
+  agentmbx daemon listen lan|local                  listen in the local network (needed for pairing) or on this computer only, and restart the service
   agentmbx relay                                   default to relay serve
   agentmbx relay serve [--port N] [--store-dir DIR] [--trust-proxy]   run an untrusted store-and-forward relay (ADR-035 reference)
   agentmbx relay keygen                            print a new PRIVATE relay key to stdout and its fingerprint to stderr
@@ -1356,6 +1358,7 @@ version ${version()} (${installKind()})`);
         node.approvePeer(host, pos[2] ?? die("give the 6-digit code you compared: pair approve <host> <code>"));
         return console.log(`paired with ${host}. Messages from ${host} are now accepted on this host. Approve on ${host} too.`);
       }
+      requireReachable(node);
       const compareAddr = str("compare") ?? pos[0];
       if (!compareAddr) return pairToken(node, str("ttl"));
       if (!str("compare")) process.stderr.write("note: 'pair <addr>' is the manual code-compare flow ('pair --compare <addr>'); plain 'agentmbx pair' prints a one-time token instead\n");
@@ -1370,6 +1373,7 @@ If the codes differ, do not approve: someone is in the middle.`);
     case "join": {
       const target = pos[0] ?? die("join <host|host:port> <TOKEN>");
       const token = pos.slice(1).join("") || die("join <host|host:port> <TOKEN>   (the token 'agentmbx pair' printed on the other machine)");
+      requireReachable(node);
       const addr = await resolveJoinAddr(node, target);
       const r = await (await import("./http.ts")).pairJoin(node, addr, token).catch((e: Error) => die(e.message));
       console.log(`paired with ${r.host} (${addr})\n  its host key:  ${r.key}\n  its owner key: ${r.owner ?? "none"}\nBoth hosts now accept each other's messages. Try: agentmbx agents`);
@@ -1493,6 +1497,7 @@ If the codes differ, do not approve: someone is in the middle.`);
     case "daemon": {
       if (pos[0] === "install") return installService(node.home);
       if (pos[0] === "uninstall") return uninstallService();
+      if (pos[0] === "listen") return daemonListen(node, pos[1]);
       // T957: the daemon's own modules load here, not with every CLI verb.
       const [{ addrSignature, announceRotations, flushOutbox, flushReceipts, healStuckPeers, pullPolicies, refreshDirectory, refreshPeerEncKeys, sendPresence, startServer },
         { advertise, browse }, { startMcpRelay }, { armDaemonSync }, { relayMovePass }, { configuredRetention, pruneBatched }] = await Promise.all([
@@ -1522,6 +1527,7 @@ If the codes differ, do not approve: someone is in the middle.`);
         } catch (e) { process.stderr.write(`[mbx] ${(e as Error).message}\n`); } finally { busy = false; }
       };
       await startServer(node, node.config.port, node.config.bind, () => void tick());
+      try { node.store.set(DAEMON_BIND, node.config.bind); } catch { /* store busy: doctor then names the configured address */ }
       // T836: sessions' MCP servers live here; their shims relay stdio. macOS only: the peer check reads lsof's unix-socket peers.
       if (process.platform === "darwin") {
         const relay = startMcpRelay(node);
@@ -1700,6 +1706,40 @@ async function identityBackup(action: "export" | "import", file: string, force: 
 const relayPins = (node: MbxNode) => node.store.db.prepare("SELECT k, v FROM kv WHERE k LIKE 'relay-key%'").all() as { k: string; v: string }[];
 const stuckHosts = (node: MbxNode) => (node.store.db.prepare("SELECT DISTINCT host FROM outbox WHERE attempts>=2").all() as { host: string }[]).map((r) => r.host);
 const withPort = (a: string) => (/:\d+$/.test(a) ? a : `${a}:${DEFAULT_PORT}`);
+
+/** Pairing needs both computers to reach each other: stop before printing an address nobody can use (T1177). */
+function requireReachable(node: MbxNode): void {
+  if (listensLocally(node.config.bind) && !process.env.MBX_ADVERTISE)
+    die(`this computer listens only to itself (${node.config.bind}), so no other computer can reach it. Run: agentmbx daemon listen lan`);
+}
+
+/** Wait until this mailbox's daemon answers and `ready` holds. */
+async function daemonAnswers(node: MbxNode, ready = () => true, ms = 15_000): Promise<boolean> {
+  const { daemonReadiness } = await import("./doctor.ts");
+  for (const end = Date.now() + ms; ; await new Promise((r) => setTimeout(r, 250))) {
+    if ((await daemonReadiness(node, 500)).state === "matching" && ready()) return true;
+    if (Date.now() >= end) return false;
+  }
+}
+
+/** `daemon listen lan|local`: keep the address in config.json, restart the service, and say which address is in force. */
+async function daemonListen(node: MbxNode, to: string | undefined): Promise<void> {
+  const bind = to === "lan" ? "0.0.0.0" : to === "local" ? "127.0.0.1" : die("daemon listen lan|local");
+  const cfg = join(node.home, "config.json"), where = listenText(bind, node.config.port), inForce = () => node.store.get(DAEMON_BIND) === bind;
+  const c = JSON.parse(readFileSync(cfg, "utf8")) as { bind?: string }, same = c.bind === bind;
+  if (!same) writeFileSync(cfg, JSON.stringify({ ...c, bind }, null, 2) + "\n", { mode: 0o600 });
+  if (same && await daemonAnswers(node, inForce, 0)) return console.log(`AgentMBX already listens on ${where}`);
+  const restarted = restartDaemon(node.home);
+  if (restarted === null) {
+    console.log(await daemonAnswers(node, undefined, 0)
+      ? `saved: ${where}. The running daemon is not a service of this computer: stop it and start it again, until then the old address stays in force`
+      : `saved: ${where}. No daemon runs; it applies when one starts (agentmbx daemon install)`);
+  } else if (await daemonAnswers(node, inForce)) console.log(`AgentMBX now listens on ${where}`);
+  else {
+    console.log(`saved: ${where}, but the daemon does not listen there yet (${restarted}). Run: agentmbx doctor`);
+    process.exitCode = 1;
+  }
+}
 
 async function pairToken(node: MbxNode, ttl = "10m") {
   const m = /^(\d+)(s|m|h)?$/.exec(ttl) ?? die("--ttl like 10m, 90s or 1h (at most 1h)");
@@ -2994,7 +3034,9 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
   const ctx = setupCtx();
   console.log(`agents will run: ${shJoin(ctx.cmd)} mcp`);
 
-  const wantDaemon = !only || only.includes("daemon");
+  const wantDaemon = !only || only.includes("daemon"), bind = str("bind");
+  if (bind !== undefined && !isIP(bind)) die(`--bind ${bind}: not an IP address (127.0.0.1 for this computer only)`);
+  let noDaemon = false; // T1177: nothing runs, so setup is not complete
   // T832: npm updates the CLI but not AgentMBX.app (the Touch ID owner-key helper): install the matching signed release
   // app. A sandbox HOME (tests) is never touched.
   if (process.platform === "darwin" && !uninstall && wantDaemon && resolve(homedir()) === resolve(accountHome() ?? homedir())) {
@@ -3006,8 +3048,11 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
     if (!existsSync(join(home, "config.json"))) {
       const host = str("host") ?? defaultHostName();
       if (dryRun) console.log(`would initialize host "${host}" in ${home}`);
-      else { const n = new MbxNode(home, { host }); console.log(`initialized host ${n.host} (key ${fingerprint(n.key.publicKey)}) in ${home}`); n.close(); }
-    } else if (str("host")) console.log(`host already initialized; --host ignored (edit ${join(home, "config.json")} to rename)`);
+      else { const n = new MbxNode(home, { host, bind }); console.log(`initialized host ${n.host} (key ${fingerprint(n.key.publicKey)}) in ${home}`); n.close(); }
+    } else {
+      if (str("host")) console.log(`host already initialized; --host ignored (edit ${join(home, "config.json")} to rename)`);
+      if (bind !== undefined) console.log("host already initialized; --bind ignored (change it with: agentmbx daemon listen lan|local)");
+    }
     if (existsSync(join(home, "config.json"))) {
       const node = new MbxNode(home);
       const check = await (await import("./doctor.ts")).daemonReadiness(node);
@@ -3019,13 +3064,20 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
         console.error(`daemon: ${check.label}; automatic daemon installation skipped. Run 'agentmbx doctor' and inspect the listener before installing or restarting.`);
         process.exitCode = 1;
       } else if (dryRun) console.log("would install and start the daemon service");
-      else { try { installService(node.home); } catch (e) {
+      else { try {
+        installService(node.home);
+        noDaemon = !(await daemonAnswers(node));
+        if (noDaemon) console.log(`daemon: the service was installed, but no daemon answers on port ${node.config.port}; see ${join(node.home, "daemon.log")}`);
+      } catch (e) {
+        noDaemon = true;
         if (e instanceof NoUserServiceManager) console.log(`daemon: ${e.message}. Start it yourself and keep it running, for example from your container or init system:\n    ${shJoin(ctx.cmd)} daemon`);
-        else { console.log(`daemon: install failed (${(e as Error).message}); run 'agentmbx daemon install' later`); process.exitCode = 1; }
+        else { console.log(`daemon: install failed (${(e as Error).message}); run 'agentmbx daemon install' later`); }
       } }
       node.close();
     }
   }
+  const incomplete = "Setup is not complete: no AgentMBX daemon runs (see the daemon line above).";
+  if (noDaemon) process.exitCode = 1;
   // owner key: Touch ID on macOS (an agent may run this; the human approves the prompt), else print the command
   if (!uninstall && !o["no-owner"] && (!only || only.includes("owner")) && existsSync(join(defaultHome(), "config.json")))
     await ownerStep({ mbxHome: defaultHome(), cmd: ctx.cmd, dryRun });
@@ -3036,7 +3088,7 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
   const plan = runSetup(ctx, { mode, only, dryRun: true });
   const pending = plan.filter((r) => ["added", "updated", "removed"].includes(r.action));
   if (dryRun || !pending.length) {
-    console.log(`\n${formatRows(plan)}\n\n${dryRun ? "dry run: nothing was written" : "nothing to change"}`);
+    console.log(`\n${formatRows(plan)}\n\n${dryRun ? "dry run: nothing was written" : noDaemon ? incomplete : "nothing to change"}`);
     return;
   }
   if (!o.yes && process.stdin.isTTY) {
@@ -3051,7 +3103,7 @@ async function setup(o: Record<string, unknown>, str: (k: string) => string | un
   console.log(`\n${formatRows(rows)}\n`);
   if (rows.some((r) => r.action === "error")) process.exitCode = 1;
   if (uninstall) console.log("The daemon keeps running (messages and keys stay). Stop it with: agentmbx daemon uninstall");
-  else console.log("Restart your agent sessions so they load mbx, then run: agentmbx doctor");
+  else console.log(`${noDaemon ? incomplete + " Start it, then restart" : "Restart"} your agent sessions so they load mbx, then run: agentmbx doctor`);
 }
 
 /** Kimi desktop keeps its own private Kimi Code home: AgentMBX reaches it as a native plugin installed through the app. */
