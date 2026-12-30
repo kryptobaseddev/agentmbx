@@ -4030,6 +4030,14 @@
     "repo-association.test.ts"
    ]
   },
+  "module:src/request-hint.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1180: the text rule (asksReader) and the sender's hint (hiddenRequestHint) for a request in mail that closes itself when read; imported by node.ts, whose send returns it as a warning on every sending path.",
+   "tests": [
+    "request-hint.test.ts"
+   ]
+  },
   "module:src/resume-notice.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { MbxNode } from "../src/node.ts";
+import { slotFor } from "../src/project-mailbox.ts";
 import { asksReader } from "../src/request-hint.ts";
 
 const BIN = new URL("../bin/agentmbx.js", import.meta.url).pathname;
@@ -62,6 +63,17 @@ test("T1180: the closed list has today's mail that a read closed and nobody answ
   assert.deepEqual(n.inbox("boss", { closed: true, newest: true }).map((m) => m.id), [second, first]);
   assert.deepEqual(states(), before);
   assert.deepEqual(n.inbox("boss").map((m) => m.id).sort(), [open, unread].sort(), "the plain inbox is unchanged");
+});
+
+test("T1180: a project copy counts as answered once anyone but its sender replied", (t) => {
+  const n = world(t), slot = slotFor("id:6b2f6a52-9c1e-4d7e-b0a4-5f2a17c3e9d1");
+  const { id, thread } = n.send({ from: "worker", to: ["boss"], subject: "s", body: HIDDEN }).envelope;
+  n.store.db.prepare("INSERT INTO deliveries (msg_id, agent, state, updated_at, note) VALUES (?,?,'acked',?,'auto: read')").run(id, slot, new Date().toISOString());
+  const closed = () => n.inbox(slot, { closed: true }).map((m) => m.id);
+  n.send({ from: "worker", to: ["boss"], subject: "s", body: "more", reply_to: id, thread });
+  assert.deepEqual(closed(), [id], "the sender's own follow-up is no answer");
+  n.send({ from: "boss", to: ["worker"], subject: "s", body: "yes", reply_to: id, thread });
+  assert.deepEqual(closed(), []);
 });
 
 test("T1180: mbx_send and mbx_reply carry the hint, mbx_inbox closed=true lists the mail", async (t) => {

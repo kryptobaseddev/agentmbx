@@ -1345,10 +1345,10 @@ export class MbxNode {
   private inboxFilter(agent: string, opts: InboxOptions): { where: string[]; args: string[] } {
     const where = ["d.agent=?"], args = [agent];
     if (opts.closed) {
-      // A project copy is answered once anyone but its sender replied (as in unansweredMail).
+      // A project copy is answered once anyone but its sender replied (as in unansweredMail); the thread is what finds that by an index.
       const slot = isSlotName(agent);
       where.push(`d.state='acked' AND d.note='${AUTO_READ}' AND d.updated_at>=?
-        AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.thread=m.thread AND r.reply_to=m.id AND r.from_addr${slot ? "<>m.from_addr" : "=?"})`);
+        AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to=m.id AND ${slot ? "r.thread=m.thread AND r.from_addr<>m.from_addr" : "r.from_addr=?"})`);
       args.push(new Date(Date.now() - 24 * 3600_000).toISOString(), ...(slot ? [] : [`${agent}@${this.host}`]));
     } else if (!opts.all) where.push("d.state <> 'acked'");
     if (opts.since !== undefined) {
