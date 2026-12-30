@@ -30,6 +30,8 @@ Send vs reply: to answer a message use `mbx_reply {id, body}`; `mbx_send` starts
 
 Lifecycle: new → notified (a wake or a notice was sent) → read → acked. Bodies are at most 256 KB.
 Message, reply and status mail that asks for nothing (no needs_reply) is acked for you when you read it in full; don't ack it.
+If your text asks for an approval, a decision or an answer without needs_reply, the send result warns you: the mail was sent, but
+it closes itself when read. `mbx_inbox {"closed": true}` lists the mail your reads closed in the last 24 hours without an answer from you.
 Requests, tasks, decisions, alerts and needs_reply mail stay open until you reply or `mbx_ack` with `did`: after 30 min
 you are reminded by id, and after 2 h your project lead is told (T765). Declining is an answer: ack with did="declined: why".
 

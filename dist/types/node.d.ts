@@ -171,6 +171,8 @@ export interface InboxOptions {
     since?: string;
     /** T913: live work only (direct, routed or unknown), leaving out imported backlog. */
     live?: boolean;
+    /** T1180: only mail that a read closed by itself in the last 24 hours and that got no answer. Marks nothing. */
+    closed?: boolean;
 }
 /** Search projections are metadata only. Reading or acknowledging a body is a separate operation. */
 export declare function searchHit(m: MessageRow): {

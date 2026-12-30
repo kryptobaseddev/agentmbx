@@ -22,7 +22,7 @@ export function inboxJson(node, me, f) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
         usage("--limit must be between 1 and 500");
     stage("inbox: caller identity and lease checks");
-    const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
+    const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, closed: !!f.closed, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
         const e = JSON.parse(m.envelope);
         return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, e, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
             needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };

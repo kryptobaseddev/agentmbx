@@ -8,6 +8,7 @@ export declare function sendJson(r: SendResult): Record<string, unknown>;
 export interface InboxFlags {
     all?: boolean;
     newest?: boolean;
+    closed?: boolean;
     since?: string;
     limit?: string;
     needsReply?: boolean;
