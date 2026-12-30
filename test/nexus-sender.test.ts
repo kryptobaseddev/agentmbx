@@ -216,6 +216,28 @@ test("T1176: after seven requests without an answer the phone is left alone unti
   assert.equal(f.uploads.length, 36);
 });
 
+test("T1176: a passkey list that cannot be read is unknown, not empty: the seventh request waits for it and goes out once", async (t) => {
+  const f = noOwner(t), day = async () => { await f.deps.sleep!(DAY); return f.connect(); };
+  f.n.respond = () => ({ status: "pending", proof: null });
+  await f.connect();
+  for (let i = 2; i <= 6; i++) await day();
+  const kept = f.node.store.get("nexus.mail-asks");
+  f.n.approversDown = true;
+  for (let i = 0; i < 2; i++) assert.match(((await day()) as { reason: string }).reason, /HTTP 503/);
+  assert.deepEqual([f.uploads.length, f.node.store.get("nexus.mail-asks")], [6, kept], "nothing sent, nothing kept");
+  f.n.approversDown = false;
+  assert.deepEqual(await f.connect(), { ok: false, reason: "expired" });
+  assert.equal(f.uploads.length, 7);
+  for (let i = 0; i < 9; i++) {
+    f.n.approversDown = i === 1; // also a failed look during the silence changes nothing
+    assert.match(((await day()) as { reason: string }).reason, i === 1 ? /HTTP 503/ : /did not answer 7 requests/);
+  }
+  assert.equal(f.uploads.length, 7, "the same passkey is not taken for a new one");
+  Object.assign(f.p.approver, phone("phone-2").approver);
+  assert.deepEqual(await day(), { ok: false, reason: "expired" });
+  assert.equal(f.uploads.length, 8);
+});
+
 test("T1176: a yes still counts when an owner key was made while the request waited and AgentMBX restarted", async (t) => {
   const f = noOwner(t), { sleep } = f.deps;
   f.n.respond = () => ({ status: "pending", proof: null });

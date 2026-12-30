@@ -163,17 +163,18 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   else if (last && due) {
     const asks = readAsks(node), { n } = node.store.db.prepare(`SELECT count(*) AS n FROM owner_approvals WHERE status='pending' AND ${MAIL_CONNECT}
       AND json_extract(request,'$.iat')>=? AND json_extract(request,'$.iat')>?`).get(...named, link.linked_at, asks.from ?? "") as { n: number };
-    // Read before the last request goes out, so that a passkey made at any time after it counts as new.
-    if (n === MAX_UNANSWERED - 1) node.store.set(ASKS, JSON.stringify({ from: asks.from, approvers: await approverIds(node, link, deps).catch(() => []) }));
-    else if (n >= MAX_UNANSWERED) {
+    if (n >= MAX_UNANSWERED - 1) {
+      // A list that cannot be read is unknown, not empty: nothing is asked or kept, and the next turn reads it again.
       let approvers: string[];
       try { approvers = await approverIds(node, link, deps); } catch (e) { return { ok: false, reason: (e as Error).message }; }
       if (changed()) return stale;
-      if (approvers.every((a) => asks.approvers?.includes(a))) {
-        if (asks.stopped !== last.id) node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id }));
+      const known = asks.approvers ?? approvers;
+      // Kept before the last request goes out, so that a passkey made at any time after it counts as new.
+      if (n < MAX_UNANSWERED) node.store.set(ASKS, JSON.stringify({ from: asks.from, approvers }));
+      else if (approvers.every((a) => known.includes(a))) {
+        if (asks.stopped !== last.id) node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id, approvers: known }));
         return { ok: false, reason: `the owner did not answer ${MAX_UNANSWERED} requests about ${s.host} and is not asked again by itself` };
-      }
-      node.store.set(ASKS, JSON.stringify({ from: last.iat }));
+      } else node.store.set(ASKS, JSON.stringify({ from: last.iat }));
     }
   }
   let id = resume?.id;

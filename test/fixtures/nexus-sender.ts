@@ -25,7 +25,7 @@ export function setup(t: After, api = API, site = SITE, owner = true) {
   const cloud = generateKeyPair(), p = phone(), uploads: Upload[] = [], calls: string[] = [], unsigned: string[] = [];
   const named = (key = cloud.publicKey, org = "acme") => ({ organizationSlug: org, senderHost: `nexus-${org}`, publicKey: key, fingerprint: fingerprint(key) });
   const yes = (u: Upload) => ({ status: "approved", proof: p.answer({ id: u.request.id, hash: requestHash(u.request) }, { client: { origin: site.origin }, rpId: site.rpId }) as unknown });
-  const n = { account: "acct-1", grant: () => new Response(null, { status: 404 }), sender: named() as unknown | number, post: 201, missing: 404, respond: yes as (u: Upload) => { status: string; proof: unknown } };
+  const n = { account: "acct-1", approversDown: false, grant: () => new Response(null, { status: 404 }), sender: named() as unknown | number, post: 201, missing: 404, respond: yes as (u: Upload) => { status: string; proof: unknown } };
   const fake = (async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url).slice(api.length), method = init?.method ?? "GET", h = init?.headers as Record<string, string>;
     const send = (status: number, data?: unknown) => new Response(JSON.stringify({ success: status < 300, data }), { status });
@@ -36,7 +36,7 @@ export function setup(t: After, api = API, site = SITE, owner = true) {
     if (target === PRESENCE_PATH) return send(200, {});
     if (target === `/v1/host/enrolments/${ENROLMENT}/mail-grant`) return n.grant();
     if (target === ROUTE) return n.sender instanceof Response ? n.sender : typeof n.sender === "number" ? send(n.sender) : send(200, n.sender);
-    if (target === "/v1/host/owner-authenticators") return send(200, { account_id: n.account, origin: site.origin, rp_id: site.rpId, approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
+    if (target === "/v1/host/owner-authenticators") return n.approversDown ? send(503) : send(200, { account_id: n.account, origin: site.origin, rp_id: site.rpId, approvers: [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
     if (method === "POST" && target === "/v1/host/owner-approvals") {
       if (n.post >= 300) return send(n.post);
       uploads.push(JSON.parse(String(init?.body)) as Upload);
