@@ -92,6 +92,14 @@
     "update.test.ts"
    ]
   },
+  "cli:daemon listen": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "cli.ts daemonListen writes the address into config.json, restarts the installed service and waits until the daemon answers on it. The test runs the public command against a stand-in service manager that really starts the daemon.",
+   "tests": [
+    "daemon-listen.test.ts"
+   ]
+  },
   "cli:daemon uninstall": {
    "verdict": "keep",
    "review": "source-reviewed",

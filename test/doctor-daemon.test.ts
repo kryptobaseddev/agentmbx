@@ -62,7 +62,8 @@ test("real status probe is bounded read-only metadata and does not spend pairing
   }
   const url = `http://127.0.0.1:${port(server)}`;
   const status = await (await fetch(url + "/v1/status")).json() as Record<string, unknown>;
-  assert.deepEqual(Object.keys(status).sort(), ["host", "host_pubkey", "service", "started_at", "v", "version"]);
+  assert.deepEqual(Object.keys(status).sort(), ["bind", "host", "host_pubkey", "service", "started_at", "v", "version"]);
+  assert.equal(status.bind, "127.0.0.1", "this computer hears the address the daemon took");
   assert.equal(status.host_pubkey, n.key.publicKey);
   assert.equal((await fetch(url + "/v1/pair/hello")).status, 200, "status probes do not consume pairing requests");
   assert.equal((await fetch(url + "/v1/status", { method: "POST" })).status, 405);

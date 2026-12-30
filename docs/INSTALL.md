@@ -69,7 +69,7 @@ Then restart your agent sessions so they load the `mbx` MCP server.
 
 `agentmbx setup`:
 1. Initializes this host if needed (host name: `scutil --get LocalHostName` on macOS, the hostname on Linux; override with `--host <name>`) and creates the host key.
-2. Installs and starts the daemon (launchd on macOS, systemd `--user` on Linux). Without a systemd user session it prints the command to start the daemon yourself.
+2. Installs and starts the daemon (launchd on macOS, systemd `--user` on Linux). Without a systemd user session it prints the command to start the daemon yourself and exits 1, because no daemon runs yet.
 3. Finds the agent CLIs on this machine (Claude Code, Codex, OpenCode, Kimi Code, Hermes, and Grok) and wires the MCP server and hooks into each.
 4. Installs the `agentmbx` skill, which teaches any agent the mailbox loop and the trust rules.
 
@@ -78,6 +78,7 @@ It prints a table of every change. Every file it edits is first copied to `<file
 | Flag | Effect |
 |---|---|
 | `--dry-run` | show what would change, write nothing |
+| `--bind 127.0.0.1` | on a new computer: listen on this computer only (no pairing until `agentmbx daemon listen lan`); ignored when the computer is set up already |
 | `--only claude,codex,opencode,kimi,hermes,grok,skill,daemon,owner` | limit it to some CLIs (or just the owner step) |
 | `--no-owner` | skip the owner-key step |
 | `--yes` | don't ask before writing |
@@ -125,7 +126,7 @@ On Linux, notifications use `notify-send` (package `libnotify-bin` / `libnotify`
 On Linux with a firewall, open TCP 7373 to the LAN (e.g. `sudo firewall-cmd --add-port=7373/tcp --permanent && sudo firewall-cmd --reload`).
 
 ## Pairing two machines
-1. Make sure both machines run the daemon (`agentmbx daemon install`).
+1. Make sure both machines run the daemon (`agentmbx daemon install`) and listen in the local network. `agentmbx doctor` names the address; `agentmbx daemon listen lan` opens it, `agentmbx daemon listen local` closes it again.
 2. On machine A, run `agentmbx pair`. It prints a one-time token (like `7K3M-QX9D-4HTR`, single use, valid 10 minutes; change with `--ttl 30m`, at most 1h) and the exact command for the other machine.
 3. On machine B, run one of the printed lines, for example `agentmbx join laptop 7K3M-QX9D-4HTR` (found on the LAN by mDNS) or `agentmbx join laptop.local:7373 7K3M-QX9D-4HTR`.
 4. Done: both machines are paired and show a "Paired with <host>" notification. There's no code to compare.

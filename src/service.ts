@@ -160,6 +160,10 @@ export function servicePathEnv(home = homedir()): string {
   return [join(home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", join(home, ".opencode/bin"), join(home, ".local/share/mise/shims")].join(":");
 }
 
+/** Whether a daemon bound to this address can be reached from this computer only. */
+export const listensLocally = (bind: string): boolean => /^(127\.|::1$|localhost$)/.test(bind);
+export const listenText = (bind: string, port: number): string => `${listensLocally(bind) ? "this computer only" : "the local network"} (${bind}:${port})`;
+
 /** Linux without a systemd user session (a container, another init system): there is nothing to install the service into. */
 export class NoUserServiceManager extends Error {}
 

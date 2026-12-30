@@ -47,7 +47,7 @@ for (const kind of ["unverified-service", "unverified-manual", "matching-service
   } else { assert.equal(result.code, undefined, output); assert.match(output, /would install and start/); }
 });
 
-test("T1176: setup on Linux without a systemd user session succeeds and says how to start the daemon", { skip: process.platform !== "linux" }, async t => {
+test("T1176, T1177: setup on Linux without a systemd user session says how to start the daemon, and that it is not complete", { skip: process.platform !== "linux" }, async t => {
   for (const systemctl of [false, true]) { // not there at all, and there without a user session
     const home = mkdtempSync(join(tmpdir(), "mbx-setup-nosystemd-")), bin = join(home, "bin");
     t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
@@ -56,7 +56,9 @@ test("T1176: setup on Linux without a systemd user session succeeds and says how
     const mbx = join(home, "mail"), port = await freePort();
     new MbxNode(mbx, { host: "alpha", port }).close();
     const env = { ...process.env, HOME: home, MBX_HOME: mbx, MBX_SERVICE_LABEL: "", PATH: bin, AGENTMBX_DEV: "1" }, entry = resolve("bin/agentmbx.js");
-    const { stdout } = await exec(process.execPath, [entry, "setup", "--only", "daemon", "--no-owner", "--yes"], { env, timeout: 20_000 });
+    const { stdout, code } = await exec(process.execPath, [entry, "setup", "--only", "daemon", "--no-owner", "--yes"], { env, timeout: 20_000 }).then(() => assert.fail("no daemon runs"), (e: { stdout: string; code: number }) => e);
+    assert.equal(code, 1);
+    assert.match(stdout, /Setup is not complete: no AgentMBX daemon runs/);
     assert.match(stdout, /no systemd user session.*Start it yourself[^\n]*\n\s+\S.* daemon\n/s);
     assert.equal(existsSync(join(home, ".config/systemd/user/agentmbx.service")), false);
     await assert.rejects(exec(process.execPath, [entry, "daemon", "install"], { env, timeout: 20_000 }), /no systemd user session/, "asked for by name, it is an error");

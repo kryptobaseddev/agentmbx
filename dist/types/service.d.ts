@@ -63,6 +63,9 @@ export declare function systemdUnit(o: {
 /** The daemon's PATH (T729): system Node first, so anything it spawns via `env node` never resolves a
  *  version manager's Node; mise shims stay last so CLIs installed only there still resolve for wakes. */
 export declare function servicePathEnv(home?: string): string;
+/** Whether a daemon bound to this address can be reached from this computer only. */
+export declare const listensLocally: (bind: string) => boolean;
+export declare const listenText: (bind: string, port: number) => string;
 /** Linux without a systemd user session (a container, another init system): there is nothing to install the service into. */
 export declare class NoUserServiceManager extends Error {
 }
