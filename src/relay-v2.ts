@@ -521,7 +521,11 @@ export async function relayPushOutbox(node: MbxNode, s: RelaySession, now = Date
         let e = JSON.parse(row.envelope) as Envelope;
         const host = nameAt(node, s.nexus);
         // T1178: Nexus gets our addresses under the name it gave. An owner's signature covers the old ones and Nexus never counts it, so it stays here.
-        if (host !== node.host) e = { ...e, from: addressesForNexus(node, [e.from])[0]!, to: addressesForNexus(node, e.to), meta: { ...e.meta, mentions: addressesForNexus(node, e.meta.mentions) }, authority: null };
+        // The same goes for a relay lease: its session signature covers the old addresses (T1181).
+        if (host !== node.host) {
+          const { relay_lease: _lease, ...meta } = e.meta as Envelope["meta"] & { relay_lease?: unknown };
+          e = { ...e, from: addressesForNexus(node, [e.from])[0]!, to: addressesForNexus(node, e.to), meta: { ...meta, mentions: addressesForNexus(node, meta.mentions) }, authority: null };
+        }
         const wire = Buffer.from(JSON.stringify(sealEnvelope(e, enc, host, node.key.publicKey, node.key.privateKey)));
         const sealed = { target_pubkey: peer.pubkey, wire, wire_hash: sha256hex(wire) };
         node.store.db.prepare("INSERT INTO relay_wire (msg_id,host,relay,target_pubkey,wire,wire_hash,created_at) VALUES (?,?,?,?,?,?,?)")
@@ -542,6 +546,7 @@ export async function relayPushOutbox(node: MbxNode, s: RelaySession, now = Date
     const a = r.status === 200 ? validAccept(s, node, res, b.row.msg_id, b.target, b.hash) : null;
     if (!a) {
       if (res?.status?.startsWith("rejected")) { rejected++; node.store.audit("relay.push_rejected", { relay: s.relay, msg: b.row.msg_id, host: b.row.host, status: s.nexus ? "rejected" : res.status }); }
+      if (s.nexus && r.status === 200 && res?.status === "rejected:conflict") alreadyAtNexus(node, s, b.row);
       continue; // the LAN pass applies the shared backoff; the row stays until a valid accept
     }
     const seq = a.targets.find((x) => x.host_pubkey === b.target)!.seq;
@@ -556,6 +561,18 @@ export async function relayPushOutbox(node: MbxNode, s: RelaySession, now = Date
     accepted++;
   }
   return { accepted, rejected };
+}
+
+/** T1181: the relay has this message in other bytes: it took them, its answer was lost, and a new name made us sign again. It
+ *  will never take the new ones, so the row ends here and the sender hears which copy went out. */
+function alreadyAtNexus(node: MbxNode, s: RelaySession, row: { msg_id: string; host: string; envelope: string }) {
+  const e = JSON.parse(row.envelope) as Envelope;
+  node.store.tx(() => {
+    if (!node.store.db.prepare("DELETE FROM outbox WHERE msg_id=? AND host=?").run(row.msg_id, row.host).changes) return;
+    node.store.db.prepare("DELETE FROM relay_wire WHERE msg_id=? AND host=? AND relay=?").run(row.msg_id, row.host, s.relay);
+    node.send({ from: "mbx", to: [e.from.split("@")[0]!], kind: "alert", subject: `Unconfirmed to ${row.host}: ${e.subject}`,
+      body: `Message ${e.id} went to ${row.host} once already, signed before Cleo Nexus changed the name of this computer, and the answer was lost. It is not sent again. An answer to the old name may not arrive here: write a new message if you need one.` });
+  });
 }
 
 /** Delivery receipts owed to hosts the LAN could not reach go over the relay as `receipt` items (spec §9). */

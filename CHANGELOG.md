@@ -2,6 +2,7 @@
 
 ## 0.5.133
 
+- **Mail is not lost silently when Cleo Nexus renames this computer (T1181).** Mail that waited under the old name used to be stored without a mailbox, and nobody heard of it. It is now refused, and its sender gets a message with the present name. It is not delivered on a guess, because the old name may belong to another computer by then. When Cleo Nexus ends the approval because of the new name, your phone is asked once under that name; when you ended it, or answered no, nobody is asked. A message that had reached Cleo Nexus just before the change, without its answer coming back, is no longer tried for three days: its sender is told at once.
 - **Old forwarded mail stops raising the alarm (T1179).** A forwarded copy in a project's mailbox that nobody opened kept escalating for as long as it lay there, one by one. A message, reply or status that asks for no reply now stops seven days after it was forwarded. `agentmbx doctor` and the lead's status count these copies in one line and say how to list and read them. A request, task, decision or alert, and every copy that asks for a reply, keeps escalating, whatever its age. Nothing is marked read or deleted.
 
 ## 0.5.132
