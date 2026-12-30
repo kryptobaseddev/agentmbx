@@ -8,10 +8,12 @@ import { generateEncKeyPair, openBody } from "../src/body-encryption.ts";
 import { canonical, generateKeyPair, signData, type KeyPair } from "../src/crypto.ts";
 import { signEncAd } from "../src/enc-ad.ts";
 import { verifyEnvelope, type Envelope } from "../src/envelope.ts";
+import { inboxJson } from "../src/cli-ops.ts";
 import { flushOutbox, flushReceipts } from "../src/http.ts";
 import { mailRelayUrl, nexusMailTick } from "../src/nexus-mail.ts";
 import { HEARTBEAT_MS, nexusPresenceCheck, readNexusLink, removeNexusLink } from "../src/nexus-presence.ts";
 import { admittedNexusSender, nexusMailStatus, removeNexusSender } from "../src/nexus-sender.ts";
+import { formatFor, summaryLine } from "../src/node.ts";
 import { call } from "../src/owner-approval-nexus.ts";
 import { requestHash } from "../src/owner-approval.ts";
 import { deliveryReceipts } from "../src/receipts.ts";
@@ -319,18 +321,26 @@ test("T1178: the name Nexus gave is used towards Nexus only, also beside a paire
   node.addApprovedPeer({ host: "beta-2", pubkey: generateKeyPair().publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
   called("beta-2");
   assert.ok((await f.connect()).ok);
-  const parent = await f.mail({ to: ["bob@beta-2"], body: "@bob@beta-2 please look" }), other = await f.mail({ to: ["bob@beta"], body: "for the other beta" });
+  const parent = await f.mail({ to: ["bob@beta-2", "carol@beta"], body: "@bob@beta-2 please look" }), other = await f.mail({ to: ["bob@beta"], body: "for the other beta" });
   org.send(parent);
   org.send(other);
   await tick();
   assert.deepEqual(node.inbox("bob").map(m => m.id), [parent.id], "Nexus means the other computer by our own name");
   assert.ok(node.wantsWake("bob", node.inbox("bob")[0]!));
   assert.deepEqual(deliveryReceipts(node, node.message(parent.id)!).map(r => r.address), ["bob@beta"]);
-  const reply = node.send({ from: "bob", to: [parent.from], subject: "mail", body: "answer", reply_to: parent.id }).envelope;
+  // no reader sees an address of the paired computer: not in the inbox, the message or a list line
+  const row = node.inbox("bob")[0]!, seen = ["bob@beta", "carol@beta (another computer in Cleo Nexus)"];
+  assert.deepEqual(inboxJson(node, "bob", {})[0]!.to, seen);
+  assert.ok(formatFor(node, row, "bob").includes(`  to: ${seen.join(", ")}  kind: `));
+  assert.ok(summaryLine(row, undefined, node).includes(` → ${seen.join(",")}  [`));
+  // Nexus gets no address of the paired computer either: under that name it would answer to us
+  node.registerAgent("carol");
+  const reply = node.send({ from: "bob", to: [parent.from, "bob@beta-2", "carol@beta"], subject: "mail", body: "answer for @bob@beta-2 and @carol@beta", reply_to: parent.id }).envelope;
   assert.deepEqual([reply.from, reply.sig?.host], ["bob@beta", "beta"], "the copy kept here has our own name");
   await tick(30_000);
   const wires = org.pending().map(x => JSON.parse(Buffer.from(x.wire_b64, "base64").toString()) as Envelope & { rec: { recipient: string } });
   const sent = wires.find(x => x.id === reply.id)!;
+  assert.deepEqual([sent.to, sent.meta.mentions], [[parent.from, "carol@beta-2"], ["carol@beta-2"]]);
   assert.deepEqual([sent.from, sent.sig?.host, verifyEnvelope(sent, node.key.publicKey)], ["bob@beta-2", "beta-2", true]);
   const receipts = wires.filter(x => x.rec);
   assert.ok(receipts.length && receipts.every(x => x.rec.recipient === "bob@beta-2"));
@@ -344,12 +354,18 @@ test("T1178: the name Nexus gave is used towards Nexus only, also beside a paire
 
   // another name: no route, no mail and nothing signed under the old name until the phone says yes again
   const late = node.send({ from: "bob", to: [parent.from], subject: "late", body: "waits" }).envelope;
-  f.w.respond = async () => new Response(null, { status: 503 });
+  // the relay hands out mail but takes none, so what we signed stays here
+  f.w.respond = (input, init) => init?.method === "POST" && String(input).endsWith("/items") ? Promise.resolve(new Response(null, { status: 503 })) : org.serve(input, init);
+  org.send(await f.mail({ to: ["bob@beta-2"], body: "one more" }));
   await tick(30_000);
+  await tick(30_000);
+  const kept = () => [node.store.db.prepare("SELECT count(*) n FROM relay_wire WHERE msg_id=?").get(late.id)!.n, node.store.db.prepare("SELECT count(*)>0 n FROM relay_receipt_wire").get()!.n];
+  assert.deepEqual(kept(), [1, 1]);
   called("beta-3");
   n.respond = () => ({ status: "pending", proof: null });
   assert.equal((await f.connect()).ok, false);
   assert.deepEqual([admittedNexusSender(node), node.store.get("nexus.mail-route"), node.store.get("nexus.mail-grant")], [null, undefined, undefined]);
+  assert.deepEqual(kept(), [0, 0], "nothing signed under the old name is left");
   assert.match(node.receive(await f.mail({ to: ["bob@beta-3"] }), host), /no phone approval/);
   n.respond = f.yes;
   assert.ok((await f.connect({ again: true })).ok);

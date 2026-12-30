@@ -8,6 +8,7 @@ import { currentCaller } from "./identity-leases.ts";
 import { adoptAgyConversation, assertOwnAgyConversation } from "./cli-identity.ts";
 import type { IdentityTakeoverApproval } from "./identity-takeover.ts";
 import { agentDirectoryStates } from "./liveness.ts";
+import { addressesHere } from "./nexus-sender.ts";
 import { sourceFields, trustLabel, type MbxNode } from "./node.ts";
 import { stage } from "./rpc-stages.ts";
 import { resolveStatusIdentity } from "./status-identity.ts";
@@ -30,7 +31,7 @@ export function inboxJson(node: MbxNode, me: string, f: InboxFlags): Record<stri
   stage("inbox: caller identity and lease checks");
   const rows = node.inbox(me, { all: !!f.all, newest: !!f.newest, since: f.since, limit, needsReply: !!f.needsReply, from: f.from }).map((m) => {
     const e = JSON.parse(m.envelope) as Envelope;
-    return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
+    return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, m.from_addr, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
       needs_reply: e.needs_reply, refs: e.refs, state: m.state, trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs), ...sourceFields(m) };
   });
   stage("inbox: shape rows");

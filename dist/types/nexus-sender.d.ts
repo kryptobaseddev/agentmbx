@@ -8,11 +8,10 @@ export declare const NEXUS_UPDATING = "Cleo Nexus is being updated";
 export declare const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving computer to request phone approval.";
 /** T1178: how Cleo Nexus calls this computer. It gives another name only when a second computer of the account already has ours. */
 export declare const nexusHostName: (node: MbxNode) => string;
-/**
- * An address in mail with Cleo Nexus, from its names to ours or back. The two names of this computer change places, because
- * Nexus means the other computer by our own name.
- */
-export declare function nexusAddress(node: MbxNode, address: string): string;
+/** Our addresses in mail for Cleo Nexus. The given name there means this computer, so an address on a paired computer of that name is left out. */
+export declare function addressesForNexus(node: MbxNode, addresses: string[]): string[];
+/** Follows an address Nexus wrote under our own name. It is no address here, so nobody can answer to it by mistake. */
+export declare const OTHER_COMPUTER = " (another computer in Cleo Nexus)";
 /** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
 export declare function addressesHere(node: MbxNode, from: string, addresses: string[]): string[];
 /** The one sender the owner admitted on this computer, or null. */

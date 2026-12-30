@@ -23,32 +23,43 @@ const readAsks = (node) => { try {
 catch {
     return {};
 } };
-const DEVICE_CONNECT = `json_extract(request,'$.action.name')='mail.connect' AND json_extract(request,'$.action.params.device')=?`;
-const MAIL_CONNECT = `${DEVICE_CONNECT} AND json_extract(request,'$.action.params.sender_host')=? AND json_extract(request,'$.action.params.sender_key')=?`;
+// Whatever this computer was called when it asked: a no and the limit of seven do not start over with another name.
+const CONNECT = `json_extract(request,'$.action.name')='mail.connect'`;
+const MAIL_CONNECT = `${CONNECT} AND json_extract(request,'$.action.params.sender_host')=? AND json_extract(request,'$.action.params.sender_key')=?`;
 /** T1178: how Cleo Nexus calls this computer. It gives another name only when a second computer of the account already has ours. */
 export const nexusHostName = (node) => node.store.get(NAME) ?? node.host;
-/**
- * An address in mail with Cleo Nexus, from its names to ours or back. The two names of this computer change places, because
- * Nexus means the other computer by our own name.
- */
-export function nexusAddress(node, address) {
-    const name = nexusHostName(node), [agent, host] = address.split("@");
-    return name === node.host || (host !== name && host !== node.host) ? address : `${agent}@${host === name ? node.host : name}`;
+/** Our addresses in mail for Cleo Nexus. The given name there means this computer, so an address on a paired computer of that name is left out. */
+export function addressesForNexus(node, addresses) {
+    const name = nexusHostName(node);
+    return name === node.host ? addresses : addresses.flatMap((x) => {
+        const [agent, host] = x.split("@");
+        return host === name ? [] : [host === node.host ? `${agent}@${name}` : x];
+    });
 }
+/** Follows an address Nexus wrote under our own name. It is no address here, so nobody can answer to it by mistake. */
+export const OTHER_COMPUTER = " (another computer in Cleo Nexus)";
 /** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
 export function addressesHere(node, from, addresses) {
-    const host = from.split("@")[1] ?? "";
-    return nexusHostName(node) === node.host || !NEXUS_HOST_RE.test(host) || node.approvedPeer(host) ? addresses : addresses.map((x) => nexusAddress(node, x));
+    const via = from.split("@")[1] ?? "", name = nexusHostName(node);
+    if (name === node.host || !NEXUS_HOST_RE.test(via) || node.approvedPeer(via))
+        return addresses;
+    return addresses.map((x) => {
+        const [agent, host] = x.split("@");
+        return host === name ? `${agent}@${node.host}` : host === node.host ? x + OTHER_COMPUTER : x;
+    });
 }
 /** Every step towards Nexus carries the name, so a new one ends the approval, the route and what was signed under the old one. */
-function renameForNexus(node, name) {
-    removeNexusSender(node, "renamed");
+function renameForNexus(node, name, reason = "renamed") {
+    removeNexusSender(node, reason);
     const { db } = node.store;
-    db.prepare("UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=?").run(node.store.get(PENDING)?.split(":", 1)[0] ?? "");
     db.prepare("DELETE FROM relay_wire WHERE EXISTS (SELECT 1 FROM nexus_mail n WHERE n.msg_id=relay_wire.msg_id AND n.host=relay_wire.host)").run();
     db.prepare("DELETE FROM relay_receipt_wire WHERE seq IN (SELECT seq FROM receipt_outbox JOIN nexus_mail USING(msg_id,host))").run();
-    db.prepare("DELETE FROM kv WHERE k IN (?,?)").run(PENDING, NAME);
-    if (name !== node.host)
+    db.prepare("DELETE FROM kv WHERE k=?").run(PENDING);
+    if (name === nexusHostName(node))
+        return;
+    if (name === node.host)
+        db.prepare("DELETE FROM kv WHERE k=?").run(NAME);
+    else
         node.store.set(NAME, name);
     node.store.audit("nexus.host-name", { name });
 }
@@ -82,7 +93,7 @@ export function nexusMailStatus(node) {
             detail: nexusMailRefusal(node) ?? `Phone approval lets ${sender.host} (${key}) deliver mail and wake agents in every project on this computer.${called}` };
     }
     const last = node.store.db.prepare(`SELECT id, status, json_extract(request,'$.exp') AS expires FROM owner_approvals
-    WHERE status<>'unsent' AND ${DEVICE_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(name);
+    WHERE status<>'unsent' AND ${CONNECT} ORDER BY rowid DESC LIMIT 1`).get();
     const link = readNexusLink(node.home);
     const detail = !link ? "This computer is not linked to Cleo Nexus. Run cleo login."
         : last?.status === "pending" && Date.parse(String(last.expires)) > Date.now() && node.store.get(PENDING) === `${last.id}:${mailContext(node, link)}`
@@ -101,7 +112,7 @@ export function nexusMailStatus(node) {
 export function removeNexusSender(node, reason = "removed") {
     return node.store.tx(() => {
         // Even with no sender yet, off must invalidate a phone answer still in flight.
-        if (reason !== "replaced" && reason !== "unlinked" && reason !== "renamed") {
+        if (!["replaced", "unlinked", "renamed", "unusable-name"].includes(reason)) {
             node.store.set(OFF, nonce());
             node.store.db.prepare("DELETE FROM kv WHERE k=?").run(PENDING);
         }
@@ -143,7 +154,7 @@ export async function fetchNexusSender(node, link, deps = {}) {
     // T1178: a Nexus that names no computer means the name this one has
     const name = hostName ?? node.host;
     if (typeof name !== "string" || (name !== node.host && (!NAME_RE.test(name) || NEXUS_HOST_RE.test(name))))
-        throw new Error("Nexus gave this computer a name that cannot be used");
+        throw Object.assign(new Error("Nexus gave this computer a name that cannot be used"), { unusableName: true });
     return { host, pubkey, relay: mailRelayUrl(relayBaseUrl, mailRoute), name };
 }
 /**
@@ -179,6 +190,12 @@ export async function connectNexusSender(node, o = {}, deps = {}) {
                 else
                     refuseNexusMail(node, "nexus", (deps.now ?? Date.now)(), e.reason);
             });
+        // Nexus no longer calls this computer by the name the owner approved.
+        if (e.unusableName)
+            node.store.tx(() => {
+                if (!changed() && (admittedNexusSender(node) || node.store.get(PENDING)))
+                    renameForNexus(node, nexusHostName(node), "unusable-name");
+            });
         return { ok: false, reason: e.message };
     }
     const { relay, name, ...s } = namedSender;
@@ -199,18 +216,19 @@ export async function connectNexusSender(node, o = {}, deps = {}) {
         });
     if (nexusSenderAdmitted(node, s.host, s.pubkey))
         return { ok: true, sender: s, already: true };
-    const params = { device: name, sender_host: s.host, sender_key: toB64u(s.pubkey) }, named = [params.device, params.sender_host, params.sender_key];
+    const params = { device: name, sender_host: s.host, sender_key: toB64u(s.pubkey) }, named = [params.sender_host, params.sender_key];
     const binding = (id) => `${id}:${context}`;
-    const markUnsent = (id) => node.store.db.prepare(`UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=? AND ${DEVICE_CONNECT}`).run(id, name);
+    const markUnsent = (id) => node.store.db.prepare(`UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=? AND ${CONNECT}`).run(id);
     // A new login invalidates the old link's pending request. A recorded denial still counts.
     const pendingId = pending?.split(":", 1)[0];
     if (pendingId && pending !== binding(pendingId))
         markUnsent(pendingId);
-    const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.owner_key') AS owner_key, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
+    const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.action.params.device') AS device, json_extract(request,'$.owner_key') AS owner_key, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
     WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named);
     const now = (deps.now ?? Date.now)(), waiting = last?.status === "pending";
     const resume = !o.again && last && waiting && Date.parse(last.exp) > now && pending === binding(last.id) ? last : undefined;
-    const due = last && waiting && now >= Math.max(Date.parse(last.exp), Date.parse(last.iat) + DAY_MS);
+    // A request under another name cannot be answered any more, so the new one does not wait for the next day.
+    const due = last && waiting && (last.device !== name || now >= Math.max(Date.parse(last.exp), Date.parse(last.iat) + DAY_MS));
     // Unlink removes a spent approval. A denial, a request of the last day or an explicit off still prevents a new prompt.
     const unlinked = last?.status === "used" && !pending && !admittedNexusSender(node);
     if (!o.again && !resume && ((last && !unlinked && !due) || off))

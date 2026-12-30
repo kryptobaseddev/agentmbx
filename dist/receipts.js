@@ -9,7 +9,7 @@ import { hasWakeAuthority, liveWatcher, queuedBehindTurnAt, watcherKey } from ".
 import { captureWakeIdentity } from "./wake-identity.js";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
 import { connectorKey, retryErrorClass } from "./diagnostics.js";
-import { addressesHere } from "./nexus-sender.js";
+import { addressesHere, OTHER_COMPUTER } from "./nexus-sender.js";
 import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { remoteReceipts } from "./remote-receipts.js";
 import { isSlotName } from "./project-slot.js";
@@ -291,7 +291,7 @@ export function deliveryReceipts(node, m, now = Date.now(), live = new Map()) {
 }
 function remoteDeliveryReceipts(node, m) {
     // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
-    const e = JSON.parse(m.envelope), to = addressesHere(node, e.from, e.to);
+    const e = JSON.parse(m.envelope), to = addressesHere(node, e.from, e.to).filter((t) => !t.endsWith(OTHER_COMPUTER));
     const outbox = new Map(node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id).map((o) => [o.host, o]));
     // Signed receipts from those hosts (T218) replace "handed-over" with the recipient's own state, did and note.
     const signed = remoteReceipts(node, m.id);

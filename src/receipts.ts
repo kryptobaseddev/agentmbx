@@ -10,7 +10,7 @@ import { hasWakeAuthority, liveWatcher, queuedBehindTurnAt, watcherKey } from ".
 import { captureWakeIdentity } from "./wake-identity.ts";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.ts";
 import { connectorKey, retryErrorClass } from "./diagnostics.ts";
-import { addressesHere } from "./nexus-sender.ts";
+import { addressesHere, OTHER_COMPUTER } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { remoteReceipts } from "./remote-receipts.ts";
 import { isSlotName } from "./project-slot.ts";
@@ -317,7 +317,7 @@ export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(),
 
 function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envelope">): DeliveryReceipt[] {
   // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
-  const e = JSON.parse(m.envelope) as Envelope, to = addressesHere(node, e.from, e.to);
+  const e = JSON.parse(m.envelope) as Envelope, to = addressesHere(node, e.from, e.to).filter((t) => !t.endsWith(OTHER_COMPUTER));
   const outbox = new Map((node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id) as
     { host: string; attempts: number; last_error: string | null; next_at: string }[]).map((o) => [o.host, o]));
   // Signed receipts from those hosts (T218) replace "handed-over" with the recipient's own state, did and note.

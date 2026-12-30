@@ -15,7 +15,7 @@ import { canonical, fingerprint, signData, verifyData } from "./crypto.js";
 import { encFromRelayAnswer, ENC_AD_REFRESH_MS, signEncAd } from "./enc-ad.js";
 import { sealEnvelope } from "./envelope.js";
 import { rotationLog } from "./key-rotation.js";
-import { admittedNexusSender, nexusAddress, nexusHostName, nexusSenderAdmitted } from "./nexus-sender.js";
+import { admittedNexusSender, addressesForNexus, nexusHostName, nexusSenderAdmitted } from "./nexus-sender.js";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.js";
 import { createHash } from "node:crypto";
 import { rememberMinPoll } from "./relay-pace.js";
@@ -575,15 +575,19 @@ export async function relayPushOutbox(node, s, now = Date.now(), only) {
             const enc = await peerEnc(node, s, peer);
             if (!enc)
                 continue; // never push a plaintext body (ADR-035)
-            let e = JSON.parse(row.envelope);
-            const host = nameAt(node, s.nexus);
-            // T1178: Nexus gets our addresses under the name it gave. An owner's signature covers the old ones and Nexus never counts it, so it stays here.
-            if (host !== node.host)
-                e = { ...e, from: nexusAddress(node, e.from), to: e.to.map((x) => nexusAddress(node, x)), authority: null };
-            const wire = Buffer.from(JSON.stringify(sealEnvelope(e, enc, host, node.key.publicKey, node.key.privateKey)));
-            w = { target_pubkey: peer.pubkey, wire, wire_hash: sha256hex(wire) };
-            node.store.db.prepare("INSERT INTO relay_wire (msg_id,host,relay,target_pubkey,wire,wire_hash,created_at) VALUES (?,?,?,?,?,?,?)")
-                .run(row.msg_id, row.host, s.relay, w.target_pubkey, w.wire, w.wire_hash, iso(now));
+            // One transaction, so that a new name from Nexus comes before this or finds the bytes and deletes them.
+            w = node.store.tx(() => {
+                let e = JSON.parse(row.envelope);
+                const host = nameAt(node, s.nexus);
+                // T1178: Nexus gets our addresses under the name it gave. An owner's signature covers the old ones and Nexus never counts it, so it stays here.
+                if (host !== node.host)
+                    e = { ...e, from: addressesForNexus(node, [e.from])[0], to: addressesForNexus(node, e.to), meta: { ...e.meta, mentions: addressesForNexus(node, e.meta.mentions) }, authority: null };
+                const wire = Buffer.from(JSON.stringify(sealEnvelope(e, enc, host, node.key.publicKey, node.key.privateKey)));
+                const sealed = { target_pubkey: peer.pubkey, wire, wire_hash: sha256hex(wire) };
+                node.store.db.prepare("INSERT INTO relay_wire (msg_id,host,relay,target_pubkey,wire,wire_hash,created_at) VALUES (?,?,?,?,?,?,?)")
+                    .run(row.msg_id, row.host, s.relay, sealed.target_pubkey, sealed.wire, sealed.wire_hash, iso(now));
+                return sealed;
+            });
         }
         batch.push({ row, target: w.target_pubkey, wire: Buffer.from(w.wire), hash: w.wire_hash });
     }
@@ -634,9 +638,12 @@ export async function relayPushReceipts(node, s, now = Date.now()) {
         // signed once and kept: a re-signed receipt (e.g. a did recorded later) would be a conflict at the relay
         let w = node.store.db.prepare("SELECT item_id, wire FROM relay_receipt_wire WHERE seq=?").get(row.seq);
         if (!w) {
-            const signed = signReceipt(node, row, row.pubkey ? nexusHostName(node) : node.host);
-            w = { item_id: `receipt:${signed.rec.msg}:${signed.rec.recipient}:${signed.rec.seq}`, wire: Buffer.from(canonical(signed)) };
-            node.store.db.prepare("INSERT INTO relay_receipt_wire (seq,item_id,wire,created_at) VALUES (?,?,?,?)").run(row.seq, w.item_id, w.wire, iso(now));
+            w = node.store.tx(() => {
+                const signed = signReceipt(node, row, row.pubkey ? nexusHostName(node) : node.host);
+                const made = { item_id: `receipt:${signed.rec.msg}:${signed.rec.recipient}:${signed.rec.seq}`, wire: Buffer.from(canonical(signed)) };
+                node.store.db.prepare("INSERT INTO relay_receipt_wire (seq,item_id,wire,created_at) VALUES (?,?,?,?)").run(row.seq, made.item_id, made.wire, iso(now));
+                return made;
+            });
         }
         items.push({ seq: row.seq, id: w.item_id, target: peer.pubkey, wire: Buffer.from(w.wire) });
     }

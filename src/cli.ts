@@ -1089,7 +1089,7 @@ async function run(argv: string[]) {
           const limit = Number(str("limit") ?? 500);
           if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) die("--limit must be between 1 and 500");
           const rows = node.inbox(me, { ...flags, limit });
-          rows.forEach((m) => console.log(summaryLine(m)));
+          rows.forEach((m) => console.log(summaryLine(m, undefined, node)));
           // T927: how much of the live backlog is from the last 24 hours (stderr, so the listing itself is unchanged).
           const age = node.ageSplit(me);
           if (age.older) process.stderr.write(`${age.last_24h + age.older} unacked: ${age.last_24h} in the last 24h, ${age.older} older (retire old mail with: agentmbx archive --before <UTC> --preview)\n`);
@@ -1133,7 +1133,7 @@ async function run(argv: string[]) {
           if (tasks !== undefined) return console.log(JSON.stringify(node.searchTasks(tasks.split(","), me, o.project?.[0] as string)));
           const rows = node.search(pos.join(" "), 20, me);
           if (o.json) return console.log(JSON.stringify(rows.map(searchHit)));
-          return rows.forEach(m => console.log(summaryLine(m)));
+          return rows.forEach(m => console.log(summaryLine(m, undefined, node)));
         }
       }
     });

@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fitSubject, MAX_SUBJECT_INPUT, NAME_RE, taskHintFields } from "./envelope.js";
+import { addressesHere } from "./nexus-sender.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, idempotencyKvKey, messageReadView, MbxNode, searchHit, trustLabel } from "./node.js";
 import { stage } from "./rpc-stages.js";
 import { busyTimeoutMs, isStoreBusy, withBusyRetry, withStoreBusyTimeout } from "./store.js";
@@ -292,7 +293,7 @@ function inboxImpl(node, sel = {}) {
         const rows = node.inbox(me, { ...sel, limit: sel.limit ?? 500 });
         return rows.map((m) => {
             const e = JSON.parse(m.envelope);
-            return { id: m.id, ts: m.ts, from: m.from_addr, to: e.to, subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
+            return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, m.from_addr, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
                 needs_reply: !!e.needs_reply, refs: e.refs, state: m.state ?? "", trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs) };
         });
     });

@@ -2168,7 +2168,7 @@ export function formatFor(node: MbxNode, m: MessageRow, agent: string, scope?: P
     + `\n${scope ? "reader conversation writer fence" : "writer fence"}: ${source.writer_fence.state}; root ${source.writer_fence.root_time ?? "none"}; remaining ${source.writer_fence.remaining_ms ?? "unknown"} ms; legacy projection: ${source.legacy_projection.external ? "external" : "agent"}; ${source.legacy_projection.downgrade_reason ?? "no outside-content downgrade"}` : "";
   // T913: where this copy came from. Imported backlog is said to be imported, so the reader does not take it for new work.
   const delivery = m.source && m.source !== "direct" ? `\ndelivery source: ${sourceLabel(m) || m.source}${isImportedSource(m.source) ? " (imported backlog: it never wakes you and is counted apart)" : ""}` : "";
-  return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + delivery + lineage);
+  return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + delivery + lineage, addressesHere(node, m.from_addr, (JSON.parse(m.envelope) as Envelope).to));
 }
 
 /** Structural guard for legacy cached authority; this does not revalidate key revocation or expiry. */
@@ -2212,7 +2212,7 @@ export function externalLine(e: unknown, now = Date.now()): string | null {
   return null; // inherited taint from an older sender: same-owner agent mail, not outside content
 }
 
-export function formatMessage(m: MessageRow, policy?: string): string {
+export function formatMessage(m: MessageRow, policy?: string, to = (JSON.parse(m.envelope) as Envelope).to): string {
   const e = JSON.parse(m.envelope) as Envelope;
   // Sender-controlled header fields render on one line, and the body sits between boundaries the sender cannot predict,
   // so message text can never pose as header, trust or policy lines or end the frame early (T196, F8).
@@ -2220,7 +2220,7 @@ export function formatMessage(m: MessageRow, policy?: string): string {
   return [
     `# ${oneLine(m.subject)}`,
     `id: ${m.id}  ref: mbx:${m.id}@${e.sig?.host ?? "?"}  thread: ${oneLine(m.thread)}${m.reply_to ? `  reply_to: ${oneLine(m.reply_to)}` : ""}`,
-    `from: ${oneLine(m.from_addr)}${typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${oneLine(e.meta.on_behalf_of)}` : ""}  to: ${oneLine(e.to.join(", "))}  kind: ${oneLine(m.kind)}${e.needs_reply ? " (needs reply)" : ""}  at: ${oneLine(m.ts)}${e.meta?.project && typeof e.meta.project === "string" ? `  project: ${oneLine(e.meta.project)}` : ""}`,
+    `from: ${oneLine(m.from_addr)}${typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${oneLine(e.meta.on_behalf_of)}` : ""}  to: ${oneLine(to.join(", "))}  kind: ${oneLine(m.kind)}${e.needs_reply ? " (needs reply)" : ""}  at: ${oneLine(m.ts)}${e.meta?.project && typeof e.meta.project === "string" ? `  project: ${oneLine(e.meta.project)}` : ""}`,
     `trust: ${trustLabel(m)}`,
     policy ?? "",
     externalLine(e) ?? "",
@@ -2233,11 +2233,11 @@ export function formatMessage(m: MessageRow, policy?: string): string {
   ].filter(Boolean).join("\n");
 }
 
-export function summaryLine(m: MessageRow, address = (to: string): string => to): string {
+export function summaryLine(m: MessageRow, address = (to: string): string => to, node?: MbxNode): string {
   const e = JSON.parse(m.envelope) as Envelope;
   const flags = [m.kind, e.needs_reply ? "needs reply" : "", storedAuthority(m)?.ok ? "OWNER" : "", m.state ?? "", sourceLabel(m)].filter(Boolean).join(", ");
   const behalf = typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${e.meta.on_behalf_of}` : "";
-  return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${e.to.map(address).join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
+  return `${m.id}  ${m.ts.slice(0, 16)}Z  ${m.from_addr}${behalf} → ${(node ? addressesHere(node, m.from_addr, e.to) : e.to).map(address).join(",")}  [${flags}]${taskRefSuffix(e.meta?.task_refs)}  ${m.subject}`;
 }
 
 // ---- T507: stale-row sweep (dead MCP processes never run their cleanup) -----------------------

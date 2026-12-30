@@ -819,8 +819,8 @@ export declare function trustLabel(m: MessageRow): string;
 /** T894: the project of every task ref, so a reader never binds a bare T#### from another project's sender to its own. */
 export declare function taskScopeLine(e: Envelope): string | null;
 export declare function externalLine(e: unknown, now?: number): string | null;
-export declare function formatMessage(m: MessageRow, policy?: string): string;
-export declare function summaryLine(m: MessageRow, address?: (to: string) => string): string;
+export declare function formatMessage(m: MessageRow, policy?: string, to?: string[]): string;
+export declare function summaryLine(m: MessageRow, address?: (to: string) => string, node?: MbxNode): string;
 /** Read-only census of mcp-process and identity-control kv rows whose recorded MCP process is
  *  positively gone. Doctor's row and the sweep share it, so the reported count is exactly what
  *  the next sweep clears. Unknown evidence keeps the row (T340); a live process's row is never

@@ -2706,7 +2706,7 @@ async function configureMcp(server, node, startupClosed, p) {
             const [name, host] = to.split("@");
             return isSlotName(name) ? `project:${projectName(projectMailboxBySlot(node.store, name))}${host ? `@${host}` : ""}` : to;
         };
-        const describe = (m) => { const p = node.policyFor(m, agent); return `${summaryLine(m, named)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
+        const describe = (m) => { const p = node.policyFor(m, agent); return `${summaryLine(m, named, node)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
         const brief = (m) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m),
             ...taskHintFields(JSON.parse(m.envelope).meta?.task_refs), ...sourceFields(m) });
         const left = node.inboxLeftOut(agent, options, rows);
@@ -2833,7 +2833,7 @@ async function configureMcp(server, node, startupClosed, p) {
             throw new Error("provide query with optional limit and metadata, or tasks and project");
         const rows = node.search(query, limit ?? 10, agent);
         const ids = rows.map((r) => r.id);
-        return text(rows.length ? rows.map((m) => summaryLine(m)).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
+        return text(rows.length ? rows.map((m) => summaryLine(m, undefined, node)).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
     });
     server.registerTool("mbx_owner_inbox", {
         title: "Read a mailbox under the owner's inbox-read grant",
