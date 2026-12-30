@@ -1,4 +1,4 @@
-import type { Envelope } from "./envelope.ts";
+import { type Envelope } from "./envelope.ts";
 import { type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
 import type { NexusDeps, NexusSender } from "./nexus-types.ts";
@@ -6,6 +6,15 @@ import type { NexusDeps, NexusSender } from "./nexus-types.ts";
 export declare const NEXUS_UPDATING = "Cleo Nexus is being updated";
 /** The next step for a missing or changed sender approval. */
 export declare const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving computer to request phone approval.";
+/** T1178: how Cleo Nexus calls this computer. It gives another name only when a second computer of the account already has ours. */
+export declare const nexusHostName: (node: MbxNode) => string;
+/**
+ * An address in mail with Cleo Nexus, from its names to ours or back. The two names of this computer change places, because
+ * Nexus means the other computer by our own name.
+ */
+export declare function nexusAddress(node: MbxNode, address: string): string;
+/** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
+export declare function addressesHere(node: MbxNode, from: string, addresses: string[]): string[];
 /** The one sender the owner admitted on this computer, or null. */
 export declare function admittedNexusSender(node: MbxNode): NexusSender | null;
 /** Is exactly this name under exactly this key admitted? Another nexus-* name under the same key is not. */
@@ -35,6 +44,7 @@ export declare function nexusMailRefused(node: MbxNode, e: Envelope, reason: str
  */
 export declare function fetchNexusSender(node: MbxNode, link: NexusLink, deps?: NexusDeps): Promise<NexusSender & {
     relay: string | null;
+    name: string;
 }>;
 /** The outcome of connectNexusSender: the admitted sender (already: nobody was asked this time), or why nothing was admitted. */
 export type NexusConnect = {

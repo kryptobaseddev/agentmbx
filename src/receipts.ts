@@ -10,6 +10,7 @@ import { hasWakeAuthority, liveWatcher, queuedBehindTurnAt, watcherKey } from ".
 import { captureWakeIdentity } from "./wake-identity.ts";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.ts";
 import { connectorKey, retryErrorClass } from "./diagnostics.ts";
+import { addressesHere } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { remoteReceipts } from "./remote-receipts.ts";
 import { isSlotName } from "./project-slot.ts";
@@ -316,16 +317,16 @@ export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(),
 
 function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envelope">): DeliveryReceipt[] {
   // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
-  const e = JSON.parse(m.envelope) as Envelope;
+  const e = JSON.parse(m.envelope) as Envelope, to = addressesHere(node, e.from, e.to);
   const outbox = new Map((node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id) as
     { host: string; attempts: number; last_error: string | null; next_at: string }[]).map((o) => [o.host, o]));
   // Signed receipts from those hosts (T218) replace "handed-over" with the recipient's own state, did and note.
   const signed = remoteReceipts(node, m.id);
-  const hosts = new Set([...e.to.filter((t) => t.includes("@") && !t.endsWith(`@${node.host}`)).map((t) => t.split("@")[1]), ...outbox.keys(),
+  const hosts = new Set([...to.filter((t) => t.includes("@") && !t.endsWith(`@${node.host}`)).map((t) => t.split("@")[1]), ...outbox.keys(),
     ...signed.map((r) => r.recipient.split("@")[1])]);
   return [...hosts].sort().flatMap((h): DeliveryReceipt[] => {
     const o = outbox.get(h), target = NEXUS_HOST_RE.test(h) ? `Cleo Nexus ${h}` : `paired host ${h}`;
-    const names = e.to.filter((t) => t.endsWith(`@${h}`));
+    const names = to.filter((t) => t.endsWith(`@${h}`));
     // A signed receipt proves delivery even while the outbox still retries (the peer's answer to the push was lost).
     const got = signed.filter((r) => r.recipient.endsWith(`@${h}`));
     const pending = names.filter((n) => !got.some((r) => r.recipient === n));

@@ -38,7 +38,7 @@ interface OutRow {
     attempts: number;
 }
 /** Build and sign the receipt for one queued row. */
-export declare function signReceipt(node: MbxNode, row: Pick<OutRow, "seq" | "msg_id" | "agent" | "state" | "note" | "at">): SignedReceipt;
+export declare function signReceipt(node: MbxNode, row: Pick<OutRow, "seq" | "msg_id" | "agent" | "state" | "note" | "at">, host?: string): SignedReceipt;
 /** Due receipts, oldest first, grouped by the host they are owed to. Rows past RETRY_HOURS are dropped (receipts are advisory). */
 export declare function dueReceipts(node: MbxNode, now?: number): Map<string, OutRow[]>;
 /** Delivered receipts leave the outbox, with the bytes kept for the relay if they were signed for it (whichever path

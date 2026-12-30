@@ -14,7 +14,7 @@ import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScop
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { bindNexusMail, nexusMailRoute } from "./nexus-mail.js";
-import { admittedNexusSender, NEXUS_MAIL_ASK, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.js";
+import { addressesHere, admittedNexusSender, NEXUS_MAIL_ASK, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.js";
 import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
 import { attachRelayLease, checkRelayLease, currentLease } from "./relay-lease.js";
@@ -1391,7 +1391,7 @@ export class MbxNode {
         if (refusalKey && this.store.get(idempotencyKvKey("mbx", refusalKey)))
             return "rejected:TASK_PROJECT_AMBIGUOUS";
         const auth = storedEnv.authority ? checkAuthority(storedEnv, peer.owner_pubkey, this.revoked()) : null;
-        const r = this.route(e.to, true, new Set(e.meta.local_names ?? []), e.meta);
+        const r = this.route(addressesHere(this, e.from, e.to), true, new Set(e.meta.local_names ?? []), e.meta);
         const refusal = r.warnings.find(w => w.startsWith("TASK_PROJECT_"));
         if (refusalKey && refusal === "TASK_PROJECT_AMBIGUOUS") {
             // Relay acceptance precedes routing, so return the refusal to the verified sender once, even after replay.
@@ -1538,7 +1538,7 @@ export class MbxNode {
         const names = [agent, reader].flatMap((x) => [x, `${x}@${this.host}`]), listed = new Set(shown.map((m) => m.id));
         const pressing = (m) => {
             const e = JSON.parse(m.envelope);
-            return e.needs_reply || e.kind === "alert" || e.meta.mentions.some((x) => names.includes(x));
+            return e.needs_reply || e.kind === "alert" || addressesHere(this, e.from, e.meta.mentions).some((x) => names.includes(x));
         };
         const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - 3_600_000, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
         const extra = [...this.inbox(agent, { ...opts, newest: true, limit: 5 }), ...recent.slice(5).filter(pressing)];
@@ -2296,7 +2296,7 @@ export class MbxNode {
         // next prompt. Senders who need the recipient now use request, task, decision or alert.
         if (e.kind === "status")
             return false;
-        return WAKE_KINDS.has(e.kind) || e.needs_reply || e.meta.mentions.some((x) => x === agent || x === `${agent}@${this.host}`);
+        return WAKE_KINDS.has(e.kind) || e.needs_reply || addressesHere(this, e.from, e.meta.mentions).some((x) => x === agent || x === `${agent}@${this.host}`);
     }
     /** Returns why a wake is not allowed right now, or null when it may proceed (and records it). */
     takeWake(agent, thread, now = Date.now()) {

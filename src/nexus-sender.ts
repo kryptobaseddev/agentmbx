@@ -5,7 +5,7 @@
 // The sender is never a paired peer, an owner device or the same owner: its mail is cloud-delegated and nothing more.
 // One kv record holds the admission; the requests this computer made (owner_approvals) say whether the owner was asked.
 import { fingerprint, nonce } from "./crypto.ts";
-import type { Envelope } from "./envelope.ts";
+import { NAME_RE, type Envelope } from "./envelope.ts";
 import { forgetNexusMail, mailRelayUrl, nexusMailRefusal, refuseNexusMail, rememberNexusMail } from "./nexus-mail.ts";
 import { readNexusLink, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
@@ -17,7 +17,7 @@ import { NEXUS_HOST_RE, toB64u } from "./owner-approval.ts";
 export const NEXUS_UPDATING = "Cleo Nexus is being updated";
 /** The next step for a missing or changed sender approval. */
 export const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving computer to request phone approval.";
-const ADMITTED = "nexus.mail-sender", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000, DAY_MS = 86_400_000;
+const ADMITTED = "nexus.mail-sender", NAME = "nexus.host-name", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000, DAY_MS = 86_400_000;
 /** T1176: after this many requests in a row without an answer the owner is left alone. */
 const ASKS = "nexus.mail-asks", MAX_UNANSWERED = 7;
 /** from: only later requests count. approvers: the passkeys when the last request before the pause was made. stopped: that request. */
@@ -25,6 +25,36 @@ interface Asks { from?: string; stopped?: string; approvers?: string[] }
 const readAsks = (node: MbxNode): Asks => { try { return JSON.parse(node.store.get(ASKS) ?? "{}") as Asks; } catch { return {}; } };
 const DEVICE_CONNECT = `json_extract(request,'$.action.name')='mail.connect' AND json_extract(request,'$.action.params.device')=?`;
 const MAIL_CONNECT = `${DEVICE_CONNECT} AND json_extract(request,'$.action.params.sender_host')=? AND json_extract(request,'$.action.params.sender_key')=?`;
+
+/** T1178: how Cleo Nexus calls this computer. It gives another name only when a second computer of the account already has ours. */
+export const nexusHostName = (node: MbxNode): string => node.store.get(NAME) ?? node.host;
+
+/**
+ * An address in mail with Cleo Nexus, from its names to ours or back. The two names of this computer change places, because
+ * Nexus means the other computer by our own name.
+ */
+export function nexusAddress(node: MbxNode, address: string): string {
+  const name = nexusHostName(node), [agent, host] = address.split("@");
+  return name === node.host || (host !== name && host !== node.host) ? address : `${agent}@${host === name ? node.host : name}`;
+}
+
+/** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
+export function addressesHere(node: MbxNode, from: string, addresses: string[]): string[] {
+  const host = from.split("@")[1] ?? "";
+  return nexusHostName(node) === node.host || !NEXUS_HOST_RE.test(host) || node.approvedPeer(host) ? addresses : addresses.map((x) => nexusAddress(node, x));
+}
+
+/** Every step towards Nexus carries the name, so a new one ends the approval, the route and what was signed under the old one. */
+function renameForNexus(node: MbxNode, name: string): void {
+  removeNexusSender(node, "renamed");
+  const { db } = node.store;
+  db.prepare("UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=?").run(node.store.get(PENDING)?.split(":", 1)[0] ?? "");
+  db.prepare("DELETE FROM relay_wire WHERE EXISTS (SELECT 1 FROM nexus_mail n WHERE n.msg_id=relay_wire.msg_id AND n.host=relay_wire.host)").run();
+  db.prepare("DELETE FROM relay_receipt_wire WHERE seq IN (SELECT seq FROM receipt_outbox JOIN nexus_mail USING(msg_id,host))").run();
+  db.prepare("DELETE FROM kv WHERE k IN (?,?)").run(PENDING, NAME);
+  if (name !== node.host) node.store.set(NAME, name);
+  node.store.audit("nexus.host-name", { name });
+}
 
 /** The one sender the owner admitted on this computer, or null. */
 export function admittedNexusSender(node: MbxNode): NexusSender | null {
@@ -42,23 +72,25 @@ export function nexusSenderAdmitted(node: MbxNode, host: string, pubkey: string)
 
 // The phone signs the device and sender. Bind its request locally to this link and mail setting too.
 function mailContext(node: MbxNode, link = readNexusLink(node.home)): string {
-  return JSON.stringify([link, node.store.get(OFF), node.store.get(ADMITTED)]);
+  const name = node.store.get(NAME); // left out without one, so that a request from before T1178 stays good
+  return JSON.stringify([link, node.store.get(OFF), node.store.get(ADMITTED), ...(name ? [name] : [])]);
 }
 
 /** Local, read-only explanation for the mail command and doctor wake. */
 export function nexusMailStatus(node: MbxNode) {
-  const sender = admittedNexusSender(node);
+  const sender = admittedNexusSender(node), name = nexusHostName(node);
+  const called = name === node.host ? "" : ` Cleo Nexus calls this computer ${name}.`;
   if (sender) {
     const key = fingerprint(sender.pubkey);
     return { enabled: true, host: sender.host, fingerprint: key,
-      detail: nexusMailRefusal(node) ?? `Phone approval lets ${sender.host} (${key}) deliver mail and wake agents in every project on this computer.` };
+      detail: nexusMailRefusal(node) ?? `Phone approval lets ${sender.host} (${key}) deliver mail and wake agents in every project on this computer.${called}` };
   }
   const last = node.store.db.prepare(`SELECT id, status, json_extract(request,'$.exp') AS expires FROM owner_approvals
-    WHERE status<>'unsent' AND ${DEVICE_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(node.host);
+    WHERE status<>'unsent' AND ${DEVICE_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(name);
   const link = readNexusLink(node.home);
   const detail = !link ? "This computer is not linked to Cleo Nexus. Run cleo login."
     : last?.status === "pending" && Date.parse(String(last.expires)) > Date.now() && node.store.get(PENDING) === `${last.id}:${mailContext(node, link)}`
-      ? "Cleo Nexus mail and waking need approval. Check your phone for the request."
+      ? "Cleo Nexus mail and waking need approval. Check your phone for the request." + called
     : node.store.get(OFF) ? `Cleo Nexus mail and waking are off. ${NEXUS_MAIL_ASK}`
     : last?.status === "pending" && readAsks(node).stopped === last.id
       ? `Your phone was asked ${MAX_UNANSWERED} times about Cleo Nexus mail and waking without an answer, so it is not asked any more. ${NEXUS_MAIL_ASK}`
@@ -74,7 +106,7 @@ export function nexusMailStatus(node: MbxNode) {
 export function removeNexusSender(node: MbxNode, reason = "removed"): boolean {
   return node.store.tx(() => {
     // Even with no sender yet, off must invalidate a phone answer still in flight.
-    if (reason !== "replaced" && reason !== "unlinked") {
+    if (reason !== "replaced" && reason !== "unlinked" && reason !== "renamed") {
       node.store.set(OFF, nonce());
       node.store.db.prepare("DELETE FROM kv WHERE k=?").run(PENDING);
     }
@@ -96,19 +128,22 @@ export function nexusMailRefused(node: MbxNode, e: Envelope, reason: string): vo
  * The sender of this computer's own account, as Nexus names it on the host-signed route. The name must be
  * nexus-<organization> and the key must match its fingerprint. Throws with the reason; nothing is kept.
  */
-export async function fetchNexusSender(node: MbxNode, link: NexusLink, deps: NexusDeps = {}): Promise<NexusSender & { relay: string | null }> {
+export async function fetchNexusSender(node: MbxNode, link: NexusLink, deps: NexusDeps = {}): Promise<NexusSender & { relay: string | null; name: string }> {
   let data: unknown;
   try { data = await call(node, link, "GET", `/v1/host/enrolments/${link.enrolment_id}/mail-sender`, undefined, (deps.now ?? Date.now)() + 30_000, deps); }
   catch (e) {
     const status = (e as { status?: number })?.status;
     throw Object.assign(new Error(status === 404 ? NEXUS_UPDATING : `Nexus did not name the mail sender (${status ? "Nexus answered HTTP " + status : "request failed"})`), { status, reason: (e as { reason?: string })?.reason });
   }
-  const { organizationSlug: org, senderHost: host, publicKey: pubkey, fingerprint: fp, relayBaseUrl, mailRoute } = (data ?? {}) as Record<string, unknown>;
+  const { organizationSlug: org, senderHost: host, publicKey: pubkey, fingerprint: fp, relayBaseUrl, mailRoute, hostName } = (data ?? {}) as Record<string, unknown>;
   if (typeof org !== "string" || typeof host !== "string" || typeof pubkey !== "string" || typeof fp !== "string") throw new Error("Nexus named no usable mail sender");
   if (host !== `nexus-${org}` || !NEXUS_HOST_RE.test(host)) throw new Error("Nexus named a sender that is not this account's organization");
   if (!/^[A-Za-z0-9+/]{43}=$/.test(pubkey)) throw new Error("Nexus named a sender key that is not an Ed25519 key");
   if (fingerprint(pubkey) !== fp) throw new Error("the sender key does not match the fingerprint Nexus gave");
-  return { host, pubkey, relay: mailRelayUrl(relayBaseUrl, mailRoute) };
+  // T1178: a Nexus that names no computer means the name this one has
+  const name = hostName ?? node.host;
+  if (typeof name !== "string" || (name !== node.host && (!NAME_RE.test(name) || NEXUS_HOST_RE.test(name)))) throw new Error("Nexus gave this computer a name that cannot be used");
+  return { host, pubkey, relay: mailRelayUrl(relayBaseUrl, mailRoute), name };
 }
 
 /** The outcome of connectNexusSender: the admitted sender (already: nobody was asked this time), or why nothing was admitted. */
@@ -124,8 +159,10 @@ export type NexusConnect = { ok: true; sender: NexusSender; already: boolean } |
 export async function connectNexusSender(node: MbxNode, o: { agent?: string; again?: boolean; ttlMs?: number } = {}, deps: NexusDeps = {}): Promise<NexusConnect> {
   const link = readNexusLink(node.home);
   if (!link) return { ok: false, reason: "this computer is not signed in to CLEO" };
-  const context = mailContext(node, link), changed = () => mailContext(node) !== context;
-  const off = node.store.get(OFF), pending = node.store.get(PENDING);
+  let context = mailContext(node, link);
+  const changed = () => mailContext(node) !== context;
+  const off = node.store.get(OFF);
+  let pending = node.store.get(PENDING);
   if (off && !o.again && !pending) return { ok: false, reason: "Cleo Nexus mail and waking are off" };
   const stale = { ok: false, reason: "The Nexus link or mail setting changed. No approval was applied." } as const;
   let namedSender: Awaited<ReturnType<typeof fetchNexusSender>>;
@@ -138,15 +175,21 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
     });
     return { ok: false, reason: (e as Error).message };
   }
-  const { relay, ...s } = namedSender;
-  if (changed()) return stale;
+  const { relay, name, ...s } = namedSender;
+  if (name !== nexusHostName(node)) node.store.tx(() => {
+    if (changed()) return;
+    renameForNexus(node, name);
+    context = mailContext(node, link);
+    pending = undefined;
+  });
+  if (changed() || name !== nexusHostName(node)) return stale;
   if (admittedNexusSender(node)) node.store.tx(() => {
     if (!changed()) rememberNexusMail(node, link, s, relay);
   });
   if (nexusSenderAdmitted(node, s.host, s.pubkey)) return { ok: true, sender: s, already: true };
-  const params = { device: node.host, sender_host: s.host, sender_key: toB64u(s.pubkey) }, named = [params.device, params.sender_host, params.sender_key];
+  const params = { device: name, sender_host: s.host, sender_key: toB64u(s.pubkey) }, named = [params.device, params.sender_host, params.sender_key];
   const binding = (id: string) => `${id}:${context}`;
-  const markUnsent = (id: string) => node.store.db.prepare(`UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=? AND ${DEVICE_CONNECT}`).run(id, node.host);
+  const markUnsent = (id: string) => node.store.db.prepare(`UPDATE owner_approvals SET status='unsent' WHERE status='pending' AND id=? AND ${DEVICE_CONNECT}`).run(id, name);
   // A new login invalidates the old link's pending request. A recorded denial still counts.
   const pendingId = pending?.split(":", 1)[0];
   if (pendingId && pending !== binding(pendingId)) markUnsent(pendingId);
@@ -185,7 +228,7 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
     // Recheck just before spending a yes, in case the link changed during the poll or approver lookup.
     state: () => { if (id && changed()) throw new Error(stale.reason); return null; },
   }, (a) => {
-    if (a.name !== "mail.connect" || a.params.device !== node.host || a.params.sender_host !== s.host || a.params.sender_key !== params.sender_key)
+    if (a.name !== "mail.connect" || a.params.device !== name || a.params.sender_host !== s.host || a.params.sender_key !== params.sender_key)
       throw new Error("the approval is for another computer or sender");
     const sender: NexusSender = { host: a.params.sender_host, pubkey: Buffer.from(a.params.sender_key, "base64url").toString("base64") };
     return node.store.tx(() => {

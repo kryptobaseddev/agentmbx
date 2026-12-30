@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { canonical, fingerprint, generateKeyPair, sha256, signData, verifyData } from "../src/crypto.ts";
 import { externalExposure, type Envelope } from "../src/envelope.ts";
 import { admittedNexusSender, nexusMailStatus, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
-import { writeNexusLink } from "../src/nexus-presence.ts";
+import { nexusStatus, writeNexusLink } from "../src/nexus-presence.ts";
 import type { MbxNode } from "../src/node.ts";
 import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
 import { createOwnerKey } from "../src/owner.ts";
@@ -374,4 +374,34 @@ test("T1141: admitted mail stays cloud-delegated: no owner authority, never the 
   assert.equal(nexusSenderAdmitted(node, "nexus-evil", f.cloud.publicKey), false);
   assert.equal(nexusSenderAdmitted(node, "nexus-acme", generateKeyPair().publicKey), false);
   assert.equal(nexusSenderAdmitted(node, "nexus-acme", f.cloud.publicKey), true);
+});
+
+test("T1178: the phone is asked under the name Nexus gave; without one, or with our own, everything is as before", async (t) => {
+  const f = setup(t), { node, n } = f, devices = () => f.uploads.map((u) => (u.request.action.params as { device: string }).device);
+  assert.ok((await f.connect()).ok);
+  n.sender = { ...f.named(), hostName: "beta" };
+  assert.deepEqual([(await f.connect()).ok, devices(), nexusStatus(node).nexus_host_name], [true, ["beta"], null]);
+  for (const hostName of ["nexus-acme", "Beta 2", "", 7]) {
+    n.sender = { ...f.named(), hostName };
+    const r = await f.connect();
+    assert.match(r.ok ? "" : r.reason, /a name that cannot be used/);
+    assert.ok(nexusSenderAdmitted(node, "nexus-acme", f.cloud.publicKey), "an unusable name changes nothing");
+  }
+  // a new name ends the approval at once, also when the phone does not answer
+  n.sender = { ...f.named(), hostName: "beta-2" };
+  n.respond = () => ({ status: "pending", proof: null });
+  assert.equal((await f.connect()).ok, false);
+  assert.deepEqual([admittedNexusSender(node), devices(), nexusStatus(node).nexus_host_name, nexusStatus(node).host_name], [null, ["beta", "beta-2"], "beta-2", "beta"]);
+  const { request } = f.uploads[1]!;
+  assert.deepEqual([request.scope.device, request.requester.host], ["beta-2", "beta-2"]);
+  assert.match(request.summary, /agents on beta-2 and wake them/);
+  n.respond = f.yes;
+  assert.ok((await f.connect({ again: true })).ok);
+  assert.match(nexusMailStatus(node).detail, /Cleo Nexus calls this computer beta-2\.$/);
+  assert.deepEqual([await f.connect(), devices().length], [{ ok: true, sender: { host: "nexus-acme", pubkey: f.cloud.publicKey }, already: true }, 3]);
+  // back to our own name: the first approval does not come back
+  n.sender = f.named();
+  n.respond = () => ({ status: "pending", proof: null });
+  assert.equal((await f.connect()).ok, false);
+  assert.deepEqual([admittedNexusSender(node), devices().at(-1), nexusStatus(node).nexus_host_name], [null, "beta", null]);
 });
