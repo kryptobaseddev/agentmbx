@@ -47,7 +47,7 @@ import { agentKeyInit, renewDueLeases, currentLease, makeEnrolment, makeRevocati
 import { authHelperPath, createKeychainOwner, createOwnerKey, defaultOwnerBackend, ownerAutonomy, ownerInfo, ownerKeyTrust, ownerSession, ownerSignCanonical, sessionClearanceSummary, readPassphraseFromTTY } from "./owner.js";
 import { periodicUpdateCheck, updateAvailable, updateCommand } from "./update.js";
 import { installKind, version } from "./version.js";
-import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, refreshAppBundle, serviceLabel, uninstallService } from "./service.js";
+import { accountHome, APP_NAME, appVersion, appVersionWarning, installedAppPath, installService, NoUserServiceManager, refreshAppBundle, serviceLabel, uninstallService } from "./service.js";
 import { CLIS, defaultHostName, defaultWhich, formatRows, isSea, ownerStep, resolveCommand, runSetup, selfHealSkill, shJoin } from "./setup.js";
 import { currentLauncherTarget, healLauncher, installLauncher, launcherPath, launcherSupported } from "./launcher.js";
 import { dispatchWakes, hasWakeAuthority, inboxCommand, macNotifierPath, muteWakes, notifyDesktop, opencodeService, liveWatcher, wakeMutedUntil, wakeText, wakeTextFor, ownerMarker, watcherKey, which, noteWatchReported, reconcileWatchReported } from "./wake.js";
@@ -3701,8 +3701,12 @@ async function setup(o, str) {
                     installService(node.home);
                 }
                 catch (e) {
-                    console.log(`daemon: install failed (${e.message}); run 'agentmbx daemon install' later`);
-                    process.exitCode = 1;
+                    if (e instanceof NoUserServiceManager)
+                        console.log(`daemon: ${e.message}. Start it yourself and keep it running, for example from your container or init system:\n    ${shJoin(ctx.cmd)} daemon`);
+                    else {
+                        console.log(`daemon: install failed (${e.message}); run 'agentmbx daemon install' later`);
+                        process.exitCode = 1;
+                    }
                 }
             }
             node.close();

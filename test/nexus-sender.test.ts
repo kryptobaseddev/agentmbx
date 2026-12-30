@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { canonical, fingerprint, generateKeyPair, sha256, signData, verifyData } from "../src/crypto.ts";
 import { externalExposure, type Envelope } from "../src/envelope.ts";
-import { admittedNexusSender, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
+import { admittedNexusSender, nexusMailStatus, nexusSenderAdmitted, NEXUS_UPDATING, removeNexusSender } from "../src/nexus-sender.ts";
+import { writeNexusLink } from "../src/nexus-presence.ts";
 import type { MbxNode } from "../src/node.ts";
 import { applyApproval, approvalSummary, createApproval, requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
+import { createOwnerKey } from "../src/owner.ts";
 import { buildStatelessEnvelope, sealStatelessEnvelope } from "../src/relay-stateless.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import { relayOpen, relayReceive } from "../src/relay-v2.ts";
@@ -88,7 +90,7 @@ test("T1141: an answer from Nexus that is missing, older or inconsistent admits 
   assert.equal(f.uploads.length, 1);
 });
 
-test("T1141: a no, no answer in time, or an answer this computer cannot verify admits nothing and is not asked again by itself", async (t) => {
+test("T1141: a no, no answer in time, or an answer this computer cannot verify admits nothing and is not asked again at once", async (t) => {
   const cases: [string, (f: ReturnType<typeof setup>) => void, RegExp][] = [
     ["the owner says no", (f) => { f.n.respond = (u) => ({ status: "denied", proof: f.p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) }); }, /^denied by the owner$/],
     ["nobody answers", (f) => { f.n.respond = () => ({ status: "pending", proof: null }); }, /^expired$/],
@@ -108,11 +110,166 @@ test("T1141: a no, no answer in time, or an answer this computer cannot verify a
     assert.equal(audits(f.node, "nexus.sender.not_admitted").length, 1, what);
     f.n.respond = f.yes; // even if the phone would now say yes
     const second = await f.connect();
-    assert.match((second as { reason: string }).reason, /already asked about nexus-acme .* not asked again by itself/, what);
+    assert.match((second as { reason: string }).reason, what === "the owner says no" ? /already asked about nexus-acme .* not asked again by itself/ : /already asked about nexus-acme .* asked again a day after that/, what);
     assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [1, null], what);
     assert.equal((await f.connect({ again: true })).ok, true, what + ": a person asks again");
     assert.equal(f.uploads.length, 2, what);
   }
+});
+
+const DAY = 86_400_000;
+const noOwner = (t: { after: (f: () => unknown) => void }) => setup(t, undefined, undefined, false);
+
+test("T1176: a computer without an owner key asks the phone under its own key, and the yes admits the sender and nothing more", async (t) => {
+  const f = noOwner(t), { node } = f;
+  assert.equal(node.ownerPub, null);
+  assert.doesNotMatch(nexusMailStatus(node).detail, /owner key/);
+  assert.equal((await f.connect()).ok, true);
+  const { request, sig } = f.uploads[0]!, own = toB64u(node.key.publicKey);
+  assert.deepEqual([request.owner_key, request.executor_key], [own, own]);
+  assert.ok(verifyData(node.key.publicKey, Buffer.from(requestHash(request), "hex"), Buffer.from(sig, "base64url").toString("base64")));
+  const e = await f.mail();
+  assert.equal(node.receive(e, "nexus-acme"), "accepted");
+  const row = node.store.db.prepare("SELECT * FROM messages WHERE id=?").get(e.id) as never;
+  assert.deepEqual([node.wakeDecision(row, "bob").via, node.policyFor(row, "bob").level, node.policyFor(row, "bob").classes], ["nexus", "ask", []]);
+  assert.equal(node.ownerPub, null, "no owner key was made");
+});
+
+test("T1176: without an owner key a changed, foreign or repeated answer admits nothing", async (t) => {
+  const answered = (u: { request: ApprovalRequest }) => ({ id: u.request.id, hash: requestHash(u.request) });
+  const cases: [string, (f: ReturnType<typeof setup>) => void, RegExp][] = [
+    ["changed after it was signed", (f) => { f.n.respond = (u) => { const no = f.p.answer(answered(u), { decision: "deny" }); return { status: "approved", proof: { ...no, answer: { ...no.answer, decision: "approve" } } }; }; }, /^signed something else$/],
+    ["another person's passkey", (f) => { f.n.respond = (u) => ({ status: "approved", proof: phone().answer(answered(u)) }); }, /^wrong passkey$/],
+    ["another account", (f) => { f.n.respond = (u) => { f.n.account = "acct-2"; return f.yes(u); }; }, /^the owner's policy could not be synced$|^expired$/],
+  ];
+  for (const [what, arrange, reason] of cases) {
+    const f = noOwner(t);
+    f.node.store.set(`nexus.approval.account:${ENROLMENT}`, "acct-1");
+    arrange(f);
+    const r = await f.connect();
+    assert.equal(r.ok, false, what);
+    assert.match((r as { reason: string }).reason, reason, what);
+    assert.equal(admittedNexusSender(f.node), null, what);
+  }
+  // The yes to one request answers no other one, runs once, and is good on no other computer.
+  const f = noOwner(t);
+  assert.equal((await f.connect()).ok, true);
+  const first = f.p.answer(answered(f.uploads[0]!)), own = f.node.key.publicKey;
+  removeNexusSender(f.node);
+  f.n.respond = () => ({ status: "approved", proof: first });
+  assert.deepEqual(await f.connect({ again: true }), { ok: false, reason: "the answer does not match the request" });
+  const apply = (raw: unknown, key = own) => applyApproval(f.node.store, raw, { ownerKey: key, executorKey: key, site: SITE, approvers: async () => [f.p.approver] }, () => assert.fail("must not run"));
+  assert.deepEqual(await apply(first), { ok: false, reason: "already used" });
+  assert.deepEqual(await apply(f.p.answer(answered(f.uploads[1]!)), generateKeyPair().publicKey), { ok: false, reason: "made for another host or owner" });
+  assert.equal(admittedNexusSender(f.node), null);
+});
+
+test("T1176: a request nobody answered is made again after a day, once a day, and a passkey added later answers it", async (t) => {
+  const f = noOwner(t), wait = (ms: number) => f.deps.sleep!(ms);
+  f.n.respond = () => ({ status: "pending", proof: null });
+  assert.deepEqual(await f.connect(), { ok: false, reason: "expired" });
+  await wait(DAY - 60_000);
+  assert.match(((await f.connect()) as { reason: string }).reason, /asked again a day after that/);
+  assert.equal(f.uploads.length, 1);
+  await wait(60_000);
+  assert.deepEqual(await f.connect(), { ok: false, reason: "expired" });
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(f.uploads.length, 2, "one request a day");
+  assert.notEqual(f.uploads[1]!.request.id, f.uploads[0]!.request.id);
+  await wait(DAY);
+  const late = phone("phone-2"); // the owner sets up approvals on a phone only now
+  Object.assign(f.p.approver, late.approver);
+  f.n.respond = (u) => ({ status: "approved", proof: late.answer({ id: u.request.id, hash: requestHash(u.request) }) });
+  assert.equal((await f.connect()).ok, true);
+  assert.equal(f.uploads.length, 3);
+});
+
+test("T1176: after seven requests without an answer the phone is left alone until a new passkey, a new link or a person starts it again", async (t) => {
+  const f = noOwner(t), day = async () => { await f.deps.sleep!(DAY); return f.connect(); };
+  const silent = async (from: number) => {
+    for (let i = from; i <= 7; i++) await day();
+    const n = f.uploads.length;
+    for (let i = 0; i < 3; i++) assert.match(((await day()) as { reason: string }).reason, /did not answer 7 requests/);
+    assert.equal(f.uploads.length, n, "nobody is asked any more");
+    assert.match(nexusMailStatus(f.node).detail, /asked 7 times .* agentmbx nexus mail ask/);
+    return n;
+  };
+  f.n.respond = () => ({ status: "pending", proof: null });
+  await f.connect();
+  assert.equal(await silent(2), 7);
+  Object.assign(f.p.approver, phone("phone-2").approver); // a passkey made later
+  assert.deepEqual(await day(), { ok: false, reason: "expired" });
+  assert.equal(await silent(2), 14, "it is asked seven times again");
+  writeNexusLink(f.node.home, ENROLMENT, "https://nexus.example.test", new Date(f.deps.now!())); // signed in again
+  await day();
+  assert.equal(await silent(2), 21);
+  assert.equal((await f.connect({ again: true })).ok, false); // a person asks
+  assert.equal(await silent(2), 28);
+  // A passkey made after the seventh request, but before the daily look that would have stopped, counts as new too.
+  await f.connect({ again: true });
+  for (let i = 2; i <= 7; i++) await day();
+  assert.equal(f.uploads.length, 35);
+  const late = phone("phone-3");
+  Object.assign(f.p.approver, late.approver);
+  f.n.respond = (u) => ({ status: "approved", proof: late.answer({ id: u.request.id, hash: requestHash(u.request) }) });
+  assert.equal((await day()).ok, true);
+  assert.equal(f.uploads.length, 36);
+});
+
+test("T1176: a passkey list that cannot be read is unknown, not empty: the seventh request waits for it and goes out once", async (t) => {
+  const f = noOwner(t), day = async () => { await f.deps.sleep!(DAY); return f.connect(); };
+  f.n.respond = () => ({ status: "pending", proof: null });
+  await f.connect();
+  for (let i = 2; i <= 6; i++) await day();
+  const kept = f.node.store.get("nexus.mail-asks");
+  f.n.approversDown = true;
+  for (let i = 0; i < 2; i++) assert.match(((await day()) as { reason: string }).reason, /HTTP 503/);
+  assert.deepEqual([f.uploads.length, f.node.store.get("nexus.mail-asks")], [6, kept], "nothing sent, nothing kept");
+  f.n.approversDown = false;
+  assert.deepEqual(await f.connect(), { ok: false, reason: "expired" });
+  assert.equal(f.uploads.length, 7);
+  for (let i = 0; i < 9; i++) {
+    f.n.approversDown = i === 1; // also a failed look during the silence changes nothing
+    assert.match(((await day()) as { reason: string }).reason, i === 1 ? /HTTP 503/ : /did not answer 7 requests/);
+  }
+  assert.equal(f.uploads.length, 7, "the same passkey is not taken for a new one");
+  Object.assign(f.p.approver, phone("phone-2").approver);
+  assert.deepEqual(await day(), { ok: false, reason: "expired" });
+  assert.equal(f.uploads.length, 8);
+});
+
+test("T1176: a yes still counts when an owner key was made while the request waited and AgentMBX restarted", async (t) => {
+  const f = noOwner(t), { sleep } = f.deps;
+  f.n.respond = () => ({ status: "pending", proof: null });
+  f.deps.sleep = async () => { throw new Error("stopped"); };
+  await assert.rejects(f.connect(), /stopped/);
+  createOwnerKey(f.node.home, "test-only-passphrase");
+  assert.ok(f.node.ownerPub);
+  Object.assign(f.deps, { sleep });
+  f.n.respond = f.yes;
+  assert.equal((await f.connect()).ok, true);
+  assert.equal(f.uploads.length, 1, "nobody is asked twice");
+  assert.equal(f.uploads[0]!.request.owner_key, toB64u(f.node.key.publicKey));
+});
+
+test("T1176: after a no, also one that could not be checked, or after off, a later day asks nobody", async (t) => {
+  const deny = (p: ReturnType<typeof phone>) => (u: { request: ApprovalRequest }) => ({ status: "denied", proof: p.answer({ id: u.request.id, hash: requestHash(u.request) }, { decision: "deny" }) as unknown });
+  for (const [what, respond] of [["a no", (f: ReturnType<typeof setup>) => deny(f.p)], ["a no from an unknown passkey", () => deny(phone())], ["a no without proof", () => () => ({ status: "denied", proof: null })]] as const) {
+    const f = noOwner(t);
+    f.n.respond = respond(f);
+    assert.equal((await f.connect()).ok, false, what);
+    await f.deps.sleep!(3 * DAY);
+    f.n.respond = f.yes;
+    assert.match(((await f.connect()) as { reason: string }).reason, /not asked again by itself/, what);
+    assert.deepEqual([f.uploads.length, admittedNexusSender(f.node)], [1, null], what);
+  }
+  const f = noOwner(t);
+  f.n.respond = () => ({ status: "pending", proof: null });
+  await f.connect();
+  removeNexusSender(f.node); // agentmbx nexus mail off
+  await f.deps.sleep!(3 * DAY);
+  assert.equal((await f.connect()).ok, false);
+  assert.equal(f.uploads.length, 1);
 });
 
 test("T1141: after admission the relay's sender list holds the sender and its mail arrives; before it, under another nexus-* name or another key it is refused", async (t) => {

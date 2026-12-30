@@ -190,6 +190,9 @@ export function systemdUnit(o) {
 export function servicePathEnv(home = homedir()) {
     return [join(home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", join(home, ".opencode/bin"), join(home, ".local/share/mise/shims")].join(":");
 }
+/** Linux without a systemd user session (a container, another init system): there is nothing to install the service into. */
+export class NoUserServiceManager extends Error {
+}
 export function installService(mbxHome) {
     // a HOME that isn't the account's real home (tests, sandboxes) must never replace the real background job
     const realHome = accountHome();
@@ -247,12 +250,18 @@ export function installService(mbxHome) {
             : "app: AgentMBX.app not found, so notifications use osascript. Build it with scripts/build-macos-app.sh and re-run 'agentmbx daemon install'.");
         return;
     }
+    try {
+        run("systemctl", ["--user", "show-environment"]);
+    }
+    catch {
+        throw new NoUserServiceManager("this computer has no systemd user session, so no background service was installed");
+    }
     const unit = join(home, ".config/systemd/user/agentmbx.service");
     mkdirSync(dirname(unit), { recursive: true });
     writeFileSync(unit, systemdUnit({ nodeBin, bin, mbxHome }));
     execFileSync("systemctl", ["--user", "daemon-reload"]);
     execFileSync("systemctl", ["--user", "enable", "--now", "agentmbx.service"]);
-    console.log(`installed ${unit}`);
+    console.log(`installed ${unit}; it runs while you are signed in (on a server, to keep it running: loginctl enable-linger)`);
 }
 export function uninstallService() {
     if (process.platform === "darwin") {

@@ -10,6 +10,7 @@ import { MbxNode } from "../src/node.ts";
 import { daemonReadiness } from "../src/doctor.ts";
 import { version } from "../src/version.ts";
 const exec = promisify(execFile);
+const freePort = () => new Promise<number>((done) => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); }); });
 
 for (const kind of ["unverified-service", "unverified-manual", "matching-service", "matching-manual", "absent"]) test(`setup handles ${kind}`, async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-setup-daemon-")), mbx = join(home, "mail"), bin = join(home, "bin");
@@ -46,6 +47,21 @@ for (const kind of ["unverified-service", "unverified-manual", "matching-service
   } else { assert.equal(result.code, undefined, output); assert.match(output, /would install and start/); }
 });
 
+test("T1176: setup on Linux without a systemd user session succeeds and says how to start the daemon", { skip: process.platform !== "linux" }, async t => {
+  for (const systemctl of [false, true]) { // not there at all, and there without a user session
+    const home = mkdtempSync(join(tmpdir(), "mbx-setup-nosystemd-")), bin = join(home, "bin");
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+    mkdirSync(bin);
+    if (systemctl) writeFileSync(join(bin, "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const mbx = join(home, "mail"), port = await freePort();
+    new MbxNode(mbx, { host: "alpha", port }).close();
+    const env = { ...process.env, HOME: home, MBX_HOME: mbx, MBX_SERVICE_LABEL: "", PATH: bin, AGENTMBX_DEV: "1" }, entry = resolve("bin/agentmbx.js");
+    const { stdout } = await exec(process.execPath, [entry, "setup", "--only", "daemon", "--no-owner", "--yes"], { env, timeout: 20_000 });
+    assert.match(stdout, /no systemd user session.*Start it yourself[^\n]*\n\s+\S.* daemon\n/s);
+    assert.equal(existsSync(join(home, ".config/systemd/user/agentmbx.service")), false);
+    await assert.rejects(exec(process.execPath, [entry, "daemon", "install"], { env, timeout: 20_000 }), /no systemd user session/, "asked for by name, it is an error");
+  }
+});
 
 for (const kind of ["stalled-headers", "reset", "refused"]) test(`setup probe preserves ${kind} connection evidence`, async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-setup-probe-"));

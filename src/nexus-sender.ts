@@ -10,14 +10,19 @@ import { forgetNexusMail, mailRelayUrl, nexusMailRefusal, refuseNexusMail, remem
 import { readNexusLink, type NexusLink } from "./nexus-presence.ts";
 import type { MbxNode } from "./node.ts";
 import type { NexusDeps, NexusSender } from "./nexus-types.ts";
-import { approveOnPhone, call } from "./owner-approval-nexus.ts";
+import { approveOnPhone, approverIds, call } from "./owner-approval-nexus.ts";
 import { NEXUS_HOST_RE, toB64u } from "./owner-approval.ts";
 
 /** What the caller is told when the linked Nexus does not know the route or the approval kind yet. */
 export const NEXUS_UPDATING = "Cleo Nexus is being updated";
 /** The next step for a missing or changed sender approval. */
 export const NEXUS_MAIL_ASK = "Run agentmbx nexus mail ask on the receiving computer to request phone approval.";
-const ADMITTED = "nexus.mail-sender", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000;
+const ADMITTED = "nexus.mail-sender", OFF = "nexus.mail-off", PENDING = "nexus.mail-pending", PHONE_TTL_MS = 3_600_000, DAY_MS = 86_400_000;
+/** T1176: after this many requests in a row without an answer the owner is left alone. */
+const ASKS = "nexus.mail-asks", MAX_UNANSWERED = 7;
+/** from: only later requests count. approvers: the passkeys when the last request before the pause was made. stopped: that request. */
+interface Asks { from?: string; stopped?: string; approvers?: string[] }
+const readAsks = (node: MbxNode): Asks => { try { return JSON.parse(node.store.get(ASKS) ?? "{}") as Asks; } catch { return {}; } };
 const DEVICE_CONNECT = `json_extract(request,'$.action.name')='mail.connect' AND json_extract(request,'$.action.params.device')=?`;
 const MAIL_CONNECT = `${DEVICE_CONNECT} AND json_extract(request,'$.action.params.sender_host')=? AND json_extract(request,'$.action.params.sender_key')=?`;
 
@@ -55,7 +60,8 @@ export function nexusMailStatus(node: MbxNode) {
     : last?.status === "pending" && Date.parse(String(last.expires)) > Date.now() && node.store.get(PENDING) === `${last.id}:${mailContext(node, link)}`
       ? "Cleo Nexus mail and waking need approval. Check your phone for the request."
     : node.store.get(OFF) ? `Cleo Nexus mail and waking are off. ${NEXUS_MAIL_ASK}`
-    : !node.ownerPub ? "This computer needs an owner key before it can request phone approval for Cleo Nexus mail."
+    : last?.status === "pending" && readAsks(node).stopped === last.id
+      ? `Your phone was asked ${MAX_UNANSWERED} times about Cleo Nexus mail and waking without an answer, so it is not asked any more. ${NEXUS_MAIL_ASK}`
     : last?.status === "denied" ? `The owner declined the last request for Cleo Nexus mail and waking. ${NEXUS_MAIL_ASK}`
     : `Cleo Nexus needs phone approval to deliver mail and wake agents. ${NEXUS_MAIL_ASK}`;
   return { enabled: false, host: null, fingerprint: null, detail };
@@ -110,9 +116,10 @@ export type NexusConnect = { ok: true; sender: NexusSender; already: boolean } |
 
 /**
  * Admit the Cleo Nexus sender of this computer's own account. The name and key come only from Nexus's answer for this
- * computer's link; the owner is asked once on the phone, and the sender is kept only after this computer verified the
- * phone's answer. A denied, expired, failed or missing answer admits nothing, and the owner is not asked about the same
- * sender again unless `again` is set (a person asked for it). Returns when it is answered or expired.
+ * computer's link; the owner is asked on the phone, and the sender is kept only after this computer verified the
+ * phone's answer. A denied, expired, failed or missing answer admits nothing. After a no the owner is not asked about the
+ * same sender again unless `again` is set (a person asked for it). A request that ran out without a valid answer is made
+ * again a day after it was made, seven times at most until a new link, a new passkey or a person starts it again (T1176). Returns when it is answered or expired.
  */
 export async function connectNexusSender(node: MbxNode, o: { agent?: string; again?: boolean; ttlMs?: number } = {}, deps: NexusDeps = {}): Promise<NexusConnect> {
   const link = readNexusLink(node.home);
@@ -143,13 +150,33 @@ export async function connectNexusSender(node: MbxNode, o: { agent?: string; aga
   // A new login invalidates the old link's pending request. A recorded denial still counts.
   const pendingId = pending?.split(":", 1)[0];
   if (pendingId && pending !== binding(pendingId)) markUnsent(pendingId);
-  const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.exp') AS exp FROM owner_approvals
-    WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named) as { id: string; hash: string; status: string; exp: string } | undefined;
-  const resume = !o.again && last?.status === "pending" && Date.parse(last.exp) > (deps.now ?? Date.now)() && pending === binding(last.id) ? last : undefined;
-  // Unlink removes a spent approval. A denial, an unanswered request or an explicit off still prevents a new prompt.
+  const last = node.store.db.prepare(`SELECT id, hash, status, json_extract(request,'$.owner_key') AS owner_key, json_extract(request,'$.iat') AS iat, json_extract(request,'$.exp') AS exp FROM owner_approvals
+    WHERE status<>'unsent' AND ${MAIL_CONNECT} ORDER BY rowid DESC LIMIT 1`).get(...named) as { id: string; hash: string; status: string; owner_key: string; iat: string; exp: string } | undefined;
+  const now = (deps.now ?? Date.now)(), waiting = last?.status === "pending";
+  const resume = !o.again && last && waiting && Date.parse(last.exp) > now && pending === binding(last.id) ? last : undefined;
+  const due = last && waiting && now >= Math.max(Date.parse(last.exp), Date.parse(last.iat) + DAY_MS);
+  // Unlink removes a spent approval. A denial, a request of the last day or an explicit off still prevents a new prompt.
   const unlinked = last?.status === "used" && !pending && !admittedNexusSender(node);
-  if (!o.again && !resume && ((last && !unlinked) || off))
-    return { ok: false, reason: `the owner was already asked about ${s.host} (${fingerprint(s.pubkey)}) on this computer and is not asked again by itself` };
+  if (!o.again && !resume && ((last && !unlinked && !due) || off))
+    return { ok: false, reason: `the owner was already asked about ${s.host} (${fingerprint(s.pubkey)}) on this computer and is ${waiting && !off ? "asked again a day after that" : "not asked again by itself"}` };
+  if (last && o.again) node.store.set(ASKS, JSON.stringify({ from: last.iat }));
+  else if (last && due) {
+    const asks = readAsks(node), { n } = node.store.db.prepare(`SELECT count(*) AS n FROM owner_approvals WHERE status='pending' AND ${MAIL_CONNECT}
+      AND json_extract(request,'$.iat')>=? AND json_extract(request,'$.iat')>?`).get(...named, link.linked_at, asks.from ?? "") as { n: number };
+    if (n >= MAX_UNANSWERED - 1) {
+      // A list that cannot be read is unknown, not empty: nothing is asked or kept, and the next turn reads it again.
+      let approvers: string[];
+      try { approvers = await approverIds(node, link, deps); } catch (e) { return { ok: false, reason: (e as Error).message }; }
+      if (changed()) return stale;
+      const known = asks.approvers ?? approvers;
+      // Kept before the last request goes out, so that a passkey made at any time after it counts as new.
+      if (n < MAX_UNANSWERED) node.store.set(ASKS, JSON.stringify({ from: asks.from, approvers }));
+      else if (approvers.every((a) => known.includes(a))) {
+        if (asks.stopped !== last.id) node.store.set(ASKS, JSON.stringify({ ...asks, stopped: last.id, approvers: known }));
+        return { ok: false, reason: `the owner did not answer ${MAX_UNANSWERED} requests about ${s.host} and is not asked again by itself` };
+      } else node.store.set(ASKS, JSON.stringify({ from: last.iat }));
+    }
+  }
   let id = resume?.id;
   const cancelled = () => changed() || node.store.get(PENDING) !== (id ? binding(id) : pending);
   const r = await approveOnPhone(node, {

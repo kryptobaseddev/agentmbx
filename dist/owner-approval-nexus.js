@@ -3,7 +3,7 @@
 // Nexus cannot sign for a phone, and anything unexpected from it ends in "nothing changed". It is trusted for one thing: the
 // list of approvers. Whoever controls the owner's account (or Nexus) can add a phone of their own.
 import { z } from "./vendor/zod.js";
-import { applyApproval, createApproval, requestHash } from "./owner-approval.js";
+import { applyApproval, createApproval, requestHash, toB64u } from "./owner-approval.js";
 import { readNexusLink, signHostRequest } from "./nexus-presence.js";
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
@@ -67,9 +67,20 @@ export async function nexusApprovers(node, link, site, until, deps = {}) {
         throw new Error("Nexus named another site");
     return p.approvers.map((a) => ({ id: a.id, credential_id: a.raw_id, public_key: a.public_key_spki, revoked: false }));
 }
+/** The ids of the passkeys that may answer now. Throws when they cannot be read. */
+export async function approverIds(node, link, deps = {}) {
+    const site = (deps.sites ?? SITES)[link.api_url];
+    if (!site)
+        throw new Error("this computer is not signed in to CLEO");
+    return (await nexusApprovers(node, link, site, (deps.now ?? Date.now)() + 30_000, deps)).map((a) => a.id);
+}
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
 export async function approveOnPhone(node, o, act, deps = {}) {
-    const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url], ownerKey = node.ownerPub;
+    const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];
+    // T1176: connecting mail uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
+    // Such a request stays good when an owner key is made while it waits.
+    const mail = o.action.name === "mail.connect", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
+    const ownerKey = (ownNamed ? null : node.ownerPub) ?? (mail ? node.key.publicKey : null);
     if (!link || !site)
         return { ok: false, reason: "this computer is not signed in to CLEO" };
     if (!ownerKey)
@@ -110,13 +121,20 @@ export async function approveOnPhone(node, o, act, deps = {}) {
         }
         if (s.status === "pending")
             continue;
+        // A no that cannot be checked changes nothing either, but it is kept as a no: the owner is not asked again by itself.
+        const end = (reason) => {
+            if (s.status === "denied")
+                node.store.db.prepare("UPDATE owner_approvals SET status='denied' WHERE id=? AND status='pending'").run(id);
+            return { ok: false, reason };
+        };
         if (s.status === "cancelled" || s.status === "expired" || !s.proof)
-            return { ok: false, reason: s.status === "approved" ? "Nexus sent no proof of the approval" : s.status };
+            return end(s.status === "approved" ? "Nexus sent no proof of the approval" : s.status);
         // What Nexus says and what the phone signed must be about this request and agree. applyApproval checks the signature.
         const a = Proof.safeParse(s.proof).data?.answer;
         if (!a || a.request !== id || a.request_hash !== hash || a.decision !== (s.status === "approved" ? "approve" : "deny"))
-            return { ok: false, reason: "the answer does not match the request" };
-        return applyApproval(node.store, s.proof, { ownerKey, executorKey: node.key.publicKey, site, state: o.state, now, approvers: () => nexusApprovers(node, link, site, until, deps) }, act);
+            return end("the answer does not match the request");
+        const r = await applyApproval(node.store, s.proof, { ownerKey, executorKey: node.key.publicKey, site, state: o.state, now, approvers: () => nexusApprovers(node, link, site, until, deps) }, act);
+        return r.ok ? r : end(r.reason);
     }
     return { ok: false, reason: "expired" };
 }
