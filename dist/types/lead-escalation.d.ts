@@ -6,6 +6,8 @@ export type EpisodeReason = "stale" | "vacant" | "backlog";
 /** Notification budget per project and channel (members, lead, owner, urgent): one per 15 minutes, three per UTC day. */
 export declare const NOTICE_GAP_MS: number;
 export declare const NOTICES_PER_DAY = 3;
+/** T1179: a forwarded copy that asks for no reply stops escalating this long after it reached the office. */
+export declare const OLD_COPY_MS: number;
 /** Owner digests (balanced successes, strict approval requests) go out at most this often; requests are not held back by it. */
 export declare const DIGEST_GAP_MS: number;
 export interface Episode {
@@ -39,11 +41,13 @@ export interface OfficeBacklog {
     oldest_pending_at: string | null;
     /** T970: forwarded and owner-transferred copies (imported backlog), counted apart from the original requests.
      *  T1173: only unread copies without another live original or evidence of handling at the source escalate.
-     *  Their clock starts at the forward time. Read and answered copies stay visible in the office. */
+     *  Their clock starts at the forward time. Read and answered copies stay visible in the office.
+     *  T1179: `old` copies would escalate too, but ask for no reply and came more than OLD_COPY_MS ago. They are only counted. */
     copies: {
         pending: number;
         unread: number;
         escalating: number;
+        old: number;
         oldest_unread_at: string | null;
     };
 }
@@ -52,8 +56,8 @@ export declare const backlogSince: (b: OfficeBacklog | null) => string | null;
 /** Original requests and forwarded copies that still need escalation. */
 export declare const backlogPending: (b: OfficeBacklog | null) => number;
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T1173: group replies once per source using messages_sender. Multiple replies must not multiply a delivery. */
-export declare function officeBacklog(node: MbxNode, slot: string): OfficeBacklog;
+ *  T1173: group replies once per source using messages_reply. Multiple replies must not multiply a delivery. */
+export declare function officeBacklog(node: MbxNode, slot: string, now?: number): OfficeBacklog;
 export declare const readEpisode: (node: MbxNode, key: string) => Episode | null;
 /** Take one notice from the project's budget for `channel`. False: coalesced into what was already sent. */
 export declare function takeBudget(node: MbxNode, key: string, channel: string, now: number): boolean;

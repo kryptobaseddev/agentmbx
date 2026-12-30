@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.133
+
+- **Old forwarded mail stops raising the alarm (T1179).** A forwarded copy in a project's mailbox that nobody opened kept escalating for as long as it lay there, one by one. A copy that asks for no reply now stops seven days after it was forwarded. `agentmbx doctor` and the lead's status count these copies in one line and say how to list and read them. A copy that asks for a reply keeps escalating, whatever its age. Nothing is marked read or deleted.
+
 ## 0.5.132
 
 - **Two computers with the same name can both have Cleo Nexus mail (T1178).** When a second computer of your account has the name of this one, Cleo Nexus can give it another, such as `macbook-2`. AgentMBX then uses that name towards Cleo Nexus only: in the question on your phone, on the relay and in the address your cloud agents write to. Your local network, paired computers and the addresses you see here keep the computer's own name. A changed name asks your phone again, but a no stays a no under every name. Mail that also goes to a paired computer with the given name reaches Cleo Nexus without that computer's address, so nobody there answers to the wrong one. `agentmbx nexus status` shows the name as `nexus_host_name`.

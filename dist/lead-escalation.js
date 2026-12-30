@@ -23,6 +23,8 @@ export const RUNGS = ["notice", "reassign", "owner"];
 /** Notification budget per project and channel (members, lead, owner, urgent): one per 15 minutes, three per UTC day. */
 export const NOTICE_GAP_MS = 15 * 60_000;
 export const NOTICES_PER_DAY = 3;
+/** T1179: a forwarded copy that asks for no reply stops escalating this long after it reached the office. */
+export const OLD_COPY_MS = 7 * 86_400_000;
 /** Owner digests (balanced successes, strict approval requests) go out at most this often; requests are not held back by it. */
 export const DIGEST_GAP_MS = 15 * 60_000;
 const FROM = "mbx";
@@ -38,9 +40,14 @@ export const backlogSince = (b) => {
 export const backlogPending = (b) => b ? b.pending + b.copies.escalating : 0;
 /** T972: the same predicate for another copy aliased `o` of the message: a live delivery that is not imported (see store.ts). */
 const LIVE_OTHER_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "o.");
+/** An unread copy nobody handled at its source. */
+const OPEN_COPY_SQL = "x.copy AND x.unread AND x.alone AND a.reply_to IS NULL";
+/** T1179: CASE short-circuits, so only an old open copy's envelope is read. */
+const OLD_COPY_SQL = `CASE WHEN ${OPEN_COPY_SQL} AND x.copied_at<? THEN COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=0 ELSE 0 END`;
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T1173: group replies once per source using messages_sender. Multiple replies must not multiply a delivery. */
-export function officeBacklog(node, slot) {
+ *  T1173: group replies once per source using messages_reply. Multiple replies must not multiply a delivery. */
+export function officeBacklog(node, slot, now = Date.now()) {
+    const old = iso(now - OLD_COPY_MS);
     const r = node.store.db.prepare(`WITH office AS MATERIALIZED (
       SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread,
         COALESCE(ds.source IN ('forwarded','owner-transferred'),0) copy, ds.at copied_at, ds.origin||'@'||? sender,
@@ -59,13 +66,13 @@ export function officeBacklog(node, slot) {
       MIN(CASE WHEN NOT x.copy AND x.unread THEN m.received_at END) oldest_unread_at,
       MIN(CASE WHEN NOT x.copy THEN m.received_at END) oldest_pending_at,
       COALESCE(SUM(x.copy),0) copies, COALESCE(SUM(x.copy AND x.unread),0) copies_unread,
-      COALESCE(SUM(x.copy AND x.unread AND x.alone AND a.reply_to IS NULL),0) escalating,
-      MIN(CASE WHEN x.copy AND x.unread AND x.alone AND a.reply_to IS NULL THEN x.copied_at END) copies_oldest_unread_at
+      COALESCE(SUM(${OPEN_COPY_SQL}),0) open_copies, COALESCE(SUM(${OLD_COPY_SQL}),0) old_copies,
+      MIN(CASE WHEN ${OPEN_COPY_SQL} AND NOT (${OLD_COPY_SQL}) THEN x.copied_at END) copies_oldest_unread_at
     FROM office x JOIN messages m ON m.id=x.msg_id
-    LEFT JOIN answered a ON a.from_addr=x.sender AND a.reply_to=x.msg_id`).get(node.host, slot);
+    LEFT JOIN answered a ON a.from_addr=x.sender AND a.reply_to=x.msg_id`).get(node.host, slot, old, old);
     return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts),
         oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at,
-        copies: { pending: Number(r.copies), unread: Number(r.copies_unread), escalating: Number(r.escalating), oldest_unread_at: r.copies_oldest_unread_at } };
+        copies: { pending: Number(r.copies), unread: Number(r.copies_unread), escalating: Number(r.open_copies) - Number(r.old_copies), old: Number(r.old_copies), oldest_unread_at: r.copies_oldest_unread_at } };
 }
 export const readEpisode = (node, key) => {
     const raw = node.store.get(episodeKey(key));
@@ -151,7 +158,8 @@ function headline(s, ep, now) {
 }
 /** T970: forwarded copies, named apart from the original requests ("" when there are none). */
 export const copiesNote = (b) => b.copies.pending
-    ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread, ${b.copies.escalating} escalating${b.copies.escalating ? ": no other live copy" : ""})` : "";
+    ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread, ${b.copies.escalating} escalating${b.copies.escalating ? ": no other live copy" : ""}${b.copies.old
+        ? `; ${b.copies.old} older than 7 days that ask for no reply do not escalate: the lead lists them with agentmbx inbox --as <lead> --office, then mbx_read or mbx_ack` : ""})` : "";
 const backlogLine = (b) => b
     ? `office backlog: ${b.pending} unacked original request(s) (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}${copiesNote(b)}`
     : "no office mailbox";
@@ -183,7 +191,7 @@ export function runLeadEscalation(node, o = {}) {
         const project = box.folder ?? box.key;
         if (resolveProject(project).key !== box.key)
             continue;
-        const s = leadState(node, project, now, probe), backlog = officeBacklog(node, box.slot);
+        const s = leadState(node, project, now, probe), backlog = officeBacklog(node, box.slot, t);
         const prior = readEpisode(node, box.key);
         // T597: the office's deterministic auto-response (off unless the lead control turned it on).
         try {
@@ -439,7 +447,7 @@ export function deliverOwnerDigest(node, now = Date.now()) {
  */
 export function projectLeadSignal(node, project, now = new Date(), probe = {}, s = leadState(node, project, now, probe)) {
     const box = projectMailboxByKey(node.store, s.key);
-    const backlog = box ? officeBacklog(node, box.slot) : null;
+    const backlog = box ? officeBacklog(node, box.slot, now.getTime()) : null;
     const ep = readEpisode(node, s.key);
     const episode = ep ? { id: ep.id, reason: ep.reason, since: ep.since, rungs: Object.keys(ep.rungs).filter((r) => ep.rungs[r].outcome !== "due") } : null;
     const who = s.head ? `${s.head.agent}@${s.head.host}` : "";
