@@ -80,7 +80,10 @@ export function identityClaim(db, name, token, cli, project) {
     return { generation: proof.generation, seat_epoch: proof.seat_epoch };
 }
 export function publishIdentityControl(store, descriptor) {
-    const valid = descriptorSchema.parse(descriptor);
+    const normalized = withLeaseSession(store, descriptorSchema.parse(descriptor));
+    store.set(identityControlKey(normalized.cli, normalized.session_id), JSON.stringify(normalized));
+}
+function withLeaseSession(store, valid) {
     // T656: the published lease_session_id must name the agent's live lease. A kimi hook bind moves the lease to the
     // hook-bound real session after a descriptor was minted, and every publisher (hook, MCP server, ticket link) then
     // converges on the row's id here — an in-bindSession rewrite would not stick, because the hook re-publishes its
@@ -88,10 +91,9 @@ export function publishIdentityControl(store, descriptor) {
     // and the descriptor agree, or no live lease matches, the descriptor publishes as given.
     // T723: a shared OpenCode MCP serves many conversations from one pid; only the holder's own key is the holder.
     const lease = store.db.prepare("SELECT session_id,holder_start FROM identity_leases WHERE name=? AND holder_pid=? AND key_fp=? AND released_at IS NULL").get(valid.agent, valid.mcp_pid, valid.control_key);
-    const normalized = lease && lease.session_id !== valid.lease_session_id && lease.holder_start !== null
+    return lease && lease.session_id !== valid.lease_session_id && lease.holder_start !== null
         && recordedStartMatches(lease.holder_start, valid.mcp_start)
         ? { ...valid, lease_session_id: lease.session_id } : valid;
-    store.set(identityControlKey(normalized.cli, normalized.session_id), JSON.stringify(normalized));
 }
 export function findIdentityControl(store, cli, sessionId) {
     const raw = store.get(identityControlKey(cli, sessionId));
@@ -252,8 +254,10 @@ export function consumeIdentityControl(store, request, current, proof, operation
                     throw fail("identity request expired or has an invalid deadline");
                 if (!proof.valid || performance.now() - proof.at > 5000)
                     throw fail("requester process evidence is unavailable or stale");
-                if (canonical(current) !== canonical(request.target)
-                    || canonical(findIdentityControl(store, current.cli, current.session_id)) !== canonical(current))
+                // T1185: the server may not have noticed yet that a hook moved its lease; the endpoint already names the new session.
+                const holder = canonical(withLeaseSession(store, current));
+                if (holder !== canonical(request.target)
+                    || canonical(findIdentityControl(store, current.cli, current.session_id)) !== holder)
                     throw fail("identity or control generation changed after the request");
                 if (operation.constructor.name === "AsyncFunction")
                     throw fail("identity control operations must be synchronous");
