@@ -70,7 +70,7 @@ export async function identityRequest(node, action, cli, session, name, waitMs, 
             return null;
         const prior = resolveIdentityControlReceipt(node.home, o.requestId);
         if (prior && (prior.id !== o.requestId || prior.action !== "release" || prior.target.cli !== cli || prior.target.session_id !== session ||
-            prior.target.generation !== o.expectedGeneration || prior.expected_generation !== o.expectedGeneration || prior.expected_epoch !== o.expectedEpoch))
+            prior.expected_generation !== o.expectedGeneration || prior.expected_epoch !== o.expectedEpoch))
             usage("request id already belongs to a different identity operation");
         return prior;
     };

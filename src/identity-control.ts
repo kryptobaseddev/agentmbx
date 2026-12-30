@@ -206,7 +206,8 @@ function inspectCaller(target: IdentityControlDescriptor, requesterPid: number, 
 export function submitIdentityControl(store: Store, target: IdentityControlDescriptor, action: "claim" | "release" | "takeover", name?: string, approval?: IdentityTakeoverApproval, role?: string, expectedEpoch?: number, expectedGeneration?: string, requestId?: string): IdentityControlRequest {
   if (requestId !== undefined && (action !== "release" || expectedGeneration === undefined || expectedEpoch === undefined))
     throw fail("a request id requires a guarded release");
-  if (expectedGeneration !== undefined && (action !== "release" || expectedEpoch === undefined || target.generation !== expectedGeneration))
+  // Whether the generation is still the one of the claim is the holder's to say (fence() in mcp.ts), so every transport answers LEAD_CLAIM_STALE.
+  if (expectedGeneration !== undefined && (action !== "release" || expectedEpoch === undefined))
     throw fail("release needs the original lease generation and seat epoch");
   if (action === "release" && name) throw fail("release does not accept a target name");
   const caller = currentCaller();

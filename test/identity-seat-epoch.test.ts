@@ -276,6 +276,9 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
   assert.equal(fresh.seat_epoch, 1);
   assert.notEqual((await release("1", proof.generation)).code, 0);
   const args = { cli: "claude", session, expected_epoch: 1 };
+  // T1183: the refusal of an old claim is a receipt too, and a repeat with its request id reads the same one.
+  const stale = { ...args, expected_generation: proof.generation, request_id: "5b0c6d0e-3a0f-4a56-9c1d-2f6f0c1b7a11" }, refusals = [await rpc("identity.release", stale), await rpc("identity.release", stale)];
+  assert.deepEqual(refusals.map((r) => !r.ok && r.error.code), ["LEAD_CLAIM_STALE", "LEAD_CLAIM_STALE"]);
   assert.equal((await rpc("identity.release", { ...args, expected_generation: proof.generation })).ok, false);
   assert.equal((await f.call(c, "mbx_identity", { action: "release", expected_epoch: 1, expected_generation: proof.generation })).isError, true);
   assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
@@ -375,7 +378,7 @@ test("T1183: a worker's own claim releases its mailbox after the lead changed; t
     assert.equal((await m.release("mcp", c, name, proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE", `${via}: a second release`);
     const again = await claim();
     m.lead(`next-${via}`); epoch++;
-    assert.equal((await m.release("mcp", c, name, proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE", via);
+    assert.equal((await m.release(via, c, name, proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE", via);
     kept(via);
 
     // The worker became the lead meanwhile: its old claim cannot vacate the live seat, the present epoch can.
