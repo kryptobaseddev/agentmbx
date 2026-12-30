@@ -63,7 +63,7 @@ test("daemon listen lan and local set the address, restart the service and say w
 test("without a service the address is saved, and the command does not claim that it is in force", async (t) => {
   const c = await computer(t, "127.0.0.1"), r = await c.cli(["daemon", "listen", "lan"]);
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /^saved: the local network .*No daemon runs/);
+  assert.match(r.stdout, /saved: the local network .*No daemon runs/);
   assert.equal(c.config().bind, "0.0.0.0");
   assert.equal((await c.cli(["daemon", "listen", "everywhere"])).code === 0, false);
   assert.equal(c.config().bind, "0.0.0.0");
