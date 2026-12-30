@@ -38,7 +38,7 @@ import { forwardMessage, ledgerPage, officeLine, officeView, projectLeadView } f
 import { backlogLine, type ProjectBacklog } from "./project-backlog.ts";
 import type { startRpcHost } from "./daemon-rpc.ts";
 import { isLead } from "./lead-record.ts";
-import { appointLead, leadProbe, leadStateBrief, seatOf, type LivenessProbe } from "./lead-seat.ts";
+import { appointLead, currentHead, leadProbe, leadStateBrief, seatOf, type LivenessProbe } from "./lead-seat.ts";
 import { projectLeadSignal } from "./lead-escalation.ts";
 
 import { buildRoster, rosterText } from "./roster.ts";
@@ -1792,17 +1792,26 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   type IdentityRequest = { action: "list" | "claim" | "register" | "release" | "takeover"; name?: string; role?: string; description?: string; task?: string; lane?: string; all?: boolean;
     approval?: IdentityTakeoverApproval; target?: IdentityControlDescriptor; note?: string; task_refs?: string[]; msg_refs?: string[]; expected_epoch?: number; expected_generation?: string; release_for?: string };
-  /** T1024: refuse an action fenced on an epoch the seat has moved past (a delayed request arriving after a re-election). */
+  /** T1183: may this mailbox hold the lead seat now? A head that cannot be verified may name it, so that counts as yes. */
+  const mayHoldSeat = (agent: string): boolean => {
+    const head = project ? currentHead(node, project, resolveProject(project).key, new Date()) : null;
+    return !head || head.validity === "unverified" || (head.validity === "active" && head.record?.agent === agent && head.record.host === node.host);
+  };
+  /** T1024: refuse an action fenced on an epoch the seat has moved past (a delayed request arriving after a re-election).
+   *  T1183: a release that proves its own claim (generation and the epoch of that claim) stays valid after the seat moved,
+   *  unless this mailbox may hold the seat now: a live lead leaves only at the present epoch. */
   const fence = (expected: number | undefined, generation?: string) => {
     if (generation !== undefined) {
       const state = current();
       const issued = project && state.leaseToken && !state.coUse
         ? identityClaim(node.store.db, state.agent, state.leaseToken, env.cli, state.sessionId, resolveProject(project).key) : null;
-      if (!issued || issued.generation !== generation || issued.seat_epoch !== expected)
+      // The lease row decides too: a claim made outside any project replaces the token and leaves the old record behind.
+      if (!issued || issued.generation !== generation || issued.seat_epoch !== expected
+        || !node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=?").get(state.agent, state.leaseToken!))
         throw Object.assign(new Error("LEAD_CLAIM_STALE: release no longer matches the original mailbox claim"), { code: "LEAD_CLAIM_STALE" });
     }
     const epoch = seatEpoch();
-    if (expected !== undefined && epoch !== expected)
+    if (expected !== undefined && epoch !== expected && (generation === undefined || mayHoldSeat(current().agent)))
       throw Object.assign(new Error(`LEAD_EPOCH_STALE: the lead seat${project ? ` of ${project}` : ""} is at epoch ${epoch ?? "none (no project)"}, not ${expected}; re-read it with mbx_whoami (a writer holding an older epoch is refused)`), { code: "LEAD_EPOCH_STALE" });
   };
   const identityOperation = ({ action, name, role, description, task, lane, all, approval, target: controlTarget, note, task_refs, msg_refs, expected_epoch, expected_generation, release_for, newOnly }: IdentityRequest & { newOnly?: true }): ReturnType<typeof text> => {
@@ -1865,7 +1874,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const open = released && !withNote && state.agent && !handoffPointer(node.store, state.agent) ? openThreadCount(node.store, state.agent) : 0;
       const warning = open ? `No handoff note was saved and ${open} thread${open === 1 ? " is" : "s are"} open: the next holder gets them without triage. mbx_handoff read saves nothing; save one with ${HANDOFF_SAVE_HINT}.` : null;
       return text(`Identity detached. Mail is preserved; explicitly claim an identity to resume mailbox tools.${saved ? " Handoff note saved: the next holder reads it with mbx_handoff." : withNote ? " No handoff note was saved: this session did not hold the identity." : ""}${warning ? ` WARNING: ${warning}` : ""}`,
-        { agent: state.agent || null, released, detached: true, seat_epoch: seatEpoch(), ...(handoffSaved !== undefined ? { handoff_note: handoffSaved } : {}), ...(warning ? { handoff_warning: { open_threads: open, save: HANDOFF_SAVE_HINT } } : {}) });
+        { agent: state.agent || null, released, detached: true, seat_epoch: expected_generation === undefined ? seatEpoch() : expected_epoch!, ...(handoffSaved !== undefined ? { handoff_note: handoffSaved } : {}), ...(warning ? { handoff_warning: { open_threads: open, save: HANDOFF_SAVE_HINT } } : {}) });
     }
     const target = name ?? state.pending ?? (state.agent || undefined);
     if (!target) throw Object.assign(new Error(`name is required: see mbx_identity {"action":"list"}`), { code: "IDENTITY_NAME_REQUIRED" });

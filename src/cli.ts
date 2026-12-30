@@ -159,7 +159,7 @@ Messages
   agentmbx identity forward <from> <to>          move a mailbox's unread mail to another, with your owner signature
   agentmbx identity migrate-basename --project <dir> [--apply] [--json]   preview legacy unread copies; --apply requires this session's current project-lead write lease
   agentmbx identity claim [name] [--role <role>] [--expected-epoch <n>] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (--role registers a new name; --expected-epoch takes the lead office at n+1)
-  agentmbx identity release [--expected-epoch <n> [--expected-generation <generation> [--request-id <uuid>]]] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (a seat past epoch n refuses: LEAD_EPOCH_STALE)
+  agentmbx identity release [--expected-epoch <n> [--expected-generation <generation> [--request-id <uuid>]]] --cli <provider> --session <id> [--wait-ms 5000] [--json]   (a seat past epoch n refuses: LEAD_EPOCH_STALE; with the generation of your claim only the present lead is refused)
   agentmbx diagnostics --mailbox <name> [--cli <provider> --session <id>] [--limit 20] [--json]
                   read-only local diagnostics; connector version stays unknown without runtime evidence
   agentmbx identity takeover <name> --force --cli <provider> --session <id>   replace a holder after owner signature

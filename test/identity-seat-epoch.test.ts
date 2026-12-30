@@ -17,6 +17,7 @@ import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { GLOBAL_SCOPE, leadState, localLeadSeat, makeLeadMode, storeLeadMode } from "../src/lead-seat.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
+import { makeLeadRevocation, revokeLead } from "../src/lead-record.ts";
 import { makeLead, storeLead } from "../src/project-ledger.ts";
 import { resolveProject } from "../src/project-key.ts";
 import { registerIdentity } from "../src/registry.ts";
@@ -262,6 +263,7 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
   assert.deepEqual(listed.ok && (listed.data as Record<string, unknown>).release_proof, proof);
   assert.deepEqual(out(await f.call(c, "mbx_identity", { action: "list", release_for: name })).release_proof, proof);
   const release = (epoch: string, gen: string) => cli("release", "--cli", "claude", "--session", session, "--expected-epoch", epoch, "--expected-generation", gen);
+  // T1183: this head names no verifiable record, so it may be this mailbox: the proof of the claim alone does not release it.
   assert.equal((await release("0", proof.generation)).json.error_code, "LEAD_EPOCH_STALE");
   assert.notEqual((await release("1", proof.generation)).code, 0, "a live head cannot replace the issuing epoch");
   assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
@@ -274,6 +276,9 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
   assert.equal(fresh.seat_epoch, 1);
   assert.notEqual((await release("1", proof.generation)).code, 0);
   const args = { cli: "claude", session, expected_epoch: 1 };
+  // T1183: the refusal of an old claim is a receipt too, and a repeat with its request id reads the same one.
+  const stale = { ...args, expected_generation: proof.generation, request_id: "5b0c6d0e-3a0f-4a56-9c1d-2f6f0c1b7a11" }, refusals = [await rpc("identity.release", stale), await rpc("identity.release", stale)];
+  assert.deepEqual(refusals.map((r) => !r.ok && r.error.code), ["LEAD_CLAIM_STALE", "LEAD_CLAIM_STALE"]);
   assert.equal((await rpc("identity.release", { ...args, expected_generation: proof.generation })).ok, false);
   assert.equal((await f.call(c, "mbx_identity", { action: "release", expected_epoch: 1, expected_generation: proof.generation })).isError, true);
   assert.equal(out(await f.call(c, "mbx_whoami")).agent, name);
@@ -316,6 +321,102 @@ test("T1033: the issuing lease keeps its original epoch across a seat change, re
     assert.equal((await rpc("identity.release", { ...keyed, ...change })).ok, false);
   assert.deepEqual((await cli("result", id)).json, done.ok && done.data);
   assert.equal(out(await f.call(c, "mbx_whoami")).agent, null);
+});
+
+/** T1183: owner-signed leads at successive epochs, and guarded releases over the three transports. */
+function moving(f: ReturnType<typeof fixture>) {
+  const owner = (createOwnerKey(f.home, "test-only-passphrase"), unlockOwnerKey(f.home, "test-only-passphrase"));
+  let tick = Date.now() - 60_000; // record ids order by time: an older id never takes the seat
+  const lead = (agent: string) => {
+    const rec = makeLead({ project: f.project, agent, host: "alpha", ownerPub: owner.publicKey, now: new Date(tick += 1000) });
+    storeLead(f.node, rec, signData(owner.privateKey, canonical(rec)));
+    return rec;
+  };
+  const revoke = (id: string) => { const rev = makeLeadRevocation(id, owner.publicKey); revokeLead(f.node, rev, signData(owner.privateKey, canonical(rev))); };
+  type Out = { code: string | null; released?: unknown; seat_epoch?: unknown };
+  const release = async (via: string, c: Client, name: string, epoch: number, generation?: string): Promise<Out> => {
+    if (via === "mcp") {
+      const r = await f.call(c, "mbx_identity", { action: "release", expected_epoch: epoch, ...(generation ? { expected_generation: generation } : {}) });
+      return (r as R).isError ? { code: errCode(r) } : { code: null, released: out(r).released, seat_epoch: out(r).seat_epoch };
+    }
+    const session = lease(f, name).session_id;
+    if (via === "rpc") {
+      const r = await runRpcVerb(f.node, { v: 1, id: "release", verb: "identity.release", deadline_ms: 8000,
+        args: { cli: "claude", session, expected_epoch: epoch, ...(generation ? { expected_generation: generation } : {}) } },
+      process.pid, Date.now() + 8000, { start: inspectLeaseProcess(process.pid).start!, wanted: [] });
+      if (!r.ok) return { code: r.error.code };
+      const d = r.data as { seat_epoch: unknown; identity: { released: unknown } };
+      return { code: null, released: d.identity.released, seat_epoch: d.seat_epoch };
+    }
+    return new Promise((res) => execFile(process.execPath, [bin, "identity", "release", "--cli", "claude", "--session", session, "--expected-epoch", String(epoch),
+      ...(generation ? ["--expected-generation", generation] : []), "--json"], { cwd: f.project, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } },
+    (_e, stdout) => { const j = JSON.parse(stdout); res(j.error_code ? { code: j.error_code } : { code: null, released: j.identity?.released, seat_epoch: j.seat_epoch }); }));
+  };
+  const proofOf = async (c: Client, name: string) =>
+    out(await f.call(c, "mbx_identity", { action: "list", release_for: name })).release_proof as { generation: string; seat_epoch: number };
+  return { lead, revoke, release, proofOf };
+}
+
+test("T1183: a worker's own claim releases its mailbox after the lead changed; the present lead's mailbox still needs the present epoch", async t => {
+  const f = fixture(t, "claude"), c = await f.connect(), name = "seat-worker", m = moving(f);
+  assert.notEqual((await f.call(c, "mbx_identity", { action: "register", name, role: "builder" }) as R).isError, true);
+  const claim = async () => { assert.equal(out(await f.call(c, "mbx_identity", { action: "claim", name })).agent, name); return m.proofOf(c, name); };
+  const kept = (what: string) => assert.equal(lease(f, name).released_at, null, what);
+  let epoch = 0;
+  for (const via of ["mcp", "cli", "rpc"]) {
+    const proof = await claim();
+    assert.equal(proof.seat_epoch, epoch, via);
+    m.lead(`other-${via}`); epoch++;
+    assert.equal((await m.release(via, c, name, proof.seat_epoch)).code, "LEAD_EPOCH_STALE", `${via}: no generation, no proof`);
+    kept(via);
+    assert.equal((await m.release(via, c, name, epoch, proof.generation)).code, "LEAD_CLAIM_STALE", `${via}: the present epoch is not the epoch of the claim`);
+    kept(via);
+    assert.deepEqual(await m.release(via, c, name, proof.seat_epoch, proof.generation), { code: null, released: true, seat_epoch: proof.seat_epoch }, via);
+    assert.notEqual(lease(f, name).released_at, null, via);
+
+    // The name is claimed again: the old claim is refused, also by the second of two releases.
+    assert.equal((await m.release("mcp", c, name, proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE", `${via}: a second release`);
+    const again = await claim();
+    m.lead(`next-${via}`); epoch++;
+    assert.equal((await m.release(via, c, name, proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE", via);
+    kept(via);
+
+    // The worker became the lead meanwhile: its old claim cannot vacate the live seat, the present epoch can.
+    m.lead(name); epoch++;
+    assert.equal((await m.release(via, c, name, again.seat_epoch, again.generation)).code, "LEAD_EPOCH_STALE", `${via}: the present lead`);
+    kept(via);
+    assert.deepEqual(await m.release(via, c, name, epoch), { code: null, released: true, seat_epoch: epoch }, via);
+  }
+  // A former lead is a worker again: replaced by another lead, or revoked with nobody after it.
+  const asLead = await claim();
+  m.lead("other-last"); epoch++;
+  assert.deepEqual(await m.release("mcp", c, name, asLead.seat_epoch, asLead.generation), { code: null, released: true, seat_epoch: asLead.seat_epoch });
+  const before = await claim();
+  const rec = m.lead(name);
+  assert.equal((await m.release("mcp", c, name, before.seat_epoch, before.generation)).code, "LEAD_EPOCH_STALE");
+  m.revoke(rec.id);
+  assert.deepEqual(await m.release("mcp", c, name, before.seat_epoch, before.generation), { code: null, released: true, seat_epoch: before.seat_epoch });
+});
+
+test("T1183: a co-using sibling, a renamed mailbox and a replaced lease cannot use the proof of the claim", async t => {
+  const f = fixture(t, "codex"), holder = await f.connect(), name = "seat-shared", m = moving(f);
+  await f.call(holder, "mbx_identity", { action: "register", name, role: "builder" });
+  const proof = await m.proofOf(holder, name);
+  m.lead("other-lead");
+  const sibling = await f.connect();
+  assert.equal(out(await f.call(sibling, "mbx_whoami")).agent, name);
+  assert.equal((await m.release("mcp", sibling, name, proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE");
+  assert.equal(lease(f, name).released_at, null);
+  await sibling.close();
+  assert.equal(out(await f.call(holder, "mbx_whoami", { name: "seat-renamed" })).agent, "seat-renamed");
+  assert.equal((await m.release("mcp", holder, "seat-renamed", proof.seat_epoch, proof.generation)).code, "LEAD_CLAIM_STALE");
+  assert.equal(lease(f, "seat-renamed").released_at, null);
+  await f.call(holder, "mbx_identity", { action: "release" });
+  await f.call(holder, "mbx_identity", { action: "claim", name: "seat-renamed" });
+  const own = await m.proofOf(holder, "seat-renamed");
+  f.node.store.db.prepare("UPDATE identity_leases SET token='replaced' WHERE name='seat-renamed'").run();
+  assert.equal((await m.release("mcp", holder, "seat-renamed", own.seat_epoch, own.generation)).code, "LEAD_CLAIM_STALE");
+  assert.equal(lease(f, "seat-renamed").released_at, null);
 });
 
 test("T1033: missing original proof stays missing and never backfills from the current head", async t => {

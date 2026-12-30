@@ -163,6 +163,8 @@ For automated shutdown after a restart, use `agentmbx identity list --project <d
 or the project identity list with `release_for` over RPC or MCP. Check the exact name, provider and session.
 Save `release_proof` with the pending operation. Supply its original `seat_epoch` and `generation` as
 `expected_epoch` and `expected_generation` on release (CLI `--expected-epoch` and `--expected-generation`).
+That release still works after the project's lead changed, and its `seat_epoch` is the epoch of your claim. While your
+mailbox holds the lead seat itself it is refused with `LEAD_EPOCH_STALE`; a name claimed again answers `LEAD_CLAIM_STALE`.
 A missing or null proof, changed generation or stale epoch means stop. Never substitute the current head,
 reclaim to obtain a different proof, or drop either guard on retry. Resolve pending requests by receipt ID.
 These checks cover the lead seat and fenced identity changes. Sending mail remains independent.

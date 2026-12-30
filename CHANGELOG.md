@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.134
+
+- **A worker can hand back its mailbox after the project's lead changed (T1183).** A worker that ended after a new lead took over got `LEAD_EPOCH_STALE` and kept its mailbox. A release that carries the proof of its own claim (`expected_generation` with the epoch of that claim) now works over MCP, the command line and daemon RPC, and its result names that epoch. The mailbox of the present lead is still released only at the present epoch, also when the lead record cannot be verified. A name that was claimed again answers `LEAD_CLAIM_STALE`, and a release without the proof is checked as before.
+
 ## 0.5.133
 
 - **Mail is not lost silently when Cleo Nexus renames this computer (T1181).** Mail that waited under the old name used to be stored without a mailbox, and nobody heard of it. It is now refused, and its sender gets a message with the present name. It is not delivered on a guess, because the old name may belong to another computer by then. When Cleo Nexus ends the approval because of the new name, your phone is asked once under that name; when you ended it, or answered no, nobody is asked. A message that had reached Cleo Nexus just before the change, without its answer coming back, is no longer tried for three days: its sender is told at once.
