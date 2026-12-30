@@ -179,15 +179,15 @@ for (const change of ["none", "relinked", "off", "expired"]) {
   test(`T1161: restart polls the original phone request once if still valid (change: ${change})`, async t => {
     const f = await approvedWhileStopped(t), upload = f.uploads[0]!;
     assert.match(explainWake(f.node, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
-    const relinked = change === "relinked";
-    if (relinked) {
-      writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+    const relinked = change === "relinked", expired = change === "expired";
+    if (relinked) writeNexusLink(f.node.home, ENROLMENT, API, new Date(Date.now() + 1000));
+    if (relinked || expired) {
       const oldAnswer = f.n.respond;
       f.n.respond = u => u.request.id === upload.request.id ? oldAnswer(u) : { status: "pending", proof: null };
       f.deps.sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     }
     if (change === "off") removeNexusSender(f.node);
-    if (change === "expired") f.deps.now = () => Date.parse(upload.request.exp);
+    if (expired) f.deps.now = () => Date.parse(upload.request.exp);
     const restarted = new MbxNode(f.node.home);
     try {
       t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
@@ -195,7 +195,7 @@ for (const change of ["none", "relinked", "off", "expired"]) {
       t.mock.timers.tick(3000);
       await setImmediate();
       const valid = change === "none";
-      assert.equal(f.uploads.length, relinked ? 2 : 1);
+      assert.equal(f.uploads.length, relinked || expired ? 2 : 1); // expired after a day: asked again (T1176), the late yes is not used
       assert.equal(f.calls.filter(c => c === "GET /v1/host/owner-approvals/" + upload.request.id).length, valid ? 2 : 1);
       assert.deepEqual(admittedNexusSender(restarted), valid ? { host, pubkey: f.cloud.publicKey } : null);
       if (change === "off") assert.doesNotMatch(explainWake(restarted, "bob", from).if_cloud_delegated!.reason, /Check your phone/);
