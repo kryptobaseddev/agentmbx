@@ -34,25 +34,35 @@ export const backlogSince = (b) => {
     const t = [b?.oldest_unread_at, b?.copies.oldest_unread_at].filter((x) => !!x).sort();
     return t[0] ?? null;
 };
-/** T972: the original requests and escalating forwarded copies the office holds (read or not). */
+/** Original requests and forwarded copies that still need escalation. */
 export const backlogPending = (b) => b ? b.pending + b.copies.escalating : 0;
 /** T972: the same predicate for another copy aliased `o` of the message: a live delivery that is not imported (see store.ts). */
 const LIVE_OTHER_SQL = LIVE_DELIVERY_SQL.replace(/\bd\./g, "o.");
 /** Office backlog from delivery and message metadata only: states, kinds, receive times, sources and the needs_reply flag.
- *  T970: original requests and forwarded copies are counted apart; T972: a forwarded copy that is the only live copy escalates too. */
+ *  T1173: group replies once per source using messages_sender. Multiple replies must not multiply a delivery. */
 export function officeBacklog(node, slot) {
-    const r = node.store.db.prepare(`SELECT COALESCE(SUM(NOT x.copy),0) pending,
+    const r = node.store.db.prepare(`WITH office AS MATERIALIZED (
+      SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread,
+        COALESCE(ds.source IN ('forwarded','owner-transferred'),0) copy, ds.at copied_at, ds.origin||'@'||? sender,
+        NOT EXISTS (SELECT 1 FROM deliveries o WHERE o.msg_id=d.msg_id AND o.agent NOT IN (d.agent,'owner')
+          AND ((o.agent=ds.origin AND o.state IN ('read','acked')) OR (o.state<>'acked' AND ${LIVE_OTHER_SQL}))) alone
+      FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
+      WHERE d.agent=? AND d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}
+    ), answered AS (
+      SELECT DISTINCT from_addr,reply_to FROM messages
+      WHERE from_addr IN (SELECT sender FROM office WHERE copy AND unread AND alone) AND reply_to IS NOT NULL
+    )
+    SELECT COALESCE(SUM(NOT x.copy),0) pending,
       COALESCE(SUM(NOT x.copy AND x.unread),0) unread,
       COALESCE(SUM(NOT x.copy AND COALESCE(json_extract(m.envelope,'$.needs_reply'),0)=1),0) needs_reply,
       COALESCE(SUM(NOT x.copy AND m.kind='alert'),0) alerts,
       MIN(CASE WHEN NOT x.copy AND x.unread THEN m.received_at END) oldest_unread_at,
       MIN(CASE WHEN NOT x.copy THEN m.received_at END) oldest_pending_at,
       COALESCE(SUM(x.copy),0) copies, COALESCE(SUM(x.copy AND x.unread),0) copies_unread,
-      COALESCE(SUM(x.copy AND x.only),0) escalating, MIN(CASE WHEN x.copy AND x.only AND x.unread THEN x.copied_at END) copies_oldest_unread_at
-    FROM (SELECT d.msg_id, d.state IN ('queued','delivered','notified') unread, COALESCE(ds.source IN ('forwarded','owner-transferred'),0) copy, ds.at copied_at,
-        NOT EXISTS (SELECT 1 FROM deliveries o WHERE o.msg_id=d.msg_id AND o.agent NOT IN (d.agent,'owner') AND o.state<>'acked' AND ${LIVE_OTHER_SQL}) only
-      FROM deliveries d LEFT JOIN delivery_sources ds ON ds.msg_id=d.msg_id AND ds.agent=d.agent
-      WHERE d.agent=? AND d.state<>'acked' AND NOT ${ARCHIVED_DELIVERY_SQL}) x JOIN messages m ON m.id=x.msg_id`).get(slot);
+      COALESCE(SUM(x.copy AND x.unread AND x.alone AND a.reply_to IS NULL),0) escalating,
+      MIN(CASE WHEN x.copy AND x.unread AND x.alone AND a.reply_to IS NULL THEN x.copied_at END) copies_oldest_unread_at
+    FROM office x JOIN messages m ON m.id=x.msg_id
+    LEFT JOIN answered a ON a.from_addr=x.sender AND a.reply_to=x.msg_id`).get(node.host, slot);
     return { pending: Number(r.pending), unread: Number(r.unread), needs_reply: Number(r.needs_reply), alerts: Number(r.alerts),
         oldest_unread_at: r.oldest_unread_at, oldest_pending_at: r.oldest_pending_at,
         copies: { pending: Number(r.copies), unread: Number(r.copies_unread), escalating: Number(r.escalating), oldest_unread_at: r.copies_oldest_unread_at } };
@@ -141,7 +151,7 @@ function headline(s, ep, now) {
 }
 /** T970: forwarded copies, named apart from the original requests ("" when there are none). */
 export const copiesNote = (b) => b.copies.pending
-    ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread${b.copies.escalating ? `, ${b.copies.escalating} escalating: no other live copy` : ""})` : "";
+    ? `; ${b.copies.pending} forwarded copies apart (${b.copies.unread} unread, ${b.copies.escalating} escalating${b.copies.escalating ? ": no other live copy" : ""})` : "";
 const backlogLine = (b) => b
     ? `office backlog: ${b.pending} unacked original request(s) (${b.unread} unread, ${b.needs_reply} needs_reply, ${b.alerts} alert)${b.oldest_unread_at ? `, oldest unread ${b.oldest_unread_at}` : ""}${copiesNote(b)}`
     : "no office mailbox";

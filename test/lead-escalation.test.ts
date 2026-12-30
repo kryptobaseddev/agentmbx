@@ -614,19 +614,19 @@ test("T970 AC2: BACKLOG and the lead escalation count original requests apart fr
   const quiet = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.equal(quiet.signal, "ok", quiet.summary);
   assert.deepEqual([quiet.backlog?.pending, quiet.backlog?.copies], [0, { pending: 2, unread: 2, escalating: 0, oldest_unread_at: null }]);
-  assert.match(quiet.summary, /2 forwarded copies apart \(2 unread\)/);
+  assert.match(quiet.summary, /2 forwarded copies apart \(2 unread, 0 escalating\)/);
   assert.deepEqual(w.fired(at), [], "copies alone never escalate");
   // One original request, unread past the notice rung: BACKLOG, with both counts.
   const orig = w.mail(w.office, { kind: "request", needs_reply: true }).envelope.id;
   w.n.store.db.prepare("UPDATE messages SET received_at=? WHERE id=?").run(new Date(w.T0 + 100 * S).toISOString(), orig);
   const late = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.deepEqual([late.signal, late.backlog?.pending, late.backlog?.needs_reply, late.backlog?.copies.pending], ["backlog", 1, 1, 2]);
-  assert.match(late.summary, /^BACKLOG: .*\(1 original request\(s\) unread, 1 pending; 2 forwarded copies apart \(2 unread\)\)$/);
+  assert.match(late.summary, /^BACKLOG: .*\(1 original request\(s\) unread, 1 pending; 2 forwarded copies apart \(2 unread, 0 escalating\)\)$/);
   // doctor (real process evidence, so this fixture's lead reads stale there) names the two counts apart too.
   const check = projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!;
-  assert.match(check.label, /1 office message\(s\) waiting since .*; 2 forwarded copies apart \(2 unread\)$/);
+  assert.match(check.label, /1 office message\(s\) waiting since .*; 2 forwarded copies apart \(2 unread, 0 escalating\)$/);
   assert.deepEqual(w.fired(at), ["notice"]);
-  assert.match(w.fromMbx("boss")[0]!.body, /1 unacked original request\(s\) \(1 unread, 1 needs_reply, 0 alert\).*; 2 forwarded copies apart \(2 unread\)/);
+  assert.match(w.fromMbx("boss")[0]!.body, /1 unacked original request\(s\) \(1 unread, 1 needs_reply, 0 alert\).*; 2 forwarded copies apart \(2 unread, 0 escalating\)/);
 });
 
 test("T970 AC2: a request sent to an old alias (migrated basename or pruned persona) that lands routed in the office is an original: BACKLOG fires and it escalates", (t) => {
@@ -672,7 +672,41 @@ test("T972 AC1/AC2: unread work forwarded from a dead mailbox into the office (i
   // The original recipient gets a live copy back (unacked): the office copy no longer counts, so nothing counts twice.
   w.n.store.addDelivery(sent, "gone");
   assert.deepEqual(projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }).backlog?.copies, { pending: 1, unread: 1, escalating: 0, oldest_unread_at: null });
-  // Acked there, the office copy is the only live copy again.
-  w.n.store.db.prepare("UPDATE deliveries SET state='acked' WHERE msg_id=? AND agent='gone'").run(sent);
-  assert.equal(projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect }).backlog?.copies.escalating, 1);
+  // T1173: acknowledging the original must not reopen the forwarded request.
+  w.n.setDelivery(sent, "gone", "acked");
+  const after = projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
+  assert.equal(after.signal, "ok", after.summary);
+  assert.deepEqual(after.backlog?.copies, { pending: 1, unread: 1, escalating: 0, oldest_unread_at: null });
+});
+
+test("T1173: handled forwards stay visible but only a distinct unanswered request ages and escalates", (t) => {
+  const w = world(t);
+  w.mode("balanced");
+  w.member("boss", w.T0);
+  w.lead("boss", 30 * 86_400 * S);
+  const at = w.T0 + 900 * S;
+  w.beat("boss", at); w.set(at);
+  for (const name of ["prior", "outsider", "other"]) w.n.registerAgent(name);
+  const request = () => w.mail("prior", { kind: "request", needs_reply: true }).envelope.id;
+  const read = request(), answered = request();
+  w.n.setDelivery(read, "prior", "read");
+  const reply = (from: string, id: string, body: string) =>
+    w.n.send({ from, to: ["outsider"], kind: "reply", subject: "re", body, reply_to: id });
+  reply("prior", answered, "receipt");
+  reply("prior", answered, "result");
+  w.n.store.tx(() => moveUnread(w.n, "prior", w.office, { authority: "owner", route: false }));
+  const status = () => projectLeadSignal(w.n, w.project, new Date(at), { inspect: w.inspect });
+  assert.deepEqual(status().backlog?.copies, { pending: 2, unread: 1, escalating: 0, oldest_unread_at: null });
+  assert.deepEqual(w.fired(at), []);
+
+  const open = request();
+  reply("other", open, "different recipient");
+  w.n.store.tx(() => moveUnread(w.n, "prior", w.office, { authority: "prune", project: w.key }));
+  const forwardedAt = new Date(w.T0 + 100 * S).toISOString();
+  w.n.store.setDeliverySource(open, w.office, "forwarded", "prior", forwardedAt);
+  assert.deepEqual(status().backlog?.copies, { pending: 3, unread: 2, escalating: 1, oldest_unread_at: forwardedAt });
+  const check = projectLeadChecks(w.n, new Date(at)).find((c) => c.subject === w.project)!;
+  assert.match(check.label, /3 forwarded copies apart \(2 unread, 1 escalating: no other live copy\)/);
+  assert.deepEqual(w.fired(at), ["notice"]);
+  assert.deepEqual(w.fired(at), [], "each read of the same backlog must not re-fire the notice");
 });
