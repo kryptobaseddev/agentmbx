@@ -2341,7 +2341,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
       const [name, host] = to.split("@") as [string, string?];
       return isSlotName(name) ? `project:${projectName(projectMailboxBySlot(node.store, name))}${host ? `@${host}` : ""}` : to;
     };
-    const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m, named)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
+    const describe = (m: MessageRow) => { const p = node.policyFor(m, agent); return `${summaryLine(m, named, node)}\n    trust: ${trustLabel(m)} · policy: ${p.level === "yolo" ? "YOLO" : p.level}${p.classes.length ? ` [${p.classes.join(", ")}]` : ""}`; };
     const brief = (m: MessageRow) => ({ id: m.id, from: m.from_addr, subject: m.subject, kind: m.kind, ts: m.ts, state: m.state, trust: trustLabel(m),
       ...taskHintFields((JSON.parse(m.envelope) as Envelope).meta?.task_refs), ...sourceFields(m) });
     // T1167: a backlog longer than the page never hides new mail.
@@ -2468,7 +2468,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (!query || tasks || project) throw new Error("provide query with optional limit and metadata, or tasks and project");
     const rows = node.search(query, limit ?? 10, agent);
     const ids = rows.map((r) => r.id);
-    return text(rows.length ? rows.map((m) => summaryLine(m)).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
+    return text(rows.length ? rows.map((m) => summaryLine(m, undefined, node)).join("\n") : `No matches for "${query}".`, metadata ? { ids, messages: rows.map(searchHit) } : { ids });
   });
 
   server.registerTool("mbx_owner_inbox", {

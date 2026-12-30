@@ -146,6 +146,7 @@ export declare function nexusStatus(node: MbxNode): {
     api_url: string | null;
     linked_at: string | null;
     host_name: string;
+    nexus_host_name: string | null;
     ed25519_pub: string;
     x25519_pub: string;
     last_attempt_at: string | null;

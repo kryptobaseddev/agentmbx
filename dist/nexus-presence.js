@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { signData } from "./crypto.js";
 import { appointedLeads, MAILBOX_ROLE_MAX, mailboxLifetime } from "./node.js";
 import { nexusMailRefusal } from "./nexus-mail.js";
-import { admittedNexusSender, removeNexusSender } from "./nexus-sender.js";
+import { admittedNexusSender, nexusHostName, removeNexusSender } from "./nexus-sender.js";
 import { APPROVAL_MAX_TTL_MS } from "./owner-approval.js";
 import { isSlotName, notSlot } from "./project-slot.js";
 import { privatePath } from "./private-files.js";
@@ -381,7 +381,7 @@ export function nexusStatus(node) {
     const link = readNexusLink(node.home), s = readStateForLink(node, link);
     return {
         linked: !!link, enrolment_id: link?.enrolment_id ?? null, api_url: link?.api_url ?? null, linked_at: link?.linked_at ?? null,
-        host_name: node.host,
+        host_name: node.host, nexus_host_name: nexusHostName(node) === node.host ? null : nexusHostName(node), // T1178
         ed25519_pub: Buffer.from(node.key.publicKey, "base64").toString("base64url"),
         x25519_pub: Buffer.from(node.encKey.publicKey, "base64").toString("base64url"),
         last_attempt_at: s.last_attempt_at, last_ok_at: s.last_ok_at, last_result: s.last_result, last_error: s.last_error,

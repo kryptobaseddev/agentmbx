@@ -14,6 +14,7 @@
 // certain to fail and to say why, with the fix. The grant text is never logged, audited, stored or put in an error: messages are fixed
 // strings built from claims-free facts (a caught parse error can quote its input, so none is ever included).
 import { readFileSync, statSync } from "node:fs";
+import { nexusHostName } from "./nexus-sender.js";
 import { RELAY_LIMITS } from "./relay-stateless.js";
 export const GRANT_TYP = "grant_v1";
 /** The relay's clock tolerance (nexus-grant.ts CLOCK_SKEW_S). */
@@ -156,6 +157,7 @@ export function resolveRelayGrant(node, relay, o = {}) {
 /** Check local grant claims before use. Organization mail requires one project, an exact host and at most one day. */
 export function checkRelayGrant(node, token, project, nowMs, mail, file) {
     const bad = (code, message, fix) => ({ code, message, fix });
+    const host = mail ? nexusHostName(node) : node.host;
     if (token.length > RELAY_LIMITS.maxGrantChars)
         return bad("too-long", "the grant is longer than the relay's " + RELAY_LIMITS.maxGrantChars + " character limit", fixMint);
     const c = JWS.test(token) ? peekGrant(token) : null;
@@ -166,7 +168,7 @@ export function checkRelayGrant(node, token, project, nowMs, mail, file) {
         return bad("malformed", "the grant has no usable iat/exp", fixMint);
     if (mail && (!Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) || exp <= iat || exp - iat > 86_400 ||
         (c.nbf !== undefined && (!Number.isSafeInteger(c.nbf) || Number(c.nbf) >= exp)) ||
-        c.host_name !== node.host || !Array.isArray(c.project_ids) || c.project_ids.length !== 1 || c.project_ids[0] !== project))
+        c.host_name !== host || !Array.isArray(c.project_ids) || c.project_ids.length !== 1 || c.project_ids[0] !== project))
         return bad("malformed", "invalid Nexus mail grant", fixMint);
     const stamp = (s) => new Date(s * 1000).toISOString();
     const refreshNote = file ? "; the daemon re-reads " + file + " on every relay pass, so a refreshed grant takes effect by itself" : "; MBX_RELAY_GRANT is a fixed value, so replace it (or switch to MBX_RELAY_GRANT_FILE so it refreshes)";
@@ -182,7 +184,7 @@ export function checkRelayGrant(node, token, project, nowMs, mail, file) {
         return bad("wrong-project", "the grant admits " + (projects.join(", ") || "no project") + ", not " + project, "ask Nexus for a grant that covers project " + project);
     if (c.ed25519_pub !== node.key.publicKey)
         return bad("wrong-key", "the grant certifies a different host key than this daemon's (the relay requires the hop to be signed by the key the grant names)", "use the grant Nexus issued for this daemon's host enrolment (this host's key is " + node.key.publicKey.slice(0, 8) + "…), or run the CLEO listener, whose key is the one Nexus enrolled");
-    if (typeof c.host_name === "string" && c.host_name !== node.host)
+    if (typeof c.host_name === "string" && c.host_name !== host)
         return bad("wrong-host", "the grant is for host name " + c.host_name + ", but this daemon's host is " + node.host, "rename this host to " + c.host_name + " (config.json host) or use the grant issued for " + node.host);
     return { exp, iat, projects, ...(typeof c.trust_class === "string" ? { trust_class: c.trust_class } : {}), ...(typeof c.host_name === "string" ? { host_name: c.host_name } : {}) };
 }

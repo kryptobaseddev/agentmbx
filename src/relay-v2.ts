@@ -16,7 +16,7 @@ import { encFromRelayAnswer, ENC_AD_REFRESH_MS, signEncAd } from "./enc-ad.ts";
 import { sealEnvelope, type Envelope } from "./envelope.ts";
 import { rotationLog } from "./key-rotation.ts";
 import type { MbxNode } from "./node.ts";
-import { admittedNexusSender, nexusSenderAdmitted } from "./nexus-sender.ts";
+import { admittedNexusSender, addressesForNexus, nexusHostName, nexusSenderAdmitted } from "./nexus-sender.ts";
 import type { NexusSender } from "./nexus-types.ts";
 import { acceptReceipt, receiptsSent, signReceipt } from "./remote-receipts.ts";
 import { createHash } from "node:crypto";
@@ -83,14 +83,16 @@ const kv = (node: MbxNode, k: string) => node.store.get(k);
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /** A signed v2 hop: method, path with its query, timestamp and body; the host key header lets the relay find us by key. */
-function hop(node: MbxNode, method: string, pathAndQuery: string, body: string, grant?: string) {
+function hop(node: MbxNode, host: string, method: string, pathAndQuery: string, body: string, grant?: string) {
   const ts = String(Date.now());
-  return { "content-type": "application/json", "x-mbx-host": node.host, "x-mbx-key": node.key.publicKey, "x-mbx-ts": ts, ...(grant ? { "x-mbx-grant": grant } : {}),
+  return { "content-type": "application/json", "x-mbx-host": host, "x-mbx-key": node.key.publicKey, "x-mbx-ts": ts, ...(grant ? { "x-mbx-grant": grant } : {}),
     "x-mbx-sig": signData(node.key.privateKey, canonical({ method, path: pathAndQuery, ts, body: `${method}:${pathAndQuery}:${ts}:${body}` })) };
 }
+/** T1178: this computer's name on a relay: the one Nexus gave it on the organization's mail route, its own everywhere else. */
+const nameAt = (node: MbxNode, nexus?: NexusSender) => nexus ? nexusHostName(node) : node.host;
 async function call(s: RelaySession, node: MbxNode, method: string, pathAndQuery: string, obj?: unknown): Promise<{ status: number; json: Record<string, unknown>; date?: string | null }> {
   const body = obj === undefined ? "" : JSON.stringify(obj);
-  const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, method, pathAndQuery, body, s.grant), body: body || undefined, ...(s.grant ? { redirect: "error" as const } : {}), signal: AbortSignal.timeout(15_000) }).catch(() => null);
+  const res = await s.f(base(s.relay) + pathAndQuery, { method, headers: hop(node, nameAt(node, s.nexus), method, pathAndQuery, body, s.grant), body: body || undefined, ...(s.grant ? { redirect: "error" as const } : {}), signal: AbortSignal.timeout(15_000) }).catch(() => null);
   if (!res) return { status: 0, json: { error: "relay unreachable" } };
   if (res.status === 401) node.store.db.prepare("DELETE FROM kv WHERE k LIKE ?").run(`relay-enrolled-v2:${s.relay}:%`); // re-enrol next pass (G6)
   const json = await res.json().catch(() => ({})) as Record<string, unknown>;
@@ -126,9 +128,9 @@ function grantGate(node: MbxNode, relay: string, force = false): { ok: true; tok
 
 /** GET /v2/relay/info: the info, or the HTTP status that came instead (0 = unreachable). Signed when a node is given,
  *  so the answer says whether the relay's store knows this host (`you`). */
-async function fetchInfo(relay: string, f: typeof fetch, node?: MbxNode, grant?: string): Promise<{ info: RelayInfo | null; status: number }> {
+async function fetchInfo(relay: string, f: typeof fetch, node?: MbxNode, grant?: string, nexus?: NexusSender): Promise<{ info: RelayInfo | null; status: number }> {
   const path = "/v2/relay/info";
-  const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, "GET", path, "", grant) } : {}), ...(grant ? { redirect: "error" as const } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  const res = await f(`${base(relay)}${path}`, { ...(node ? { headers: hop(node, nameAt(node, nexus), "GET", path, "", grant) } : {}), ...(grant ? { redirect: "error" as const } : {}), signal: AbortSignal.timeout(10_000) }).catch(() => null);
   if (!res) return { info: null, status: 0 };
   if (res.status !== 200) return { info: null, status: res.status };
   const j = await res.json().catch(() => null) as RelayInfo | null;
@@ -251,7 +253,7 @@ export async function relayOpen(node: MbxNode, relay: string, f: typeof fetch = 
   if (!gate.ok) return null;
   let info = given;
   if (!info) {
-    let r = await fetchInfo(relay, f, node, gate.token);
+    let r = await fetchInfo(relay, f, node, gate.token, nexus);
     if (!checkedGrant && grantInfoRefused(gate.token, r)) {
       dropGrantCache();
       const again = grantGate(node, relay, true);
@@ -323,7 +325,7 @@ function refusedAfterEnrol(node: MbxNode, s: RelaySession, date: string | null |
  */
 async function ensureEnrolled(node: MbxNode, s: RelaySession): Promise<"confirmed" | "enrolled" | false> {
   const flag = `relay-enrolled-v2:${s.relay}:${node.key.publicKey}:${s.info.relay_pubkey}:${s.info.epoch}`;
-  if (s.info.you?.pubkey === node.key.publicKey && s.info.you.host === node.host) { // a renamed host re-enrols to carry its name
+  if (s.info.you?.pubkey === node.key.publicKey && s.info.you.host === nameAt(node, s.nexus)) { // a renamed host re-enrols to carry its name
     if (!kv(node, flag)) node.store.set(flag, new Date().toISOString());
     delKv(node, `relay-enrol-backoff:${s.relay}`); // a signed answer confirming the enrolment ends any backoff episode
     return "confirmed";
@@ -373,8 +375,8 @@ async function ensureEnrolled(node: MbxNode, s: RelaySession): Promise<"confirme
  * for v2 records (404) the v1 pair is all it carries and must succeed. `exp` null: no v2 record.
  */
 async function ensureEncAd(node: MbxNode, s: RelaySession): Promise<{ ok: true; exp: string | null; v1_stale: string | null; v1_down: number | null } | { ok: false; status: number; detail: string; date?: string | null }> {
-  const k = `relay-enc-ad:${s.relay}`, downK = `relay-enc-v1-down:${s.relay}`, now = Date.now(), mine = node.encKey.publicKey;
-  let cur: { host_pubkey: string; enc_pub: string; iat: string; exp: string | null; epoch: string } | null = null;
+  const k = `relay-enc-ad:${s.relay}`, downK = `relay-enc-v1-down:${s.relay}`, now = Date.now(), mine = node.encKey.publicKey, host = nameAt(node, s.nexus);
+  let cur: { host?: string; host_pubkey: string; enc_pub: string; iat: string; exp: string | null; epoch: string } | null = null;
   try { cur = JSON.parse(kv(node, k) ?? "null"); } catch { /* republish */ }
   let down: { status: number; at: string } | null = null;
   try { down = JSON.parse(kv(node, downK) ?? "null"); } catch { /* retry v1 */ }
@@ -382,10 +384,10 @@ async function ensureEncAd(node: MbxNode, s: RelaySession): Promise<{ ok: true; 
   // the v2 record (enc_pub, exp) and, unless the relay's /v1 is down, the v1 pair must name this host's current key
   const drift = served === null || (served !== undefined && (served.enc_pub !== mine || (!s.nexus && !down && served.v1 !== mine) || !served.exp || Date.parse(served.exp) <= now));
   const stale = (v1Published: boolean) => !v1Published && served?.v1 && served.v1 !== mine ? fingerprint(served.v1) : null;
-  if (cur && !drift && cur.host_pubkey === node.key.publicKey && cur.enc_pub === mine && cur.epoch === s.info.epoch && now - Date.parse(cur.iat) < ENC_AD_REFRESH_MS)
+  if (cur && !drift && (cur.host ?? node.host) === host && cur.host_pubkey === node.key.publicKey && cur.enc_pub === mine && cur.epoch === s.info.epoch && now - Date.parse(cur.iat) < ENC_AD_REFRESH_MS)
     return { ok: true, exp: cur.exp, v1_stale: stale(false), v1_down: down?.status ?? null };
   if (cur && drift) node.store.audit("relay.enc_ad_missing", { relay: s.relay, v2: served?.enc_pub ? fingerprint(served.enc_pub) : null, v1: served?.v1 ? fingerprint(served.v1) : null });
-  const { ad, sig } = signEncAd(node.host, node.key, mine, now);
+  const { ad, sig } = signEncAd(host, node.key, mine, now);
   const v2 = await call(s, node, "POST", "/v2/relay/enc-key", { ad, sig });
   const refused = (r: typeof v2, shape: string) => {
     node.store.audit("relay.enc_publish_failed", { relay: s.relay, shape, status: r.status, error: String(r.json.error ?? "") });
@@ -405,7 +407,7 @@ async function ensureEncAd(node: MbxNode, s: RelaySession): Promise<{ ok: true; 
     node.store.set(downK, JSON.stringify(down));
   }
   const exp = v2.status === 200 ? ad.exp : null;
-  node.store.set(k, JSON.stringify({ host_pubkey: node.key.publicKey, enc_pub: mine, iat: ad.iat, exp, epoch: s.info.epoch }));
+  node.store.set(k, JSON.stringify({ host, host_pubkey: node.key.publicKey, enc_pub: mine, iat: ad.iat, exp, epoch: s.info.epoch }));
   return { ok: true, exp, v1_stale: stale(v1.status === 200), v1_down: down?.status ?? null };
 }
 
@@ -514,10 +516,18 @@ export async function relayPushOutbox(node: MbxNode, s: RelaySession, now = Date
     if (!w) {
       const enc = await peerEnc(node, s, peer);
       if (!enc) continue; // never push a plaintext body (ADR-035)
-      const wire = Buffer.from(JSON.stringify(sealEnvelope(JSON.parse(row.envelope) as Envelope, enc, node.host, node.key.publicKey, node.key.privateKey)));
-      w = { target_pubkey: peer.pubkey, wire, wire_hash: sha256hex(wire) };
-      node.store.db.prepare("INSERT INTO relay_wire (msg_id,host,relay,target_pubkey,wire,wire_hash,created_at) VALUES (?,?,?,?,?,?,?)")
-        .run(row.msg_id, row.host, s.relay, w.target_pubkey, w.wire, w.wire_hash, iso(now));
+      // One transaction, so that a new name from Nexus comes before this or finds the bytes and deletes them.
+      w = node.store.tx(() => {
+        let e = JSON.parse(row.envelope) as Envelope;
+        const host = nameAt(node, s.nexus);
+        // T1178: Nexus gets our addresses under the name it gave. An owner's signature covers the old ones and Nexus never counts it, so it stays here.
+        if (host !== node.host) e = { ...e, from: addressesForNexus(node, [e.from])[0]!, to: addressesForNexus(node, e.to), meta: { ...e.meta, mentions: addressesForNexus(node, e.meta.mentions) }, authority: null };
+        const wire = Buffer.from(JSON.stringify(sealEnvelope(e, enc, host, node.key.publicKey, node.key.privateKey)));
+        const sealed = { target_pubkey: peer.pubkey, wire, wire_hash: sha256hex(wire) };
+        node.store.db.prepare("INSERT INTO relay_wire (msg_id,host,relay,target_pubkey,wire,wire_hash,created_at) VALUES (?,?,?,?,?,?,?)")
+          .run(row.msg_id, row.host, s.relay, sealed.target_pubkey, sealed.wire, sealed.wire_hash, iso(now));
+        return sealed;
+      });
     }
     batch.push({ row, target: w.target_pubkey, wire: Buffer.from(w.wire), hash: w.wire_hash });
   }
@@ -563,9 +573,12 @@ export async function relayPushReceipts(node: MbxNode, s: RelaySession, now = Da
     // signed once and kept: a re-signed receipt (e.g. a did recorded later) would be a conflict at the relay
     let w = node.store.db.prepare("SELECT item_id, wire FROM relay_receipt_wire WHERE seq=?").get(row.seq) as { item_id: string; wire: Uint8Array } | undefined;
     if (!w) {
-      const signed = signReceipt(node, row);
-      w = { item_id: `receipt:${signed.rec.msg}:${signed.rec.recipient}:${signed.rec.seq}`, wire: Buffer.from(canonical(signed)) };
-      node.store.db.prepare("INSERT INTO relay_receipt_wire (seq,item_id,wire,created_at) VALUES (?,?,?,?)").run(row.seq, w.item_id, w.wire, iso(now));
+      w = node.store.tx(() => {
+        const signed = signReceipt(node, row, row.pubkey ? nexusHostName(node) : node.host);
+        const made = { item_id: `receipt:${signed.rec.msg}:${signed.rec.recipient}:${signed.rec.seq}`, wire: Buffer.from(canonical(signed)) };
+        node.store.db.prepare("INSERT INTO relay_receipt_wire (seq,item_id,wire,created_at) VALUES (?,?,?,?)").run(row.seq, made.item_id, made.wire, iso(now));
+        return made;
+      });
     }
     items.push({ seq: row.seq, id: w.item_id, target: peer.pubkey, wire: Buffer.from(w.wire) });
   }

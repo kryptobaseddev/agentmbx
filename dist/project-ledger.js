@@ -1,4 +1,5 @@
 import { activeLead, isLead } from "./lead-record.js";
+import { addressesHere } from "./nexus-sender.js";
 import { bumpPostToolMarkersForAgent } from "./posttool.js";
 import { deliveryReceipts } from "./receipts.js";
 import { resolveProject } from "./project-key.js";
@@ -108,7 +109,7 @@ export function ledgerPage(node, caller, project, o = {}) {
         const own = node.canSee(m, caller);
         const forwarded = forwardedBy(node, m.id);
         return {
-            id: m.id, ts: m.ts, from: m.from_addr, to: e.to, kind: m.kind, subject: m.subject, thread: m.thread, project: e.meta.project ?? null,
+            id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, e, e.to), kind: m.kind, subject: m.subject, thread: m.thread, project: e.meta.project ?? null,
             project_key: typeof e.meta.project_key === "string" ? e.meta.project_key : null,
             body: own || callerIsLead ? m.body : null,
             ...(own || callerIsLead ? {} : { body_withheld: "not your mail; the project lead can read it" }),

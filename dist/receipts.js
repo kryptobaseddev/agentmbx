@@ -9,6 +9,7 @@ import { hasWakeAuthority, liveWatcher, queuedBehindTurnAt, watcherKey } from ".
 import { captureWakeIdentity } from "./wake-identity.js";
 import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availability.js";
 import { connectorKey, retryErrorClass } from "./diagnostics.js";
+import { addressesHere, OTHER_COMPUTER } from "./nexus-sender.js";
 import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { remoteReceipts } from "./remote-receipts.js";
 import { isSlotName } from "./project-slot.js";
@@ -290,15 +291,15 @@ export function deliveryReceipts(node, m, now = Date.now(), live = new Map()) {
 }
 function remoteDeliveryReceipts(node, m) {
     // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
-    const e = JSON.parse(m.envelope);
+    const e = JSON.parse(m.envelope), to = addressesHere(node, e, e.to).filter((t) => !t.endsWith(OTHER_COMPUTER));
     const outbox = new Map(node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id).map((o) => [o.host, o]));
     // Signed receipts from those hosts (T218) replace "handed-over" with the recipient's own state, did and note.
     const signed = remoteReceipts(node, m.id);
-    const hosts = new Set([...e.to.filter((t) => t.includes("@") && !t.endsWith(`@${node.host}`)).map((t) => t.split("@")[1]), ...outbox.keys(),
+    const hosts = new Set([...to.filter((t) => t.includes("@") && !t.endsWith(`@${node.host}`)).map((t) => t.split("@")[1]), ...outbox.keys(),
         ...signed.map((r) => r.recipient.split("@")[1])]);
     return [...hosts].sort().flatMap((h) => {
         const o = outbox.get(h), target = NEXUS_HOST_RE.test(h) ? `Cleo Nexus ${h}` : `paired host ${h}`;
-        const names = e.to.filter((t) => t.endsWith(`@${h}`));
+        const names = to.filter((t) => t.endsWith(`@${h}`));
         // A signed receipt proves delivery even while the outbox still retries (the peer's answer to the push was lost).
         const got = signed.filter((r) => r.recipient.endsWith(`@${h}`));
         const pending = names.filter((n) => !got.some((r) => r.recipient === n));

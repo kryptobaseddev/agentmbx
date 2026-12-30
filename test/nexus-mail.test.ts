@@ -8,10 +8,12 @@ import { generateEncKeyPair, openBody } from "../src/body-encryption.ts";
 import { canonical, generateKeyPair, signData, type KeyPair } from "../src/crypto.ts";
 import { signEncAd } from "../src/enc-ad.ts";
 import { verifyEnvelope, type Envelope } from "../src/envelope.ts";
+import { inboxJson } from "../src/cli-ops.ts";
 import { flushOutbox, flushReceipts } from "../src/http.ts";
 import { mailRelayUrl, nexusMailTick } from "../src/nexus-mail.ts";
 import { HEARTBEAT_MS, nexusPresenceCheck, readNexusLink, removeNexusLink } from "../src/nexus-presence.ts";
 import { admittedNexusSender, nexusMailStatus, removeNexusSender } from "../src/nexus-sender.ts";
+import { formatFor, summaryLine } from "../src/node.ts";
 import { call } from "../src/owner-approval-nexus.ts";
 import { requestHash } from "../src/owner-approval.ts";
 import { deliveryReceipts } from "../src/receipts.ts";
@@ -185,7 +187,7 @@ test("unlink, off even during issuance, and a changed sender stop the old route"
   assert.deepEqual([f.requests.length, f.grants(), node.store.get("nexus.mail-grant")], [2, 3, undefined]);
 });
 
-async function loopback(t: TestContext, f: ReturnType<typeof world>) {
+async function loopback(t: TestContext, f: ReturnType<typeof world>, name = f.node.host) {
   const core = new RelayCore(), server = await startRelayServer(core, 0, "127.0.0.1");
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
@@ -193,7 +195,7 @@ async function loopback(t: TestContext, f: ReturnType<typeof world>) {
     const pubkey = key.publicKey;
     core.enrol(host, pubkey, "", signData(key.privateKey, canonical({ v: 1, challenge: core.challenge(host, pubkey), host, pubkey, owner_fp: "" })));
   };
-  enrol(f.node.host, f.node.key);
+  enrol(name, f.node.key);
   enrol(host, f.cloud);
   const sender = core.store.getEnrolment(f.cloud.publicKey)!;
   const enc = generateEncKeyPair(), { ad, sig } = signEncAd(host, f.cloud, enc.publicKey);
@@ -211,7 +213,7 @@ async function loopback(t: TestContext, f: ReturnType<typeof world>) {
     info.limits.min_poll_ms = 30_000;
     return Response.json(info);
   };
-  return { core, url, pending, enc, send, push, serve };
+  return { core, url, pending, enc, send, push, serve, enrol };
 }
 
 test("each relay can finish while the other is stalled. Only one idle poll per floor regardless of projects", async t => {
@@ -307,4 +309,100 @@ test("mail and replies bypass LAN, seal for the approved sender, and settle only
   assert.equal(node.approvedPeer(host), undefined);
   node.addApprovedPeer({ host, pubkey: generateKeyPair().publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
   assert.throws(() => node.send(draft), /Conflicting paired host/);
+});
+
+test("T1178: the name Nexus gave is used towards Nexus only, also beside a paired computer of that name; a new name starts over", async t => {
+  const f = world(t), { node, n, tick, mint } = f, org = await loopback(t, f, "beta-2"), names: (string | null)[] = [];
+  const called = (hostName: string) => {
+    n.sender = { ...f.named(), relayBaseUrl: origin, mailRoute: project, hostName };
+    n.grant = () => Response.json({ data: { grant: mint({ host_name: hostName }) } });
+  };
+  f.w.respond = (input, init) => { names.push(new Headers(init?.headers).get("x-mbx-host")); return org.serve(input, init); };
+  node.addApprovedPeer({ host: "beta-2", pubkey: generateKeyPair().publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
+  called("beta-2");
+  assert.ok((await f.connect()).ok);
+  const parent = await f.mail({ to: ["bob@beta-2", "carol@beta"], body: "@bob@beta-2 please look" }), other = await f.mail({ to: ["bob@beta"], body: "for the other beta" });
+  org.send(parent);
+  org.send(other);
+  await tick();
+  assert.deepEqual(node.inbox("bob").map(m => m.id), [parent.id], "Nexus means the other computer by our own name");
+  assert.ok(node.wantsWake("bob", node.inbox("bob")[0]!));
+  assert.deepEqual(deliveryReceipts(node, node.message(parent.id)!).map(r => r.address), ["bob@beta"]);
+  // no reader sees an address of the paired computer: not in the inbox, the message or a list line
+  const row = node.inbox("bob")[0]!, seen = ["bob@beta", "carol@beta (another computer in Cleo Nexus)"];
+  assert.deepEqual(inboxJson(node, "bob", {})[0]!.to, seen);
+  assert.ok(formatFor(node, row, "bob").includes(`  to: ${seen.join(", ")}  kind: `));
+  assert.ok(summaryLine(row, undefined, node).includes(` → ${seen.join(",")}  [`));
+  // Nexus gets no address of the paired computer either: under that name it would answer to us
+  node.registerAgent("carol");
+  const reply = node.send({ from: "bob", to: [parent.from, "bob@beta-2", "carol@beta"], subject: "mail", body: "answer for @bob@beta-2 and @carol@beta", reply_to: parent.id }).envelope;
+  assert.deepEqual([reply.from, reply.sig?.host], ["bob@beta", "beta"], "the copy kept here has our own name");
+  await tick(30_000);
+  const wires = org.pending().map(x => JSON.parse(Buffer.from(x.wire_b64, "base64").toString()) as Envelope & { rec: { recipient: string } });
+  const sent = wires.find(x => x.id === reply.id)!;
+  assert.deepEqual([sent.to, sent.meta.mentions], [[parent.from, "carol@beta-2"], ["carol@beta-2"]]);
+  assert.deepEqual([sent.from, sent.sig?.host, verifyEnvelope(sent, node.key.publicKey)], ["bob@beta-2", "beta-2", true]);
+  const receipts = wires.filter(x => x.rec);
+  assert.ok(receipts.length && receipts.every(x => x.rec.recipient === "bob@beta-2"));
+  assert.deepEqual([...new Set(names)], ["beta-2"]);
+
+  // the paired computer of that name is still the one we write to, and the one it writes as
+  const lan = node.send({ from: "bob", to: ["bob@beta-2"], subject: "lan", body: "to the paired one" });
+  assert.deepEqual([lan.local, lan.remote, lan.envelope.from], [[], ["beta-2"], "bob@beta"]);
+  await tick(30_000);
+  assert.ok(!org.pending().some(x => x.item_id === lan.envelope.id));
+
+  // another name: no route, no mail and nothing signed under the old name until the phone says yes again
+  const late = node.send({ from: "bob", to: [parent.from], subject: "late", body: "waits" }).envelope;
+  // the relay hands out mail but takes none, so what we signed stays here
+  f.w.respond = (input, init) => init?.method === "POST" && String(input).endsWith("/items") ? Promise.resolve(new Response(null, { status: 503 })) : org.serve(input, init);
+  org.send(await f.mail({ to: ["bob@beta-2"], body: "one more" }));
+  await tick(30_000);
+  await tick(30_000);
+  const kept = () => [node.store.db.prepare("SELECT count(*) n FROM relay_wire WHERE msg_id=?").get(late.id)!.n, node.store.db.prepare("SELECT count(*)>0 n FROM relay_receipt_wire").get()!.n];
+  assert.deepEqual(kept(), [1, 1]);
+  called("beta-3");
+  n.respond = () => ({ status: "pending", proof: null });
+  assert.equal((await f.connect()).ok, false);
+  assert.deepEqual([admittedNexusSender(node), node.store.get("nexus.mail-route"), node.store.get("nexus.mail-grant")], [null, undefined, undefined]);
+  assert.deepEqual(kept(), [0, 0], "nothing signed under the old name is left");
+  assert.match(node.receive(await f.mail({ to: ["bob@beta-3"] }), host), /no phone approval/);
+  n.respond = f.yes;
+  assert.ok((await f.connect({ again: true })).ok);
+  assert.deepEqual(f.uploads.map(u => u.request.action.params).map(p => "device" in p && p.device), ["beta-2", "beta-3", "beta-3"]);
+  org.enrol("beta-3", node.key);
+  names.length = 0;
+  f.w.respond = (input, init) => { names.push(new Headers(init?.headers).get("x-mbx-host")); return org.serve(input, init); };
+  await tick(HEARTBEAT_MS);
+  await tick(30_000);
+  const again = org.pending().find(x => x.item_id === late.id)!;
+  assert.equal((JSON.parse(Buffer.from(again.wire_b64, "base64").toString()) as Envelope).from, "bob@beta-3");
+  assert.deepEqual([...new Set(names)], ["beta-3"]);
+});
+
+test("T1178: a message keeps the addresses it came with when Nexus gives another name or none", async t => {
+  const f = world(t), { node, n } = f, paired = "beta-2";
+  node.addApprovedPeer({ host: paired, pubkey: generateKeyPair().publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
+  const came: { id: string; to: string[] }[] = [];
+  const under = async (hostName: string | undefined, to: string[], shown: string[]) => {
+    n.sender = { ...f.named(), relayBaseUrl: origin, mailRoute: project, hostName };
+    assert.ok((await f.connect({ again: true })).ok);
+    const mail = await f.mail({ to, body: `@${to[0]} please look` });
+    assert.equal(node.receive(mail, host, relay), "accepted");
+    came.push({ id: mail.id, to: shown });
+    // every message so far, under whatever name it came
+    for (const m of came) {
+      const row = node.read(m.id, "bob");
+      assert.deepEqual(inboxJson(node, "bob", {}).find(x => x.id === m.id)!.to, m.to);
+      assert.ok(formatFor(node, row, "bob").includes(`  to: ${m.to.join(", ")}  kind: `));
+      assert.ok(summaryLine(row, undefined, node).includes(` → ${m.to.join(",")}  [`));
+      assert.ok(node.wantsWake("bob", row), "the mention still means bob here");
+      assert.ok(!deliveryReceipts(node, node.message(m.id)!).some(r => r.address.endsWith("@" + paired)));
+    }
+  };
+  const other = "carol@beta (another computer in Cleo Nexus)";
+  await under(undefined, ["bob@beta"], ["bob@beta"]);
+  await under(paired, ["bob@beta-2", "carol@beta"], ["bob@beta", other]);
+  await under("beta-3", ["bob@beta-3", "carol@beta"], ["bob@beta", other]);
+  await under(undefined, ["bob@beta"], ["bob@beta"]);
 });

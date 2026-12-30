@@ -39,9 +39,9 @@ function didFor(node: MbxNode, msg: string, agent: string): string | undefined {
 }
 
 /** Build and sign the receipt for one queued row. */
-export function signReceipt(node: MbxNode, row: Pick<OutRow, "seq" | "msg_id" | "agent" | "state" | "note" | "at">): SignedReceipt {
+export function signReceipt(node: MbxNode, row: Pick<OutRow, "seq" | "msg_id" | "agent" | "state" | "note" | "at">, host = node.host): SignedReceipt {
   const did = row.state === "acked" ? didFor(node, row.msg_id, row.agent) : undefined;
-  const rec = ReceiptRecord.parse({ v: 1, type: "receipt", msg: row.msg_id, recipient: `${row.agent}@${node.host}`, state: row.state, at: row.at,
+  const rec = ReceiptRecord.parse({ v: 1, type: "receipt", msg: row.msg_id, recipient: `${row.agent}@${host}`, state: row.state, at: row.at,
     ...(row.note ? { note: row.note.slice(0, 500) } : {}), ...(did ? { did } : {}), seq: row.seq });
   return { rec, sig: signData(node.key.privateKey, canonical(rec)) };
 }

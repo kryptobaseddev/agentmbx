@@ -1303,7 +1303,7 @@ async function run(argv) {
                     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
                         die("--limit must be between 1 and 500");
                     const rows = node.inbox(me, { ...flags, limit });
-                    rows.forEach((m) => console.log(summaryLine(m)));
+                    rows.forEach((m) => console.log(summaryLine(m, undefined, node)));
                     // T927: how much of the live backlog is from the last 24 hours (stderr, so the listing itself is unchanged).
                     const age = node.ageSplit(me);
                     if (age.older)
@@ -1361,7 +1361,7 @@ async function run(argv) {
                     const rows = node.search(pos.join(" "), 20, me);
                     if (o.json)
                         return console.log(JSON.stringify(rows.map(searchHit)));
-                    return rows.forEach(m => console.log(summaryLine(m)));
+                    return rows.forEach(m => console.log(summaryLine(m, undefined, node)));
                 }
             }
         });

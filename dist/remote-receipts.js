@@ -29,9 +29,9 @@ function didFor(node, msg, agent) {
     return r?.d ? r.d.slice(0, DID_MAX) : undefined;
 }
 /** Build and sign the receipt for one queued row. */
-export function signReceipt(node, row) {
+export function signReceipt(node, row, host = node.host) {
     const did = row.state === "acked" ? didFor(node, row.msg_id, row.agent) : undefined;
-    const rec = ReceiptRecord.parse({ v: 1, type: "receipt", msg: row.msg_id, recipient: `${row.agent}@${node.host}`, state: row.state, at: row.at,
+    const rec = ReceiptRecord.parse({ v: 1, type: "receipt", msg: row.msg_id, recipient: `${row.agent}@${host}`, state: row.state, at: row.at,
         ...(row.note ? { note: row.note.slice(0, 500) } : {}), ...(did ? { did } : {}), seq: row.seq });
     return { rec, sig: signData(node.key.privateKey, canonical(rec)) };
 }

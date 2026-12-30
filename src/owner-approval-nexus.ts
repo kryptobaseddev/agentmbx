@@ -97,7 +97,7 @@ export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
   const approval = o.resume ? { ...o.resume, signed: null } : node.store.tx(() => {
     if (o.cancelled?.()) return null; // another process may have asked while we waited for the write lock
-    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: o.action.name === "mail.connect" ? o.action.params.device : node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
     const { id, exp } = signed.request;
     o.onCreated?.(id);
     return { id, exp, hash: requestHash(signed.request), signed };
