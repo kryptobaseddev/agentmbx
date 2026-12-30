@@ -39,11 +39,16 @@ export function addressesForNexus(node, addresses) {
 /** Follows an address Nexus wrote under our own name. It is no address here, so nobody can answer to it by mistake. */
 export const OTHER_COMPUTER = " (another computer in Cleo Nexus)";
 /** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
-export function addressesHere(node, from, addresses) {
-    const via = from.split("@")[1] ?? "", name = nexusHostName(node);
-    if (name === node.host || !NEXUS_HOST_RE.test(via) || node.approvedPeer(via))
+export function addressesHere(node, e, addresses) {
+    if (!NEXUS_HOST_RE.test(e.from.split("@")[1] ?? ""))
         return addresses;
-    return addresses.map((x) => {
+    // The name of that time, not today's. "*": a read-only process may see a store that has no such column yet.
+    const row = node.store.db.prepare("SELECT * FROM nexus_mail WHERE msg_id=?").get(e.id);
+    return addressesUnder(node, row?.our_name ?? node.host, addresses);
+}
+/** The same for mail that comes in now, under the name `name`. */
+export function addressesUnder(node, name, addresses) {
+    return name === node.host ? addresses : addresses.map((x) => {
         const [agent, host] = x.split("@");
         return host === name ? `${agent}@${node.host}` : host === node.host ? x + OTHER_COMPUTER : x;
     });

@@ -66,8 +66,8 @@ export function nexusMailRoute(node: MbxNode): Route | null {
 }
 
 /** Bind a message to its Nexus key and relay for every retry, receipt and replay. */
-export function bindNexusMail(node: MbxNode, id: string, sender: NexusSender, relay: string): void {
-  node.store.db.prepare("INSERT INTO nexus_mail (msg_id,host,pubkey,relay) VALUES (?,?,?,?)").run(id, sender.host, sender.pubkey, relay);
+export function bindNexusMail(node: MbxNode, id: string, sender: NexusSender, relay: string, ourName: string | null = null): void {
+  node.store.db.prepare("INSERT INTO nexus_mail (msg_id,host,pubkey,relay,our_name) VALUES (?,?,?,?,?)").run(id, sender.host, sender.pubkey, relay, ourName);
 }
 
 const running = new WeakSet<MbxNode>();

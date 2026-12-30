@@ -69,8 +69,8 @@ export function nexusMailRoute(node) {
     return r.relay === mailRelayUrl(parts[0], parts[1]) ? r : null;
 }
 /** Bind a message to its Nexus key and relay for every retry, receipt and replay. */
-export function bindNexusMail(node, id, sender, relay) {
-    node.store.db.prepare("INSERT INTO nexus_mail (msg_id,host,pubkey,relay) VALUES (?,?,?,?)").run(id, sender.host, sender.pubkey, relay);
+export function bindNexusMail(node, id, sender, relay, ourName = null) {
+    node.store.db.prepare("INSERT INTO nexus_mail (msg_id,host,pubkey,relay,our_name) VALUES (?,?,?,?,?)").run(id, sender.host, sender.pubkey, relay, ourName);
 }
 const running = new WeakSet();
 /** Independent daemon pass. Recheck admission around each network wait so off, unlink and reapproval win races. */

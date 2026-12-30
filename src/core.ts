@@ -297,7 +297,7 @@ function inboxImpl(node: MbxNode, sel: Selection & InboxOptions = {}): InboxItem
   return withCliIdentity(node, { as: sel.as, cli: sel.cli, session: sel.session, readOnly: true }, (me) => {
     const rows = node.inbox(me, { ...sel, limit: sel.limit ?? 500 });
     return rows.map((m) => { const e = JSON.parse(m.envelope) as Envelope;
-      return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, m.from_addr, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
+      return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, e, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
         needs_reply: !!e.needs_reply, refs: e.refs, state: (m as MessageRow & { state?: string }).state ?? "", trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs) }; });
   });
 }

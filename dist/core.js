@@ -293,7 +293,7 @@ function inboxImpl(node, sel = {}) {
         const rows = node.inbox(me, { ...sel, limit: sel.limit ?? 500 });
         return rows.map((m) => {
             const e = JSON.parse(m.envelope);
-            return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, m.from_addr, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
+            return { id: m.id, ts: m.ts, from: m.from_addr, to: addressesHere(node, e, e.to), subject: m.subject, kind: m.kind, thread: m.thread, reply_to: m.reply_to,
                 needs_reply: !!e.needs_reply, refs: e.refs, state: m.state ?? "", trust: trustLabel(m), ...taskHintFields(e.meta?.task_refs) };
         });
     });

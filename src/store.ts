@@ -242,7 +242,9 @@ const SCHEMA_COLUMNS = [["sessions", "pid_start"], ["sessions", "task"], ["sessi
   ["identity_projects", "project_key"], ["project_leads", "project_key"],
   // T499: the owner-signed grants blob and its signature, on the lead's row. The signed lead record itself is untouched, so an older reader
   // (whose strict LeadRecord parser would drop a record with an extra key) keeps the lead and simply never sees the grants.
-  ["project_leads", "grants"], ["project_leads", "grants_sig"]] as const;
+  ["project_leads", "grants"], ["project_leads", "grants_sig"],
+  // T1178: what Cleo Nexus called this computer when the message came in; NULL means our own name, or mail we sent.
+  ["nexus_mail", "our_name"]] as const;
 const SCHEMA_OBJECTS = [...SCHEMA.matchAll(/CREATE\s+(?:VIRTUAL\s+)?(?:TABLE|INDEX|TRIGGER)\s+IF NOT EXISTS\s+(\w+)/g)].map(match => match[1]);
 const SCHEMA_DEFINITION = createHash("sha256").update(SCHEMA).update(JSON.stringify(SCHEMA_COLUMNS)).digest("hex");
 /** Store wait for a lock held by another process. Hooks run with MBX_BUSY_TIMEOUT_MS=150 (src/hook-entry.ts); everything else keeps 5 s. */

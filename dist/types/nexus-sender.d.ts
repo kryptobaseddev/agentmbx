@@ -13,7 +13,12 @@ export declare function addressesForNexus(node: MbxNode, addresses: string[]): s
 /** Follows an address Nexus wrote under our own name. It is no address here, so nobody can answer to it by mistake. */
 export declare const OTHER_COMPUTER = " (another computer in Cleo Nexus)";
 /** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
-export declare function addressesHere(node: MbxNode, from: string, addresses: string[]): string[];
+export declare function addressesHere(node: MbxNode, e: {
+    id: string;
+    from: string;
+}, addresses: string[]): string[];
+/** The same for mail that comes in now, under the name `name`. */
+export declare function addressesUnder(node: MbxNode, name: string, addresses: string[]): string[];
 /** The one sender the owner admitted on this computer, or null. */
 export declare function admittedNexusSender(node: MbxNode): NexusSender | null;
 /** Is exactly this name under exactly this key admitted? Another nexus-* name under the same key is not. */

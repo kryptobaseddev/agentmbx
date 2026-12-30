@@ -19,7 +19,7 @@ export declare function rememberNexusMail(node: MbxNode, link: NexusLink, sender
 /** The current route, only for the enrolment and sender that supplied it. */
 export declare function nexusMailRoute(node: MbxNode): Route | null;
 /** Bind a message to its Nexus key and relay for every retry, receipt and replay. */
-export declare function bindNexusMail(node: MbxNode, id: string, sender: NexusSender, relay: string): void;
+export declare function bindNexusMail(node: MbxNode, id: string, sender: NexusSender, relay: string, ourName?: string | null): void;
 /** Independent daemon pass. Recheck admission around each network wait so off, unlink and reapproval win races. */
 export declare function nexusMailTick(node: MbxNode, deps?: NexusDeps): Promise<void>;
 export {};

@@ -43,10 +43,16 @@ export function addressesForNexus(node: MbxNode, addresses: string[]): string[] 
 export const OTHER_COMPUTER = " (another computer in Cleo Nexus)";
 
 /** The addresses of a message as this computer writes them. What is stored keeps the bytes Nexus signed. */
-export function addressesHere(node: MbxNode, from: string, addresses: string[]): string[] {
-  const via = from.split("@")[1] ?? "", name = nexusHostName(node);
-  if (name === node.host || !NEXUS_HOST_RE.test(via) || node.approvedPeer(via)) return addresses;
-  return addresses.map((x) => {
+export function addressesHere(node: MbxNode, e: { id: string; from: string }, addresses: string[]): string[] {
+  if (!NEXUS_HOST_RE.test(e.from.split("@")[1] ?? "")) return addresses;
+  // The name of that time, not today's. "*": a read-only process may see a store that has no such column yet.
+  const row = node.store.db.prepare("SELECT * FROM nexus_mail WHERE msg_id=?").get(e.id) as { our_name?: string | null } | undefined;
+  return addressesUnder(node, row?.our_name ?? node.host, addresses);
+}
+
+/** The same for mail that comes in now, under the name `name`. */
+export function addressesUnder(node: MbxNode, name: string, addresses: string[]): string[] {
+  return name === node.host ? addresses : addresses.map((x) => {
     const [agent, host] = x.split("@");
     return host === name ? `${agent}@${node.host}` : host === node.host ? x + OTHER_COMPUTER : x;
   });

@@ -379,3 +379,30 @@ test("T1178: the name Nexus gave is used towards Nexus only, also beside a paire
   assert.equal((JSON.parse(Buffer.from(again.wire_b64, "base64").toString()) as Envelope).from, "bob@beta-3");
   assert.deepEqual([...new Set(names)], ["beta-3"]);
 });
+
+test("T1178: a message keeps the addresses it came with when Nexus gives another name or none", async t => {
+  const f = world(t), { node, n } = f, paired = "beta-2";
+  node.addApprovedPeer({ host: paired, pubkey: generateKeyPair().publicKey, owner_pubkey: null, addr: "unused" }, "fixture");
+  const came: { id: string; to: string[] }[] = [];
+  const under = async (hostName: string | undefined, to: string[], shown: string[]) => {
+    n.sender = { ...f.named(), relayBaseUrl: origin, mailRoute: project, hostName };
+    assert.ok((await f.connect({ again: true })).ok);
+    const mail = await f.mail({ to, body: `@${to[0]} please look` });
+    assert.equal(node.receive(mail, host, relay), "accepted");
+    came.push({ id: mail.id, to: shown });
+    // every message so far, under whatever name it came
+    for (const m of came) {
+      const row = node.read(m.id, "bob");
+      assert.deepEqual(inboxJson(node, "bob", {}).find(x => x.id === m.id)!.to, m.to);
+      assert.ok(formatFor(node, row, "bob").includes(`  to: ${m.to.join(", ")}  kind: `));
+      assert.ok(summaryLine(row, undefined, node).includes(` → ${m.to.join(",")}  [`));
+      assert.ok(node.wantsWake("bob", row), "the mention still means bob here");
+      assert.ok(!deliveryReceipts(node, node.message(m.id)!).some(r => r.address.endsWith("@" + paired)));
+    }
+  };
+  const other = "carol@beta (another computer in Cleo Nexus)";
+  await under(undefined, ["bob@beta"], ["bob@beta"]);
+  await under(paired, ["bob@beta-2", "carol@beta"], ["bob@beta", other]);
+  await under("beta-3", ["bob@beta-3", "carol@beta"], ["bob@beta", other]);
+  await under(undefined, ["bob@beta"], ["bob@beta"]);
+});
