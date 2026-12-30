@@ -3,6 +3,7 @@
 ## 0.5.131
 
 - **A new computer asks your phone without an owner key (T1176).** After `cleo login` the question whether the agents of your organization may write to this computer needed `agentmbx owner init` first, and without it nothing was asked and nothing said so. The question now goes to the phone under the computer's own key, and the answer still counts only with your passkey. A question nobody answered comes back once a day, seven times at most; a new approval passkey or a new sign-in starts it again. A no is final until you run `agentmbx nexus mail ask`. Everything that needs your signature still needs the owner key. On Linux without a systemd user session, `agentmbx setup` no longer fails and prints the command that starts the daemon.
+- **Kimi shows its mailbox again (T1174).** Kimi 2.11 names the session `sessionId` in what it gives the status line. The bundled script read only `session_id` and printed `mbx unknown` for a session that had a mailbox. It now reads both.
 - **The mailbox list says how many names are retired (T1172).** `agentmbx identity list` counted names that `identity prune` had just retired like any other unused name. It now ends with, for example, `+ 398 more, 255 with unread mail, 111 retired (--all shows them)`; `--json` carries `hidden_retired`.
 
 ## 0.5.130

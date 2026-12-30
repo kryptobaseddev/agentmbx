@@ -211,6 +211,23 @@ test("the bundled Claude adapter renders with node absent from PATH — pure sh,
   assert.match(render('{ "model": {"id": "x"},\n  "session_id" :\t"claude-1" }').stdout, /^mbx drum/, "whitespace and newlines around the key are fine");
 });
 
+test("the bundled Kimi adapter reads the sessionId that Kimi 2.11 sends, and session_id (T1174)", (t) => {
+  const h = home(), n = new MbxNode(h, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(h, { recursive: true, force: true }); });
+  n.bindSession({ agent: "drum", cli: "kimi", session_id: "kimi-1", pid: process.pid, session_key: "k" });
+  claim(n, "drum", "kimi-1");
+  n.send({ from: "boss", to: ["drum"], subject: "hey", body: "b", needs_reply: true });
+  writeHud(n);
+  const env = { ...process.env, MBX_HOME: h, PATH: "/bin:/usr/bin" } as Record<string, string>;
+  const render = (payload: unknown) =>
+    spawnSync("/bin/sh", [resolve("skill/scripts/kimi-statusline.sh")], { input: JSON.stringify(payload), encoding: "utf8", env }).stdout;
+  assert.match(render({ model: "k2", cwd: "/p", sessionId: "kimi-1", version: "2.11.1" }), /^mbx drum 1↑ 1↺/);
+  assert.match(render({ session_id: "kimi-1" }), /^mbx drum 1↑ 1↺/);
+  for (const payload of [{}, { sessionId: "" }, { sessionId: 7 }, { sessionId: null, agent: { sessionId: "kimi-1" } },
+    { agent: { sessionId: "kimi-1" } }, { sessionId: { sessionId: "kimi-1" } }])
+    assert.equal(render(payload), "mbx unknown\n", JSON.stringify(payload));
+});
+
 test("the CLI adapter resolves exactly without opening the store — an empty home gains no files", (t) => {
   const h = home(), n = new MbxNode(h, { host: "alpha" });
   t.after(() => { n.close(); rmSync(h, { recursive: true, force: true }); });
