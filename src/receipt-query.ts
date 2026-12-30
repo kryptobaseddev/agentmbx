@@ -8,6 +8,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonical, fingerprint, signData, verifyData } from "./crypto.ts";
 import type { Envelope } from "./envelope.ts";
 import type { MbxNode } from "./node.ts";
+import { answerWaitText } from "./answer-wait.ts";
 import { deliveryReceipts, type DeliveryReceipt, receiptRank as rank, receiptTruth, type ReceiptTruth } from "./receipts.ts";
 import type { MessageRow } from "./store.ts";
 
@@ -98,6 +99,6 @@ export async function waitForReceipts(look: () => MessageReceipts, state: WaitSt
 
 export function receiptsText(x: MessageReceipts): string {
   return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
-    ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}`
+    ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}${r.waiting ? `; ${answerWaitText(r.waiting)}` : ""}`
       + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`)].join("\n");
 }

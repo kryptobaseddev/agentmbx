@@ -58,6 +58,7 @@ import { resolveProject } from "./project-key.js";
 import { CONTEXT_ORDER, cleoResume, leadContext, leadContextText } from "./lead-context.js";
 import { isSlotName } from "./project-slot.js";
 import { recordMcpStartupError } from "./logs.js";
+import { rememberClaudeDir } from "./answer-wait.js";
 import { recordCodexHome } from "./codex-home.js";
 import { rosterWarnings } from "./peer-directory.js";
 import { detectCli, mcpMetaSessionIds, PUSH_CLIS } from "./harness/registry.js";
@@ -1663,6 +1664,11 @@ async function configureMcp(server, node, startupClosed, p) {
         catch { /* retry on the next call or heartbeat */ }
     };
     rememberCodexHome(base.sessionId);
+    if (env.cli === "claude")
+        try {
+            rememberClaudeDir(node.store, env.ppid, p.env, p.cwd);
+        }
+        catch { /* store busy: the state stays unknown */ }
     /** One conversation's own State on this shared transport (OpenCode, Codex, agy): its own key, lease and remembered name. */
     const conversationState = (sid, rootSid) => {
         let state = states.get(sid);

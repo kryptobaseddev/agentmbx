@@ -6,12 +6,15 @@ import { effectivePolicy, MAX_HOP, policySummary, sameOwnerWakeRate, storedPolic
 import { nexusMailStatus } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { leadGrantForSender } from "./lead-grants.ts";
+import { answerWait, answerWaitText, type AnswerWait } from "./answer-wait.ts";
 import { mailboxLiveness } from "./receipts.ts";
 import type { MessageRow } from "./store.ts";
 
 export interface WakeExplanation {
   recipient: string; host: string; sender: string | null;
   path: { live: boolean; state: string; mode: string; detail: string };
+  /** T1175: whether the holding session waits for its person; null when no session holds the mailbox. */
+  waiting_for_answer: AnswerWait | null;
   /** Same-owner evidence for the sending host (the default wake path), or null without --from. */
   same_owner: { ok: true; evidence: string } | { ok: false; reason: string } | null;
   if_leased: WakeDecision | null; if_unverified: WakeDecision | null;
@@ -65,6 +68,7 @@ export function explainWake(node: MbxNode, recipient: string, sender?: string): 
   return {
     recipient, host: node.host, sender: fromAgent ? `${fromAgent}@${fromHost}` : null,
     path: { live: live.live, state: live.state, mode: node.deliveryMode(recipient), detail: live.detail },
+    waiting_for_answer: live.live ? answerWait(node, recipient) : null,
     same_owner: fromHost && !nexus ? node.sameOwner(fromHost) : null,
     if_leased: fromAgent && !nexus ? hypothetical(node, recipient, fromAgent, fromHost!, true) : null,
     if_unverified: fromAgent && !nexus ? hypothetical(node, recipient, fromAgent, fromHost!, false) : null,
@@ -78,6 +82,7 @@ export function formatWakeExplanation(x: WakeExplanation): string {
   const mark = (d: WakeDecision) => `${d.allowed ? "✔ would wake" : "✖ would not wake"}: ${d.reason}`;
   const lines = [`wake check for ${x.recipient}@${x.host}${x.sender ? ` from ${x.sender}` : ""}`,
     `  wake path: ${x.path.live ? "a session holds it" : "no live session"} (${x.path.state}; delivery ${x.path.mode}); ${x.path.detail}`];
+  if (x.waiting_for_answer) lines.push(`  person: ${answerWaitText(x.waiting_for_answer)}${x.waiting_for_answer.state === "waiting" ? "; it reads no mail until the dialog is answered" : ""}`);
   if (!x.path.live) lines.push("  even with authority, nothing is woken until a session holds this mailbox; mail waits for it");
   else if (!x.path.mode.startsWith("push")) lines.push("  this session has no push path: an allowed wake falls back to its watcher or the next prompt");
   if (x.same_owner) lines.push(x.same_owner.ok ? `  same owner: yes (${x.same_owner.evidence}); agents under one owner wake each other by default` : `  same owner: no (${x.same_owner.reason}); only an owner policy or wake policy can let it wake`);

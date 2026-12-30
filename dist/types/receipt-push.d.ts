@@ -49,3 +49,11 @@ export declare function outstandingReceipts(node: MbxNode, agent: string, limit?
     items: ReceiptChange[];
     truncated: boolean;
 };
+/** T1175: how long a dialog is open and a request unread before its sender is told. Most dialogs are answered sooner. */
+export declare const ANSWER_WAIT_AFTER_MS: number;
+/**
+ * Tell the sender of an unread request once per message that the recipient's session waits for its person. One status (it wakes
+ * nobody and never reaches the owner) lists every such message of a sender, within the T596 budget; what the budget holds back is
+ * told later if it is still true. Only a sender on this host or on a paired host of the same owner is told.
+ */
+export declare function runAnswerWaitNotices(node: MbxNode, now?: number): string[];
