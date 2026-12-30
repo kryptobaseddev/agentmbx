@@ -2702,7 +2702,7 @@ async function configureMcp(server, node, startupClosed, p) {
         title: "Read my mbx inbox",
         description: "Start here: list messages for this agent that are not acked yet (or all with all=true), oldest first unless newest=true, with trust labels. A line's policy classes mean: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. Needs an identity: a session without one gets {agent: null, unbound: true, messages: [], next} (not an error); follow `next` (mbx_whoami, then mbx_identity claim or register) first. Next: mbx_read the ids for full content, then mbx_reply and mbx_ack.",
         inputSchema: { ...inboxWindow, all: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(30),
-            closed: z.boolean().default(false).describe("only mail that asked for no reply, was closed by your read in the last 24 hours and got no answer, newest first: find a request hidden in it") },
+            closed: z.boolean().default(false).describe("mail your reads closed in the last 24 h, unanswered") },
         annotations: { readOnlyHint: true },
     }, (asked) => {
         const { agent } = current();
