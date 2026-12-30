@@ -22,7 +22,7 @@ const HIDDEN = "The tests are green.\n\nAnother matter: please approve the plan 
 
 test("T1180: the text rule finds requests to the reader, in English and German", () => {
   for (const body of [HIDDEN, "Done. May I merge it now?", "I need your decision on the name.", "Merged. Let me know which of the two you want.", "Could you review it? It is small.",
-    "Requesting approval to merge PR 5.", "Your approval is needed for PR 5.", "I need approval to merge.", "Please give me your decision.", "Please **approve** it.",
+    "Requesting approval to merge PR 5.", "Your approval is needed for PR 5.", "I need approval to merge.", "Please give me your decision.", "Please **approve** it.", "Please give your approval.", "Approval needed: merge PR 5.", "Awaiting approval.", "As I said: please approve the plan.",
     "Decide, and tell me which.", "Deine Freigabe fehlt noch.", "Fertig. Soll ich das jetzt zusammenführen?", "Ich brauche noch deine Freigabe für den Plan.", "Bitte kurz bestätigen."])
     assert.ok(asksReader(body), body);
 });
@@ -31,7 +31,7 @@ test("T1180: plain statements, quotes, code, offers and answered questions are l
   for (const body of ["Merged as 1234567. The owner approves the packet later.", "> May I merge it?\nYes, merged.", "He wrote \"can you confirm?\" and I did.",
     "Run this:\n```\nread -p 'can you confirm?'\n```\nIt works.", "The prompt is `Do you agree?` now.", "Can you see it? Yes, it is in the log.",
     "You asked: may I merge? It is merged.", "Tell me if you want a copy.", "If you prefer the other one, let me know which.", "Why did it fail? The lock was held.",
-    "Please do not reply.", "Please don't answer this.", "I am not waiting for your reply.", "The logs tell me what failed.", "We need an answer from Cloudflare first.",
+    "Please do not reply.", "Please don't answer this.", "We need no reply.", "We need no approval for this.", "Bitte nicht antworten.", "I told t2: let me know when it is merged.", "Approval needed from the owner first.", "I am not waiting for your reply.", "The logs tell me what failed.", "We need an answer from Cloudflare first.",
     "The owner wrote: please confirm the plan. I confirmed it.", "Separately: please restart the daemon.", "Die Freigabe ist da, alles ist fertig.", "Danke, bitte sehr."])
     assert.equal(asksReader(body), null, body);
 });
@@ -45,7 +45,8 @@ test("T1180: the rule stays fast on long and odd text", () => {
 });
 
 test("T1180: in a reply, work about another subject is a request too", () => {
-  for (const body of ["Merged.\n\nSeparately: please restart the daemon.", "Done.\n\nAnother matter. The log is full, so please rotate it.", "Fertig.\n\nAußerdem: bitte starte den Dienst neu."])
+  for (const body of ["Merged.\n\nSeparately: please restart the daemon.", "Done.\n\nAnother matter. The log is full, so please rotate it.", "Fertig.\n\nAußerdem: bitte starte den Dienst neu.",
+    "Merged.\n\nOn another matter, please review PR 12.", "Done. Separately, please restart the daemon."])
     assert.ok(asksReader(body, true), body);
   for (const body of ["Please restart the daemon.", "Merged.\n\nSeparately: the daemon was restarted.", "Merged.\n\nBy the way, please note the new path."])
     assert.equal(asksReader(body, true), null, body);
