@@ -1,4 +1,5 @@
 // T16034 (cleocode): ask over a stand-in Nexus on loopback, answer with a software passkey. Nexus cannot sign for a phone.
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -9,7 +10,7 @@ import { join } from "node:path";
 import { generateKeyPair, verifyData } from "../src/crypto.ts";
 import { hostRequestMessage, writeNexusLink } from "../src/nexus-presence.ts";
 import { MbxNode } from "../src/node.ts";
-import { approveOnPhone, type NexusDeps } from "../src/owner-approval-nexus.ts";
+import { approveOnPhone, sessionPresenceConsentCandidate, type NexusDeps } from "../src/owner-approval-nexus.ts";
 import { requestHash, toB64u, type ApprovalAction, type ApprovalRequest } from "../src/owner-approval.ts";
 import { createOwnerKey } from "../src/owner.ts";
 import { phone, SITE } from "./fixtures/phone.ts";
@@ -17,7 +18,7 @@ import { phone, SITE } from "./fixtures/phone.ts";
 const ENROLMENT = "0f0e0d0c-1111-4222-8333-000000000001";
 type Upload = { request: ApprovalRequest; sig: string };
 /** What the stand-in Nexus does; each test changes one thing. */
-interface Behaviour { account: string; origin: string; revoked: boolean; failPosts: number; policyDown: boolean; respond: (u: Upload) => { status: string; proof: unknown } | number }
+interface Behaviour { candidate?: unknown; account: string; origin: string; revoked: boolean; failPosts: number; policyDown: boolean; respond: (u: Upload) => { status: string; proof: unknown } | number }
 
 async function setup(t: { after: (f: () => unknown) => void }, owner = true) {
   const home = mkdtempSync(join(tmpdir(), "mbx-phone-")), node = new MbxNode(home, { host: "alpha" });
@@ -32,6 +33,7 @@ async function setup(t: { after: (f: () => unknown) => void }, owner = true) {
       const h = (k: string) => String(req.headers[`x-nexus-host-${k}`]), target = req.url!;
       const message = hostRequestMessage({ method: req.method!, target, timestamp: h("timestamp"), nonce: h("nonce") });
       if (h("enrolment") !== ENROLMENT || !verifyData(node.key.publicKey, Buffer.from(message), Buffer.from(h("signature"), "base64url").toString("base64"))) { unsigned.push(target); return send(401); }
+      if (target === `/v1/host/enrolments/${ENROLMENT}/session-presence-consent`) return send(200,n.candidate);
       if (target === "/v1/host/owner-authenticators") return n.policyDown ? send(503)
         : send(200, { account_id: n.account, origin: n.origin, rp_id: SITE.rpId, approvers: n.revoked ? [] : [{ id: p.approver.id, raw_id: p.approver.credential_id, public_key_spki: p.approver.public_key }] });
       if (req.method === "POST" && target === "/v1/host/owner-approvals") {
@@ -154,4 +156,26 @@ test("T16034: another account than the first one is refused, and an unlinked hos
   const before = f.uploads.length;
   assert.deepEqual(await f.ask({ sites: {} }), { ok: false, reason: "this computer is not signed in to CLEO" });
   assert.equal(f.uploads.length, before);
+});
+
+test("session status consent discovery signs exact GET, validates identity/generation and never creates an approval", async (t) => {
+  const f = await setup(t);
+  const expected = { organization_id:randomUUID(), owner_id:randomUUID(), device_id:randomUUID(), minimum_epoch:2 };
+  const observed=f.deps.now!();
+  const {minimum_epoch:_min,...identity}=expected;
+  const candidate={status:"eligible",...identity,api_url:f.api,enrolment_id:ENROLMENT,host_name:"alpha",
+    host_key:toB64u(f.node.key.publicKey),key_epoch:2,enabled:false,can_bind:false,can_disable:false,
+    observed_at:new Date(observed).toISOString(),expires_at:new Date(observed+30_000).toISOString()};
+  f.n.candidate=candidate;
+  assert.deepEqual(await sessionPresenceConsentCandidate(f.node,expected,f.deps),candidate);
+  for (const altered of [{owner_id:randomUUID()},{organization_id:randomUUID()},{device_id:randomUUID()},{enrolment_id:randomUUID()},
+    {host_key:toB64u(generateKeyPair().publicKey)},{api_url:"https://other.test"},{host_name:"elsewhere"},{key_epoch:1},
+    {expires_at:new Date(observed-1).toISOString()},{enabled:true,can_disable:false},{extra:"not accepted"}]) {
+    f.n.candidate={...candidate,...altered};
+    assert.equal((await sessionPresenceConsentCandidate(f.node,expected,f.deps)).status,"unknown",JSON.stringify(altered));
+  }
+  f.n.candidate={status:"ambiguous",reason:"duplicate-host-or-device"};
+  assert.deepEqual(await sessionPresenceConsentCandidate(f.node,expected,f.deps),f.n.candidate);
+  assert.deepEqual([f.uploads,f.unsigned,f.ran],[[],[],[]]);
+  assert.equal((f.node.store.db.prepare("SELECT count(*) AS n FROM owner_approvals").get() as {n:number}).n,0);
 });
