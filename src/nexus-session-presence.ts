@@ -17,6 +17,15 @@ export interface SessionPresenceBody {
   agent: string; mailbox: string; holder_session_epoch: string; heartbeat_at: string; expires_at: string; nonce: string; state: "active";
 }
 export interface SignedSessionPresence { body: SessionPresenceBody; body_sha256: string; signature: string }
+/** V2 asserts a successful exact holder-fenced personal inbox check, which may be empty.
+ * This is not a message-content read, acknowledgment, wake, lease renewal or permission.
+ */
+export interface MailboxCheckBody extends Omit<SessionPresenceBody, "version"> {
+  version: "agentmbx.session-presence/v2";
+  mailbox_checked_at: string;
+}
+export interface SignedMailboxCheck { body: MailboxCheckBody; body_sha256: string; signature: string }
+type SignedPresenceBody = SessionPresenceBody | MailboxCheckBody;
 /** Must be established by an authenticated Nexus enrollment handshake; never derived from host display name or saved inventory. */
 export interface SessionPresenceAuthority {
   organization_id: string; owner_id: string; device_id: string; enrolment_id: string; host_name: string;
@@ -54,9 +63,9 @@ function holderEpoch(lease: IdentityLease, native: NativeSession): string | null
   })).digest("hex");
 }
 
-export const sessionPresenceDigest = (body: SessionPresenceBody): string => createHash("sha256").update(canonical(body)).digest("hex");
-export const sessionPresenceMessage = (body: SessionPresenceBody, digest: string): string =>
-  ["nexus-session-presence/v1", "POST", SESSION_PRESENCE_PATH, body.heartbeat_at, body.nonce, digest].join("\n");
+export const sessionPresenceDigest = (body: SignedPresenceBody): string => createHash("sha256").update(canonical(body)).digest("hex");
+export const sessionPresenceMessage = (body: SignedPresenceBody, digest: string): string =>
+  [body.version === "agentmbx.session-presence/v2" ? "nexus-session-presence/v2" : "nexus-session-presence/v1", "POST", SESSION_PRESENCE_PATH, body.heartbeat_at, body.nonce, digest].join("\n");
 
 /**
  * Build a bounded observed-liveness receipt only for an exact native held session. The fresh PID read
@@ -272,4 +281,28 @@ export function mailboxCheckForProof(node: LocalNode, proof: SignedSessionPresen
   const check = storedMailboxCheck(node, proof.body.agent);
   return check && check.holder_session_epoch === proof.body.holder_session_epoch &&
       check.checked_at_ms <= now && check.checked_at_ms >= now - SESSION_LEASE_MAX_MS ? check : null;
+}
+
+/** Separately versioned v2 signer, explicitly disabled by default. Build a fresh real holder proof first;
+ * only a recent exact same-epoch actual check may be included. Neither a v1 heartbeat nor inventory,
+ * transport acceptance, message arrival or old/rebound check is converted to actual mailbox evidence.
+ * No posting is wired until Nexus supports its own versioned durable commit and gate.
+ */
+export function buildMailboxCheckReceipt(node: LocalNode, authority: SessionPresenceAuthority | null, agent: string,
+  opts: {enabled?: boolean; nowMs?: number} = {}): SignedMailboxCheck | null {
+  if (opts.enabled !== true) return null;
+  const now = opts.nowMs ?? Date.now();
+  const session = buildSessionPresenceReceipt(node, authority, agent, {nowMs: now});
+  if (!session) return null;
+  try {
+    const check = mailboxCheckForProof(node,session,now);
+    if (!check) return null;
+    const expires = Math.min(Date.parse(session.body.expires_at), check.checked_at_ms + SESSION_LEASE_MAX_MS);
+    if (!(expires > now && expires > Date.parse(session.body.heartbeat_at) && expires > check.checked_at_ms)) return null;
+    const body: MailboxCheckBody = { ...session.body, version: "agentmbx.session-presence/v2",
+      mailbox_checked_at: new Date(check.checked_at_ms).toISOString(), expires_at: new Date(expires).toISOString() };
+    const body_sha256 = sessionPresenceDigest(body);
+    const signature = Buffer.from(signData(node.key.privateKey,sessionPresenceMessage(body,body_sha256)),"base64").toString("base64url");
+    return {body,body_sha256,signature};
+  } catch { return null; }
 }

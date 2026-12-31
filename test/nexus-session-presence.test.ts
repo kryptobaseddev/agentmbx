@@ -12,7 +12,7 @@ import { IdentityLeases } from "../src/identity-leases.ts";
 import { readProcsFresh } from "../src/proc.ts";
 import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { hostRequestMessage } from "../src/nexus-presence.ts";
-import { captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
+import { buildMailboxCheckReceipt, type MailboxCheckBody, captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
 
 // Shared synthetic Nexus verifier vector (public key/signature only).
 const vector: SessionPresenceBody = {
@@ -33,6 +33,15 @@ const vector: SessionPresenceBody = {
 test("cross-repo canonical signed session vector", () => {
   assert.equal(sessionPresenceDigest(vector), "607668119ab5958b592a4e7fa33930778b508b1c2ede7311d731c18ba49f26e2");
   assert.equal(verifyData("6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw", sessionPresenceMessage(vector, "607668119ab5958b592a4e7fa33930778b508b1c2ede7311d731c18ba49f26e2"), "xdDfG8buFL64JAEuD1jgH-UFAaFIubFvGzFTcPwiOiHvSEoid6wOyax0TdLohg7-Z-FJxBL4zruhkWl7tXqGBQ"), true);
+});
+
+test("cross-repo v2 exact check vector uses separate domain and canonical checked time", () => {
+  const body: MailboxCheckBody = {...vector,version:"agentmbx.session-presence/v2",mailbox_checked_at:"2026-12-31T19:20:03.000Z",nonce:"fixture_nonce_00000002"};
+  const digest="ce09ea7f6c752b715c7c62a3115678fc8959bbc54608cf9c8b6f624bc3086f28";
+  const sig="nnIoKf8CoOmZYac3BSc046OMJYY7Xk2O9rX3TLEDwz0r5DOYekOXxDFFDD97EQNv0uzhwtzoPA9kxrAMi0F1Bg";
+  assert.equal(sessionPresenceDigest(body),digest);
+  assert.equal(verifyData("6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",sessionPresenceMessage(body,digest),sig),true);
+  assert.equal(verifyData("6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",sessionPresenceMessage(vector,digest),sig),false);
 });
 
 test("signs only the actual current local lease and verified native holder, not inventory or a parked question", () => {
@@ -271,11 +280,19 @@ test("exact held personal mailbox check coalesces and rejects errors, stale leas
     assert.equal(capture(empty,{...caller,agent:"other"}),null);
     assert.equal(capture(empty,{...caller,sessionId:"other-session"}),null);
     assert.equal(capture(empty,{...caller,keyFp:"another-key"}),null);
+    assert.equal(buildMailboxCheckReceipt(node,authority,"lead",{enabled:true,nowMs:now}),null,"unobserved holder is not a mailbox check");
     const check=capture(); assert.ok(check);
     assert.equal(commitMailboxCheck(node,check,now),true);
     assert.equal(commitMailboxCheck(node,check,now),false,"single process capture");
     const proof=buildSessionPresenceReceipt(node,authority,"lead",{nowMs:now}); assert.ok(proof);
     assert.deepEqual(mailboxCheckForProof(node,proof,now),check);
+    assert.equal(buildMailboxCheckReceipt(node,authority,"lead",{nowMs:now}),null,"default disabled");
+    const v2=buildMailboxCheckReceipt(node,authority,"lead",{enabled:true,nowMs:now}); assert.ok(v2);
+    assert.equal(v2.body.mailbox_checked_at,new Date(now).toISOString());
+    assert.equal(v2.body.version,"agentmbx.session-presence/v2");
+    assert.equal(v2.body.holder_session_epoch,proof.body.holder_session_epoch);
+    assert.ok(verifyData(key.publicKey,sessionPresenceMessage(v2.body,v2.body_sha256),v2.signature));
+    assert.ok(!JSON.stringify(v2).includes("native-session"));
     now+=1000;
     assert.equal(commitMailboxCheck(node,capture(),now),false,"coalesce");
     now+=5000;
@@ -285,6 +302,7 @@ test("exact held personal mailbox check coalesces and rejects errors, stale leas
     assert.equal(commitMailboxCheck(node,pending,now),false,"old holder epoch not committed after rebound");
     const moved=buildSessionPresenceReceipt(node,authority,"lead",{nowMs:now}); assert.ok(moved);
     assert.equal(mailboxCheckForProof(node,moved,now),null);
+    assert.equal(buildMailboxCheckReceipt(node,authority,"lead",{enabled:true,nowMs:now}),null,"old check cannot follow rebound");
     const movedCaller={...caller,sessionId:"moved-session"};
     assert.equal(commitMailboxCheck(node,capture(empty,movedCaller),now),true);
     assert.ok(mailboxCheckForProof(node,moved,now));
@@ -294,6 +312,7 @@ test("exact held personal mailbox check coalesces and rejects errors, stale leas
     now-=600000;
     child.kill(); await once(child,"exit");
     assert.equal(buildSessionPresenceReceipt(node,authority,"lead",{nowMs:now}),null,"process exit cannot sign check");
+    assert.equal(buildMailboxCheckReceipt(node,authority,"lead",{enabled:true,nowMs:now}),null);
     store.db.prepare("UPDATE identity_leases SET released_at=? WHERE name=?").run(now,"lead");
     assert.throws(()=>capture(empty,movedCaller),/lease|identity/i);
     assert.equal(captureMailboxCheck(node,movedCaller,empty,now),null);
