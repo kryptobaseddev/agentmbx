@@ -1,19 +1,32 @@
 // Paired exact named-session presence foundation. No networking here; a future Nexus link handshake must supply
 // the verified owner/device/enrolment/key generation context. Old nexus.json metadata is not authority.
-import { createHash, randomBytes } from "node:crypto";
-import { canonical, signData } from "./crypto.js";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { canonical, fingerprint, signData } from "./crypto.js";
 import { identityGeneration } from "./identity-control.js";
-import { inspectLeaseProcesses } from "./identity-leases.js";
+import { readProcsFresh, recordedStartEpochMs } from "./proc.js";
 import { readNexusLink } from "./nexus-presence.js";
 export const SESSION_PRESENCE_PATH = "/v1/host/session-presence";
 export const SESSION_LEASE_MAX_MS = 60_000;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const positiveInt = (n) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+const inspectFresh = (pids) => new Map([...readProcsFresh(pids)].map(([pid, value]) => [pid, value === "gone" ? { alive: false, start: null } :
+        value === null ? { alive: null, start: null } : { alive: true, start: value.start }]));
+// Unlike the permissive reuse detector, unparseable different birth formats are not positive proof.
+const sameBirth = (recorded, live) => {
+    if (!live)
+        return false;
+    if (recorded === live)
+        return true;
+    const a = recordedStartEpochMs(recorded), b = recordedStartEpochMs(live);
+    return a !== null && b !== null && a === b;
+};
 export const sessionPresenceDigest = (body) => createHash("sha256").update(canonical(body)).digest("hex");
 export const sessionPresenceMessage = (body, digest) => ["nexus-session-presence/v1", "POST", SESSION_PRESENCE_PATH, body.heartbeat_at, body.nonce, digest].join("\n");
 /**
- * Build a signed receipt only for an exact current, native, held session observed on this host.
+ * Build a bounded observed-liveness receipt only for an exact native held session. The fresh PID read
+ * refuses an unreadable process or a store write lock/MCP loop; no cached process evidence is used.
+ * This is not a promise that a process survives beyond the observation.
  * Does not attach/renew/release a lease, resolve a question, grant authority, or send network traffic.
  * CLEO parked owner decisions require a future locally correlated evidence source; never infer from unread mail.
  */
@@ -30,7 +43,7 @@ export function buildSessionPresenceReceipt(node, authority, agent, deps = {}) {
         return null;
     try {
         const readLease = () => node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent);
-        const readSession = (lease) => node.store.db.prepare("SELECT pid,pid_start FROM sessions WHERE agent=? AND cli=? AND session_id=?").get(agent, lease.cli, lease.session_id);
+        const readSession = (lease) => node.store.db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE agent=? AND cli=? AND session_id=?").get(agent, lease.cli, lease.session_id);
         const lease = readLease();
         if (!lease || lease.released_at !== null || !lease.token || !positiveInt(lease.holder_pid) || !lease.holder_start ||
             !lease.session_id || lease.session_id.startsWith("mcp-") || node.store.get(`identity-conflict:${agent}`) !== undefined ||
@@ -40,11 +53,11 @@ export function buildSessionPresenceReceipt(node, authority, agent, deps = {}) {
         if (expiry <= now)
             return null;
         const native = readSession(lease);
-        if (!native || !positiveInt(native.pid) || !native.pid_start)
+        if (!native || !positiveInt(native.pid) || !native.pid_start || !native.session_key || fingerprint(native.session_key) !== lease.key_fp)
             return null;
-        const processes = (deps.inspect ?? inspectLeaseProcesses)([lease.holder_pid, native.pid]);
+        const processes = (deps.inspect ?? inspectFresh)([lease.holder_pid, native.pid]);
         const holder = processes.get(lease.holder_pid), session = processes.get(native.pid);
-        if (holder?.alive !== true || holder.start !== lease.holder_start || session?.alive !== true || session.start !== native.pid_start)
+        if (holder?.alive !== true || !sameBirth(lease.holder_start, holder.start) || session?.alive !== true || !sameBirth(native.pid_start, session.start))
             return null;
         // Re-read the lease/session after the process evidence: a takeover, release, renewal or rebound native session
         // must not sign the old snapshot. The next presence tick can observe the new holder.
@@ -52,9 +65,15 @@ export function buildSessionPresenceReceipt(node, authority, agent, deps = {}) {
         if (!current || canonical(current) !== canonical(lease) || canonical(currentSession ?? null) !== canonical(native) ||
             node.store.get(`identity-conflict:${agent}`) !== undefined)
             return null;
-        const generation = identityGeneration(lease.token), nonce = deps.nonce?.() ?? randomBytes(24).toString("base64url");
-        if (!generation || !/^[0-9a-f]{64}$/.test(generation) || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce))
+        const leaseGeneration = identityGeneration(lease.token), nonce = deps.nonce?.() ?? randomBytes(24).toString("base64url");
+        if (!leaseGeneration || !/^[0-9a-f]{64}$/.test(leaseGeneration) || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce))
             return null;
+        // moveSession and adoptKey preserve the lease token. Bind its opaque generation to the exact
+        // native session, verified control-key fingerprint and both process births, without publishing any of them.
+        const generation = createHmac("sha256", Buffer.from(leaseGeneration, "hex")).update(canonical({
+            domain: "agentmbx.holder-session/v1", cli: lease.cli, session: lease.session_id, control: lease.key_fp,
+            holder_pid: lease.holder_pid, holder_start: lease.holder_start, native_pid: native.pid, native_start: native.pid_start,
+        })).digest("hex");
         const body = {
             version: "agentmbx.session-presence/v1", organization_id: authority.organization_id, owner_id: authority.owner_id,
             device_id: authority.device_id, enrolment_id: authority.enrolment_id, host_key_epoch: authority.host_key_epoch,
