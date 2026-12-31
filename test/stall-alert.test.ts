@@ -83,6 +83,7 @@ test("T801 (B6): a woken work message left unread past the threshold is marked u
 
 test("T1184: a session that waits for its person is reported as waiting since when, and a real stall is still reported", (t) => {
   const { n, pending, alerts } = world(t), agent = "alpha-worker", dir = join(n.home, "claude-profile");
+  n.syncOwner();
   bindWakeLease(n, { agent, cli: "claude", session_id: "thread-1", pid: process.pid });
   rememberClaudeDir(n.store, process.pid, { CLAUDE_CONFIG_DIR: dir }, n.home);
   mkdirSync(join(dir, "sessions"), { recursive: true });
