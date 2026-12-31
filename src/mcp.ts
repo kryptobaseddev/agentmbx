@@ -1806,7 +1806,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     if (generation !== undefined) {
       const state = current();
       const issued = project && state.leaseToken && !state.coUse
-        ? identityClaim(node.store.db, state.agent, state.leaseToken, env.cli, state.sessionId, resolveProject(project).key) : null;
+        ? identityClaim(node.store.db, state.agent, state.leaseToken, env.cli, resolveProject(project).key) : null;
       // The lease row decides too: a claim made outside any project replaces the token and leaves the old record behind.
       if (!issued || issued.generation !== generation || issued.seat_epoch !== expected
         || !node.store.db.prepare("SELECT 1 FROM identity_leases WHERE name=? AND token=?").get(state.agent, state.leaseToken!))

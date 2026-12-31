@@ -12,8 +12,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { canonical, signData, ulid } from "../src/crypto.ts";
 import { runRpcVerb } from "../src/daemon-rpc.ts";
 import { identityReceiptJson } from "../src/cli-ops.ts";
-import type { IdentityControlReceipt } from "../src/identity-control.ts";
-import { inspectLeaseProcess } from "../src/identity-leases.ts";
+import { findIdentityControl, publishIdentityControl, type IdentityControlReceipt } from "../src/identity-control.ts";
+import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
+import { listIdentityStatus } from "../src/identity-status.ts";
 import { GLOBAL_SCOPE, leadState, localLeadSeat, makeLeadMode, storeLeadMode } from "../src/lead-seat.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
@@ -25,7 +26,7 @@ import { registerIdentity } from "../src/registry.ts";
 const bin = join(import.meta.dirname, "../bin/agentmbx.js");
 const DEAD = 2_000_000_000; // no such pid: the holder's process is gone
 
-function fixture(t: { after: (fn: () => Promise<void>) => void }, cli: "claude" | "codex") {
+function fixture(t: { after: (fn: () => Promise<void>) => void }, cli: "claude" | "codex" | "kimi") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mbx-seat-epoch-")));
   const home = join(root, "home"), project = join(root, "project");
   mkdirSync(project);
@@ -340,15 +341,16 @@ function moving(f: ReturnType<typeof fixture>) {
       return (r as R).isError ? { code: errCode(r) } : { code: null, released: out(r).released, seat_epoch: out(r).seat_epoch };
     }
     const session = lease(f, name).session_id;
+    const { cli } = f.node.store.db.prepare("SELECT cli FROM identity_leases WHERE name=?").get(name) as { cli: string };
     if (via === "rpc") {
       const r = await runRpcVerb(f.node, { v: 1, id: "release", verb: "identity.release", deadline_ms: 8000,
-        args: { cli: "claude", session, expected_epoch: epoch, ...(generation ? { expected_generation: generation } : {}) } },
+        args: { cli, session, expected_epoch: epoch, ...(generation ? { expected_generation: generation } : {}) } },
       process.pid, Date.now() + 8000, { start: inspectLeaseProcess(process.pid).start!, wanted: [] });
       if (!r.ok) return { code: r.error.code };
       const d = r.data as { seat_epoch: unknown; identity: { released: unknown } };
       return { code: null, released: d.identity.released, seat_epoch: d.seat_epoch };
     }
-    return new Promise((res) => execFile(process.execPath, [bin, "identity", "release", "--cli", "claude", "--session", session, "--expected-epoch", String(epoch),
+    return new Promise((res) => execFile(process.execPath, [bin, "identity", "release", "--cli", cli, "--session", session, "--expected-epoch", String(epoch),
       ...(generation ? ["--expected-generation", generation] : []), "--json"], { cwd: f.project, env: { ...process.env, MBX_HOME: f.home, AGENTMBX_DEV: "1", MBX_NO_DESKTOP: "1" } },
     (_e, stdout) => { const j = JSON.parse(stdout); res(j.error_code ? { code: j.error_code } : { code: null, released: j.identity?.released, seat_epoch: j.seat_epoch }); }));
   };
@@ -417,6 +419,28 @@ test("T1183: a co-using sibling, a renamed mailbox and a replaced lease cannot u
   f.node.store.db.prepare("UPDATE identity_leases SET token='replaced' WHERE name='seat-renamed'").run();
   assert.equal((await m.release("mcp", holder, "seat-renamed", own.seat_epoch, own.generation)).code, "LEAD_CLAIM_STALE");
   assert.equal(lease(f, "seat-renamed").released_at, null);
+});
+
+test("T1185: a mailbox claimed under a provisional session can be handed back at once when the session gets its real id", async t => {
+  const f = fixture(t, "kimi"), c = await f.connect(), name = "seat-moved", m = moving(f);
+  await f.call(c, "mbx_identity", { action: "register", name, role: "lead" });
+  for (const via of ["cli", "rpc", "mcp"]) {
+    assert.equal(out(await f.call(c, "mbx_identity", { action: "claim", name })).agent, name);
+    const proof = await m.proofOf(c, name), before = lease(f, name).session_id, real = `session-${via}`;
+    assert.equal(proof.seat_epoch, 0);
+    // What the hook does at the next prompt: the lease moves, and the control endpoint is published for the real id.
+    const { token } = f.node.store.db.prepare("SELECT token FROM identity_leases WHERE name=?").get(name) as { token: string };
+    new IdentityLeases(f.node.store).moveSession(name, token, real);
+    publishIdentityControl(f.node.store, { ...findIdentityControl(f.node.store, "kimi", before), session_id: real });
+    assert.deepEqual([lease(f, name).session_id, findIdentityControl(f.node.store, "kimi", real).lease_session_id], [real, real]);
+    // No tool call of the session comes between: its server has not noticed the new id.
+    const listed = listIdentityStatus(f.home, { project: f.project, releaseFor: name }) as unknown as { release_proof: unknown };
+    assert.deepEqual(listed.release_proof, proof, via);
+    assert.equal((await m.release(via, c, name, 0, "0".repeat(64))).code, "LEAD_CLAIM_STALE", `${via}: another generation is still refused`);
+    assert.equal(lease(f, name).released_at, null);
+    assert.deepEqual(await m.release(via, c, name, 0, proof.generation), { code: null, released: true, seat_epoch: 0 }, via);
+    assert.notEqual(lease(f, name).released_at, null);
+  }
 });
 
 test("T1033: missing original proof stays missing and never backfills from the current head", async t => {

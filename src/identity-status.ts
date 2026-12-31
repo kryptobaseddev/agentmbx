@@ -158,7 +158,7 @@ export function listIdentityStatus(home: string, options: { now?: number; inspec
     }
     if (releaseFor && options.project && inProject.has(releaseFor)) {
       const lease = leases.find(l => l.name === releaseFor && l.released_at === null);
-      if (lease) proof = identityClaim(db, releaseFor, lease.token, lease.cli, lease.session_id, resolveProject(options.project).key);
+      if (lease) proof = identityClaim(db, releaseFor, lease.token, lease.cli, resolveProject(options.project).key);
     }
     for (const r of db.prepare(`SELECT agent,cli,session_id,pid,pid_start,updated_at FROM sessions${byAgent} ORDER BY updated_at DESC`).all(...args) as unknown as SessionRow[])
       sessionRows.push(r);
