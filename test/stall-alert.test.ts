@@ -11,7 +11,10 @@ import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 import { noteProject } from "../src/registry.ts";
 import { alertLeadOfStall, dispatchWakes, flagUntakenWakes, STALL_ALERT_MS, UNTAKEN_AFTER_MS, type PendingRow } from "../src/wake.ts";
+import { untakenWakeWarnings } from "../src/liveness.ts";
 import { receiptLine, recipientReceipts } from "../src/receipts.ts";
+import { rememberClaudeDir } from "../src/answer-wait.ts";
+import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { bindWakeLease } from "./helpers/wake-lease.ts";
 
 function world(t: TestContext) {
@@ -68,13 +71,71 @@ test("T801 (B6): a woken work message left unread past the threshold is marked u
   assert.equal(noteOf(note.id), null, "status mail never counts");
   assert.equal(noteOf(fresh.id), null, "a recent wake is still within its window");
   const [alert] = alerts();
-  assert.match(alert.subject, /Stuck session: alpha-worker was woken/);
+  assert.match(alert.subject, /^Mail not taken up: alpha-worker was woken/, "nobody says whether it waits, so it is not called stuck");
+  assert.match(alert.body, /may be stuck; it is unknown whether it waits for an answer from its person/);
   assert.match(alert.body, new RegExp(work.id));
   assert.ok(!alert.body.includes("secret-body"));
   assert.match(receiptLine({ address: "alpha-worker@testhost", state: "notified", note: "untaken", updated_at: woken } as never), /untaken \(a session was woken/);
   assert.deepEqual(flagUntakenWakes(n), [], "flagged once");
   n.markRead([{ id: work.id }], "alpha-worker");
   assert.equal(noteOf(work.id), null, "reading it clears untaken");
+});
+
+test("T1184: a session that waits for its person is reported as waiting since when, and a real stall is still reported", (t) => {
+  const { n, pending, alerts } = world(t), agent = "alpha-worker", dir = join(n.home, "claude-profile");
+  n.syncOwner();
+  bindWakeLease(n, { agent, cli: "claude", session_id: "thread-1", pid: process.pid });
+  rememberClaudeDir(n.store, process.pid, { CLAUDE_CONFIG_DIR: dir }, n.home);
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  const since = Date.now() - 40 * 60_000, procStart = inspectLeaseProcess(process.pid).start;
+  const status = (o: Record<string, unknown>) => writeFileSync(join(dir, "sessions", `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: "thread-1", procStart, statusUpdatedAt: since, ...o }));
+  const work = pending("request");
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note=NULL WHERE msg_id=?").run(work.id);
+  status({ status: "waiting", waitingFor: "input needed" });
+  assert.deepEqual(flagUntakenWakes(n, Date.now() + UNTAKEN_AFTER_MS + 1), [{ agent, count: 1 }]);
+  const [a] = alerts();
+  assert.equal(a.subject, "Waiting for its person: alpha-worker has unread work");
+  assert.match(a.body, new RegExp(`${work.id}.*waiting for an answer from its person since ${new Date(since).toISOString().slice(0, 19)}Z`));
+  assert.doesNotMatch(a.subject + a.body, /stuck/i);
+  assert.match(untakenWakeWarnings(n).get(agent)!, /untaken .*waiting for an answer from its person since/);
+  assert.equal(alertLeadOfStall(n, agent, [pending("task")], Date.now(), "stalled"), null, "one per window");
+  status({ status: "idle" });
+  assert.equal(alertLeadOfStall(n, agent, [pending("task")], Date.now(), "untaken"), "alpha-lead", "the wait does not hold back a real stall");
+  assert.match(alerts()[1].subject, /^Stuck session: alpha-worker/);
+  assert.match(untakenWakeWarnings(n).get(agent)!, /the session may be stuck/);
+});
+
+test("T1184: a session that hangs after its question was answered is reported as stuck, once, for the mail flagged during the wait", (t) => {
+  const { n, pending, alerts } = world(t), agent = "alpha-worker", dir = join(n.home, "claude-profile"), MIN = 60_000;
+  n.syncOwner();
+  bindWakeLease(n, { agent, cli: "claude", session_id: "thread-1", pid: process.pid });
+  rememberClaudeDir(n.store, process.pid, { CLAUDE_CONFIG_DIR: dir }, n.home);
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  const procStart = inspectLeaseProcess(process.pid).start, T = Date.now() + UNTAKEN_AFTER_MS + 1;
+  const status = (o: Record<string, unknown>) => writeFileSync(join(dir, "sessions", `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: "thread-1", procStart, statusUpdatedAt: Date.now() - 40 * MIN, ...o }));
+  const work = pending("request"), subjects = () => alerts().map((a) => a.subject.split(":")[0]);
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note=NULL WHERE msg_id=?").run(work.id);
+  const open = { status: "waiting", waitingFor: "input needed" };
+  status(open);
+  assert.deepEqual(flagUntakenWakes(n, T), [{ agent, count: 1 }]);
+  flagUntakenWakes(n, T + 40 * MIN);
+  assert.deepEqual(subjects(), ["Waiting for its person"], "a long wait is not repeated for the same mail");
+  status({ status: "busy" });
+  flagUntakenWakes(n, T + 41 * MIN);
+  flagUntakenWakes(n, T + 50 * MIN);
+  assert.equal(alerts().length, 1, "it gets time to read its mail");
+  status(open); flagUntakenWakes(n, T + 51 * MIN); // a second question starts the time over
+  status({ status: "busy" }); flagUntakenWakes(n, T + 52 * MIN);
+  flagUntakenWakes(n, T + 60 * MIN);
+  assert.equal(alerts().length, 1);
+  assert.deepEqual(flagUntakenWakes(n, T + 68 * MIN), []);
+  assert.deepEqual(subjects(), ["Waiting for its person", "Stuck session"]);
+  assert.ok(alerts()[1].body.includes(work.id));
+  flagUntakenWakes(n, T + 120 * MIN);
+  assert.equal(alerts().length, 2, "once");
+  assert.equal(n.store.get("waited:alpha-worker"), undefined);
 });
 
 test("a live channel heartbeat never turns untaken work back into new mail", (t) => {

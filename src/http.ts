@@ -25,7 +25,7 @@ import { version } from "./version.ts";
 import { isStoreBusy } from "./store.ts";
 import { rotationLog, saveRotationLog, type SignedRotation } from "./key-rotation.ts";
 import { storedPolicies, acceptSigned, policyUnexpired, type AnyRecord, type Signed } from "./policy.ts";
-import { acceptReceipt, dueReceipts, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.ts";
+import { acceptReceipt, acceptWaits, dueReceipts, dueWaits, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.ts";
 import { listIdentityStatus, type IdentityStatus } from "./identity-status.ts";
 import { projectKeyAsync } from "./project-key.ts";
 import { acceptPeerProjects, signedProjects } from "./project-directory.ts";
@@ -556,8 +556,9 @@ export function startServer(node: MbxNode, port = node.config.port, bind = node.
       }
       if (req.method === "POST" && url.pathname === "/v1/receipts") {
         // Delivery receipts for mail this host sent (T218): each is signed by the recipient host, which must be this peer.
-        const { receipts } = JSON.parse(body) as { receipts: unknown[] };
+        const { receipts, waits } = JSON.parse(body) as { receipts: unknown[]; waits?: unknown };
         if (!Array.isArray(receipts) || receipts.length > RECEIPT_BATCH) return send(400, { error: `bad batch: receipts must be an array of at most ${RECEIPT_BATCH}` });
+        if (waits !== undefined) acceptWaits(node, peer, waits); // T1184
         return send(200, { results: receipts.map((r) => acceptReceipt(node, r, peer)) });
       }
       if (req.method === "POST" && url.pathname === "/v1/policy") {
@@ -682,6 +683,19 @@ export async function flushReceipts(node: MbxNode, now = Date.now()): Promise<{ 
     }
   }
   return { sent, deferred };
+}
+
+const waitsTold = new WeakMap<MbxNode, Set<string>>();
+/** T1184: tell paired hosts of the same owner which of their unread messages wait for this host's person, and once that none
+ *  does any more. Apart from the receipts, so it can hold none back; a lost report is repeated or lapses there. */
+export async function sendAnswerWaits(node: MbxNode, now = Date.now()): Promise<void> {
+  const due = dueWaits(node, now), told = waitsTold.get(node) ?? new Set<string>();
+  waitsTold.set(node, told);
+  await Promise.all([...new Set([...due.keys(), ...told])].map(async (host) => {
+    const waits = due.get(host) ?? [], peer = node.approvedPeer(host);
+    if (waits.length) told.add(host); else told.delete(host);
+    if (peer) try { await post(node, peer.addr, "/v1/receipts", { receipts: [], waits }); } catch { /* offline or older */ }
+  }));
 }
 
 /** Deliver this host's key rotations to every peer that has not accepted them yet (T030). */

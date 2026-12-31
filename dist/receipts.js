@@ -12,7 +12,7 @@ import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availabil
 import { connectorKey, retryErrorClass } from "./diagnostics.js";
 import { addressesHere, OTHER_COMPUTER } from "./nexus-sender.js";
 import { NEXUS_HOST_RE } from "./owner-approval.js";
-import { remoteReceipts } from "./remote-receipts.js";
+import { remoteReceipts, remoteWaits } from "./remote-receipts.js";
 import { isSlotName } from "./project-slot.js";
 import { projectLabel, projectReader } from "./project-mailbox.js";
 import { peerProjectBySlot } from "./project-directory.js";
@@ -268,6 +268,13 @@ function localDeliveryRows(node, id, summary = false) {
     return node.store.db.prepare(`SELECT d.agent,d.state,d.updated_at,${note} AS note
     FROM deliveries d WHERE d.msg_id=? ORDER BY d.agent`).all(id);
 }
+/** T1175: what an unread copy says about its reader's session. `known` shares one answer between the messages of a mailbox. */
+function waitOf(node, d, now, known) {
+    if ((d.state !== "delivered" && d.state !== "notified") || d.agent === "owner")
+        return {};
+    const waiting = known.waiting ??= answerWait(node, d.agent, now);
+    return waiting.state === "waiting" || (waiting.state === "unknown" && d.note === "untaken") ? { waiting } : {};
+}
 /** `live` shares each mailbox's liveness between the messages of one answer: working it out can read processes and files. */
 export function deliveryReceipts(node, m, now = Date.now(), live = new Map()) {
     const dids = new Map(node.store.db.prepare(`SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d
@@ -279,13 +286,12 @@ export function deliveryReceipts(node, m, now = Date.now(), live = new Map()) {
             live.set(d.agent, seen = d.agent === "owner" ? { state: "live", detail: "the owner" } : mailboxLiveness(node, d.agent, now));
         const unread = d.state === "delivered" || d.state === "notified";
         const behind = unread ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
-        const waiting = unread && d.agent !== "owner" && seen.state !== "offline" && seen.state !== "conflict" ? seen.waiting ??= answerWait(node, d.agent, now) : null;
         return { address: `${d.agent}@${node.host}`, state: d.state, updated_at: d.updated_at, note: d.note, did: dids.get(d.agent) ?? null,
             liveness: `${seen.state}: ${seen.detail}`,
             ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}),
-            ...(waiting?.state === "waiting" || (waiting?.state === "unknown" && d.note === "untaken") ? { waiting } : {}) };
+            ...(seen.state !== "offline" && seen.state !== "conflict" ? waitOf(node, d, now, seen) : {}) };
     });
-    const rows = [...local, ...remoteDeliveryReceipts(node, m)];
+    const rows = [...local, ...remoteDeliveryReceipts(node, m, now)];
     for (const row of rows) {
         const truth = receiptTruth(row);
         if (truth !== row.state)
@@ -293,7 +299,7 @@ export function deliveryReceipts(node, m, now = Date.now(), live = new Map()) {
     }
     return rows;
 }
-function remoteDeliveryReceipts(node, m) {
+function remoteDeliveryReceipts(node, m, now) {
     // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
     const e = JSON.parse(m.envelope), to = addressesHere(node, e, e.to).filter((t) => !t.endsWith(OTHER_COMPUTER));
     const outbox = new Map(node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id).map((o) => [o.host, o]));
@@ -306,9 +312,14 @@ function remoteDeliveryReceipts(node, m) {
         const names = to.filter((t) => t.endsWith(`@${h}`));
         // A signed receipt proves delivery even while the outbox still retries (the peer's answer to the push was lost).
         const got = signed.filter((r) => r.recipient.endsWith(`@${h}`));
+        const waits = got.some((r) => r.state === "delivered" || r.state === "notified") ? remoteWaits(node, h, now) : [];
         const pending = names.filter((n) => !got.some((r) => r.recipient === n));
         return [
-            ...got.map((r) => ({ address: r.recipient, state: r.state, updated_at: r.at, note: r.note, did: r.did, liveness: `${projectBoxNote(node, r.recipient.split("@")[0], h)}on ${target} (signed receipt)` })),
+            ...got.map((r) => {
+                const wait = r.state === "delivered" || r.state === "notified" ? waits.find((w) => w.msg === m.id && w.recipient === r.recipient) : undefined;
+                return { address: r.recipient, state: r.state, updated_at: r.at, note: r.note, did: r.did, liveness: `${projectBoxNote(node, r.recipient.split("@")[0], h)}on ${target} (signed receipt)`,
+                    ...(wait ? { waiting: { state: "waiting", since: wait.since } } : {}) };
+            }),
             ...(got.length && !pending.length ? [] : [{ address: (got.length ? pending : names).join(",") || `*@${h}`, state: o ? "queued" : "handed-over", updated_at: null, note: null, did: null,
                     liveness: o ? `${target}: not accepted yet` : `accepted by ${target}; no receipt from it yet`,
                     ...(o ? { outbox: { attempts: o.attempts, last_error_code: retryErrorClass(o.last_error), next_at: o.next_at } } : {}) }]),
@@ -319,7 +330,7 @@ function remoteDeliveryReceipts(node, m) {
 // "notified" with note "desktop" means only the owner saw a desktop notice: no agent session was told.
 // Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice. "untaken" (T801) means a session
 // wake was accepted but the session has not read the mail for UNTAKEN_AFTER_MS.
-export const receiptLine = (r) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
+export const receiptLine = (r) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? `untaken (a session was woken but has not read it${r.waiting?.state === "waiting" ? "" : "; the session may be stuck"})` : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
     + `${r.wake ? ` · ${r.wake}` : ""}${r.waiting ? ` · ${answerWaitText(r.waiting)}` : ""}`
     + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 const DELIVERY_RANKS = new Set(["queued", "delivered", "notified", "read", "acked"]);
@@ -332,7 +343,7 @@ export const DELIVERY_GUIDANCE = [
     "Ownership stays with this session. Reconnecting does not release it, and this view does not take it over.",
 ];
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export function ownDelivery(node, agent, _now = Date.now(), limit = OWN_DELIVERY_LIMIT) {
+export function ownDelivery(node, agent, now = Date.now(), limit = OWN_DELIVERY_LIMIT) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > OWN_DELIVERY_LIMIT)
         fail("CURSOR_INVALID", "Delivery bounds are invalid");
     const sender = `${agent}@${node.host}`;
@@ -340,16 +351,20 @@ export function ownDelivery(node, agent, _now = Date.now(), limit = OWN_DELIVERY
     const rows = node.store.db.prepare("SELECT id,envelope FROM messages WHERE from_addr=? AND origin='local' ORDER BY id DESC LIMIT ?")
         .all(sender, limit + 1);
     const page = rows.slice(0, limit).reverse();
-    const items = [];
+    const items = [], known = new Map();
     for (const m of page) {
-        const local = localDeliveryRows(node, m.id, true).map((d) => ({ address: `${d.agent}@${node.host}`, state: d.state, note: d.note, outbox: undefined }));
-        for (const r of [...local, ...remoteDeliveryReceipts(node, m)]) {
+        const local = localDeliveryRows(node, m.id, true).map((d) => {
+            if (!known.has(d.agent))
+                known.set(d.agent, {});
+            return { address: `${d.agent}@${node.host}`, state: d.state, note: d.note, outbox: undefined, ...waitOf(node, d, now, known.get(d.agent)) };
+        });
+        for (const r of [...local, ...remoteDeliveryReceipts(node, m, now)]) {
             if (r.state !== "handed-over" && !DELIVERY_RANKS.has(r.state))
                 continue;
             const truth = receiptTruth(r), state = truth === "handed-over" ? "accepted" : truth;
             items.push({
                 id: m.id, peer: r.address, state,
-                ...(state === "notified" && r.note === "untaken" ? { wake: "untaken" } : {}),
+                ...(state === "notified" && r.note === "untaken" ? { wake: "untaken" } : {}), ...(r.waiting ? { waiting: r.waiting } : {}),
                 failure: r.outbox ? { code: r.outbox.last_error_code, attempts: r.outbox.attempts, next_retry_at: r.outbox.next_at } : null,
             });
         }

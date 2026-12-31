@@ -11,6 +11,8 @@ import type { NexusSender } from "./nexus-types.ts";
 import { NAME_RE } from "./envelope.ts";
 import { DID_MAX, RETRY_HOURS, type MbxNode } from "./node.ts";
 import { isSlotName } from "./project-slot.ts";
+import { answerWait, type AnswerWait } from "./answer-wait.ts";
+import { LIVE_DELIVERY_SQL } from "./store.ts";
 
 export const RECEIPT_STATES = ["delivered", "notified", "read", "acked"] as const;
 export type ReceiptState = typeof RECEIPT_STATES[number];
@@ -20,9 +22,9 @@ export const MAX_RECIPIENTS_PER_HOST = 200;
 export const RECEIPT_BATCH = 200;
 const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
+const Recipient = z.string().max(127).refine((a) => { const [n, h, ...rest] = a.split("@"); return !rest.length && (n === "owner" || NAME_RE.test(n)) && (HOST_RE.test(h ?? "") || NEXUS_HOST_RE.test(h ?? "")); }, "recipient must be name@host");
 export const ReceiptRecord = z.object({
-  v: z.literal(1), type: z.literal("receipt"), msg: z.string().min(10).max(40),
-  recipient: z.string().max(127).refine((a) => { const [n, h, ...rest] = a.split("@"); return !rest.length && (n === "owner" || NAME_RE.test(n)) && (HOST_RE.test(h ?? "") || NEXUS_HOST_RE.test(h ?? "")); }, "recipient must be name@host"),
+  v: z.literal(1), type: z.literal("receipt"), msg: z.string().min(10).max(40), recipient: Recipient,
   state: z.enum(RECEIPT_STATES), at: z.string().datetime(), note: z.string().max(500).optional(), did: z.string().max(DID_MAX).optional(),
   seq: z.number().int().positive(),
 }).strict();
@@ -130,3 +132,48 @@ export interface RemoteReceiptRow { recipient: string; state: ReceiptState; at: 
 /** What paired hosts reported for a message this host sent, one row per remote recipient. */
 export const remoteReceipts = (node: MbxNode, msgId: string): RemoteReceiptRow[] =>
   node.store.db.prepare("SELECT recipient,state,at,note,did FROM remote_receipts WHERE msg_id=? ORDER BY recipient").all(msgId) as unknown as RemoteReceiptRow[];
+
+// ---- T1184: a recipient that waits for its person, told to paired hosts of the same owner ----------------------
+// Not a receipt and never inside one: receipts are signed and strict, and this ends with the dialog. It travels beside them, as
+// `waits` next to an empty `receipts` list on POST /v1/receipts, under that request's host signature. An older host answers
+// the empty list and ignores the rest. Each report replaces the last one and lapses by itself, so none can outlive its dialog.
+const Waits = z.array(z.object({ msg: z.string().min(10).max(40), recipient: Recipient, since: z.string().datetime() })).max(RECEIPT_BATCH);
+export type RemoteWait = z.infer<typeof Waits>[number];
+/** The daemon reports every minute while a session waits; a report older than this says nothing any more. */
+export const REMOTE_WAIT_FRESH_MS = 3 * 60_000;
+const waitsKey = (host: string) => `remote-waits:${host}`;
+
+/** Per paired host of the same owner: which of its newest unread messages here lie with a session that waits for its person. */
+export function dueWaits(node: MbxNode, now = Date.now()): Map<string, RemoteWait[]> {
+  const out = new Map<string, RemoteWait[]>(), known = new Map<string, AnswerWait>();
+  for (const { host, state } of node.peers()) {
+    if (state !== "approved" || !node.sameOwner(host).ok) continue;
+    const rows = node.store.db.prepare(`SELECT d.msg_id msg, d.agent FROM deliveries d JOIN messages m ON m.id=d.msg_id
+      WHERE d.state<>'acked' AND d.state IN ('delivered','notified') AND d.agent<>'owner' AND m.origin=? AND ${LIVE_DELIVERY_SQL}
+      ORDER BY d.msg_id DESC LIMIT ${RECEIPT_BATCH}`).all(host) as { msg: string; agent: string }[];
+    const waits = rows.flatMap(({ msg, agent }) => {
+      let w = known.get(agent);
+      if (!w) known.set(agent, w = answerWait(node, agent, now));
+      return w.state === "waiting" ? [{ msg, recipient: `${agent}@${node.host}`, since: w.since }] : [];
+    });
+    if (waits.length) out.set(host, waits);
+  }
+  return out;
+}
+
+/** Keep what `host`, the verified sender of the request, reports about its own mailboxes. Anything malformed is ignored. */
+export function acceptWaits(node: MbxNode, host: string, raw: unknown, now = Date.now()): void {
+  const parsed = Waits.safeParse(raw);
+  if (!parsed.success || !node.sameOwner(host).ok) return;
+  const waits = parsed.data.filter((w) => w.recipient.endsWith(`@${host}`) && Date.parse(w.since) <= now + 60_000);
+  if (waits.length) node.store.set(waitsKey(host), JSON.stringify({ at: now, waits }));
+  else node.store.db.prepare("DELETE FROM kv WHERE k=?").run(waitsKey(host));
+}
+
+/** The last report of `host` while it is fresh and the host is still under this owner; otherwise nothing is claimed. */
+export function remoteWaits(node: MbxNode, host: string, now = Date.now()): RemoteWait[] {
+  const raw = node.store.get(waitsKey(host));
+  if (!raw || !node.sameOwner(host).ok) return [];
+  const { at, waits } = JSON.parse(raw) as { at: number; waits: RemoteWait[] };
+  return Math.abs(now - at) <= REMOTE_WAIT_FRESH_MS ? waits : [];
+}

@@ -95,7 +95,7 @@ test("T1004: own delivery reports an untaken wake without exposing arbitrary del
   const result = await boss("mbx_delivery");
   assert.ok(!JSON.stringify(result).includes(SECRET));
   const expected = { state: "notified", peer: "reader@alpha", failure: null };
-  assert.deepEqual(parsed(result).items[0], { id, ...expected, wake: "untaken" });
+  assert.deepEqual(parsed(result).items[0], { id, ...expected, wake: "untaken", waiting: { state: "unknown", reason: "no session holds this mailbox" } });
   assert.ok(!("wake" in parsed(result).items[1]));
   n.markRead([{ id }], "reader", { mode: "metadata" });
   assert.deepEqual(parsed(await boss("mbx_delivery")).items[0], { id, ...expected, state: "inspected" });

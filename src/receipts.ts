@@ -13,7 +13,7 @@ import { activityKey, parseActivity, SHARED_IDLE_MS } from "./identity-availabil
 import { connectorKey, retryErrorClass } from "./diagnostics.ts";
 import { addressesHere, OTHER_COMPUTER } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
-import { remoteReceipts } from "./remote-receipts.ts";
+import { remoteReceipts, remoteWaits } from "./remote-receipts.ts";
 import { isSlotName } from "./project-slot.ts";
 import { projectLabel, projectReader, type ProjectReader } from "./project-mailbox.ts";
 import { peerProjectBySlot } from "./project-directory.ts";
@@ -265,7 +265,8 @@ export interface DeliveryReceipt {
   address: string; state: string; updated_at: string | null; note: string | null; did: string | null; liveness: string;
   /** T642: the wake was admitted into a turn already running, so it waits for that turn (or the session's next tool result). */
   wake?: string;
-  /** T1175: unread while the session waits for its person; "unknown" only on untaken mail whose harness does not say. */
+  /** T1175: unread while the session waits for its person; "unknown" only on untaken mail whose harness does not say.
+   *  T1184: for a paired host of the same owner it is that host's last report, not part of its signed receipt. */
   waiting?: AnswerWait;
   outbox?: { attempts: number; last_error_code: string | null; next_at: string };
 }
@@ -297,6 +298,13 @@ function localDeliveryRows(node: MbxNode, id: string, summary = false) {
     { agent: string; state: string; updated_at: string; note: string | null }[];
 }
 
+/** T1175: what an unread copy says about its reader's session. `known` shares one answer between the messages of a mailbox. */
+function waitOf(node: MbxNode, d: { agent: string; state: string; note: string | null }, now: number, known: { waiting?: AnswerWait }): { waiting?: AnswerWait } {
+  if ((d.state !== "delivered" && d.state !== "notified") || d.agent === "owner") return {};
+  const waiting = known.waiting ??= answerWait(node, d.agent, now);
+  return waiting.state === "waiting" || (waiting.state === "unknown" && d.note === "untaken") ? { waiting } : {};
+}
+
 /** `live` shares each mailbox's liveness between the messages of one answer: working it out can read processes and files. */
 export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(), live = new Map<string, Pick<MailboxLiveness, "state" | "detail"> & { waiting?: AnswerWait }>()): DeliveryReceipt[] {
   const dids = new Map((node.store.db.prepare(`SELECT json_extract(detail,'$.recipient') r, json_extract(detail,'$.did') d
@@ -307,13 +315,12 @@ export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(),
     if (!seen) live.set(d.agent, seen = d.agent === "owner" ? { state: "live", detail: "the owner" } : mailboxLiveness(node, d.agent, now));
     const unread = d.state === "delivered" || d.state === "notified";
     const behind = unread ? queuedBehindTurnAt(node.store, d.agent, m.id) : null;
-    const waiting = unread && d.agent !== "owner" && seen.state !== "offline" && seen.state !== "conflict" ? seen.waiting ??= answerWait(node, d.agent, now) : null;
     return { address: `${d.agent}@${node.host}`, state: d.state, updated_at: d.updated_at, note: d.note, did: dids.get(d.agent) ?? null,
       liveness: `${seen.state}: ${seen.detail}`,
       ...(behind ? { wake: `${OPENCODE_BEHIND_TURN_NOTE} (admitted ${behind.slice(0, 19)}Z)` } : {}),
-      ...(waiting?.state === "waiting" || (waiting?.state === "unknown" && d.note === "untaken") ? { waiting } : {}) };
+      ...(seen.state !== "offline" && seen.state !== "conflict" ? waitOf(node, d, now, seen) : {}) };
   });
-  const rows: DeliveryReceipt[] = [...local, ...remoteDeliveryReceipts(node, m)];
+  const rows: DeliveryReceipt[] = [...local, ...remoteDeliveryReceipts(node, m, now)];
   for (const row of rows) {
     const truth = receiptTruth(row);
     if (truth !== row.state) row.truth = truth;
@@ -321,7 +328,7 @@ export function deliveryReceipts(node: MbxNode, m: MessageRow, now = Date.now(),
   return rows;
 }
 
-function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envelope">): DeliveryReceipt[] {
+function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envelope">, now: number): DeliveryReceipt[] {
   // Remote recipients: the envelope's addressees on other hosts; a queued outbox row means not yet accepted there.
   const e = JSON.parse(m.envelope) as Envelope, to = addressesHere(node, e, e.to).filter((t) => !t.endsWith(OTHER_COMPUTER));
   const outbox = new Map((node.store.db.prepare("SELECT host,attempts,last_error,next_at FROM outbox WHERE msg_id=?").all(m.id) as
@@ -335,9 +342,14 @@ function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envel
     const names = to.filter((t) => t.endsWith(`@${h}`));
     // A signed receipt proves delivery even while the outbox still retries (the peer's answer to the push was lost).
     const got = signed.filter((r) => r.recipient.endsWith(`@${h}`));
+    const waits = got.some((r) => r.state === "delivered" || r.state === "notified") ? remoteWaits(node, h, now) : [];
     const pending = names.filter((n) => !got.some((r) => r.recipient === n));
     return [
-      ...got.map((r): DeliveryReceipt => ({ address: r.recipient, state: r.state, updated_at: r.at, note: r.note, did: r.did, liveness: `${projectBoxNote(node, r.recipient.split("@")[0], h)}on ${target} (signed receipt)` })),
+      ...got.map((r): DeliveryReceipt => {
+        const wait = r.state === "delivered" || r.state === "notified" ? waits.find((w) => w.msg === m.id && w.recipient === r.recipient) : undefined;
+        return { address: r.recipient, state: r.state, updated_at: r.at, note: r.note, did: r.did, liveness: `${projectBoxNote(node, r.recipient.split("@")[0], h)}on ${target} (signed receipt)`,
+          ...(wait ? { waiting: { state: "waiting", since: wait.since } } : {}) };
+      }),
       ...(got.length && !pending.length ? [] : [{ address: (got.length ? pending : names).join(",") || `*@${h}`, state: o ? "queued" : "handed-over", updated_at: null, note: null, did: null,
         liveness: o ? `${target}: not accepted yet` : `accepted by ${target}; no receipt from it yet`,
         ...(o ? { outbox: { attempts: o.attempts, last_error_code: retryErrorClass(o.last_error), next_at: o.next_at } } : {}) }]),
@@ -349,7 +361,7 @@ function remoteDeliveryReceipts(node: MbxNode, m: Pick<MessageRow, "id" | "envel
 // "notified" with note "desktop" means only the owner saw a desktop notice: no agent session was told.
 // Note "stalled" (T756) means nothing reached anyone: no session wake and no desktop notice. "untaken" (T801) means a session
 // wake was accepted but the session has not read the mail for UNTAKEN_AFTER_MS.
-export const receiptLine = (r: DeliveryReceipt) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? "untaken (a session was woken but has not read it; the session may be stuck)" : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
+export const receiptLine = (r: DeliveryReceipt) => `  → ${r.address}: ${r.state === "notified" && r.note === "desktop" ? "notified (owner desktop notice only)" : r.state === "notified" && r.note === "stalled" ? "stalled (no session or notice reached it; it is read on the next prompt)" : r.state === "notified" && r.note === "untaken" ? `untaken (a session was woken but has not read it${r.waiting?.state === "waiting" ? "" : "; the session may be stuck"})` : r.truth ?? r.state}${r.updated_at ? ` ${r.updated_at.slice(0, 19)}Z` : ""}`
   + `${r.wake ? ` · ${r.wake}` : ""}${r.waiting ? ` · ${answerWaitText(r.waiting)}` : ""}`
   + `${r.did ? ` · did: ${r.did}` : ""}${r.note ? ` · note: ${r.note}` : ""}${r.outbox ? ` · attempts ${r.outbox.attempts}${r.outbox.last_error_code ? ` (${r.outbox.last_error_code})` : ""}` : ""} · ${r.liveness}`;
 
@@ -370,6 +382,8 @@ export interface OwnDeliveryItem {
   state: "accepted" | Exclude<ReceiptTruth, "handed-over">;
   /** Receipt evidence only. Never copy arbitrary recipient notes into the summary. */
   wake?: "untaken";
+  /** T1184: the same statement the receipts carry. */
+  waiting?: AnswerWait;
   failure: { code: string | null; attempts: number; next_retry_at: string } | null;
 }
 
@@ -382,23 +396,25 @@ export interface OwnDelivery {
 }
 
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export function ownDelivery(node: MbxNode, agent: string, _now = Date.now(), limit = OWN_DELIVERY_LIMIT): OwnDelivery {
+export function ownDelivery(node: MbxNode, agent: string, now = Date.now(), limit = OWN_DELIVERY_LIMIT): OwnDelivery {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > OWN_DELIVERY_LIMIT) fail("CURSOR_INVALID", "Delivery bounds are invalid");
   const sender = `${agent}@${node.host}`;
   // Limit the newest messages before expanding recipients. Preserve the sent page's display order.
   const rows = node.store.db.prepare("SELECT id,envelope FROM messages WHERE from_addr=? AND origin='local' ORDER BY id DESC LIMIT ?")
     .all(sender, limit + 1) as Pick<MessageRow, "id" | "envelope">[];
   const page = rows.slice(0, limit).reverse();
-  const items: OwnDeliveryItem[] = [];
+  const items: OwnDeliveryItem[] = [], known = new Map<string, { waiting?: AnswerWait }>();
   for (const m of page) {
-    const local = localDeliveryRows(node, m.id, true).map((d) =>
-      ({ address: `${d.agent}@${node.host}`, state: d.state, note: d.note, outbox: undefined }));
-    for (const r of [...local, ...remoteDeliveryReceipts(node, m)]) {
+    const local = localDeliveryRows(node, m.id, true).map((d) => {
+      if (!known.has(d.agent)) known.set(d.agent, {});
+      return { address: `${d.agent}@${node.host}`, state: d.state, note: d.note, outbox: undefined, ...waitOf(node, d, now, known.get(d.agent)!) };
+    });
+    for (const r of [...local, ...remoteDeliveryReceipts(node, m, now)]) {
       if (r.state !== "handed-over" && !DELIVERY_RANKS.has(r.state)) continue;
       const truth = receiptTruth(r), state = truth === "handed-over" ? "accepted" : truth;
       items.push({
         id: m.id, peer: r.address, state,
-        ...(state === "notified" && r.note === "untaken" ? { wake: "untaken" as const } : {}),
+        ...(state === "notified" && r.note === "untaken" ? { wake: "untaken" as const } : {}), ...(r.waiting ? { waiting: r.waiting } : {}),
         failure: r.outbox ? { code: r.outbox.last_error_code, attempts: r.outbox.attempts, next_retry_at: r.outbox.next_at } : null,
       });
     }

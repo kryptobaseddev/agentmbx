@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.135
+
+- **A session that waits for its person is no longer called stuck (T1184).** When a Claude Code session has an open question or permission dialog, the project's lead now reads that it waits for its person, and since when, instead of "Stuck session". `mbx_delivery` and the agent list say the same. Paired computers of the same owner tell each other, so mail you sent to one of them shows it too; this works over the local network, not yet over a relay. When a harness does not say whether it waits, the alert says that this is unknown. A real stall is still reported, also when the session hangs after its question was answered. Nothing of the question is read, stored or sent.
+
 ## 0.5.134
 
 - **A mailbox claimed before the harness named its session can be handed back (T1185).** Kimi and others start AgentMBX before the conversation has its id. When the real id came, the proof of the claim was lost: `identity list --release-for` answered `release_proof: null`, and ending a CLEO session failed. The proof now stays with the claim, and a release works at once, also before the session has made its next AgentMBX call.

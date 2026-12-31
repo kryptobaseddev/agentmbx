@@ -1435,6 +1435,14 @@
     "lead-controls.test.ts"
    ]
   },
+  "daemon-job:sendAnswerWaits@60s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1184 tells paired hosts of the same owner which of their unread messages wait for this host's person (src/http.ts).",
+   "tests": [
+    "answer-wait.test.ts"
+   ]
+  },
   "daemon-job:sendPresence@60s": {
    "verdict": "keep",
    "review": "source-reviewed",

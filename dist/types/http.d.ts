@@ -133,6 +133,9 @@ export declare function flushReceipts(node: MbxNode, now?: number): Promise<{
     sent: number;
     deferred: number;
 }>;
+/** T1184: tell paired hosts of the same owner which of their unread messages wait for this host's person, and once that none
+ *  does any more. Apart from the receipts, so it can hold none back; a lost report is repeated or lapses there. */
+export declare function sendAnswerWaits(node: MbxNode, now?: number): Promise<void>;
 export declare function announceRotations(node: MbxNode, f?: typeof fetch, force?: boolean, now?: number): Promise<{
     host: string;
     ok: boolean;
