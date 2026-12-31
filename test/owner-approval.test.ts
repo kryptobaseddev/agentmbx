@@ -200,4 +200,8 @@ test("session presence approval signs exact enrollment and previous epoch; canno
   assert.notEqual(disabledState, state);
   assert.equal((await applyApproval(f.node.store, f.p.answer({ id: stop.request.id, hash: requestHash(stop.request) }), f.ctx({ ownerKey: owner.publicKey, state: () => disabledState }), f.act)).ok, true);
   assert.deepEqual(f.ran, ["session-presence.bind", "session-presence.disable"]);
+  const terminal = { ...disable, params: {...disable.params, expected_epoch:2147483646, key_epoch:2147483647} };
+  assert.doesNotThrow(()=>createApproval(f.node.store, {...base,action:terminal,state:sessionPresenceApprovalState(terminal)}));
+  const impossible = {...terminal,name:"session-presence.bind" as const};
+  assert.throws(()=>createApproval(f.node.store,{...base,action:impossible,state:sessionPresenceApprovalState(impossible)}));
 });

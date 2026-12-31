@@ -53,7 +53,7 @@ const Request = z.object({
     (r.scope.project === null && r.state !== null && r.action.params.device === r.scope.device &&
       r.scope.device === r.requester.host && r.executor_key === r.action.params.host_key &&
       r.action.params.key_epoch === r.action.params.expected_epoch + 1 &&
-      (r.action.name === "session-presence.bind" || r.action.params.expected_epoch > 0))));
+      (r.action.name === "session-presence.bind" ? r.action.params.key_epoch < 2147483647 : r.action.params.expected_epoch > 0))));
 export type ApprovalRequest = z.infer<typeof Request>;
 
 const Answer = z.object({
