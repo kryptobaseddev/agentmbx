@@ -174,6 +174,10 @@ test("session status consent discovery signs exact GET, validates identity/gener
     f.n.candidate={...candidate,...altered};
     assert.equal((await sessionPresenceConsentCandidate(f.node,expected,f.deps)).status,"unknown",JSON.stringify(altered));
   }
+  f.n.candidate={...candidate,key_epoch:2147483647,enabled:false,can_bind:false,can_disable:false};
+  assert.deepEqual(await sessionPresenceConsentCandidate(f.node,expected,f.deps),f.n.candidate);
+  f.n.candidate={...candidate,key_epoch:2147483647,enabled:false,can_bind:true,can_disable:false};
+  assert.equal((await sessionPresenceConsentCandidate(f.node,expected,f.deps)).status,"unknown");
   f.n.candidate={status:"ambiguous",reason:"duplicate-host-or-device"};
   assert.deepEqual(await sessionPresenceConsentCandidate(f.node,expected,f.deps),f.n.candidate);
   assert.deepEqual([f.uploads,f.unsigned,f.ran],[[],[],[]]);

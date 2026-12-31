@@ -47,7 +47,7 @@ const Request = z.object({
         (r.scope.project === null && r.state !== null && r.action.params.device === r.scope.device &&
             r.scope.device === r.requester.host && r.executor_key === r.action.params.host_key &&
             r.action.params.key_epoch === r.action.params.expected_epoch + 1 &&
-            (r.action.name === "session-presence.bind" || r.action.params.expected_epoch > 0))));
+            (r.action.name === "session-presence.bind" ? r.action.params.key_epoch < 2147483647 : r.action.params.expected_epoch > 0))));
 const Answer = z.object({
     v: z.literal(1), type: z.literal("owner-approval-answer"), request: ULID, request_hash: HASH, decision: z.enum(["approve", "deny"]),
     approver: z.string().min(1).max(200), rp_nonce: KEY,

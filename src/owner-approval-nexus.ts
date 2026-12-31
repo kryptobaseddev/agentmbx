@@ -148,7 +148,7 @@ const Candidate = z.discriminatedUnion("status", [
     status: z.literal("eligible"), api_url: z.string().url(), organization_id: z.uuid(), owner_id: z.uuid(),
     device_id: z.uuid(), enrolment_id: z.uuid(), host_name: z.string().regex(/^[a-z0-9][a-z0-9-]{1,39}$/),
     host_key: z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/),
-    key_epoch: z.int().min(0).max(2147483646), enabled: z.boolean(), can_bind: z.boolean(), can_disable: z.boolean(),
+    key_epoch: z.int().min(0).max(2147483647), enabled: z.boolean(), can_bind: z.boolean(), can_disable: z.boolean(),
     observed_at: z.iso.datetime({precision:3}), expires_at: z.iso.datetime({precision:3}),
   }).strict(),
   z.object({ status: z.literal("unknown"), reason: z.literal("signed-host-required") }).strict(),
@@ -179,7 +179,7 @@ export async function sessionPresenceConsentCandidate(node: MbxNode, expected: S
       return { status:"unknown", reason:"identity-mismatch" };
     const observed = Date.parse(value.observed_at), expires = Date.parse(value.expires_at), at = now();
     if (!Number.isSafeInteger(expected.minimum_epoch) || expected.minimum_epoch < 0 || value.key_epoch < expected.minimum_epoch ||
-        (value.enabled && value.key_epoch === 0) || value.can_disable !== value.enabled || (value.can_bind && value.enabled) ||
+        (value.enabled && (value.key_epoch === 0 || value.key_epoch === 2147483647)) || value.can_disable !== value.enabled || (value.can_bind && (value.enabled || value.key_epoch >= 2147483646)) ||
         !(observed <= at+3000 && expires > at && expires > observed && expires-observed <= 30_000))
       return { status:"unknown", reason:"stale-generation-or-time" };
     return value;
