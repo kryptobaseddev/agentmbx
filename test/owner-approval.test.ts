@@ -1,4 +1,5 @@
 // T16034 (cleocode): this host acts only on a fresh passkey answer to its own exact request. Every other case changes nothing.
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonical, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { MbxNode } from "../src/node.ts";
-import { answerChallenge, applyApproval, approvalSummary, assertionProblem, createApproval, requestHash, toB64u, type ApprovalContext } from "../src/owner-approval.ts";
+import { answerChallenge, applyApproval, approvalSummary, assertionProblem, createApproval, requestHash, sessionPresenceApprovalState, toB64u, type ApprovalContext, type ApprovalAction } from "../src/owner-approval.ts";
 import { b64u, phone, SITE } from "./fixtures/phone.ts";
 
 const T0 = Date.parse("2026-12-28T00:00:00.000Z");
@@ -166,4 +167,37 @@ test("T16034: the shared example of spec owner-approval-v1 gives the same bytes 
     public_key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECr9yzAa_9DDPTWe_IuRLVTKubSMfqGGF0peGtPzyflDK8RHuGALRB55VzbmuqS7kLI-MzGQiDUDbpQerhHVXMg" };
   assert.equal(assertionProblem(signed, approver, site), null);
   assert.equal(assertionProblem({ ...signed, answer: { ...x.answer, decision: "deny" } }, approver, site), "signed something else");
+});
+
+test("session presence approval signs exact enrollment and previous epoch; cannot spend mail approval or stale state", async (t) => {
+  const f = setup(t), owner = generateKeyPair();
+  const action = { name: "session-presence.bind", params: {
+    device: "alpha", organization_id: randomUUID(), owner_id: randomUUID(), device_id: randomUUID(),
+    enrolment_id: randomUUID(), host_key: toB64u(f.node.key.publicKey), expected_epoch: 0, key_epoch: 1,
+  }} satisfies ApprovalAction;
+  const base = { requester: { agent: "trial-lead", host: "alpha" }, ownerKey: owner.publicKey, executor: f.node.key, now: T0 };
+  const state = sessionPresenceApprovalState(action);
+  const q = createApproval(f.node.store, { ...base, action, state });
+  assert.match(q.request.summary, /No mail, wake or task permissions\.$/);
+  assert.ok(verifyData(f.node.key.publicKey, Buffer.from(requestHash(q.request), "hex"), Buffer.from(q.sig, "base64url").toString("base64")));
+  assert.throws(() => createApproval(f.node.store, { ...base, action, state: null }), /exact previous binding/);
+  const changed = { ...action, params: { ...action.params, key_epoch: 2 } };
+  assert.throws(() => createApproval(f.node.store, { ...base, action: changed, state }));
+  const moved = { ...action, params: { ...action.params, host_key: toB64u(generateKeyPair().publicKey) } };
+  assert.throws(() => createApproval(f.node.store, { ...base, action: moved, state: sessionPresenceApprovalState(moved) }));
+  const mail = createApproval(f.node.store, { ...base, action: { name: "mail.connect", params: { device: "alpha", sender_host: "nexus-fixture", sender_key: toB64u(generateKeyPair().publicKey) } } });
+  const mailAnswer = f.p.answer({ id: q.request.id, hash: requestHash(mail.request) });
+  assert.equal((await applyApproval(f.node.store, mailAnswer, f.ctx({ ownerKey: owner.publicKey, state: () => state }), f.act)).ok, false);
+  const yes = f.p.answer({ id: q.request.id, hash: requestHash(q.request) });
+  const ctx = f.ctx({ ownerKey: owner.publicKey, state: () => "0".repeat(64) });
+  assert.equal((await applyApproval(f.node.store, yes, ctx, f.act)).ok, false);
+  ctx.state = () => state;
+  assert.equal((await applyApproval(f.node.store, yes, ctx, f.act)).ok, true);
+  assert.equal((await applyApproval(f.node.store, yes, ctx, f.act)).ok, false);
+  const disable = { name: "session-presence.disable", params: { ...action.params, expected_epoch: 1, key_epoch: 2 } } satisfies ApprovalAction;
+  const disabledState = sessionPresenceApprovalState(disable);
+  const stop = createApproval(f.node.store, { ...base, action: disable, state: disabledState });
+  assert.notEqual(disabledState, state);
+  assert.equal((await applyApproval(f.node.store, f.p.answer({ id: stop.request.id, hash: requestHash(stop.request) }), f.ctx({ ownerKey: owner.publicKey, state: () => disabledState }), f.act)).ok, true);
+  assert.deepEqual(f.ran, ["session-presence.bind", "session-presence.disable"]);
 });
