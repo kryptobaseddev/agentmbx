@@ -132,7 +132,7 @@ export function verifyOwnerQuestionChoice(raw: unknown, ctx: TrustedQuestionChoi
     const policy = ctx.policy;
     if (!Number.isSafeInteger(policy.fetchedAt) || policy.fetchedAt > ctx.now ||
       ctx.now - policy.fetchedAt > CHOICE_POLICY_MAX_AGE_MS ||
-      !policy.linkActive || policy.accountId !== ctx.accountId ||
+      policy.linkActive !== true || policy.accountId !== ctx.accountId ||
       policy.linkId !== ctx.linkId || policy.linkGeneration !== ctx.linkGeneration)
       return fail("current linked owner policy unavailable, stale or revoked");
     if (l.id !== ctx.linkId || l.generation !== ctx.linkGeneration ||
@@ -151,8 +151,9 @@ export function verifyOwnerQuestionChoice(raw: unknown, ctx: TrustedQuestionChoi
       !ownerSignature(ctx.projectOwnerKey, cert, p.approver.signature))
       return fail("untrusted or expired owner-certified approver");
     const certificateHash = questionChoiceHash(p.approver);
+    if (!Array.isArray(policy.approvers) || policy.approvers.length > 100) return fail("invalid current approver policy");
     const approvers = policy.approvers.filter((entry) => entry.id === cert.approver_id);
-    if (approvers.length !== 1 || approvers[0]!.revoked ||
+    if (approvers.length !== 1 || approvers[0]!.revoked !== false ||
       approvers[0]!.credentialId !== cert.credential_id ||
       approvers[0]!.publicKeySpki !== cert.public_key_spki ||
       approvers[0]!.certificateId !== cert.id ||
