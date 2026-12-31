@@ -316,3 +316,24 @@ export function buildMailboxCheckReceipt(node, authority, agent, opts = {}) {
         return null;
     }
 }
+/** V2 is an independently explicit one-shot operation, not a fallback or replacement for v1.
+ * Caller must separately enable receipt transport and mailbox-check semantics with fresh authority.
+ * No new daemon/poll/retry, no wake or individual message-content read.
+ */
+export async function sendMailboxCheckReceipt(node, authority, expected, agent, opts = {}) {
+    if (opts.enabled !== true || opts.mailboxCheckEnabled !== true)
+        return "disabled";
+    const link = readNexusLink(node.home), now = (opts.now ?? Date.now)();
+    if (!link || !authority || !validAuthority(node, link, authority, expected, now))
+        return "unproven";
+    const proof = buildMailboxCheckReceipt(node, authority, agent, { enabled: true, nowMs: now });
+    if (!proof)
+        return "unproven";
+    try {
+        const raw = await request(node, link, "POST", SESSION_PRESENCE_PATH, proof, Date.parse(proof.body.expires_at) - (opts.now ?? Date.now)(), opts);
+        return z.object({ accepted: z.literal(true) }).strict().safeParse(raw).success ? "accepted" : "unconfirmed";
+    }
+    catch {
+        return "unconfirmed";
+    }
+}

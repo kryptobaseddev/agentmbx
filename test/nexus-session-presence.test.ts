@@ -12,7 +12,7 @@ import { IdentityLeases } from "../src/identity-leases.ts";
 import { readProcsFresh } from "../src/proc.ts";
 import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { hostRequestMessage } from "../src/nexus-presence.ts";
-import { buildMailboxCheckReceipt, type MailboxCheckBody, captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
+import { sendMailboxCheckReceipt, buildMailboxCheckReceipt, type MailboxCheckBody, type SignedMailboxCheck, captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
 
 // Shared synthetic Nexus verifier vector (public key/signature only).
 const vector: SessionPresenceBody = {
@@ -237,12 +237,31 @@ test("explicit native transport signs exact loopback target and actual Store hol
     assert.equal(observed.length,1);
     assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"accepted");
     assert.equal(observed.length,2);
+    // V2 requires both explicit gates and a genuine actual same-epoch native personal inbox check.
+    const v2Enabled={enabled:true,mailboxCheckEnabled:true};
+    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",enabled),"disabled");
+    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",{mailboxCheckEnabled:true}),"disabled");
+    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"unproven");
+    assert.equal(observed.length,2);
+    const leases=new IdentityLeases(store,{inspect:()=>({alive:true,start:live.start})});
+    const check=leases.withHeldRead("lead","synthetic-live-token",()=>captureMailboxCheck(node,{
+      agent:"lead",token:"synthetic-live-token",cli:"claude",sessionId:"native-session",keyFp:fingerprint(sessionKey),pid,start:live.start
+    },{structuredContent:{messages:[]}}));
+    assert.ok(check);assert.equal(commitMailboxCheck(node,check),true);
+    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"accepted");
+    const body=(observed[2]?.body as SignedMailboxCheck).body;
+    assert.equal(body.version,"agentmbx.session-presence/v2");
+    assert.equal(body.mailbox_checked_at,new Date(check.checked_at_ms).toISOString());
+    assert.equal(observed.length,3);
     refuse = true;
+    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"unconfirmed");
+    assert.equal(observed.length,4,"refused v2 is not retried or downgraded");
     assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unconfirmed");
-    assert.equal(observed.length,3,"refused request is not retried");
+    assert.equal(observed.length,5,"refused v1 request is not retried");
     child.kill(); await once(child,"exit");
     assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unproven");
-    assert.equal(observed.length,3);
+    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"unproven");
+    assert.equal(observed.length,5);
   } finally {
     if (child.exitCode === null && !child.killed) child.kill();
     await new Promise<void>(r => server.close(()=>r()));

@@ -1107,7 +1107,7 @@
   "cloud-endpoint:/v1/host/session-presence": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "Explicit default-off single signed receipt submission in nexus-session-presence.ts, separately body signed, no daemon posting loop or automatic grant. Native loopback fixture exercises signed HTTP transport; no hosted serving or actual mailbox read/wake/runtime proof.",
+   "reason": "Explicit default-off single signed receipt submission in nexus-session-presence.ts, separately body signed, no daemon posting loop or automatic grant. Native loopback fixture exercises v1 and independently enabled v2 exact personal inbox check signed HTTP transport; no hosted serving or individual message read/ack/wake/runtime proof.",
    "tests": [
     "nexus-session-presence.test.ts"
    ]
@@ -3124,7 +3124,7 @@
   "module:src/nexus-session-presence.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T16821 prerequisite: builds a signed, exact current local holder/session lease observation with opaque generation, fresh process-birth check, current key binding and expiry; explicit default-off single post and metadata read. Separate default-off actual holder-fenced personal inbox check is captured locally after successful result and current epoch recheck; no signed check projection, daemon loop, message body read, or wake inference.",
+   "reason": "T16821 prerequisite: builds a signed, exact current local holder/session lease observation with opaque generation, fresh process-birth check, current key binding and expiry; explicit default-off single post and metadata read. Separate default-off actual holder-fenced personal inbox check is captured locally after successful result and current epoch recheck; separate default-off v2 actual check sender; no signed check projection, daemon loop, message body read, or wake inference.",
    "tests": [
     "mcp.test.ts",
     "nexus-session-presence.test.ts"
