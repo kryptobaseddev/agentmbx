@@ -30,6 +30,7 @@ type SignedPresenceBody = SessionPresenceBody | MailboxCheckBody;
 export interface SessionPresenceAuthority {
   organization_id: string; owner_id: string; device_id: string; enrolment_id: string; host_name: string;
   host_key_epoch: number; ed25519_pub: string; api_url: string; expires_at: string; active: boolean; unique: boolean;
+  mailbox_check_issued_at?: string; // only exact signed v2 metadata, never v1 or saved link inference
 }
 type LocalNode = Pick<MbxNode, "home" | "host" | "key" | "store">;
 type NativeSession = { pid: number | null; pid_start: string | null; session_key: string | null };
@@ -133,6 +134,7 @@ const Authority = z.object({
   host_name: z.string().regex(NAME), host_key_epoch: z.int().min(1).max(2147483646),
   ed25519_pub: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   api_url: z.string().url(), expires_at: z.iso.datetime({ precision: 3 }),
+  mailbox_check_issued_at: z.iso.datetime({ precision: 3 }).optional(),
   active: z.literal(true), unique: z.literal(true),
 }).strict();
 const validAuthority = (node: LocalNode, link: NexusLink, raw: unknown, expected: SessionPresenceExpectedBinding, now: number): SessionPresenceAuthority | null => {
@@ -145,8 +147,14 @@ const validAuthority = (node: LocalNode, link: NexusLink, raw: unknown, expected
       a.organization_id !== expected.organization_id || a.owner_id !== expected.owner_id || a.device_id !== expected.device_id ||
       !Number.isSafeInteger(expected.minimum_epoch) || expected.minimum_epoch < 0 || a.host_key_epoch < expected.minimum_epoch ||
       !Number.isFinite(now) || !(Date.parse(a.expires_at) > now && Date.parse(a.expires_at) <= now + 303_000)) return null;
+  if (a.mailbox_check_issued_at && !validMailboxCheckIssuance(a, now)) return null;
   return a;
 };
+function validMailboxCheckIssuance(authority:SessionPresenceAuthority, now:number): boolean {
+  const issued=Date.parse(authority.mailbox_check_issued_at??""), expiry=Date.parse(authority.expires_at);
+  return Number.isFinite(issued)&&Number.isFinite(expiry)&&new Date(issued).toISOString()===authority.mailbox_check_issued_at&&
+    issued<=now&&expiry>now&&expiry>issued&&expiry-issued<=300000;
+}
 async function responseData(res: Response): Promise<unknown> {
   if (!res.ok || !res.body) { await res.body?.cancel(); return undefined; }
   const reader = res.body.getReader(), chunks: Uint8Array[] = [];
@@ -290,13 +298,15 @@ export function mailboxCheckForProof(node: LocalNode, proof: SignedSessionPresen
  */
 export function buildMailboxCheckReceipt(node: LocalNode, authority: SessionPresenceAuthority | null, agent: string,
   opts: {enabled?: boolean; nowMs?: number} = {}): SignedMailboxCheck | null {
-  if (opts.enabled !== true) return null;
+  if (opts.enabled !== true || !authority) return null;
   const now = opts.nowMs ?? Date.now();
+  if (!validMailboxCheckIssuance(authority,now)) return null;
+  const issued=Date.parse(authority.mailbox_check_issued_at??"");
   const session = buildSessionPresenceReceipt(node, authority, agent, {nowMs: now});
   if (!session) return null;
   try {
     const check = mailboxCheckForProof(node,session,now);
-    if (!check) return null;
+    if (!check || check.checked_at_ms < issued) return null;
     const expires = Math.min(Date.parse(session.body.expires_at), check.checked_at_ms + SESSION_LEASE_MAX_MS);
     if (!(expires > now && expires > Date.parse(session.body.heartbeat_at) && expires > check.checked_at_ms)) return null;
     const body: MailboxCheckBody = { ...session.body, version: "agentmbx.session-presence/v2",
@@ -310,6 +320,23 @@ export function buildMailboxCheckReceipt(node: LocalNode, authority: SessionPres
 export interface MailboxCheckTransportOptions extends SessionPresenceTransportOptions {
   mailboxCheckEnabled?: boolean;
 }
+/** Exact signed version opt-in. Existing v1 metadata uses the old no-query shape.
+ * Fetch only when explicitly preparing/updating authority, not periodic polling; a pre-issuance
+ * local check can never be promoted under the newly issued cloud binding metadata.
+ */
+export async function readMailboxCheckMetadata(node: LocalNode, expected: SessionPresenceExpectedBinding,
+  opts: MailboxCheckTransportOptions = {}): Promise<SessionPresenceAuthority | null> {
+  if (opts.enabled !== true || opts.mailboxCheckEnabled !== true) return null;
+  const link=readNexusLink(node.home);
+  if (!link) return null;
+  try {
+    const target=`/v1/host/enrolments/${link.enrolment_id}/session-presence-metadata?version=2`;
+    const raw=await request(node,link,"GET",target,undefined,10_000,opts);
+    const now=(opts.now??Date.now)(), authority=validAuthority(node,link,raw,expected,now);
+    return authority&&validMailboxCheckIssuance(authority,now)?authority:null;
+  } catch { return null; }
+}
+
 /** V2 is an independently explicit one-shot operation, not a fallback or replacement for v1.
  * Caller must separately enable receipt transport and mailbox-check semantics with fresh authority.
  * No new daemon/poll/retry, no wake or individual message-content read.

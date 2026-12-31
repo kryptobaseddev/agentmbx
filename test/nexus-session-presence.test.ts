@@ -12,7 +12,7 @@ import { IdentityLeases } from "../src/identity-leases.ts";
 import { readProcsFresh } from "../src/proc.ts";
 import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { hostRequestMessage } from "../src/nexus-presence.ts";
-import { sendMailboxCheckReceipt, buildMailboxCheckReceipt, type MailboxCheckBody, type SignedMailboxCheck, captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
+import { readMailboxCheckMetadata, sendMailboxCheckReceipt, buildMailboxCheckReceipt, type MailboxCheckBody, type SignedMailboxCheck, captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
 
 // Shared synthetic Nexus verifier vector (public key/signature only).
 const vector: SessionPresenceBody = {
@@ -187,7 +187,7 @@ test("explicit native transport signs exact loopback target and actual Store hol
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null;
       observed.push({ method, path: target, body });
-      let data: unknown = authority;
+      let data: unknown = target.endsWith("?version=2") && authority ? {...authority,mailbox_check_issued_at:new Date().toISOString()} : authority;
       if (method === "POST") {
         assert.equal(target, "/v1/host/session-presence");
         assert.equal(body.body.mailbox, "lead@fixture-box");
@@ -242,26 +242,31 @@ test("explicit native transport signs exact loopback target and actual Store hol
     assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",enabled),"disabled");
     assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",{mailboxCheckEnabled:true}),"disabled");
     assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"unproven");
+    assert.equal(await readMailboxCheckMetadata(node,expected,enabled),null);
     assert.equal(observed.length,2);
+    const metadata2=await readMailboxCheckMetadata(node,expected,v2Enabled);assert.ok(metadata2?.mailbox_check_issued_at);
+    assert.equal(observed[2]?.path,`/v1/host/enrolments/${authority.enrolment_id}/session-presence-metadata?version=2`);
+    assert.equal(await sendMailboxCheckReceipt(node,metadata2,expected,"lead",v2Enabled),"unproven");
+    assert.equal(observed.length,3);
     const leases=new IdentityLeases(store,{inspect:()=>({alive:true,start:live.start})});
     const check=leases.withHeldRead("lead","synthetic-live-token",()=>captureMailboxCheck(node,{
       agent:"lead",token:"synthetic-live-token",cli:"claude",sessionId:"native-session",keyFp:fingerprint(sessionKey),pid,start:live.start
     },{structuredContent:{messages:[]}}));
     assert.ok(check);assert.equal(commitMailboxCheck(node,check),true);
-    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"accepted");
-    const body=(observed[2]?.body as SignedMailboxCheck).body;
+    assert.equal(await sendMailboxCheckReceipt(node,metadata2,expected,"lead",v2Enabled),"accepted");
+    const body=(observed[3]?.body as SignedMailboxCheck).body;
     assert.equal(body.version,"agentmbx.session-presence/v2");
     assert.equal(body.mailbox_checked_at,new Date(check.checked_at_ms).toISOString());
-    assert.equal(observed.length,3);
+    assert.equal(observed.length,4);
     refuse = true;
-    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"unconfirmed");
-    assert.equal(observed.length,4,"refused v2 is not retried or downgraded");
+    assert.equal(await sendMailboxCheckReceipt(node,metadata2,expected,"lead",v2Enabled),"unconfirmed");
+    assert.equal(observed.length,5,"refused v2 is not retried or downgraded");
     assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unconfirmed");
-    assert.equal(observed.length,5,"refused v1 request is not retried");
+    assert.equal(observed.length,6,"refused v1 request is not retried");
     child.kill(); await once(child,"exit");
     assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unproven");
-    assert.equal(await sendMailboxCheckReceipt(node,metadata,expected,"lead",v2Enabled),"unproven");
-    assert.equal(observed.length,5);
+    assert.equal(await sendMailboxCheckReceipt(node,metadata2,expected,"lead",v2Enabled),"unproven");
+    assert.equal(observed.length,6);
   } finally {
     if (child.exitCode === null && !child.killed) child.kill();
     await new Promise<void>(r => server.close(()=>r()));
@@ -282,6 +287,7 @@ test("exact held personal mailbox check coalesces and rejects errors, stale leas
       organization_id: vector.organization_id, owner_id: vector.owner_id, device_id: vector.device_id, enrolment_id: vector.enrolment_id,
       host_name:"fixture-box",host_key_epoch:3,ed25519_pub: Buffer.from(key.publicKey,"base64").toString("base64url"),
       api_url:"https://example.test",expires_at:new Date(now+60000).toISOString(),active:true,unique:true,
+      mailbox_check_issued_at:new Date(now-1).toISOString(),
     };
     writeFileSync(join(home,"nexus.json"),JSON.stringify({enrolment_id:authority.enrolment_id,api_url:authority.api_url}));
     store.db.prepare("INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl) VALUES (?,?,?,?,?,?,?,?,?,?)")
@@ -312,6 +318,8 @@ test("exact held personal mailbox check coalesces and rejects errors, stale leas
     assert.equal(v2.body.holder_session_epoch,proof.body.holder_session_epoch);
     assert.ok(verifyData(key.publicKey,sessionPresenceMessage(v2.body,v2.body_sha256),v2.signature));
     assert.ok(!JSON.stringify(v2).includes("native-session"));
+    assert.equal(buildMailboxCheckReceipt(node,{...authority,mailbox_check_issued_at:new Date(now+1).toISOString()}, "lead",{enabled:true,nowMs:now+1}),null,"metadata reissued after old check");
+    assert.equal(buildMailboxCheckReceipt(node,{...authority,mailbox_check_issued_at:undefined},"lead",{enabled:true,nowMs:now}),null,"v1 metadata is not v2 authority");
     now+=1000;
     assert.equal(commitMailboxCheck(node,capture(),now),false,"coalesce");
     now+=5000;

@@ -106,6 +106,7 @@ const Authority = z.object({
     host_name: z.string().regex(NAME), host_key_epoch: z.int().min(1).max(2147483646),
     ed25519_pub: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     api_url: z.string().url(), expires_at: z.iso.datetime({ precision: 3 }),
+    mailbox_check_issued_at: z.iso.datetime({ precision: 3 }).optional(),
     active: z.literal(true), unique: z.literal(true),
 }).strict();
 const validAuthority = (node, link, raw, expected, now) => {
@@ -120,8 +121,15 @@ const validAuthority = (node, link, raw, expected, now) => {
         !Number.isSafeInteger(expected.minimum_epoch) || expected.minimum_epoch < 0 || a.host_key_epoch < expected.minimum_epoch ||
         !Number.isFinite(now) || !(Date.parse(a.expires_at) > now && Date.parse(a.expires_at) <= now + 303_000))
         return null;
+    if (a.mailbox_check_issued_at && !validMailboxCheckIssuance(a, now))
+        return null;
     return a;
 };
+function validMailboxCheckIssuance(authority, now) {
+    const issued = Date.parse(authority.mailbox_check_issued_at ?? ""), expiry = Date.parse(authority.expires_at);
+    return Number.isFinite(issued) && Number.isFinite(expiry) && new Date(issued).toISOString() === authority.mailbox_check_issued_at &&
+        issued <= now && expiry > now && expiry > issued && expiry - issued <= 300000;
+}
 async function responseData(res) {
     if (!res.ok || !res.body) {
         await res.body?.cancel();
@@ -293,15 +301,18 @@ export function mailboxCheckForProof(node, proof, now = Date.now()) {
  * No posting is wired until Nexus supports its own versioned durable commit and gate.
  */
 export function buildMailboxCheckReceipt(node, authority, agent, opts = {}) {
-    if (opts.enabled !== true)
+    if (opts.enabled !== true || !authority)
         return null;
     const now = opts.nowMs ?? Date.now();
+    if (!validMailboxCheckIssuance(authority, now))
+        return null;
+    const issued = Date.parse(authority.mailbox_check_issued_at ?? "");
     const session = buildSessionPresenceReceipt(node, authority, agent, { nowMs: now });
     if (!session)
         return null;
     try {
         const check = mailboxCheckForProof(node, session, now);
-        if (!check)
+        if (!check || check.checked_at_ms < issued)
             return null;
         const expires = Math.min(Date.parse(session.body.expires_at), check.checked_at_ms + SESSION_LEASE_MAX_MS);
         if (!(expires > now && expires > Date.parse(session.body.heartbeat_at) && expires > check.checked_at_ms))
@@ -311,6 +322,26 @@ export function buildMailboxCheckReceipt(node, authority, agent, opts = {}) {
         const body_sha256 = sessionPresenceDigest(body);
         const signature = Buffer.from(signData(node.key.privateKey, sessionPresenceMessage(body, body_sha256)), "base64").toString("base64url");
         return { body, body_sha256, signature };
+    }
+    catch {
+        return null;
+    }
+}
+/** Exact signed version opt-in. Existing v1 metadata uses the old no-query shape.
+ * Fetch only when explicitly preparing/updating authority, not periodic polling; a pre-issuance
+ * local check can never be promoted under the newly issued cloud binding metadata.
+ */
+export async function readMailboxCheckMetadata(node, expected, opts = {}) {
+    if (opts.enabled !== true || opts.mailboxCheckEnabled !== true)
+        return null;
+    const link = readNexusLink(node.home);
+    if (!link)
+        return null;
+    try {
+        const target = `/v1/host/enrolments/${link.enrolment_id}/session-presence-metadata?version=2`;
+        const raw = await request(node, link, "GET", target, undefined, 10_000, opts);
+        const now = (opts.now ?? Date.now)(), authority = validAuthority(node, link, raw, expected, now);
+        return authority && validMailboxCheckIssuance(authority, now) ? authority : null;
     }
     catch {
         return null;
