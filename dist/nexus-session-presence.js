@@ -18,6 +18,12 @@ const sameBirth = (recorded, live) => {
         return false;
     if (recorded === live)
         return true;
+    // Linux records include the boot ID. Normalizing both against today's /proc/stat would
+    // otherwise lend the same tick count from a previous boot. Mixed Linux/ps formats are unknown.
+    if (recorded.startsWith("linux:") || live.startsWith("linux:")) {
+        const a = /^linux:([^:]+):(\d+)$/.exec(recorded), b = /^linux:([^:]+):(\d+)$/.exec(live);
+        return !!a && !!b && a[1] === b[1] && a[2] === b[2];
+    }
     const a = recordedStartEpochMs(recorded), b = recordedStartEpochMs(live);
     return a !== null && b !== null && a === b;
 };

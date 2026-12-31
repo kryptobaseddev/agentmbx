@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { Store } from "../src/store.ts";
+import { IdentityLeases } from "../src/identity-leases.ts";
 import { readProcsFresh } from "../src/proc.ts";
 import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
@@ -116,7 +117,43 @@ test("real Store and fresh OS process proof refuse a holder after it exits", asy
     store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,session_key,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run("lead", "claude", "native-session", pid, processEvidence.start, sessionKey, new Date(now).toISOString());
     const node = { home, host: "fixture-box", key, store };
-    assert.ok(buildSessionPresenceReceipt(node, authority, "lead"));
+    const original = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(original);
+    const leases = new IdentityLeases(store, { clock: () => now, inspect: (p) => {
+      const v = readProcsFresh([p]).get(p);
+      return v && v !== "gone" ? { alive: true, start: v.start } : { alive: v === "gone" ? false : null, start: null };
+    } });
+    // Actual production moveSession/adopt preserve both token and heartbeat. The wire epoch changes,
+    // but a durable monotonic fence must wait for an actual later renewal before accepting it.
+    const movedLease = leases.moveSession("lead", "synthetic-live-token", "native-session-2");
+    assert.equal(movedLease.heartbeat_at, now);
+    store.db.prepare("UPDATE sessions SET session_id=? WHERE agent=?").run("native-session-2", "lead");
+    const moved = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(moved);
+    assert.notEqual(moved.body.holder_session_epoch, original.body.holder_session_epoch);
+    assert.equal(moved.body.heartbeat_at, original.body.heartbeat_at);
+    const changedKey = Buffer.alloc(32, 5).toString("base64");
+    assert.equal(leases.adopt("lead", "synthetic-live-token", { pid, start: processEvidence.start, keyFp: fingerprint(changedKey), cli: "claude", sessionId: "native-session-2" }), true);
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead"), null);
+    store.db.prepare("UPDATE sessions SET session_key=? WHERE agent=?").run(changedKey, "lead");
+    const adopted = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(adopted);
+    assert.notEqual(adopted.body.holder_session_epoch, moved.body.holder_session_epoch);
+    assert.equal(adopted.body.heartbeat_at, moved.body.heartbeat_at);
+    // If the same token/session/key goes A→B→A it is the same retired opaque epoch, not a new generation.
+    // The durable server fence must refuse until a fresh lease token; this signer cannot assert that history.
+    assert.equal(leases.adopt("lead", "synthetic-live-token", { pid, start: processEvidence.start, keyFp: fingerprint(sessionKey), cli: "claude", sessionId: "native-session-2" }), true);
+    leases.moveSession("lead", "synthetic-live-token", "native-session");
+    store.db.prepare("UPDATE sessions SET session_id=?,session_key=? WHERE agent=?").run("native-session", sessionKey, "lead");
+    const returned = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(returned);
+    assert.equal(returned.body.holder_session_epoch, original.body.holder_session_epoch);
+    // Same ticks but different Linux boot ID cannot prove this holder is the recorded native process.
+    store.db.prepare("UPDATE identity_leases SET holder_start=? WHERE name=?").run("linux:old-boot:123", "lead");
+    store.db.prepare("UPDATE sessions SET pid_start=? WHERE agent=?").run("linux:old-boot:123", "lead");
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", { inspect: () => new Map([[pid, { alive: true, start: "linux:new-boot:123" }]]) }), null);
+    store.db.prepare("UPDATE identity_leases SET holder_start=? WHERE name=?").run(processEvidence.start, "lead");
+    store.db.prepare("UPDATE sessions SET pid_start=? WHERE agent=?").run(processEvidence.start, "lead");
     child.kill();
     await once(child, "exit");
     assert.equal(buildSessionPresenceReceipt(node, authority, "lead"), null);
