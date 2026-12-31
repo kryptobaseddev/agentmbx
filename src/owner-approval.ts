@@ -18,13 +18,28 @@ export const NEXUS_HOST_RE = /^nexus-[a-z0-9][a-z0-9-]{0,79}$/;
 const NEXUS_HOST = z.string().regex(NEXUS_HOST_RE);
 
 /** The actions AgentMBX carries out. CLEO and Nexus own the others; an unknown name or parameter is refused. */
+const PresenceParams = z.object({
+  device: NAME, organization_id: z.uuid(), owner_id: z.uuid(), device_id: z.uuid(), enrolment_id: z.uuid(),
+  host_key: z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/),
+  expected_epoch: z.int().min(0).max(2147483646), key_epoch: z.int().min(1).max(2147483647),
+}).strict();
 const Action = z.discriminatedUnion("name", [
+  z.object({ name: z.literal("session-presence.bind"), params: PresenceParams }).strict(),
+  z.object({ name: z.literal("session-presence.disable"), params: PresenceParams }).strict(),
   z.object({ name: z.literal("device.add"), params: z.object({ device: NAME, device_key: KEY }).strict() }).strict(),
   z.object({ name: z.literal("account-key.takeover"), params: z.object({ old_key: KEY, new_key: KEY }).strict() }).strict(),
   // T1141: one yes per computer lets the organization's Cleo Nexus sender write to the agents on it and wake them.
   z.object({ name: z.literal("mail.connect"), params: z.object({ device: NAME, sender_host: NEXUS_HOST, sender_key: KEY }).strict() }).strict(),
 ]);
 export type ApprovalAction = z.infer<typeof Action>;
+type SessionPresenceAction = Extract<ApprovalAction, {name: "session-presence.bind" | "session-presence.disable"}>;
+export function isSessionPresenceAction(action: ApprovalAction): action is SessionPresenceAction {
+  return action.name === "session-presence.bind" || action.name === "session-presence.disable";
+}
+export function sessionPresenceApprovalState(action: SessionPresenceAction): string {
+  const { key_epoch: _next, ...previous } = action.params;
+  return sha256(canonical({ ...previous, enabled: action.name === "session-presence.disable" }));
+}
 
 const Request = z.object({
   v: z.literal(1), type: z.literal("owner-approval-request"), id: ULID, owner_key: KEY, action: Action, summary: z.string().min(1).max(240),
@@ -34,7 +49,11 @@ const Request = z.object({
 }).strict().refine((r) => r.action.name === "mail.connect"
   // mail.connect is about the computer that asks and replaces nothing; only its sentence may pass 200 characters
   ? r.scope.project === null && r.state === null && r.action.params.device === r.scope.device && r.scope.device === r.requester.host
-  : r.summary.length <= 200);
+  : r.summary.length <= 200 && (!isSessionPresenceAction(r.action) ||
+    (r.scope.project === null && r.state !== null && r.action.params.device === r.scope.device &&
+      r.scope.device === r.requester.host && r.executor_key === r.action.params.host_key &&
+      r.action.params.key_epoch === r.action.params.expected_epoch + 1 &&
+      (r.action.name === "session-presence.bind" || r.action.params.expected_epoch > 0))));
 export type ApprovalRequest = z.infer<typeof Request>;
 
 const Answer = z.object({
@@ -57,6 +76,10 @@ export const answerChallenge = (a: z.infer<typeof Answer>): string => digest(a).
 /** The one sentence the owner reads. The phone and this host both build it from the action, so nobody can supply another. */
 export function approvalSummary(a: ApprovalAction): string {
   const fp = (key: string): string => fingerprint(Buffer.from(key, "base64url").toString("base64"));
+  if (isSessionPresenceAction(a)) {
+    const verb = a.name === "session-presence.bind" ? "Allow" : "Stop";
+    return `${verb} signed agent session status on ${a.params.device} (${fp(a.params.host_key)}), generation ${a.params.key_epoch}. No mail, wake or task permissions.`;
+  }
   return a.name === "device.add" ? `Add the device ${a.params.device} (${fp(a.params.device_key)}) to your account.`
     : a.name === "mail.connect" ? `Let the agents of everyone in this organization write to agents on ${a.params.device} and wake them. Sender: ${a.params.sender_host} (${fp(a.params.sender_key)}).`
     : `Replace your account key ${fp(a.params.old_key)} with ${fp(a.params.new_key)}.`;
@@ -71,6 +94,7 @@ export function createApproval(store: Store, o: ApprovalInput): { request: Appro
   const now = o.now ?? Date.now(), ttl = o.ttlMs ?? APPROVAL_MAX_TTL_MS;
   if (!(ttl > 0 && ttl <= APPROVAL_MAX_TTL_MS)) throw new Error("an approval request lasts at most 24 hours");
   if (o.action.name === "account-key.takeover" && !o.state) throw new Error("a request that replaces something names what it replaces (state)");
+  if (isSessionPresenceAction(o.action) && o.state !== sessionPresenceApprovalState(o.action)) throw new Error("session status consent must name the exact previous binding");
   const request = Request.parse({
     v: 1, type: "owner-approval-request", id: ulid(now), owner_key: toB64u(o.ownerKey), action: o.action, summary: approvalSummary(Action.parse(o.action)),
     requester: o.requester, executor_key: toB64u(o.executor.publicKey), scope: { project: o.project ?? null, device: "device" in o.action.params ? o.action.params.device : null }, state: o.state ?? null,

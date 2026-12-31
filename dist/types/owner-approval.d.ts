@@ -3,8 +3,31 @@ import type { Store } from "./store.ts";
 export declare const APPROVAL_MAX_TTL_MS: number;
 /** The host name Cleo Nexus sends mail under for one organization: nexus-<organization>. */
 export declare const NEXUS_HOST_RE: RegExp;
-/** The actions AgentMBX carries out. CLEO and Nexus own the others; an unknown name or parameter is refused. */
 declare const Action: z.ZodDiscriminatedUnion<[z.ZodObject<{
+    name: z.ZodLiteral<"session-presence.bind">;
+    params: z.ZodObject<{
+        device: z.ZodString;
+        organization_id: z.ZodUUID;
+        owner_id: z.ZodUUID;
+        device_id: z.ZodUUID;
+        enrolment_id: z.ZodUUID;
+        host_key: z.ZodString;
+        expected_epoch: z.ZodInt;
+        key_epoch: z.ZodInt;
+    }, z.core.$strict>;
+}, z.core.$strict>, z.ZodObject<{
+    name: z.ZodLiteral<"session-presence.disable">;
+    params: z.ZodObject<{
+        device: z.ZodString;
+        organization_id: z.ZodUUID;
+        owner_id: z.ZodUUID;
+        device_id: z.ZodUUID;
+        enrolment_id: z.ZodUUID;
+        host_key: z.ZodString;
+        expected_epoch: z.ZodInt;
+        key_epoch: z.ZodInt;
+    }, z.core.$strict>;
+}, z.core.$strict>, z.ZodObject<{
     name: z.ZodLiteral<"device.add">;
     params: z.ZodObject<{
         device: z.ZodString;
@@ -25,12 +48,41 @@ declare const Action: z.ZodDiscriminatedUnion<[z.ZodObject<{
     }, z.core.$strict>;
 }, z.core.$strict>], "name">;
 export type ApprovalAction = z.infer<typeof Action>;
+type SessionPresenceAction = Extract<ApprovalAction, {
+    name: "session-presence.bind" | "session-presence.disable";
+}>;
+export declare function isSessionPresenceAction(action: ApprovalAction): action is SessionPresenceAction;
+export declare function sessionPresenceApprovalState(action: SessionPresenceAction): string;
 declare const Request: z.ZodObject<{
     v: z.ZodLiteral<1>;
     type: z.ZodLiteral<"owner-approval-request">;
     id: z.ZodString;
     owner_key: z.ZodString;
     action: z.ZodDiscriminatedUnion<[z.ZodObject<{
+        name: z.ZodLiteral<"session-presence.bind">;
+        params: z.ZodObject<{
+            device: z.ZodString;
+            organization_id: z.ZodUUID;
+            owner_id: z.ZodUUID;
+            device_id: z.ZodUUID;
+            enrolment_id: z.ZodUUID;
+            host_key: z.ZodString;
+            expected_epoch: z.ZodInt;
+            key_epoch: z.ZodInt;
+        }, z.core.$strict>;
+    }, z.core.$strict>, z.ZodObject<{
+        name: z.ZodLiteral<"session-presence.disable">;
+        params: z.ZodObject<{
+            device: z.ZodString;
+            organization_id: z.ZodUUID;
+            owner_id: z.ZodUUID;
+            device_id: z.ZodUUID;
+            enrolment_id: z.ZodUUID;
+            host_key: z.ZodString;
+            expected_epoch: z.ZodInt;
+            key_epoch: z.ZodInt;
+        }, z.core.$strict>;
+    }, z.core.$strict>, z.ZodObject<{
         name: z.ZodLiteral<"device.add">;
         params: z.ZodObject<{
             device: z.ZodString;
