@@ -59,6 +59,17 @@ function fixture() {
     type:"owner-question-choice-proof-v1",link,approver,
     signed_request:{request,signature:signature(executor,request)},assertion:assertion(answer),
   };
+  const policyBody: TrustedQuestionChoiceContext["policy"]["body"] = {
+    v:1,type:"owner-question-host-attested-current-policy",
+    link_id:linkBody.id,link_generation:linkBody.generation,link_hash:questionChoiceHash(link),
+    account_id:linkBody.account_id,project_id:linkBody.project_id,
+    enrolment_id:linkBody.enrolment_id,device_id:linkBody.device_id,
+    executor_key:linkBody.executor_key,host:linkBody.host,
+    request_hash:questionChoiceHash(request),rp_nonce:request.rp_nonce,
+    fetched_at:now-1000,expires_at:now+59_000,link_active:true,
+    approvers:[{id:certBody.approver_id,credential_id:credentialId,public_key_spki:spki,
+      certificate_id:certBody.id,certificate_hash:questionChoiceHash(approver),revoked:false}],
+  };
   const ctx: TrustedQuestionChoiceContext = {
     projectOwnerKey:linkBody.project_owner_key,mbxOwnerKey:linkBody.mbx_owner_key,
     projectId:linkBody.project_id,accountId:linkBody.account_id,enrolmentId:linkBody.enrolment_id,
@@ -66,9 +77,7 @@ function fixture() {
     linkGeneration:linkBody.generation,prepared:structuredClone(prepared),
     pending:{status:"pending",requestHash:questionChoiceHash(request),rpNonce:request.rp_nonce},
     site:policySite,now,
-    policy:{fetchedAt:now-1000,accountId:linkBody.account_id,linkId:linkBody.id,linkGeneration:linkBody.generation,
-      linkActive:true,approvers:[{id:certBody.approver_id,credentialId,publicKeySpki:spki,
-        certificateId:certBody.id,certificateHash:questionChoiceHash(approver),revoked:false}]},
+    policy:{body:policyBody,signature:signature(executor,policyBody)},
   };
   return {proof,ctx,answer,request};
 }
@@ -92,7 +101,8 @@ test("exact owner-certified P-256 choice returns evidence only, requires atomic 
   const result=verifyOwnerQuestionChoice(proof,ctx);
   assert.equal(result.ok,true);
   if(result.ok) {
-    assert.equal(result.authority,"certified-current-online");
+    assert.equal(result.authority,"certified-online-host-attested");
+    assert.equal(result.requiresCurrentRevocationCheckAtConsume,true);
     assert.equal(result.option,"B"); assert.equal(result.kind,"choose");
     assert.equal(result.requiresAtomicConsume,true);
     assert.equal(result.requestId,prepared.id);
@@ -154,14 +164,21 @@ test("current account policy cannot replace owner-certified link, root or execut
 });
 
 test("fresh current policy and certificate expiry are mandatory, no offline or revocation fallback",()=>{
-  const {proof,ctx}=fixture(), entry=ctx.policy.approvers[0]!;
-  for (const policy of [
-    {...ctx.policy,linkActive:false},{...ctx.policy,linkGeneration:2},
-    {...ctx.policy,fetchedAt:now-60_001},{...ctx.policy,fetchedAt:now+1},
-    {...ctx.policy,approvers:[]},{...ctx.policy,approvers:[{...entry,revoked:true}]},
-    {...ctx.policy,approvers:[entry,entry]},
-    {...ctx.policy,approvers:[{...entry,certificateHash:"f".repeat(64)}]},
-  ]) assert.equal(verifyOwnerQuestionChoice(proof,{...ctx,policy}).ok,false);
+  const {proof,ctx}=fixture(), body=ctx.policy.body, entry=body.approvers[0]!;
+  for (const changed of [
+    {...body,link_active:false},{...body,link_generation:2},
+    {...body,fetched_at:now-60_001},{...body,fetched_at:now+1},
+    {...body,expires_at:now},{...body,account_id:uid(99)},{...body,enrolment_id:uid(99)},
+    {...body,device_id:uid(99)},{...body,executor_key:b64u(foreign.publicKey)},
+    {...body,request_hash:"0".repeat(64)},{...body,rp_nonce:randomBytes(32).toString("base64url")},
+    {...body,approvers:[]},{...body,approvers:[{...entry,revoked:true}]},
+    {...body,approvers:[entry,entry]},
+    {...body,approvers:[{...entry,certificate_hash:"f".repeat(64)}]},
+  ]) assert.equal(verifyOwnerQuestionChoice(proof,{...ctx,policy:{body:changed,signature:signature(executor,changed)}}).ok,false);
+  // Even an apparently current policy is untrusted without the exact certified executor's signature.
+  assert.equal(verifyOwnerQuestionChoice(proof,{...ctx,policy:{body,signature:signature(foreign,body)}}).ok,false);
+  assert.equal(verifyOwnerQuestionChoice(proof,{...ctx,policy:{...ctx.policy,body:{...body,fetched_at:now-500}}}).ok,false);
+  assert.equal(verifyOwnerQuestionChoice(proof,{...ctx,policy:body as unknown as TrustedQuestionChoiceContext["policy"]}).ok,false);
   assert.equal(verifyOwnerQuestionChoice(proof,{...ctx,now:prepared.expiresAt}).ok,false);
   const expired=fixture();
   expired.proof.approver.body.expires_at=now-1;

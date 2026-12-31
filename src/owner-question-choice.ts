@@ -6,9 +6,9 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { canonical, sha256, verifyData } from "./crypto.ts";
 import {
-  CHOICE_POLICY_MAX_AGE_MS, preparedOwnerQuestion, preparedOwnerQuestionBytes,
+  CHOICE_POLICY_MAX_AGE_MS, ownerQuestionCurrentPolicy, preparedOwnerQuestion, preparedOwnerQuestionBytes,
   portableOwnerQuestionChoice, type PreparedOwnerQuestion,
-  type PortableOwnerQuestionChoice,
+  type PortableOwnerQuestionChoice, type OwnerQuestionCurrentPolicy,
 } from "./owner-question-choice-wire.ts";
 
 /**
@@ -35,22 +35,8 @@ export interface TrustedQuestionChoiceContext {
   pending: { status: "pending" | "consumed" | "cancelled"; requestHash: string; rpNonce: string };
   /** Trusted configured Nexus site, never inferred from clientDataJSON. */
   site: { origin: string; rpId: string };
-  /** Must be derived from a fresh authenticated policy read; no offline fallback. */
-  policy: {
-    fetchedAt: number;
-    accountId: string;
-    linkId: string;
-    linkGeneration: number;
-    linkActive: boolean;
-    approvers: readonly {
-      id: string;
-      credentialId: string;
-      publicKeySpki: string;
-      certificateId: string;
-      certificateHash: string;
-      revoked: boolean;
-    }[];
-  };
+  /** Host-attested fresh authenticated policy read; no raw untrusted JSON/offline fallback. */
+  policy: OwnerQuestionCurrentPolicy;
   now: number;
 }
 
@@ -58,7 +44,9 @@ type ChoiceFailure = { ok: false; reason: string };
 export type VerifiedQuestionChoice = {
   ok: true;
   /** This is evidence only; caller MUST atomically consume pending request with the actual ledger write. */
-  authority: "certified-current-online";
+  authority: "certified-online-host-attested";
+  /** Current policy must be checked again at the consequential consume boundary. */
+  requiresCurrentRevocationCheckAtConsume: true;
   requiresAtomicConsume: true;
   kind: "choose" | "decline";
   requestId: string;
@@ -129,12 +117,6 @@ export function verifyOwnerQuestionChoice(raw: unknown, ctx: TrustedQuestionChoi
     if (ctx.pending.status !== "pending") return fail("no current unused prepared request");
     if (!Number.isSafeInteger(ctx.now) || !knownSite(ctx.site)) return fail("invalid trusted time or site");
     const p = parsed.data, l = p.link.body, cert = p.approver.body, r = p.signed_request.request, a = p.assertion.answer;
-    const policy = ctx.policy;
-    if (!Number.isSafeInteger(policy.fetchedAt) || policy.fetchedAt > ctx.now ||
-      ctx.now - policy.fetchedAt > CHOICE_POLICY_MAX_AGE_MS ||
-      policy.linkActive !== true || policy.accountId !== ctx.accountId ||
-      policy.linkId !== ctx.linkId || policy.linkGeneration !== ctx.linkGeneration)
-      return fail("current linked owner policy unavailable, stale or revoked");
     if (l.id !== ctx.linkId || l.generation !== ctx.linkGeneration ||
       l.account_id !== ctx.accountId || l.project_id !== ctx.projectId ||
       l.project_owner_key !== ctx.projectOwnerKey || l.mbx_owner_key !== ctx.mbxOwnerKey ||
@@ -144,6 +126,19 @@ export function verifyOwnerQuestionChoice(raw: unknown, ctx: TrustedQuestionChoi
       !ownerSignature(ctx.projectOwnerKey, l, p.link.signature))
       return fail("untrusted, changed or expired project-owner enrollment link");
     const linkHash = questionChoiceHash(p.link);
+    const parsedPolicy = ownerQuestionCurrentPolicy.safeParse(ctx.policy);
+    if (!parsedPolicy.success) return fail("malformed or unavailable host-attested current policy");
+    const policy = parsedPolicy.data.body;
+    if (policy.fetched_at > ctx.now || ctx.now - policy.fetched_at > CHOICE_POLICY_MAX_AGE_MS ||
+      policy.expires_at <= ctx.now || policy.expires_at > l.expires_at ||
+      !policy.link_active || policy.account_id !== ctx.accountId ||
+      policy.project_id !== ctx.projectId || policy.enrolment_id !== ctx.enrolmentId ||
+      policy.device_id !== ctx.deviceId || policy.executor_key !== ctx.executorKey ||
+      policy.host !== ctx.host || policy.link_id !== ctx.linkId ||
+      policy.link_generation !== ctx.linkGeneration || policy.link_hash !== linkHash ||
+      policy.request_hash !== ctx.pending.requestHash || policy.rp_nonce !== ctx.pending.rpNonce ||
+      !ownerSignature(ctx.executorKey, policy, parsedPolicy.data.signature))
+      return fail("host-attested current policy untrusted, stale, mismatched or revoked");
     if (cert.link_id !== l.id || cert.link_generation !== l.generation ||
       cert.account_id !== l.account_id || cert.project_id !== l.project_id ||
       cert.issued_at < l.issued_at || cert.issued_at > ctx.now ||
@@ -154,17 +149,17 @@ export function verifyOwnerQuestionChoice(raw: unknown, ctx: TrustedQuestionChoi
     if (!Array.isArray(policy.approvers) || policy.approvers.length > 100) return fail("invalid current approver policy");
     const approvers = policy.approvers.filter((entry) => entry.id === cert.approver_id);
     if (approvers.length !== 1 || approvers[0]!.revoked !== false ||
-      approvers[0]!.credentialId !== cert.credential_id ||
-      approvers[0]!.publicKeySpki !== cert.public_key_spki ||
-      approvers[0]!.certificateId !== cert.id ||
-      approvers[0]!.certificateHash !== certificateHash)
+      approvers[0]!.credential_id !== cert.credential_id ||
+      approvers[0]!.public_key_spki !== cert.public_key_spki ||
+      approvers[0]!.certificate_id !== cert.id ||
+      approvers[0]!.certificate_hash !== certificateHash)
       return fail("approver not uniquely current under the certified policy");
     const requestHash = questionChoiceHash(r), preparedHash = sha256(preparedOwnerQuestionBytes(current.data));
     if (r.link_id !== l.id || r.link_generation !== l.generation || r.link_hash !== linkHash ||
       r.account_id !== l.account_id || r.project_id !== l.project_id ||
       r.enrolment_id !== l.enrolment_id || r.device_id !== l.device_id ||
       r.executor_key !== l.executor_key || r.host !== l.host ||
-      r.issued_at < l.issued_at || r.issued_at > ctx.now ||
+      r.issued_at < l.issued_at || r.issued_at > ctx.now || policy.fetched_at < r.issued_at ||
       r.expires_at > l.expires_at || r.expires_at <= ctx.now ||
       r.prepared_hash !== preparedHash || sha256(preparedOwnerQuestionBytes(r.prepared)) !== preparedHash ||
       r.project_id !== current.data.projectId ||
@@ -182,7 +177,8 @@ export function verifyOwnerQuestionChoice(raw: unknown, ctx: TrustedQuestionChoi
     const problem = assertionProblem(p,ctx.site);
     if (problem) return fail(problem);
     return {
-      ok: true, authority: "certified-current-online", requiresAtomicConsume: true,
+      ok: true, authority: "certified-online-host-attested",
+      requiresAtomicConsume: true, requiresCurrentRevocationCheckAtConsume: true,
       kind: a.decision, requestId: current.data.id, requestHash, preparedHash,
       option: a.choice, note: a.note, answeredAt: a.answered_at, verifiedAt: ctx.now,
       approverId: cert.approver_id, linkId: l.id, certificateId: cert.id,
