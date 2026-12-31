@@ -134,3 +134,54 @@ export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a
   }
   return { ok: false, reason: "expired" };
 }
+
+/** Exact current enrollment identity supplied by the signed-in CLEO device, never inferred from a name. */
+export interface SessionPresenceExpectedIdentity {
+  organization_id: string;
+  owner_id: string;
+  device_id: string;
+  /** Previously observed/approved generation, if one is already known. It must never go backwards. */
+  minimum_epoch: number;
+}
+const Candidate = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("eligible"), api_url: z.string().url(), organization_id: z.uuid(), owner_id: z.uuid(),
+    device_id: z.uuid(), enrolment_id: z.uuid(), host_name: z.string().regex(/^[a-z0-9][a-z0-9-]{1,39}$/),
+    host_key: z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/),
+    key_epoch: z.int().min(0).max(2147483646), enabled: z.boolean(), can_bind: z.boolean(), can_disable: z.boolean(),
+    observed_at: z.iso.datetime({precision:3}), expires_at: z.iso.datetime({precision:3}),
+  }).strict(),
+  z.object({ status: z.literal("unknown"), reason: z.literal("signed-host-required") }).strict(),
+  z.object({ status: z.literal("invalid"), reason: z.enum(["owner-device-binding-invalid","unsupported-host-identity","binding-generation-exhausted"]) }).strict(),
+  z.object({ status: z.literal("ambiguous"), reason: z.literal("duplicate-host-or-device") }).strict(),
+  z.object({ status: z.literal("mixed"), reason: z.literal("binding-identity-changed") }).strict(),
+]);
+export type SessionPresenceConsentCandidate = z.infer<typeof Candidate> |
+  { status: "unknown"; reason: "unlinked" | "unavailable" | "identity-mismatch" | "stale-generation-or-time" };
+
+/** Signed read-only discovery. No state or approval is written; eligibility is not a grant or proof of a live session.
+ * The enrolling CLEO account must provide its current exact owner/org/device IDs; a remote response cannot choose them.
+ */
+export async function sessionPresenceConsentCandidate(node: MbxNode, expected: SessionPresenceExpectedIdentity, deps: NexusDeps = {}): Promise<SessionPresenceConsentCandidate> {
+  const link = readNexusLink(node.home);
+  if (!link || !(deps.sites ?? SITES)[link.api_url]) return { status:"unknown", reason:"unlinked" };
+  const now = deps.now ?? Date.now;
+  try {
+    const value = Candidate.parse(await call(node, link, "GET", `/v1/host/enrolments/${link.enrolment_id}/session-presence-consent`, undefined, now()+10_000, deps));
+    if (value.status !== "eligible") return value;
+    const keptOwner = node.store.get(`nexus.approval.account:${link.enrolment_id}`);
+    const current = readNexusLink(node.home);
+    if (!current || current.enrolment_id !== link.enrolment_id || current.api_url !== link.api_url ||
+        value.enrolment_id !== current.enrolment_id || value.api_url !== current.api_url ||
+        value.host_name !== node.host.toLowerCase() || value.host_key !== toB64u(node.key.publicKey) ||
+        value.organization_id !== expected.organization_id || value.owner_id !== expected.owner_id ||
+        value.device_id !== expected.device_id || (keptOwner !== undefined && keptOwner !== value.owner_id))
+      return { status:"unknown", reason:"identity-mismatch" };
+    const observed = Date.parse(value.observed_at), expires = Date.parse(value.expires_at), at = now();
+    if (!Number.isSafeInteger(expected.minimum_epoch) || expected.minimum_epoch < 0 || value.key_epoch < expected.minimum_epoch ||
+        (value.enabled && value.key_epoch === 0) || value.can_disable !== value.enabled || (value.can_bind && value.enabled) ||
+        !(observed <= at+3000 && expires > at && expires > observed && expires-observed <= 30_000))
+      return { status:"unknown", reason:"stale-generation-or-time" };
+    return value;
+  } catch { return { status:"unknown", reason:"unavailable" }; }
+}
