@@ -41,7 +41,7 @@ function holderEpoch(lease, native) {
     })).digest("hex");
 }
 export const sessionPresenceDigest = (body) => createHash("sha256").update(canonical(body)).digest("hex");
-export const sessionPresenceMessage = (body, digest) => ["nexus-session-presence/v1", "POST", SESSION_PRESENCE_PATH, body.heartbeat_at, body.nonce, digest].join("\n");
+export const sessionPresenceMessage = (body, digest) => [body.version === "agentmbx.session-presence/v2" ? "nexus-session-presence/v2" : "nexus-session-presence/v1", "POST", SESSION_PRESENCE_PATH, body.heartbeat_at, body.nonce, digest].join("\n");
 /**
  * Build a bounded observed-liveness receipt only for an exact native held session. The fresh PID read
  * refuses an unreadable process or a store write lock/MCP loop; no cached process evidence is used.
@@ -286,4 +286,33 @@ export function mailboxCheckForProof(node, proof, now = Date.now()) {
     const check = storedMailboxCheck(node, proof.body.agent);
     return check && check.holder_session_epoch === proof.body.holder_session_epoch &&
         check.checked_at_ms <= now && check.checked_at_ms >= now - SESSION_LEASE_MAX_MS ? check : null;
+}
+/** Separately versioned v2 signer, explicitly disabled by default. Build a fresh real holder proof first;
+ * only a recent exact same-epoch actual check may be included. Neither a v1 heartbeat nor inventory,
+ * transport acceptance, message arrival or old/rebound check is converted to actual mailbox evidence.
+ * No posting is wired until Nexus supports its own versioned durable commit and gate.
+ */
+export function buildMailboxCheckReceipt(node, authority, agent, opts = {}) {
+    if (opts.enabled !== true)
+        return null;
+    const now = opts.nowMs ?? Date.now();
+    const session = buildSessionPresenceReceipt(node, authority, agent, { nowMs: now });
+    if (!session)
+        return null;
+    try {
+        const check = mailboxCheckForProof(node, session, now);
+        if (!check)
+            return null;
+        const expires = Math.min(Date.parse(session.body.expires_at), check.checked_at_ms + SESSION_LEASE_MAX_MS);
+        if (!(expires > now && expires > Date.parse(session.body.heartbeat_at) && expires > check.checked_at_ms))
+            return null;
+        const body = { ...session.body, version: "agentmbx.session-presence/v2",
+            mailbox_checked_at: new Date(check.checked_at_ms).toISOString(), expires_at: new Date(expires).toISOString() };
+        const body_sha256 = sessionPresenceDigest(body);
+        const signature = Buffer.from(signData(node.key.privateKey, sessionPresenceMessage(body, body_sha256)), "base64").toString("base64url");
+        return { body, body_sha256, signature };
+    }
+    catch {
+        return null;
+    }
 }
