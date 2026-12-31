@@ -162,7 +162,7 @@ export function untakenWakeWarnings(node) {
     AND ${notSlot("d.agent")} AND ${LIVE_DELIVERY_SQL} GROUP BY d.agent`).all();
     for (const { agent, n } of rows) {
         const wait = answerWait(node, agent);
-        warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: ${wait.state === "waiting" ? answerWaitText(wait) : "the session may be stuck"}`);
+        warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: ${wait.state === "waiting" ? answerWaitText(wait) : `the session may be stuck${wait.state === "unknown" ? " or wait for its person" : ""}`}`);
     }
     return warnings;
 }

@@ -177,6 +177,8 @@ export declare const UNTAKEN_AFTER_MS: number;
  * Work mail that a session wake reached (state notified, no note) but that is still unread after UNTAKEN_AFTER_MS is
  * marked `untaken`, audited, and reported to the agent's project lead once per STALL_ALERT_MS, so a session that shows
  * live while stuck does not hide its mail behind "dispatcher admission pending". A later read moves it on as usual.
+ * T1184: mail flagged while the session waited for its person was reported as that. If it is still untaken UNTAKEN_AFTER_MS after
+ * the wait ended, the session may be stuck after all, and the lead hears that too.
  */
 export declare function flagUntakenWakes(node: MbxNode, now?: number): {
     agent: string;

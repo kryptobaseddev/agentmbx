@@ -106,6 +106,38 @@ test("T1184: a session that waits for its person is reported as waiting since wh
   assert.match(untakenWakeWarnings(n).get(agent)!, /the session may be stuck/);
 });
 
+test("T1184: a session that hangs after its question was answered is reported as stuck, once, for the mail flagged during the wait", (t) => {
+  const { n, pending, alerts } = world(t), agent = "alpha-worker", dir = join(n.home, "claude-profile"), MIN = 60_000;
+  n.syncOwner();
+  bindWakeLease(n, { agent, cli: "claude", session_id: "thread-1", pid: process.pid });
+  rememberClaudeDir(n.store, process.pid, { CLAUDE_CONFIG_DIR: dir }, n.home);
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  const procStart = inspectLeaseProcess(process.pid).start, T = Date.now() + UNTAKEN_AFTER_MS + 1;
+  const status = (o: Record<string, unknown>) => writeFileSync(join(dir, "sessions", `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: "thread-1", procStart, statusUpdatedAt: Date.now() - 40 * MIN, ...o }));
+  const work = pending("request"), subjects = () => alerts().map((a) => a.subject.split(":")[0]);
+  n.store.db.prepare("UPDATE deliveries SET state='notified', note=NULL WHERE msg_id=?").run(work.id);
+  const open = { status: "waiting", waitingFor: "input needed" };
+  status(open);
+  assert.deepEqual(flagUntakenWakes(n, T), [{ agent, count: 1 }]);
+  flagUntakenWakes(n, T + 40 * MIN);
+  assert.deepEqual(subjects(), ["Waiting for its person"], "a long wait is not repeated for the same mail");
+  status({ status: "busy" });
+  flagUntakenWakes(n, T + 41 * MIN);
+  flagUntakenWakes(n, T + 50 * MIN);
+  assert.equal(alerts().length, 1, "it gets time to read its mail");
+  status(open); flagUntakenWakes(n, T + 51 * MIN); // a second question starts the time over
+  status({ status: "busy" }); flagUntakenWakes(n, T + 52 * MIN);
+  flagUntakenWakes(n, T + 60 * MIN);
+  assert.equal(alerts().length, 1);
+  assert.deepEqual(flagUntakenWakes(n, T + 68 * MIN), []);
+  assert.deepEqual(subjects(), ["Waiting for its person", "Stuck session"]);
+  assert.ok(alerts()[1].body.includes(work.id));
+  flagUntakenWakes(n, T + 120 * MIN);
+  assert.equal(alerts().length, 2, "once");
+  assert.equal(n.store.get("waited:alpha-worker"), undefined);
+});
+
 test("a live channel heartbeat never turns untaken work back into new mail", (t) => {
   const { n, pending, alerts } = world(t);
   const agent = "alpha-worker";
