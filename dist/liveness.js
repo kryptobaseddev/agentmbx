@@ -15,6 +15,7 @@ import { identityLeaseStatus, inspectLeaseProcesses } from "./identity-leases.js
 import { sessionRowLive } from "./node.js";
 import { wakeBindingsByAgent } from "./opencode-poller.js";
 import { notSlot } from "./project-slot.js";
+import { answerWait, answerWaitText } from "./answer-wait.js";
 import { LIVE_DELIVERY_SQL } from "./store.js";
 const iso = (ms) => new Date(ms).toISOString();
 const sameTarget = (b, s) => !!s && s.cli === b.cli && s.session_id === b.session_id && s.pid === b.pid;
@@ -159,8 +160,10 @@ export function untakenWakeWarnings(node) {
     const rows = node.store.db.prepare(`SELECT d.agent, COUNT(*) AS n FROM deliveries d
     WHERE d.state <> 'acked' AND d.state='notified' AND d.note='untaken'
     AND ${notSlot("d.agent")} AND ${LIVE_DELIVERY_SQL} GROUP BY d.agent`).all();
-    for (const { agent, n } of rows)
-        warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: the session may be stuck`);
+    for (const { agent, n } of rows) {
+        const wait = answerWait(node, agent);
+        warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: ${wait.state === "waiting" ? answerWaitText(wait) : "the session may be stuck"}`);
+    }
     return warnings;
 }
 /**

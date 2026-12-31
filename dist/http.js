@@ -23,7 +23,7 @@ import { version } from "./version.js";
 import { isStoreBusy } from "./store.js";
 import { rotationLog, saveRotationLog } from "./key-rotation.js";
 import { storedPolicies, acceptSigned, policyUnexpired } from "./policy.js";
-import { acceptReceipt, dueReceipts, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.js";
+import { acceptReceipt, acceptWaits, dueReceipts, dueWaits, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.js";
 import { listIdentityStatus } from "./identity-status.js";
 import { projectKeyAsync } from "./project-key.js";
 import { acceptPeerProjects, signedProjects } from "./project-directory.js";
@@ -627,9 +627,11 @@ export function startServer(node, port = node.config.port, bind = node.config.bi
             }
             if (req.method === "POST" && url.pathname === "/v1/receipts") {
                 // Delivery receipts for mail this host sent (T218): each is signed by the recipient host, which must be this peer.
-                const { receipts } = JSON.parse(body);
+                const { receipts, waits } = JSON.parse(body);
                 if (!Array.isArray(receipts) || receipts.length > RECEIPT_BATCH)
                     return send(400, { error: `bad batch: receipts must be an array of at most ${RECEIPT_BATCH}` });
+                if (waits !== undefined)
+                    acceptWaits(node, peer, waits); // T1184
                 return send(200, { results: receipts.map((r) => acceptReceipt(node, r, peer)) });
             }
             if (req.method === "POST" && url.pathname === "/v1/policy") {
@@ -784,6 +786,25 @@ export async function flushReceipts(node, now = Date.now()) {
         }
     }
     return { sent, deferred };
+}
+const waitsTold = new WeakMap();
+/** T1184: tell paired hosts of the same owner which of their unread messages wait for this host's person, and once that none
+ *  does any more. Apart from the receipts, so it can hold none back; a lost report is repeated or lapses there. */
+export async function sendAnswerWaits(node, now = Date.now()) {
+    const due = dueWaits(node, now), told = waitsTold.get(node) ?? new Set();
+    waitsTold.set(node, told);
+    await Promise.all([...new Set([...due.keys(), ...told])].map(async (host) => {
+        const waits = due.get(host) ?? [], peer = node.approvedPeer(host);
+        if (waits.length)
+            told.add(host);
+        else
+            told.delete(host);
+        if (peer)
+            try {
+                await post(node, peer.addr, "/v1/receipts", { receipts: [], waits });
+            }
+            catch { /* offline or older */ }
+    }));
 }
 /** Deliver this host's key rotations to every peer that has not accepted them yet (T030). */
 const rotationTried = new Map();

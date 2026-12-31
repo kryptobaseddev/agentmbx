@@ -212,7 +212,12 @@ grants nothing else. `doctor wake <recipient> [--from <sender>]` explains a wake
 decision read-only. It also says whether the session waits for its person
 (`waiting_for_answer`: `waiting` with `since`, `not-waiting` or `unknown`; T1175).
 Only Claude Code's own session status can say `waiting`; other harnesses are
-`unknown`. An unread message's receipt carries the same as `waiting`.
+`unknown`. An unread message's receipt and `mbx_delivery` carry the same as `waiting`.
+Paired hosts of the same owner report it to each other once a minute while it lasts
+(T1184): `waits` (`msg`, `recipient`, `since`) next to an empty `receipts` list on
+`POST /v1/receipts`, under the request's host signature. It is not part of a signed
+receipt, an older host ignores it, and a report lapses after three minutes. It does
+not travel over a relay.
 
 Same owner wakes by default (TBD-WAKE). With no wake policy, a sender may wake
 the recipient when it is under this host's owner on verifiable evidence: this

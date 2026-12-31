@@ -54,7 +54,8 @@ export interface DeliveryReceipt {
     liveness: string;
     /** T642: the wake was admitted into a turn already running, so it waits for that turn (or the session's next tool result). */
     wake?: string;
-    /** T1175: unread while the session waits for its person; "unknown" only on untaken mail whose harness does not say. */
+    /** T1175: unread while the session waits for its person; "unknown" only on untaken mail whose harness does not say.
+     *  T1184: for a paired host of the same owner it is that host's last report, not part of its signed receipt. */
     waiting?: AnswerWait;
     outbox?: {
         attempts: number;
@@ -82,6 +83,8 @@ export interface OwnDeliveryItem {
     state: "accepted" | Exclude<ReceiptTruth, "handed-over">;
     /** Receipt evidence only. Never copy arbitrary recipient notes into the summary. */
     wake?: "untaken";
+    /** T1184: the same statement the receipts carry. */
+    waiting?: AnswerWait;
     failure: {
         code: string | null;
         attempts: number;
@@ -96,7 +99,7 @@ export interface OwnDelivery {
     task_completion: "not-reported";
 }
 /** This identity's outgoing rows only. A paired host that has taken the push, with no delivery rank yet, is accepted. */
-export declare function ownDelivery(node: MbxNode, agent: string, _now?: number, limit?: number): OwnDelivery;
+export declare function ownDelivery(node: MbxNode, agent: string, now?: number, limit?: number): OwnDelivery;
 /** Reconnect text when this identity's own connector report is missing or stale. Reads the lease; writes nothing. */
 export declare function connectorGuidance(store: Store, agent: string, now?: number): string[];
 export interface SentItem {

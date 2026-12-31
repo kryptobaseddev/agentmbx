@@ -23,6 +23,7 @@ import { markSkewNoted, wakeSkewNote } from "./connector-skew.js";
 import { codexFailureClass, enqueueCodexQueue, reconcileCodexQueue } from "./codex-queue.js";
 import { identityGeneration } from "./identity-control.js";
 import { leadToAlert } from "./unanswered.js";
+import { answerWait, answerWaitText } from "./answer-wait.js";
 import { bumpWake } from "./wake-bump.js";
 const run = promisify(execFile);
 const attemptId = () => ulid();
@@ -562,13 +563,15 @@ export async function notifyDesktop(n) {
 }
 /** T756: stalled work mail alerts the stuck agent's project lead (desktop notices stay off by owner decision 2026-10-28).
  *  Request/task/decision/alert only, at most once per agent per STALL_ALERT_MS, never for the lead's own mail or system
- *  mail. Ids and senders only, never content. Returns the lead it alerted, or null. */
+ *  mail. Ids and senders only, never content. T1184: a session that waits for its person is reported as that, never as stuck, and
+ *  within its own window, so it cannot hold back the alert of a real stall. Returns the lead it alerted, or null. */
 export const STALL_ALERT_MS = 30 * 60_000;
 export function alertLeadOfStall(node, agent, rows, now = Date.now(), why = "stalled") {
     const work = rows.filter(r => ["request", "task", "decision", "alert"].includes(r.kind) && !r.from_addr.startsWith("mbx@"));
     if (!work.length)
         return null;
-    const key = `stall-alert:${agent}`, last = Date.parse(node.store.get(key) ?? "");
+    const wait = answerWait(node, agent, now), waiting = wait.state === "waiting";
+    const key = `${waiting ? "wait-alert" : "stall-alert"}:${agent}`, last = Date.parse(node.store.get(key) ?? "");
     if (Number.isFinite(last) && now - last < STALL_ALERT_MS)
         return null;
     const lead = leadToAlert(node, agent, now);
@@ -577,18 +580,21 @@ export function alertLeadOfStall(node, agent, rows, now = Date.now(), why = "sta
     node.store.set(key, new Date(now).toISOString());
     const list = work.slice(0, 10).map(r => `${r.id} (${r.kind} from ${r.from_addr})`).join(", ");
     try {
-        node.send({ from: "mbx", to: [lead], kind: "alert", subject: (why === "untaken" ? `Stuck session: ${agent} was woken but has not read its mail` : `Stalled mail: ${agent} cannot be woken`).slice(0, 200),
-            body: why === "untaken"
-                ? `${agent} has ${work.length} unread work message(s) that a session wake reached ${Math.round(UNTAKEN_AFTER_MS / 60_000)}+ minutes ago without the session taking them up: ${list}. `
-                    + `Its process is alive but the session may be stuck. Ask the owner to check ${agent}'s session, or reassign the work.`
-                : `${agent} has ${work.length} unread work message(s) that no session wake reached: ${list}. Its session is idle or has no push path, `
-                    + `so the mail waits for its next prompt. Ask the owner to prompt ${agent}, or reassign the work.` });
+        node.send({ from: "mbx", to: [lead], kind: "alert", subject: (waiting ? `Waiting for its person: ${agent} has unread work`
+                : why === "untaken" ? `${wait.state === "unknown" ? "Mail not taken up" : "Stuck session"}: ${agent} was woken but has not read its mail` : `Stalled mail: ${agent} cannot be woken`).slice(0, 200),
+            body: waiting ? `${agent} has ${work.length} unread work message(s): ${list}. Its session is ${answerWaitText(wait)} and reads no mail until then. `
+                + `Ask the owner to answer it in ${agent}'s session, or reassign the work.`
+                : why === "untaken"
+                    ? `${agent} has ${work.length} unread work message(s) that a session wake reached ${Math.round(UNTAKEN_AFTER_MS / 60_000)}+ minutes ago without the session taking them up: ${list}. `
+                        + `Its process is alive but the session may be stuck${wait.state === "unknown" ? `; it is ${answerWaitText(wait)}` : ""}. Ask the owner to check ${agent}'s session, or reassign the work.`
+                    : `${agent} has ${work.length} unread work message(s) that no session wake reached: ${list}. Its session is idle or has no push path, `
+                        + `so the mail waits for its next prompt. Ask the owner to prompt ${agent}, or reassign the work.` });
     }
     catch {
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(key);
         return null;
     }
-    node.store.audit("wake.stall_alert", { agent, lead, count: work.length, why });
+    node.store.audit("wake.stall_alert", { agent, lead, count: work.length, why: waiting ? "waiting" : why });
     return lead;
 }
 // ---- wake reconciliation and pressure (T179) -------------------------------------------------------------

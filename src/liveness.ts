@@ -16,6 +16,7 @@ import { sessionRowLive, type MbxNode } from "./node.ts";
 import { wakeBindingsByAgent, type WakeBinding } from "./opencode-poller.ts";
 import type { OpencodeHost } from "./opencode-provider.ts";
 import { notSlot } from "./project-slot.ts";
+import { answerWait, answerWaitText } from "./answer-wait.ts";
 import { LIVE_DELIVERY_SQL } from "./store.ts";
 
 export type LivenessState = "live" | "idle" | "unknown" | "offline" | "conflict";
@@ -221,7 +222,10 @@ export function untakenWakeWarnings(node: MbxNode): Map<string, string> {
   const rows = node.store.db.prepare(`SELECT d.agent, COUNT(*) AS n FROM deliveries d
     WHERE d.state <> 'acked' AND d.state='notified' AND d.note='untaken'
     AND ${notSlot("d.agent")} AND ${LIVE_DELIVERY_SQL} GROUP BY d.agent`).all() as { agent: string; n: number }[];
-  for (const { agent, n } of rows) warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: the session may be stuck`);
+  for (const { agent, n } of rows) {
+    const wait = answerWait(node, agent);
+    warnings.set(agent, `; ${n} woken work message(s) untaken for over 15 min: ${wait.state === "waiting" ? answerWaitText(wait) : "the session may be stuck"}`);
+  }
   return warnings;
 }
 

@@ -1795,7 +1795,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             if (pos[0] === "listen")
                 return daemonListen(node, pos[1]);
             // T957: the daemon's own modules load here, not with every CLI verb.
-            const [{ addrSignature, announceRotations, flushOutbox, flushReceipts, healStuckPeers, pullPolicies, refreshDirectory, refreshPeerEncKeys, sendPresence, startServer }, { advertise, browse }, { startMcpRelay }, { armDaemonSync }, { relayMovePass }, { configuredRetention, pruneBatched }] = await Promise.all([
+            const [{ addrSignature, announceRotations, flushOutbox, flushReceipts, healStuckPeers, pullPolicies, refreshDirectory, refreshPeerEncKeys, sendAnswerWaits, sendPresence, startServer }, { advertise, browse }, { startMcpRelay }, { armDaemonSync }, { relayMovePass }, { configuredRetention, pruneBatched }] = await Promise.all([
                 import("./http.js"), import("./discovery.js"), import("./mcp-relay.js"), import("./sync-daemon.js"), import("./relay-move.js"), import("./retention.js")
             ]);
             let busy = false;
@@ -1889,7 +1889,7 @@ If the codes differ, do not approve: someone is in the middle.`);
             // T594: this pass also runs lead succession for the project offices homed here (no per-project timer).
             setInterval(inTurns([() => node.pruneDeadSessions(), () => node.sweepStaleRows(), () => settleEphemeral(node), () => node.expirePendingPeers(), () => surfaceStrandedToLead(node), () => closeIdlePersonas(node),
                 () => escalateUnheldMail(node, Date.now(), (subtitle, body) => void notifyDesktop({ subtitle, body })), () => sweepUnanswered(node),
-                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node), () => runAnswerWaitNotices(node)]), 60_000);
+                () => runLeadEscalation(node, { notify: (subtitle, body) => void notifyDesktop({ subtitle, body }) }), () => runLeadSuccession(node), () => runReceiptPush(node), () => runAnswerWaitNotices(node), () => void sendAnswerWaits(node).catch(() => { })]), 60_000);
             setInterval(() => { void refreshDir(node); void pullPol(node); void refreshEnc(node); void healStuckPeers(node, () => browse(3_000)).then(() => sendPresence(node, fetch, stuckHosts(node))).catch(() => { }); }, 60_000);
             void refreshDir(node);
             void pullPol(node);

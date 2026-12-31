@@ -64,4 +64,18 @@ export interface RemoteReceiptRow {
 }
 /** What paired hosts reported for a message this host sent, one row per remote recipient. */
 export declare const remoteReceipts: (node: MbxNode, msgId: string) => RemoteReceiptRow[];
+declare const Waits: z.ZodArray<z.ZodObject<{
+    msg: z.ZodString;
+    recipient: z.ZodString;
+    since: z.ZodString;
+}, z.core.$strip>>;
+export type RemoteWait = z.infer<typeof Waits>[number];
+/** The daemon reports every minute while a session waits; a report older than this says nothing any more. */
+export declare const REMOTE_WAIT_FRESH_MS: number;
+/** Per paired host of the same owner: which of its newest unread messages here lie with a session that waits for its person. */
+export declare function dueWaits(node: MbxNode, now?: number): Map<string, RemoteWait[]>;
+/** Keep what `host`, the verified sender of the request, reports about its own mailboxes. Anything malformed is ignored. */
+export declare function acceptWaits(node: MbxNode, host: string, raw: unknown, now?: number): void;
+/** The last report of `host` while it is fresh and the host is still under this owner; otherwise nothing is claimed. */
+export declare function remoteWaits(node: MbxNode, host: string, now?: number): RemoteWait[];
 export {};

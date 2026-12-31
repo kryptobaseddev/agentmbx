@@ -162,7 +162,8 @@ export declare function desktopCommands(n: DesktopNote, o?: {
 export declare function notifyDesktop(n: DesktopNote): Promise<WakeResult>;
 /** T756: stalled work mail alerts the stuck agent's project lead (desktop notices stay off by owner decision 2026-10-28).
  *  Request/task/decision/alert only, at most once per agent per STALL_ALERT_MS, never for the lead's own mail or system
- *  mail. Ids and senders only, never content. Returns the lead it alerted, or null. */
+ *  mail. Ids and senders only, never content. T1184: a session that waits for its person is reported as that, never as stuck, and
+ *  within its own window, so it cannot hold back the alert of a real stall. Returns the lead it alerted, or null. */
 export declare const STALL_ALERT_MS: number;
 export declare function alertLeadOfStall(node: MbxNode, agent: string, rows: PendingRow[], now?: number, why?: "stalled" | "untaken"): string | null;
 /** An `unknown` attempt is held this long before its mail may be woken once more (still within WAKE_LIMITS). */
