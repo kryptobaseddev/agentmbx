@@ -78,9 +78,9 @@ export function surfaces({ discoverTests = true } = {}) {
     for (const p of uniq(routes).sort()) add(kind, p, file, testsMatching(new RegExp(esc(p))));
   }
 
-  // Cloud endpoints this client calls (served by the agentmbx-cloud repo, not this one).
+  // Literal cloud host/auth paths referenced in source. A constant is not proof that a route is served or called.
   for (const f of srcFiles) for (const p of uniq([...source[`src/${f}`].matchAll(/"(\/v1\/(?:host|auth)[a-zA-Z0-9/_-]*)"/g)].map(m => m[1])))
-    add("cloud-endpoint", p, `src/${f}`, testsMatching(new RegExp(esc(p))), "served by agentmbx-cloud");
+    add("cloud-endpoint", p, `src/${f}`, testsMatching(new RegExp(esc(p))), "literal client path; serving or runtime status is not inferred");
 
   // Daemon background jobs: the functions the daemon calls on a timer.
   const dStart = cli.indexOf("setInterval(tick, 2000)"), daemon = cli.slice(dStart - 4000, dStart + 12000);
