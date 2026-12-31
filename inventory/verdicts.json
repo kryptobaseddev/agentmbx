@@ -1104,6 +1104,12 @@
     "nexus-presence.test.ts"
    ]
   },
+  "cloud-endpoint:/v1/host/session-presence": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Reserved exact path in nexus-session-presence.ts for paired Nexus signed session receipt contract. Native builder is inert: no daemon posting loop, registered hosted receipt route, authorized publisher or session/read/wake proof is asserted. Endpoint itself is untested until the separate owner binding, verified receipt route and real-device acceptance gates.",
+   "tests": []
+  },
   "cloud-endpoint:/v1/host/sync": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -3111,6 +3117,14 @@
    "reason": "Imported by cli.ts, core.ts, doctor.ts; T827 signed host presence posts to Cleo Nexus with backoff and its doctor check.",
    "tests": [
     "nexus-presence.test.ts"
+   ]
+  },
+  "module:src/nexus-session-presence.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T16821 prerequisite: builds a signed, exact current local holder/session lease observation with opaque generation, fresh process-birth check, current key binding and expiry; does not post, infer mailbox read, wake, or publish online status.",
+   "tests": [
+    "nexus-session-presence.test.ts"
    ]
   },
   "module:src/nexus-sender.ts": {
