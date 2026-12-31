@@ -3512,6 +3512,22 @@
     "owner-inbox-read.test.ts"
    ]
   },
+  "module:src/owner-question-choice-wire.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Exact versioned wire and canonical challenge shared with CLEO Nexus owner-question chooser. Kept separate from generic approve/deny so an owner choice cannot be reinterpreted. Inert until the paired enrollment, mobile signer, current revocation read and atomic CLEO consumer are implemented and tested.",
+   "tests": [
+    "owner-question-choice.test.ts"
+   ]
+  },
+  "module:src/owner-question-choice.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Pure certified P-256 WebAuthn and owner-root-linked Ed25519 request/host-policy verification of an exact detached question choice. No active handler, signer or ledger mutation; independent proof and current revocation and single-use consumption are still required.",
+   "tests": [
+    "owner-question-choice.test.ts"
+   ]
+  },
   "module:src/owner.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
