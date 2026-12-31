@@ -182,3 +182,17 @@ test("actual WebAuthn origin, RP, UV/UP, canonical challenge and P-256 signature
   proof.assertion.raw_id=Buffer.from("another credential").toString("base64url");
   assert.equal(verifyOwnerQuestionChoice(proof,ctx).ok,false);
 });
+
+test("paired browser and CLEO fixed preimage/challenge vectors agree",()=>{
+  const expected="ed843fdd0bb48ad169797df9642b1290b42d4273f3ff0df39d4801d2ffd7729e";
+  assert.equal(sha256(preparedOwnerQuestionBytes(prepared)),expected);
+  const answer={
+    v:1,type:"owner-question-choice-answer",decision:"choose",request_id:uid(1),
+    request_hash:"1".repeat(64),prepared_hash:expected,
+    rp_nonce:"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+    approver_id:uid(8),approver_certificate_id:uid(7),approver_certificate_hash:"2".repeat(64),
+    choice:"B",note:"Explicit owner choice",answered_at:now-100,expires_at:now+60_000,
+  };
+  assert.equal(questionChoiceHash(answer),"541713c5519e4a39edd3d5e2486baab7188216f02f21b207e96873900a0127af");
+  assert.equal(questionChoiceChallenge(answer),"VBcTxVGeSjnt09XiSGuqtxiCFvAvIbIH6WhzkAoBJ68");
+});
