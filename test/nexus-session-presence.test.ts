@@ -6,11 +6,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { Store } from "../src/store.ts";
 import { IdentityLeases } from "../src/identity-leases.ts";
 import { readProcsFresh } from "../src/proc.ts";
 import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
-import { buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
+import { hostRequestMessage } from "../src/nexus-presence.ts";
+import { readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
 
 // Shared synthetic Nexus verifier vector (public key/signature only).
 const vector: SessionPresenceBody = {
@@ -158,4 +160,83 @@ test("real Store and fresh OS process proof refuse a holder after it exits", asy
     await once(child, "exit");
     assert.equal(buildSessionPresenceReceipt(node, authority, "lead"), null);
   } finally { if (child.exitCode === null && !child.killed) child.kill(); store.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("explicit native transport signs exact loopback target and actual Store holder, without polling or retry", async () => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-session-http-"));
+  const store = new Store(home), key = generateKeyPair();
+  const observed: { method: string; path: string; body: unknown }[] = [];
+  let authority: SessionPresenceAuthority | undefined, refuse = false;
+  const server = createServer(async (req, res) => {
+    const target = req.url ?? "", method = req.method ?? "";
+    try {
+      assert.equal(req.headers["x-nexus-host-enrolment"], vector.enrolment_id);
+      const timestamp = req.headers["x-nexus-host-timestamp"], nonce = req.headers["x-nexus-host-nonce"], signature = req.headers["x-nexus-host-signature"];
+      assert.equal(typeof timestamp, "string"); assert.equal(typeof nonce, "string"); assert.equal(typeof signature, "string");
+      assert.ok(verifyData(key.publicKey, hostRequestMessage({ method, target, timestamp: timestamp as string, nonce: nonce as string }), signature as string));
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null;
+      observed.push({ method, path: target, body });
+      let data: unknown = authority;
+      if (method === "POST") {
+        assert.equal(target, "/v1/host/session-presence");
+        assert.equal(body.body.mailbox, "lead@fixture-box");
+        assert.equal(body.body_sha256, sessionPresenceDigest(body.body));
+        assert.ok(verifyData(key.publicKey, sessionPresenceMessage(body.body, body.body_sha256), body.signature));
+        assert.equal(body.body.state, "active");
+        assert.ok(!JSON.stringify(body).includes("native-session"));
+        data = { accepted: true };
+      }
+      res.writeHead(refuse ? 403 : 200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data }));
+    } catch { res.writeHead(400); res.end(); }
+  });
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { stdio: "ignore" });
+  try {
+    server.listen(0, "127.0.0.1");
+    await Promise.all([once(server,"listening"), once(child,"spawn")]);
+    const address = server.address(), pid = child.pid;
+    assert.ok(address && typeof address === "object" && pid);
+    const live = readProcsFresh([pid]).get(pid);
+    assert.ok(live && live !== "gone");
+    const now = Date.now(), sessionKey = Buffer.alloc(32, 7).toString("base64");
+    authority = {
+      organization_id: vector.organization_id, owner_id: vector.owner_id, device_id: vector.device_id,
+      enrolment_id: vector.enrolment_id, host_name: "fixture-box", host_key_epoch: 3,
+      ed25519_pub: Buffer.from(key.publicKey, "base64").toString("base64url"),
+      api_url: `http://127.0.0.1:${address.port}`, expires_at: new Date(now + 60000).toISOString(), active: true, unique: true,
+    };
+    writeFileSync(join(home,"nexus.json"), JSON.stringify({ enrolment_id: authority.enrolment_id, api_url: authority.api_url }));
+    const node = { home, host: "fixture-box", key, store };
+    const expected = { organization_id: vector.organization_id, owner_id: vector.owner_id, device_id: vector.device_id, minimum_epoch: 3 };
+    const enabled = { enabled: true };
+    assert.equal(await readSessionPresenceMetadata(node,expected),null);
+    assert.equal(await sendSessionPresenceReceipt(node,authority,expected,"lead"),"disabled");
+    assert.equal(observed.length,0);
+    const metadata = await readSessionPresenceMetadata(node,expected,enabled);
+    assert.deepEqual(metadata,authority);
+    assert.equal(observed[0]?.path,`/v1/host/enrolments/${authority.enrolment_id}/session-presence-metadata`);
+    assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unproven");
+    assert.equal(observed.length,1);
+    store.db.prepare("INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run("lead","synthetic-live-token",pid,live.start,fingerprint(sessionKey),"claude","native-session",now,now,600000);
+    store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,session_key,updated_at) VALUES (?,?,?,?,?,?,?)")
+      .run("lead","claude","native-session",pid,live.start,sessionKey,new Date(now).toISOString());
+    assert.equal(await sendSessionPresenceReceipt(node,metadata,{...expected,minimum_epoch:4},"lead",enabled),"unproven");
+    assert.equal(await sendSessionPresenceReceipt(node,metadata,{...expected,device_id:vector.owner_id},"lead",enabled),"unproven");
+    assert.equal(observed.length,1);
+    assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"accepted");
+    assert.equal(observed.length,2);
+    refuse = true;
+    assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unconfirmed");
+    assert.equal(observed.length,3,"refused request is not retried");
+    child.kill(); await once(child,"exit");
+    assert.equal(await sendSessionPresenceReceipt(node,metadata,expected,"lead",enabled),"unproven");
+    assert.equal(observed.length,3);
+  } finally {
+    if (child.exitCode === null && !child.killed) child.kill();
+    await new Promise<void>(r => server.close(()=>r()));
+    store.close(); rmSync(home,{recursive:true,force:true});
+  }
 });

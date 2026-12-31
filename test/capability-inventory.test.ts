@@ -72,7 +72,7 @@ test("T846: every surface has a keep/consolidate/remove verdict with a reason, a
 });
 
 const script = join(import.meta.dirname, "../scripts/capability-inventory.mjs");
-test("T16821: inert session status endpoint and its native builder have truthful distinct verdicts", () => {
+test("T16821: default-off signed receipt endpoint and its native builder have truthful distinct verdicts", () => {
   const lookup = (id: string) => {
     const r = spawnSync(process.execPath,[script,"--surface",id],{encoding:"utf8",maxBuffer:2**22});
     assert.equal(r.status,0,r.stderr);
@@ -80,9 +80,9 @@ test("T16821: inert session status endpoint and its native builder have truthful
   };
   const endpoint=lookup("cloud-endpoint:/v1/host/session-presence");
   assert.equal(endpoint.integrityErrors,0);
-  assert.equal(endpoint.surface.coverage,"untested");
+  assert.equal(endpoint.surface.coverage,"historical-test-only");
   assert.match(endpoint.surface.detail,/serving or runtime status is not inferred/);
-  assert.match(endpoint.surface.reason,/Native builder is inert/);
+  assert.match(endpoint.surface.reason,/Explicit default-off single signed receipt submission/);
   const module=lookup("module:src/nexus-session-presence.ts");
   assert.equal(module.integrityErrors,0);
   assert.deepEqual(module.surface.tests,["nexus-session-presence.test.ts"]);
