@@ -85,7 +85,7 @@ test("T16821: default-off signed receipt endpoint and its native builder have tr
   assert.match(endpoint.surface.reason,/Explicit default-off single signed receipt submission/);
   const module=lookup("module:src/nexus-session-presence.ts");
   assert.equal(module.integrityErrors,0);
-  assert.deepEqual(module.surface.tests,["nexus-session-presence.test.ts"]);
+  assert.deepEqual(module.surface.tests,["mcp.test.ts","nexus-session-presence.test.ts"]);
 });
 
 function run(file: string, flag: string, status = 0) {

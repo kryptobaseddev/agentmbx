@@ -3124,8 +3124,9 @@
   "module:src/nexus-session-presence.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T16821 prerequisite: builds a signed, exact current local holder/session lease observation with opaque generation, fresh process-birth check, current key binding and expiry; explicit default-off single post and metadata read; no daemon loop, mailbox read/wake inference, or online projection.",
+   "reason": "T16821 prerequisite: builds a signed, exact current local holder/session lease observation with opaque generation, fresh process-birth check, current key binding and expiry; explicit default-off single post and metadata read. Separate default-off actual holder-fenced personal inbox check is captured locally after successful result and current epoch recheck; no signed check projection, daemon loop, message body read, or wake inference.",
    "tests": [
+    "mcp.test.ts",
     "nexus-session-presence.test.ts"
    ]
   },

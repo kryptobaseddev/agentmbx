@@ -3,6 +3,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { canonical, fingerprint, signData } from "./crypto.js";
 import { identityGeneration } from "./identity-control.js";
+import { hasHeldScope } from "./identity-leases.js";
 import { readProcsFresh, recordedStartEpochMs } from "./proc.js";
 import { readNexusLink, signHostRequest } from "./nexus-presence.js";
 import { z } from "./vendor/zod.js";
@@ -28,6 +29,17 @@ const sameBirth = (recorded, live) => {
     const a = recordedStartEpochMs(recorded), b = recordedStartEpochMs(live);
     return a !== null && b !== null && a === b;
 };
+// moveSession and adoptKey preserve the token. The opaque epoch covers the exact native session,
+// control key and both process births without exporting any raw identifier.
+function holderEpoch(lease, native) {
+    const leaseGeneration = identityGeneration(lease.token);
+    if (!leaseGeneration || !/^[0-9a-f]{64}$/.test(leaseGeneration))
+        return null;
+    return createHmac("sha256", Buffer.from(leaseGeneration, "hex")).update(canonical({
+        domain: "agentmbx.holder-session/v1", cli: lease.cli, session: lease.session_id, control: lease.key_fp,
+        holder_pid: lease.holder_pid, holder_start: lease.holder_start, native_pid: native.pid, native_start: native.pid_start,
+    })).digest("hex");
+}
 export const sessionPresenceDigest = (body) => createHash("sha256").update(canonical(body)).digest("hex");
 export const sessionPresenceMessage = (body, digest) => ["nexus-session-presence/v1", "POST", SESSION_PRESENCE_PATH, body.heartbeat_at, body.nonce, digest].join("\n");
 /**
@@ -72,15 +84,9 @@ export function buildSessionPresenceReceipt(node, authority, agent, deps = {}) {
         if (!current || canonical(current) !== canonical(lease) || canonical(currentSession ?? null) !== canonical(native) ||
             node.store.get(`identity-conflict:${agent}`) !== undefined)
             return null;
-        const leaseGeneration = identityGeneration(lease.token), nonce = deps.nonce?.() ?? randomBytes(24).toString("base64url");
-        if (!leaseGeneration || !/^[0-9a-f]{64}$/.test(leaseGeneration) || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce))
+        const generation = holderEpoch(lease, native), nonce = deps.nonce?.() ?? randomBytes(24).toString("base64url");
+        if (!generation || !/^[A-Za-z0-9_-]{16,128}$/.test(nonce))
             return null;
-        // moveSession and adoptKey preserve the lease token. Bind its opaque generation to the exact
-        // native session, verified control-key fingerprint and both process births, without publishing any of them.
-        const generation = createHmac("sha256", Buffer.from(leaseGeneration, "hex")).update(canonical({
-            domain: "agentmbx.holder-session/v1", cli: lease.cli, session: lease.session_id, control: lease.key_fp,
-            holder_pid: lease.holder_pid, holder_start: lease.holder_start, native_pid: native.pid, native_start: native.pid_start,
-        })).digest("hex");
         const body = {
             version: "agentmbx.session-presence/v1", organization_id: authority.organization_id, owner_id: authority.owner_id,
             device_id: authority.device_id, enrolment_id: authority.enrolment_id, host_key_epoch: authority.host_key_epoch,
@@ -185,4 +191,99 @@ export async function sendSessionPresenceReceipt(node, authority, expected, agen
     catch {
         return "unconfirmed";
     }
+}
+// Read-result recording is separate from the existing session proof and stays off until an explicitly enabled caller.
+export const MAILBOX_CHECK_RECORDING_FLAG = "MBX_NEXUS_MAILBOX_CHECK_RECEIPTS";
+export const MAILBOX_CHECK_COALESCE_MS = 5_000;
+const pendingChecks = new WeakSet();
+const checkKey = (agent) => `nexus.session-mailbox-check:${agent}`;
+const validLocalTime = (lease, at) => Number.isSafeInteger(at) && at >= lease.claimed_at && at >= lease.heartbeat_at &&
+    positiveInt(lease.idle_ttl) && at < lease.heartbeat_at + lease.idle_ttl;
+function localCheckEpoch(node, agent, now, caller) {
+    if (!NAME.test(agent) || node.store.get(`identity-conflict:${agent}`) !== undefined)
+        return null;
+    const lease = node.store.db.prepare("SELECT * FROM identity_leases WHERE name=?").get(agent);
+    if (!lease || lease.released_at !== null || !lease.token || !positiveInt(lease.holder_pid) || !lease.holder_start ||
+        !lease.session_id || lease.session_id.startsWith("mcp-") || !validLocalTime(lease, now))
+        return null;
+    if (caller && (caller.agent !== agent || caller.token !== lease.token || caller.cli !== lease.cli ||
+        caller.sessionId !== lease.session_id || caller.keyFp !== lease.key_fp || caller.pid !== lease.holder_pid ||
+        caller.start !== lease.holder_start))
+        return null;
+    const native = node.store.db.prepare("SELECT pid,pid_start,session_key FROM sessions WHERE agent=? AND cli=? AND session_id=?")
+        .get(agent, lease.cli, lease.session_id);
+    if (!native || !positiveInt(native.pid) || !native.pid_start || !native.session_key ||
+        fingerprint(native.session_key) !== lease.key_fp)
+        return null;
+    return holderEpoch(lease, native);
+}
+/** Capture only within the actual successful holder-fenced inbox callback. No writes or process scan here. */
+export function captureMailboxCheck(node, caller, result, now = Date.now()) {
+    try {
+        const r = result;
+        if (!r || r.isError || r.structuredContent?.unbound || !Array.isArray(r.structuredContent?.messages) ||
+            !hasHeldScope(node.store, caller.agent))
+            return null;
+        const epoch = localCheckEpoch(node, caller.agent, now, caller);
+        if (!epoch)
+            return null;
+        const observation = Object.freeze({ agent: caller.agent, holder_session_epoch: epoch, checked_at_ms: now });
+        pendingChecks.add(observation);
+        return observation;
+    }
+    catch {
+        return null;
+    }
+}
+function storedMailboxCheck(node, agent) {
+    try {
+        const o = JSON.parse(node.store.get(checkKey(agent)) ?? "null");
+        return o && o.agent === agent && /^[0-9a-f]{64}$/.test(o.holder_session_epoch) &&
+            Number.isSafeInteger(o.checked_at_ms) ? o : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** A successful read transaction has ended. Recheck exact epoch in a short local write; a moved/released
+ * lease, changed native key/process identity or expired holder cannot publish the old check.
+ * Best effort: an unavailable store never changes the tool result. One latest row per mailbox, coalesced.
+ */
+export function commitMailboxCheck(node, observation, now = Date.now()) {
+    if (!observation || !pendingChecks.delete(observation))
+        return false;
+    const { agent, checked_at_ms, holder_session_epoch } = observation;
+    if (!Number.isSafeInteger(now) || checked_at_ms > now || now - checked_at_ms > MAILBOX_CHECK_COALESCE_MS)
+        return false;
+    try {
+        const prior = storedMailboxCheck(node, agent);
+        if (prior?.holder_session_epoch === holder_session_epoch && checked_at_ms - prior.checked_at_ms < MAILBOX_CHECK_COALESCE_MS)
+            return false;
+        return node.store.tx(() => {
+            if (localCheckEpoch(node, agent, now) !== holder_session_epoch)
+                return false;
+            const current = storedMailboxCheck(node, agent);
+            if (current && (checked_at_ms <= current.checked_at_ms ||
+                (current.holder_session_epoch === holder_session_epoch && checked_at_ms - current.checked_at_ms < MAILBOX_CHECK_COALESCE_MS)))
+                return false;
+            node.store.set(checkKey(agent), JSON.stringify(observation));
+            return true;
+        });
+    }
+    catch {
+        return false;
+    }
+}
+/** A stored check is not by itself liveness. Pair only with an independently newly built live session proof;
+ * do not renew it from heartbeat, message arrival, owner inbox, history, background read marks or wake.
+ */
+export function mailboxCheckForProof(node, proof, now = Date.now()) {
+    if (!Number.isSafeInteger(now) || Date.parse(proof.body.expires_at) <= now ||
+        Date.parse(proof.body.heartbeat_at) > now)
+        return null;
+    if (localCheckEpoch(node, proof.body.agent, now) !== proof.body.holder_session_epoch)
+        return null;
+    const check = storedMailboxCheck(node, proof.body.agent);
+    return check && check.holder_session_epoch === proof.body.holder_session_epoch &&
+        check.checked_at_ms <= now && check.checked_at_ms >= now - SESSION_LEASE_MAX_MS ? check : null;
 }
