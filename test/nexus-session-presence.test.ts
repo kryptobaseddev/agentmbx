@@ -12,7 +12,7 @@ import { IdentityLeases } from "../src/identity-leases.ts";
 import { readProcsFresh } from "../src/proc.ts";
 import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
 import { hostRequestMessage } from "../src/nexus-presence.ts";
-import { readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
+import { captureMailboxCheck, commitMailboxCheck, mailboxCheckForProof, readSessionPresenceMetadata, sendSessionPresenceReceipt, buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
 
 // Shared synthetic Nexus verifier vector (public key/signature only).
 const vector: SessionPresenceBody = {
@@ -238,5 +238,66 @@ test("explicit native transport signs exact loopback target and actual Store hol
     if (child.exitCode === null && !child.killed) child.kill();
     await new Promise<void>(r => server.close(()=>r()));
     store.close(); rmSync(home,{recursive:true,force:true});
+  }
+});
+
+test("exact held personal mailbox check coalesces and rejects errors, stale lease, other agent and process exit", async () => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-mailbox-check-"));
+  const store = new Store(home), key = generateKeyPair();
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { stdio: "ignore" });
+  try {
+    await once(child,"spawn");
+    const pid = child.pid; assert.ok(pid);
+    const live = readProcsFresh([pid]).get(pid); assert.ok(live && live !== "gone");
+    let now = Date.now(), sessionKey = Buffer.alloc(32,6).toString("base64");
+    const authority: SessionPresenceAuthority = {
+      organization_id: vector.organization_id, owner_id: vector.owner_id, device_id: vector.device_id, enrolment_id: vector.enrolment_id,
+      host_name:"fixture-box",host_key_epoch:3,ed25519_pub: Buffer.from(key.publicKey,"base64").toString("base64url"),
+      api_url:"https://example.test",expires_at:new Date(now+60000).toISOString(),active:true,unique:true,
+    };
+    writeFileSync(join(home,"nexus.json"),JSON.stringify({enrolment_id:authority.enrolment_id,api_url:authority.api_url}));
+    store.db.prepare("INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run("lead","synthetic-check-token",pid,live.start,fingerprint(sessionKey),"claude","native-session",now,now,600000);
+    store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,session_key,updated_at) VALUES (?,?,?,?,?,?,?)")
+      .run("lead","claude","native-session",pid,live.start,sessionKey,new Date(now).toISOString());
+    const node={home,host:"fixture-box",key,store};
+    const caller={agent:"lead",token:"synthetic-check-token",cli:"claude",sessionId:"native-session",keyFp:fingerprint(sessionKey),pid,start:live.start};
+    const leases=new IdentityLeases(store,{clock:()=>now,inspect:()=>({alive:true,start:live.start})});
+    const empty={structuredContent:{messages:[]}};
+    const capture=(result:unknown=empty, who=caller)=>leases.withHeldRead("lead",caller.token,()=>captureMailboxCheck(node,who,result,now));
+    assert.equal(captureMailboxCheck(node,caller,empty,now),null,"no real held scope");
+    assert.equal(capture({isError:true,structuredContent:{messages:[]}}),null);
+    assert.equal(capture({structuredContent:{messages:[],unbound:true}}),null);
+    assert.equal(capture(empty,{...caller,agent:"other"}),null);
+    assert.equal(capture(empty,{...caller,sessionId:"other-session"}),null);
+    assert.equal(capture(empty,{...caller,keyFp:"another-key"}),null);
+    const check=capture(); assert.ok(check);
+    assert.equal(commitMailboxCheck(node,check,now),true);
+    assert.equal(commitMailboxCheck(node,check,now),false,"single process capture");
+    const proof=buildSessionPresenceReceipt(node,authority,"lead",{nowMs:now}); assert.ok(proof);
+    assert.deepEqual(mailboxCheckForProof(node,proof,now),check);
+    now+=1000;
+    assert.equal(commitMailboxCheck(node,capture(),now),false,"coalesce");
+    now+=5000;
+    const pending=capture(); assert.ok(pending);
+    leases.moveSession("lead",caller.token,"moved-session");
+    store.db.prepare("UPDATE sessions SET session_id=? WHERE agent=?").run("moved-session","lead");
+    assert.equal(commitMailboxCheck(node,pending,now),false,"old holder epoch not committed after rebound");
+    const moved=buildSessionPresenceReceipt(node,authority,"lead",{nowMs:now}); assert.ok(moved);
+    assert.equal(mailboxCheckForProof(node,moved,now),null);
+    const movedCaller={...caller,sessionId:"moved-session"};
+    assert.equal(commitMailboxCheck(node,capture(empty,movedCaller),now),true);
+    assert.ok(mailboxCheckForProof(node,moved,now));
+    now+=600000;
+    assert.throws(()=>capture(empty,movedCaller),/lease|identity/i);
+    assert.equal(mailboxCheckForProof(node,moved,now),null,"expired lease/check");
+    now-=600000;
+    child.kill(); await once(child,"exit");
+    assert.equal(buildSessionPresenceReceipt(node,authority,"lead",{nowMs:now}),null,"process exit cannot sign check");
+    store.db.prepare("UPDATE identity_leases SET released_at=? WHERE name=?").run(now,"lead");
+    assert.throws(()=>capture(empty,movedCaller),/lease|identity/i);
+    assert.equal(captureMailboxCheck(node,movedCaller,empty,now),null);
+  } finally {
+    if(child.exitCode===null&&!child.killed)child.kill();store.close();rmSync(home,{recursive:true,force:true});
   }
 });

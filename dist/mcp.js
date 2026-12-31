@@ -14,6 +14,7 @@ import { checkShape, EXTERNAL_TAINT_MS, fitSubject, KINDS, MAX_RELAY_DEPTH, MAX_
 import { readSessionTaint, relayHistory, taintKey, UNEVIDENCED_EXTERNAL, writeSessionTaint } from "./session-taint.js";
 import { kimiMultiHost } from "./kimi-web.js";
 import { BIND_TICKET_RE, takeBindTicket } from "./bind-ticket.js";
+import { captureMailboxCheck, commitMailboxCheck, MAILBOX_CHECK_RECORDING_FLAG } from "./nexus-session-presence.js";
 import { DEFAULT_IDENTITY_IDLE_TTL_MS, evidenceSettled, IdentityLeases, inspectLeaseProcess, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { activityKey, holderProviderView, identityAvailability, MCP_HEARTBEAT_MS, parseActivity, parseProviderRecord, providerRecordKey, trackGrokHolder } from "./identity-availability.js";
 import { CodexActivity } from "./codex-activity.js";
@@ -2035,8 +2036,17 @@ async function configureMcp(server, node, startupClosed, p) {
                 // T1156: so do mbx_project, mbx_handoff and mbx_thread: their queries can read the whole store (seconds on a large one), so they run
                 // under a held read, and only the read marks or the note take the write lock, where the lease is checked again.
                 const ownLease = ["mbx_replay", "mbx_catchup", "mbx_project", "mbx_handoff", "mbx_thread"].includes(name);
+                let mailboxCheck = null;
+                const readCallback = () => {
+                    const result = cb(...a);
+                    if (name === "mbx_inbox" && p.env[MAILBOX_CHECK_RECORDING_FLAG] === "1" && !state.coUse && !isSubagent(state)) {
+                        mailboxCheck = captureMailboxCheck(node, { agent: state.agent, token: state.leaseToken, cli: env.cli,
+                            sessionId: state.sessionId, keyFp: fingerprint(state.key.publicKey), pid: p.pid, start: holderStart() ?? "" }, result);
+                    }
+                    return result;
+                };
                 const invoke = () => requests.run(state, () => ownLease ? cb(...a) : readOnly
-                    ? leases.withHeldRead(state.agent, state.leaseToken, () => cb(...a))
+                    ? leases.withHeldRead(state.agent, state.leaseToken, readCallback)
                     : leases.withHeld(state.agent, state.leaseToken, () => cb(...a)));
                 const target = a[0]?.name;
                 // These handlers ask inside the lease write. Fill the snapshot first when that ask still needs a
@@ -2074,6 +2084,10 @@ async function configureMcp(server, node, startupClosed, p) {
                     if (notes)
                         result.content.push({ type: "text", text: notes });
                 }
+                // Actual holder-fenced inbox result succeeded. A short, separately fenced local record is best effort.
+                // No network or process inspection in the MCP loop; a later native signer must independently prove liveness.
+                if (mailboxCheck)
+                    commitMailboxCheck(node, mailboxCheck);
                 return result;
             }
             catch (e) {

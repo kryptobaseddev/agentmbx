@@ -12,6 +12,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { z } from "zod";
 import { delegateWake } from "./helpers/wake-lease.ts";
 import { MbxNode } from "../src/node.ts";
+import { recordSessionHint } from "../src/registry.ts";
+import { inspectLeaseProcess } from "../src/identity-leases.ts";
 import { opencodeHostOf, opencodeProviderPid } from "../src/opencode-provider.ts";
 import { buildTaskMetadata, readTaskMeta } from "../src/task-coord.ts";
 
@@ -66,6 +68,44 @@ async function client(home: string, agent: string, extra: Record<string, string>
   await c.callTool({ name: "mbx_whoami", arguments: {} });
   return { c, notes, transport };
 }
+
+test("T16821 actual MCP personal inbox check records only the enabled exact native holder", async t => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-mcp-check-proof-"));
+  const n = new MbxNode(home,{host:"alpha"});
+  const {c}=await client(home,"reader",{MBX_NEXUS_MAILBOX_CHECK_RECEIPTS:"1",MBX_SESSION_SOCKET:"0"});
+  t.after(async()=>{await c.close();n.close();rmSync(home,{recursive:true,force:true});});
+  const key="nexus.session-mailbox-check:reader";
+  assert.equal(n.store.get(key),undefined,"whoami is not an inbox check");
+  n.bindSession({agent:"reader",cli:"claude",session_id:"real-native-session",pid:process.pid,cwd:process.cwd()});
+  recordSessionHint(n.store,"claude",process.pid,inspectLeaseProcess(process.pid).start,"real-native-session");
+  await c.callTool({name:"mbx_whoami",arguments:{}});
+  assert.equal(n.store.get(key),undefined);
+  const result=await c.callTool({name:"mbx_inbox",arguments:{}});
+  assert.notEqual(result.isError,true,textOf(result));
+  assert.deepEqual(result.structuredContent,{messages:[]});
+  const observation=JSON.parse(n.store.get(key)??"null");
+  assert.ok(observation);
+  assert.equal(observation.agent,"reader");
+  assert.match(observation.holder_session_epoch,/^[0-9a-f]{64}$/);
+  assert.equal(typeof observation.checked_at_ms,"number");
+  assert.ok(!JSON.stringify(observation).includes("real-native-session"));
+  await c.callTool({name:"mbx_search",arguments:{query:"absent"}});
+  assert.equal(n.store.get(key),JSON.stringify(observation),"search is not a check and does not refresh");
+  await c.callTool({name:"mbx_inbox",arguments:{limit:0}});
+  assert.equal(n.store.get(key),JSON.stringify(observation),"invalid request cannot refresh");
+});
+
+test("T16821 actual MCP inbox is unchanged with local mailbox check recording disabled", async t => {
+  const home=mkdtempSync(join(tmpdir(),"mbx-mcp-check-off-"));
+  const n=new MbxNode(home,{host:"alpha"});
+  const {c}=await client(home,"reader",{MBX_NEXUS_MAILBOX_CHECK_RECEIPTS:"0",MBX_SESSION_SOCKET:"0"});
+  t.after(async()=>{await c.close();n.close();rmSync(home,{recursive:true,force:true});});
+  n.bindSession({agent:"reader",cli:"claude",session_id:"real-native-session",pid:process.pid,cwd:process.cwd()});
+  recordSessionHint(n.store,"claude",process.pid,inspectLeaseProcess(process.pid).start,"real-native-session");
+  await c.callTool({name:"mbx_whoami",arguments:{}});
+  assert.deepEqual((await c.callTool({name:"mbx_inbox",arguments:{}})).structuredContent,{messages:[]});
+  assert.equal(n.store.get("nexus.session-mailbox-check:reader"),undefined);
+});
 
 test("T1113: MCP tool hints match delivery changes on single messages and threads", async t => {
   const home = mkdtempSync(join(tmpdir(), "mbx-mcp-hints-"));
