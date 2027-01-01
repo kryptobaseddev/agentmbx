@@ -372,7 +372,7 @@ function fire(node, a) {
     }
     catch { /* counted as none */ }
     const done = Object.entries(ep.rungs).filter(([r]) => r !== "owner").map(([r, v]) => `${r}: ${v.outcome}`).join("; ");
-    const body = `${label}: ${what}. ${backlogLine(backlog)}. ${eligible ? `${eligible} eligible live member(s) on ${node.host}` : `no eligible reader: no project member has a verified live session on ${node.host}`}.`
+    const body = `${label}: ${what}. ${backlogLine(backlog)}. ${eligible ? `${eligible} eligible live member(s) on ${node.host}` : `no eligible reader: no project member that may lead has a verified live session on ${node.host}`}.`
         + `${ep.urgent_at ? ` ${1 + (ep.urgent_coalesced ?? 0)} urgent office message(s) in this episode.` : ""} Mode ${s.mode.mode}${s.mode.authorized ? "" : " (unsigned: nothing is automatic)"}.`
         + `${done ? ` Earlier rungs: ${done}.` : ""} Remedies: reconnect the lead, appoint one (agentmbx lead set <agent> --project ${box.folder ?? box.key}), or move the work (agentmbx lead inbox transfer ...). Metadata only.`;
     const r = deliver(["owner"], "alert", `Project ${label}: lead recovery blocked`, body);

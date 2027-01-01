@@ -109,7 +109,11 @@ export function successionCandidates(node, key, now, probe) {
         if (live.state !== "active" && live.state !== "idle")
             continue;
         const kind = node.mailboxKind(l.name);
-        out.push({ agent: l.name, harness: l.cli, role: kind.role, runStartMs: runStart(node, l, probe), helper: helperReason(kind) });
+        const own = node.store.db.prepare("SELECT role FROM identities WHERE name=?").get(l.name)?.role ?? null;
+        const listed = node.store.db.prepare("SELECT role FROM agents WHERE name=? AND host=?").get(l.name, node.host)?.role ?? null;
+        // Every role it has counts: a recorded "reviewer" does not turn a session that registered as a worker into a possible lead.
+        const helper = [kind.role, own, listed].map((role) => helperReason({ ...kind, role })).find((r) => r !== null) ?? null;
+        out.push({ agent: l.name, harness: l.cli, role: own ?? listed, runStartMs: runStart(node, l, probe), helper });
     }
     return out;
 }

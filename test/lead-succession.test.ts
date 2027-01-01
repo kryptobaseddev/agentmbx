@@ -239,15 +239,20 @@ test("T1189 cleocode regression: the only live member is a worker; the seat of t
   w.member("deputy", { at, role: "worker" });
   w.member("t7-helper", { at });
   w.n.setMailboxKind("t7-helper", { lifetime: "ephemeral", task: "T7" }, { owner: true });
+  w.member("mixed", { at, role: "worker" }); // recorded as a reviewer, but its session registered as a worker
+  w.n.setMailboxKind("mixed", { lifetime: "persistent", role: "reviewer" }, { owner: true });
   w.procs.set(HEAD_PID, { alive: false, start: null });
   const r = w.pass(at)[0]!;
   assert.deepEqual([r.outcome, r.control, r.epoch], ["held", "lead.replace-stale", 1]);
+  assert.match(r.reason, /mixed \(role worker\)/);
   assert.match(r.reason, /deputy \(role worker\)/);
   assert.match(r.reason, /t7-helper \(ephemeral mailbox\)/);
   assert.deepEqual(w.seatRows(), ["1:owner"]);
   w.lead("deputy");
   const s = leadState(w.n, w.project, new Date(at), { inspect: w.inspect });
   assert.deepEqual([s.state, s.head?.agent], ["live", "deputy"]);
+  assert.equal(w.pass(at)[0]!.outcome, "held", "the next pass leaves the owner's choice alone");
+  assert.equal(leadState(w.n, w.project, new Date(at), { inspect: w.inspect }).head?.agent, "deputy");
 });
 
 test("T594 AC2/AC4: a stale lead is replaced at 1800 s after its last heartbeat (1799 s holds) at epoch + 1, never by an older record", t => {

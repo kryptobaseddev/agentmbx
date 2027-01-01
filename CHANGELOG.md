@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.137
 
 - **A helper is no longer made project lead by itself (T1189).** When a lead's session had ended, automatic succession took any live member of the project, also a worker started for one job. It now passes over mailboxes with the role `worker` or `sub-agent`, ephemeral ones and those bound to a task, also when nobody else is there. The seat then waits for its lead or the owner. You can still appoint such a mailbox yourself.
 
