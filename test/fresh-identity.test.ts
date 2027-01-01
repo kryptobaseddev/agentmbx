@@ -61,7 +61,7 @@ async function seeded(t: TestContext) {
   n.close();
   for (const f of SIGNED_IN) writeFileSync(join(home, f), JSON.stringify({ old: f }), { mode: 0o600 });
   mkdirSync(join(home, "agent-leases"), { mode: 0o700 });
-  writeFileSync(join(home, "agent-leases", "alice.json"), "{}", { mode: 0o600 });
+  writeFileSync(join(home, "agent-leases", "alice.json"), '{"stopped":"revoked"}', { mode: 0o600 });
   writeFileSync(join(home, "config.json"), JSON.stringify({ ...json(home, "config.json"), relay: RELAY, relay_grant: { file: "/x", relay: RELAY } }), { mode: 0o600 });
   const env = { HOME: dir, MBX_HOME: home, PATH: process.env.PATH!, AGENTMBX_DEV: "1", MBX_NO_MDNS: "1", MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" };
   const cli = (args: string[], o: { env?: Record<string, string>; preload?: string } = {}) =>
