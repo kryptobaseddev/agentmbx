@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A computer set up as a copy of another gets its own identity (T1187).** A copied computer has the same AgentMBX name and host key as the first, so the two cannot be paired. `agentmbx host fresh-identity --host <name>`, run on the copy, shows what would change; with `--apply` it makes a backup and gives the computer its own name and keys. The other computer notices nothing. It refuses while the daemon or an agent session runs, a crash leaves the old or the new identity, and `--undo <backup>` goes back. `agentmbx doctor` reports an identity that may have been copied after this update, and `agentmbx host rotate` refuses on one, because that would cut the other computer off. To keep a shared key, or to say that this computer was only repaired, the owner confirms it at a terminal.
+
 ## 0.5.135
 
 - **A session that waits for its person is no longer called stuck (T1184).** When a Claude Code session has an open question or permission dialog, the project's lead now reads that it waits for its person, and since when, instead of "Stuck session". `mbx_delivery` and the agent list say the same. Paired computers of the same owner tell each other, so mail you sent to one of them shows it too; this works over the local network, not yet over a relay. When a harness does not say whether it waits, the alert says that this is unknown. A real stall is still reported, also when the session hangs after its question was answered. Nothing of the question is read, stored or sent.

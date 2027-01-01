@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sharedKeyRefusal } from "./host-copy.js";
 import { activeLauncher, stableNodePath } from "./launcher.js";
 import { compareSemver, downloadAsset, fetchManifest, serviceLabel, updateBase } from "./update.js";
 import { version } from "./version.js";
@@ -197,6 +198,9 @@ export const listenText = (bind, port) => `${listensLocally(bind) ? "this comput
 export class NoUserServiceManager extends Error {
 }
 export function installService(mbxHome) {
+    const shared = sharedKeyRefusal(mbxHome);
+    if (shared)
+        throw new Error(shared);
     // a HOME that isn't the account's real home (tests, sandboxes) must never replace the real background job
     const realHome = accountHome();
     if (process.platform === "darwin" && realHome && resolve(homedir()) !== resolve(realHome) && !process.env.MBX_SERVICE_LABEL)

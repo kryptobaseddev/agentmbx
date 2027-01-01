@@ -10,6 +10,7 @@ import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData } from "./crypto.js";
 import { buildGrant, CAPS, grantPayload, NAME_RE } from "./envelope.js";
+import { recordComputer, sharedKeyRefusal } from "./host-copy.js";
 import { relayFor } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
@@ -185,6 +186,10 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx peers                                    agentmbx peers remove <host>
   agentmbx peers addr <host> <host:port>            move a paired host to a new address (key-checked; usually automatic)
   agentmbx host rotate                              new host and encryption keys, announced to peers (pairings kept)
+  agentmbx host fresh-identity --host <name> [--apply]   for a computer set up as a copy of another: its own name and keys; the other one is not touched
+                  shows the plan; --apply needs every agent session and the daemon stopped, and makes a backup first
+                  --undo <backup> [--apply] restores it. Only for the owner, typed at a terminal: --keep-shared-key keeps a shared key in use,
+                  --same-computer says that this computer was only repaired or that the old one is gone
   agentmbx watch [--cli <cli> --session <id>]       wait for mail for this session, print the hint and exit (run in the background)
   agentmbx wake mute <agent> [--minutes 60]          pause wake hints and notices for an agent (mail keeps arriving)   agentmbx wake unmute <agent>
   agentmbx daemon                                   agentmbx daemon install|uninstall   (launchd / systemd user service)
@@ -520,6 +525,7 @@ async function run(argv) {
         return;
     }
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
+            ...(cmd === "host" ? { "keep-shared-key": { type: "boolean" }, "same-computer": { type: "boolean" } } : {}),
             ...(cmd === "owner" ? { agent: { type: "string" }, phone: { type: "boolean" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
@@ -1076,6 +1082,9 @@ async function run(argv) {
         }
         return;
     }
+    // T1187: before this process opens the store, which the command needs for itself.
+    if (cmd === "host" && pos[0] === "fresh-identity")
+        return freshIdentityCommand(o, str);
     // A relay box needs no host identity: serving, keys, backups and restores work on the relay store alone.
     if (cmd === "relay" && (pos[0] === undefined || RELAY_SERVER_COMMANDS.includes(pos[0])))
         return relayServerCommand(pos, o, str);
@@ -1587,7 +1596,7 @@ version ${version()} (${installKind()})`);
         }
         case "host": {
             if (pos[0] !== "rotate")
-                die("host rotate");
+                die("host rotate | host fresh-identity --host <name>");
             const { announceRotations } = await import("./http.js");
             const r = node.rotateKeys();
             console.log(`host key rotated: ${fingerprint(r.rec.old_pub)} -> ${fingerprint(r.rec.new_pub)} (encryption key rotated too)`);
@@ -1794,6 +1803,10 @@ If the codes differ, do not approve: someone is in the middle.`);
                 return uninstallService();
             if (pos[0] === "listen")
                 return daemonListen(node, pos[1]);
+            const shared = sharedKeyRefusal(node.home);
+            if (shared)
+                throw new Error(shared);
+            recordComputer(node.home); // T1187: a later copy of this home on another computer is noticed
             // T957: the daemon's own modules load here, not with every CLI verb.
             const [{ addrSignature, announceRotations, flushOutbox, flushReceipts, healStuckPeers, pullPolicies, refreshDirectory, refreshPeerEncKeys, sendAnswerWaits, sendPresence, startServer }, { advertise, browse }, { startMcpRelay }, { armDaemonSync }, { relayMovePass }, { configuredRetention, pruneBatched }] = await Promise.all([
                 import("./http.js"), import("./discovery.js"), import("./mcp-relay.js"), import("./sync-daemon.js"), import("./relay-move.js"), import("./retention.js")
@@ -2100,6 +2113,29 @@ async function identityBackup(action, file, force) {
     if (r.owner?.backend === "keychain")
         console.log(`owner key: the old owner key (${fingerprint(r.owner.public_key)}) lived in a macOS Keychain and was not exported. Run agentmbx owner init here, or adopt a paired host's owner.`);
     console.log("If this machine's address changed, peers still dial the old one: re-pair or update the peer address there. Then: agentmbx daemon install; agentmbx doctor");
+}
+/** T1187: shows the plan; only --apply changes anything. */
+async function freshIdentityCommand(o, str) {
+    const home = defaultHome(), host = str("host"), undo = str("undo");
+    if ([host !== undefined, undo !== undefined, !!o["keep-shared-key"], !!o["same-computer"]].filter(Boolean).length !== 1)
+        die("host fresh-identity --host <name> [--apply] | --undo <backup> [--apply] | --keep-shared-key | --same-computer");
+    const { describePlan, describeUndo, freshIdentity, nextSteps, ownerDecides, planFreshIdentity, undoFreshIdentity } = await import("./fresh-identity.js");
+    if (o["keep-shared-key"] || o["same-computer"])
+        return console.log(await ownerDecides(home, o["same-computer"] ? "same" : "keep"));
+    if (undo !== undefined) {
+        const lines = describeUndo(home, undo);
+        if (!o.apply)
+            return console.log([...lines, "Nothing was changed. To do it, add --apply."].join("\n"));
+        const r = undoFreshIdentity(home, undo);
+        return console.log([...lines, `done: this computer is ${r.host} again and the daemon is stopped. The state before this undo: ${r.backup}`].join("\n"));
+    }
+    if (!o.apply) {
+        const p = planFreshIdentity(home, host);
+        return console.log([...describePlan(p), ...(p.live.length ? [`--apply would refuse now: agent sessions hold ${p.live.join(", ")}`] : []),
+            "Nothing was changed. End every agent session on this computer, run: agentmbx daemon uninstall, then run this again with --apply."].join("\n"));
+    }
+    const r = freshIdentity(home, host);
+    console.log([...describePlan(r.plan), `done: this computer is now ${r.plan.to} (key ${r.key_fp})`, `backup: ${r.backup}`, `undo: agentmbx host fresh-identity --undo ${shJoin([r.backup])} --apply`, "next:", ...nextSteps(r.plan).map((x) => `  ${x}`)].join("\n"));
 }
 // ---- token pairing ---------------------------------------------------------------------------
 const relayPins = (node) => node.store.db.prepare("SELECT k, v FROM kv WHERE k LIKE 'relay-key%'").all();

@@ -80,6 +80,7 @@ export declare function withBusyRetry<T>(fn: (leftMs: number) => T, o?: BusyRetr
 export declare function afterCommit(db: DatabaseSync, fn: () => void): void;
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export declare const STATEMENT_CACHE_MAX = 256;
+export declare const IDENTITY_CHANGING = "the AgentMBX identity of this computer is being changed. Try again in a moment";
 /** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), and the
  *  WAL size at which a commit checkpoints anyway if none ran. */
 export declare const DEFERRED_CHECKPOINT: {

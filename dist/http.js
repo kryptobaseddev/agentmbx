@@ -21,6 +21,7 @@ import { serveBindingLive } from "./opencode-poller.js";
 import { activityKey, parseActivity } from "./identity-availability.js";
 import { version } from "./version.js";
 import { isStoreBusy } from "./store.js";
+import { sameNameError } from "./host-copy.js";
 import { rotationLog, saveRotationLog } from "./key-rotation.js";
 import { storedPolicies, acceptSigned, policyUnexpired } from "./policy.js";
 import { acceptReceipt, acceptWaits, dueReceipts, dueWaits, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.js";
@@ -319,7 +320,7 @@ export function localParty(node, n) {
 }
 function acceptOffer(node, remote, localNonce) {
     if (remote.host === node.host)
-        throw new Error("peer has the same host name as this host; rename one (config.json)");
+        throw new Error(sameNameError(node.key.publicKey, remote.host_pubkey));
     const code = pairingCode(localParty(node, localNonce), remote);
     node.upsertPendingPeer({ host: remote.host, pubkey: remote.host_pubkey, owner_pubkey: remote.owner_pubkey, addr: remote.addr, code, nonce_local: localNonce, nonce_remote: remote.nonce });
     return code;
@@ -355,7 +356,7 @@ export async function pairJoin(node, addr, token) {
     if (hello?.v !== 1 || !validParty(hello))
         throw new Error(`${addr} sent a malformed pairing hello`);
     if (hello.host === node.host)
-        throw new Error("peer has the same host name as this host; rename one (config.json)");
+        throw new Error(sameNameError(node.key.publicKey, hello.host_pubkey));
     const cur = node.approvedPeer(hello.host);
     if (cur && cur.pubkey !== hello.host_pubkey)
         throw new Error(`host ${hello.host} is already paired with a different key; remove it first (agentmbx peers remove ${hello.host})`);
@@ -393,7 +394,7 @@ function handleJoin(node, j, hellos, remote) {
         return { code: 401, body: { error: "pairing token or transcript does not verify" } };
     }
     if (j.host === node.host)
-        return { code: 409, body: { error: "peer has the same host name as this host; rename one (config.json)" } };
+        return { code: 409, body: { error: sameNameError(node.key.publicKey, j.host_pubkey) } };
     const cur = node.approvedPeer(j.host);
     if (cur && cur.pubkey !== j.host_pubkey)
         return { code: 409, body: { error: `${node.host} already has ${j.host} paired with a different key; run 'agentmbx peers remove ${j.host}' there first` } };

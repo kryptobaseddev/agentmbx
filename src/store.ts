@@ -6,7 +6,7 @@ import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync,
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { Envelope } from "./envelope.ts";
-import { privatePath } from "./private-files.ts";
+import { fileId, privatePath } from "./private-files.ts";
 import { stage } from "./rpc-stages.ts";
 import { version } from "./version.ts";
 import { writeLockSeams } from "./write-lock.ts";
@@ -360,6 +360,7 @@ export function afterCommit(db: DatabaseSync, fn: () => void): void {
 
 /** T966: prepared statements one Store connection keeps (least recently used out first); the store's own SQL is about 150 texts. */
 export const STATEMENT_CACHE_MAX = 256;
+export const IDENTITY_CHANGING = "the AgentMBX identity of this computer is being changed. Try again in a moment";
 
 /** T1060: writes between two checkpoints of a deferring connection (about 25 WAL pages each, so under SQLite's own 1000), and the
  *  WAL size at which a commit checkpoints anyway if none ran. */
@@ -410,7 +411,7 @@ export class Store {
   constructor(home: string, options: { allowIdentityMigration?: boolean; host?: string } = {}) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     this.#home = home;
-    const existed = existsSync(join(home, "mbx.db"));
+    const existed = existsSync(join(home, "mbx.db")), opened = fileId(join(home, "mbx.db"));
     this.#rawDb = new DatabaseSync(join(home, "mbx.db"));
     // Old retained connections lack this function, including previously prepared statements.
     // Visibility inserts therefore fail closed after migration instead of bypassing the ledger.
@@ -454,6 +455,9 @@ export class Store {
       this.db.exec(`PRAGMA busy_timeout=${opening.getStore()?.busyTimeoutMs ?? defaultBusyTimeoutMs()}`);
       // Read the compatibility marker before any schema, journal-mode or permission changes.
       this.assertCurrent();
+      // T1187: that read took SQLite's shared lock, which a store in WAL mode keeps, so its file cannot be replaced from here on. One
+      // replaced while this waited is closed before any write: its writes would go into the new store's write-ahead log.
+      if (opened !== null && fileId(join(home, "mbx.db")) !== opened) throw new Error(IDENTITY_CHANGING);
       assertMigrationAllowed();
       privatePath(home, 0o700);
       privatePath(join(home, "mbx.db"), 0o600, false, existed);

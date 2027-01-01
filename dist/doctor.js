@@ -1,5 +1,6 @@
 // `agentmbx doctor`: one checklist that says what works, what doesn't, and the one command that fixes it.
 import { rotationLog } from "./key-rotation.js";
+import { copyNotice, copyState } from "./host-copy.js";
 import { LSOF, procStartEpochMs, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.js";
@@ -1148,6 +1149,9 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         }
         if (node) {
             add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
+            const copy = copyNotice(mbxHome);
+            if (copy)
+                add("copied-identity", copyState(mbxHome) === "kept" ? "info" : "warn", copy.label, copy.fix);
             const daemon = await daemonReadiness(node), { bind, port } = node.config, { bind: live, ...check } = daemon;
             out.push(check);
             if (live && live !== bind)

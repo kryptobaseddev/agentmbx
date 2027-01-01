@@ -1,4 +1,6 @@
-import { chmodSync, lstatSync } from "node:fs";
+import { chmodSync, lstatSync, statSync } from "node:fs";
+/** Which file a path names now (null: none). A store that waited for its lock compares it, because `host fresh-identity` replaces mbx.db. */
+export const fileId = (path) => statSync(path, { throwIfNoEntry: false })?.ino ?? null;
 /** Enforce POSIX permissions on mailbox-owned paths, never on a symlink target. */
 export function privatePath(path, mode, optional = false, warn = true) {
     if (process.platform === "win32")

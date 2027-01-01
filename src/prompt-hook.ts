@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, fingerprint } from "./crypto.ts";
 import { policyBrief } from "./policy.ts";
+import { fileId } from "./private-files.ts";
 import { LEAD_CANDIDATE_SLOTS_SQL } from "./project-slot.ts";
 import { primeStdin, readStdin } from "./stdin.ts";
 
@@ -204,11 +205,13 @@ function bestEffortActivity(home: string, agent: string, file: string, state: St
   if (!state.human && !activityDue) return;
   let rw: DatabaseSync | undefined;
   try {
-    rw = new DatabaseSync(join(home, "mbx.db"));
+    const path = join(home, "mbx.db"), opened = fileId(path);
+    rw = new DatabaseSync(path);
     rw.exec("PRAGMA busy_timeout=0");
     const put = rw.prepare("INSERT INTO kv (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v");
     rw.exec("BEGIN IMMEDIATE");
     try {
+      if (fileId(path) !== opened) throw new Error("the store was replaced"); // T1187
       if (state.human) put.run(humanPromptKeyOf(agent), state.human);
       if (activityDue) put.run(activityKeyOf(agent), JSON.stringify({ at: now, shared: false }));
       rw.exec("COMMIT");
