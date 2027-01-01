@@ -75,7 +75,7 @@ test("T1191: without the claim, or changed after signing, it is ordinary mail", 
     ["another mailbox", (e) => { e.to = ["eve@beta"]; }], ["another thread", (e) => { e.thread = "01ARZ3NDEKTSV4RRFFQ69G5FAV"; }], ["an answer to something", (e) => { e.reply_to = "01ARZ3NDEKTSV4RRFFQ69G5FAV"; }],
     ["another project", (e) => { e.meta.project = "vida"; }], ["other refs", (e) => { e.refs = ["T2"]; }], ["no answer wanted", (e) => { e.needs_reply = false; }],
     ["a claim taken from another message", (e) => { e.metadata = claim; }], ["content of somebody else", (e) => { e.meta.origin = "external"; }],
-    ["a second recipient", (e) => { e.to = ["bob@beta", "eve@beta"]; }], ["another project's task", (e) => { e.meta.task_scopes = [{ ref: "T1", project: "vida", via: "sender" } as never]; }], ["a mention", (e) => { e.meta.mentions = ["eve"]; }],
+    ["a second recipient", (e) => { e.to = ["bob@beta", "eve@beta"]; }], ["another project's task", (e) => { e.meta.task_scopes = [{ ref: "T12", project: "vida", via: "named" }]; }], ["a mention", (e) => { e.meta.mentions = ["eve"]; }],
     ["another time", (e) => { e.ts = new Date(w.now - H).toISOString(); }], ["a second piece of data", (e) => { e.metadata = { ...e.metadata, reply_by: new Date(w.now + H).toISOString() }; }], ["a later end", (e) => { (e.metadata as { owner_voice: { exp: string } }).owner_voice.exp = new Date(w.now + 2 * H).toISOString(); }],
   ];
   w.node.registerAgent("eve");
