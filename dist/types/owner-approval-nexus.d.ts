@@ -28,4 +28,4 @@ export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> 
     cancelled?: () => boolean;
 };
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
-export declare function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps?: NexusDeps): Promise<ApprovalResult<T>>;
+export declare function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction, by: Approver) => T | Promise<T>, deps?: NexusDeps): Promise<ApprovalResult<T>>;

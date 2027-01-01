@@ -493,8 +493,9 @@ export declare class MbxNode {
     /** Accept mail from a paired host or the phone-approved Cleo Nexus sender. */
     receive(x: unknown, via: string, relay?: string): ReceiveResult;
     /** Current authority is distinct from the immutable receipt stored when mail arrived. */
-    authorityFor(m: MessageRow): AuthorityCheck | null;
-    currentAuthority(m: MessageRow): MessageRow;
+    /** `mailbox`: whose copy is read. What the owner wrote in Nexus (T1191) counts only in the mailbox it names, so without one it never does. */
+    authorityFor(m: MessageRow, mailbox?: string): AuthorityCheck | null;
+    currentAuthority(m: MessageRow, mailbox?: string): MessageRow;
     /** Explicit position replay; fetching never changes delivery state or checkpoints. */
     replay(agent: string, leaseToken: string, options?: ReplayOptions): ReplayPage;
     /** Which copies an inbox call lists, before order and limit. */
@@ -783,7 +784,8 @@ export interface MessageReadView {
         level: string;
         classes: string[];
         ids: string[];
-        owner_authority: boolean;
+        owner_authority: boolean; /** T1191: what that authority does not cover. */
+        owner_must_approve?: string;
     };
     lineage: ReturnType<MbxNode["provenanceStatus"]>;
     /** T913: the reader's copy's source; absent when the reader has no copy. */

@@ -59,7 +59,8 @@ declare const Keys: z.ZodObject<{
 export type VoiceKeys = z.infer<typeof Keys>;
 /** The claim of an envelope: null without one, undefined when there is one that cannot be read. */
 export declare function voiceClaim(e: Envelope): VoiceClaim | null | undefined;
-/** Exactly what the app signs for a message: every field is read from the opened envelope, so a changed one breaks the signature. */
+/** Exactly what the app signs for a message. Every field comes from the opened envelope, `meta` as a whole, so that nothing an agent is
+ *  shown (tasks, mentions, project, the relay depth) can differ from what was signed. */
 export declare function voicePayload(e: Envelope, c: Pick<VoiceClaim, "key_id" | "iat" | "exp">, bind: {
     account: string;
     org: string;
@@ -72,16 +73,32 @@ export declare function voiceProblem(e: Envelope, c: VoiceClaim, keys: VoiceKeys
     account: string;
     destKey: string;
     site: Site;
-    pins: readonly Approver[];
+    pin: Approver | null;
     revoked: readonly string[];
     now: number;
 }): string | null;
-/** Called in the transaction that stores mail of the admitted Nexus sender: a message with a readable claim waits for its check. */
-export declare function noteOwnerVoice(node: MbxNode, e: Envelope): void;
-/** Owner authority of one stored message: null when it makes no claim that is known here. `now` matters: an order does not outlive its time. */
-export declare function ownerVoiceAuthority(node: MbxNode, m: MessageRow, e: Envelope, now?: number): AuthorityCheck | null;
+/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. */
+export declare function noteOwnerVoice(node: MbxNode, e: Envelope, local: readonly string[]): void;
+export declare const VOICE_ON = "agentmbx nexus voice on";
+export declare function ownerVoiceStatus(node: MbxNode, deps?: NexusDeps): {
+    enabled: boolean;
+    passkey: string | null;
+    since: string | null;
+    detail: string;
+};
+export declare function removeOwnerVoice(node: MbxNode): boolean;
+/** Turn it on: asked at this computer, answered on the phone. The passkey that answers is the one pinned; another one later needs the same step. */
+export declare function askOwnerVoice(node: MbxNode, deps?: NexusDeps): Promise<{
+    ok: true;
+} | {
+    ok: false;
+    reason: string;
+}>;
+/** Owner authority of one stored message for the reader of `mailbox`; null when it makes no claim known here or this is another mailbox's copy.
+ *  Fails closed: without a mailbox there is none. `now` matters: an order does not outlive its time. */
+export declare function ownerVoiceAuthority(node: MbxNode, m: MessageRow, e: Envelope, mailbox: string | undefined, now?: number): AuthorityCheck | null;
 /** AuthorityCheck.session of such a message. */
 export declare const VOICE_SESSION = "written by the owner in Cleo Nexus";
-/** One pass: check the messages that wait. Every pass reads the key list anew, so a stopped device has no authority from its next message on. */
+/** One pass: check the messages that wait. Every message reads the key list anew, so a stopped device has no authority from its next message on. */
 export declare function ownerVoiceTick(node: MbxNode, deps?: NexusDeps): Promise<void>;
 export {};

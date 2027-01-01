@@ -496,6 +496,14 @@
     "nexus-presence.test.ts"
    ]
   },
+  "cli:nexus voice": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1191: shows, turns on (asked here, answered once on the phone) or turns off that what the owner writes in Cleo Nexus counts as an order on this computer.",
+   "tests": [
+    "owner-voice.test.ts"
+   ]
+  },
   "cli:nexus mail": {
    "verdict": "keep",
    "review": "source-reviewed",

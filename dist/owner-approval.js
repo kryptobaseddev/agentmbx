@@ -20,14 +20,16 @@ const Action = z.discriminatedUnion("name", [
     z.object({ name: z.literal("account-key.takeover"), params: z.object({ old_key: KEY, new_key: KEY }).strict() }).strict(),
     // T1141: one yes per computer lets the organization's Cleo Nexus sender write to the agents on it and wake them.
     z.object({ name: z.literal("mail.connect"), params: z.object({ device: NAME, sender_host: NEXUS_HOST, sender_key: KEY }).strict() }).strict(),
+    // T1191: one yes, asked at the computer, makes the passkey that answers the one that speaks for the owner there.
+    z.object({ name: z.literal("owner.voice"), params: z.object({ device: NAME }).strict() }).strict(),
 ]);
 const Request = z.object({
     v: z.literal(1), type: z.literal("owner-approval-request"), id: ULID, owner_key: KEY, action: Action, summary: z.string().min(1).max(240),
     requester: z.object({ agent: NAME, host: NAME }).strict(), executor_key: KEY,
     scope: z.object({ project: z.string().min(1).max(200).nullable(), device: NAME.nullable() }).strict(),
     state: HASH.nullable(), iat: TIME, exp: TIME,
-}).strict().refine((r) => r.action.name === "mail.connect"
-    // mail.connect is about the computer that asks and replaces nothing; only its sentence may pass 200 characters
+}).strict().refine((r) => r.action.name === "mail.connect" || r.action.name === "owner.voice"
+    // both are about the computer that asks and replace nothing; only the sentence of mail.connect may pass 200 characters
     ? r.scope.project === null && r.state === null && r.action.params.device === r.scope.device && r.scope.device === r.requester.host
     : r.summary.length <= 200);
 const Answer = z.object({
@@ -46,7 +48,8 @@ export function approvalSummary(a) {
     const fp = (key) => fingerprint(Buffer.from(key, "base64url").toString("base64"));
     return a.name === "device.add" ? `Add the device ${a.params.device} (${fp(a.params.device_key)}) to your account.`
         : a.name === "mail.connect" ? `Let the agents of everyone in this organization write to agents on ${a.params.device} and wake them. Sender: ${a.params.sender_host} (${fp(a.params.sender_key)}).`
-            : `Replace your account key ${fp(a.params.old_key)} with ${fp(a.params.new_key)}.`;
+            : a.name === "owner.voice" ? `Let what you write in Cleo Nexus count as your own order on ${a.params.device}.`
+                : `Replace your account key ${fp(a.params.old_key)} with ${fp(a.params.new_key)}.`;
 }
 /** Create, sign and keep a request. ownerKey and executor keys are this host's usual base64 keys. */
 export function createApproval(store, o) {
@@ -168,7 +171,7 @@ export async function applyApproval(store, raw, ctx, act) {
     }
     store.audit("approval.used", proof);
     try {
-        const value = await act(r.action);
+        const value = await act(r.action, approver);
         store.audit("approval.done", { id: r.id, action: r.action.name });
         return { ok: true, value };
     }

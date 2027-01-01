@@ -89,18 +89,18 @@ export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> 
 };
 
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
-export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
+export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction, by: Approver) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
   const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];
-  // T1176: connecting mail uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
+  // T1176: connecting mail (and T1191, turning on the owner's own orders) uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
   // Such a request stays good when an owner key is made while it waits.
-  const mail = o.action.name === "mail.connect", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
+  const mail = o.action.name === "mail.connect" || o.action.name === "owner.voice", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
   const ownerKey = (ownNamed ? null : node.ownerPub) ?? (mail ? node.key.publicKey : null);
   if (!link || !site) return { ok: false, reason: "this computer is not signed in to CLEO" };
   if (!ownerKey) return { ok: false, reason: "this computer has no owner" };
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
   const approval = o.resume ? { ...o.resume, signed: null } : node.store.tx(() => {
     if (o.cancelled?.()) return null; // another process may have asked while we waited for the write lock
-    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: o.action.name === "mail.connect" ? o.action.params.device : node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: o.action.name === "mail.connect" || o.action.name === "owner.voice" ? o.action.params.device : node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
     const { id, exp } = signed.request;
     o.onCreated?.(id);
     return { id, exp, hash: requestHash(signed.request), signed };

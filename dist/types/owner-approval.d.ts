@@ -23,6 +23,11 @@ declare const Action: z.ZodDiscriminatedUnion<[z.ZodObject<{
         sender_host: z.ZodString;
         sender_key: z.ZodString;
     }, z.core.$strict>;
+}, z.core.$strict>, z.ZodObject<{
+    name: z.ZodLiteral<"owner.voice">;
+    params: z.ZodObject<{
+        device: z.ZodString;
+    }, z.core.$strict>;
 }, z.core.$strict>], "name">;
 export type ApprovalAction = z.infer<typeof Action>;
 declare const Request: z.ZodObject<{
@@ -48,6 +53,11 @@ declare const Request: z.ZodObject<{
             device: z.ZodString;
             sender_host: z.ZodString;
             sender_key: z.ZodString;
+        }, z.core.$strict>;
+    }, z.core.$strict>, z.ZodObject<{
+        name: z.ZodLiteral<"owner.voice">;
+        params: z.ZodObject<{
+            device: z.ZodString;
         }, z.core.$strict>;
     }, z.core.$strict>], "name">;
     summary: z.ZodString;
@@ -159,5 +169,5 @@ export type ApprovalResult<T> = {
     reason: string;
 };
 /** Check an answer and, only if everything holds, spend the approval and run the action once. */
-export declare function applyApproval<T>(store: Store, raw: unknown, ctx: ApprovalContext, act: (a: ApprovalAction) => T | Promise<T>): Promise<ApprovalResult<T>>;
+export declare function applyApproval<T>(store: Store, raw: unknown, ctx: ApprovalContext, act: (a: ApprovalAction, by: Approver) => T | Promise<T>): Promise<ApprovalResult<T>>;
 export {};
