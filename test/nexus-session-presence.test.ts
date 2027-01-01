@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { Store } from "../src/store.ts";
+import { IdentityLeases } from "../src/identity-leases.ts";
+import { readProcsFresh } from "../src/proc.ts";
+import { fingerprint, generateKeyPair, verifyData } from "../src/crypto.ts";
+import { buildSessionPresenceReceipt, sessionPresenceDigest, sessionPresenceMessage, type SessionPresenceAuthority, type SessionPresenceBody } from "../src/nexus-session-presence.ts";
+
+// Shared synthetic Nexus verifier vector (public key/signature only).
+const vector: SessionPresenceBody = {
+  "agent": "lead",
+  "device_id": "00000000-0000-7000-8000-000000000004",
+  "enrolment_id": "00000000-0000-7000-8000-000000000001",
+  "expires_at": "2026-12-31T19:21:00.000Z",
+  "heartbeat_at": "2026-12-31T19:20:00.000Z",
+  "holder_session_epoch": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "host_key_epoch": 3,
+  "mailbox": "lead@fixture-box",
+  "nonce": "fixture_nonce_00000001",
+  "organization_id": "00000000-0000-7000-8000-000000000002",
+  "owner_id": "00000000-0000-7000-8000-000000000003",
+  "state": "active",
+  "version": "agentmbx.session-presence/v1"
+};
+test("cross-repo canonical signed session vector", () => {
+  assert.equal(sessionPresenceDigest(vector), "607668119ab5958b592a4e7fa33930778b508b1c2ede7311d731c18ba49f26e2");
+  assert.equal(verifyData("6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw", sessionPresenceMessage(vector, "607668119ab5958b592a4e7fa33930778b508b1c2ede7311d731c18ba49f26e2"), "xdDfG8buFL64JAEuD1jgH-UFAaFIubFvGzFTcPwiOiHvSEoid6wOyax0TdLohg7-Z-FJxBL4zruhkWl7tXqGBQ"), true);
+});
+
+test("signs only the actual current local lease and verified native holder, not inventory or a parked question", () => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-session-proof-"));
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE identity_leases (name TEXT PRIMARY KEY, token TEXT, holder_pid INTEGER, holder_start TEXT, key_fp TEXT, cli TEXT, session_id TEXT, claimed_at INTEGER, heartbeat_at INTEGER, idle_ttl INTEGER, released_at INTEGER, release_reason TEXT); CREATE TABLE sessions (agent TEXT, cli TEXT, session_id TEXT, pid INTEGER, pid_start TEXT, session_key TEXT)");
+    const key = generateKeyPair(), now = Date.parse("2026-12-31T19:20:05.000Z"), heartbeat = now - 5_000;
+    const authority: SessionPresenceAuthority = {
+      organization_id: vector.organization_id, owner_id: vector.owner_id, device_id: vector.device_id, enrolment_id: vector.enrolment_id,
+      host_name: "fixture-box", host_key_epoch: 3, ed25519_pub: Buffer.from(key.publicKey, "base64").toString("base64url"),
+      api_url: "https://example.test", expires_at: new Date(now + 60_000).toISOString(), active: true, unique: true,
+    };
+    writeFileSync(join(home, "nexus.json"), JSON.stringify({ enrolment_id: authority.enrolment_id, api_url: authority.api_url }));
+    const sessionKey = Buffer.alloc(32, 2).toString("base64");
+    db.prepare("INSERT INTO identity_leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run("lead", "synthetic-lease-token", 111, "birth-holder", fingerprint(sessionKey), "claude", "native-session", heartbeat - 1_000, heartbeat, 600_000, null, null);
+    db.prepare("INSERT INTO sessions VALUES (?,?,?,?,?,?)").run("lead", "claude", "native-session", 222, "birth-native", sessionKey);
+    const node = { home, host: "fixture-box", key, store: { db, get: () => undefined } } as unknown as Parameters<typeof buildSessionPresenceReceipt>[0];
+    const deps = { nowMs: now, nonce: () => "fixture_nonce_00000001", inspect: () => new Map([[111, { alive: true, start: "birth-holder" }], [222, { alive: true, start: "birth-native" }]]) };
+    const proof = buildSessionPresenceReceipt(node, authority, "lead", deps);
+    assert.ok(proof);
+    assert.equal(proof.body.heartbeat_at, new Date(heartbeat).toISOString());
+    assert.match(proof.body.holder_session_epoch, /^[0-9a-f]{64}$/);
+    assert.ok(!JSON.stringify(proof).includes("native-session"));
+    assert.equal(proof.body.mailbox, "lead@fixture-box");
+    assert.equal(verifyData(key.publicKey, sessionPresenceMessage(proof.body, proof.body_sha256), proof.signature), true);
+    assert.ok(!JSON.stringify(proof).includes("synthetic-lease-token"));
+    assert.equal(buildSessionPresenceReceipt(node, authority, "absent", deps), null);
+    assert.equal(buildSessionPresenceReceipt(node, null, "lead", deps), null);
+    assert.equal(buildSessionPresenceReceipt(node, { ...authority, unique: false }, "lead", deps), null);
+    assert.equal(buildSessionPresenceReceipt(node, { ...authority, enrolment_id: vector.device_id }, "lead", deps), null);
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", { ...deps, nowMs: now + 60_000 }), null);
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", { ...deps, inspect: () => new Map([[111, { alive: true, start: "wrong-birth" }]]) }), null);
+    // moveSession preserves the token but changes the exact native session. Its epoch must change.
+    db.prepare("UPDATE identity_leases SET session_id=?,heartbeat_at=? WHERE name=?").run("native-session-2", heartbeat + 1, "lead");
+    db.prepare("UPDATE sessions SET session_id=? WHERE agent=?").run("native-session-2", "lead");
+    const moved = buildSessionPresenceReceipt(node, authority, "lead", deps);
+    assert.ok(moved);
+    assert.notEqual(moved.body.holder_session_epoch, proof.body.holder_session_epoch);
+    const newKey = Buffer.alloc(32, 3).toString("base64");
+    // adoptKey preserves token/session; without matching native session_key proof fails closed.
+    db.prepare("UPDATE identity_leases SET key_fp=?,heartbeat_at=? WHERE name=?").run(fingerprint(newKey), heartbeat + 2, "lead");
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", deps), null);
+    db.prepare("UPDATE sessions SET session_key=? WHERE agent=?").run(newKey, "lead");
+    const adopted = buildSessionPresenceReceipt(node, authority, "lead", deps);
+    assert.ok(adopted);
+    assert.notEqual(adopted.body.holder_session_epoch, moved.body.holder_session_epoch);
+    // Native process rebound under the same ID must also change the epoch.
+    db.prepare("UPDATE sessions SET pid_start=? WHERE agent=?").run("new-native-birth", "lead");
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", deps), null);
+    const reboundDeps = { ...deps, inspect: () => new Map([[111, { alive: true, start: "birth-holder" }], [222, { alive: true, start: "new-native-birth" }]]) };
+    const rebound = buildSessionPresenceReceipt(node, authority, "lead", reboundDeps);
+    assert.ok(rebound);
+    assert.notEqual(rebound.body.holder_session_epoch, adopted.body.holder_session_epoch);
+    // A concurrent holder change during inspection cannot sign the previous lease.
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", { ...reboundDeps, inspect: () => {
+      db.prepare("UPDATE identity_leases SET token=? WHERE name=?").run("replacement-token", "lead");
+      return reboundDeps.inspect();
+    } }), null);
+    db.prepare("UPDATE identity_leases SET released_at=? WHERE name=?").run(now, "lead");
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", deps), null);
+  } finally { db.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("real Store and fresh OS process proof refuse a holder after it exits", async () => {
+  const home = mkdtempSync(join(tmpdir(), "mbx-session-proof-real-"));
+  const store = new Store(home);
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { stdio: "ignore" });
+  try {
+    await once(child, "spawn");
+    const pid = child.pid;
+    assert.ok(pid);
+    const processEvidence = readProcsFresh([pid]).get(pid);
+    assert.ok(processEvidence && processEvidence !== "gone");
+    const now = Date.now(), key = generateKeyPair(), sessionKey = Buffer.alloc(32, 4).toString("base64");
+    const authority: SessionPresenceAuthority = {
+      organization_id: vector.organization_id, owner_id: vector.owner_id, device_id: vector.device_id, enrolment_id: vector.enrolment_id,
+      host_name: "fixture-box", host_key_epoch: 3, ed25519_pub: Buffer.from(key.publicKey, "base64").toString("base64url"),
+      api_url: "https://example.test", expires_at: new Date(now + 60000).toISOString(), active: true, unique: true,
+    };
+    writeFileSync(join(home, "nexus.json"), JSON.stringify({ enrolment_id: authority.enrolment_id, api_url: authority.api_url }));
+    store.db.prepare("INSERT INTO identity_leases (name,token,holder_pid,holder_start,key_fp,cli,session_id,claimed_at,heartbeat_at,idle_ttl) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run("lead", "synthetic-live-token", pid, processEvidence.start, fingerprint(sessionKey), "claude", "native-session", now, now, 600000);
+    store.db.prepare("INSERT INTO sessions (agent,cli,session_id,pid,pid_start,session_key,updated_at) VALUES (?,?,?,?,?,?,?)")
+      .run("lead", "claude", "native-session", pid, processEvidence.start, sessionKey, new Date(now).toISOString());
+    const node = { home, host: "fixture-box", key, store };
+    const original = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(original);
+    const leases = new IdentityLeases(store, { clock: () => now, inspect: (p) => {
+      const v = readProcsFresh([p]).get(p);
+      return v && v !== "gone" ? { alive: true, start: v.start } : { alive: v === "gone" ? false : null, start: null };
+    } });
+    // Actual production moveSession/adopt preserve both token and heartbeat. The wire epoch changes,
+    // but a durable monotonic fence must wait for an actual later renewal before accepting it.
+    const movedLease = leases.moveSession("lead", "synthetic-live-token", "native-session-2");
+    assert.equal(movedLease.heartbeat_at, now);
+    store.db.prepare("UPDATE sessions SET session_id=? WHERE agent=?").run("native-session-2", "lead");
+    const moved = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(moved);
+    assert.notEqual(moved.body.holder_session_epoch, original.body.holder_session_epoch);
+    assert.equal(moved.body.heartbeat_at, original.body.heartbeat_at);
+    const changedKey = Buffer.alloc(32, 5).toString("base64");
+    assert.equal(leases.adopt("lead", "synthetic-live-token", { pid, start: processEvidence.start, keyFp: fingerprint(changedKey), cli: "claude", sessionId: "native-session-2" }), true);
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead"), null);
+    store.db.prepare("UPDATE sessions SET session_key=? WHERE agent=?").run(changedKey, "lead");
+    const adopted = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(adopted);
+    assert.notEqual(adopted.body.holder_session_epoch, moved.body.holder_session_epoch);
+    assert.equal(adopted.body.heartbeat_at, moved.body.heartbeat_at);
+    // If the same token/session/key goes A→B→A it is the same retired opaque epoch, not a new generation.
+    // The durable server fence must refuse until a fresh lease token; this signer cannot assert that history.
+    assert.equal(leases.adopt("lead", "synthetic-live-token", { pid, start: processEvidence.start, keyFp: fingerprint(sessionKey), cli: "claude", sessionId: "native-session-2" }), true);
+    leases.moveSession("lead", "synthetic-live-token", "native-session");
+    store.db.prepare("UPDATE sessions SET session_id=?,session_key=? WHERE agent=?").run("native-session", sessionKey, "lead");
+    const returned = buildSessionPresenceReceipt(node, authority, "lead");
+    assert.ok(returned);
+    assert.equal(returned.body.holder_session_epoch, original.body.holder_session_epoch);
+    // Same ticks but different Linux boot ID cannot prove this holder is the recorded native process.
+    store.db.prepare("UPDATE identity_leases SET holder_start=? WHERE name=?").run("linux:old-boot:123", "lead");
+    store.db.prepare("UPDATE sessions SET pid_start=? WHERE agent=?").run("linux:old-boot:123", "lead");
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead", { inspect: () => new Map([[pid, { alive: true, start: "linux:new-boot:123" }]]) }), null);
+    store.db.prepare("UPDATE identity_leases SET holder_start=? WHERE name=?").run(processEvidence.start, "lead");
+    store.db.prepare("UPDATE sessions SET pid_start=? WHERE agent=?").run(processEvidence.start, "lead");
+    child.kill();
+    await once(child, "exit");
+    assert.equal(buildSessionPresenceReceipt(node, authority, "lead"), null);
+  } finally { if (child.exitCode === null && !child.killed) child.kill(); store.close(); rmSync(home, { recursive: true, force: true }); }
+});
