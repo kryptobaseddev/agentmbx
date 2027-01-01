@@ -30,6 +30,15 @@ export interface SuccessionCandidate {
   /** Start of its current native run (the harness session process), verified against the live process; null when unverified.
    *  An MCP reload or lease renewal does not change it. */
   runStartMs: number | null;
+  /** T1189: why it is somebody's helper and not a possible lead (its role, lifetime or task); absent or null for any other member. */
+  helper?: string | null;
+}
+
+/** T1189: a worker, a sub-agent, an ephemeral mailbox and one bound to a task do a job for a lead; nobody asked them to lead. */
+export function helperReason(k: { lifetime: string | null; role: string | null; task: string | null }): string | null {
+  if (k.role && /^(worker|sub[-_ ]?agent)$/i.test(k.role.trim())) return `role ${k.role.trim()}`;
+  if (k.lifetime === "ephemeral") return "ephemeral mailbox";
+  return k.task ? `bound to task ${k.task}` : null;
 }
 
 /** What the planner needs to know about the seat: the T592/T593 lead state, backend-neutral. */
@@ -73,6 +82,7 @@ export function rankCandidates(cands: readonly SuccessionCandidate[], order: rea
  *   undoing the owner's revocation is the owner's call.
  * - stale on lease-lost evidence: replace once the last usable heartbeat is replaceAfterMs old (lead.replace-stale), at epoch + 1,
  *   never by reviving an older record. Stale on unknown or unverified evidence: hold for the owner.
+ * A helper (T1189) is never chosen or offered, also when nobody else is live; only the holder of a lapsed designation keeps its office.
  * The mode decides approval: balanced/yolo appoint, strict (or an unsigned/invalid mode) asks the owner.
  */
 export function planSuccession(o: { seat: SeatView; mode: EffectiveMode; candidates: readonly SuccessionCandidate[]; replaceAfterMs?: number }): SuccessionPlan {
@@ -87,8 +97,9 @@ export function planSuccession(o: { seat: SeatView; mode: EffectiveMode; candida
     control = "lead.replace-stale";
   } else control = "lead.fill-vacancy";
   const pool = seat.state === "revoked" && seat.headAgent ? o.candidates.filter((c) => c.agent !== seat.headAgent) : o.candidates;
-  const ranked = rankCandidates(pool, o.mode.order);
-  if (!ranked.length) return hold(`no eligible live project agent on the home host for ${control}`, control);
+  const passedOver = (c: SuccessionCandidate) => !!c.helper && !(seat.state === "expired" && c.agent === seat.headAgent);
+  const ranked = rankCandidates(pool.filter((c) => !passedOver(c)), o.mode.order), helpers = pool.filter(passedOver);
+  if (!ranked.length) return hold(`no eligible live project agent on the home host for ${control}${helpers.length ? `; not chosen: ${helpers.map((c) => `${c.agent} (${c.helper})`).join(", ")}` : ""}`, control);
   if (seat.state === "expired" && seat.headAgent) {
     // T892 (axiom-app, audit 759107/759108): an expired designation is a lapse, not a vacancy. Its live holder keeps the office
     // (first, whatever the ranking); with the holder gone, nobody else is handed it under any mode: the owner decides.
@@ -115,7 +126,8 @@ export function seatViewOf(s: ReturnType<typeof leadState>): SeatView {
 /**
  * Eligible candidates for project `key` on this host: an explicit member (identity_projects binding, never a cwd or a name), holding
  * its own lease with verified fresh native liveness here (T593 active or idle). Naming yourself <project>-lead, a role label, or a
- * heartbeat without a verified session does not make an agent eligible, and eligibility alone grants nothing.
+ * heartbeat without a verified session does not make an agent eligible, and eligibility alone grants nothing. A helper is listed with
+ * its reason, and planSuccession passes it over.
  */
 export function successionCandidates(node: MbxNode, key: string, now: number, probe: Required<LivenessProbe>): SuccessionCandidate[] {
   const out: SuccessionCandidate[] = [];
@@ -124,9 +136,12 @@ export function successionCandidates(node: MbxNode, key: string, now: number, pr
     if (isSlotName(l.name) || !projectKeysOf(node.store, l.name).includes(key)) continue;
     const live = leadLiveness(node, { agent: l.name, host: node.host, key, now, inspect: probe.inspect });
     if (live.state !== "active" && live.state !== "idle") continue;
-    const role = (node.store.db.prepare("SELECT role FROM identities WHERE name=?").get(l.name) as { role: string } | undefined)?.role
-      ?? (node.store.db.prepare("SELECT role FROM agents WHERE name=? AND host=?").get(l.name, node.host) as { role: string | null } | undefined)?.role ?? null;
-    out.push({ agent: l.name, harness: l.cli, role, runStartMs: runStart(node, l, probe) });
+    const kind = node.mailboxKind(l.name);
+    const own = (node.store.db.prepare("SELECT role FROM identities WHERE name=?").get(l.name) as { role: string } | undefined)?.role ?? null;
+    const listed = (node.store.db.prepare("SELECT role FROM agents WHERE name=? AND host=?").get(l.name, node.host) as { role: string | null } | undefined)?.role ?? null;
+    // Every role it has counts: a recorded "reviewer" does not turn a session that registered as a worker into a possible lead.
+    const helper = [kind.role, own, listed].map((role) => helperReason({ ...kind, role })).find((r) => r !== null) ?? null;
+    out.push({ agent: l.name, harness: l.cli, role: own ?? listed, runStartMs: runStart(node, l, probe), helper });
   }
   return out;
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.137
+
+- **A helper is no longer made project lead by itself (T1189).** When a lead's session had ended, automatic succession took any live member of the project, also a worker started for one job. It now passes over mailboxes with the role `worker` or `sub-agent`, ephemeral ones and those bound to a task, also when nobody else is there. The seat then waits for its lead or the owner. You can still appoint such a mailbox yourself.
+
 ## 0.5.136
 
 - **A computer set up as a copy of another gets its own identity (T1187).** A copied computer has the same AgentMBX name and host key as the first, so the two cannot be paired. `agentmbx host fresh-identity --host <name>`, run on the copy, shows what would change; with `--apply` it makes a backup and gives the computer its own name and keys. The other computer notices nothing. It refuses while the daemon or an agent session runs, a crash leaves the old or the new identity, and `--undo <backup>` goes back. `agentmbx doctor` reports an identity that may have been copied after this update, and `agentmbx host rotate` refuses on one, because that would cut the other computer off. To keep a shared key, or to say that this computer was only repaired, the owner confirms it at a terminal.
