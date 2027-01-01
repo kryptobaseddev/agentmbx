@@ -392,6 +392,14 @@
     "owner.test.ts"
    ]
   },
+  "cli:lead guard": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Reads a coherent local guard of the authenticated seat, terminal validity and authority generation, for explicit guarded owner lead set. Does not claim a live holder or grant authority.",
+   "tests": [
+    "lead-seat.test.ts"
+   ]
+  },
   "cli:lead inbox": {
    "verdict": "keep",
    "review": "source-reviewed",

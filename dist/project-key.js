@@ -197,6 +197,13 @@ export function resolveProject(folder, now = Date.now()) {
         get crossHostKey() { return cleoId ?? projectKey(folder, now); },
     };
 }
+/** A guarded seat appointment may wait for a human while project metadata changes. Re-read the local ID
+ * instead of trusting the write-once/negative cache; refresh that entry so the following synchronous
+ * project mailbox allocation uses the same key. Ordinary routing retains its normal cache policy. */
+export function resolveProjectFresh(folder) {
+    cleoIds.delete(folder);
+    return resolveProject(folder);
+}
 /** The cross-host key of a folder, none for no folder. What `meta.project_key` carries. */
 export function crossHostKey(folder, now = Date.now()) {
     return folder ? resolveProject(folder, now).crossHostKey : undefined;

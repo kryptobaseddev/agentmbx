@@ -36,8 +36,16 @@ export declare const leadSummary: (r: LeadRecord) => string;
 /** Owner keys this host trusts: its own, plus adopted owners (paired-device principals). */
 export declare const trustedOwners: (node: MbxNode) => string[];
 export declare function signedBy(node: MbxNode, rec: unknown, sig: string, owner_fp: string): boolean;
+/** Read a coherent local snapshot for a guarded owner appointment. */
+export declare function readLeadGuard(node: MbxNode, project: string, now?: Date): {
+    token: string;
+    project: string;
+    epoch: number;
+    ref: string | null;
+    state: string;
+};
 /** Store a signed lead record (verified here and again on every read). Later records for the same project supersede. */
-export declare function storeLead(node: MbxNode, rec: unknown, sig: string): LeadRecord;
+export declare function storeLead(node: MbxNode, rec: unknown, sig: string, expectedSeat?: string): LeadRecord;
 /** Revoke a stored lead record with a signed revocation. */
 export declare function revokeLead(node: MbxNode, rev: unknown, sig: string): LeadRevocation;
 /** The current lead of `project`, re-verified now: the newest authenticated record supersedes older ones even when it ends. A record belongs to the

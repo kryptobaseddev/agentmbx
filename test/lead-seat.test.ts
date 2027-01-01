@@ -1,18 +1,21 @@
 // T592 (T588 S2): owner-signed autonomy modes and the epoch-fenced lead seat.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, fingerprint, generateKeyPair, signData, ulid, verifyData } from "../src/crypto.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
-import { activeLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
+import { activeLead, makeLead, makeLeadRevocation, readLeadGuard, revokeLead, storeLead } from "../src/lead-record.ts";
 import {
   GLOBAL_SCOPE, LEAD_CONTROL_CATALOG, LEAD_PROTECTED, appointLead, effectiveMode, leadState, leadStateBrief, localLeadSeat, makeLeadMode,
   modeDecision, storeLeadMode, type EffectiveMode, type LeadMode,
 } from "../src/lead-seat.ts";
+import { acceptPeerProjects } from "../src/project-directory.ts";
+import { projectMailboxByKey } from "../src/project-mailbox.ts";
+import { slotFor } from "../src/project-slot.ts";
 import { MbxNode } from "../src/node.ts";
 import { createOwnerKey, unlockOwnerKey } from "../src/owner.ts";
 
@@ -331,4 +334,237 @@ test("T1024 AC3: a successor claim takes a proven-gone holder's office at epoch+
   assert.throws(() => localLeadSeat(w.n.store).compareAndSwap(w.project, 1, { kind: "owner", ref: ulid() }), code("LEAD_EPOCH_STALE"));
   assert.throws(() => claim(1), code("LEAD_EPOCH_STALE"));
   assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 2);
+});
+
+test("guarded owner appointment refuses intervening owner writer and cannot leave an orphan or replay a seat change", t => {
+  const w = world(t), now = Date.now();
+  const first = w.lead("first-lead", new Date(now - 5000));
+  const expected = readLeadGuard(w.n, w.project);
+  assert.deepEqual([expected.epoch, expected.ref, expected.state], [1, first.id, "active"]);
+  const proposed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(now - 1000) });
+  // A second SQLite connection commits a valid earlier-signed record while the first approval was outstanding.
+  // ULID order alone cannot protect the intervening appointment.
+  const intervening = makeLead({ project: w.project, agent: "worker", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(now - 2000) });
+  storeLead(w.reopen(), intervening, w.sign(intervening));
+  assert.ok(proposed.id > intervening.id);
+  assert.throws(() => storeLead(w.n, proposed, w.sign(proposed), expected.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(activeLead(w.n, w.project)?.id, intervening.id);
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(proposed.id), undefined);
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 2);
+  const next = readLeadGuard(w.n, w.project);
+  storeLead(w.n, proposed, w.sign(proposed), next.token);
+  assert.equal(activeLead(w.n, w.project)?.id, proposed.id);
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 3);
+  assert.throws(() => storeLead(w.n, proposed, w.sign(proposed), next.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 3);
+});
+
+test("guarded owner appointment refuses legacy in-place revocation, expiry and authority generation change", t => {
+  const w = world(t), now = Date.now();
+  const first = w.lead("first-lead", new Date(now - 2000));
+  const expected = readLeadGuard(w.n, w.project);
+  const next = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  const rev = makeLeadRevocation(first.id, w.owner.publicKey);
+  revokeLead(w.reopen(), rev, w.sign(rev));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, expected.epoch);
+  assert.throws(() => storeLead(w.n, next, w.sign(next), expected.token), code("LEAD_EPOCH_STALE"));
+  const revoked = readLeadGuard(w.n, w.project);
+  assert.equal(revoked.state, "revoked");
+  w.mode("balanced");
+  assert.throws(() => storeLead(w.n, next, w.sign(next), revoked.token), code("LEAD_EPOCH_STALE"));
+  const fresh = readLeadGuard(w.n, w.project);
+  storeLead(w.n, next, w.sign(next), fresh.token);
+  assert.equal(activeLead(w.n, w.project)?.id, next.id);
+  const live = readLeadGuard(w.n, w.project);
+  assert.notEqual(readLeadGuard(w.n, w.project, new Date(next.exp)).token, live.token);
+  const expiredProposal = makeLead({ project: w.project, agent: "worker", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(now - 1000), ttlMs: 1 });
+  assert.throws(() => storeLead(w.n, expiredProposal, w.sign(expiredProposal), live.token), code("LEAD_EXPIRED"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 2);
+});
+
+test("guarded owner appointment checks prior expiry inside writer and refuses stale record IDs", t => {
+  const w = world(t);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2030-01-01T00:00:00Z") });
+  const first = w.lead("first-lead", new Date(), 1000);
+  const expected = readLeadGuard(w.n, w.project);
+  t.mock.timers.tick(999);
+  const next = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  t.mock.timers.tick(1);
+  assert.throws(() => storeLead(w.n, next, w.sign(next), expected.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(readLeadGuard(w.n, w.project).state, "expired");
+  const fresh = readLeadGuard(w.n, w.project);
+  const older = makeLead({ project: w.project, agent: "worker", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(Date.now() - 2000) });
+  assert.throws(() => storeLead(w.n, older, w.sign(older), fresh.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.ref, first.id);
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(older.id), undefined);
+  storeLead(w.n, next, w.sign(next), fresh.token);
+  assert.equal(activeLead(w.n, w.project)?.id, next.id);
+});
+
+test("guarded owner appointment refuses intervening automatic seat and wrong project/store token", t => {
+  const w = world(t);
+  w.mode("balanced");
+  const expected = readLeadGuard(w.n, w.project);
+  assert.equal(expected.state, "none");
+  w.live("first-lead");
+  const { appointment } = appointLead(w.n, { project: w.project, agent: "first-lead", expectedEpoch: 0 });
+  const next = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  assert.throws(() => storeLead(w.n, next, w.sign(next), expected.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(activeLead(w.n, w.project)?.id, appointment.id);
+  const others = world(t);
+  assert.throws(() => storeLead(w.n, next, w.sign(next), readLeadGuard(others.n, others.project).token), code("LEAD_EPOCH_STALE"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 1);
+});
+
+test("guard CLI reads exact local token and stale, epoch-only or grant-combined guarded commands refuse before signing", t => {
+  const w = world(t);
+  // Synthetic owner key exists only in the fixture. None of these commands may reach the signer.
+  createOwnerKey(w.n.home, "lead-guard-test-fixture");
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(process.cwd(), "bin/agentmbx.js"), "lead", ...args], { encoding: "utf8", timeout: 20_000,
+    env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: w.n.home, MBX_NO_DESKTOP: "1", MBX_NO_UPDATE_CHECK: "1" } });
+  const g = run("guard", "--project", w.project, "--json");
+  assert.equal(g.status, 0, g.stderr);
+  const guard = JSON.parse(g.stdout);
+  assert.deepEqual(guard, readLeadGuard(w.n, w.project));
+  for (const [args, reason] of [
+    [["--expect-seat", "0".repeat(64)], /changed; read a new guard/],
+    [["--expected-epoch", "0"], /requires --expect-seat/],
+    [["--expect-seat", guard.token, "--classes", "outward-reversible", "--to", "*"], /without additional grants/],
+  ] as const) {
+    const result = run("set", "second-lead", "--project", w.project, ...args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, reason);
+    assert.doesNotMatch(result.stderr, /passphrase|Touch ID/i);
+  }
+  assert.equal(localLeadSeat(w.n.store).read(w.project), null);
+});
+
+test("guarded appointment refuses a nonlocal recorded office at read and after approval, leaving unguarded owner behavior unchanged", t => {
+  const w = world(t);
+  const expected = readLeadGuard(w.n, w.project);
+  const signed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  // Synthetic persisted remote-home row appears on a second writer while approval is outstanding.
+  w.reopen().store.db.prepare("INSERT INTO project_mailboxes (key,slot,alias,home_host,source,folder,created_at) VALUES (?,?,?,?,?,?,?)")
+    .run(w.project, slotFor(w.project), "project", "other-host", "folder", w.project, new Date().toISOString());
+  assert.throws(() => readLeadGuard(w.n, w.project), code("PROJECT_HOME_REMOTE"));
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("PROJECT_HOME_REMOTE"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project), null);
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(signed.id), undefined);
+  storeLead(w.n, signed, w.sign(signed));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.ref, signed.id, "existing unconditional owner behavior is preserved");
+  assert.equal(projectMailboxByKey(w.n.store, w.project)?.home_host, "other-host", "no home moves");
+});
+
+test("guarded appointment refuses a signed paired home advertisement introduced after the guard, including a conflicting local office", t => {
+  for (const hasLocal of [false, true]) {
+    const w = world(t);
+    const cleoId = "5c1a9d3e-7b2f-4a60-9e11-0a1b2c3d4e5f";
+    mkdirSync(join(w.project, ".cleo"));
+    writeFileSync(join(w.project, ".cleo", "project-id"), cleoId + "\n");
+    const old = hasLocal ? w.lead("first-lead") : undefined;
+    const peer = generateKeyPair();
+    w.n.addApprovedPeer({ host: "other-host", pubkey: peer.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");
+    const expected = readLeadGuard(w.n, w.project);
+    const signed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+    const projects = [{ slot: slotFor(cleoId), key: cleoId, alias: "project", source: "cleo" }];
+    assert.equal(acceptPeerProjects(w.reopen(), { host: "other-host", pubkey: peer.publicKey }, { projects,
+      projects_sig: signData(peer.privateKey, canonical({ v: 1, host: "other-host", projects })) }).state, "ok");
+    const expectedCode = hasLocal ? "PROJECT_HOME_CONFLICT" : "PROJECT_HOME_REMOTE";
+    assert.throws(() => readLeadGuard(w.n, w.project), code(expectedCode));
+    assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code(expectedCode));
+    assert.equal(localLeadSeat(w.n.store).read(cleoId)?.ref ?? null, old?.id ?? null);
+    assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(signed.id), undefined);
+  }
+});
+
+test("guarded appointment pins newly allocated local home and refuses legacy folder office after CLEO ID appears", t => {
+  const w = world(t);
+  const expected = readLeadGuard(w.n, w.project);
+  const signed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  // No seat change: allocate only the office. This changes the exact local home binding.
+  w.reopen().store.db.prepare("INSERT INTO project_mailboxes (key,slot,alias,home_host,source,folder,created_at) VALUES (?,?,?,?,?,?,?)")
+    .run(w.project, slotFor(w.project), "project", w.n.host, "folder", w.project, new Date().toISOString());
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project), null);
+  mkdirSync(join(w.project, ".cleo"));
+  writeFileSync(join(w.project, ".cleo", "project-id"), "5c1a9d3e-7b2f-4a60-9e11-0a1b2c3d4e5f\n");
+  assert.throws(() => readLeadGuard(w.n, w.project), code("PROJECT_HOME_CONFLICT"));
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("PROJECT_HOME_CONFLICT"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project), null);
+});
+
+test("guarded appointment refreshes a previously cached positive project identity before the writer", t => {
+  const w = world(t);
+  const idFile = join(w.project, ".cleo", "project-id");
+  mkdirSync(join(w.project, ".cleo"));
+  writeFileSync(idFile, "5c1a9d3e-7b2f-4a60-9e11-0a1b2c3d4e5f\n");
+  const expected = readLeadGuard(w.n, w.project);
+  const signed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  // A repaired project metadata file changes the key while owner approval is outstanding.
+  writeFileSync(idFile, "9f8e7d6c-5b4a-4321-8fed-cba987654321\n");
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("LEAD_EPOCH_STALE"));
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(signed.id), undefined);
+  assert.equal(localLeadSeat(w.n.store).read("5c1a9d3e-7b2f-4a60-9e11-0a1b2c3d4e5f"), null);
+  assert.equal(localLeadSeat(w.n.store).read("9f8e7d6c-5b4a-4321-8fed-cba987654321"), null);
+});
+
+test("guarded appointment refuses legacy folder seat without an office after CLEO ID adoption", t => {
+  const w = world(t);
+  // A remote owner designation creates a legacy folder seat, without allocating a local project office.
+  const old = makeLead({ project: w.project, agent: "first-lead", host: "other-host", ownerPub: w.owner.publicKey, now: new Date(Date.now() - 1000) });
+  storeLead(w.n, old, w.sign(old));
+  assert.equal(projectMailboxByKey(w.n.store, w.project), undefined);
+  const expected = readLeadGuard(w.n, w.project);
+  assert.equal(expected.ref, old.id);
+  const signed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  mkdirSync(join(w.project, ".cleo"));
+  const id = "5c1a9d3e-7b2f-4a60-9e11-0a1b2c3d4e5f";
+  writeFileSync(join(w.project, ".cleo", "project-id"), id + "\n");
+  assert.throws(() => readLeadGuard(w.n, w.project), code("LEAD_SEAT_MOVED"));
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("LEAD_SEAT_MOVED"));
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(signed.id), undefined);
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.ref, old.id);
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 1);
+  assert.equal(localLeadSeat(w.n.store).read(id), null);
+  assert.equal(projectMailboxByKey(w.n.store, id), undefined);
+  assert.equal(projectMailboxByKey(w.n.store, w.project), undefined);
+});
+
+test("guarded appointment refuses a root legacy seat when invoked from a subfolder after CLEO ID adoption", t => {
+  const w = world(t), sub = join(w.project, "subfolder");
+  mkdirSync(sub);
+  const old = makeLead({ project: w.project, agent: "first-lead", host: "other-host", ownerPub: w.owner.publicKey, now: new Date(Date.now() - 1000) });
+  storeLead(w.n, old, w.sign(old));
+  const expected = readLeadGuard(w.n, sub);
+  const signed = makeLead({ project: sub, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey });
+  mkdirSync(join(w.project, ".cleo"));
+  const id = "5c1a9d3e-7b2f-4a60-9e11-0a1b2c3d4e5f";
+  writeFileSync(join(w.project, ".cleo", "project-id"), id + "\n");
+  assert.throws(() => readLeadGuard(w.n, sub), code("LEAD_SEAT_MOVED"));
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("LEAD_SEAT_MOVED"));
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.ref, old.id);
+  assert.equal(localLeadSeat(w.n.store).read(id), null);
+  assert.equal(projectMailboxByKey(w.n.store, id), undefined);
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(signed.id), undefined);
+});
+
+test("guard checks inside the actual writer after a rival commits at transaction entry", t => {
+  const w = world(t), now = Date.now();
+  w.lead("first-lead", new Date(now - 5000));
+  const expected = readLeadGuard(w.n, w.project);
+  const signed = makeLead({ project: w.project, agent: "second-lead", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(now - 1000) });
+  const rival = makeLead({ project: w.project, agent: "worker", host: w.n.host, ownerPub: w.owner.publicKey, now: new Date(now - 2000) });
+  const other = w.reopen(), begin = w.n.store.tx.bind(w.n.store);
+  let committed = false;
+  w.n.store.tx = <T>(fn: () => T): T => {
+    w.n.store.tx = begin;
+    storeLead(other, rival, w.sign(rival));
+    committed = true;
+    return begin(fn);
+  };
+  assert.throws(() => storeLead(w.n, signed, w.sign(signed), expected.token), code("LEAD_EPOCH_STALE"));
+  assert.ok(committed);
+  assert.equal(activeLead(w.n, w.project)?.id, rival.id);
+  assert.equal(localLeadSeat(w.n.store).read(w.project)?.epoch, 2);
+  assert.equal(w.n.store.db.prepare("SELECT id FROM project_leads WHERE id=?").get(signed.id), undefined);
 });

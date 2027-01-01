@@ -101,6 +101,37 @@ async function cli(env: Record<string, string>, argv: string[]): Promise<{ code:
   finally { console.log = log; process.stderr.write = write; for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); process.exitCode = 0; }
 }
 
+test("guarded lead set CLI signs a synthetic appointment and rejects stale tokens before another owner prompt", async (t) => {
+  const base = realpathSync(tmp()), home = join(base, "mbx"), project = mkdtempSync(join(base, "project-"));
+  const fake = fakeHelper(base), bin = fileURLToPath(new URL("../bin/agentmbx.js", import.meta.url));
+  const n = new MbxNode(home, { host: "alpha" });
+  t.after(() => { n.close(); rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
+  await createKeychainOwner(home, fake.path);
+  n.registerAgent("second-lead");
+  const env = { HOME: base, PATH: process.env.PATH, MBX_HOME: home, MBX_AUTH_HELPER: fake.path, MBX_NO_UPDATE_CHECK: "1", MBX_NO_MDNS: "1", MBX_NO_DESKTOP: "1" };
+  const run = (...args: string[]) => spawnSync(process.execPath, [bin, "lead", ...args, "--project", project], { cwd: project, encoding: "utf8", timeout: 20_000, env });
+  const prefix = run("guard", "--json");
+  assert.equal(prefix.status, 0, prefix.stderr);
+  const { token } = JSON.parse(prefix.stdout);
+  const signedCalls = () => fake.calls().filter((c) => c.args[0] === "sign");
+  const before = signedCalls().length;
+  const success = run("set", "second-lead", "--expect-seat", token);
+  assert.equal(success.status, 0, success.stderr);
+  const lead = activeLead(n, project);
+  assert.equal(lead?.agent, "second-lead");
+  assert.equal(signedCalls().length, before + 1);
+  assert.equal(JSON.parse(signedCalls().at(-1)!.payload!).id, lead?.id);
+  const refused = run("set", "second-lead", "--expect-seat", token);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /changed; read a new guard/);
+  assert.doesNotMatch(refused.stderr, /see: agentmbx/);
+  assert.equal(signedCalls().length, before + 1);
+  assert.equal(activeLead(n, project)?.id, lead?.id);
+  const usage = run("set", "second-lead", "--expected-epoch", "1");
+  assert.equal(usage.status, 2, usage.stderr);
+  assert.equal(run("show", "--expected-epoch", "1").status, 0, "preserve previous non-set CLI behavior");
+});
+
 test("T854: real lead set, grant, context and revoke use a signed project record and a live MCP identity", async (t) => {
   const base = realpathSync(tmp()), home = join(base, "mbx"), project = mkdtempSync(join(base, "project-"));
   const fake = fakeHelper(base), bin = fileURLToPath(new URL("../bin/agentmbx.js", import.meta.url));

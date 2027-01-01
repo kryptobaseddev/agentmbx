@@ -38,7 +38,7 @@ import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
 import { stopDecision, freshStopMail } from "./stop-hook.js";
 import { agyWatcherNote, hookMailLines, hookText, projectUnread, readAckLine, unreadNoticeIds } from "./hook-lines.js";
 import { activeLead, leadSummary, makeLead, makeLeadRevocation, officeLine, officeView, projectLeadLine, projectLeadView, revokeLead, storeLead } from "./project-ledger.js";
-import { leadHistory, sendLeadReminders } from "./lead-record.js";
+import { leadHistory, readLeadGuard, sendLeadReminders } from "./lead-record.js";
 import { backlogLine, projectBacklog } from "./project-backlog.js";
 import { GLOBAL_SCOPE, LEAD_MODES, effectiveMode, escalationLadder, leadModeSummary, leadSeatLabel, leadState, makeLeadMode, modeGeneration, storeLeadMode } from "./lead-seat.js";
 import { DEFAULT_PORT, defaultHome, didWarning, formatFor, messageReadView, MbxNode, searchHit, summaryLine } from "./node.js";
@@ -248,7 +248,7 @@ Policy (what agents may do for each other; each change needs you, like the owner
   agentmbx policy wake <recipient[,recipient]> --deny --from-agents <a,b>|* [--from-hosts …|*]   owner-signed deny list; '*' from '*' opts out of the same-owner default
            Same owner wakes by default (this host, or a paired host under the same owner key): no policy needed, 60 per sender per hour
   agentmbx policy list [--json]      agentmbx policy renew <id> [--ttl 30d|never]      agentmbx policy revoke <id> | --all   (--all is the kill switch, sent to every paired host)
-  agentmbx lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>] [--ladder <notice,reassign,owner s>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]     agentmbx lead control [list|<name> <value>] --project <dir> [--mailbox <name>] [--apply]     agentmbx lead context --project <dir> [--json] [--no-cleo]
+  agentmbx lead guard --project <dir> [--json]     agentmbx lead set <agent> --project <dir> [--ttl 30d] [--expect-seat <token> | --classes outward-reversible --to <agent[,agent]|*>]     agentmbx lead revoke --project <dir>     agentmbx lead show [--project <dir>]     agentmbx lead state [--project <dir>] [--json]     agentmbx lead mode [show|set <strict|balanced|yolo|inherit>] [--project <dir>] [--order <harness|role:x,...>] [--ladder <notice,reassign,owner s>]     agentmbx lead inbox <keep|transfer|forward-retire|close|reopen> <mailbox> [--to <mailbox>] --project <dir> [--apply]     agentmbx lead inbox resume <id> --project <dir>     agentmbx lead inbox journal [--project <dir>]     agentmbx lead members [list|add <name>|remove <name>] --project <dir> [--apply]     agentmbx lead control [list|<name> <value>] --project <dir> [--mailbox <name>] [--apply]     agentmbx lead context --project <dir> [--json] [--no-cleo]
                   owner-signed project lead: reads every message of that project (mbx_project) and can forward them (mbx_forward)
   agentmbx lead grant <agent[,agent]|*> --project <dir> [--classes outward-reversible] [--ttl 7d]
                   owner-signed grant on the lead's record: the named members may push non-default branches and open draft PRs with automatic approval while the lead is live and untainted
@@ -529,6 +529,7 @@ async function run(argv) {
     }
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
             ...(cmd === "host" ? { "keep-shared-key": { type: "boolean" }, "same-computer": { type: "boolean" } } : {}),
+            ...(cmd === "lead" ? { "expect-seat": { type: "string" } } : {}),
             ...(cmd === "owner" ? { agent: { type: "string" }, phone: { type: "boolean" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
@@ -549,6 +550,10 @@ async function run(argv) {
         } });
     if (o.help)
         return console.log(commandHelp(cmd));
+    if (cmd === "lead" && pos[0] === "set" && o["expected-epoch"] !== undefined)
+        die("lead set requires --expect-seat from lead guard, not --expected-epoch");
+    if (cmd === "lead" && o["expect-seat"] !== undefined && (pos[0] !== "set" || pos.length !== 2 || o.project?.length !== 1 || o.classes !== undefined || o.to !== undefined))
+        die("use lead set <agent> --project <dir> --expect-seat <token> without additional grants");
     if (o.tasks !== undefined && (cmd !== "search" || pos.length || !o.json || o.project?.length !== 1 || o.limit !== undefined))
         die("use search --tasks T123,T456 --project <folder-or-key> --json without a query or limit");
     if (o.newest && cmd !== "inbox")
@@ -2303,6 +2308,12 @@ async function lead(node, pos, str, o) {
     const dir = str("project") ?? (Array.isArray(o.project) ? o.project[0] : undefined); // --project is a multiple option
     const project = dir ? (projectOf(resolve(dir)) ?? die(`${dir} is the home folder or /, not a project`)) : undefined;
     const stateLine = (s) => `${leadSeatLabel(s)}${s.liveness?.unverified ? ` (${s.liveness.unverified.reason}, last confirmed ${s.liveness.unverified.last_confirmed})` : ""}${s.evidence ? ` [${s.evidence}]` : ""}${s.reason ? ` (${s.reason})` : ""} at epoch ${s.epoch}${s.head ? `, head ${s.head.agent}@${s.head.host} (${s.head.authority === "mode" ? "appointed under the mode" : "owner-signed"}, id ${s.head.id})` : ""}${s.liveness ? `; liveness ${s.liveness.state}${s.liveness.heartbeat_age_s !== null ? `, heartbeat ${s.liveness.heartbeat_age_s} s ago` : ""} (stale at ${s.liveness.stale_after_s} s, home ${s.liveness.home})${s.state === "live" ? `: ${s.liveness.reason}` : ""}` : ""}; mode ${s.mode.mode} (${s.mode.source}${s.mode.authorized ? `, generation ${s.mode.gen}` : ", not signed: nothing is automatic"})`;
+    if (sub === "guard") {
+        if (pos.length !== 1 || o.project?.length !== 1 || !project)
+            die("lead guard --project <dir> [--json]");
+        const g = readLeadGuard(node, project);
+        return console.log(o.json ? JSON.stringify(g) : `local lead seat ${g.state} at epoch ${g.epoch}, ref ${g.ref ?? "none"}; guard ${g.token}`);
+    }
     if (sub === "state") {
         // T592: the queryable lead state (ADR-100 2.5): live, stale, expired, revoked or none, with the seat epoch and the effective mode.
         const s = leadState(node, project ?? projectOf(process.cwd()) ?? die("lead state needs --project <dir> (or run it inside a project)"));
@@ -2508,14 +2519,19 @@ async function lead(node, pos, str, o) {
         const agent = pos[1] ?? die("lead set <agent> --project <dir> [--ttl 30d] [--classes outward-reversible --to <agent[,agent]|*>]");
         if (!node.knownLocalName(agent))
             die(`"${agent}" is not an agent on ${node.host}`);
+        const expected = str("expect-seat");
+        const guard = expected !== undefined ? readLeadGuard(node, project) : undefined;
+        if (guard && guard.token !== expected)
+            throw Object.assign(new Error("local lead seat or authority changed; read a new guard and obtain fresh owner approval"), { code: "LEAD_EPOCH_STALE" });
         const rec = makeLead({ project: project, agent, host: node.host, ownerPub, ttlMs: str("ttl") ? parseTtl(str("ttl")) : undefined });
         // Build the grants first, so a bad class or persona list fails before the owner is asked to sign anything (T499).
         const who = csv(str("to"));
         if (str("classes") && !who)
             die("lead set --classes needs --to <agent[,agent]|*>: name who the grant covers, or spell out *");
         const grants = str("classes") ? makeLeadGrants({ lead: rec, classes: csv(str("classes")), agents: who, ownerPub }) : undefined;
-        const { sig } = await ownerSignCanonical(node.home, canonical(rec), leadSummary(rec));
-        storeLead(node, rec, sig);
+        const summary = leadSummary(rec) + (guard ? ` Replace only the current local seat at epoch ${guard.epoch}, ref ${guard.ref ?? "none"} (${guard.state}); if it changes, refuse.` : "");
+        const { sig } = await ownerSignCanonical(node.home, canonical(rec), summary);
+        storeLead(node, rec, sig, expected);
         console.log(`${agent}@${node.host} is the lead of ${project} until ${rec.exp} (id ${rec.id}).`);
         if (grants) {
             const signed = await ownerSignCanonical(node.home, canonical(grants), leadGrantsSummary(grants, rec));
