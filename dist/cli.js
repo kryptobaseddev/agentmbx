@@ -10,7 +10,7 @@ import { parseArgs } from "node:util";
 import { execFileSync, spawn } from "node:child_process";
 import { canonical, fingerprint, generateKeyPair, ulid, verifyData } from "./crypto.js";
 import { buildGrant, CAPS, grantPayload, NAME_RE } from "./envelope.js";
-import { keepSharedKey, recordComputer, sharedKeyRefusal } from "./host-copy.js";
+import { recordComputer, sharedKeyRefusal } from "./host-copy.js";
 import { relayFor } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
@@ -188,7 +188,8 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx host rotate                              new host and encryption keys, announced to peers (pairings kept)
   agentmbx host fresh-identity --host <name> [--apply]   for a computer set up as a copy of another: its own name and keys; the other one is not touched
                   shows the plan; --apply needs every agent session and the daemon stopped, and makes a backup first
-                  --undo <backup> [--apply] restores it; --keep-shared-key is the owner's word that a copied identity stays in use
+                  --undo <backup> [--apply] restores it. Only for the owner, typed at a terminal: --keep-shared-key keeps a shared key in use,
+                  --same-computer says that this computer was only repaired or that the old one is gone
   agentmbx watch [--cli <cli> --session <id>]       wait for mail for this session, print the hint and exit (run in the background)
   agentmbx wake mute <agent> [--minutes 60]          pause wake hints and notices for an agent (mail keeps arriving)   agentmbx wake unmute <agent>
   agentmbx daemon                                   agentmbx daemon install|uninstall   (launchd / systemd user service)
@@ -524,7 +525,7 @@ async function run(argv) {
         return;
     }
     const { values: o, positionals: pos } = parseArgs({ args: rest, allowPositionals: true, strict: cmd !== "hook" && cmd !== "mcp", options: {
-            ...(cmd === "host" ? { "keep-shared-key": { type: "boolean" } } : {}),
+            ...(cmd === "host" ? { "keep-shared-key": { type: "boolean" }, "same-computer": { type: "boolean" } } : {}),
             ...(cmd === "owner" ? { agent: { type: "string" }, phone: { type: "boolean" } } : {}),
             help: { type: "boolean", short: "h" }, force: { type: "boolean" },
             as: { type: "string" }, to: { type: "string", multiple: true }, subject: { type: "string" }, m: { type: "string", short: "m" },
@@ -2116,11 +2117,11 @@ async function identityBackup(action, file, force) {
 /** T1187: shows the plan; only --apply changes anything. */
 async function freshIdentityCommand(o, str) {
     const home = defaultHome(), host = str("host"), undo = str("undo");
-    if ([host !== undefined, undo !== undefined, !!o["keep-shared-key"]].filter(Boolean).length !== 1)
-        die("host fresh-identity --host <name> [--apply] | --undo <backup> [--apply] | --keep-shared-key");
-    if (o["keep-shared-key"])
-        return console.log(keepSharedKey(home) ? "this computer keeps the host key it has. If another computer uses the same key, never connect both to one relay." : "nothing marks this identity as copied; nothing was changed");
-    const { describePlan, describeUndo, freshIdentity, nextSteps, planFreshIdentity, undoFreshIdentity } = await import("./fresh-identity.js");
+    if ([host !== undefined, undo !== undefined, !!o["keep-shared-key"], !!o["same-computer"]].filter(Boolean).length !== 1)
+        die("host fresh-identity --host <name> [--apply] | --undo <backup> [--apply] | --keep-shared-key | --same-computer");
+    const { describePlan, describeUndo, freshIdentity, nextSteps, ownerDecides, planFreshIdentity, undoFreshIdentity } = await import("./fresh-identity.js");
+    if (o["keep-shared-key"] || o["same-computer"])
+        return console.log(await ownerDecides(home, o["same-computer"] ? "same" : "keep"));
     if (undo !== undefined) {
         const lines = describeUndo(home, undo);
         if (!o.apply)

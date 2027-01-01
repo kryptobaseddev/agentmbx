@@ -10,8 +10,9 @@ import { ROLE_RE } from "./registry.js";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { opencodeServeRoot } from "./opencode-provider.js";
 import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
+import { fileId } from "./private-files.js";
 import { identityTakeoverApprovalSchema } from "./identity-takeover.js";
-import { SCHEMA_VERSION } from "./store.js";
+import { IDENTITY_CHANGING, SCHEMA_VERSION } from "./store.js";
 const pid = z.number().int().positive(), label = z.string().min(1).max(300);
 const descriptorSchema = z.object({ v: z.literal(1), cli: label, session_id: label, lease_session_id: label, control_key: label,
     // "" = an unbound session (T204): reachable for owner claim/takeover, never matched as a mailbox holder.
@@ -304,9 +305,11 @@ export function resolveIdentityControlReceipt(home, id) {
     const observed = readIdentityControlReceipt(home, id);
     if (!observed || observed.status !== "pending" || observed.expires_at > Date.now())
         return observed;
-    const key = identityRequestKey(id), db = new DatabaseSync(join(home, "mbx.db"));
+    const key = identityRequestKey(id), path = join(home, "mbx.db"), opened = fileId(path), db = new DatabaseSync(path);
     try {
         db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
+        if (fileId(path) !== opened)
+            throw fail(IDENTITY_CHANGING); // T1187
         // This path does not initialize or migrate a store, even when migration is enabled elsewhere.
         if (Number(db.prepare("PRAGMA user_version").get().user_version) !== SCHEMA_VERSION)
             throw fail("receipt finalization requires the current mailbox schema");

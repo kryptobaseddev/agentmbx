@@ -9,7 +9,7 @@ import { hostname, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256, type KeyPair } from "./crypto.ts";
 import { generateEncKeyPair, openBody } from "./body-encryption.ts";
-import { copiedIdentity, FRESH_IDENTITY_FIX, KEEP_SHARED_KEY, sameNameError } from "./host-copy.ts";
+import { copyNotice, sameNameError } from "./host-copy.ts";
 import { assertIdentityUnchanged, finishIdentityChange } from "./identity-change.ts";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys, type RetiredKeys, type SignedRotation } from "./key-rotation.ts";
 import {
@@ -727,7 +727,8 @@ export class MbxNode {
   /** Rotate this host's signing and enc keys; announce the returned record to every peer (announceRotations). */
   rotateKeys(): SignedRotation {
     // T1187: the relay and the peers would move to the new key, and the computer that shares the old one would be cut off.
-    if (copiedIdentity(this.home)) throw new Error(`this identity was copied from another computer, and rotating the shared key would cut that computer off; ${FRESH_IDENTITY_FIX}. If the other computer is gone for good, run ${KEEP_SHARED_KEY}`);
+    const copy = copyNotice(this.home);
+    if (copy) throw new Error(`host rotate refuses, because it would cut off a computer that shares the key: ${copy.label}. ${copy.fix}`);
     const r = rotateKeys(this.home, this.host, this.key, this.encKey);
     this.reloadKeys();
     this.store.audit("host.key_rotated", { from: fingerprint(r.rec.old_pub), to: fingerprint(r.rec.new_pub) });

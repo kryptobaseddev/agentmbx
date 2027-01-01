@@ -5,21 +5,23 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { fingerprint } from "../src/crypto.ts";
 import { doctor } from "../src/doctor.ts";
-import { freshIdentity, planFreshIdentity, undoFreshIdentity } from "../src/fresh-identity.ts";
-import { computerSeams, keepSharedKey, recordComputer, sharedKeyRefusal } from "../src/host-copy.ts";
+import { describePlan, freshIdentity, ownerDecides, planFreshIdentity, undoFreshIdentity } from "../src/fresh-identity.ts";
+import { computerSeams, copyState, recordComputer, sharedKeyRefusal } from "../src/host-copy.ts";
 import { assertIdentityUnchanged, changeSeams, STORE_IN_USE } from "../src/identity-change.ts";
 import { IdentityLeases, inspectLeaseProcess } from "../src/identity-leases.ts";
 import { MbxNode } from "../src/node.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
 import { relayOpen, relayPushOutbox, relayReceive } from "../src/relay-v2.ts";
 import { installService } from "../src/service.ts";
+import { Store } from "../src/store.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
 const RELAY = "http://relay.test:7374", exec = promisify(execFile), entry = resolve("bin/agentmbx.js");
@@ -34,6 +36,14 @@ function temp(t: TestContext): string {
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   return dir;
 }
+
+/** The owner at a terminal who types `answer`. */
+function typed(answer: string, tty = { input: true, output: true }) {
+  const input = Object.assign(new PassThrough(), { isTTY: tty.input }), output = Object.assign(new PassThrough(), { isTTY: tty.output });
+  input.end(answer + "\n");
+  return { input, output };
+}
+const decisions = (home: string) => { const n = new MbxNode(home); try { return (n.store.db.prepare("SELECT json_extract(detail,'$.decision') d FROM audit WHERE event='host.identity_decision' ORDER BY rowid").all() as { d: string }[]).map((r) => r.d); } finally { n.close(); } };
 
 /** A closed home with one of everything that belongs to its identity. */
 async function seeded(t: TestContext) {
@@ -95,10 +105,46 @@ test("AC1: without --apply the plan is shown and nothing changes", async (t) => 
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /alpha -> alpha-two/);
   assert.match(r.stdout, /1 queued outgoing deliveries are not sent/);
+  assert.match(r.stdout, /^ {2}[0-9A-Z]{26} to carol@gamma: queued$/m, "the unsent message is named");
   assert.match(r.stdout, /Nothing was changed/);
   assert.deepEqual(snapshot(c.home), before);
   for (const [name, why] of [["alpha", /already called alpha/], ["gamma", /another computer this one knows/], ["Not A Name", /invalid host name/]] as const)
     assert.throws(() => planFreshIdentity(c.home, name), why);
+});
+
+test("the plan names at most 20 unsent messages and then counts, and says that receipts are dropped", async (t) => {
+  const c = await seeded(t), n = new MbxNode(c.home);
+  for (let i = 0; i < 24; i++) n.send({ from: "alice", to: ["carol@gamma"], subject: `more ${i}`, body: "x" });
+  n.store.db.exec("INSERT INTO receipt_outbox (msg_id,agent,host,state,at,next_at) VALUES ('m','bob','gamma','read','2027-01-01T00:00:00Z','2027-01-01T00:00:00Z')");
+  n.close();
+  const lines = describePlan(planFreshIdentity(c.home, "alpha-two"));
+  assert.equal(lines.filter((l) => l.includes(" to carol@gamma: ")).length, 20);
+  assert.ok(lines.includes("  and 5 more"), lines.join("\n"));
+  assert.ok(lines.some((l) => l.startsWith("1 delivery receipts for other computers are dropped")));
+});
+
+test("a mailbox nobody could reach before is listed and does not stop --apply; one the change would break does", async (t) => {
+  const c = await seeded(t), n = new MbxNode(c.home), before = read(c.home, "host.key");
+  n.store.db.exec("INSERT INTO identities (name,role,registered_at) VALUES ('ghost','worker','2027-01-01T00:00:00Z')"); // registered, never used
+  n.close();
+  const plan = planFreshIdentity(c.home, "alpha-two");
+  assert.deepEqual(plan.unreachable, ["ghost"]);
+  assert.ok(describePlan(plan).some((l) => /by name already.*ghost/.test(l)));
+
+  const known = MbxNode.prototype.knownLocalName;
+  MbxNode.prototype.knownLocalName = function (name) { return !(name === "bob" && this.host === "alpha-two") && known.call(this, name); };
+  try { assert.throws(() => freshIdentity(c.home, "alpha-two"), /could not receive mail afterwards: bob\. Nothing was changed/); }
+  finally { MbxNode.prototype.knownLocalName = known; }
+  assert.equal(read(c.home, "host.key"), before);
+  assert.deepEqual(freshIdentity(c.home, "alpha-two").plan.unreachable, ["ghost"]);
+});
+
+test("a store file replaced while its opener waited is closed before any write", async (t) => {
+  const c = await seeded(t), db = join(c.home, "mbx.db"), other = join(c.dir, "other.db");
+  cpSync(db, other);
+  // The option is read after SQLite opened the file and before the first statement: where an opener waits for the lock.
+  assert.throws(() => new Store(c.home, { get allowIdentityMigration() { if (existsSync(other)) renameSync(other, db); return false; } }), /identity of this computer is being changed/);
+  new MbxNode(c.home).close();
 });
 
 test("AC2: a running daemon, an idle open store and a live lease each refuse, and nothing is stopped or changed", { timeout: 120_000 }, async (t) => {
@@ -164,6 +210,22 @@ test("AC4: a crash at any step leaves the whole old or the whole new identity", 
   try { freshIdentity(dry, "alpha-two"); } finally { changeSeams.step = () => {}; }
   assert.ok(steps.length > 20 && steps.indexOf("journal") === 1, steps.join());
   const preload = new URL("./fixtures/identity-crash.ts", import.meta.url).href;
+  const undone = join(c.dir, "undone"), undoSteps: string[] = []; // the way back is as safe as the way there
+  cpSync(c.home, undone, { recursive: true });
+  const saved = basename(freshIdentity(undone, "alpha-two").backup), again = join(c.dir, "dry-undo");
+  cpSync(undone, again, { recursive: true });
+  changeSeams.step = (s) => { undoSteps.push(s); };
+  try { undoFreshIdentity(again, join(again, saved)); } finally { changeSeams.step = () => {}; }
+  assert.ok(undoSteps.length > 20 && undoSteps.includes("agent-leases"), undoSteps.join());
+  for (const step of undoSteps) {
+    const home = join(c.dir, "crash-undo");
+    cpSync(undone, home, { recursive: true });
+    const r = await c.cli(["host", "fresh-identity", "--undo", join(home, saved), "--apply"], { preload, env: { MBX_HOME: home, TEST_CRASH_STEP: step } });
+    assert.notEqual(r.code, 0, `undo ${step} was reached`);
+    assert.equal(whole(home, old), step === "prepared" ? "new" : "old", `undo ${step}`);
+    assert.equal(copyState(home), step === "prepared" ? null : "restored", `undo ${step}: the shared key is marked`);
+    rmSync(home, { recursive: true });
+  }
   for (const step of steps) {
     const home = join(c.dir, "crash");
     cpSync(c.home, home, { recursive: true });
@@ -190,12 +252,28 @@ test("AC4: --undo restores the backup; the daemon then needs the owner's word; a
 
   const refused = await c.cli(["daemon"]);
   assert.equal(refused.code, 1);
-  assert.match(refused.stderr, /shared with another computer, so the daemon does not start/);
-  assert.throws(() => installService(c.home), /shared with another computer/);
-  assert.equal((await c.cli(["host", "fresh-identity", "--keep-shared-key"])).code, 0);
+  assert.match(refused.stderr, /the daemon does not start.*run: agentmbx host fresh-identity --host <new name> --apply.*the owner's decision alone.*--keep-shared-key/);
+  assert.throws(() => installService(c.home), /the daemon does not start/);
+
+  // The override is the owner's: no terminal, half a terminal or another answer changes nothing.
+  const script = await c.cli(["host", "fresh-identity", "--keep-shared-key"]);
+  assert.equal(script.code, 1);
+  assert.match(script.stderr, /owner's decision, and it needs the owner at a terminal/);
+  for (const tty of [{ input: false, output: true }, { input: true, output: false }]) await assert.rejects(ownerDecides(c.home, "keep", typed("alpha", tty)), /at a terminal/);
+  for (const answer of ["", "yes", "alpha-two"]) await assert.rejects(ownerDecides(c.home, "keep", typed(answer)), /not confirmed; nothing was changed/);
+  await assert.rejects(ownerDecides(c.home, "same", typed("alpha")), /--same-computer does not apply/);
+  assert.ok(sharedKeyRefusal(c.home), "still refused");
+  assert.deepEqual(decisions(c.home), []);
+  assert.match(await ownerDecides(c.home, "keep", typed("alpha")), /keeps the shared host key/);
+  assert.deepEqual(decisions(c.home), ["keep-shared-key"], "the decision is in the audit log");
   await (await c.daemon()).stop();
   const rotate = await c.cli(["host", "rotate"]);
   assert.equal(rotate.code, 1, "the key is still shared, so a rotation would still cut the other computer off");
+  const [told] = (await doctor({ home: c.dir, cmd: ["agentmbx"], which: () => null, useClis: false } as never, c.home, { peerTimeoutMs: 200 })).filter((x) => x.id === "copied-identity");
+  for (const text of [rotate.stderr, `${told?.label}. ${told?.fix}`]) {
+    assert.match(text, /the owner kept it on purpose.*one step ends that: agentmbx host fresh-identity --host <new name> --apply/);
+    assert.doesNotMatch(text, /keep-shared-key|same-computer/, "no way back to where the owner already was");
+  }
 
   undoFreshIdentity(c.home, second);
   assert.equal(read(c.home, "host.key"), fresh);
@@ -216,19 +294,24 @@ test("AC5: doctor reports a copied identity and is quiet on a normal computer; h
   recordComputer(c.home); // the daemon's start on the copy does not hide it
   const [check] = await copied();
   assert.equal(check?.level, "warn");
-  assert.match(check!.label, /copied from another computer/);
-  assert.match(check!.fix!, /agentmbx host fresh-identity --host <new name>/);
+  assert.match(check!.label, /may have been copied from another computer, or the hardware id of this computer changed/);
+  assert.match(check!.fix!, /agentmbx host fresh-identity --host <new name> --apply.*after a repair.*--same-computer/);
   const n = new MbxNode(c.home);
-  try { assert.throws(() => n.rotateKeys(), /copied from another computer.*agentmbx host fresh-identity --host/); assert.equal(json(c.home, "host.key").publicKey, c.pub); } finally { n.close(); }
+  try { assert.throws(() => n.rotateKeys(), /may have been copied.*agentmbx host fresh-identity --host/); assert.equal(json(c.home, "host.key").publicKey, c.pub); } finally { n.close(); }
   computerSeams.id = () => null;
   assert.deepEqual(await copied(), [], "an unreadable computer id is no evidence");
 
   computerSeams.id = () => "computer-two";
-  const moved = join(c.dir, "moved"); // the other computer is gone: the owner keeps the identity
-  cpSync(c.home, moved, { recursive: true });
-  assert.equal(keepSharedKey(moved), true);
-  const m = new MbxNode(moved);
-  try { assert.equal(m.rotateKeys().rec.old_pub, c.pub); } finally { m.close(); }
+  const repaired = join(c.dir, "repaired");
+  cpSync(c.home, repaired, { recursive: true });
+  await assert.rejects(ownerDecides(repaired, "same", typed("alpha", { input: false, output: false })), /at a terminal/);
+  await assert.rejects(ownerDecides(repaired, "same", typed("no")), /not confirmed/);
+  assert.equal(copyState(repaired), "computer-changed");
+  await ownerDecides(repaired, "same", typed("alpha"));
+  assert.equal(copyState(repaired), null);
+  assert.deepEqual(decisions(repaired), ["same-computer"]);
+  const m = new MbxNode(repaired);
+  try { assert.equal(m.rotateKeys().rec.old_pub, c.pub, "host rotate works again"); } finally { m.close(); }
 
   freshIdentity(c.home, "alpha-two");
   assert.deepEqual(await copied(), [], "the copy has an identity of its own");

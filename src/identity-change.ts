@@ -4,7 +4,7 @@
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isStoreBusy } from "./store.ts";
+import { IDENTITY_CHANGING, isStoreBusy } from "./store.ts";
 
 const JOURNAL = "identity-change.json", LOCK = "identity-change.lock";
 export const NEXT_DIR = "identity-change.next";
@@ -14,7 +14,6 @@ export const IDENTITY_STATE = ["mbx.db", "config.json", "host.key", "enc.key", "
 /** Tests stop the process at each step. Production never reassigns it. */
 export const changeSeams: { step: (name: string) => void } = { step: () => {} };
 
-const CHANGING = "the AgentMBX identity of this computer is being changed. Try again in a moment";
 export const STORE_IN_USE = "the AgentMBX daemon or an agent session has the mailbox store open, and this command never stops them. End every agent session on this computer, run: agentmbx daemon uninstall, then try again";
 
 export function writePrivate(path: string, value: unknown): void {
@@ -34,7 +33,7 @@ function openAlone(path: string): DatabaseSync | null {
 export function withStoreAlone<T>(home: string, fn: (store: DatabaseSync) => T): T {
   finishIdentityChange(home);
   const lock = openAlone(join(home, LOCK));
-  if (!lock) throw new Error(CHANGING);
+  if (!lock) throw new Error(IDENTITY_CHANGING);
   try {
     const store = openAlone(join(home, "mbx.db"));
     if (!store) throw new Error(STORE_IN_USE);
@@ -85,12 +84,12 @@ function complete(home: string, store: DatabaseSync | null): void {
 export function finishIdentityChange(home: string): boolean {
   if (!existsSync(join(home, JOURNAL))) return false;
   const lock = openAlone(join(home, LOCK));
-  if (!lock) throw new Error(CHANGING);
+  if (!lock) throw new Error(IDENTITY_CHANGING);
   try {
     if (!existsSync(join(home, JOURNAL))) return false; // another process completed it
     const swap = existsSync(join(home, NEXT_DIR, "mbx.db")) && existsSync(join(home, "mbx.db"));
     const store = swap ? openAlone(join(home, "mbx.db")) : null;
-    if (swap && !store) throw new Error(CHANGING);
+    if (swap && !store) throw new Error(IDENTITY_CHANGING);
     try { complete(home, store); } finally { if (store?.isOpen) store.close(); }
     return true;
   } finally { lock.close(); }
@@ -98,5 +97,5 @@ export function finishIdentityChange(home: string): boolean {
 
 /** A process that read the old name and then waited for the store must not go on with it. */
 export function assertIdentityUnchanged(home: string, host: string): void {
-  if (existsSync(join(home, JOURNAL)) || (JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { host?: unknown }).host !== host) throw new Error(CHANGING);
+  if (existsSync(join(home, JOURNAL)) || (JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { host?: unknown }).host !== host) throw new Error(IDENTITY_CHANGING);
 }

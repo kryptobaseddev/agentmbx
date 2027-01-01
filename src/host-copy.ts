@@ -42,33 +42,49 @@ function sharedKey(home: string): Partial<SharedKey> | null {
 }
 export function markSharedKey(home: string): void { writePrivate(join(home, SHARED_FILE), { v: 1, key: hostPub(home) }); }
 
-/** Does another computer have this identity too? An unknown computer is no evidence. */
-export function copiedIdentity(home: string): boolean {
-  if (sharedKey(home)) return true;
+/**
+ * What speaks for another computer with this identity. "restored": an undo put the shared key back. "kept": the owner then kept it.
+ * "computer-changed": the hardware id differs from the recorded one: a copy, or this computer after a repair. An unknown id is no evidence.
+ */
+export function copyState(home: string): "restored" | "kept" | "computer-changed" | null {
+  const mark = sharedKey(home);
+  if (mark) return mark.kept_at ? "kept" : "restored";
   const recorded = read<{ computer?: unknown }>(join(home, COMPUTER_FILE))?.computer;
-  if (typeof recorded !== "string") return false;
+  if (typeof recorded !== "string") return null;
   const now = computerHash();
-  return now !== null && now !== recorded;
+  return now !== null && now !== recorded ? "computer-changed" : null;
 }
 
-export const FRESH_IDENTITY_FIX = "on the copy run: agentmbx host fresh-identity --host <new name>";
+export const FRESH_IDENTITY = "agentmbx host fresh-identity --host <new name> --apply";
 export const KEEP_SHARED_KEY = "agentmbx host fresh-identity --keep-shared-key";
+const SAME_COMPUTER = "agentmbx host fresh-identity --same-computer";
+
+/** The finding and the way out, for doctor, `host rotate` and the daemon. Null on a normal computer. */
+export function copyNotice(home: string): { label: string; fix: string } | null {
+  switch (copyState(home)) {
+    case "restored": return { label: "another computer has the host key of this one too: an undo put the shared key back",
+      fix: `run: ${FRESH_IDENTITY}. To keep the shared key instead is the owner's decision alone, made at a terminal: ${KEEP_SHARED_KEY}` };
+    case "kept": return { label: "another computer has the host key of this one too, and the owner kept it on purpose", fix: `one step ends that: ${FRESH_IDENTITY}` };
+    case "computer-changed": return { label: "this AgentMBX identity may have been copied from another computer, or the hardware id of this computer changed",
+      fix: `if this is a copy, run: ${FRESH_IDENTITY}. If it is the same computer after a repair, or the old computer is gone for good, the owner confirms that at a terminal: ${SAME_COMPUTER}` };
+    default: return null;
+  }
+}
 
 /** Why the daemon may not start under this key, or null. */
 export function sharedKeyRefusal(home: string): string | null {
-  const mark = sharedKey(home);
-  return !mark || mark.kept_at ? null : `the host key of this computer is shared with another computer, so the daemon does not start: each would take the other's mail. Run: agentmbx host fresh-identity --host <new name>. Only the owner may decide to keep the shared key: ${KEEP_SHARED_KEY}`;
+  if (copyState(home) !== "restored") return null;
+  const { label, fix } = copyNotice(home)!;
+  return `the daemon does not start, because each computer would take the other's mail: ${label}. ${fix}`;
 }
 
-/** The owner's explicit word that this computer keeps the key it has. False when nothing marks it as copied. */
-export function keepSharedKey(home: string): boolean {
-  if (!copiedIdentity(home)) return false;
-  if (sharedKey(home)) writePrivate(join(home, SHARED_FILE), { v: 1, key: hostPub(home), kept_at: new Date().toISOString() });
+/** Record what the owner confirmed (ownerDecides in fresh-identity.ts asks). "keep": the key stays although it is shared. "same": nobody shares it. */
+export function recordDecision(home: string, decision: "keep" | "same"): void {
+  if (decision === "keep") writePrivate(join(home, SHARED_FILE), { v: 1, key: hostPub(home), kept_at: new Date().toISOString() });
   recordComputer(home, true);
-  return true;
 }
 
 /** Pairing needs two names. The same key as well means that one computer is a copy, and a new name alone would not help. */
 export const sameNameError = (ours: string, theirs: string): string => ours === theirs
-  ? `peer has the same host name and the same host key as this host: one of the two computers is a copy; ${FRESH_IDENTITY_FIX}`
+  ? `peer has the same host name and the same host key as this host: one of the two computers is a copy; on the copy run: ${FRESH_IDENTITY}`
   : "peer has the same host name as this host; rename one (config.json)";

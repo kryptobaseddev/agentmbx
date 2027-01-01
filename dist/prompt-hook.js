@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, fingerprint } from "./crypto.js";
 import { policyBrief } from "./policy.js";
+import { fileId } from "./private-files.js";
 import { LEAD_CANDIDATE_SLOTS_SQL } from "./project-slot.js";
 import { primeStdin, readStdin } from "./stdin.js";
 /** The store layout this path understands (src/store.ts SCHEMA_VERSION). A different version always takes the full path. */
@@ -268,11 +269,14 @@ function bestEffortActivity(home, agent, file, state, now) {
         return;
     let rw;
     try {
-        rw = new DatabaseSync(join(home, "mbx.db"));
+        const path = join(home, "mbx.db"), opened = fileId(path);
+        rw = new DatabaseSync(path);
         rw.exec("PRAGMA busy_timeout=0");
         const put = rw.prepare("INSERT INTO kv (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v");
         rw.exec("BEGIN IMMEDIATE");
         try {
+            if (fileId(path) !== opened)
+                throw new Error("the store was replaced"); // T1187
             if (state.human)
                 put.run(humanPromptKeyOf(agent), state.human);
             if (activityDue)

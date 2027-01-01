@@ -3,11 +3,13 @@
 // notices nothing. Mail signed by the old key is not this computer's own any more, so the key does not go to retired-keys.json.
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { once } from "node:events";
+import { createInterface } from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
 import { generateEncKeyPair } from "./body-encryption.js";
 import { fingerprint, generateKeyPair } from "./crypto.js";
-import { NAME_RE } from "./envelope.js";
-import { KEEP_SHARED_KEY, markSharedKey, recordComputer } from "./host-copy.js";
+import { NAME_RE, oneLine } from "./envelope.js";
+import { copyState, FRESH_IDENTITY, KEEP_SHARED_KEY, markSharedKey, recordComputer, recordDecision } from "./host-copy.js";
 import { commitIdentityChange, IDENTITY_STATE, NEXT_DIR, withStoreAlone, writePrivate } from "./identity-change.js";
 import { identityLeaseStatus, inspectLeaseProcesses } from "./identity-leases.js";
 import { finishRotation } from "./key-rotation.js";
@@ -16,6 +18,7 @@ import { policySummary, policyUnexpired, storedPolicies } from "./policy.js";
 import { privatePath } from "./private-files.js";
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const MANIFEST = "manifest.json";
+const UNSENT_SHOWN = 20;
 function assertInitialized(home) {
     for (const f of ["config.json", "host.key", "enc.key", "mbx.db"])
         if (!existsSync(join(home, f)))
@@ -30,6 +33,17 @@ function liveLeases(db) {
 function refuseLive(live) {
     if (live.length)
         throw new Error(`agent sessions still hold ${live.join(", ")}, and this command never ends them. End those sessions, then try again`);
+}
+/** The mailboxes a local send by name would not find, by the same code that routes one. */
+const unreachable = (node, names) => node.route(names.map((n) => `${n}@${node.host}`)).targets.filter((t) => t.unknown).map((t) => t.to.split("@")[0]);
+/** Who a waiting delivery is for: the addresses on that host, else the host. */
+function recipient(host, envelope) {
+    try {
+        return JSON.parse(envelope ?? "").to.filter((x) => x.endsWith(`@${host}`)).join(", ") || host;
+    }
+    catch {
+        return host;
+    }
 }
 function plan(home, to, db) {
     const from = readJson(join(home, "config.json")).host;
@@ -51,9 +65,13 @@ function plan(home, to, db) {
             return [];
         }
     });
-    return { from, to, key_fp: fingerprint(readJson(join(home, "host.key")).publicKey), live: liveLeases(db), leads,
-        mailboxes: names(`SELECT name n FROM agents WHERE host=? UNION SELECT name FROM identities UNION SELECT slot FROM project_mailboxes`, from)
-            .filter((n) => !db.prepare("SELECT 1 FROM kv WHERE k IN ('retired:'||?1,'inbox-closed:'||?1)").get(n)),
+    const mailboxes = names(`SELECT name n FROM agents WHERE host=? UNION SELECT name FROM identities UNION SELECT slot FROM project_mailboxes`, from)
+        .filter((n) => !db.prepare("SELECT 1 FROM kv WHERE k IN ('retired:'||?1,'inbox-closed:'||?1)").get(n));
+    // Routing needs the store, the name and nothing that writes, so the preview can ask without opening this home.
+    const reader = Object.create(MbxNode.prototype, { config: { value: { host: from } },
+        store: { value: { db, get: (k) => db.prepare("SELECT v FROM kv WHERE k=?").get(k)?.v } } });
+    const unsent = db.prepare("SELECT o.msg_id id, o.host, m.subject, m.envelope FROM outbox o LEFT JOIN messages m ON m.id=o.msg_id ORDER BY o.created_at, o.msg_id, o.host LIMIT ?").all(UNSENT_SHOWN).map((r) => ({ id: r.id, to: oneLine(recipient(r.host, r.envelope)), subject: oneLine(r.subject ?? "") }));
+    return { from, to, mailboxes, unreachable: unreachable(reader, mailboxes), unsent, receipts: count("receipt_outbox"), key_fp: fingerprint(readJson(join(home, "host.key")).publicKey), live: liveLeases(db), leads,
         peers: names("SELECT host n FROM peers WHERE state='approved' ORDER BY host"), queued: count("outbox"), quarantined: count("relay_quarantine"),
         policies: storedPolicies(db).valid.filter((p) => p.currentOwner && !p.revoked && policyUnexpired(p.rec.exp) && [...p.rec.to.hosts, ...p.rec.from.hosts].includes(from))
             .map((p) => `${p.rec.id.slice(-6)}: ${policySummary(p.rec)}`) };
@@ -74,7 +92,10 @@ export function describePlan(p) {
         `name: ${p.from} -> ${p.to}, with a new host key and a new encryption key. The computer that keeps ${p.from} (key ${p.key_fp}) is not touched or told.`,
         "set aside, kept only in the backup: key rotations and retired keys, the sign-in to the cloud and to Cleo Nexus, the relay grant, agent keys and agent leases, and the relay state of the old key.",
         `${p.mailboxes.length} mailboxes and all stored mail stay. Old mail from this computer is shown as unverified.`,
-        ...(p.queued ? [`${p.queued} queued outgoing deliveries are not sent, because the old key signed them. Send those messages again afterwards.`] : []),
+        ...(p.unreachable.length ? [`no mail reaches these mailboxes by name already, and this does not change that: ${p.unreachable.join(", ")}`] : []),
+        ...(p.queued ? [`${p.queued} queued outgoing deliveries are not sent, because the old key signed them. Send those messages again afterwards:`,
+            ...p.unsent.map((m) => `  ${m.id} to ${m.to}: ${m.subject}`), ...(p.queued > p.unsent.length ? [`  and ${p.queued - p.unsent.length} more`] : [])] : []),
+        ...(p.receipts ? [`${p.receipts} delivery receipts for other computers are dropped, so a sender there may not see that its mail arrived or was read.`] : []),
         ...(p.quarantined ? [`${p.quarantined} quarantined relay items stay only in the backup.`] : []),
         `Replies to @${p.from} in old threads reach the other computer or fail.`,
         ...p.policies.map((x) => `the owner must sign again, it names ${p.from}: policy ${x}`),
@@ -151,7 +172,7 @@ export function freshIdentity(home, to) {
         const node = new MbxNode(next), key_fp = fingerprint(node.key.publicKey);
         try {
             rewriteStore(node, p.from);
-            const lost = node.route(p.mailboxes.map((n) => `${n}@${to}`)).targets.filter((t) => t.unknown || t.host).map((t) => t.to);
+            const lost = unreachable(node, p.mailboxes).filter((n) => !p.unreachable.includes(n));
             if (lost.length)
                 throw new Error(`these mailboxes could not receive mail afterwards: ${lost.join(", ")}. Nothing was changed`);
         }
@@ -177,7 +198,7 @@ export function describeUndo(home, backupDir) {
     assertInitialized(home);
     const m = readBackup(resolve(backupDir));
     return [`restores the name ${m.host}, its keys (${m.key_fp}) and the mail store of ${m.created_at}. Mail since then stays only in a new backup.`,
-        ...(m.kind === "before-fresh-identity" ? [`WARNING: that key is shared with another computer. The daemon will not start with it unless the owner runs: ${KEEP_SHARED_KEY}`] : [])];
+        ...(m.kind === "before-fresh-identity" ? [`WARNING: that key is shared with another computer. The daemon will not start with it unless the owner decides so at a terminal: ${KEEP_SHARED_KEY}`] : [])];
 }
 /** Put a backup back. The present state is backed up first, so an undo can be undone. */
 export function undoFreshIdentity(home, backupDir) {
@@ -202,4 +223,42 @@ export function undoFreshIdentity(home, backupDir) {
         commitIdentityChange(home, store);
         return { host: m.host, backup: dir };
     });
+}
+const DECISIONS = {
+    keep: { flag: "--keep-shared-key", ask: "This computer keeps a host key that another computer has too. If both ever use one relay, each takes the other's mail." },
+    same: { flag: "--same-computer", ask: "This is the only computer with this AgentMBX identity: it was repaired, or the old computer is gone for good. If another one still has it, a later host rotate cuts that one off." },
+};
+/**
+ * The owner's own word on a shared or moved identity, typed at a terminal and written to the audit log. A confirmation, not a
+ * signature: it stops a script or an agent's ordinary command, not a program that plays a terminal.
+ */
+export async function ownerDecides(home, decision, io = { input: process.stdin, output: process.stdout }) {
+    assertInitialized(home);
+    const state = copyState(home), { flag, ask } = DECISIONS[decision];
+    if (state === null)
+        return "nothing says that another computer has this identity; nothing was changed";
+    if (state === "kept" && decision === "keep")
+        return "the owner already keeps the shared key; nothing was changed";
+    if (state !== "computer-changed" && decision === "same")
+        throw new Error(`another computer is known to have this host key, so --same-computer does not apply. To end that, run: ${FRESH_IDENTITY}`);
+    if (!io.input.isTTY || !io.output.isTTY)
+        throw new Error(`this is the owner's decision, and it needs the owner at a terminal. Ask the owner to run: agentmbx host fresh-identity ${flag}`);
+    const host = readJson(join(home, "config.json")).host;
+    const rl = createInterface({ input: io.input, output: io.output, terminal: false });
+    const closed = once(rl, "close").then(() => "");
+    const answer = await Promise.race([rl.question(`${ask}\nOnly the owner may decide this. To confirm, type the name of this computer (${host}): `), closed]);
+    rl.close();
+    if (answer.trim() !== host)
+        throw new Error("not confirmed; nothing was changed");
+    const node = new MbxNode(home);
+    try {
+        node.store.tx(() => {
+            node.store.audit("host.identity_decision", { decision: flag.slice(2), host, key: fingerprint(node.key.publicKey), confirmed: "terminal" });
+            recordDecision(home, decision);
+        });
+    }
+    finally {
+        node.close();
+    }
+    return decision === "keep" ? "this computer keeps the shared host key. Never connect both computers to one relay." : "recorded: this is the same computer. host rotate works again.";
 }

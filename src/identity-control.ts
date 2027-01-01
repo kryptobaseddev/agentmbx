@@ -10,9 +10,10 @@ import { ROLE_RE } from "./registry.ts";
 import { currentCaller, inspectLeaseProcess, inspectLeaseProcesses, retryUnknown, UNKNOWN_PROCESS, type ProcessEvidence } from "./identity-leases.ts";
 import { opencodeServeRoot } from "./opencode-provider.ts";
 import { cachedProcTable, currentProcView, procTable, recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
+import { fileId } from "./private-files.ts";
 import type { Store } from "./store.ts";
 import { identityTakeoverApprovalSchema, type IdentityTakeoverApproval } from "./identity-takeover.ts";
-import { SCHEMA_VERSION } from "./store.ts";
+import { IDENTITY_CHANGING, SCHEMA_VERSION } from "./store.ts";
 
 const pid = z.number().int().positive(), label = z.string().min(1).max(300);
 // T813: plain TypeScript public types, so the published .d.ts never imports zod.
@@ -294,9 +295,10 @@ export function readIdentityControlReceipt(home: string, id: string): IdentityCo
 export function resolveIdentityControlReceipt(home: string, id: string): IdentityControlReceipt | null {
   const observed = readIdentityControlReceipt(home, id);
   if (!observed || observed.status !== "pending" || observed.expires_at > Date.now()) return observed;
-  const key = identityRequestKey(id), db = new DatabaseSync(join(home, "mbx.db"));
+  const key = identityRequestKey(id), path = join(home, "mbx.db"), opened = fileId(path), db = new DatabaseSync(path);
   try {
     db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
+    if (fileId(path) !== opened) throw fail(IDENTITY_CHANGING); // T1187
     // This path does not initialize or migrate a store, even when migration is enabled elsewhere.
     if (Number(db.prepare("PRAGMA user_version").get()!.user_version) !== SCHEMA_VERSION) throw fail("receipt finalization requires the current mailbox schema");
     const row = db.prepare("SELECT v FROM kv WHERE k=?").get(key);
