@@ -13,6 +13,7 @@ import type { MbxNode } from "./node.ts";
 import type { MessageRow } from "./store.ts";
 import { readNexusLink } from "./nexus-presence.ts";
 import { bumpPostToolMarkersForAgent } from "./posttool.ts";
+import { isSlotName } from "./project-slot.ts";
 import { admittedNexusSender, nexusHostName } from "./nexus-sender.ts";
 import type { NexusDeps } from "./nexus-types.ts";
 import { passkeyProblem, toB64u, type Approver } from "./owner-approval.ts";
@@ -91,16 +92,16 @@ export function voiceProblem(e: Envelope, c: VoiceClaim, keys: VoiceKeys, o: { a
 const WAIT = "owner-voice:wait:", DONE = "owner-voice:msg:";
 const PIN = "owner-voice:pin", seenKey = (account: string) => `owner-voice:seen:${account}`;
 /** mailbox: the one local mailbox the message was delivered to; only its reader ever sees owner authority. */
-interface Done { state: "admitted" | "refused" | "expired"; mailbox: string; account: string | null; hash: string; exp: string; key_id: string; at: string; reason?: string }
+interface Done { state: "admitted" | "refused" | "expired"; mailbox: string; account: string | null; /** credential id of the pinned passkey it was admitted under */ passkey: string | null; hash: string; exp: string; key_id: string; at: string; reason?: string }
 interface Wait { next: number; tries: number; mailbox: string }
 /** The passkey whose yes turned this on, as its own signature proved it then. Nexus is never asked for it again. */
 interface Pin { account: string; origin: string; approver: Approver; at: string }
 const parse = <T>(raw: string | undefined, fallback: T): T => { try { return raw ? JSON.parse(raw) as T : fallback; } catch { return fallback; } };
 const envelopeHash = (e: Envelope): string => sha256(canonical(e));
 
-/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. */
+/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. Project offices are not part of v1. */
 export function noteOwnerVoice(node: MbxNode, e: Envelope, local: readonly string[]): void {
-  if (!voiceClaim(e) || e.to.length !== 1 || local.length !== 1 || e.to[0]!.split("@")[0] !== local[0]) return;
+  if (!voiceClaim(e) || e.to.length !== 1 || local.length !== 1 || isSlotName(local[0]!) || e.to[0]!.split("@")[0] !== local[0]) return;
   node.store.set(WAIT + e.id, JSON.stringify({ next: 0, tries: 0, mailbox: local[0]! } satisfies Wait));
 }
 
@@ -158,6 +159,7 @@ export function ownerVoiceAuthority(node: MbxNode, m: MessageRow, e: Envelope, m
   const link = readNexusLink(node.home);
   if (done.hash !== envelopeHash(e) || e.id !== m.id || m.origin !== admittedNexusSender(node)?.host) return no("the stored message is not the one that was checked");
   if (done.state === "admitted" && (!link || done.account === null || keptAccount(node, link) !== done.account)) return no("this computer is not linked to that account any more");
+  if (done.state === "admitted" && parse<Pin | null>(node.store.get(PIN), null)?.approver.credential_id !== done.passkey) return no("orders from Cleo Nexus were turned off at this computer, or confirmed with another passkey since");
   if (done.state === "refused") return no(done.reason ?? "not proven");
   if (done.state === "expired") return unchecked;
   if (now >= Date.parse(done.exp)) return no(`written by the owner in Cleo Nexus, but it expired. ${again}`);
@@ -172,10 +174,10 @@ export async function ownerVoiceTick(node: MbxNode, deps: NexusDeps = {}): Promi
   const rows = node.store.db.prepare("SELECT k, v FROM kv WHERE k >= ? AND k < ?").all(WAIT, "owner-voice:wait;") as { k: string; v: string }[];
   if (!rows.length) return;
   const waiting = rows.map((r) => ({ id: r.k.slice(WAIT.length), wait: parse<Wait>(r.v, { next: 0, tries: 0, mailbox: "" }) }));
-  const settle = (id: string, e: Envelope, mailbox: string, state: Done["state"], reason?: string, account: string | null = null) => node.store.tx(() => {
+  const settle = (id: string, e: Envelope, mailbox: string, state: Done["state"], reason?: string, by: { account: string; passkey: string } | null = null) => node.store.tx(() => {
     const c = voiceClaim(e);
     if (node.store.get(DONE + id) === undefined) {
-      node.store.set(DONE + id, JSON.stringify({ state, mailbox, account, hash: envelopeHash(e), exp: c?.exp ?? "", key_id: c?.key_id ?? "", at: new Date(now()).toISOString(), ...(reason ? { reason } : {}) } satisfies Done));
+      node.store.set(DONE + id, JSON.stringify({ state, mailbox, account: by?.account ?? null, passkey: by?.passkey ?? null, hash: envelopeHash(e), exp: c?.exp ?? "", key_id: c?.key_id ?? "", at: new Date(now()).toISOString(), ...(reason ? { reason } : {}) } satisfies Done));
       node.store.audit(`owner-voice.${state}`, { msg: id, key: c?.key_id ?? null, mailbox, ...(reason ? { reason } : {}) });
     }
     node.store.db.prepare("DELETE FROM kv WHERE k=?").run(WAIT + id);
@@ -217,7 +219,7 @@ export async function ownerVoiceTick(node: MbxNode, deps: NexusDeps = {}): Promi
       const problem = voiceProblem(e, c, keys, { account, destKey: toB64u(node.key.publicKey), site, pin: still, revoked, now: now() });
       if (problem) return refuse(problem);
       if (!current.some((a) => a.credential_id === still.credential_id && a.public_key === still.public_key)) return refuse("the owner removed the passkey that confirmed this device");
-      settle(id, e, wait.mailbox, "admitted", undefined, account);
+      settle(id, e, wait.mailbox, "admitted", undefined, { account, passkey: still.credential_id });
       bumpPostToolMarkersForAgent(node.store.db, node.home, wait.mailbox);
     });
   }

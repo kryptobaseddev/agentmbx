@@ -176,8 +176,9 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
                   cleo login runs it after enrolling this host's key (T827); nothing secret is passed
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
   agentmbx nexus mail [status|ask|off] [--json]     show, request again, or turn off phone approval for mail and waking
-  agentmbx nexus voice [status|on|off] [--json]    whether what you write in Cleo Nexus counts as your own order on this computer; on asks your phone once
                   after linking, the daemon asks once for each sender key, covering all projects on this computer
+  agentmbx nexus voice [status|on|off] [--json]     whether what you write in Cleo Nexus counts as your own order on this computer
+                  on asks your phone once; the passkey that answers is the one that counts; off also ends orders already given
   agentmbx nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>
                   sign the fixed enrolment text with this host's key, for cleo login (T1147); prints one JSON line
   agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus

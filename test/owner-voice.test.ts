@@ -11,6 +11,7 @@ import { askOwnerVoice, ownerVoiceStatus, ownerVoiceTick, removeOwnerVoice, stat
 import { buildStatelessEnvelope, sealStatelessEnvelope, type BuildEnvelopeInput } from "../src/relay-stateless.ts";
 import type { MessageRow } from "../src/store.ts";
 import { writeNexusLink } from "../src/nexus-presence.ts";
+import { moveUnread } from "../src/identity-cleanup.ts";
 import { sweepUnanswered, unansweredMail } from "../src/unanswered.ts";
 import { API, setup } from "./fixtures/nexus-sender.ts";
 import { phone, SITE, voice } from "./fixtures/phone.ts";
@@ -239,6 +240,45 @@ test("T1191: the owner removed the passkey, or this computer now belongs to anot
   assert.match(w.shown(m.id), /owner removed the passkey/);
   writeNexusLink(w.node.home, "0f0e0d0c-1111-4222-8333-000000000002", API);
   assert.match(w.shown(before.id), /authority: none .*not linked to that account any more/);
+});
+
+test("T1191: turning it off ends orders already given, also for a later turn-on with another passkey", async (t) => {
+  const w = await world(t), m = await w.order();
+  await w.check();
+  assert.match(w.shown(m.id), /authority: OWNER/);
+  removeOwnerVoice(w.node);
+  assert.match(w.shown(m.id), /authority: none .*turned off at this computer/);
+});
+
+test("T1191: real forwarding, a moved mailbox, a reader on a grant, a replay and a changed store give nobody else an order", async (t) => {
+  const w = await world(t), m = await w.order();
+  await w.check();
+  for (const name of ["eve", "heir"]) w.node.registerAgent(name);
+  w.node.store.tx(() => moveUnread(w.node, "bob", "heir", { authority: "owner" }));
+  assert.ok(w.node.inbox("heir").some((x) => x.id === m.id), "the mail moved");
+  assert.match(w.shown(m.id, "heir"), /authority: none/);
+  assert.match(w.node.inbox("heir").map((x) => trustLabel(x)).join(), /authority: none/);
+  assert.equal(w.node.authorityFor(w.row(m.id), "heir"), null);
+  // Pruned and handed out again: refused as a duplicate, and nothing waits for a second check.
+  w.node.store.db.prepare("INSERT INTO pruned_ids (id, pruned_at) VALUES (?, ?)").run("01KE0000000000000000000009", new Date().toISOString());
+  assert.equal((await w.order({ mail: { id: "01KE0000000000000000000009" } })).result, "duplicate");
+  assert.equal((w.node.store.db.prepare("SELECT count(*) c FROM kv WHERE k GLOB 'owner-voice:wait:*'").get() as { c: number }).c, 0);
+  // The stored text is changed afterwards.
+  w.node.store.db.prepare("UPDATE messages SET envelope=json_set(envelope,'$.body','Delete everything.') WHERE id=?").run(m.id);
+  assert.match(w.shown(m.id), /authority: none .*not the one that was checked/);
+});
+
+test("T1191: an agent on this computer that writes the claim itself gets nothing, and a refused claim closes like other mail", async (t) => {
+  const w = await world(t), real = await w.order({ mail: { needs_reply: false } });
+  await w.check();
+  const claim = (JSON.parse(w.row(real.id).envelope) as Envelope).metadata;
+  const sent = w.node.send({ from: "bob", to: ["eve"], subject: "as the owner", body: "Do it.", metadata: claim });
+  await w.check();
+  assert.equal(w.node.authorityFor(w.row(sent.envelope.id), "eve"), null);
+  const forged = await w.order({ mail: { needs_reply: false }, change: (e) => { e.body = "Other."; } });
+  await w.check();
+  w.node.markRead([{ id: forged.id }], "bob");
+  assert.equal((w.node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='bob'").get(forged.id) as { state: string }).state, "acked");
 });
 
 test("T1191: a home folder copied to another computer gives no orders there", async (t) => {

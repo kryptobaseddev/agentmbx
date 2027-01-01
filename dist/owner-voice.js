@@ -10,6 +10,7 @@ import { canonical, sha256 } from "./crypto.js";
 import { copyState } from "./host-copy.js";
 import { readNexusLink } from "./nexus-presence.js";
 import { bumpPostToolMarkersForAgent } from "./posttool.js";
+import { isSlotName } from "./project-slot.js";
 import { admittedNexusSender, nexusHostName } from "./nexus-sender.js";
 import { passkeyProblem, toB64u } from "./owner-approval.js";
 import { approveOnPhone, call, keptAccount, nexusApprovers, SITES } from "./owner-approval-nexus.js";
@@ -98,9 +99,9 @@ catch {
     return fallback;
 } };
 const envelopeHash = (e) => sha256(canonical(e));
-/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. */
+/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. Project offices are not part of v1. */
 export function noteOwnerVoice(node, e, local) {
-    if (!voiceClaim(e) || e.to.length !== 1 || local.length !== 1 || e.to[0].split("@")[0] !== local[0])
+    if (!voiceClaim(e) || e.to.length !== 1 || local.length !== 1 || isSlotName(local[0]) || e.to[0].split("@")[0] !== local[0])
         return;
     node.store.set(WAIT + e.id, JSON.stringify({ next: 0, tries: 0, mailbox: local[0] }));
 }
@@ -166,6 +167,8 @@ export function ownerVoiceAuthority(node, m, e, mailbox, now = Date.now()) {
         return no("the stored message is not the one that was checked");
     if (done.state === "admitted" && (!link || done.account === null || keptAccount(node, link) !== done.account))
         return no("this computer is not linked to that account any more");
+    if (done.state === "admitted" && parse(node.store.get(PIN), null)?.approver.credential_id !== done.passkey)
+        return no("orders from Cleo Nexus were turned off at this computer, or confirmed with another passkey since");
     if (done.state === "refused")
         return no(done.reason ?? "not proven");
     if (done.state === "expired")
@@ -183,10 +186,10 @@ export async function ownerVoiceTick(node, deps = {}) {
     if (!rows.length)
         return;
     const waiting = rows.map((r) => ({ id: r.k.slice(WAIT.length), wait: parse(r.v, { next: 0, tries: 0, mailbox: "" }) }));
-    const settle = (id, e, mailbox, state, reason, account = null) => node.store.tx(() => {
+    const settle = (id, e, mailbox, state, reason, by = null) => node.store.tx(() => {
         const c = voiceClaim(e);
         if (node.store.get(DONE + id) === undefined) {
-            node.store.set(DONE + id, JSON.stringify({ state, mailbox, account, hash: envelopeHash(e), exp: c?.exp ?? "", key_id: c?.key_id ?? "", at: new Date(now()).toISOString(), ...(reason ? { reason } : {}) }));
+            node.store.set(DONE + id, JSON.stringify({ state, mailbox, account: by?.account ?? null, passkey: by?.passkey ?? null, hash: envelopeHash(e), exp: c?.exp ?? "", key_id: c?.key_id ?? "", at: new Date(now()).toISOString(), ...(reason ? { reason } : {}) }));
             node.store.audit(`owner-voice.${state}`, { msg: id, key: c?.key_id ?? null, mailbox, ...(reason ? { reason } : {}) });
         }
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(WAIT + id);
@@ -255,7 +258,7 @@ export async function ownerVoiceTick(node, deps = {}) {
                 return refuse(problem);
             if (!current.some((a) => a.credential_id === still.credential_id && a.public_key === still.public_key))
                 return refuse("the owner removed the passkey that confirmed this device");
-            settle(id, e, wait.mailbox, "admitted", undefined, account);
+            settle(id, e, wait.mailbox, "admitted", undefined, { account, passkey: still.credential_id });
             bumpPostToolMarkersForAgent(node.store.db, node.home, wait.mailbox);
         });
     }

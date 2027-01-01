@@ -77,7 +77,7 @@ export declare function voiceProblem(e: Envelope, c: VoiceClaim, keys: VoiceKeys
     revoked: readonly string[];
     now: number;
 }): string | null;
-/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. */
+/** Called in the transaction that stores mail of the admitted Nexus sender: a readable claim waits for its check, if the message went to exactly the mailbox it names. Project offices are not part of v1. */
 export declare function noteOwnerVoice(node: MbxNode, e: Envelope, local: readonly string[]): void;
 export declare const VOICE_ON = "agentmbx nexus voice on";
 export declare function ownerVoiceStatus(node: MbxNode, deps?: NexusDeps): {
