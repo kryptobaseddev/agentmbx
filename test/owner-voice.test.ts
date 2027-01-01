@@ -275,6 +275,31 @@ test("T1191, T1193: turning it off ends orders already given, for good, whicheve
   assert.notEqual(first.credential_id, w.p.approver.credential_id);
 });
 
+test("T1193: an order that still waits for its check, and a record from before pins had an id, do not survive turning it off", async (t) => {
+  const w = await world(t);
+  w.n.voice = 503;
+  const waiting = await w.order();
+  await w.check();
+  assert.match(w.shown(waiting.id), /not checked yet/);
+  removeOwnerVoice(w.node);
+  assert.deepEqual(await askOwnerVoice(w.node, w.base), { ok: true });
+  w.pass(6_000);
+  w.n.voice = w.list();
+  await w.check();
+  assert.match(w.shown(waiting.id), /authority: none .*turned off at this computer since/);
+  const m = await w.order();
+  await w.check();
+  assert.match(w.shown(m.id), /authority: OWNER/);
+  const key = `owner-voice:msg:${m.id}`, { pin, ...old } = JSON.parse(w.node.store.get(key)!);
+  assert.equal(typeof pin, "string");
+  w.node.store.set(key, JSON.stringify({ ...old, passkey: "credential" }));
+  assert.match(w.shown(m.id), /authority: none/, "a record without the id counts under no pin");
+  removeOwnerVoice(w.node);
+  assert.match(w.shown(m.id), /authority: none/, "nor without one");
+  w.node.store.set("owner-voice:pin", JSON.stringify({ account: "acct-1", origin: SITE.origin, approver: w.p.approver, at: new Date().toISOString() }));
+  assert.equal(ownerVoiceStatus(w.node, w.deps).enabled, false, "a pin without an id is off");
+});
+
 test("T1193: a lead's forward and a reader on the owner's inbox grant see the mail, never an order", async (t) => {
   const w = await world(t), owner = unlockOwnerKey(w.node.home, "test-only-passphrase"), dir = realpathSync(w.node.home);
   w.node.syncOwner();
