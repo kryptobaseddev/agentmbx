@@ -1,0 +1,85 @@
+{
+ "about": "owner-voice-v1: made with throwaway keys, used by agentmbx and cleo-nexus",
+ "now": "2027-01-01T12:01:00.000Z",
+ "site": {
+  "origin": "https://app.example.test",
+  "rpId": "app.example.test"
+ },
+ "pinned": {
+  "id": "5b0c6c0e-2f0b-4c62-9d55-0c2a7c1f7a10",
+  "credential_id": "7XThlRq76grPJPrRDqDlNg",
+  "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEl9SwDkBzlgSd1T7JNpcbKgCPNLOjqP0LPawKxblv1qN-5SYuD_MTTpz2u5-HmdN3WAl5lfwwBcHqkLHUOxe5lg",
+  "revoked": false
+ },
+ "dest_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+ "keys": {
+  "account": "0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21",
+  "org": "c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162",
+  "revision": 4,
+  "as_of": "2027-01-01T12:00:00.000Z",
+  "expires": "2027-01-01T12:01:00.000Z",
+  "keys": [
+   {
+    "statement": {
+     "v": 1,
+     "type": "owner-voice-key",
+     "account": "0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21",
+     "org": "c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162",
+     "key_id": "9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b",
+     "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECqO0ed531qwkxz3dNBgLi1yujFd_sHHANSuijClCBMIuAAKNAOFPE-3UrdCSG1K3LwHxr3U04LCY62uwChcwBQ",
+     "challenge": "o8B6eCFdcH42STlLf3iAl1jq9foHyZNQ-6pJn0kLjvM",
+     "iat": "2027-01-01T12:00:00.000Z",
+     "exp": "2027-04-01T12:00:00.000Z"
+    },
+    "assertion": {
+     "raw_id": "7XThlRq76grPJPrRDqDlNg",
+     "authenticator_data": "f-q-z7pETLOA8ZV177VSPqMTdgr_qOZq_gULkBtVeAkFAAAAAA",
+     "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiX1hZWDRVV1RjUGJQREV6NHprOEhnQm1majlSTVlEVDFQeERCdlJZY29IayIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+     "signature": "MEYCIQDcl-O3P5dD9PZUvB2umblTxPnk-DCqyoK5GQXUlfxCcQIhAJGgWal8maOsy3QmAynsPlLjZgzHpvQLbY7IhotXZY8b"
+    },
+    "approver": "5b0c6c0e-2f0b-4c62-9d55-0c2a7c1f7a10"
+   }
+  ],
+  "revoked": []
+ },
+ "statement_canonical": "{\"account\":\"0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21\",\"challenge\":\"o8B6eCFdcH42STlLf3iAl1jq9foHyZNQ-6pJn0kLjvM\",\"exp\":\"2027-04-01T12:00:00.000Z\",\"iat\":\"2027-01-01T12:00:00.000Z\",\"key_id\":\"9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b\",\"org\":\"c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162\",\"public_key\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECqO0ed531qwkxz3dNBgLi1yujFd_sHHANSuijClCBMIuAAKNAOFPE-3UrdCSG1K3LwHxr3U04LCY62uwChcwBQ\",\"type\":\"owner-voice-key\",\"v\":1}",
+ "passkey_challenge": "_XYX4UWTcPbPDEz4zk8HgBmfj9RMYDT1PxDBvRYcoHk",
+ "message_canonical": "{\"account\":\"0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21\",\"body_sha256\":\"a56a1846d6c1360c089e89443b4758438e1408ddcec67f599f64cebacdfd5365\",\"dest_key\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\",\"exp\":\"2027-01-01T13:00:00.000Z\",\"from\":\"pat@nexus-orchard\",\"iat\":\"2027-01-01T12:00:00.000Z\",\"id\":\"01KE0000000000000000000000\",\"key_id\":\"9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b\",\"kind\":\"message\",\"needs_reply\":true,\"org\":\"c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162\",\"project\":\"orchard-site\",\"refs\":[\"T12\"],\"reply_to\":null,\"subject\":\"Weekly report\",\"thread\":\"01KE0000000000000000000000\",\"to\":[\"builder@studio\"],\"type\":\"owner-message\",\"v\":1}",
+ "envelope": {
+  "v": 3,
+  "id": "01KE0000000000000000000000",
+  "ts": "2027-01-01T12:00:00.000Z",
+  "from": "pat@nexus-orchard",
+  "to": [
+   "builder@studio"
+  ],
+  "thread": "01KE0000000000000000000000",
+  "reply_to": null,
+  "kind": "message",
+  "subject": "Weekly report",
+  "body": "Please run the report.\r\nGrüße, Pat",
+  "needs_reply": true,
+  "refs": [
+   "T12"
+  ],
+  "meta": {
+   "mentions": [],
+   "directives": [],
+   "tags": [],
+   "task_refs": [],
+   "sender_verification": "cloud-delegated",
+   "project": "orchard-site"
+  },
+  "authority": null,
+  "enc": null,
+  "metadata": {
+   "owner_voice": {
+    "v": 1,
+    "key_id": "9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b",
+    "iat": "2027-01-01T12:00:00.000Z",
+    "exp": "2027-01-01T13:00:00.000Z",
+    "signature": "aFS5urFOBBIlboNP1AFTh81L6VUxENQinfZq6Ar3MM8dAQbhtMAG3fW03y9kx-7ssmmGyNJebTgT8mBWp-gdsw"
+   }
+  }
+ }
+}

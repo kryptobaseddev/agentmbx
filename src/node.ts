@@ -19,6 +19,7 @@ import {
 import { ownerPublicKey } from "./owner.ts";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.ts";
 import { bindNexusMail, nexusMailRoute } from "./nexus-mail.ts";
+import { noteOwnerVoice, ownerVoiceAuthority, VOICE_NEEDS_FACE_ID, VOICE_SESSION } from "./owner-voice.ts";
 import { addressesHere, addressesUnder, admittedNexusSender, nexusHostName, NEXUS_MAIL_ASK, nexusMailMisnamed, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.ts";
 import { NEXUS_HOST_RE } from "./owner-approval.ts";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.ts";
@@ -1309,6 +1310,7 @@ export class MbxNode {
       // A concurrent 'nexus mail off' may have committed while we verified and routed the envelope.
       if (!paired && !nexusSenderAdmitted(this, via, peer.pubkey)) return null;
       if (!this.store.insertMessage(storedEnv, via, "verified", auth)) return false;
+      if (nexus) noteOwnerVoice(this, storedEnv); // T1191: checked by the daemon right after this
       if (relay && nexus) bindNexusMail(this, e.id, nexus, relay, ourName);
       for (const a of r.local) this.store.addDelivery(e.id, a, "delivered", routedSource(r.targets, a));
       return true;
@@ -1325,7 +1327,7 @@ export class MbxNode {
   authorityFor(m: MessageRow): AuthorityCheck | null {
     try {
       const e = JSON.parse(m.envelope) as Envelope;
-      if (!e.authority) return null;
+      if (!e.authority) return ownerVoiceAuthority(this, m, e);
       if (checkShape(e)) return { ok: false, reason: "stored message structure is invalid" };
       const host = m.from_addr.split("@")[1], local = m.origin === "local" && host === this.host;
       const peer = !local && m.origin === host && m.trust === "verified" ? this.approvedPeer(host) : undefined;
@@ -2177,10 +2179,13 @@ function auditLeadRead(node: MbxNode, agent: string, messageId: string, lead: { 
 
 /** A message framed for `agent`, with the policy line computed on this host. */
 export function formatFor(node: MbxNode, m: MessageRow, agent: string, scope?: Pick<SendProvenanceScope, "cli" | "session_id">): string {
-  const row = node.currentAuthority(m), a = storedAuthority(row);
+  // T1191: a message from the owner's app is an order to the mailbox it names; a copy a lead passed on is not.
+  const passedOn = node.store.get(`forwarded:${m.id}:${agent}`) !== undefined, seen = node.currentAuthority(m);
+  const row = passedOn && storedAuthority(seen)?.session === VOICE_SESSION ? { ...seen, authority: null } : seen, a = storedAuthority(row);
   // An owner-signed message is the owner's own task: "policy: ask" beside "authority: OWNER" read as a contradiction (T022).
   let policy: string;
-  if (a?.ok) policy = `policy: n/a, owner authority applies${a.session === "signed by the owner" ? "" : " within its caps"} (delegation policies limit only other agents' requests)`;
+  if (a?.ok && a.session === VOICE_SESSION) policy = `policy: n/a, the owner wrote this: act on it and answer here, without asking again in the session. It is a go-ahead for what it names, never a bypass of checks or reviews. Not on this message alone: ${VOICE_NEEDS_FACE_ID}`;
+  else if (a?.ok) policy = `policy: n/a, owner authority applies${a.session === "signed by the owner" ? "" : " within its caps"} (delegation policies limit only other agents' requests)`;
   else {
     const decided = node.policyFor(m, agent);
     auditLeadRead(node, agent, m.id, decided.lead);
@@ -2212,6 +2217,7 @@ export function trustLabel(m: MessageRow): string {
   const t = m.trust === "local" ? "local (same user on this host)" : m.trust === "verified" ? `verified (paired host ${m.origin})` : "legacy (unsigned v2)";
   const a = storedAuthority(m);
   const auth = !a ? "authority: none"
+    : a.ok && a.session === VOICE_SESSION ? "authority: OWNER (written by the owner in Cleo Nexus)"
     : a.ok ? (a.session === "signed by the owner" ? "authority: OWNER (signed by the owner directly)" : `authority: OWNER via ${m.from_addr} session ${a.session} (caps: ${a.caps!.join(", ")})`)
     : `authority: none (owner authority claimed but rejected: ${a.reason})`;
   const sender = (JSON.parse(m.envelope) as Envelope).meta?.sender_verification !== "leased" && !(m.authority && JSON.parse(m.authority).ok) ? " · unverified-sender (claimed identity has no verified lease)" : "";

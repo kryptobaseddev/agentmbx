@@ -82,14 +82,17 @@ export function createApproval(store: Store, o: ApprovalInput): { request: Appro
   return { request, sig: toB64u(signData(o.executor.privateKey, Buffer.from(hash, "hex"))) };
 }
 
-/** Why a passkey assertion does not prove this answer, or null. site: the Nexus app's exact origin and its passkey site ID. */
-export function assertionProblem(s: SignedAnswer, approver: Approver, site: { origin: string; rpId: string }): string | null {
+/** Why a passkey assertion does not prove this answer, or null. */
+export const assertionProblem = (s: SignedAnswer, approver: Approver, site: { origin: string; rpId: string }): string | null => passkeyProblem(s, answerChallenge(s.answer), approver, site);
+
+/** Why a passkey did not sign exactly `challenge`, or null. site: the Nexus app's exact origin and its passkey site ID. */
+export function passkeyProblem(s: Omit<SignedAnswer, "answer">, challenge: string, approver: Approver, site: { origin: string; rpId: string }): string | null {
   if (s.raw_id !== approver.credential_id) return "wrong passkey";
   const clientData = Buffer.from(s.client_data_json, "base64url"), authData = Buffer.from(s.authenticator_data, "base64url");
   let c: { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown };
   try { c = JSON.parse(clientData.toString("utf8")) as typeof c; } catch { return "unreadable client data"; }
   if (c?.type !== "webauthn.get") return "not a passkey sign-in";
-  if (c.challenge !== answerChallenge(s.answer)) return "signed something else";
+  if (c.challenge !== challenge) return "signed something else";
   if (c.origin !== site.origin || (c.crossOrigin !== undefined && c.crossOrigin !== false)) return "wrong site";
   if (authData.length < 37 || !authData.subarray(0, 32).equals(createHash("sha256").update(site.rpId).digest())) return "wrong site";
   if ((authData[32]! & 0x05) !== 0x05) return "the owner was not verified on the phone"; // user present 0x01 and user verified 0x04

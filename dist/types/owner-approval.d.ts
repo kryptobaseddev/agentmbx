@@ -128,8 +128,13 @@ export declare function createApproval(store: Store, o: ApprovalInput): {
     request: ApprovalRequest;
     sig: string;
 };
-/** Why a passkey assertion does not prove this answer, or null. site: the Nexus app's exact origin and its passkey site ID. */
-export declare function assertionProblem(s: SignedAnswer, approver: Approver, site: {
+/** Why a passkey assertion does not prove this answer, or null. */
+export declare const assertionProblem: (s: SignedAnswer, approver: Approver, site: {
+    origin: string;
+    rpId: string;
+}) => string | null;
+/** Why a passkey did not sign exactly `challenge`, or null. site: the Nexus app's exact origin and its passkey site ID. */
+export declare function passkeyProblem(s: Omit<SignedAnswer, "answer">, challenge: string, approver: Approver, site: {
     origin: string;
     rpId: string;
 }): string | null;

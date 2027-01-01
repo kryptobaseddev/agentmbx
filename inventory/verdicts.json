@@ -1078,6 +1078,14 @@
     "owner-approval-nexus.test.ts"
    ]
   },
+  "cloud-endpoint:/v1/host/owner-voice-keys": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "GET the devices that sign what the owner writes in the Nexus app, and the stopped ones (T1191, spec owner-voice-v1). Host-signed, read for every such message, never cached. It is not trusted: owner-voice.ts checks each device against a passkey pinned on this computer.",
+   "tests": [
+    "owner-voice.test.ts"
+   ]
+  },
   "cloud-endpoint:/v1/host/enrolments": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -1342,6 +1350,14 @@
    "tests": [
     "housekeeping.test.ts",
     "prune-lock-time.test.ts"
+   ]
+  },
+  "daemon-job:ownerVoiceTick@1s": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Checks a message the owner wrote in the Nexus app as soon as it arrives (T1191). Without such mail it reads one empty key range and makes no network call.",
+   "tests": [
+    "owner-voice.test.ts"
    ]
   },
   "daemon-job:nexusMailTick@2s": {
@@ -3526,6 +3542,14 @@
    "tests": [
     "owner-approval-nexus.test.ts",
     "owner-approval.test.ts"
+   ]
+  },
+  "module:src/owner-voice.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Imported by node.ts and cli.ts (T1191, spec owner-voice-v1): proves that the owner wrote a message in the Cleo Nexus app, once per message, and gives exactly that message owner authority in the mailbox it names.",
+   "tests": [
+    "owner-voice.test.ts"
    ]
   },
   "module:src/owner-device.ts": {

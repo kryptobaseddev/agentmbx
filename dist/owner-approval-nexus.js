@@ -8,7 +8,7 @@ import { readNexusLink, signHostRequest } from "./nexus-presence.js";
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
 /** The app and passkey site for each Nexus this host may be linked to. Never taken from a response. */
-const SITES = {
+export const SITES = {
     "https://api.cleocode.dev": { origin: "https://cleocode.dev", rpId: "cleocode.dev" },
     "https://api.staging.cleocode.dev": { origin: "https://staging.cleocode.dev", rpId: "staging.cleocode.dev" },
 };
@@ -51,6 +51,8 @@ export async function call(node, link, method, target, body, until, deps) {
     }
     return JSON.parse(await bodyOf(res)).data;
 }
+/** The account this link was first answered for, or undefined. */
+export const keptAccount = (node, link) => node.store.get(`nexus.approval.account:${link.enrolment_id}`);
 /** The account this enrolment belongs to, kept from its first answer. Another account later is refused until the host is enrolled again. */
 function sameAccount(node, link, account) {
     const k = `nexus.approval.account:${link.enrolment_id}`, kept = node.store.get(k);

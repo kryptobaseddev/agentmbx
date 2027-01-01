@@ -65,8 +65,10 @@ export function createApproval(store, o) {
     store.audit("approval.requested", { id: request.id, action: request.action.name, requester: request.requester });
     return { request, sig: toB64u(signData(o.executor.privateKey, Buffer.from(hash, "hex"))) };
 }
-/** Why a passkey assertion does not prove this answer, or null. site: the Nexus app's exact origin and its passkey site ID. */
-export function assertionProblem(s, approver, site) {
+/** Why a passkey assertion does not prove this answer, or null. */
+export const assertionProblem = (s, approver, site) => passkeyProblem(s, answerChallenge(s.answer), approver, site);
+/** Why a passkey did not sign exactly `challenge`, or null. site: the Nexus app's exact origin and its passkey site ID. */
+export function passkeyProblem(s, challenge, approver, site) {
     if (s.raw_id !== approver.credential_id)
         return "wrong passkey";
     const clientData = Buffer.from(s.client_data_json, "base64url"), authData = Buffer.from(s.authenticator_data, "base64url");
@@ -79,7 +81,7 @@ export function assertionProblem(s, approver, site) {
     }
     if (c?.type !== "webauthn.get")
         return "not a passkey sign-in";
-    if (c.challenge !== answerChallenge(s.answer))
+    if (c.challenge !== challenge)
         return "signed something else";
     if (c.origin !== site.origin || (c.crossOrigin !== undefined && c.crossOrigin !== false))
         return "wrong site";

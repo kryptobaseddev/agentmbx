@@ -11,9 +11,9 @@ export type { NexusDeps } from "./nexus-types.ts";
 
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
-type Site = ApprovalContext["site"];
+export type Site = ApprovalContext["site"];
 /** The app and passkey site for each Nexus this host may be linked to. Never taken from a response. */
-const SITES: Record<string, Site> = {
+export const SITES: Record<string, Site> = {
   "https://api.cleocode.dev": { origin: "https://cleocode.dev", rpId: "cleocode.dev" },
   "https://api.staging.cleocode.dev": { origin: "https://staging.cleocode.dev", rpId: "staging.cleocode.dev" },
 };
@@ -54,6 +54,9 @@ export async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST
   }
   return (JSON.parse(await bodyOf(res)) as { data?: unknown }).data;
 }
+
+/** The account this link was first answered for, or undefined. */
+export const keptAccount = (node: MbxNode, link: NexusLink): string | undefined => node.store.get(`nexus.approval.account:${link.enrolment_id}`);
 
 /** The account this enrolment belongs to, kept from its first answer. Another account later is refused until the host is enrolled again. */
 function sameAccount(node: MbxNode, link: NexusLink, account: string): void {

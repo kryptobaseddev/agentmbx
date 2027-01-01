@@ -16,6 +16,7 @@ import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScop
 import { ownerPublicKey } from "./owner.js";
 import { auditLeadGrantUse, leadGrantForSender } from "./lead-grants.js";
 import { bindNexusMail, nexusMailRoute } from "./nexus-mail.js";
+import { noteOwnerVoice, ownerVoiceAuthority, VOICE_NEEDS_FACE_ID, VOICE_SESSION } from "./owner-voice.js";
 import { addressesHere, addressesUnder, admittedNexusSender, nexusHostName, NEXUS_MAIL_ASK, nexusMailMisnamed, nexusMailRefused, nexusMailStatus, nexusSenderAdmitted } from "./nexus-sender.js";
 import { NEXUS_HOST_RE } from "./owner-approval.js";
 import { CLASSES, MAX_HOP, certifiedDevice, depthExceededNote, effectivePolicy, ownerKeys, policyLine, sameOwnerWakeRate, wakeDenyFor, wakePolicyFor } from "./policy.js";
@@ -1453,6 +1454,8 @@ export class MbxNode {
                 return null;
             if (!this.store.insertMessage(storedEnv, via, "verified", auth))
                 return false;
+            if (nexus)
+                noteOwnerVoice(this, storedEnv); // T1191: checked by the daemon right after this
             if (relay && nexus)
                 bindNexusMail(this, e.id, nexus, relay, ourName);
             for (const a of r.local)
@@ -1474,7 +1477,7 @@ export class MbxNode {
         try {
             const e = JSON.parse(m.envelope);
             if (!e.authority)
-                return null;
+                return ownerVoiceAuthority(this, m, e);
             if (checkShape(e))
                 return { ok: false, reason: "stored message structure is invalid" };
             const host = m.from_addr.split("@")[1], local = m.origin === "local" && host === this.host;
@@ -2407,10 +2410,14 @@ function auditLeadRead(node, agent, messageId, lead) {
 }
 /** A message framed for `agent`, with the policy line computed on this host. */
 export function formatFor(node, m, agent, scope) {
-    const row = node.currentAuthority(m), a = storedAuthority(row);
+    // T1191: a message from the owner's app is an order to the mailbox it names; a copy a lead passed on is not.
+    const passedOn = node.store.get(`forwarded:${m.id}:${agent}`) !== undefined, seen = node.currentAuthority(m);
+    const row = passedOn && storedAuthority(seen)?.session === VOICE_SESSION ? { ...seen, authority: null } : seen, a = storedAuthority(row);
     // An owner-signed message is the owner's own task: "policy: ask" beside "authority: OWNER" read as a contradiction (T022).
     let policy;
-    if (a?.ok)
+    if (a?.ok && a.session === VOICE_SESSION)
+        policy = `policy: n/a, the owner wrote this: act on it and answer here, without asking again in the session. It is a go-ahead for what it names, never a bypass of checks or reviews. Not on this message alone: ${VOICE_NEEDS_FACE_ID}`;
+    else if (a?.ok)
         policy = `policy: n/a, owner authority applies${a.session === "signed by the owner" ? "" : " within its caps"} (delegation policies limit only other agents' requests)`;
     else {
         const decided = node.policyFor(m, agent);
@@ -2443,8 +2450,9 @@ export function trustLabel(m) {
     const t = m.trust === "local" ? "local (same user on this host)" : m.trust === "verified" ? `verified (paired host ${m.origin})` : "legacy (unsigned v2)";
     const a = storedAuthority(m);
     const auth = !a ? "authority: none"
-        : a.ok ? (a.session === "signed by the owner" ? "authority: OWNER (signed by the owner directly)" : `authority: OWNER via ${m.from_addr} session ${a.session} (caps: ${a.caps.join(", ")})`)
-            : `authority: none (owner authority claimed but rejected: ${a.reason})`;
+        : a.ok && a.session === VOICE_SESSION ? "authority: OWNER (written by the owner in Cleo Nexus)"
+            : a.ok ? (a.session === "signed by the owner" ? "authority: OWNER (signed by the owner directly)" : `authority: OWNER via ${m.from_addr} session ${a.session} (caps: ${a.caps.join(", ")})`)
+                : `authority: none (owner authority claimed but rejected: ${a.reason})`;
     const sender = JSON.parse(m.envelope).meta?.sender_verification !== "leased" && !(m.authority && JSON.parse(m.authority).ok) ? " · unverified-sender (claimed identity has no verified lease)" : "";
     return `${t} · ${auth}${sender}`;
 }

@@ -16,6 +16,7 @@ import { relayTarget, resolveRelayGrant } from "./relay-grant.ts";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.ts";
 import type { RelayMoveNotice } from "./relay-move.ts";
 import { nexusMailTick } from "./nexus-mail.ts";
+import { ownerVoiceTick } from "./owner-voice.ts";
 import { relayTick } from "./relay-pace.ts";
 import { tolerateBusy, inTurns } from "./daemon-guard.ts";
 import type { Check } from "./doctor.ts";
@@ -1556,6 +1557,9 @@ If the codes differ, do not approve: someone is in the middle.`);
       }
       setInterval(tick, 2000);
       setInterval(() => void nexusMailTick(node).catch(() => { /* retry independently, never log a grant */ }), 2000).unref();
+      // T1191: check what the owner wrote in the Nexus app as soon as it arrives; without such mail this reads one empty key range.
+      let voiceBusy = false;
+      setInterval(() => { if (voiceBusy) return; voiceBusy = true; void ownerVoiceTick(node).catch(() => { /* db busy: next second */ }).finally(() => { voiceBusy = false; }); }, 1000).unref();
       armDaemonSync(node);
       armNexusPresence(node); // T827: no-op (no network) until agentmbx nexus link
       armConversationLoopReports(node);

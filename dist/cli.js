@@ -15,6 +15,7 @@ import { relayFor } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { nexusMailTick } from "./nexus-mail.js";
+import { ownerVoiceTick } from "./owner-voice.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy, inTurns } from "./daemon-guard.js";
 import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, writeHud } from "./hud.js";
@@ -1884,6 +1885,10 @@ If the codes differ, do not approve: someone is in the middle.`);
             }
             setInterval(tick, 2000);
             setInterval(() => void nexusMailTick(node).catch(() => { }), 2000).unref();
+            // T1191: check what the owner wrote in the Nexus app as soon as it arrives; without such mail this reads one empty key range.
+            let voiceBusy = false;
+            setInterval(() => { if (voiceBusy)
+                return; voiceBusy = true; void ownerVoiceTick(node).catch(() => { }).finally(() => { voiceBusy = false; }); }, 1000).unref();
             armDaemonSync(node);
             armNexusPresence(node); // T827: no-op (no network) until agentmbx nexus link
             armConversationLoopReports(node);

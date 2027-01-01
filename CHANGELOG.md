@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **What you write in the Cleo Nexus app can count as your own order (T1191).** Your app signs the message on a device you confirmed once with Face ID, and this computer checks it. Agents then act on it and answer in the same thread, without asking you again in a terminal. Mail from a connector, a changed or forwarded copy, and a device you stopped get no such authority. Deletions, spending, secrets, devices, permissions and lead changes are never ordered by a message alone. It starts to work when Cleo Nexus offers it; until then nothing changes.
+
 ## 0.5.137
 
 - **A helper is no longer made project lead by itself (T1189).** When a lead's session had ended, automatic succession took any live member of the project, also a worker started for one job. It now passes over mailboxes with the role `worker` or `sub-agent`, ephemeral ones and those bound to a task, also when nobody else is there. The seat then waits for its lead or the owner. You can still appoint such a mailbox yourself.
