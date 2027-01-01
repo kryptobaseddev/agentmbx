@@ -17,8 +17,10 @@ const iso = (ms: number) => new Date(ms).toISOString();
 /** The delivery note of mail that a read closed by itself. */
 export const AUTO_READ = "auto: read";
 
-const INFORMATIONAL = `m.kind IN ('message','reply','status') AND m.authority IS NULL AND coalesce(json_extract(m.envelope,'$.needs_reply'),0)=0`;
-const WORK = `(m.kind IN ('request','task','decision','alert') OR m.authority IS NOT NULL OR json_extract(m.envelope,'$.needs_reply')=1)`;
+/** T1191: written by the owner in Cleo Nexus, or waiting for that check (owner-voice.ts). An order never closes by being read; a refused claim is ordinary mail. */
+const OWNER_VOICE = `(EXISTS (SELECT 1 FROM kv WHERE k='owner-voice:wait:' || m.id) OR EXISTS (SELECT 1 FROM kv WHERE k='owner-voice:msg:' || m.id AND json_extract(v,'$.state')<>'refused'))`;
+const INFORMATIONAL = `m.kind IN ('message','reply','status') AND m.authority IS NULL AND coalesce(json_extract(m.envelope,'$.needs_reply'),0)=0 AND NOT ${OWNER_VOICE}`;
+const WORK = `(m.kind IN ('request','task','decision','alert') OR m.authority IS NOT NULL OR json_extract(m.envelope,'$.needs_reply')=1 OR ${OWNER_VOICE})`;
 
 /** Ack read copies of informational mail: `ids` after a full read, or (no ids) every one not merely peeked at with a
  *  metadata read. One audit row per call; returns the count. */

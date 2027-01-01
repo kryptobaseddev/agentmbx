@@ -15,6 +15,7 @@ import { relayFor } from "./relay-client.js";
 import { relayTarget, resolveRelayGrant } from "./relay-grant.js";
 import { parseRelayFingerprint, RELAY_AFTER_ATTEMPTS, relayOpen, relayPin, relayPushOutbox, relaySettle, relayState } from "./relay-v2.js";
 import { nexusMailTick } from "./nexus-mail.js";
+import { askOwnerVoice, ownerVoiceStatus, ownerVoiceTick, removeOwnerVoice } from "./owner-voice.js";
 import { relayTick } from "./relay-pace.js";
 import { tolerateBusy, inTurns } from "./daemon-guard.js";
 import { HUD_ALIVE_MAX_MS, HUD_LINE_UNKNOWN, HUD_LINE_NO_SESSION, HUD_SCHEMA, hudAlivePath, hudDir, hudPidLinePath, hudPidPath, hudSessionLinePath, hudSessionPath, writeHud } from "./hud.js";
@@ -176,6 +177,8 @@ Machines (pairing: run 'agentmbx pair' on one host, then the 'agentmbx join …'
   agentmbx nexus status [--json]                    the link, this host's public keys, and the last presence post
   agentmbx nexus mail [status|ask|off] [--json]     show, request again, or turn off phone approval for mail and waking
                   after linking, the daemon asks once for each sender key, covering all projects on this computer
+  agentmbx nexus voice [status|on|off] [--json]     whether what you write in Cleo Nexus counts as your own order on this computer
+                  on asks your phone once; the passkey that answers is the one that counts; off also ends orders already given
   agentmbx nexus enrol-proof --api <url> --org <id|personal> --user <id> --nonce <nonce>
                   sign the fixed enrolment text with this host's key, for cleo login (T1147); prints one JSON line
   agentmbx nexus unlink [--json]                    stop publishing presence to Cleo Nexus
@@ -1695,6 +1698,24 @@ If the codes differ, do not approve: someone is in the middle.`);
                     state.detail += " The relay has not confirmed the sender list. The daemon will retry.";
                 return console.log(o.json ? JSON.stringify(state) : state.detail);
             }
+            if (sub === "voice") { // T1191: does what the owner writes in Cleo Nexus count as an order here?
+                const action = pos[1] ?? "status";
+                if (pos.length > 2 || !["status", "on", "off"].includes(action))
+                    die("nexus voice [status|on|off] [--json]");
+                if (action === "off")
+                    removeOwnerVoice(node);
+                if (action === "on") {
+                    if (!o.json)
+                        console.error("Your phone asks for approval now. Answer there within 10 minutes.");
+                    const result = await askOwnerVoice(node);
+                    if (!result.ok) {
+                        process.exitCode = 1;
+                        return console.log(o.json ? JSON.stringify({ ...ownerVoiceStatus(node), ...result }) : `Nothing was changed: ${result.reason}`);
+                    }
+                }
+                const state = ownerVoiceStatus(node);
+                return console.log(o.json ? JSON.stringify(state) : state.detail);
+            }
             if (sub === "link") {
                 const link = writeNexusLink(node.home, str("enrolment") ?? die("nexus link --enrolment <id> --api-url <url>"), str("api-url") ?? die("nexus link --enrolment <id> --api-url <url>"));
                 node.store.audit("nexus.linked", { enrolment_id: link.enrolment_id, api_url: link.api_url });
@@ -1718,7 +1739,7 @@ If the codes differ, do not approve: someone is in the middle.`);
                 return console.log(had ? "unlinked from Cleo Nexus: no more presence posts" : "this host was not linked to Cleo Nexus");
             }
             if (sub !== "status")
-                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus mail [status|ask|off] [--json] | nexus unlink [--json] | nexus enrol-proof");
+                return die("nexus link --enrolment <id> --api-url <url> [--json] | nexus status [--json] | nexus mail [status|ask|off] [--json] | nexus voice [status|on|off] [--json] | nexus unlink [--json] | nexus enrol-proof");
             const st = nexusStatus(node);
             if (o.json)
                 return console.log(JSON.stringify(st, null, 2));
@@ -1884,6 +1905,10 @@ If the codes differ, do not approve: someone is in the middle.`);
             }
             setInterval(tick, 2000);
             setInterval(() => void nexusMailTick(node).catch(() => { }), 2000).unref();
+            // T1191: check what the owner wrote in the Nexus app as soon as it arrives; without such mail this reads one empty key range.
+            let voiceBusy = false;
+            setInterval(() => { if (voiceBusy)
+                return; voiceBusy = true; void ownerVoiceTick(node).catch(() => { }).finally(() => { voiceBusy = false; }); }, 1000).unref();
             armDaemonSync(node);
             armNexusPresence(node); // T827: no-op (no network) until agentmbx nexus link
             armConversationLoopReports(node);

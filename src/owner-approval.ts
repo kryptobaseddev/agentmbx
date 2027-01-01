@@ -23,6 +23,8 @@ const Action = z.discriminatedUnion("name", [
   z.object({ name: z.literal("account-key.takeover"), params: z.object({ old_key: KEY, new_key: KEY }).strict() }).strict(),
   // T1141: one yes per computer lets the organization's Cleo Nexus sender write to the agents on it and wake them.
   z.object({ name: z.literal("mail.connect"), params: z.object({ device: NAME, sender_host: NEXUS_HOST, sender_key: KEY }).strict() }).strict(),
+  // T1191: one yes, asked at the computer, makes the passkey that answers the one that speaks for the owner there.
+  z.object({ name: z.literal("owner.voice"), params: z.object({ device: NAME }).strict() }).strict(),
 ]);
 export type ApprovalAction = z.infer<typeof Action>;
 
@@ -31,8 +33,8 @@ const Request = z.object({
   requester: z.object({ agent: NAME, host: NAME }).strict(), executor_key: KEY,
   scope: z.object({ project: z.string().min(1).max(200).nullable(), device: NAME.nullable() }).strict(),
   state: HASH.nullable(), iat: TIME, exp: TIME,
-}).strict().refine((r) => r.action.name === "mail.connect"
-  // mail.connect is about the computer that asks and replaces nothing; only its sentence may pass 200 characters
+}).strict().refine((r) => r.action.name === "mail.connect" || r.action.name === "owner.voice"
+  // both are about the computer that asks and replace nothing; only the sentence of mail.connect may pass 200 characters
   ? r.scope.project === null && r.state === null && r.action.params.device === r.scope.device && r.scope.device === r.requester.host
   : r.summary.length <= 200);
 export type ApprovalRequest = z.infer<typeof Request>;
@@ -59,6 +61,7 @@ export function approvalSummary(a: ApprovalAction): string {
   const fp = (key: string): string => fingerprint(Buffer.from(key, "base64url").toString("base64"));
   return a.name === "device.add" ? `Add the device ${a.params.device} (${fp(a.params.device_key)}) to your account.`
     : a.name === "mail.connect" ? `Let the agents of everyone in this organization write to agents on ${a.params.device} and wake them. Sender: ${a.params.sender_host} (${fp(a.params.sender_key)}).`
+    : a.name === "owner.voice" ? `Let what you write in Cleo Nexus count as your own order on ${a.params.device}.`
     : `Replace your account key ${fp(a.params.old_key)} with ${fp(a.params.new_key)}.`;
 }
 
@@ -82,14 +85,17 @@ export function createApproval(store: Store, o: ApprovalInput): { request: Appro
   return { request, sig: toB64u(signData(o.executor.privateKey, Buffer.from(hash, "hex"))) };
 }
 
-/** Why a passkey assertion does not prove this answer, or null. site: the Nexus app's exact origin and its passkey site ID. */
-export function assertionProblem(s: SignedAnswer, approver: Approver, site: { origin: string; rpId: string }): string | null {
+/** Why a passkey assertion does not prove this answer, or null. */
+export const assertionProblem = (s: SignedAnswer, approver: Approver, site: { origin: string; rpId: string }): string | null => passkeyProblem(s, answerChallenge(s.answer), approver, site);
+
+/** Why a passkey did not sign exactly `challenge`, or null. site: the Nexus app's exact origin and its passkey site ID. */
+export function passkeyProblem(s: Omit<SignedAnswer, "answer">, challenge: string, approver: Approver, site: { origin: string; rpId: string }): string | null {
   if (s.raw_id !== approver.credential_id) return "wrong passkey";
   const clientData = Buffer.from(s.client_data_json, "base64url"), authData = Buffer.from(s.authenticator_data, "base64url");
   let c: { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown };
   try { c = JSON.parse(clientData.toString("utf8")) as typeof c; } catch { return "unreadable client data"; }
   if (c?.type !== "webauthn.get") return "not a passkey sign-in";
-  if (c.challenge !== answerChallenge(s.answer)) return "signed something else";
+  if (c.challenge !== challenge) return "signed something else";
   if (c.origin !== site.origin || (c.crossOrigin !== undefined && c.crossOrigin !== false)) return "wrong site";
   if (authData.length < 37 || !authData.subarray(0, 32).equals(createHash("sha256").update(site.rpId).digest())) return "wrong site";
   if ((authData[32]! & 0x05) !== 0x05) return "the owner was not verified on the phone"; // user present 0x01 and user verified 0x04
@@ -112,7 +118,7 @@ export interface ApprovalContext {
 export type ApprovalResult<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 /** Check an answer and, only if everything holds, spend the approval and run the action once. */
-export async function applyApproval<T>(store: Store, raw: unknown, ctx: ApprovalContext, act: (a: ApprovalAction) => T | Promise<T>): Promise<ApprovalResult<T>> {
+export async function applyApproval<T>(store: Store, raw: unknown, ctx: ApprovalContext, act: (a: ApprovalAction, by: Approver) => T | Promise<T>): Promise<ApprovalResult<T>> {
   const now = ctx.now ?? Date.now;
   let id: string | null = null;
   const no = (reason: string): { ok: false; reason: string } => { store.audit("approval.refused", { id, reason }); return { ok: false, reason }; };
@@ -150,7 +156,7 @@ export async function applyApproval<T>(store: Store, raw: unknown, ctx: Approval
   if (a.decision === "deny") { store.audit("approval.denied", proof); return { ok: false, reason: "denied by the owner" }; }
   store.audit("approval.used", proof);
   try {
-    const value = await act(r.action);
+    const value = await act(r.action, approver);
     store.audit("approval.done", { id: r.id, action: r.action.name });
     return { ok: true, value };
   } catch (e) { // the approval is spent: a new request is needed

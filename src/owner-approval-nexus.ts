@@ -11,9 +11,9 @@ export type { NexusDeps } from "./nexus-types.ts";
 
 const APPROVALS = "/v1/host/owner-approvals", APPROVERS = "/v1/host/owner-authenticators";
 const MAX_BODY = 256 * 1024, POLL_MS = 3_000;
-type Site = ApprovalContext["site"];
+export type Site = ApprovalContext["site"];
 /** The app and passkey site for each Nexus this host may be linked to. Never taken from a response. */
-const SITES: Record<string, Site> = {
+export const SITES: Record<string, Site> = {
   "https://api.cleocode.dev": { origin: "https://cleocode.dev", rpId: "cleocode.dev" },
   "https://api.staging.cleocode.dev": { origin: "https://staging.cleocode.dev", rpId: "staging.cleocode.dev" },
 };
@@ -55,6 +55,9 @@ export async function call(node: MbxNode, link: NexusLink, method: "GET" | "POST
   return (JSON.parse(await bodyOf(res)) as { data?: unknown }).data;
 }
 
+/** The account this link was first answered for, or undefined. */
+export const keptAccount = (node: MbxNode, link: NexusLink): string | undefined => node.store.get(`nexus.approval.account:${link.enrolment_id}`);
+
 /** The account this enrolment belongs to, kept from its first answer. Another account later is refused until the host is enrolled again. */
 function sameAccount(node: MbxNode, link: NexusLink, account: string): void {
   const k = `nexus.approval.account:${link.enrolment_id}`, kept = node.store.get(k);
@@ -86,18 +89,18 @@ export type PhoneApproval = Pick<ApprovalInput, "action" | "project" | "ttlMs"> 
 };
 
 /** Ask the owner's phone and, on a valid approval, run the action once. Returns when it is answered or expired. */
-export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
+export async function approveOnPhone<T>(node: MbxNode, o: PhoneApproval, act: (a: ApprovalAction, by: Approver) => T | Promise<T>, deps: NexusDeps = {}): Promise<ApprovalResult<T>> {
   const link = readNexusLink(node.home), site = link && (deps.sites ?? SITES)[link.api_url];
-  // T1176: connecting mail uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
+  // T1176: connecting mail (and T1191, turning on the owner's own orders) uses no owner signature, only the passkey of a phone. A computer without an owner key names its own.
   // Such a request stays good when an owner key is made while it waits.
-  const mail = o.action.name === "mail.connect", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
+  const mail = o.action.name === "mail.connect" || o.action.name === "owner.voice", ownNamed = mail && o.resume?.owner_key === toB64u(node.key.publicKey);
   const ownerKey = (ownNamed ? null : node.ownerPub) ?? (mail ? node.key.publicKey : null);
   if (!link || !site) return { ok: false, reason: "this computer is not signed in to CLEO" };
   if (!ownerKey) return { ok: false, reason: "this computer has no owner" };
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
   const approval = o.resume ? { ...o.resume, signed: null } : node.store.tx(() => {
     if (o.cancelled?.()) return null; // another process may have asked while we waited for the write lock
-    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: o.action.name === "mail.connect" ? o.action.params.device : node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
+    const signed = createApproval(node.store, { action: o.action, project: o.project, ttlMs: o.ttlMs, requester: { agent: o.agent, host: o.action.name === "mail.connect" || o.action.name === "owner.voice" ? o.action.params.device : node.host }, state: o.state?.() ?? null, ownerKey, executor: node.key, now: now() });
     const { id, exp } = signed.request;
     o.onCreated?.(id);
     return { id, exp, hash: requestHash(signed.request), signed };

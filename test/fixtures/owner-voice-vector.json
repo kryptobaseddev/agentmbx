@@ -1,0 +1,95 @@
+{
+ "about": "owner-voice-v1: made with throwaway keys, used by agentmbx and cleo-nexus",
+ "now": "2027-01-01T12:01:00.000Z",
+ "site": {
+  "origin": "https://app.example.test",
+  "rpId": "app.example.test"
+ },
+ "pinned": {
+  "id": "5b0c6c0e-2f0b-4c62-9d55-0c2a7c1f7a10",
+  "credential_id": "N-x5AWbVwhYjwW09Zi1eug",
+  "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVrakfxmLmhQYZKVvpXVZl4HoNOhbQL75ej2pazwyRbRrm6RyHgtDXTp3DJVbny5xC5K2t4J9B4yWqv-c-zmvVQ",
+  "revoked": false
+ },
+ "dest_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+ "keys": {
+  "account": "0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21",
+  "org": "c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162",
+  "revision": 4,
+  "as_of": "2027-01-01T12:00:00.000Z",
+  "expires": "2027-01-01T12:01:00.000Z",
+  "keys": [
+   {
+    "statement": {
+     "v": 1,
+     "type": "owner-voice-key",
+     "account": "0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21",
+     "org": "c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162",
+     "key_id": "9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b",
+     "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUNOKnlqQnhWzLX_zjMCRAoXJqxf_xkwVkKUlFEVQx77hyvTKde8ZoJro2Wyi2P4YxDWqTSXdZ6MiFi_DRN8CHg",
+     "challenge": "7xZbWz3DndinGbqw9mKia006QhPkcbkX7B51ODj7ojU",
+     "iat": "2027-01-01T12:00:00.000Z",
+     "exp": "2027-04-01T12:00:00.000Z"
+    },
+    "assertion": {
+     "raw_id": "N-x5AWbVwhYjwW09Zi1eug",
+     "authenticator_data": "f-q-z7pETLOA8ZV177VSPqMTdgr_qOZq_gULkBtVeAkFAAAAAA",
+     "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoibnZ2Qml2UWpZQjc1VlVOYWc5RzVleW5DOEk5U3JlU05TSGowTTUyRDd2NCIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+     "signature": "MEYCIQCBL88xhgeGiWijPw-Fme89vBwWD-8i_Mtq7iCQKpd_xgIhAMi6skvQmG2aOKn2jc70mql3QIifh7WNpeezhiYx9EiA"
+    },
+    "approver": "5b0c6c0e-2f0b-4c62-9d55-0c2a7c1f7a10"
+   }
+  ],
+  "revoked": []
+ },
+ "statement_canonical": "{\"account\":\"0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21\",\"challenge\":\"7xZbWz3DndinGbqw9mKia006QhPkcbkX7B51ODj7ojU\",\"exp\":\"2027-04-01T12:00:00.000Z\",\"iat\":\"2027-01-01T12:00:00.000Z\",\"key_id\":\"9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b\",\"org\":\"c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162\",\"public_key\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUNOKnlqQnhWzLX_zjMCRAoXJqxf_xkwVkKUlFEVQx77hyvTKde8ZoJro2Wyi2P4YxDWqTSXdZ6MiFi_DRN8CHg\",\"type\":\"owner-voice-key\",\"v\":1}",
+ "passkey_challenge": "nvvBivQjYB75VUNag9G5eynC8I9SreSNSHj0M52D7v4",
+ "meta_canonical": "{\"directives\":[],\"mentions\":[],\"project\":\"orchard-site\",\"sender_verification\":\"cloud-delegated\",\"tags\":[],\"task_refs\":[\"T12\"],\"task_scopes\":[{\"project\":\"orchard-site\",\"ref\":\"T12\",\"via\":\"sender\"}]}",
+ "message_canonical": "{\"account\":\"0a7f3c52-5d0e-4f6a-8f0b-3b1f5f6c9d21\",\"body_sha256\":\"27d098eb8752990c3c9b5b09610543e53483c86895ea82f27b37347feabd5bf9\",\"dest_key\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\",\"exp\":\"2027-01-01T13:00:00.000Z\",\"from\":\"pat@nexus-orchard\",\"iat\":\"2027-01-01T12:00:00.000Z\",\"id\":\"01KE0000000000000000000000\",\"key_id\":\"9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b\",\"kind\":\"message\",\"meta_sha256\":\"52e44ecd49c48cdff701c8a1f048518448065697680ba4161d15b3754eafdc80\",\"needs_reply\":true,\"org\":\"c3b1a7de-9a41-4b7e-a6a5-1d2e3f405162\",\"refs\":[\"T12\"],\"reply_to\":null,\"subject\":\"Weekly report\",\"thread\":\"01KE0000000000000000000000\",\"to\":[\"builder@studio\"],\"ts\":\"2027-01-01T12:00:00.000Z\",\"type\":\"owner-message\",\"v\":1}",
+ "envelope": {
+  "v": 3,
+  "id": "01KE0000000000000000000000",
+  "ts": "2027-01-01T12:00:00.000Z",
+  "from": "pat@nexus-orchard",
+  "to": [
+   "builder@studio"
+  ],
+  "thread": "01KE0000000000000000000000",
+  "reply_to": null,
+  "kind": "message",
+  "subject": "Weekly report",
+  "body": "Please run the report for T12.\r\nGrüße, Pat",
+  "needs_reply": true,
+  "refs": [
+   "T12"
+  ],
+  "meta": {
+   "mentions": [],
+   "directives": [],
+   "tags": [],
+   "task_refs": [
+    "T12"
+   ],
+   "task_scopes": [
+    {
+     "ref": "T12",
+     "project": "orchard-site",
+     "via": "sender"
+    }
+   ],
+   "sender_verification": "cloud-delegated",
+   "project": "orchard-site"
+  },
+  "authority": null,
+  "enc": null,
+  "metadata": {
+   "owner_voice": {
+    "v": 1,
+    "key_id": "9e1d5a34-7b0c-4f1e-8a2b-6c7d8e9f0a1b",
+    "iat": "2027-01-01T12:00:00.000Z",
+    "exp": "2027-01-01T13:00:00.000Z",
+    "signature": "wBAgTFbIoCvY9OLPzOFEynUfNPfHuJJZwbeNCJcU2QxnXe4iuQJGawzcECRFMV5gyTEMB7VaRFzUtChwzq0UGg"
+   }
+  }
+ }
+}
