@@ -9,9 +9,10 @@ import { z } from "./vendor/zod.js";
 import { canonical, sha256 } from "./crypto.js";
 import { copyState } from "./host-copy.js";
 import { readNexusLink } from "./nexus-presence.js";
+import { bumpPostToolMarkersForAgent } from "./posttool.js";
 import { admittedNexusSender, nexusHostName } from "./nexus-sender.js";
 import { passkeyProblem, toB64u } from "./owner-approval.js";
-import { approveOnPhone, call, keptAccount, SITES } from "./owner-approval-nexus.js";
+import { approveOnPhone, call, keptAccount, nexusApprovers, SITES } from "./owner-approval-nexus.js";
 export const VOICE_KEYS = "/v1/host/owner-voice-keys";
 export const VOICE_KEY_MAX_MS = 90 * 24 * 3_600_000, VOICE_MESSAGE_MAX_MS = 24 * 3_600_000;
 /** A phone's clock may be this far ahead. */
@@ -51,6 +52,8 @@ export function voiceProblem(e, c, keys, o) {
         return "it carries data the owner did not sign";
     if (e.meta.origin === "external" || e.meta.on_behalf_of !== undefined)
         return "it carries content of somebody else";
+    if (Buffer.from(e.body, "utf8").toString("utf8") !== e.body)
+        return "its text is not valid Unicode"; // a broken character would hash like another one
     const late = inDate(c, VOICE_MESSAGE_MAX_MS, o.now);
     if (late)
         return `the message ${late}`;
@@ -158,8 +161,11 @@ export function ownerVoiceAuthority(node, m, e, mailbox, now = Date.now()) {
     const unchecked = no(`it says the owner wrote it in Cleo Nexus, but it came too late to be checked. ${again}`);
     if (!done)
         return now >= Date.parse(c.exp) ? unchecked : no("it says the owner wrote it in Cleo Nexus and this is not checked yet; read it again in a few seconds, before you act or ask");
+    const link = readNexusLink(node.home);
     if (done.hash !== envelopeHash(e) || e.id !== m.id || m.origin !== admittedNexusSender(node)?.host)
         return no("the stored message is not the one that was checked");
+    if (done.state === "admitted" && (!link || done.account === null || keptAccount(node, link) !== done.account))
+        return no("this computer is not linked to that account any more");
     if (done.state === "refused")
         return no(done.reason ?? "not proven");
     if (done.state === "expired")
@@ -177,10 +183,10 @@ export async function ownerVoiceTick(node, deps = {}) {
     if (!rows.length)
         return;
     const waiting = rows.map((r) => ({ id: r.k.slice(WAIT.length), wait: parse(r.v, { next: 0, tries: 0, mailbox: "" }) }));
-    const settle = (id, e, mailbox, state, reason) => node.store.tx(() => {
+    const settle = (id, e, mailbox, state, reason, account = null) => node.store.tx(() => {
         const c = voiceClaim(e);
         if (node.store.get(DONE + id) === undefined) {
-            node.store.set(DONE + id, JSON.stringify({ state, mailbox, hash: envelopeHash(e), exp: c?.exp ?? "", key_id: c?.key_id ?? "", at: new Date(now()).toISOString(), ...(reason ? { reason } : {}) }));
+            node.store.set(DONE + id, JSON.stringify({ state, mailbox, account, hash: envelopeHash(e), exp: c?.exp ?? "", key_id: c?.key_id ?? "", at: new Date(now()).toISOString(), ...(reason ? { reason } : {}) }));
             node.store.audit(`owner-voice.${state}`, { msg: id, key: c?.key_id ?? null, mailbox, ...(reason ? { reason } : {}) });
         }
         node.store.db.prepare("DELETE FROM kv WHERE k=?").run(WAIT + id);
@@ -216,16 +222,20 @@ export async function ownerVoiceTick(node, deps = {}) {
             refuse(`orders from Cleo Nexus are not turned on at this computer (${VOICE_ON})`);
             continue;
         }
-        let keys;
+        // Not checked is never admitted; asked again until the message expires.
+        const later = () => node.store.set(WAIT + id, JSON.stringify({ ...wait, next: now() + Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** Math.min(wait.tries, 6)), tries: wait.tries + 1 }));
+        let keys, current;
         try {
-            keys = Keys.parse(await call(node, link, "GET", VOICE_KEYS, undefined, now() + 15_000, deps));
+            const until = now() + 15_000;
+            current = await nexusApprovers(node, link, site, until, deps);
+            keys = Keys.parse(await call(node, link, "GET", VOICE_KEYS, undefined, until, deps));
             if (now() >= Date.parse(keys.expires))
                 throw new Error("an old key list");
             if (keys.account !== account)
                 throw new Error("another account");
         }
-        catch { // not checked is never admitted; asked again until the message expires
-            node.store.set(WAIT + id, JSON.stringify({ ...wait, next: now() + Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** Math.min(wait.tries, 6)), tries: wait.tries + 1 }));
+        catch {
+            later();
             continue;
         }
         // Everything below is one transaction: turning it off, unlinking or a new sender while the list was read wins.
@@ -234,15 +244,19 @@ export async function ownerVoiceTick(node, deps = {}) {
             if (!still || still.credential_id !== pin.credential_id || admittedNexusSender(node)?.pubkey !== sender.pubkey || admittedNexusSender(node)?.host !== sender.host)
                 return refuse("this was turned off or changed while it was checked");
             const seen = parse(node.store.get(seenKey(account)), { revision: 0, revoked: [] });
-            if (keys.revision < seen.revision)
-                return refuse("Nexus gave an older list of devices than before");
+            if (keys.revision < seen.revision) {
+                later();
+                return;
+            } // an older list than before, for example from a server that lags: never used
             const revoked = [...new Set([...seen.revoked, ...keys.revoked])];
             node.store.set(seenKey(account), JSON.stringify({ revision: keys.revision, revoked }));
             const problem = voiceProblem(e, c, keys, { account, destKey: toB64u(node.key.publicKey), site, pin: still, revoked, now: now() });
             if (problem)
-                refuse(problem);
-            else
-                settle(id, e, wait.mailbox, "admitted");
+                return refuse(problem);
+            if (!current.some((a) => a.credential_id === still.credential_id && a.public_key === still.public_key))
+                return refuse("the owner removed the passkey that confirmed this device");
+            settle(id, e, wait.mailbox, "admitted", undefined, account);
+            bumpPostToolMarkersForAgent(node.store.db, node.home, wait.mailbox);
         });
     }
 }

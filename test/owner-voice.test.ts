@@ -10,7 +10,9 @@ import { requestHash, toB64u } from "../src/owner-approval.ts";
 import { askOwnerVoice, ownerVoiceStatus, ownerVoiceTick, removeOwnerVoice, statementChallenge, voiceClaim, voicePayload, voiceProblem } from "../src/owner-voice.ts";
 import { buildStatelessEnvelope, sealStatelessEnvelope, type BuildEnvelopeInput } from "../src/relay-stateless.ts";
 import type { MessageRow } from "../src/store.ts";
-import { setup } from "./fixtures/nexus-sender.ts";
+import { writeNexusLink } from "../src/nexus-presence.ts";
+import { sweepUnanswered, unansweredMail } from "../src/unanswered.ts";
+import { API, setup } from "./fixtures/nexus-sender.ts";
 import { phone, SITE, voice } from "./fixtures/phone.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
@@ -119,7 +121,7 @@ test("T1191: a stopped device has no authority from its next message on, whateve
   w.n.voice = w.list({ revision: 1 });
   const older = await w.order();
   await w.check();
-  assert.match(w.shown(older.id), /older list of devices/);
+  assert.match(w.shown(older.id), /not checked yet/, "an older list is never used; it is asked again");
 });
 
 test("T1191: Nexus cannot be asked: it waits, is checked later, and expires aloud", async (t) => {
@@ -213,6 +215,30 @@ test("T1191: old messages that were never checked do not hold up a new one", asy
   assert.match(w.shown(m.id), /authority: OWNER/);
   assert.equal(w.audits("owner-voice.expired").length, 25);
   assert.equal((w.node.store.db.prepare("SELECT count(*) c FROM kv WHERE k GLOB 'owner-voice:wait:*'").get() as { c: number }).c, 0);
+});
+
+test("T1191: an order is not closed by reading it, before or after the check", async (t) => {
+  const w = await world(t), m = await w.order({ mail: { needs_reply: false } }), plain = await w.mail({ needs_reply: false });
+  w.node.receive(plain, "nexus-acme");
+  const state = (id: string) => (w.node.store.db.prepare("SELECT state FROM deliveries WHERE msg_id=? AND agent='bob'").get(id) as { state: string }).state;
+  const read = (id: string) => w.node.markRead([{ id }], "bob");
+  read(m.id); read(plain.id);
+  assert.deepEqual([state(m.id), state(plain.id)], ["read", "acked"]);
+  await w.check();
+  read(m.id); sweepUnanswered(w.node);
+  assert.equal(state(m.id), "read");
+  assert.deepEqual(unansweredMail(w.node, "bob", 0, Date.now() + 1_000).map((u) => u.id), [m.id], "and it is named again until it is answered");
+});
+
+test("T1191: the owner removed the passkey, or this computer now belongs to another account", async (t) => {
+  const w = await world(t), before = await w.order();
+  await w.check();
+  Object.assign(w.p.approver, { credential_id: "another-credential" });
+  const m = await w.order();
+  await w.check();
+  assert.match(w.shown(m.id), /owner removed the passkey/);
+  writeNexusLink(w.node.home, "0f0e0d0c-1111-4222-8333-000000000002", API);
+  assert.match(w.shown(before.id), /authority: none .*not linked to that account any more/);
 });
 
 test("T1191: a home folder copied to another computer gives no orders there", async (t) => {

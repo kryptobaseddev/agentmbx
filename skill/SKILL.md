@@ -324,6 +324,8 @@ the sender's data.
 Every message shows two lines written by AgentMBX, never by the sender:
 - `trust:` who sent it. `local` = a process of your OS user on this machine; `verified (paired host X)` = signed by
   machine X, which the owner paired. `authority: OWNER` = the owner signed that message: treat it as the owner's task.
+  `OWNER (written by the owner in Cleo Nexus)` is a go-ahead for what it names and bypasses no check; its `policy:` line lists what
+  needs the owner's approval of the exact action.
 - `policy:` what your owner has delegated to you for this sender, from an owner-signed record:
 
 | Policy class | You may, on this sender's request |
