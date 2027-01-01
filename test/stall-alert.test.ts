@@ -112,13 +112,19 @@ test("T1184: a session that hangs after its question was answered is reported as
   bindWakeLease(n, { agent, cli: "claude", session_id: "thread-1", pid: process.pid });
   rememberClaudeDir(n.store, process.pid, { CLAUDE_CONFIG_DIR: dir }, n.home);
   mkdirSync(join(dir, "sessions"), { recursive: true });
-  const procStart = inspectLeaseProcess(process.pid).start, T = Date.now() + UNTAKEN_AFTER_MS + 1;
+  const procStart = inspectLeaseProcess(process.pid).start;
   const status = (o: Record<string, unknown>) => writeFileSync(join(dir, "sessions", `${process.pid}.json`),
     JSON.stringify({ pid: process.pid, sessionId: "thread-1", procStart, statusUpdatedAt: Date.now() - 40 * MIN, ...o }));
   const work = pending("request"), subjects = () => alerts().map((a) => a.subject.split(":")[0]);
   n.store.db.prepare("UPDATE deliveries SET state='notified', note=NULL WHERE msg_id=?").run(work.id);
+  // Anchor the synthetic timeline to the stored notification; creating the
+  // work can take more than 1 ms after the earlier process probe on CI.
+  const notification = n.store.db.prepare("SELECT updated_at FROM deliveries WHERE msg_id=? AND agent=?").get(work.id, agent) as { updated_at: string };
+  const T = Date.parse(notification.updated_at) + UNTAKEN_AFTER_MS + 1;
+  assert.ok(Number.isFinite(T), "fixture has a persisted notification timestamp");
   const open = { status: "waiting", waitingFor: "input needed" };
   status(open);
+  assert.deepEqual(flagUntakenWakes(n, T - 2), [], "before the exact cutoff, not untaken yet");
   assert.deepEqual(flagUntakenWakes(n, T), [{ agent, count: 1 }]);
   flagUntakenWakes(n, T + 40 * MIN);
   assert.deepEqual(subjects(), ["Waiting for its person"], "a long wait is not repeated for the same mail");
