@@ -9,6 +9,8 @@ import { hostname, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { canonical, fingerprint, generateKeyPair, newPairToken, pairTokenKey, sha256 } from "./crypto.js";
 import { generateEncKeyPair, openBody } from "./body-encryption.js";
+import { copiedIdentity, FRESH_IDENTITY_FIX, KEEP_SHARED_KEY, sameNameError } from "./host-copy.js";
+import { assertIdentityUnchanged, finishIdentityChange } from "./identity-change.js";
 import { checkRotation, finishRotation, retiredKeys, rotateKeys } from "./key-rotation.js";
 import { CAPS, capsNeeded, attachAuthority, buildEnvelope, projectSlug, taskScopes, ownerSign, ownerSignRequest, withOwnerSig, checkAuthority, checkShape, EXTERNAL_TAINT_MS, externalExposure, NAME_RE, oneLine, signEnvelope, verifyEnvelope, createContentProvenance, readContentProvenance, MAX_CONTENT_ROOTS, KINDS, taskRefSuffix, } from "./envelope.js";
 import { ownerPublicKey } from "./owner.js";
@@ -213,6 +215,7 @@ export class MbxNode {
         this.home = home;
         mkdirSync(home, { recursive: true, mode: 0o700 });
         privatePath(home, 0o700);
+        finishIdentityChange(home); // T1187: an interrupted change of name and keys completes before either is read
         for (const file of ["config.json", "host.key", "enc.key", "owner.key", "owner.json", "retired-keys.json", "rotations.json"])
             privatePath(join(home, file), 0o600, true);
         const cfgPath = join(home, "config.json"), keyPath = join(home, "host.key"), encPath = join(home, "enc.key");
@@ -233,6 +236,13 @@ export class MbxNode {
         this.encKey = JSON.parse(readFileSync(encPath, "utf8"));
         this.#retired = retiredKeys(home);
         this.store = new Store(home, { host: this.host });
+        try {
+            assertIdentityUnchanged(home, this.host);
+        }
+        catch (e) {
+            this.store.close();
+            throw e;
+        }
         // A warm open must not queue behind another writer just to observe the lead.
         if (this.store.get("replay:epoch") === undefined)
             initializeReplay(this.store);
@@ -751,6 +761,9 @@ export class MbxNode {
     // ---- key rotation (T030) ------------------------------------------------------------------
     /** Rotate this host's signing and enc keys; announce the returned record to every peer (announceRotations). */
     rotateKeys() {
+        // T1187: the relay and the peers would move to the new key, and the computer that shares the old one would be cut off.
+        if (copiedIdentity(this.home))
+            throw new Error(`this identity was copied from another computer, and rotating the shared key would cut that computer off; ${FRESH_IDENTITY_FIX}. If the other computer is gone for good, run ${KEEP_SHARED_KEY}`);
         const r = rotateKeys(this.home, this.host, this.key, this.encKey);
         this.reloadKeys();
         this.store.audit("host.key_rotated", { from: fingerprint(r.rec.old_pub), to: fingerprint(r.rec.new_pub) });
@@ -819,7 +832,7 @@ export class MbxNode {
     /** Approve a peer directly (token pairing: the peer already proved it holds the token). */
     addApprovedPeer(p, via) {
         if (p.host === this.host)
-            throw new Error("peer has the same host name as this host; rename one (config.json)");
+            throw new Error(sameNameError(this.key.publicKey, p.pubkey));
         const cur = this.peer(p.host);
         if (cur && cur.state === "approved" && cur.pubkey !== p.pubkey)
             throw new Error(`host ${p.host} is already paired with a different key; remove it first`);

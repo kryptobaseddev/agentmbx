@@ -207,6 +207,14 @@
     "stop-hook.test.ts"
    ]
   },
+  "cli:host fresh-identity": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1187: gives a computer set up as a copy of another its own name and keys. host rotate cannot do it: it would move the shared key's relay queue and pairings away from the other computer.",
+   "tests": [
+    "fresh-identity.test.ts"
+   ]
+  },
   "cli:host rotate": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -2523,6 +2531,14 @@
     "fleet.test.ts"
    ]
   },
+  "module:src/fresh-identity.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1187: the plan, backup, apply and undo of host fresh-identity; loaded by cli.ts only for that command.",
+   "tests": [
+    "fresh-identity.test.ts"
+   ]
+  },
   "module:src/handoff.ts": {
    "verdict": "keep",
    "review": "source-reviewed",
@@ -2573,6 +2589,14 @@
    "tests": [
     "provider-hook.test.ts",
     "hooks.test.ts"
+   ]
+  },
+  "module:src/host-copy.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1187: records a hash of the computer next to the host key and notices a copied or restored shared identity; imported by node.ts, http.ts, service.ts, doctor.ts, cli.ts and fresh-identity.ts.",
+   "tests": [
+    "fresh-identity.test.ts"
    ]
   },
   "module:src/housekeeping.ts": {
@@ -2677,6 +2701,14 @@
     "key-rotation.test.ts",
     "pair-cli.test.ts",
     "retention.test.ts"
+   ]
+  },
+  "module:src/identity-change.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "T1187: the journal that replaces name, keys and store as a whole, and its completion after a crash when node.ts opens the home.",
+   "tests": [
+    "fresh-identity.test.ts"
    ]
   },
   "module:src/identity-cleanup.ts": {

@@ -23,6 +23,7 @@ import { serveBindingLive } from "./opencode-poller.ts";
 import { activityKey, parseActivity } from "./identity-availability.ts";
 import { version } from "./version.ts";
 import { isStoreBusy } from "./store.ts";
+import { sameNameError } from "./host-copy.ts";
 import { rotationLog, saveRotationLog, type SignedRotation } from "./key-rotation.ts";
 import { storedPolicies, acceptSigned, policyUnexpired, type AnyRecord, type Signed } from "./policy.ts";
 import { acceptReceipt, acceptWaits, dueReceipts, dueWaits, RECEIPT_BATCH, receiptsDeferred, receiptsSent, signReceipt } from "./remote-receipts.ts";
@@ -293,7 +294,7 @@ export function localParty(node: MbxNode, n: string): PairOffer {
 }
 
 function acceptOffer(node: MbxNode, remote: PairOffer, localNonce: string): string {
-  if (remote.host === node.host) throw new Error("peer has the same host name as this host; rename one (config.json)");
+  if (remote.host === node.host) throw new Error(sameNameError(node.key.publicKey, remote.host_pubkey));
   const code = pairingCode(localParty(node, localNonce), remote);
   node.upsertPendingPeer({ host: remote.host, pubkey: remote.host_pubkey, owner_pubkey: remote.owner_pubkey, addr: remote.addr, code, nonce_local: localNonce, nonce_remote: remote.nonce });
   return code;
@@ -333,7 +334,7 @@ export async function pairJoin(node: MbxNode, addr: string, token: string): Prom
   if (!h.ok) throw new Error(`${addr} refused pairing: ${await h.text()}`);
   const hello = await h.json() as PairHello;
   if (hello?.v !== 1 || !validParty(hello)) throw new Error(`${addr} sent a malformed pairing hello`);
-  if (hello.host === node.host) throw new Error("peer has the same host name as this host; rename one (config.json)");
+  if (hello.host === node.host) throw new Error(sameNameError(node.key.publicKey, hello.host_pubkey));
   const cur = node.approvedPeer(hello.host);
   if (cur && cur.pubkey !== hello.host_pubkey) throw new Error(`host ${hello.host} is already paired with a different key; remove it first (agentmbx peers remove ${hello.host})`);
   const me = { host: node.host, host_pubkey: node.key.publicKey, owner_pubkey: node.ownerPub, nonce: newNonce(), addr: advertisedAddr(node) };
@@ -365,7 +366,7 @@ function handleJoin(node: MbxNode, j: JoinRequest, hellos: Map<string, number>, 
     node.store.audit("pair.join.failed", { from: j.host, addr: j.addr, remote, why: "token or transcript does not verify" });
     return { code: 401, body: { error: "pairing token or transcript does not verify" } };
   }
-  if (j.host === node.host) return { code: 409, body: { error: "peer has the same host name as this host; rename one (config.json)" } };
+  if (j.host === node.host) return { code: 409, body: { error: sameNameError(node.key.publicKey, j.host_pubkey) } };
   const cur = node.approvedPeer(j.host);
   if (cur && cur.pubkey !== j.host_pubkey) return { code: 409, body: { error: `${node.host} already has ${j.host} paired with a different key; run 'agentmbx peers remove ${j.host}' there first` } };
   if (!node.consumePairToken(match.id, j.host)) return { code: 401, body: { error: "pairing token was just used" } };

@@ -1,5 +1,6 @@
 // `agentmbx doctor`: one checklist that says what works, what doesn't, and the one command that fixes it.
 import { rotationLog } from "./key-rotation.js";
+import { copiedIdentity, FRESH_IDENTITY_FIX, KEEP_SHARED_KEY } from "./host-copy.js";
 import { LSOF, procStartEpochMs, recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { accessSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { projectLabel, projectMailboxBySlot } from "./project-mailbox.js";
@@ -1148,6 +1149,8 @@ export async function doctor(ctx, mbxHome, opts = {}) {
         }
         if (node) {
             add("host-initialized", "ok", `host ${node.host} initialized (key ${fingerprint(node.key.publicKey)})`);
+            if (copiedIdentity(mbxHome))
+                add("copied-identity", "warn", "this AgentMBX identity was copied from another computer: both have the same host key, and neither can tell its mail from the other's", `${FRESH_IDENTITY_FIX}. If the other computer is gone for good: ${KEEP_SHARED_KEY}`);
             const daemon = await daemonReadiness(node), { bind, port } = node.config, { bind: live, ...check } = daemon;
             out.push(check);
             if (live && live !== bind)

@@ -388,7 +388,7 @@ published commands; MCP tool names aren't interchangeable with CLI subcommands.
 - **Install and integration:** `setup`, `doctor`, `version`, `update`,
   `mcp`, `hook`, `claude`, `import-v2`.
 - **Machines and transport:** `init`, `pair`, `join`, `discover`, `peers`,
-  `host rotate`, `daemon`, `relay`, `notify-test`, `login`.
+  `host rotate`, `host fresh-identity`, `daemon`, `relay`, `notify-test`, `login`.
 - **Owner and policy:** `owner`, `policy`, `lead`, `audit`.
 - **Remote (no daemon):** `remote login|logout|whoami|directory|send|inbox|read|ack|watch|tools|call`.
 - **Retention:** `prune`, `retention`; identity backup uses
