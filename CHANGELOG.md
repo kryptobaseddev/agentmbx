@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.136
 
 - **A computer set up as a copy of another gets its own identity (T1187).** A copied computer has the same AgentMBX name and host key as the first, so the two cannot be paired. `agentmbx host fresh-identity --host <name>`, run on the copy, shows what would change; with `--apply` it makes a backup and gives the computer its own name and keys. The other computer notices nothing. It refuses while the daemon or an agent session runs, a crash leaves the old or the new identity, and `--undo <backup>` goes back. `agentmbx doctor` reports an identity that may have been copied after this update, and `agentmbx host rotate` refuses on one, because that would cut the other computer off. To keep a shared key, or to say that this computer was only repaired, the owner confirms it at a terminal.
 

@@ -36,7 +36,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # same pin as release.yml: 24.24.0 writes a darwin-x64 SEA that dyld refuses (T1103)
+          node-version: 24.23.0
           cache: npm
       - run: npm ci
       - name: Test shard (production hook deadlines; MBX_HOOK_DEADLINE_MS is not set)
