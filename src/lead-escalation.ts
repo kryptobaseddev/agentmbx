@@ -350,7 +350,7 @@ function fire(node: MbxNode, a: { rung: Rung; ep: Episode; s: LeadState; box: Pr
   // owner: blocked recovery in every mode (yolo included).
   if (!claim("owner")) return "coalesced (owner budget)";
   let eligible = 0;
-  try { eligible = successionCandidates(node, ep.key, t, a.probe).length; } catch { /* counted as none */ }
+  try { eligible = successionCandidates(node, ep.key, t, a.probe).filter((c) => !c.helper).length; } catch { /* counted as none */ }
   const done = Object.entries(ep.rungs).filter(([r]) => r !== "owner").map(([r, v]) => `${r}: ${v!.outcome}`).join("; ");
   const body = `${label}: ${what}. ${backlogLine(backlog)}. ${eligible ? `${eligible} eligible live member(s) on ${node.host}` : `no eligible reader: no project member has a verified live session on ${node.host}`}.`
     + `${ep.urgent_at ? ` ${1 + (ep.urgent_coalesced ?? 0)} urgent office message(s) in this episode.` : ""} Mode ${s.mode.mode}${s.mode.authorized ? "" : " (unsigned: nothing is automatic)"}.`

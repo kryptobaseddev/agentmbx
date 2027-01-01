@@ -10,7 +10,7 @@ import { activityKey } from "../src/identity-availability.ts";
 import { IdentityLeases, type ProcessEvidence } from "../src/identity-leases.ts";
 import { dueLeadReminders, sendLeadReminders, isLead, makeLead, makeLeadRevocation, revokeLead, storeLead } from "../src/lead-record.ts";
 import { GLOBAL_SCOPE, appointLead, effectiveMode, leadState, localLeadSeat, makeLeadMode, storeLeadMode, type EffectiveMode, type LeadMode } from "../src/lead-seat.ts";
-import { LEAD_REPLACE_STALE_MS, planSuccession, rankCandidates, runLeadSuccession, seatViewOf, successionCandidates, type SeatView, type SuccessionCandidate } from "../src/lead-succession.ts";
+import { helperReason, LEAD_REPLACE_STALE_MS, planSuccession, rankCandidates, runLeadSuccession, seatViewOf, successionCandidates, type SeatView, type SuccessionCandidate } from "../src/lead-succession.ts";
 import { MbxNode } from "../src/node.ts";
 import { procStart } from "../src/proc.ts";
 import { projectMailboxByKey, projectReader, projectsLedBy, rewriteProjectAliases, slotFor } from "../src/project-mailbox.ts";
@@ -164,6 +164,23 @@ test("T892 axiom-app regression: an expired designation stays with its live hold
   }
 });
 
+test("T1189: a worker, sub-agent, ephemeral or task-bound mailbox is passed over, also alone; a lapsed holder keeps its office whatever its role", () => {
+  const kind = { lifetime: null, role: null, task: null };
+  assert.deepEqual([{ ...kind, role: "worker" }, { ...kind, role: "Sub-Agent" }, { ...kind, lifetime: "ephemeral" }, { ...kind, task: "T77" }, { ...kind, lifetime: "persistent", role: "developer" }, kind].map(helperReason),
+    ["role worker", "role Sub-Agent", "ephemeral mailbox", "bound to task T77", null, null]);
+  const stale: SeatView = { state: "stale", epoch: 1, evidence: "lease-lost", heartbeatAgeS: 1_800, headAgent: "old-lead" };
+  const helper = cand("helper", { role: "worker", runStartMs: 1, helper: "role worker" });
+  for (const mode of ["yolo", "balanced", "strict"] as const) for (const seat of [stale, vacant, { ...vacant, state: "none", headAgent: null } as SeatView]) {
+    const p = planSuccession({ seat, mode: signed(mode, ["role:worker"]), candidates: [helper] });
+    assert.equal(p.action, "hold", `${mode} ${seat.state}: neither appointed nor offered`);
+    assert.match(p.reason, /not chosen: helper \(role worker\)/);
+  }
+  const p = planSuccession({ seat: stale, mode: signed("yolo", ["role:worker"]), candidates: [helper, cand("dev")] });
+  assert.deepEqual(p.action === "appoint" && [p.agent, p.ranked.map((c) => c.agent)], ["dev", ["dev"]]);
+  const kept = planSuccession({ seat: { ...vacant, headAgent: "helper" }, mode: signed("yolo"), candidates: [helper, cand("dev")] });
+  assert.deepEqual(kept.action === "appoint" && kept.agent, "helper", "the lapsed holder was appointed on purpose");
+});
+
 // ---- the home-host pass ----------------------------------------------------------------------------------------------
 
 test("T594 AC1/AC4 (T892): the pass returns a lapsed office to its live holder, with no ballot and no change to its lease or inbox", t => {
@@ -212,6 +229,25 @@ test("T594 AC1/AC4: tied live members rank deterministically by the signed order
   const [r] = w.pass(at);
   assert.deepEqual([r!.outcome, r!.agent, r!.notify], ["appointed", "dee", "audit"]);
   assert.deepEqual(w.audits("lead.succession")[0].ranked, ["dee", "amy", "cal", "bob"]);
+});
+
+test("T1189 cleocode regression: the only live member is a worker; the seat of the ended lead stays, and the owner can still appoint the worker", t => {
+  const w = world(t);
+  w.mode("yolo");
+  w.staleHead("old-lead");
+  const at = w.T0 + 1_800 * S;
+  w.member("deputy", { at, role: "worker" });
+  w.member("t7-helper", { at });
+  w.n.setMailboxKind("t7-helper", { lifetime: "ephemeral", task: "T7" }, { owner: true });
+  w.procs.set(HEAD_PID, { alive: false, start: null });
+  const r = w.pass(at)[0]!;
+  assert.deepEqual([r.outcome, r.control, r.epoch], ["held", "lead.replace-stale", 1]);
+  assert.match(r.reason, /deputy \(role worker\)/);
+  assert.match(r.reason, /t7-helper \(ephemeral mailbox\)/);
+  assert.deepEqual(w.seatRows(), ["1:owner"]);
+  w.lead("deputy");
+  const s = leadState(w.n, w.project, new Date(at), { inspect: w.inspect });
+  assert.deepEqual([s.state, s.head?.agent], ["live", "deputy"]);
 });
 
 test("T594 AC2/AC4: a stale lead is replaced at 1800 s after its last heartbeat (1799 s holds) at epoch + 1, never by an older record", t => {

@@ -368,7 +368,7 @@ function fire(node, a) {
         return "coalesced (owner budget)";
     let eligible = 0;
     try {
-        eligible = successionCandidates(node, ep.key, t, a.probe).length;
+        eligible = successionCandidates(node, ep.key, t, a.probe).filter((c) => !c.helper).length;
     }
     catch { /* counted as none */ }
     const done = Object.entries(ep.rungs).filter(([r]) => r !== "owner").map(([r, v]) => `${r}: ${v.outcome}`).join("; ");

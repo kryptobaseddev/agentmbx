@@ -13,7 +13,15 @@ export interface SuccessionCandidate {
     /** Start of its current native run (the harness session process), verified against the live process; null when unverified.
      *  An MCP reload or lease renewal does not change it. */
     runStartMs: number | null;
+    /** T1189: why it is somebody's helper and not a possible lead (its role, lifetime or task); absent or null for any other member. */
+    helper?: string | null;
 }
+/** T1189: a worker, a sub-agent, an ephemeral mailbox and one bound to a task do a job for a lead; nobody asked them to lead. */
+export declare function helperReason(k: {
+    lifetime: string | null;
+    role: string | null;
+    task: string | null;
+}): string | null;
 /** What the planner needs to know about the seat: the T592/T593 lead state, backend-neutral. */
 export interface SeatView {
     state: LeadSeatState;
@@ -52,6 +60,7 @@ export declare function rankCandidates(cands: readonly SuccessionCandidate[], or
  *   undoing the owner's revocation is the owner's call.
  * - stale on lease-lost evidence: replace once the last usable heartbeat is replaceAfterMs old (lead.replace-stale), at epoch + 1,
  *   never by reviving an older record. Stale on unknown or unverified evidence: hold for the owner.
+ * A helper (T1189) is never chosen or offered, also when nobody else is live; only the holder of a lapsed designation keeps its office.
  * The mode decides approval: balanced/yolo appoint, strict (or an unsigned/invalid mode) asks the owner.
  */
 export declare function planSuccession(o: {
@@ -65,7 +74,8 @@ export declare function seatViewOf(s: ReturnType<typeof leadState>): SeatView;
 /**
  * Eligible candidates for project `key` on this host: an explicit member (identity_projects binding, never a cwd or a name), holding
  * its own lease with verified fresh native liveness here (T593 active or idle). Naming yourself <project>-lead, a role label, or a
- * heartbeat without a verified session does not make an agent eligible, and eligibility alone grants nothing.
+ * heartbeat without a verified session does not make an agent eligible, and eligibility alone grants nothing. A helper is listed with
+ * its reason, and planSuccession passes it over.
  */
 export declare function successionCandidates(node: MbxNode, key: string, now: number, probe: Required<LivenessProbe>): SuccessionCandidate[];
 export interface SuccessionOutcome {
