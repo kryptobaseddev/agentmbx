@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Guarded local lead handoff.** `agentmbx lead guard --project <dir> --json` supplies a token for `lead set --expect-seat <token>`. The owner still approves the appointment, but a changed local lead, authority, or office home refuses inside the same writer transaction instead of replacing a newer lead. Known remote or conflicting homes are refused; this is not a cross-host handoff or live-holder check.
+
 ## 0.5.138
 
 - **What you write in the Cleo Nexus app can count as your own order (T1191).** Your app signs the message on a device you confirmed once with Face ID, and this computer checks it. Agents then act on it and answer in the same thread, without asking you again in a terminal. Mail from a connector, a changed or forwarded copy, and a device you stopped get no such authority. Agents are told that deletions, spending, secrets, devices, permissions and lead changes need more than such a message. You turn it on once per computer: run `agentmbx nexus voice on` there and confirm on your phone. It works when Cleo Nexus offers it; until then nothing changes.

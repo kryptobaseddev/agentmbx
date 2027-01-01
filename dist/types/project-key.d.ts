@@ -25,5 +25,9 @@ export interface ProjectIdentity {
 }
 /** The one answer to "which project is this folder": see the header. Never throws. */
 export declare function resolveProject(folder: string, now?: number): ProjectIdentity;
+/** A guarded seat appointment may wait for a human while project metadata changes. Re-read the local ID
+ * instead of trusting the write-once/negative cache; refresh that entry so the following synchronous
+ * project mailbox allocation uses the same key. Ordinary routing retains its normal cache policy. */
+export declare function resolveProjectFresh(folder: string): ProjectIdentity;
 /** The cross-host key of a folder, none for no folder. What `meta.project_key` carries. */
 export declare function crossHostKey(folder: string | undefined, now?: number): string | undefined;

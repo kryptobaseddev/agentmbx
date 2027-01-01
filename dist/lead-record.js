@@ -2,12 +2,14 @@
 // Kept off the receipts graph: node.send resolves the address while node.ts is still initializing,
 // and receipts reads DID_MAX from node at module scope.
 import { z } from "./vendor/zod.js";
-import { canonical, fingerprint, ulid, verifyData } from "./crypto.js";
+import { canonical, fingerprint, sha256, ulid, verifyData } from "./crypto.js";
 import { ownerKeys } from "./policy.js";
-import { resolveProject } from "./project-key.js";
+import { resolveProject, resolveProjectFresh } from "./project-key.js";
 import { identityProjects } from "./registry.js";
 import { allocateProjectMailbox, projectMailboxByKey } from "./project-mailbox.js";
-import { currentHead, localLeadSeat, seatOf } from "./lead-seat.js";
+import { peerProjects } from "./project-directory.js";
+import { slotFor } from "./project-slot.js";
+import { currentHead, effectiveMode, GLOBAL_SCOPE, localLeadSeat, modeGeneration, seatOf } from "./lead-seat.js";
 export const LEAD_DEFAULT_TTL_MS = 30 * 86_400_000;
 export const LEAD_MAX_TTL_MS = 180 * 86_400_000;
 const LeadRecord = z.object({
@@ -39,8 +41,46 @@ export function signedBy(node, rec, sig, owner_fp) {
     const pub = trustedOwners(node).find((k) => fingerprint(k) === owner_fp);
     return !!pub && verifyData(pub, canonical(rec), sig);
 }
+/** Local compare token, not a portable signed authorization. Includes the terminal validity because an
+ * owner revocation changes the record without advancing its seat epoch. No liveness or lease claim implied. */
+function leadGuardFacts(node, project, key, cleoRoot, now) {
+    const { key: seatKey, head } = seatOf(node.store, project, key);
+    // A caller may be in a subfolder, while the old seat/office was recorded at the newly identified CLEO root.
+    const legacyFolders = [...new Set([project, cleoRoot].filter((p) => !!p && p !== key))];
+    if (seatKey !== key || legacyFolders.some((folder) => localLeadSeat(node.store).read(folder)))
+        fail("LEAD_SEAT_MOVED", "guard unavailable: a legacy folder-keyed lead seat still exists for this project");
+    const office = projectMailboxByKey(node.store, key) ?? null;
+    // A legacy folder-keyed office is not silently replaced by a new canonical office during a guarded handoff.
+    if (legacyFolders.some((folder) => projectMailboxByKey(node.store, folder)))
+        fail("PROJECT_HOME_CONFLICT", "the project has a legacy folder-keyed office; reconcile its home before a guarded appointment");
+    if (office && office.slot !== slotFor(key))
+        fail("PROJECT_HOME_CONFLICT", "the project office slot does not match its key; reconcile its home before a guarded appointment");
+    if (office && office.home_host !== node.host)
+        fail("PROJECT_HOME_REMOTE", "the project's office is homed on another host; the local guarded appointment cannot take it");
+    // Known paired advertisements only, not a global lease. Match an exact CLEO key or the same opaque slot
+    // (including a folder-keyed advertisement). A folder slot is only evidence of possible ambiguity, not identity.
+    const slots = new Set([slotFor(key), ...legacyFolders.map(slotFor)]);
+    const foreignHomes = peerProjects(node).filter((p) => p.host !== node.host &&
+        (p.key === key || slots.has(p.slot))).map((p) => p.host);
+    if (foreignHomes.length)
+        fail(office ? "PROJECT_HOME_CONFLICT" : "PROJECT_HOME_REMOTE", "a paired host advertises this project's key or slot; settle the office home before a local guarded appointment");
+    const verified = currentHead(node, project, key, now);
+    if (verified?.validity === "unverified")
+        fail("LEAD_SEAT_FAULT", "the current local lead seat failed verification");
+    const storeEpoch = node.store.get("replay:epoch") ?? fail("LEAD_SEAT_FAULT", "local store generation unavailable");
+    const ownerKeys = trustedOwners(node).sort();
+    const authority = { global: modeGeneration(node.store, GLOBAL_SCOPE), project: modeGeneration(node.store, key), effective: effectiveMode(node, key) };
+    const facts = { domain: "agentmbx-local-lead-guard-v1", project, key, cleoRoot, seatKey, storeEpoch, host: node.host, hostKey: node.hostKeys(node.host)[0], ownerKeys, office, head, verified, authority };
+    return { token: sha256(canonical(facts)), project, epoch: head?.epoch ?? 0, ref: head?.ref ?? verified?.record?.id ?? null,
+        state: verified?.validity ?? "none" };
+}
+/** Read a coherent local snapshot for a guarded owner appointment. */
+export function readLeadGuard(node, project, now = new Date()) {
+    const { key, cleoRoot } = resolveProjectFresh(project);
+    return node.store.readTx(() => leadGuardFacts(node, project, key, cleoRoot, now));
+}
 /** Store a signed lead record (verified here and again on every read). Later records for the same project supersede. */
-export function storeLead(node, rec, sig) {
+export function storeLead(node, rec, sig, expectedSeat) {
     const r = LeadRecord.safeParse(rec);
     if (!r.success)
         fail("LEAD_INVALID", `invalid lead record: ${r.error.issues[0]?.message ?? "shape"}`);
@@ -53,17 +93,33 @@ export function storeLead(node, rec, sig) {
     // authority, so it takes the seat at whatever epoch it is now. A record older than the current head (a replay, or a late copy) is
     // kept as history, as before, but never takes the seat.
     node.store.tx(() => {
-        const { cleoId, key } = resolveProject(r.data.project);
+        const { cleoId, key, cleoRoot } = expectedSeat === undefined ? resolveProject(r.data.project) : resolveProjectFresh(r.data.project);
         const { seat, key: seatKey, head } = seatOf(node.store, r.data.project, key);
-        const current = head?.ref ?? legacyHead(node, r.data.project, key, new Date())?.record.id;
+        const now = new Date();
+        const current = head?.ref ?? legacyHead(node, r.data.project, key, now)?.record.id;
+        if (expectedSeat !== undefined) {
+            if (!/^[0-9a-f]{64}$/.test(expectedSeat) || leadGuardFacts(node, r.data.project, key, cleoRoot, now).token !== expectedSeat)
+                fail("LEAD_EPOCH_STALE", "local lead seat or authority changed; read a new guard and obtain fresh owner approval");
+            if (!signedBy(node, r.data, sig, r.data.owner_fp))
+                fail("LEAD_SIGNATURE", "owner authority changed");
+            if (Date.parse(r.data.exp) <= now.getTime())
+                fail("LEAD_EXPIRED", "the proposed lead record expired");
+            if (current && current >= r.data.id)
+                fail("LEAD_EPOCH_STALE", "the proposed lead record is not newer than the current head");
+            if (r.data.host !== node.host || !node.knownLocalName(r.data.agent))
+                fail("LEAD_INVALID", "the proposed lead must still be a known local mailbox");
+        }
         const n = node.store.db.prepare("INSERT OR IGNORE INTO project_leads (id,project,agent,record,sig,received_at,project_key) VALUES (?,?,?,?,?,?,?)")
             .run(r.data.id, r.data.project, r.data.agent, JSON.stringify(r.data), sig, new Date().toISOString(), cleoId).changes;
-        if (!n)
-            return; // the same record again: already stored, the seat does not move twice
+        if (!n) {
+            if (expectedSeat !== undefined)
+                fail("LEAD_EPOCH_STALE", "the guarded record was already stored; read the current seat");
+            return; // unguarded legacy replay: already stored, the seat does not move twice
+        }
         const older = !!current && current > r.data.id;
         if (!older)
             seat.compareAndSwap(seatKey, head?.epoch ?? 0, { kind: "owner", ref: r.data.id });
-        node.store.audit("lead.set", { id: r.data.id, project: r.data.project, agent: `${r.data.agent}@${r.data.host}`, exp: r.data.exp, ...(older ? { superseded_by: current } : {}) });
+        node.store.audit("lead.set", { id: r.data.id, project: r.data.project, agent: `${r.data.agent}@${r.data.host}`, exp: r.data.exp, ...(older ? { superseded_by: current } : {}), ...(expectedSeat !== undefined ? { expected_seat: expectedSeat } : {}) });
         if (r.data.host === node.host)
             allocateProjectMailbox(node, r.data.project);
     });
