@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.139
 
 - **Guarded local lead handoff.** `agentmbx lead guard --project <dir> --json` supplies a token for `lead set --expect-seat <token>`. The owner still approves the appointment, but a changed local lead, authority, or office home refuses inside the same writer transaction instead of replacing a newer lead. Known remote or conflicting homes are refused; this is not a cross-host handoff or live-holder check.
+- **Turning off owner orders from Cleo Nexus is final for the orders given before (T1193).** They stay ended when you turn it on again with the same passkey.
 
 ## 0.5.138
 

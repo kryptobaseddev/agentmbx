@@ -1,8 +1,8 @@
 // T1191 (spec owner-voice-v1): what the owner writes in the Nexus app is the owner's order on this computer, and nothing else is.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { canonical } from "../src/crypto.ts";
+import { readFileSync, realpathSync } from "node:fs";
+import { canonical, signData } from "../src/crypto.ts";
 import type { Envelope } from "../src/envelope.ts";
 import { computerSeams, recordComputer } from "../src/host-copy.ts";
 import { formatFor, messageReadView, trustLabel } from "../src/node.ts";
@@ -12,6 +12,12 @@ import { buildStatelessEnvelope, sealStatelessEnvelope, type BuildEnvelopeInput 
 import type { MessageRow } from "../src/store.ts";
 import { writeNexusLink } from "../src/nexus-presence.ts";
 import { moveUnread } from "../src/identity-cleanup.ts";
+import { makeLead, storeLead } from "../src/lead-record.ts";
+import { ownerGrantInbox, ownerGrantRead } from "../src/owner-inbox.ts";
+import { unlockOwnerKey } from "../src/owner.ts";
+import { acceptSigned, makeInboxReadGrant } from "../src/policy.ts";
+import { noteProject } from "../src/registry.ts";
+import { forwardMessage } from "../src/project-ledger.ts";
 import { sweepUnanswered, unansweredMail } from "../src/unanswered.ts";
 import { API, setup } from "./fixtures/nexus-sender.ts";
 import { phone, SITE, voice } from "./fixtures/phone.ts";
@@ -242,15 +248,79 @@ test("T1191: the owner removed the passkey, or this computer now belongs to anot
   assert.match(w.shown(before.id), /authority: none .*not linked to that account any more/);
 });
 
-test("T1191: turning it off ends orders already given, also for a later turn-on with another passkey", async (t) => {
+test("T1191, T1193: turning it off ends orders already given, for good, whichever passkey turns it on again", async (t) => {
   const w = await world(t), m = await w.order();
   await w.check();
   assert.match(w.shown(m.id), /authority: OWNER/);
   removeOwnerVoice(w.node);
   assert.match(w.shown(m.id), /authority: none .*turned off at this computer/);
+  assert.deepEqual(await askOwnerVoice(w.node, w.base), { ok: true }, "the same passkey");
+  assert.match(w.shown(m.id), /authority: none .*turned off at this computer/, "the old order stays ended");
+  const next = await w.order();
+  await w.check();
+  assert.match(w.shown(next.id), /authority: OWNER/);
+  // Another phone answers: the one before no longer speaks for the owner here.
+  const second = phone("phone-2"), theirs = voice(second, { key_id: "voice-key-2" });
+  const first = { ...w.p.approver };
+  Object.assign(w.p.approver, second.approver);
+  w.n.respond = (u) => ({ status: "approved", proof: second.answer({ id: u.request.id, hash: requestHash(u.request) }) });
+  removeOwnerVoice(w.node);
+  assert.deepEqual(await askOwnerVoice(w.node, w.base), { ok: true });
+  w.n.voice = w.list({ keys: [w.v.key, theirs.key] });
+  const mine = await w.order({ by: theirs }), old = await w.order();
+  await w.check();
+  assert.match(w.shown(mine.id), /authority: OWNER/);
+  assert.match(w.shown(old.id), /passkey this computer does not know/);
+  assert.match(w.shown(next.id), /authority: none/);
+  assert.notEqual(first.credential_id, w.p.approver.credential_id);
 });
 
-test("T1191: real forwarding, a moved mailbox, a reader on a grant, a replay and a changed store give nobody else an order", async (t) => {
+test("T1193: an order that still waits for its check, and a record from before pins had an id, do not survive turning it off", async (t) => {
+  const w = await world(t);
+  w.n.voice = 503;
+  const waiting = await w.order();
+  await w.check();
+  assert.match(w.shown(waiting.id), /not checked yet/);
+  removeOwnerVoice(w.node);
+  assert.deepEqual(await askOwnerVoice(w.node, w.base), { ok: true });
+  w.pass(6_000);
+  w.n.voice = w.list();
+  await w.check();
+  assert.match(w.shown(waiting.id), /authority: none .*turned off at this computer since/);
+  const m = await w.order();
+  await w.check();
+  assert.match(w.shown(m.id), /authority: OWNER/);
+  const key = `owner-voice:msg:${m.id}`, { pin, ...old } = JSON.parse(w.node.store.get(key)!);
+  assert.equal(typeof pin, "string");
+  w.node.store.set(key, JSON.stringify({ ...old, passkey: "credential" }));
+  assert.match(w.shown(m.id), /authority: none/, "a record without the id counts under no pin");
+  removeOwnerVoice(w.node);
+  assert.match(w.shown(m.id), /authority: none/, "nor without one");
+  w.node.store.set("owner-voice:pin", JSON.stringify({ account: "acct-1", origin: SITE.origin, approver: w.p.approver, at: new Date().toISOString() }));
+  assert.equal(ownerVoiceStatus(w.node, w.deps).enabled, false, "a pin without an id is off");
+});
+
+test("T1193: a lead's forward and a reader on the owner's inbox grant see the mail, never an order", async (t) => {
+  const w = await world(t), owner = unlockOwnerKey(w.node.home, "test-only-passphrase"), dir = realpathSync(w.node.home);
+  w.node.syncOwner();
+  const lead = makeLead({ project: dir, agent: "chief", host: w.node.host, ownerPub: owner.publicKey });
+  for (const name of ["chief", "eve"]) { w.node.registerAgent(name); noteProject(w.node.store, name, dir, true); }
+  noteProject(w.node.store, "bob", dir, true);
+  storeLead(w.node, lead, signData(owner.privateKey, canonical(lead)));
+  const m = await w.order({ mail: { project: dir } });
+  await w.check();
+  assert.match(w.shown(m.id), /authority: OWNER/);
+  forwardMessage(w.node, "chief", dir, m.id, "eve");
+  assert.match(w.shown(m.id, "eve"), /authority: none/);
+  assert.match(w.shown(m.id, "eve"), /forwarded by lead chief/);
+  const grant = makeInboxReadGrant({ agents: ["bob"], hosts: [w.node.host], mode: "full", ownerPub: owner.publicKey });
+  assert.equal(acceptSigned(w.node.store.db, { rec: grant, sig: signData(owner.privateKey, canonical(grant)) }, w.node.host), null);
+  const list = ownerGrantInbox(w.node, { agent: "bob", cwd: null, via: "test" }).messages.find((x) => x.id === m.id)!;
+  assert.match(list.trust, /authority: none/);
+  for (const mode of ["metadata", "full"] as const) assert.equal(ownerGrantRead(w.node, { agent: "bob", id: m.id, cwd: null, via: "test", mode }).policy.owner_authority, false, mode);
+});
+
+test("T1191: a moved mailbox, a replay and a changed store give nobody an order", async (t) => {
   const w = await world(t), m = await w.order();
   await w.check();
   for (const name of ["eve", "heir"]) w.node.registerAgent(name);
