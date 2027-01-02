@@ -288,6 +288,8 @@ test("T1190: the replaced lead is back in the same session: the seat returns to 
     const a = w.audits("lead.succession").at(-1)!;
     assert.deepEqual([a.outcome, a.agent, a.from], ["returned", "old-lead@alpha", "next@alpha"]);
     for (const name of ["old-lead", "next"]) assert.ok(w.n.inbox(name).some((m) => /^old-lead leads .* again$/.test(m.subject)), name);
+    // The key of the notice has a fixed length: a project key can be a long folder path, and a key over 100 characters is refused.
+    assert.match((w.n.store.db.prepare("SELECT k FROM kv WHERE k GLOB 'idem:mbx:lead-return:*'").get() as { k: string }).k, /^idem:mbx:lead-return:[0-9A-HJKMNP-TV-Z]{26}$/);
     assert.equal(w.pass(w.later)[0]!.outcome, "held", "once");
     assert.equal(w.seatRows().length, 3);
   }
