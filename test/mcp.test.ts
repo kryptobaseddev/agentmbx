@@ -111,7 +111,7 @@ test("MCP tools: whoami, send, inbox, read (framed), ack, thread, search, agents
   const tools = (await a.listTools()).tools.map((t) => t.name).sort();
   assert.deepEqual(tools, ["mbx_ack", "mbx_agents", "mbx_catchup", "mbx_delivery", "mbx_forward", "mbx_handoff", "mbx_identity", "mbx_inbox", "mbx_owner_inbox", "mbx_project", "mbx_read", "mbx_receipts", "mbx_replay", "mbx_reply", "mbx_search", "mbx_send", "mbx_sent", "mbx_thread", "mbx_whoami"]);
   const listed = (await a.listTools()).tools;
-  assert.match(listed.find((t) => t.name === "mbx_inbox")!.description!, /^Start here:.*Needs an identity: a session without one gets \{agent: null, unbound: true, messages: \[\], next\} \(not an error\)/);
+  assert.match(listed.find((t) => t.name === "mbx_inbox")!.description!, /^Start here:.*A session without an identity gets \{agent: null, unbound: true, messages: \[\], next\}, not an error/);
   assert.match(listed.find((t) => t.name === "mbx_sent")!.description!, /oldest first.*mbx_delivery.*recent/);
   for (const t of listed) assert.match(t.description!, /Next:/, `${t.name} should name the next step`);
   const who = (await a.callTool({ name: "mbx_whoami", arguments: {} })).structuredContent as { address: string; owner_grant: unknown };

@@ -672,7 +672,7 @@ const covers = (a: Grant, b: Grant): boolean => b.classes.every((c) => a.classes
 export function policyLine(p: Effective): string {
   const g = p.lead;
   const leadSeg = g?.classes.length
-    ? `lead-delegated [${g.classes.join(", ")}] in ${g.project} · lead-record ${g.record.slice(-6)} · grant ${g.grant.slice(-6)} · expires ${hhmm(g.exp)} · relay depth ${p.hop ?? 0} (no limit for lead-delegated)`
+    ? `lead-delegated [${g.classes.join(", ")}] in ${g.project} · lead-record ${g.record.slice(-6)} · grant ${g.grant.slice(-6)} · expires ${hhmm(g.exp)}`
     : "";
   if (!p.ids.length && !leadSeg) return "policy: ask"; // lean: what "ask" means is in the MCP instructions
   if (!p.grants.length && !leadSeg) return [`policy: ask (policy ${p.ids.map((i) => i.slice(-6)).join(",")} does not cover this message)`,

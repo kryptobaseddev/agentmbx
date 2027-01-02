@@ -359,4 +359,5 @@ test("T1197: a refused call carries the relay's Retry-After, and a fetch without
   assert.deepEqual(await waits(client(new Headers({ "Retry-After": "99999" }))), [3_600_000, 3_600_000, 3_600_000], "at most 1 h");
   assert.deepEqual(await waits(client(new Headers())), [null, null, null]);
   assert.deepEqual(await waits(client()), [null, null, null]);
+  assert.deepEqual(await waits(client({ "retry-after": "7" } as never)), [null, null, null], "plain-object headers are ignored, as before");
 });

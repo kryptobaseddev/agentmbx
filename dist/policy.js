@@ -713,7 +713,7 @@ const covers = (a, b) => b.classes.every((c) => a.classes.includes(c)) && maxHop
 export function policyLine(p) {
     const g = p.lead;
     const leadSeg = g?.classes.length
-        ? `lead-delegated [${g.classes.join(", ")}] in ${g.project} · lead-record ${g.record.slice(-6)} · grant ${g.grant.slice(-6)} · expires ${hhmm(g.exp)} · relay depth ${p.hop ?? 0} (no limit for lead-delegated)`
+        ? `lead-delegated [${g.classes.join(", ")}] in ${g.project} · lead-record ${g.record.slice(-6)} · grant ${g.grant.slice(-6)} · expires ${hhmm(g.exp)}`
         : "";
     if (!p.ids.length && !leadSeg)
         return "policy: ask"; // lean: what "ask" means is in the MCP instructions

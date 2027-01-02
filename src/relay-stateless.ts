@@ -177,7 +177,7 @@ async function call(ctx: RelayContext, method: "GET" | "POST", pathAndQuery: str
   const headers = signed ? await signRelayRequest({ method, pathAndQuery: path, body, host: ctx.host, hostKey: ctx.hostKey, grant: ctx.grant }) : { "content-type": "application/json" };
   const res = await f(relayBase(ctx.relayUrl, ctx.project) + path, { method, headers, ...(body ? { body } : {}), signal: AbortSignal.timeout(ctx.timeoutMs ?? 15_000), redirect: "error" });
   const json = await res.json().catch(() => null);
-  return { status: res.status, json, retryAfter: retryAfterMs(res.headers?.get("retry-after")) };
+  return { status: res.status, json, retryAfter: typeof res.headers?.get === "function" ? retryAfterMs(res.headers.get("retry-after")) : null };
 }
 async function ok<T>(ctx: RelayContext, method: "GET" | "POST", path: string, obj: unknown, what: string, signed = true): Promise<T> {
   const r = await call(ctx, method, path, obj, what, signed);
