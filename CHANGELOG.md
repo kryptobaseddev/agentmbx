@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.143
 
+- **Reading mail costs less text (T744).** The header above a message is about half as long. It leaves out what says nothing special: provenance and fence lines without an outside source (an unknown one is said in two words), a grant that a wider one covers completely, a relay depth without a limit, and the thread of a first message. Warnings, trust and the policy line always stay. The inbox of a project lead shows the ten oldest messages of the project mailbox instead of thirty, and still names the newest five, the requests, alerts and urgent mail of the last day, and the count of the rest; `limit` shows more.
 - **A refused relay call says how long to wait (T1197).** For programs that use `agentmbx/relay`: when the relay answers 429 with a `Retry-After`, `RelayError.retryAfterMs` now carries it in milliseconds (at most 1 h). It is null when the relay named no wait.
 
 ## 0.5.142

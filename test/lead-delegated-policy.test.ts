@@ -27,8 +27,8 @@ function repo(dir: string): string {
 
 const ASK = "policy: ask";
 
-function segment(classes: string[], project: string, record: string, grant: string, exp: string, depth: number): string {
-  return `lead-delegated [${classes.join(", ")}] in ${project} · lead-record ${record.slice(-6)} · grant ${grant.slice(-6)} · expires ${exp.slice(0, 16).replace("T", " ")}Z · relay depth ${depth} (no limit for lead-delegated)`;
+function segment(classes: string[], project: string, record: string, grant: string, exp: string): string {
+  return `lead-delegated [${classes.join(", ")}] in ${project} · lead-record ${record.slice(-6)} · grant ${grant.slice(-6)} · expires ${exp.slice(0, 16).replace("T", " ")}Z`;
 }
 
 function world(t: TestContext) {
@@ -83,7 +83,7 @@ test("T551 AC1: a live lead's message to a member carries the segment; a non-mem
   const g = w.grant(l);
   w.bindLead();
   const member = w.line("api-dev");
-  assert.equal(member.text, `policy: ${segment(g.classes, w.cwd, l.id, g.id, g.exp, 0)}`);
+  assert.equal(member.text, `policy: ${segment(g.classes, w.cwd, l.id, g.id, g.exp)}`);
   assert.equal(member.decided.level, "collaborate");
   assert.equal(w.line("other").text, ASK);
   assert.equal(w.line("lead").text, ASK);
@@ -98,11 +98,11 @@ test("T551 AC2: unverified, external, relay depth, tainted and stale", (t) => {
   assert.equal(unverified.text, ASK);
   assert.equal(unverified.text.includes("lead-record"), false);
   const external = w.line("api-dev", { origin: "external" });
-  assert.equal(external.text, `policy: ${segment(["read"], w.cwd, l.id, g.id, g.exp, 0)}`);
+  assert.equal(external.text, `policy: ${segment(["read"], w.cwd, l.id, g.id, g.exp)}`);
   assert.equal(external.text.includes("edit"), false);
   assert.equal(external.text.includes("outward-reversible"), false);
   const deep = w.line("api-dev", { hop: 99 });
-  assert.equal(deep.text, `policy: ${segment(g.classes, w.cwd, l.id, g.id, g.exp, 99)}`);
+  assert.equal(deep.text, `policy: ${segment(g.classes, w.cwd, l.id, g.id, g.exp)}`);
   writeSessionTaint(w.n.store, { v: 1, cli: "claude", session_id: "lead-s1", root: Date.now(), from: "outside", id: "message_test", how: "declared", relay_depth: [] });
   assert.equal(w.line("api-dev").text, ASK);
 });
@@ -125,7 +125,7 @@ test("T551 AC3: a stored outward-reversible-only blob stays that class, and a fr
   const g = w.grant(l, ["outward-reversible"]);
   w.bindLead();
   const shown = w.line("api-dev");
-  assert.equal(shown.text, `policy: ${segment(["outward-reversible"], w.cwd, l.id, g.id, g.exp, 0)}`);
+  assert.equal(shown.text, `policy: ${segment(["outward-reversible"], w.cwd, l.id, g.id, g.exp)}`);
   assert.deepEqual(makeLeadGrants({ lead: l, classes: ["read", "edit"], agents: ["api-dev"], ownerPub: w.owner.publicKey }).classes, ["read", "edit"]);
   assert.throws(() => makeLeadGrants({ lead: l, classes: ["outward"], agents: ["api-dev"], ownerPub: w.owner.publicKey }), /never delegated/);
   assert.throws(() => makeLeadGrants({ lead: l, classes: ["permissions"], agents: ["api-dev"], ownerPub: w.owner.publicKey }), /never delegated/);

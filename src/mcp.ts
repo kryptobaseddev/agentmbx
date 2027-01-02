@@ -2333,21 +2333,23 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   const inboxWindow = {
     newest: z.boolean().optional().describe("Newest first, before limit (default oldest first)"),
-    since: z.string().optional().describe("Original message time at or after this UTC timestamp, e.g. 2026-01-01T00:00:00Z"),
+    since: z.string().optional().describe("Sent at or after this UTC time, e.g. 2026-01-01T00:00:00Z"),
   };
   server.registerTool("mbx_inbox", {
     title: "Read my mbx inbox",
-    description: "Start here: list messages for this agent that are not acked yet (or all with all=true), oldest first unless newest=true, with trust labels. A line's policy classes mean: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. Needs an identity: a session without one gets {agent: null, unbound: true, messages: [], next} (not an error); follow `next` (mbx_whoami, then mbx_identity claim or register) first. Next: mbx_read the ids for full content, then mbx_reply and mbx_ack.",
-    inputSchema: { ...inboxWindow, all: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(30),
+    description: "Start here: list messages for this agent that are not acked yet (or all with all=true), oldest first unless newest=true, with trust labels. A line's policy classes mean: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. A session without an identity gets {agent: null, unbound: true, messages: [], next}, not an error: follow `next`. Next: mbx_read the ids for full content, then mbx_reply and mbx_ack.",
+    inputSchema: { ...inboxWindow, all: z.boolean().default(false), limit: z.number().int().min(1).max(200).optional().describe("default 30, project mail 10"),
       closed: z.boolean().default(false).describe("mail your reads closed in the last 24 h, unanswered") },
     annotations: { readOnlyHint: true },
   }, (asked) => {
     const { agent } = current();
-    const options = asked.closed ? { ...asked, newest: true } : asked;
+    const options = { ...asked, limit: asked.limit ?? 30, ...(asked.closed ? { newest: true } : {}) };
+    // T744: an old project backlog does not fill every inbox read; its requests, alerts and urgent mail of the last day are still named.
+    const office = { ...options, limit: asked.limit ?? (options.newest ? 30 : 10) };
     const which = options.closed ? "unanswered self-closed " : options.all ? "" : "unread ";
     const rows = node.inbox(agent, options);
     // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
-    const sections = node.projectInboxes(agent, options);
+    const sections = node.projectInboxes(agent, office);
     // A project mailbox is shown by its name, never by its slot, also when a message went to several of them (T1167).
     const projectName = (box?: { alias: string | null }) => box?.alias ?? "(no short name)";
     const named = (to: string) => {
@@ -2361,8 +2363,8 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
     type LeftOut = ReturnType<MbxNode["inboxLeftOut"]>;
     const left = node.inboxLeftOut(agent, options, rows);
     const leftOut = (l: LeftOut) => l ? { left_out: { count: l.count, messages: l.messages.map(brief) } } : {};
-    const leftText = (l: LeftOut) => l ? `\n${l.count} more not listed above. The newest of them, with urgent mail and requests from the last hour:\n${l.messages.map(describe).join("\n")}` : "";
-    const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, options, s.messages, agent)]));
+    const leftText = (l: LeftOut) => l ? `\n${l.count} more not listed above. The newest of them, with recent urgent mail and requests:\n${l.messages.map(describe).join("\n")}` : "";
+    const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, office, s.messages, agent, Date.now(), asked.limit ? undefined : 86_400_000)]));
     const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectName(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(officeLeft.get(s.project.slot)!) })) } : {};
     const projectText = sections.map((s) => `Project mailbox ${projectName(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map(describe).join("\n")}${leftText(officeLeft.get(s.project.slot)!)}` : "\n(nothing)"}`);
     if (!rows.length && !sections.some((s) => s.messages.length)) return text(`No ${which}messages for ${agent}@${node.host}.${projectText.length ? `\n${projectText.join("\n")}` : ""}`, { messages: [], ...projectOut });
@@ -2374,7 +2376,7 @@ async function configureMcp(server: McpServer, node: MbxNode, startupClosed: () 
 
   server.registerTool("mbx_read", {
     title: "Read mbx messages",
-    description: "Read messages by id or unique prefix. mode=full (default): full content framed with current sender verification and computed policy: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. metadata: identifiers, times, sender, counts and policy/provenance only, no subject or body. quarantine: a labelled UNTRUSTED summary (first 512 code points) recorded as an untrusted read; it claims no sanitization or consent. Every mode marks your copy read; a full read also acks message/reply/status mail without needs_reply. Next: mbx_reply if needed, then mbx_ack.",
+    description: "Read messages by id or unique prefix. mode=full (default): full content framed with current sender verification and computed policy: outward-reversible = push a non-default branch or open a draft PR; outward = merge, release, deploy, delete, secrets, spend. No provenance line: agent content. metadata: identifiers, times, sender, counts and policy/provenance only, no subject or body. quarantine: a labelled UNTRUSTED summary (first 512 code points) recorded as an untrusted read; it claims no sanitization or consent. Every mode marks your copy read; a full read also acks message/reply/status mail without needs_reply. Next: mbx_reply if needed, then mbx_ack.",
     inputSchema: { ids: z.array(z.string().min(6)).min(1).max(20), mode: z.enum(["full", "metadata", "quarantine"]).default("full") },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }, ({ ids, mode }) => {

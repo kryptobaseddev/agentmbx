@@ -1404,10 +1404,10 @@ export class MbxNode {
   }
 
   /**
-   * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+   * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour (or `pressingMs`) that is
    * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
    */
-  inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader = agent, now = Date.now()): { count: number; messages: MessageRow[] } | null {
+  inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader = agent, now = Date.now(), pressingMs = 3_600_000): { count: number; messages: MessageRow[] } | null {
     if (opts.newest || shown.length < (opts.limit ?? 50)) return null;
     const { where, args } = this.inboxFilter(agent, opts);
     const { n } = this.store.db.prepare(`SELECT count(*) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE ${where.join(" AND ")}`).get(...args) as { n: number };
@@ -1418,7 +1418,7 @@ export class MbxNode {
       const e = JSON.parse(m.envelope) as Envelope;
       return e.needs_reply || e.kind === "alert" || addressesHere(this, e, e.meta.mentions).some((x) => names.includes(x));
     };
-    const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - 3_600_000, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
+    const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - pressingMs, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
     const extra = [...this.inbox(agent, { ...opts, newest: true, limit: 5 }), ...recent.slice(5).filter(pressing)];
     return { count, messages: [...new Map(extra.map((m) => [m.id, m])).values()].filter((m) => !listed.has(m.id)) };
   }
@@ -2198,12 +2198,17 @@ export function formatFor(node: MbxNode, m: MessageRow, agent: string, scope?: P
   const where = boxes.length ? `\naddressed to the project mailbox ${boxes.join(", ")} (stored once for the project; its lead reads it)` : "";
   const e = JSON.parse(m.envelope) as Envelope;
   const source = e.meta?.provenance === undefined && !scope ? null : node.provenanceStatus(e, scope);
-  const lineage = source ? `\npayload provenance: ${source.payload.kind}; roots: ${source.payload.roots.length
-    ? source.payload.roots.map(r => `${r.message_id} from ${r.from}, since ${r.since}, caution until ${r.caution_until}, remaining ${r.remaining_ms} ms`).join("; ") : "none"}${source.payload.reason ? `; ${source.payload.reason}` : ""}`
-    + `\n${scope ? "reader conversation writer fence" : "writer fence"}: ${source.writer_fence.state}; root ${source.writer_fence.root_time ?? "none"}; remaining ${source.writer_fence.remaining_ms ?? "unknown"} ms; legacy projection: ${source.legacy_projection.external ? "external" : "agent"}; ${source.legacy_projection.downgrade_reason ?? "no outside-content downgrade"}` : "";
+  // T744: a line appears only when it says something: no line is agent content with a clear fence, two words say the signed record
+  // is "unknown", and everything else (an outside source, an unreadable record) keeps its full line.
+  const unknownPayload = source?.payload.kind === "unknown" && source.payload.reason === "declared unknown" && !source.payload.roots.length;
+  const plainPayload = source?.payload.kind === "agent" && !source.payload.roots.length && !source.payload.reason;
+  const plainFence = source && (source.writer_fence.state === "clear" || source.writer_fence.state === "not-observed") && !source.legacy_projection.external;
+  const payloadLine = unknownPayload ? "\nprovenance: unknown" : source && !plainPayload ? `\npayload provenance: ${source.payload.kind}; roots: ${source.payload.roots.length
+    ? source.payload.roots.map(r => `${r.message_id} from ${r.from}, since ${r.since}, caution until ${r.caution_until}, remaining ${r.remaining_ms} ms`).join("; ") : "none"}${source.payload.reason ? `; ${source.payload.reason}` : ""}` : "";
+  const fenceLine = source && !plainFence ? `\n${scope ? "reader conversation writer fence" : "writer fence"}: ${source.writer_fence.state}; root ${source.writer_fence.root_time ?? "none"}; remaining ${source.writer_fence.remaining_ms ?? "unknown"} ms; legacy projection: ${source.legacy_projection.external ? "external" : "agent"}; ${source.legacy_projection.downgrade_reason ?? "no outside-content downgrade"}` : "";
   // T913: where this copy came from. Imported backlog is said to be imported, so the reader does not take it for new work.
   const delivery = m.source && m.source !== "direct" ? `\ndelivery source: ${sourceLabel(m) || m.source}${isImportedSource(m.source) ? " (imported backlog: it never wakes you and is counted apart)" : ""}` : "";
-  return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + delivery + lineage, addressesHere(node, e, e.to));
+  return formatMessage(row, (lead ? `${policy}\nforwarded by lead ${lead} (project ledger; this adds no authority)` : policy) + where + delivery + payloadLine + fenceLine, addressesHere(node, e, e.to));
 }
 
 /** Structural guard for legacy cached authority; this does not revalidate key revocation or expiry. */
@@ -2255,7 +2260,7 @@ export function formatMessage(m: MessageRow, policy?: string, to = (JSON.parse(m
   const boundary = randomBytes(6).toString("hex");
   return [
     `# ${oneLine(m.subject)}`,
-    `id: ${m.id}  ref: mbx:${m.id}@${e.sig?.host ?? "?"}  thread: ${oneLine(m.thread)}${m.reply_to ? `  reply_to: ${oneLine(m.reply_to)}` : ""}`,
+    `id: ${m.id}  ref: mbx:${m.id}@${e.sig?.host ?? "?"}${m.thread === m.id ? "" : `  thread: ${oneLine(m.thread)}`}${m.reply_to ? `  reply_to: ${oneLine(m.reply_to)}` : ""}`,
     `from: ${oneLine(m.from_addr)}${typeof e.meta?.on_behalf_of === "string" && NAME_RE.test(e.meta.on_behalf_of) ? ` on behalf of ${oneLine(e.meta.on_behalf_of)}` : ""}  to: ${oneLine(to.join(", "))}  kind: ${oneLine(m.kind)}${e.needs_reply ? " (needs reply)" : ""}  at: ${oneLine(m.ts)}${e.meta?.project && typeof e.meta.project === "string" ? `  project: ${oneLine(e.meta.project)}` : ""}`,
     `trust: ${trustLabel(m)}`,
     policy ?? "",

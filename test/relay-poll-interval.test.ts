@@ -104,6 +104,7 @@ test("H1 AC4 a 429 holds every relay request, outbound included, until Retry-Aft
   assert.equal(retryAfterMs("120"), 120_000);
   assert.equal(retryAfterMs("99999"), 3_600_000);
   assert.equal(retryAfterMs("soon"), null);
+  assert.equal(retryAfterMs("Sat, 02 Jan 2027 06:00:30 GMT", Date.parse("2027-01-02T06:00:00Z")), 30_000, "an HTTP date");
 });
 
 test("review nits: the idle backoff has an absolute cap, and the pace survives a restart", async (t) => {
