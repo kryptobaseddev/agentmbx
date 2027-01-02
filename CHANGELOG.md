@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.141
+## 0.5.142
 
 - **A lead whose chat was closed gets its seat back (T1190).** Some apps end a quiet chat after about half an hour. Another agent then became lead automatically, and the first one stayed without the seat when it came back. Now the seat returns to it, if it is the same session and the other one has not acted as lead in the meantime. Otherwise you are told. A lead you appointed yourself is never changed by this.
 

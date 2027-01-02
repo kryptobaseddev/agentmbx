@@ -7,6 +7,7 @@
 //   reads; tests feed it directly.
 // - runLeadSuccession: the daemon's once-a-minute pass on the home host. It gathers that evidence from the local seat (T592) and
 //   T593 liveness, and commits through appointLead, whose epoch compare-and-swap makes two racing passes produce one head.
+import { basename } from "node:path";
 import { appointLead, escalationLadder, LEAD_ESCALATION_DEFAULT, leadLiveness, leadState, modeDecision, type EffectiveMode, type LeadControl, type LeadSeatState, type LivenessProbe, type ModeDecision, type StaleEvidence } from "./lead-seat.ts";
 import { inspectLeaseProcesses, UNKNOWN_PROCESS } from "./identity-leases.ts";
 import type { MbxNode } from "./node.ts";
@@ -232,14 +233,14 @@ function returnSeat(node: MbxNode, o: { key: string; project: string; state: Ret
     });
     try { node.send({ from: "mbx", to: [r.agent, head], kind: "status", subject: `${r.agent} leads ${projectLabelOf(node, key, project)} again`,
       body: `The session of ${r.agent} had ended and is back. ${head} was appointed automatically in the meantime and had not acted as lead, so the seat returned to ${r.agent} (epoch ${entry.epoch}). ${head} keeps its own mailbox and work and is no longer the lead.` },
-      undefined, undefined, undefined, undefined, { key: `lead-return:${key}:${entry.epoch}` }); } catch { /* the seat has moved; both see it in mbx_whoami */ }
+      undefined, undefined, undefined, undefined, { key: `lead-return:${entry.ref}` }); } catch { /* the seat has moved; both see it in mbx_whoami */ }
     return { ...base, epoch: entry.epoch, outcome: "appointed", reason: `${r.agent} is back in the session it led from`, notify: decision.notify };
   } catch (e) {
     const code = (e as { code?: string }).code;
     return { ...base, epoch: s.epoch, outcome: code === "LEAD_EPOCH_STALE" || code === "LEAD_SEAT_HELD" ? "lost" : "refused", reason: (e as Error).message };
   }
 }
-const projectLabelOf = (node: MbxNode, key: string, project: string): string => projectMailboxByKey(node.store, key)?.alias ?? project;
+const projectLabelOf = (node: MbxNode, key: string, project: string): string => projectMailboxByKey(node.store, key)?.alias ?? basename(project);
 
 /** A stable key per (project, epoch, candidate): strict records its approval request once per episode, not once a minute. */
 const askKey = (key: string) => `lead-succession-ask:${key}`;
