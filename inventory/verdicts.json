@@ -2113,6 +2113,14 @@
     "action-context.test.ts"
    ]
   },
+  "module:src/address.ts": {
+   "verdict": "keep",
+   "review": "source-reviewed",
+   "reason": "Public package export `agentmbx/address` (T1195, spec address-v1, owner decision D076): the one parser and formatter of Cleo addresses for Nexus, CLEO and, at the cut, AgentMBX itself. No internal importer until then.",
+   "tests": [
+    "address.test.ts"
+   ]
+  },
   "module:src/agy-hook.ts": {
    "verdict": "keep",
    "review": "source-reviewed",

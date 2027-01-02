@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.build.json",
   "compilerOptions": { "declaration": true, "emitDeclarationOnly": true, "stripInternal": true, "outDir": "dist/types", "rootDir": "src" },
-  "include": ["src/core.ts", "src/relay-stateless.ts"]
+  "include": ["src/core.ts", "src/relay-stateless.ts", "src/address.ts"]
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.140
+
+- **An order that was on its way when owner orders were turned off stays without effect (T1194).** It is refused when it arrives after they are turned on again.
+- **One parser for the coming Cleo addresses (T1195).** `agentmbx/address` reads and writes addresses such as `claude@keaton.nexus` and `cleocode.lead@mac-mini.keaton.nexus`, for AgentMBX, Cleo Nexus and CLEO alike. AgentMBX itself still uses its present addresses; nothing changes for you yet.
+
 ## 0.5.139
 
 - **Guarded local lead handoff.** `agentmbx lead guard --project <dir> --json` supplies a token for `lead set --expect-seat <token>`. The owner still approves the appointment, but a changed local lead, authority, or office home refuses inside the same writer transaction instead of replacing a newer lead. Known remote or conflicting homes are refused; this is not a cross-host handoff or live-holder check.

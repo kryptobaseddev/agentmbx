@@ -1,6 +1,6 @@
 {
   "name": "agentmbx",
-  "version": "0.5.139",
+  "version": "0.5.140",
   "description": "AgentMBX: signed messages between AI coding agents (Claude, Codex, Kimi, OpenCode, Hermes, Antigravity) on one machine and across a LAN, with wake-up adapters and an owner-authority master agent.",
   "type": "module",
   "main": "./dist/core.js",
@@ -17,6 +17,10 @@
     "./relay": {
       "types": "./dist/types/relay-stateless.d.ts",
       "default": "./dist/relay-stateless.js"
+    },
+    "./address": {
+      "types": "./dist/types/address.d.ts",
+      "default": "./dist/address.js"
     },
     "./package.json": "./package.json"
   },
