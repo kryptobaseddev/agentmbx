@@ -31,7 +31,7 @@ import { bumpPostToolMarkersForAgent, readPostToolMarker, writePostToolLast } fr
 import { agentsLines, identityReceiptJson, identityRequest, inboxJson, sendJson, statusHudJson } from "./cli-ops.js";
 import { readStdin, stdinIsTTY } from "./stdin.js";
 import { connectorGuidance, OWN_DELIVERY_LIMIT, ownDelivery } from "./receipts.js";
-import { messageReceipts, receiptsText, waitForReceipts } from "./receipt-query.js";
+import { messageReceipts, receiptsText, revokeReceiptToken, waitForReceipts } from "./receipt-query.js";
 import { escalateUnheldMail, retirePhantoms, returnNeverClaimed, surfaceStrandedToLead } from "./stranded.js";
 import { closeIdlePersonas, settleEphemeral } from "./persona-gc.js";
 import { sweepUnanswered, unansweredReminder } from "./unanswered.js";
@@ -103,7 +103,7 @@ Start here
   agentmbx claude [claude args…]   start Claude Code with the mbx channel, so the idle session wakes when mail arrives
 
 Messages
-  agentmbx send --as <agent> --to <a,b,role:x,task:T123,*,owner> [--project <dir|key>] --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--json]
+  agentmbx send --as <agent> --to <a,b,role:x,task:T123,*,owner> [--project <dir|key>] --subject "…" [-m "body" | --body-file f | stdin] [--idempotency-key k] [--receipt-token] [--receipt-token-ttl 24h] [--json]
            [--kind message|request|reply|status|decision|alert|task] [--reply-to <id>] [--needs-reply] [--urgent] [--on-behalf-of <name>] [--origin agent|external] [--ref path]… [--new-mailbox [--mailbox-lifetime persistent|ephemeral] [--mailbox-role <role>] [--mailbox-task T123]]
            [--context <disclosed-thread-id>] [--payload agent|firsthand-outside|derived-outside] [--source <exact-message-id>]…
            Payload inputs stay attached when refs/thread/origin change; context selection does not prove isolation or clear the writer fence.
@@ -112,13 +112,16 @@ Messages
            relay-issued identity lease (the daemon renews at 2/3 of its lifetime); sends from <name> on this host attach it
   agentmbx owner enrol-agent --relay <https://…/p/<project>> --agent <name> --host <host> --agent-key <pub> --caps a,b [--days 30] [--max-lease 900]
   agentmbx owner revoke-agent --relay <url> [--project <id>] [--] <enrolment id>     owner-signed (Touch ID / passphrase); put -- before an id that starts with '-'
-  agentmbx receipts <id> [--as <agent> | --token <rt_…>] [--wait delivered|read|acked [--wait-ms 60000]] [--json]
+  agentmbx receipts <id> [--as <agent> | --token <rt_…> | --token-file <f|->] [--wait delivered|read|acked|replied [--wait-ms 60000]] [--json]
+  agentmbx receipts <id> --revoke-token [--as <agent> | --token-file <f|->]   end its receipt token (sender, holder, or you at a terminal)
   agentmbx receipts recent [--as <agent>] [--cli <cli> --session <id>] [--limit 1-100] [--json]
            your newest sends (default 100), oldest first, all recipients per send. JSON delivery states do not prove task completion.
   agentmbx receipts subscribe [--states read,acked] | receipts unsubscribe | receipts subscription   opt-in coalesced receipt push (T597)
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
            use truth and summary for progress. Inspection and administrative return count only as delivery. Hosts sign the raw state.
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
+           replies lists the direct replies the sender got (id, sender, time); --wait replied ends at the first one. An ended token exits 8.
+           --token-file - reads the token from stdin, which keeps it out of the process list
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
                   [--project <id> --project-host <host>] [--topic <tag>] [--thread <id>]
@@ -278,7 +281,7 @@ Env: MBX_HOME (default ~/.local/share/agentmbx), MBX_AGENT (agent name for mcp/h
 const die = (msg) => { throw Object.assign(new Error(msg), { code: "USAGE_ERROR" }); };
 /** TBD-READ: 6 = no owner inbox-read grant covers this lease-free read (OWNER_GRANT_REQUIRED), or it is metadata-only (OWNER_GRANT_SCOPE). */
 /** TBD-SEND: STORE_BUSY (5, after SQLITE_BUSY) means the store stayed locked past the retry deadline and nothing was committed: safe to retry. */
-const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6, WAIT_TIMEOUT: 7 };
+const EXIT = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, OWNER_GRANT_REQUIRED: 6, OWNER_GRANT_SCOPE: 6, WAIT_TIMEOUT: 7, RECEIPT_TOKEN_EXPIRED: 8, RECEIPT_TOKEN_REVOKED: 8 };
 // T313: every CLI with a statusline adapter (STATUSLINE_CLIS, src/harness/registry.ts). Session files are namespaced by
 // these names, so a statusline can never read another CLI's snapshot.
 /** Help lines for one command (`agentmbx <cmd> --help`). */
@@ -544,7 +547,7 @@ async function run(argv) {
             project: { type: "string", multiple: true }, since: { type: "string" }, policy: { type: "string" }, "wait-ms": { type: "string" }, "expected-epoch": { type: "string" }, "expected-generation": { type: "string" }, "request-id": { type: "string" }, "release-for": { type: "string" }, "store-dir": { type: "string" }, "trust-proxy": { type: "boolean" },
             "older-than": { type: "string" }, "budget-ms": { type: "string" }, minutes: { type: "string" }, apply: { type: "boolean" }, days: { type: "string" }, fix: { type: "boolean" }, processes: { type: "boolean" }, key: { type: "string" },
             deadline: { type: "string" }, "require-idle-wake": { type: "boolean" }, "exclude": { type: "string" }, plan: { type: "boolean" },
-            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, api: { type: "string" }, org: { type: "string" }, user: { type: "string" }, nonce: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" },
+            "base-url": { type: "string" }, "no-browser": { type: "boolean" }, "print-host-jwk": { type: "boolean" }, "from-cleo": { type: "boolean" }, standalone: { type: "boolean" }, relay: { type: "string" }, "agent-key": { type: "string" }, "max-lease": { type: "string" }, enrolment: { type: "string" }, "api-url": { type: "string" }, api: { type: "string" }, org: { type: "string" }, user: { type: "string" }, nonce: { type: "string" }, token: { type: "string" }, wait: { type: "string" }, "receipt-token": { type: "boolean" }, "receipt-token-ttl": { type: "string" }, "token-file": { type: "string" }, "revoke-token": { type: "boolean" },
             before: { type: "string" }, preview: { type: "boolean" }, undo: { type: "string" }, office: { type: "boolean" }, backlog: { type: "boolean" },
             target: { type: "string" }, seq: { type: "string" }, via: { type: "string" }, "no-cleo": { type: "boolean" }, states: { type: "string" }
         } });
@@ -1402,12 +1405,15 @@ async function run(argv) {
             if (pos.length)
                 die(`unexpected argument ${JSON.stringify(pos[0])}: pass the body with -m "...", --body-file <f> or stdin`);
             const body = str("m") ?? (str("body-file") ? readFileSync(str("body-file"), "utf8") : stdinIsTTY() ? "" : readStdin());
+            const tokenTtl = str("receipt-token-ttl");
+            if (tokenTtl !== undefined && !/^\d+\s*[mhd]$/.test(tokenTtl.trim()))
+                die("--receipt-token-ttl must be a time such as 30m, 24h or 7d");
             // The send path itself (lease, taint, idempotency, receipt token, busy retry, unverified fallback) lives in
             // src/core.ts, which agentmbx/core exports, so the CLI and in-process callers (CLEO) share one implementation.
             const r = sendMessage(node, { to: str("to"), project: sendProject(o), subject: str("subject"), body, kind: str("kind"),
                 replyTo: str("reply-to"), needsReply: !!o["needs-reply"], urgent: !!o.urgent, onBehalfOf: str("on-behalf-of"), refs: o.ref ?? [],
                 origin: originArg, payload, context: str("context"), sources: o.source, idempotencyKey: str("idempotency-key"),
-                receiptToken: !!o["receipt-token"], newMailbox: !!o["new-mailbox"], mailbox: { lifetime: str("mailbox-lifetime"), role: str("mailbox-role"), task: str("mailbox-task") },
+                receiptToken: !!o["receipt-token"], ...(tokenTtl ? { receiptTokenTtlMs: parseTtl(tokenTtl) } : {}), newMailbox: !!o["new-mailbox"], mailbox: { lifetime: str("mailbox-lifetime"), role: str("mailbox-role"), task: str("mailbox-task") },
                 as: str("as") ?? (process.env.MBX_AGENT || undefined), cli: str("cli"), session: str("session"), fallbackSender: as });
             if (r.duplicate) {
                 process.stderr.write(`warning: already sent as ${r.id} (same idempotency key); nothing new was sent\n`);
@@ -1501,21 +1507,42 @@ async function run(argv) {
             const id = pos[0] ?? die("receipts needs a message id");
             if (pos.length > 1)
                 die("receipts takes one message id");
-            const token = str("token"), wait = str("wait");
-            if (wait !== undefined && !["delivered", "read", "acked"].includes(wait))
-                die("--wait must be delivered, read or acked");
+            const tokenFile = str("token-file"), wait = str("wait");
+            if (tokenFile !== undefined && str("token") !== undefined)
+                die("give --token or --token-file, not both");
+            const token = tokenFile === undefined ? str("token") : (tokenFile === "-" ? readStdin() : readFileSync(tokenFile, "utf8")).trim();
+            if (wait !== undefined && !["delivered", "read", "acked", "replied"].includes(wait))
+                die("--wait must be delivered, read, acked or replied");
             if (token !== undefined && (str("as") || str("cli") || str("session")))
                 die("--token replaces --as/--cli/--session");
             const waitMs = Number(str("wait-ms") ?? 60000);
             if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 3_600_000)
                 die("--wait-ms must be 0-3600000");
+            if (o["revoke-token"]) {
+                if (wait !== undefined)
+                    die("--revoke-token takes no --wait");
+                let ended;
+                if (token !== undefined)
+                    ended = node.store.tx(() => revokeReceiptToken(node, id, { token }, "token holder"));
+                else
+                    try {
+                        ended = withCliIdentity(node, sel, (me) => revokeReceiptToken(node, id, { sender: me.split("@")[0] }, me));
+                    }
+                    catch (e) {
+                        // The owner needs no lease, but must be at a terminal outside an agent session.
+                        if (e.code !== "IDENTITY_NO_CALLER_LEASE" || str("as") || str("cli") || str("session") || !process.stdin.isTTY || !process.stdout.isTTY)
+                            throw e;
+                        ended = node.store.tx(() => revokeReceiptToken(node, id, { owner: true }, "owner at a terminal"));
+                    }
+                return console.log(o.json ? JSON.stringify({ id, revoked: ended }) : ended ? "receipt token revoked" : "no receipt token to revoke");
+            }
             const look = () => token !== undefined
                 ? node.store.readTx(() => messageReceipts(node, id, { token })) // read-only: never take the writer slot
                 : withCliIdentity(node, { ...sel, readOnly: true }, (me) => messageReceipts(node, id, { sender: me.split("@")[0] }));
             const { receipts: x, done } = await waitForReceipts(look, wait, waitMs, (e) => isStoreBusy(e) || e.code === "STORE_BUSY");
             console.log(o.json ? JSON.stringify(wait ? { ...x, wait: { state: wait, reached: done } } : x) : receiptsText(x));
             if (!done) {
-                process.stderr.write(`agentmbx: not every recipient reached ${wait} within ${waitMs} ms\n`);
+                process.stderr.write(wait === "replied" ? `agentmbx: no reply within ${waitMs} ms\n` : `agentmbx: not every recipient reached ${wait} within ${waitMs} ms\n`);
                 process.exitCode = EXIT.WAIT_TIMEOUT;
             }
             return;

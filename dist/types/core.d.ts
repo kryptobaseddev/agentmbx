@@ -21,6 +21,7 @@ export declare const EXIT_CODES: {
     readonly STORE_BUSY: 5;
     readonly REFUSED: 6;
     readonly WAIT_TIMEOUT: 7;
+    readonly TOKEN_ENDED: 8;
 };
 /** One stable error shape thrown by every public core call. code is the original machine-readable reason (USAGE_ERROR,
  *  STORE_BUSY, UNKNOWN_RECIPIENT, IDENTITY_*, IDEMPOTENT_DUPLICATE, ...); exit and exitCode are the CLI's exit code for it;
@@ -35,7 +36,7 @@ export declare class MbxError extends Error {
 export declare const isMbxError: (error: unknown) => error is MbxError;
 /**
  * The CLI exit code for any error, the same mapping cliError uses: 5 STORE_BUSY (StoreBusyError or a raw SQLITE_BUSY/LOCKED),
- * 2 usage, 3 NOT_FOUND, 4 AMBIGUOUS_RECIPIENT, 6 owner-grant refusals, 7 WAIT_TIMEOUT, and 1 for everything else, which is
+ * 2 usage, 3 NOT_FOUND, 4 AMBIGUOUS_RECIPIENT, 6 owner-grant refusals, 7 WAIT_TIMEOUT, 8 an expired or revoked receipt token, and 1 for everything else, which is
  * what the CLI exits with for UNKNOWN_RECIPIENT, every IDENTITY_* refusal, EMPTY_BODY, URGENT_* and IDEMPOTENT_DUPLICATE.
  */
 export declare function exitCodeFor(error: unknown): number;
@@ -67,6 +68,8 @@ export interface SendInput extends Selection {
     idempotencyKey?: string;
     /** Ask for a receipt token under a lease (a lease-free send always gets one). */
     receiptToken?: boolean;
+    /** T1198: the receipt token of this send ends after this many milliseconds (1 minute to 365 days). Asks for a token too. */
+    receiptTokenTtlMs?: number;
     /** Allow mail for a mailbox that does not exist yet (CLI --new-mailbox). */
     newMailbox?: boolean;
     /** T1162: what the recipient mailbox is (CLI --mailbox-lifetime, --mailbox-role, --mailbox-task). Needs newMailbox and exactly

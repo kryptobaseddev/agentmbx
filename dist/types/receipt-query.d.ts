@@ -1,9 +1,10 @@
 import type { MbxNode } from "./node.ts";
 import { type DeliveryReceipt, type ReceiptTruth } from "./receipts.ts";
-export type WaitState = "delivered" | "read" | "acked";
-/** A per-message bearer token for lease-free receipt queries. Only its SHA-256 is stored. Must run in the send's transaction. */
-export declare function issueReceiptToken(node: MbxNode, msgId: string): string;
-/** True when the message was given a receipt token (the token itself is not recoverable: only its hash is stored). */
+export type WaitState = "delivered" | "read" | "acked" | "replied";
+/** A per-message bearer token for lease-free receipt queries. Only its SHA-256 is stored. Must run in the send's transaction.
+ *  Without ttlMs a token issued again keeps the end of the earlier one. */
+export declare function issueReceiptToken(node: MbxNode, msgId: string, ttlMs?: number): string;
+/** True when the message has a receipt token that was not revoked (the token itself is not recoverable: only its hash is stored). */
 export declare function hasReceiptToken(node: MbxNode, msgId: string): boolean;
 /**
  * scope: "recipient-host" = signed by the recipient's own (paired) host, so it is evidence to a third party.
@@ -34,17 +35,28 @@ export interface MessageReceipts {
         read: number;
         acked: number;
     };
+    /** Direct replies to this message that its sender got, oldest first. */
+    replies: {
+        id: string;
+        from: string;
+        ts: string;
+    }[];
 }
-/** Receipts for one message this host sent, for its sender (by lease) or the holder of its receipt token. Unknown or foreign: NOT_FOUND. */
-export declare function messageReceipts(node: MbxNode, id: string, access: {
+type Access = {
     sender: string;
 } | {
     token: string;
-}): MessageReceipts;
-/** True once every recipient row reached `state` (read also counts acked). */
+};
+/** Ends a message's receipt token for its sender, its holder, or the owner at a terminal. False: there was none to end. */
+export declare function revokeReceiptToken(node: MbxNode, id: string, access: Access | {
+    owner: true;
+}, by: string): boolean;
+/** Receipts for one message this host sent, and the replies its sender got. */
+export declare function messageReceipts(node: MbxNode, id: string, access: Access): MessageReceipts;
+/** True once every recipient row reached `state` (read also counts acked); "replied": once one reply came. */
 export declare const reached: (x: MessageReceipts, state: WaitState) => boolean;
 /**
- * Poll `look` until every recipient reaches `state` or `waitMs` passes. T782: a store that is locked for a moment
+ * Poll `look` until `state` is reached (see reached) or `waitMs` passes. T782: a store that is locked for a moment
  * mid-wait is not the answer, so a busy poll keeps the last receipts and polls again; any other error still throws.
  */
 export declare function waitForReceipts(look: () => MessageReceipts, state: WaitState | undefined, waitMs: number, busy: (e: unknown) => boolean, sleep?: (ms: number) => Promise<void>): Promise<{
@@ -52,3 +64,4 @@ export declare function waitForReceipts(look: () => MessageReceipts, state: Wait
     done: boolean;
 }>;
 export declare function receiptsText(x: MessageReceipts): string;
+export {};
