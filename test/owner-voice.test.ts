@@ -150,7 +150,7 @@ test("T1191: Nexus cannot be asked: it waits, is checked later, and expires alou
   const late = await w.order({ iat: w.now - 2 * H, exp: w.now - H });
   await w.check();
   assert.match(w.shown(late.id), /came too late to be checked.*answer that it expired/s);
-  const done = await w.order({ iat: w.now - 2 * H, exp: w.now + 300 });
+  const done = await w.order({ exp: w.now + 300 });
   w.n.voice = w.list();
   await w.check();
   const ok = w.node.authorityFor(w.row(done.id), "bob");
@@ -298,6 +298,15 @@ test("T1193: an order that still waits for its check, and a record from before p
   assert.match(w.shown(m.id), /authority: none/, "nor without one");
   w.node.store.set("owner-voice:pin", JSON.stringify({ account: "acct-1", origin: SITE.origin, approver: w.p.approver, at: new Date().toISOString() }));
   assert.equal(ownerVoiceStatus(w.node, w.deps).enabled, false, "a pin without an id is off");
+});
+
+test("T1194: an order sent before orders were turned on here, and only now arriving, is refused", async (t) => {
+  const w = await world(t), slow = await w.order({ iat: w.now - H });
+  await w.check();
+  assert.match(w.shown(slow.id), /authority: none .*sent before orders from Cleo Nexus were turned on/);
+  const close = await w.order({ iat: w.now - 60_000 }); // within the allowed clock difference
+  await w.check();
+  assert.match(w.shown(close.id), /authority: OWNER/);
 });
 
 test("T1193: a lead's forward and a reader on the owner's inbox grant see the mail, never an order", async (t) => {

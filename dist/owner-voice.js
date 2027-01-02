@@ -232,6 +232,11 @@ export async function ownerVoiceTick(node, deps = {}) {
             refuse(wait.pin === null ? "it came before orders from Cleo Nexus were turned on at this computer" : "orders from Cleo Nexus were turned off at this computer since");
             continue;
         }
+        // Sent before this was turned on, for example before the owner turned it off and on again, and slow to arrive.
+        if (Date.parse(c.iat) < Date.parse(pin.at) - SKEW_MS) {
+            refuse("it was sent before orders from Cleo Nexus were turned on at this computer");
+            continue;
+        }
         // Not checked is never admitted; asked again until the message expires.
         const later = () => node.store.set(WAIT + id, JSON.stringify({ ...wait, next: now() + Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** Math.min(wait.tries, 6)), tries: wait.tries + 1 }));
         let keys, current;
