@@ -1404,10 +1404,10 @@ export class MbxNode {
   }
 
   /**
-   * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+   * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour (or `pressingMs`) that is
    * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
    */
-  inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader = agent, now = Date.now()): { count: number; messages: MessageRow[] } | null {
+  inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader = agent, now = Date.now(), pressingMs = 3_600_000): { count: number; messages: MessageRow[] } | null {
     if (opts.newest || shown.length < (opts.limit ?? 50)) return null;
     const { where, args } = this.inboxFilter(agent, opts);
     const { n } = this.store.db.prepare(`SELECT count(*) n FROM deliveries d JOIN messages m ON m.id=d.msg_id WHERE ${where.join(" AND ")}`).get(...args) as { n: number };
@@ -1418,7 +1418,7 @@ export class MbxNode {
       const e = JSON.parse(m.envelope) as Envelope;
       return e.needs_reply || e.kind === "alert" || addressesHere(this, e, e.meta.mentions).some((x) => names.includes(x));
     };
-    const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - 3_600_000, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
+    const recent = this.inbox(agent, { ...opts, newest: true, limit: n, since: new Date(Math.max(now - pressingMs, opts.since ? Date.parse(opts.since) : 0)).toISOString() });
     const extra = [...this.inbox(agent, { ...opts, newest: true, limit: 5 }), ...recent.slice(5).filter(pressing)];
     return { count, messages: [...new Map(extra.map((m) => [m.id, m])).values()].filter((m) => !listed.has(m.id)) };
   }

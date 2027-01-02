@@ -2713,7 +2713,8 @@ async function configureMcp(server, node, startupClosed, p) {
     }, (asked) => {
         const { agent } = current();
         const options = { ...asked, limit: asked.limit ?? 30, ...(asked.closed ? { newest: true } : {}) };
-        const office = { ...options, limit: asked.limit ?? 10 }; // T744: an old project backlog does not fill every inbox read
+        // T744: an old project backlog does not fill every inbox read; its requests, alerts and urgent mail of the last day are still named.
+        const office = { ...options, limit: asked.limit ?? (options.newest ? 30 : 10) };
         const which = options.closed ? "unanswered self-closed " : options.all ? "" : "unread ";
         const rows = node.inbox(agent, options);
         // T493: the project mailboxes this session leads, as labelled sections. Empty for everyone else, and outside the holder's own lease.
@@ -2729,8 +2730,8 @@ async function configureMcp(server, node, startupClosed, p) {
             ...taskHintFields(JSON.parse(m.envelope).meta?.task_refs), ...sourceFields(m) });
         const left = node.inboxLeftOut(agent, options, rows);
         const leftOut = (l) => l ? { left_out: { count: l.count, messages: l.messages.map(brief) } } : {};
-        const leftText = (l) => l ? `\n${l.count} more not listed above. The newest of them, with urgent mail and requests from the last hour:\n${l.messages.map(describe).join("\n")}` : "";
-        const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, office, s.messages, agent)]));
+        const leftText = (l) => l ? `\n${l.count} more not listed above. The newest of them, with recent urgent mail and requests:\n${l.messages.map(describe).join("\n")}` : "";
+        const officeLeft = new Map(sections.map((s) => [s.project.slot, node.inboxLeftOut(s.project.slot, office, s.messages, agent, Date.now(), asked.limit ? undefined : 86_400_000)]));
         const projectOut = sections.length ? { project_inboxes: sections.map((s) => ({ project: projectName(s.project), key: s.project.key, unread: s.unread, messages: s.messages.map(brief), ...leftOut(officeLeft.get(s.project.slot)) })) } : {};
         const projectText = sections.map((s) => `Project mailbox ${projectName(s.project)} (${s.unread} unread; stored once for the project, you read it as its lead):${s.messages.length ? `\n${s.messages.map(describe).join("\n")}${leftText(officeLeft.get(s.project.slot))}` : "\n(nothing)"}`);
         if (!rows.length && !sections.some((s) => s.messages.length))

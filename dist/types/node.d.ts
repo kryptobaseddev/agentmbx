@@ -502,10 +502,10 @@ export declare class MbxNode {
     private inboxFilter;
     inbox(agent: string, opts?: InboxOptions): MessageRow[];
     /**
-     * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour that is
+     * T1167: what a full, oldest-first page left out: how many, and of those the newest five plus everything from the last hour (or `pressingMs`) that is
      * urgent (for the mailbox or its `reader`), an alert or needs a reply, newest first. Null when the page holds everything or was asked for newest first.
      */
-    inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader?: string, now?: number): {
+    inboxLeftOut(agent: string, opts: InboxOptions, shown: MessageRow[], reader?: string, now?: number, pressingMs?: number): {
         count: number;
         messages: MessageRow[];
     } | null;

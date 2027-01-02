@@ -663,8 +663,8 @@ export function hasClass(db: DatabaseSync, agent: string, host: string, cls: Pol
 
 const hhmm = (iso: string) => iso.slice(0, 16).replace("T", " ") + "Z";
 
-/** T744: `a` allows everything `b` does, in the same projects, for at least as long and as deep. Nothing is merged: `b` is only not repeated. */
-const covers = (a: Grant, b: Grant): boolean => b.classes.every((c) => a.classes.includes(c)) && maxHopFor(a.level) >= maxHopFor(b.level)
+/** T744: `a` allows everything `b` does, at the same or a higher level, in the same projects, for at least as long and as deep. Nothing is merged: `b` is only not repeated. */
+const covers = (a: Grant, b: Grant): boolean => b.classes.every((c) => a.classes.includes(c)) && LEVELS.indexOf(a.level) >= LEVELS.indexOf(b.level) && maxHopFor(a.level) >= maxHopFor(b.level)
   && (a.exp === null || b.exp !== null && Date.parse(a.exp) >= Date.parse(b.exp))
   && (!a.projects.length ? !b.projects.length : b.projects.length > 0 && b.projects.every((x) => a.projects.includes(x)));
 

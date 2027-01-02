@@ -296,18 +296,27 @@ test("T970 AC1: mbx_project view=office lists the lead's office newest first, me
   assert.deepEqual(states, ["delivered", "delivered"]);
 });
 
-test("T744: without a limit a project section shows its ten oldest and names the rest; an asked limit counts for it too", async (t) => {
+test("T744: without a limit a project section shows its ten oldest and names the rest, a request of some hours ago included", async (t) => {
   const w = world(t);
   w.designate("agentmbx-lead");
-  const sent = Array.from({ length: 12 }, () => w.send(["agentmbx"]));
+  const old = Array.from({ length: 10 }, () => w.send(["agentmbx"]));
+  const asked = w.send(["agentmbx"], { kind: "request", needs_reply: true });
+  const newer = Array.from({ length: 6 }, () => w.send(["agentmbx"]));
   const lead = await w.connect(w.projA);
   await call(lead, "mbx_identity", { action: "claim", name: "agentmbx-lead" });
+  const d = new DatabaseSync(join(w.home, "mbx.db")), ago = (hours: number, i = 0) => new Date(Date.now() - hours * 3_600_000 + i * 1000).toISOString();
+  try {
+    const at = d.prepare("UPDATE messages SET ts=?1, received_at=?1 WHERE id=?2");
+    old.forEach((id, i) => at.run(ago(5, i), id)); at.run(ago(3), asked);
+  } finally { d.close(); }
   const section = async (args = {}) => json(await call(lead, "mbx_inbox", args)).project_inboxes[0];
-  const short = await section(), full = await section({ limit: 30 });
-  assert.deepEqual(short.messages.map((m: Row) => m.id), sent.slice(0, 10));
-  assert.equal(short.unread, 12); assert.equal(short.left_out.count, 2);
-  assert.deepEqual(short.left_out.messages.map((m: Row) => m.id), sent.slice(10).reverse());
-  assert.deepEqual(full.messages.map((m: Row) => m.id), sent); assert.equal(full.left_out, undefined);
+  const ids = (rows: Row[]) => rows.map((m) => m.id);
+  const short = await section(), full = await section({ limit: 30 }), newest = await section({ newest: true });
+  assert.deepEqual(ids(short.messages), old);
+  assert.equal(short.unread, 17); assert.equal(short.left_out.count, 7);
+  assert.deepEqual(ids(short.left_out.messages), [...newer.slice(1).reverse(), asked], "the request is older than an hour and not among the newest five");
+  assert.deepEqual(ids(full.messages), [...old, asked, ...newer]); assert.equal(full.left_out, undefined);
+  assert.equal(newest.messages.length, 17, "newest first names nothing left out, so it keeps the longer page");
 });
 
 test("T1167: a cut project section names urgent mail sent to the project alias, and shows no slot of any project", async (t) => {

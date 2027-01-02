@@ -335,7 +335,7 @@ test("unverified sender cannot borrow an owner policy for the claimed name", () 
 
 test("T744: the policy line leaves out only a grant that another shown grant covers completely", () => {
   const all = ["read", "edit", "outward-reversible", "outward", "permissions"] as const, some = all.slice(0, 3);
-  const grant = (id: string, level: "collaborate" | "yolo", classes: readonly string[], exp: string | null, projects: string[] = []) => ({ id, level, classes, exp, projects });
+  const grant = (id: string, level: "collaborate" | "autonomous" | "yolo", classes: readonly string[], exp: string | null, projects: string[] = []) => ({ id, level, classes, exp, projects });
   const shown = (...grants: ReturnType<typeof grant>[]) => {
     const line = policyLine({ level: "yolo", classes: [], ids: grants.map((g) => g.id), exp: null, projects: [], grants, notes: [] } as unknown as Parameters<typeof policyLine>[0]);
     return grants.map((g) => g.id).filter((id) => line.includes(`owner-signed ${id}`));
@@ -344,6 +344,7 @@ test("T744: the policy line leaves out only a grant that another shown grant cov
   const narrow = grant("NARROW", "collaborate", some, day(11));
   assert.deepEqual(shown(narrow, grant("WIDEST", "yolo", all, null)), ["WIDEST"]);
   assert.deepEqual(shown(narrow, grant("SAMEAS", "collaborate", some, day(11))), ["NARROW"], "one of two equal grants stays");
+  assert.deepEqual(shown(narrow, grant("HIGHER", "autonomous", some, day(5))), ["NARROW", "HIGHER"], "a lower level never hides a higher one");
   assert.deepEqual(shown(narrow, grant("SHORTR", "yolo", all, day(5))), ["NARROW", "SHORTR"], "the narrower grant lasts longer");
   assert.deepEqual(shown(narrow, grant("ONEDIR", "yolo", all, null, ["/a"])), ["NARROW", "ONEDIR"], "the wider grant covers one folder only");
   assert.deepEqual(shown(grant("INSIDE", "collaborate", some, day(11), ["/a"]), grant("SESSIO", "yolo", all, null)), ["INSIDE", "SESSIO"], "a named folder is not the session's project");
