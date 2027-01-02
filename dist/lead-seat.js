@@ -460,7 +460,8 @@ export function appointLead(node, o) {
         const state = leadState(node, o.project, now, probe);
         if (state.epoch !== o.expectedEpoch)
             fail("LEAD_EPOCH_STALE", `the lead seat of ${key} is at epoch ${state.epoch}, not ${o.expectedEpoch}`);
-        if (state.state === "live")
+        const gives = o.returning && state.state === "live" && state.head?.authority === "mode" && state.head.agent !== o.agent && o.returning();
+        if (state.state === "live" && !gives)
             fail("LEAD_SEAT_HELD", `${state.head.agent}@${state.head.host} holds the lead seat live at epoch ${state.epoch}`);
         // D049/D050: succession replaces a stale lead, never one that is merely unseen from here or a verification fault.
         if (state.state === "stale" && state.liveness && ["stale", "dead", "pid-reused"].includes(state.liveness.state) && !provenDead(state.liveness)
@@ -470,7 +471,7 @@ export function appointLead(node, o) {
             fail("LEAD_SEAT_UNKNOWN", `the lead's liveness is unknown here (${state.reason}); only the owner (lead set) can replace it`);
         if (state.evidence === "unverified")
             fail("LEAD_SEAT_FAULT", `${state.reason}; only the owner (lead set) can replace it`);
-        const control = state.state === "stale" ? "lead.replace-stale" : "lead.fill-vacancy";
+        const control = state.state === "stale" || gives ? "lead.replace-stale" : "lead.fill-vacancy";
         const decision = modeDecision(state.mode, control);
         if (decision.approval !== "mode")
             fail("LEAD_MODE_DENIED", `${control} needs the owner's approval: ${decision.reason}`);

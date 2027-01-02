@@ -255,6 +255,77 @@ test("T1189 cleocode regression: the only live member is a worker; the seat of t
   assert.equal(leadState(w.n, w.project, new Date(at), { inspect: w.inspect }).head?.agent, "deputy");
 });
 
+/** old-lead was replaced by next while its chat was closed; `comeBack` opens a chat under its name again. */
+function replaced(t: TestContext, mode: LeadMode = "yolo") {
+  const w = world(t);
+  w.mode(mode);
+  w.staleHead("old-lead");
+  const at = w.T0 + 1_800 * S;
+  w.member("next", { at });
+  w.procs.set(HEAD_PID, { alive: false, start: null });
+  assert.deepEqual([w.pass(at)[0]!.outcome, w.pass(at)[0]!.outcome], ["appointed", "held"]);
+  const later = at + 60 * S;
+  const comeBack = (sessionId = "s-old-lead") => {
+    w.procs.set(HEAD_PID + 1, { alive: true, start: "back-birth" }); w.set(later);
+    w.leases().claim("old-lead", { pid: HEAD_PID + 1, start: "back-birth", keyFp: fingerprint(generateKeyPair().publicKey), cli: "claude", sessionId });
+    w.n.store.set(activityKey("old-lead"), JSON.stringify({ at: later, shared: false }));
+  };
+  const stay = () => w.n.store.db.prepare("UPDATE identity_leases SET heartbeat_at=? WHERE name='next'").run(later);
+  const head = () => leadState(w.n, w.project, new Date(later), { inspect: w.inspect }).head?.agent;
+  return { ...w, later, comeBack, stay, head };
+}
+
+test("T1190: the replaced lead is back in the same session: the seat returns to it once, and both are told", t => {
+  for (const mode of ["yolo", "balanced"] as const) {
+    const w = replaced(t, mode);
+    w.stay();
+    assert.equal(w.pass(w.later)[0]!.outcome, "held", "nobody is back yet");
+    w.comeBack();
+    const r = w.pass(w.later)[0]!;
+    assert.deepEqual([r.outcome, r.agent, r.epoch, r.notify], ["appointed", "old-lead", 3, mode === "yolo" ? "audit" : "digest"]);
+    assert.deepEqual(w.seatRows(), ["1:owner", "2:appointment", "3:appointment"]);
+    assert.equal(w.head(), "old-lead");
+    const a = w.audits("lead.succession").at(-1)!;
+    assert.deepEqual([a.outcome, a.agent, a.from], ["returned", "old-lead@alpha", "next@alpha"]);
+    for (const name of ["old-lead", "next"]) assert.ok(w.n.inbox(name).some((m) => /^old-lead leads .* again$/.test(m.subject)), name);
+    assert.equal(w.pass(w.later)[0]!.outcome, "held", "once");
+    assert.equal(w.seatRows().length, 3);
+  }
+});
+
+test("T1190: another session under the same name, or a head the owner set, changes nothing", t => {
+  const other = replaced(t);
+  other.stay(); other.comeBack("another-session");
+  assert.equal(other.pass(other.later)[0]!.outcome, "held");
+  assert.equal(other.head(), "next");
+  const owned = replaced(t);
+  owned.stay(); owned.lead("next"); owned.comeBack();
+  assert.equal(owned.pass(owned.later)[0]!.outcome, "held");
+  assert.deepEqual([owned.head(), owned.seatRows().at(-1)], ["next", "3:owner"]);
+});
+
+test("T1190: a head that has acted as lead keeps the seat and the owner is told once; strict asks too", t => {
+  const audit = (w: ReturnType<typeof replaced>, event: string, detail: object) => w.n.store.db.prepare("INSERT INTO audit (at,event,detail) VALUES (?,?,?)").run(new Date(w.later).toISOString(), event, JSON.stringify(detail));
+  const acts: [string, (w: ReturnType<typeof replaced>) => void][] = [
+    ["opened office mail", (w) => { const { envelope } = w.n.send({ from: "boss", to: ["lead"], subject: "s", body: "b", kind: "request", project: w.project });
+      assert.equal(w.n.store.db.prepare("UPDATE deliveries SET state='read', updated_at=? WHERE msg_id=? AND agent=?").run(new Date(w.later).toISOString(), envelope.id, w.office).changes, 1); }],
+    ["forwarded mail", (w) => { audit(w, "message.forwarded", { by: "next@alpha" }); }],
+    ["set a mailbox kind", (w) => { audit(w, "mailbox.kind", { name: "x", by: "next" }); }],
+  ];
+  for (const [what, act] of acts) {
+    const w = replaced(t);
+    w.stay(); act(w); w.comeBack();
+    const r = w.pass(w.later)[0]!;
+    assert.deepEqual([r.outcome, r.agent, r.notify], ["approval-needed", "old-lead", "owner-request"], what);
+    assert.match(r.reason, /next has acted as lead since/, what);
+    assert.deepEqual([w.head(), w.pass(w.later)[0]!.outcome], ["next", "held"], `${what}: asked once`);
+  }
+  const strict = replaced(t);
+  strict.stay(); strict.mode("strict"); strict.comeBack();
+  assert.equal(strict.pass(strict.later)[0]!.outcome, "approval-needed");
+  assert.equal(strict.head(), "next");
+});
+
 test("T594 AC2/AC4: a stale lead is replaced at 1800 s after its last heartbeat (1799 s holds) at epoch + 1, never by an older record", t => {
   const w = world(t);
   w.mode("balanced");

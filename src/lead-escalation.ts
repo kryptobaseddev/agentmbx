@@ -386,7 +386,7 @@ export function deliverOwnerDigest(node: MbxNode, now = Date.now()): string | nu
     if (d.notify !== "digest" && d.notify !== "owner-request") continue;
     if (r.event === "project.cutover" && (d.step !== "finalized" || d.default)) continue; // the promotion keep rides on its appointment
     const p = String(d.project ?? d.key ?? "");
-    const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
+    const line = r.event === "lead.succession" ? (d.outcome === "appointed" ? `${p}: ${d.agent} appointed lead (${d.control}, epoch ${d.epoch})` : d.outcome === "returned" ? `${p}: ${d.agent} is back and leads again instead of ${d.from} (epoch ${d.epoch})` : `${p}: approve ${d.control} of ${d.candidate} (epoch ${d.epoch}): agentmbx lead set ${String(d.candidate ?? "").split("@")[0]} --project ${p}`)
       : r.event === "project.cutover" ? `${p}: ${d.op} ${d.source}${d.dest ? ` -> ${d.dest}` : ""}: ${d.outcome}`
         : r.event === "lead.episode" && d.next ? `${p}: not over: ${d.reason} episode closed, now ${d.next}`
           : r.event === "lead.episode" && d.old ? `${p}: no unread mail raises the alarm any more; still unread and only counted: ${d.old} forwarded, older than 7 days (${d.reason} episode closed)`
