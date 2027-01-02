@@ -134,16 +134,26 @@ export async function signRelayRequest(i: SignRelayRequestInput): Promise<Record
 }
 
 // ---- low-level HTTP --------------------------------------------------------------------------------------------------------
-export type RelayFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect?: "error" }) => Promise<{ status: number; json(): Promise<unknown>; text?(): Promise<string> }>;
+export type RelayFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal; redirect?: "error" }) => Promise<{ status: number; json(): Promise<unknown>; text?(): Promise<string>; headers?: { get(name: string): string | null } }>;
 export interface RelayContext { relayUrl: string; project: string; host: string; hostKey: HostKey; grant?: string; fetch?: RelayFetch; timeoutMs?: number }
 
-/** A relay answer other than 200. code/epoch/head_seq are copied from the relay's JSON when present (409 EPOCH: pull again from 0). */
+const MAX_RETRY_AFTER_MS = 3_600_000;
+/** A Retry-After header in ms: seconds or an HTTP date, capped at 1 h. Null when it is absent, unreadable or already over. */
+export function retryAfterMs(v: string | null | undefined, now = Date.now()): number | null {
+  if (!v) return null;
+  const s = Number(v);
+  const ms = Number.isFinite(s) ? s * 1000 : Date.parse(v) - now;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : null;
+}
+
+/** A relay answer other than 200. code/epoch/head_seq are copied from the relay's JSON when present (409 EPOCH: pull again from 0).
+ *  retryAfterMs is the relay's Retry-After (429): call again no sooner than that. Null when the relay named no wait. */
 export class RelayError extends Error {
-  readonly status: number; readonly code: string | null; readonly epoch: string | null; readonly head_seq: number | null; readonly body: unknown;
-  constructor(status: number, body: unknown, what: string) {
+  readonly status: number; readonly code: string | null; readonly epoch: string | null; readonly head_seq: number | null; readonly body: unknown; readonly retryAfterMs: number | null;
+  constructor(status: number, body: unknown, what: string, retryAfter: number | null = null) {
     const j = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
     super("relay " + what + " answered " + status + (typeof j.error === "string" ? ": " + j.error.slice(0, 300) : ""));
-    this.name = "RelayError"; this.status = status; this.body = body;
+    this.name = "RelayError"; this.status = status; this.body = body; this.retryAfterMs = retryAfter;
     this.code = typeof j.code === "string" ? j.code : status === 409 ? "EPOCH" : null;
     this.epoch = typeof j.epoch === "string" ? j.epoch : null;
     this.head_seq = typeof j.head_seq === "number" ? j.head_seq : null;
@@ -160,18 +170,18 @@ export function relayBase(relayUrl: string, project: string): string {
   return b.endsWith("/p/" + project) ? b : b + "/p/" + project;
 }
 
-async function call(ctx: RelayContext, method: "GET" | "POST", pathAndQuery: string, obj: unknown, what: string, signed = true): Promise<{ status: number; json: unknown }> {
+async function call(ctx: RelayContext, method: "GET" | "POST", pathAndQuery: string, obj: unknown, what: string, signed = true): Promise<{ status: number; json: unknown; retryAfter: number | null }> {
   const f: RelayFetch = ctx.fetch ?? (globalThis.fetch as unknown as RelayFetch);
   const path = normalizePathAndQuery(pathAndQuery);
   const body = obj === undefined ? "" : JSON.stringify(obj);
   const headers = signed ? await signRelayRequest({ method, pathAndQuery: path, body, host: ctx.host, hostKey: ctx.hostKey, grant: ctx.grant }) : { "content-type": "application/json" };
   const res = await f(relayBase(ctx.relayUrl, ctx.project) + path, { method, headers, ...(body ? { body } : {}), signal: AbortSignal.timeout(ctx.timeoutMs ?? 15_000), redirect: "error" });
   const json = await res.json().catch(() => null);
-  return { status: res.status, json };
+  return { status: res.status, json, retryAfter: retryAfterMs(res.headers?.get("retry-after")) };
 }
 async function ok<T>(ctx: RelayContext, method: "GET" | "POST", path: string, obj: unknown, what: string, signed = true): Promise<T> {
   const r = await call(ctx, method, path, obj, what, signed);
-  if (r.status !== 200) throw new RelayError(r.status, r.json, what);
+  if (r.status !== 200) throw new RelayError(r.status, r.json, what, r.retryAfter);
   return r.json as T;
 }
 
@@ -223,7 +233,7 @@ export async function getEncKey(ctx: RelayContext, q: { pubkey: string } | { hos
   const p = "pubkey" in q ? new URLSearchParams({ pubkey: q.pubkey }) : new URLSearchParams({ host: q.host });
   const r = await call(ctx, "GET", "/v2/relay/enc-key?" + p.toString(), undefined, "enc-key");
   if (r.status === 404) return null;
-  if (r.status !== 200) throw new RelayError(r.status, r.json, "enc-key");
+  if (r.status !== 200) throw new RelayError(r.status, r.json, "enc-key", r.retryAfter);
   return r.json as EncKeyAnswer;
 }
 /** The recipient's X25519 key only from a signed, current v2 ad by the PINNED host key (agentmbx encFromRelayAnswer); never a v1 ad. */

@@ -76,6 +76,9 @@ export type RelayFetch = (url: string, init: {
     status: number;
     json(): Promise<unknown>;
     text?(): Promise<string>;
+    headers?: {
+        get(name: string): string | null;
+    };
 }>;
 export interface RelayContext {
     relayUrl: string;
@@ -86,14 +89,18 @@ export interface RelayContext {
     fetch?: RelayFetch;
     timeoutMs?: number;
 }
-/** A relay answer other than 200. code/epoch/head_seq are copied from the relay's JSON when present (409 EPOCH: pull again from 0). */
+/** A Retry-After header in ms: seconds or an HTTP date, capped at 1 h. Null when it is absent, unreadable or already over. */
+export declare function retryAfterMs(v: string | null | undefined, now?: number): number | null;
+/** A relay answer other than 200. code/epoch/head_seq are copied from the relay's JSON when present (409 EPOCH: pull again from 0).
+ *  retryAfterMs is the relay's Retry-After (429): call again no sooner than that. Null when the relay named no wait. */
 export declare class RelayError extends Error {
     readonly status: number;
     readonly code: string | null;
     readonly epoch: string | null;
     readonly head_seq: number | null;
     readonly body: unknown;
-    constructor(status: number, body: unknown, what: string);
+    readonly retryAfterMs: number | null;
+    constructor(status: number, body: unknown, what: string, retryAfter?: number | null);
 }
 /** The project base URL: relayUrl (an origin) + /p/<project>, or relayUrl itself when it already ends in /p/<project>. */
 export declare function relayBase(relayUrl: string, project: string): string;
