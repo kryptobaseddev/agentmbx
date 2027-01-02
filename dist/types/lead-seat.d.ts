@@ -279,6 +279,8 @@ export declare function appointLead(node: MbxNode, o: {
     ttlMs?: number;
     now?: Date;
     claiming?: boolean;
+    /** T1190: the lead before this one is back (lead-succession.ts). Only an appointment made under the mode gives way, and only while this still holds under the write lock. */
+    returning?: () => boolean;
 } & LivenessProbe): {
     appointment: LeadAppointment;
     entry: SeatEntry;

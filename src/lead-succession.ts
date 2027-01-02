@@ -11,7 +11,8 @@ import { appointLead, escalationLadder, LEAD_ESCALATION_DEFAULT, leadLiveness, l
 import { inspectLeaseProcesses, UNKNOWN_PROCESS } from "./identity-leases.ts";
 import type { MbxNode } from "./node.ts";
 import { recordedStartEpochMs, recordedStartMatches } from "./proc.ts";
-import { projectKeysOf, type ProjectMailbox } from "./project-mailbox.ts";
+import { projectKeysOf, projectMailboxByKey, type ProjectMailbox } from "./project-mailbox.ts";
+import { inLedger } from "./project-ledger.ts";
 import { resolveProject } from "./project-key.ts";
 import { isSlotName } from "./project-slot.ts";
 import { recordPromotionKeep } from "./project-inbox.ts";
@@ -175,6 +176,71 @@ export function passProbe(node: MbxNode, inspect?: LivenessProbe["inspect"]): Re
   return { inspect: (pid) => table.get(pid) ?? UNKNOWN_PROCESS };
 }
 
+/** T1190: who led before an automatic replacement, and in which native session. Used once, and only for the epoch it names. */
+interface Returnable { epoch: number; agent: string; cli: string; session_id: string; at: string }
+const returnKey = (key: string) => `lead-return:${key}`;
+const readReturnable = (node: MbxNode, key: string): Returnable | null => { try { return JSON.parse(node.store.get(returnKey(key)) ?? "null") as Returnable | null; } catch { return null; } };
+const dropReturnable = (node: MbxNode, key: string) => node.store.db.prepare("DELETE FROM kv WHERE k=?").run(returnKey(key));
+
+/** Has `agent` done anything a lead does since `since`: opened or settled office mail, given out work in this project, forwarded or moved
+ *  mail, set a control or a mailbox kind? An act for another project it leads counts too: then it keeps the seat and the owner decides. */
+function actedAsLead(node: MbxNode, o: { key: string; project: string; agent: string; since: string }): boolean {
+  const db = node.store.db, address = `${o.agent}@${node.host}`, slot = projectMailboxByKey(node.store, o.key)?.slot;
+  if (slot && db.prepare("SELECT 1 FROM deliveries WHERE agent=? AND state IN ('read','acked') AND updated_at>? LIMIT 1").get(slot, o.since)) return true;
+  const work = db.prepare("SELECT id FROM messages WHERE from_addr=? AND kind IN ('request','task') AND ts>? ORDER BY ts DESC LIMIT 100").all(address, o.since) as { id: string }[];
+  if (work.some((m) => inLedger(node, o.project, m.id))) return true;
+  // A lead's mail move names it as `lead`. Preparing a new ephemeral mailbox counts although anyone may do it: when in doubt the owner decides.
+  return !!db.prepare(`SELECT 1 FROM audit WHERE event IN ('message.forwarded','project.cutover','lead.control','mailbox.kind','identity.forward') AND at>?
+    AND (json_extract(detail,'$.by') IN (?,?) OR json_extract(detail,'$.lead') IN (?,?)) LIMIT 1`).get(o.since, o.agent, address, o.agent, address);
+}
+
+/**
+ * T1190: a host app may close a quiet lead's chat and open it again hours later. When the same native session is back, holding its
+ * mailbox, and the head that replaced it was appointed under the mode and has not acted as lead, the seat returns to it, once. A
+ * head the owner set is never touched; one that has acted keeps the seat, and the owner is told. Null: nothing to return.
+ */
+function returnSeat(node: MbxNode, o: { key: string; project: string; state: ReturnType<typeof leadState>; now: Date; probe: Required<LivenessProbe> }): SuccessionOutcome | null {
+  const { key, project, state: s, now, probe } = o, r = readReturnable(node, key);
+  if (!r) return null;
+  if (s.epoch !== r.epoch || s.head?.authority !== "mode") { dropReturnable(node, key); return null; } // somebody else decided since
+  if (s.state !== "live" || s.head.agent === r.agent) return null;
+  const back = (): boolean => {
+    const l = leadLiveness(node, { agent: r.agent, host: node.host, key, now: now.getTime(), inspect: probe.inspect });
+    return (l.state === "active" || l.state === "idle") && l.session?.cli === r.cli && l.session.session_id === r.session_id && projectKeysOf(node.store, r.agent).includes(key);
+  };
+  if (!back()) return null;
+  const base = { key, project, agent: r.agent, control: "lead.replace-stale" as const }, decision = modeDecision(s.mode, base.control);
+  const ask = (reason: string): SuccessionOutcome => {
+    node.store.tx(() => {
+      if (!readReturnable(node, key)) return; // another pass has asked
+      dropReturnable(node, key);
+      node.store.audit("lead.succession", { key, project, epoch: s.epoch, outcome: "approval-needed", control: base.control, candidate: `${r.agent}@${node.host}`, ranked: [r.agent], notify: "owner-request", reason });
+    });
+    return { ...base, epoch: s.epoch, outcome: "approval-needed", reason, notify: "owner-request" };
+  };
+  if (decision.approval !== "mode") return ask(`${r.agent}, the lead before, is back; ${decision.reason}`);
+  const head = s.head.agent, acted = `${r.agent}, the lead before, is back, but ${head} has acted as lead since ${r.at}`;
+  const hasActed = () => actedAsLead(node, { key, project, agent: head, since: r.at });
+  if (hasActed()) return ask(acted);
+  try {
+    const entry = node.store.tx(() => {
+      const made = appointLead(node, { project, agent: r.agent, expectedEpoch: r.epoch, now, inspect: probe.inspect, returning: () => back() && !hasActed() });
+      dropReturnable(node, key);
+      node.store.audit("lead.succession", { key, project, epoch: made.entry.epoch, outcome: "returned", control: base.control, agent: `${r.agent}@${node.host}`, from: `${head}@${node.host}`, ranked: [r.agent], notify: made.decision.notify });
+      recordPromotionKeep(node, { project, key, agent: r.agent, epoch: made.entry.epoch, head: made.entry.ref, notify: made.decision.notify, now });
+      return made.entry;
+    });
+    try { node.send({ from: "mbx", to: [r.agent, head], kind: "status", subject: `${r.agent} leads ${projectLabelOf(node, key, project)} again`,
+      body: `The session of ${r.agent} had ended and is back. ${head} was appointed automatically in the meantime and had not acted as lead, so the seat returned to ${r.agent} (epoch ${entry.epoch}). ${head} keeps its own mailbox and work and is no longer the lead.` },
+      undefined, undefined, undefined, undefined, { key: `lead-return:${key}:${entry.epoch}` }); } catch { /* the seat has moved; both see it in mbx_whoami */ }
+    return { ...base, epoch: entry.epoch, outcome: "appointed", reason: `${r.agent} is back in the session it led from`, notify: decision.notify };
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    return { ...base, epoch: s.epoch, outcome: code === "LEAD_EPOCH_STALE" || code === "LEAD_SEAT_HELD" ? "lost" : "refused", reason: (e as Error).message };
+  }
+}
+const projectLabelOf = (node: MbxNode, key: string, project: string): string => projectMailboxByKey(node.store, key)?.alias ?? project;
+
 /** A stable key per (project, epoch, candidate): strict records its approval request once per episode, not once a minute. */
 const askKey = (key: string) => `lead-succession-ask:${key}`;
 
@@ -202,6 +268,8 @@ export function runLeadSuccession(node: MbxNode, o: { now?: Date; replaceAfterMs
     const base = { key: box.key, project };
     if (resolveProject(project).key !== box.key) { out.push({ ...base, epoch: 0, outcome: "skipped", reason: `${project} no longer resolves to project ${box.key}` }); continue; }
     const s = leadState(node, project, now, probe);
+    const returned = returnSeat(node, { key: box.key, project, state: s, now, probe });
+    if (returned) { out.push(returned); continue; }
     const plan = planSuccession({ seat: seatViewOf(s), mode: s.mode, candidates: successionCandidates(node, box.key, now.getTime(), probe),
       replaceAfterMs: o.replaceAfterMs ?? escalationLadder(node, box.key).reassign_s * 1000 });
     if (plan.action === "hold") { out.push({ ...base, epoch: s.epoch, outcome: "held", reason: plan.reason, control: plan.control }); continue; }
@@ -223,6 +291,10 @@ export function runLeadSuccession(node: MbxNode, o: { now?: Date; replaceAfterMs
       // Balanced: a digest entry for the owner; yolo: audit only. Both are this one audit row (T596 deliverOwnerDigest sends it).
       node.store.audit("lead.succession", { key: box.key, project, epoch: entry.epoch, outcome: "appointed", control: plan.control, agent: `${plan.agent}@${node.host}`, ranked, notify: decision.notify });
       // T595: the facade promotion default is keep: the appointed persona keeps its lease and inbox; nothing moves.
+      // T1190: remember whom it replaced, in which session, in case that session comes back.
+      if (plan.control === "lead.replace-stale" && s.head && s.liveness?.session && s.head.agent !== plan.agent && !s.liveness.session.session_id.startsWith("mcp-"))
+        node.store.set(returnKey(box.key), JSON.stringify({ epoch: entry.epoch, agent: s.head.agent, ...s.liveness.session, at: entry.at } satisfies Returnable));
+      else dropReturnable(node, box.key);
       recordPromotionKeep(node, { project, key: box.key, agent: plan.agent, epoch: entry.epoch, head: entry.ref, notify: decision.notify, now });
       out.push({ ...base, epoch: entry.epoch, outcome: "appointed", reason: plan.reason, agent: plan.agent, control: plan.control, notify: decision.notify });
     } catch (e) {

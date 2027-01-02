@@ -521,7 +521,9 @@ export function leadStateBrief(node: MbxNode, project: string | undefined, probe
  * that bind is the candidate check (a failed bind rolls this appointment back, and a new name is registered there).
  * Every caller replaces a stale holder only when provenDead (T1031); a claiming lead also reclaims its own seat at once after a proven crash (T1101).
  */
-export function appointLead(node: MbxNode, o: { project: string; agent: string; expectedEpoch: number; ttlMs?: number; now?: Date; claiming?: boolean } & LivenessProbe): { appointment: LeadAppointment; entry: SeatEntry; decision: ModeDecision } {
+export function appointLead(node: MbxNode, o: { project: string; agent: string; expectedEpoch: number; ttlMs?: number; now?: Date; claiming?: boolean;
+  /** T1190: the lead before this one is back (lead-succession.ts). Only an appointment made under the mode gives way, and only while this still holds under the write lock. */
+  returning?: () => boolean } & LivenessProbe): { appointment: LeadAppointment; entry: SeatEntry; decision: ModeDecision } {
   const now = o.now ?? new Date(), ttl = o.ttlMs ?? LEAD_DEFAULT_TTL_MS;
   if (!(ttl > 0) || ttl > LEAD_MAX_TTL_MS) fail("LEAD_TTL", "lead TTL must be between 1 s and 180 days");
   if (!AGENT.safeParse(o.agent).success || (!o.claiming && !node.knownLocalName(o.agent))) fail("LEAD_CANDIDATE", `"${o.agent}" is not an agent on ${node.host}`);
@@ -538,14 +540,15 @@ export function appointLead(node: MbxNode, o: { project: string; agent: string; 
     if (cand && cand.state !== "active" && cand.state !== "idle") fail("LEAD_CANDIDATE", `${o.agent} has no verified live session on ${node.host}: ${cand.reason}`);
     const state = leadState(node, o.project, now, probe);
     if (state.epoch !== o.expectedEpoch) fail("LEAD_EPOCH_STALE", `the lead seat of ${key} is at epoch ${state.epoch}, not ${o.expectedEpoch}`);
-    if (state.state === "live") fail("LEAD_SEAT_HELD", `${state.head!.agent}@${state.head!.host} holds the lead seat live at epoch ${state.epoch}`);
+    const gives = o.returning && state.state === "live" && state.head?.authority === "mode" && state.head.agent !== o.agent && o.returning();
+    if (state.state === "live" && !gives) fail("LEAD_SEAT_HELD", `${state.head!.agent}@${state.head!.host} holds the lead seat live at epoch ${state.epoch}`);
     // D049/D050: succession replaces a stale lead, never one that is merely unseen from here or a verification fault.
     if (state.state === "stale" && state.liveness && ["stale", "dead", "pid-reused"].includes(state.liveness.state) && !provenDead(state.liveness)
       && !(o.claiming && canReclaim(node.store, state, o.agent, probe)))
       fail("LEAD_HOLDER_NOT_DEAD", `succession replaces only a holder proven gone (MCP process gone and its harness session ended): ${state.liveness?.reason ?? state.reason}`);
     if (state.evidence === "unknown") fail("LEAD_SEAT_UNKNOWN", `the lead's liveness is unknown here (${state.reason}); only the owner (lead set) can replace it`);
     if (state.evidence === "unverified") fail("LEAD_SEAT_FAULT", `${state.reason}; only the owner (lead set) can replace it`);
-    const control = state.state === "stale" ? "lead.replace-stale" : "lead.fill-vacancy";
+    const control = state.state === "stale" || gives ? "lead.replace-stale" : "lead.fill-vacancy";
     const decision = modeDecision(state.mode, control);
     if (decision.approval !== "mode") fail("LEAD_MODE_DENIED", `${control} needs the owner's approval: ${decision.reason}`);
     const m = state.mode as EffectiveMode & { mode: "balanced" | "yolo"; id: string };
