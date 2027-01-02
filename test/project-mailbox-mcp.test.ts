@@ -296,6 +296,20 @@ test("T970 AC1: mbx_project view=office lists the lead's office newest first, me
   assert.deepEqual(states, ["delivered", "delivered"]);
 });
 
+test("T744: without a limit a project section shows its ten oldest and names the rest; an asked limit counts for it too", async (t) => {
+  const w = world(t);
+  w.designate("agentmbx-lead");
+  const sent = Array.from({ length: 12 }, () => w.send(["agentmbx"]));
+  const lead = await w.connect(w.projA);
+  await call(lead, "mbx_identity", { action: "claim", name: "agentmbx-lead" });
+  const section = async (args = {}) => json(await call(lead, "mbx_inbox", args)).project_inboxes[0];
+  const short = await section(), full = await section({ limit: 30 });
+  assert.deepEqual(short.messages.map((m: Row) => m.id), sent.slice(0, 10));
+  assert.equal(short.unread, 12); assert.equal(short.left_out.count, 2);
+  assert.deepEqual(short.left_out.messages.map((m: Row) => m.id), sent.slice(10).reverse());
+  assert.deepEqual(full.messages.map((m: Row) => m.id), sent); assert.equal(full.left_out, undefined);
+});
+
 test("T1167: a cut project section names urgent mail sent to the project alias, and shows no slot of any project", async (t) => {
   const w = world(t);
   w.designate("agentmbx-lead"); w.designate("agentmbx-second", w.projB);

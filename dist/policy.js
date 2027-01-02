@@ -705,6 +705,10 @@ export function hasClass(db, agent, host, cls, ctx = {}, now = new Date()) {
     return p ? { ok: true, policy_id: p.id, exp: p.exp } : { ok: false };
 }
 const hhmm = (iso) => iso.slice(0, 16).replace("T", " ") + "Z";
+/** T744: `a` allows everything `b` does, in the same projects, for at least as long and as deep. Nothing is merged: `b` is only not repeated. */
+const covers = (a, b) => b.classes.every((c) => a.classes.includes(c)) && maxHopFor(a.level) >= maxHopFor(b.level)
+    && (a.exp === null || b.exp !== null && Date.parse(a.exp) >= Date.parse(b.exp))
+    && (!a.projects.length ? !b.projects.length : b.projects.length > 0 && b.projects.every((x) => a.projects.includes(x)));
 /** The header line every delivered message carries. A lead segment is not an owner-signed grant, and it is not dropped when relay depth is high. */
 export function policyLine(p) {
     const g = p.lead;
@@ -716,11 +720,12 @@ export function policyLine(p) {
     if (!p.grants.length && !leadSeg)
         return [`policy: ask (policy ${p.ids.map((i) => i.slice(-6)).join(",")} does not cover this message)`,
             ...p.notes.map((n) => `note: ${n}`)].join(" · ");
-    const depth = (grantRow) => p.hop === undefined ? "" : Number.isFinite(maxHopFor(grantRow.level))
-        ? ` · relay depth ${p.hop} of ${maxHopFor(grantRow.level)} (acting grants: no limit)` : ` · relay depth ${p.hop} (no limit for ${grantRow.level})`;
+    // T744: a depth is shown only where a limit applies to it.
+    const depth = (grantRow) => p.hop === undefined || !Number.isFinite(maxHopFor(grantRow.level)) ? ""
+        : ` · relay depth ${p.hop} of ${maxHopFor(grantRow.level)} (acting grants: no limit)`;
     const grant = (grantRow) => `${grantRow.level === "yolo" && grantRow.classes.includes("permissions") ? "YOLO" : grantRow.level} [${grantRow.classes.join(", ") || "reply only"}]`
         + ` in ${grantRow.projects.length ? grantRow.projects.join(", ") : "your session's project"} · owner-signed ${grantRow.id.slice(-6)} · ${grantRow.exp === null ? "never expires" : `expires ${hhmm(grantRow.exp)}`}${depth(grantRow)}`;
-    const owner = p.grants.map(grant).join(" ; ");
+    const owner = p.grants.filter((g, i) => !p.grants.some((o, j) => j !== i && covers(o, g) && (!covers(g, o) || j < i))).map(grant).join(" ; ");
     const head = owner && leadSeg ? `${owner} ; ${leadSeg}` : owner || leadSeg;
     return [`policy: ${head}`, ...p.notes.map((n) => `note: ${n}`)].join(" · ");
 }

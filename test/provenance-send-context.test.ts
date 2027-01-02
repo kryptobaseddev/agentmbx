@@ -169,6 +169,24 @@ test("S3 corrupt retained context and missing active pointers remain unknown wit
   assert.equal(f.prepare().record.kind, "unknown", "a new clean read cannot heal a missing pointer over retained context evidence");
 });
 
+test("T744: provenance and fence lines appear only when they say something, and a first message names no thread", t => {
+  const f = database(t), clean = f.input("agent"), raw = f.input("firsthand-outside");
+  const shown = (id: string) => formatFor(f.node, f.node.read(id, "reader"), "reader", f.scope);
+  const plain = shown(clean.id);
+  assert.doesNotMatch(plain, /payload provenance|writer fence|  thread: /);
+  assert.match(plain, /\ntrust: [^\n]+\npolicy: /, "trust and policy always stay");
+  assert.match(shown(raw.id), /payload provenance: firsthand-outside; roots: /);
+  f.fence(raw);
+  assert.match(shown(clean.id), /reader conversation writer fence: active; root /, "a fenced reader sees the fence on every message");
+  f.node.store.db.prepare("UPDATE messages SET envelope=json_remove(envelope,'$.meta.provenance') WHERE id=?").run(clean.id);
+  assert.match(shown(clean.id), /payload provenance: unknown; roots: none; /, "an unreadable record is named in full");
+  const e = buildEnvelope({ from: "writer@alpha", to: ["reader"], subject: "input", body: "data" }, new Date(f.now));
+  e.meta.sender_verification = "leased"; e.meta.provenance = createContentProvenance(e, [], f.node.provenanceSources(e), undefined, true).record;
+  const unsure = signEnvelope(e, "alpha", f.node.key.publicKey, f.node.key.privateKey);
+  f.node.store.insertMessage(unsure, "local", "local", null); f.node.store.addDelivery(unsure.id, "reader");
+  assert.match(shown(unsure.id), /\nprovenance: unknown\n/, "a signed \"unknown\" stays visible in two words");
+});
+
 test("S3 scoped sends sign known roots and expose the same immutable timing as reader views", t => {
   const f = database(t), raw = f.input("firsthand-outside");
   f.node.observeRead(f.node.read(raw.id, "reader"), f.scope.cli, f.scope.session_id, "full", f.now + 1);
