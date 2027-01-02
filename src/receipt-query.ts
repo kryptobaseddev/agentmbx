@@ -4,7 +4,7 @@
 //  - a recipient on this host: an attestation this host signs now with its host key (the recipient's host is this host;
 //    recipient sessions hold no signing key the sender could check, so a per-agent signature is not claimed).
 // Access: the sender's own identity lease, or the per-message receipt token a lease-free send returns. Read-only.
-// T1198: the direct replies the sender got are listed too (id, sender, time; never subject or text), so a process without a lease
+// T1198: the direct replies are listed too (id, sender, time; never subject or text), so a process without a lease
 // can wait for an answer. A token can end: at a time set with the send, or when it is revoked.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonical, fingerprint, signData, verifyData } from "./crypto.ts";
@@ -56,7 +56,7 @@ export interface MessageReceipts {
   id: string; from: string; ts: string; kind: string; thread: string; to: string[];
   recipients: (DeliveryReceipt & { truth: ReceiptTruth; attestation: ReceiptAttestation | null })[];
   summary: { total: number; delivered: number; read: number; acked: number };
-  /** Direct replies to this message that its sender got, oldest first. */
+  /** Direct replies in this message's thread, oldest first: not the sender's own (also under a new name), not notices of AgentMBX itself. */
   replies: { id: string; from: string; ts: string }[];
 }
 
@@ -106,9 +106,10 @@ export function messageReceipts(node: MbxNode, id: string, access: Access): Mess
     }
     return { ...r, truth, attestation };
   });
-  const replies = node.store.db.prepare(`SELECT r.id, r.from_addr "from", r.ts FROM messages r WHERE r.thread=? AND r.reply_to=? AND r.from_addr<>?
-    AND EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id=r.id AND d.agent=?) ORDER BY r.ts, r.id`)
-    .all(m.thread, m.id, m.from_addr, m.from_addr.split("@")[0]!) as unknown as MessageReceipts["replies"];
+  // Not tied to the sender's own mailbox: its mail moves when it is renamed or its session has ended.
+  const replies = node.store.db.prepare(`SELECT id, from_addr "from", ts FROM messages WHERE thread=? AND reply_to=? AND from_addr NOT IN (?,?)
+    AND from_addr NOT LIKE 'mbx@%' ORDER BY ts, id`)
+    .all(m.thread, m.id, m.from_addr, `${node.resolveAlias(m.from_addr.split("@")[0]!)}@${node.host}`) as unknown as MessageReceipts["replies"];
   const atLeast = (s: "delivered" | "read" | "acked") => recipients.filter((r) => rank(r.truth) >= rank(s)).length;
   return { id: m.id, from: m.from_addr, ts: m.ts, kind: m.kind, thread: m.thread, to: e.to, recipients,
     summary: { total: recipients.length, delivered: atLeast("delivered"), read: atLeast("read"), acked: atLeast("acked") },

@@ -120,7 +120,7 @@ Messages
            --wait-ms defaults to 60000; a caller that is killed by its adapter at 3 s (the CLEO adapter) should pass --wait-ms under 2500
            use truth and summary for progress. Inspection and administrative return count only as delivery. Hosts sign the raw state.
            a lease-free send prints its receipt token (send --receipt-token asks for one under a lease); --wait exits 7 on timeout
-           replies lists the direct replies the sender got (id, sender, time); --wait replied ends at the first one. An ended token exits 8.
+           replies lists the direct replies (id, sender, time); --wait replied ends at the first one. An ended token exits 8.
            --token-file - reads the token from stdin, which keeps it out of the process list
            A busy store is retried (MBX_BUSY_DEADLINE_MS, default 30000); past it the send exits 5 (STORE_BUSY) and stored nothing: retry with the same --idempotency-key.
   agentmbx replay [--cursor <token>] [--limit 50] [--max-bytes 65536] [--scan-limit 1000]
@@ -1529,7 +1529,7 @@ async function run(argv) {
                         ended = withCliIdentity(node, sel, (me) => revokeReceiptToken(node, id, { sender: me.split("@")[0] }, me));
                     }
                     catch (e) {
-                        // The owner needs no lease, but must be at a terminal outside an agent session.
+                        // For the owner: a terminal is enough here, because this can only end a token, never read with it.
                         if (e.code !== "IDENTITY_NO_CALLER_LEASE" || str("as") || str("cli") || str("session") || !process.stdin.isTTY || !process.stdout.isTTY)
                             throw e;
                         ended = node.store.tx(() => revokeReceiptToken(node, id, { owner: true }, "owner at a terminal"));

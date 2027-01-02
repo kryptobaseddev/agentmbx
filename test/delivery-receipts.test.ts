@@ -232,7 +232,7 @@ test("review nit 1 a duplicate idempotency send re-issues the receipt token; nit
   for (const wild of ["%", "_", one.id.slice(0, 4) + "%"]) assert.equal(cli("receipts", wild, "--token", dup.receipt_token!, "--json").status, 3, wild);
 });
 
-test("T1198 receipts --wait replied ends at the first direct reply to the sender, without a lease and without its text", (t) => {
+test("T1198 receipts --wait replied ends at the first direct reply, without a lease and without its text", (t) => {
   const { home, cli } = fixture(t);
   const sent = sendFree(cli, "drum,bass"), other = sendFree(cli);
   const n = new MbxNode(home);
@@ -241,9 +241,9 @@ test("T1198 receipts --wait replied ends at the first direct reply to the sender
   writeFileSync(file, sent.receipt_token! + "\n", { mode: 0o600 });
   const look = () => cli("receipts", sent.id, "--token-file", file, "--wait", "replied", "--wait-ms", "0", "--json");
   const post = (from: string, to: string, reply_to: string) => n.send({ from, to: [to], kind: "reply", subject: "Re: hidden subject", body: "hidden body", reply_to, thread: reply_to }).envelope;
-  // not a reply for the sender: its own follow-up, a word between two recipients, a reply to another message
+  // no answer: its own follow-up, a notice of AgentMBX itself, a reply to another message
   post("orca-worker", "drum", sent.id);
-  post("drum", "bass", sent.id);
+  post("mbx", "orca-worker", sent.id);
   post("drum", "orca-worker", other.id);
   const none = look();
   assert.equal(none.status, 7, none.stderr);
@@ -258,6 +258,12 @@ test("T1198 receipts --wait replied ends at the first direct reply to the sender
   assert.doesNotMatch(got.stdout, /hidden/);
   assert.match(cli("receipts", sent.id, "--token-file", file).stdout, new RegExp("reply " + reply.id + " from drum@alpha"));
   assert.equal(cli("receipts", sent.id, "--token-file", file, "--token", sent.receipt_token!).status, 2);
+  // the sender was renamed, or has ended and its mail goes to another mailbox: answers still count, its own follow-up does not
+  n.addAlias("orca-worker", "late-worker", process.pid);
+  const renamed = post("bass", "orca-worker", sent.id), moved = post("drum", "bass", sent.id);
+  assert.deepEqual(renamed.to, ["late-worker@alpha"]);
+  post("late-worker", "drum", sent.id);
+  assert.deepEqual(messageReceipts(n, sent.id, { token: sent.receipt_token! }).replies.map((r) => r.id).sort(), [reply.id, renamed.id, moved.id].sort());
   // another message's token opens nothing
   assert.equal(cli("receipts", sent.id, "--token", other.receipt_token!, "--wait", "replied", "--wait-ms", "0").status, 3);
 });

@@ -35,7 +35,7 @@ export interface MessageReceipts {
         read: number;
         acked: number;
     };
-    /** Direct replies to this message that its sender got, oldest first. */
+    /** Direct replies in this message's thread, oldest first: not the sender's own (also under a new name), not notices of AgentMBX itself. */
     replies: {
         id: string;
         from: string;

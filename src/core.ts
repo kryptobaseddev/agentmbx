@@ -268,7 +268,8 @@ function sendMessageImpl(node: MbxNode, input: SendInput): SendResult {
     // A busy store rolls the rotation back: this call then commits nothing and answers STORE_BUSY.
     const { row, reissued } = busyRetry(() => ({
       row: node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id) as { thread: string } | undefined,
-      reissued: hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id, tokenTtl)) : undefined }));
+      // The second look is inside the transaction: a token revoked in between stays revoked.
+      reissued: hasReceiptToken(node, id) ? node.store.tx(() => hasReceiptToken(node, id) ? issueReceiptToken(node, id, tokenTtl) : undefined) : undefined }));
     return { duplicate: true, id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, recipients: [], warnings: ["duplicate: same idempotency key"],
       ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) };
   }
