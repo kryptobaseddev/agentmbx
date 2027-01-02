@@ -11,6 +11,7 @@ import { appointLead, escalationLadder, LEAD_ESCALATION_DEFAULT, leadLiveness, l
 import { inspectLeaseProcesses, UNKNOWN_PROCESS } from "./identity-leases.js";
 import { recordedStartEpochMs, recordedStartMatches } from "./proc.js";
 import { projectKeysOf, projectMailboxByKey } from "./project-mailbox.js";
+import { inLedger } from "./project-ledger.js";
 import { resolveProject } from "./project-key.js";
 import { isSlotName } from "./project-slot.js";
 import { recordPromotionKeep } from "./project-inbox.js";
@@ -149,13 +150,19 @@ catch {
     return null;
 } };
 const dropReturnable = (node, key) => node.store.db.prepare("DELETE FROM kv WHERE k=?").run(returnKey(key));
-/** Has `agent` done anything as this project's lead since `since`: opened or settled office mail, forwarded mail, moved an inbox, set a control or a mailbox kind? */
-function actedAsLead(node, key, agent, since) {
-    const slot = projectMailboxByKey(node.store, key)?.slot;
-    if (slot && node.store.db.prepare("SELECT 1 FROM deliveries WHERE agent=? AND state IN ('read','acked') AND updated_at>? LIMIT 1").get(slot, since))
+/** Has `agent` done anything a lead does since `since`: opened or settled office mail, given out work in this project, forwarded or moved
+ *  mail, set a control or a mailbox kind? An act for another project it leads counts too: then it keeps the seat and the owner decides. */
+function actedAsLead(node, o) {
+    const db = node.store.db, address = `${o.agent}@${node.host}`, slot = projectMailboxByKey(node.store, o.key)?.slot;
+    if (slot && db.prepare("SELECT 1 FROM deliveries WHERE agent=? AND state IN ('read','acked') AND updated_at>? LIMIT 1").get(slot, o.since))
         return true;
-    return !!node.store.db.prepare(`SELECT 1 FROM audit WHERE event IN ('message.forwarded','project.cutover','lead.control','mailbox.kind') AND at>?
-    AND json_extract(detail,'$.by') IN (?,?) LIMIT 1`).get(since, agent, `${agent}@${node.host}`);
+    const work = db.prepare("SELECT id FROM messages WHERE from_addr=? AND kind IN ('request','task') AND ts>? ORDER BY ts DESC LIMIT 100").all(address, o.since);
+    if (work.some((m) => inLedger(node, o.project, m.id)))
+        return true;
+    // Anyone may prepare a new ephemeral mailbox; every other kind is set by the lead. A lead's mail move names it as `lead`.
+    return !!db.prepare(`SELECT 1 FROM audit WHERE event IN ('message.forwarded','project.cutover','lead.control','mailbox.kind','identity.forward') AND at>?
+    AND (json_extract(detail,'$.by') IN (?,?) OR json_extract(detail,'$.lead') IN (?,?))
+    AND NOT (event='mailbox.kind' AND json_extract(detail,'$.lifetime') IS 'ephemeral') LIMIT 1`).get(o.since, o.agent, address, o.agent, address);
 }
 /**
  * T1190: a host app may close a quiet lead's chat and open it again hours later. When the same native session is back, holding its
@@ -181,6 +188,8 @@ function returnSeat(node, o) {
     const base = { key, project, agent: r.agent, control: "lead.replace-stale" }, decision = modeDecision(s.mode, base.control);
     const ask = (reason) => {
         node.store.tx(() => {
+            if (!readReturnable(node, key))
+                return; // another pass has asked
             dropReturnable(node, key);
             node.store.audit("lead.succession", { key, project, epoch: s.epoch, outcome: "approval-needed", control: base.control, candidate: `${r.agent}@${node.host}`, ranked: [r.agent], notify: "owner-request", reason });
         });
@@ -189,11 +198,12 @@ function returnSeat(node, o) {
     if (decision.approval !== "mode")
         return ask(`${r.agent}, the lead before, is back; ${decision.reason}`);
     const head = s.head.agent, acted = `${r.agent}, the lead before, is back, but ${head} has acted as lead since ${r.at}`;
-    if (actedAsLead(node, key, head, r.at))
+    const hasActed = () => actedAsLead(node, { key, project, agent: head, since: r.at });
+    if (hasActed())
         return ask(acted);
     try {
         const entry = node.store.tx(() => {
-            const made = appointLead(node, { project, agent: r.agent, expectedEpoch: r.epoch, now, inspect: probe.inspect, returning: () => back() && !actedAsLead(node, key, head, r.at) });
+            const made = appointLead(node, { project, agent: r.agent, expectedEpoch: r.epoch, now, inspect: probe.inspect, returning: () => back() && !hasActed() });
             dropReturnable(node, key);
             node.store.audit("lead.succession", { key, project, epoch: made.entry.epoch, outcome: "returned", control: base.control, agent: `${r.agent}@${node.host}`, from: `${head}@${node.host}`, ranked: [r.agent], notify: made.decision.notify });
             recordPromotionKeep(node, { project, key, agent: r.agent, epoch: made.entry.epoch, head: made.entry.ref, notify: made.decision.notify, now });

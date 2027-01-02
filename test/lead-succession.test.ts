@@ -299,7 +299,9 @@ test("T1190: another session under the same name, or a head the owner set, chang
   assert.equal(other.pass(other.later)[0]!.outcome, "held");
   assert.equal(other.head(), "next");
   const owned = replaced(t);
-  owned.stay(); owned.lead("next"); owned.comeBack();
+  const rec = makeLead({ project: owned.project, agent: "next", host: owned.n.host, ownerPub: owned.owner.publicKey, now: new Date(owned.later) }); // signed after the appointment, as it would be
+  storeLead(owned.n, rec, owned.sign(rec));
+  owned.stay(); owned.comeBack();
   assert.equal(owned.pass(owned.later)[0]!.outcome, "held");
   assert.deepEqual([owned.head(), owned.seatRows().at(-1)], ["next", "3:owner"]);
 });
@@ -310,7 +312,12 @@ test("T1190: a head that has acted as lead keeps the seat and the owner is told 
     ["opened office mail", (w) => { const { envelope } = w.n.send({ from: "boss", to: ["lead"], subject: "s", body: "b", kind: "request", project: w.project });
       assert.equal(w.n.store.db.prepare("UPDATE deliveries SET state='read', updated_at=? WHERE msg_id=? AND agent=?").run(new Date(w.later).toISOString(), envelope.id, w.office).changes, 1); }],
     ["forwarded mail", (w) => { audit(w, "message.forwarded", { by: "next@alpha" }); }],
-    ["set a mailbox kind", (w) => { audit(w, "mailbox.kind", { name: "x", by: "next" }); }],
+    ["set a mailbox kind", (w) => { audit(w, "mailbox.kind", { name: "x", lifetime: "persistent", by: "next" }); }],
+    ["moved a member's mail", (w) => { audit(w, "identity.forward", { from: "a", to: "b", authority: "lead", lead: "next@alpha" }); }],
+    ["moved an inbox", (w) => { audit(w, "project.cutover", { op: "transfer", by: "next" }); }],
+    ["set a control", (w) => { audit(w, "lead.control", { control: "x", by: "next" }); }],
+    ["gave out work", (w) => { const { envelope } = w.n.send({ from: "next", to: ["old-lead"], subject: "s", body: "b", kind: "request", project: w.project });
+      w.n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(new Date(w.later).toISOString(), envelope.id); }],
   ];
   for (const [what, act] of acts) {
     const w = replaced(t);
@@ -320,6 +327,13 @@ test("T1190: a head that has acted as lead keeps the seat and the owner is told 
     assert.match(r.reason, /next has acted as lead since/, what);
     assert.deepEqual([w.head(), w.pass(w.later)[0]!.outcome], ["next", "held"], `${what}: asked once`);
   }
+  // What any member does is not acting as lead.
+  const member = replaced(t);
+  member.stay(); member.comeBack();
+  audit(member, "mailbox.kind", { name: "x", lifetime: "ephemeral", by: "next" });
+  const { envelope } = member.n.send({ from: "next", to: ["old-lead"], subject: "s", body: "b", kind: "status", project: member.project });
+  member.n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(new Date(member.later).toISOString(), envelope.id);
+  assert.deepEqual([member.pass(member.later)[0]!.agent, member.head()], ["old-lead", "old-lead"]);
   const strict = replaced(t);
   strict.stay(); strict.mode("strict"); strict.comeBack();
   assert.equal(strict.pass(strict.later)[0]!.outcome, "approval-needed");
