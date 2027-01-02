@@ -234,7 +234,7 @@ export async function ownerVoiceTick(node, deps = {}) {
         }
         // Sent before this was turned on, for example before the owner turned it off and on again, and slow to arrive.
         if (Date.parse(c.iat) < Date.parse(pin.at) - SKEW_MS) {
-            refuse("it was sent before orders from Cleo Nexus were turned on at this computer");
+            refuse("by the clock of the sending device it was sent before orders from Cleo Nexus were turned on at this computer. Answer that, so that the owner can send it again or check that device's clock");
             continue;
         }
         // Not checked is never admitted; asked again until the message expires.

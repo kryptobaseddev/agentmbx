@@ -203,7 +203,7 @@ export async function ownerVoiceTick(node: MbxNode, deps: NexusDeps = {}): Promi
     if (!link || !site || account === undefined || !pin) { refuse(`orders from Cleo Nexus are not turned on at this computer (${VOICE_ON})`); continue; }
     if (wait.pin !== pin.id) { refuse(wait.pin === null ? "it came before orders from Cleo Nexus were turned on at this computer" : "orders from Cleo Nexus were turned off at this computer since"); continue; }
     // Sent before this was turned on, for example before the owner turned it off and on again, and slow to arrive.
-    if (Date.parse(c.iat) < Date.parse(pin.at) - SKEW_MS) { refuse("it was sent before orders from Cleo Nexus were turned on at this computer"); continue; }
+    if (Date.parse(c.iat) < Date.parse(pin.at) - SKEW_MS) { refuse("by the clock of the sending device it was sent before orders from Cleo Nexus were turned on at this computer. Answer that, so that the owner can send it again or check that device's clock"); continue; }
     // Not checked is never admitted; asked again until the message expires.
     const later = () => node.store.set(WAIT + id, JSON.stringify({ ...wait, next: now() + Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** Math.min(wait.tries, 6)), tries: wait.tries + 1 } satisfies Wait));
     let keys: VoiceKeys, current: Approver[];

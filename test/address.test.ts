@@ -24,9 +24,15 @@ test("T1195: every shared vector is read as agreed, and written back as the same
 test("T1195: the addresses AgentMBX uses today are not Cleo addresses, and no parts are written that could not be read back", () => {
   for (const old of ["agentmbx-lead@macbook", "claude@nexus-acme", "pm-0123456789abcdef0123456789abcdef@macbook", "role:lead", "task:T12", "*", "owner@macbook"]) assert.equal(parseAddress(old), null, old);
   for (const bad of [{ kind: "cloud-agent", owner: "keaton", agent: "a.b" }, { kind: "cloud-agent", owner: "mini.keaton", agent: "ab" }, { kind: "namespace", owner: "Keaton" },
-    { kind: "device-agent", owner: "keaton", device: "mini", agent: "owner" }, { kind: "device-project-role", owner: "keaton", device: "mini", project: "ab", role: "cd", instance: "" }] as CleoAddress[])
+    { kind: "device-agent", owner: "keaton", device: "mini", agent: "owner" }, { kind: "device-project-role", owner: "keaton", device: "mini", project: "ab", role: "cd", instance: "" },
+    // a dot inside a part would read back as other parts
+    { kind: "device-project-role", owner: "keaton", device: "mini", project: "cleocode", role: "lead.dev" }, { kind: "device-project-role", owner: "keaton", device: "mini", project: "cleo.code", role: "lead" },
+    { kind: "cloud-agent", owner: "keaton" }, { kind: "cloud-agent", owner: "keaton", agent: null }, { kind: "cloud-agent", owner: "keaton", agent: "ab", device: undefined, more: "x" }] as unknown as CleoAddress[])
     assert.throws(() => formatAddress(bad), /do not form a Cleo address/);
   assert.equal(parseAddress(undefined as unknown as string), null);
+  // Beside the shared file: reserved agent names as project or device, and edges of the left side.
+  for (const good of ["owner.dev@xy.nexus", "ab@nexus.xy.nexus", "ab@owner.xy.nexus", "ab.admin@xy.nexus"]) assert.equal(formatAddress(parseAddress(good)!), good);
+  for (const bad of ["ab.cd@nexus.nexus", "ab.cd@ef.cleo.nexus", "ab.cd.a-@ef.xy.nexus", ".ab@xy.nexus", "ab.@xy.nexus", "ab@xy.nexus\r"]) assert.equal(parseAddress(bad), null, bad);
 });
 
 test("T1195: the package exports it as agentmbx/address, built and without any import", async () => {

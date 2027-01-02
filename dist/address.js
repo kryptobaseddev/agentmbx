@@ -10,7 +10,6 @@ export const OLD_ADDRESS = "This address form is no longer used. Look the agent 
 const named = (s) => PART.test(s) && !RESERVED_AGENTS.has(s);
 /** The address this text is, or null. Nothing is repaired: no trimming, no case folding, no Unicode mapping. */
 export function parseAddress(text) {
-    // $ also matches before a final line break, so the alphabet is checked first.
     if (typeof text !== "string" || text.length > 200 || /[^a-z0-9.@-]/.test(text))
         return null;
     const sides = text.split("@");
@@ -40,7 +39,9 @@ export function parseAddress(text) {
 export function formatAddress(a) {
     const left = a.kind === "namespace" ? "" : "agent" in a ? `${a.agent}@` : `${a.project}.${a.role}${"instance" in a && a.instance !== undefined ? `.${a.instance}` : ""}@`;
     const text = `${left}${"device" in a ? `${a.device}.` : ""}${a.owner}.nexus`;
-    if (parseAddress(text)?.kind !== a.kind)
+    // Every part must read back as itself: a dot inside one would otherwise move it into the next.
+    const parts = (x) => JSON.stringify(x && Object.entries(x).filter(([, v]) => v !== undefined).sort(([p], [q]) => p < q ? -1 : 1));
+    if (parts(parseAddress(text)) !== parts(a))
         throw new Error("these parts do not form a Cleo address");
     return text;
 }

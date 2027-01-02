@@ -303,7 +303,7 @@ test("T1193: an order that still waits for its check, and a record from before p
 test("T1194: an order sent before orders were turned on here, and only now arriving, is refused", async (t) => {
   const w = await world(t), slow = await w.order({ iat: w.now - H });
   await w.check();
-  assert.match(w.shown(slow.id), /authority: none .*sent before orders from Cleo Nexus were turned on/);
+  assert.match(w.shown(slow.id), /authority: none .*sent before orders from Cleo Nexus were turned on.*check that device's clock/);
   const close = await w.order({ iat: w.now - 60_000 }); // within the allowed clock difference
   await w.check();
   assert.match(w.shown(close.id), /authority: OWNER/);
