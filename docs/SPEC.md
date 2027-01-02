@@ -201,6 +201,11 @@ current identity lease. In a shared provider process supply `--cli` and
 handoff, the sent-mail page, and own delivery detail are MCP tools, not CLI commands.
 One message's receipts are both: `agentmbx receipts <id>` (sender lease, or the
 `receipt_token` a lease-free send returns; `--wait` exits 7 on timeout) and `mbx_receipts`. Receipt tokens are issued only by the CLI `send`; MCP `mbx_send` never issues one, and an MCP duplicate answer (`duplicate: true`) carries no token.
+`replies` in the answer lists the direct replies in that message's thread (not the sender's own, not notices from `mbx`): id,
+sender and time, never subject or text. `--wait replied` ends at the first one. A reply says that somebody answered, not what. `send --receipt-token-ttl 24h` lets
+the token end; `receipts <id> --revoke-token` ends it at once, for the sender (lease), the holder of the token, or the owner at
+a terminal. An ended token exits 8 (`RECEIPT_TOKEN_EXPIRED`, `RECEIPT_TOKEN_REVOKED`), a wrong one 3. `--token-file <f>`
+(`-` is stdin) keeps the token out of the process list.
 
 Remote agents (box, other clouds) can prove their name with a relay-issued
 identity lease. The owner enrols the agent's key (`owner enrol-agent`), the agent

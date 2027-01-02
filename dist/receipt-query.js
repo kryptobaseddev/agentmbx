@@ -4,40 +4,69 @@
 //  - a recipient on this host: an attestation this host signs now with its host key (the recipient's host is this host;
 //    recipient sessions hold no signing key the sender could check, so a per-agent signature is not claimed).
 // Access: the sender's own identity lease, or the per-message receipt token a lease-free send returns. Read-only.
+// T1198: the direct replies are listed too (id, sender, time; never subject or text), so a process without a lease
+// can wait for an answer. A token can end: at a time set with the send, or when it is revoked.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { canonical, fingerprint, signData, verifyData } from "./crypto.js";
 import { answerWaitText } from "./answer-wait.js";
 import { deliveryReceipts, receiptRank as rank, receiptTruth } from "./receipts.js";
 const tokenKey = (id) => `receipt-token:${id}`;
 const hash = (t) => createHash("sha256").update(t).digest("hex");
-/** A per-message bearer token for lease-free receipt queries. Only its SHA-256 is stored. Must run in the send's transaction. */
-export function issueReceiptToken(node, msgId) {
+/** The stored value is the hash, or "until=<time> <hash>", or "revoked <hash>". An older AgentMBX takes the last two for no match. */
+function storedToken(node, msgId) {
+    const m = /^(?:until=(\S+) |(revoked) )?([0-9a-f]{64})$/.exec(node.store.get(tokenKey(msgId)) ?? "");
+    return m ? { hash: m[3], ...(m[1] ? { until: m[1] } : {}), revoked: !!m[2] } : undefined;
+}
+/** A per-message bearer token for lease-free receipt queries. Only its SHA-256 is stored. Must run in the send's transaction.
+ *  Without ttlMs a token issued again keeps the end of the earlier one. */
+export function issueReceiptToken(node, msgId, ttlMs) {
     const token = `rt_${randomBytes(24).toString("base64url")}`;
-    node.store.set(tokenKey(msgId), hash(token));
+    const until = ttlMs === undefined ? storedToken(node, msgId)?.until : new Date(Date.now() + ttlMs).toISOString();
+    node.store.set(tokenKey(msgId), `${until ? `until=${until} ` : ""}${hash(token)}`);
     return token;
 }
-/** True when the message was given a receipt token (the token itself is not recoverable: only its hash is stored). */
+/** True when the message has a receipt token that was not revoked (the token itself is not recoverable: only its hash is stored). */
 export function hasReceiptToken(node, msgId) {
-    return node.store.get(tokenKey(msgId)) !== undefined;
+    return storedToken(node, msgId)?.revoked === false;
 }
 function tokenMatches(node, msgId, token) {
-    const stored = node.store.get(tokenKey(msgId));
+    const stored = storedToken(node, msgId);
     if (!stored || !/^rt_[A-Za-z0-9_-]{32}$/.test(token))
         return false;
-    const a = Buffer.from(stored, "hex"), b = Buffer.from(hash(token), "hex");
-    return a.length === b.length && timingSafeEqual(a, b);
+    if (!timingSafeEqual(Buffer.from(stored.hash, "hex"), Buffer.from(hash(token), "hex")))
+        return false;
+    // Only the holder of the right token learns that it ended.
+    if (stored.revoked)
+        throw refused("RECEIPT_TOKEN_REVOKED", `RECEIPT_TOKEN_REVOKED: the receipt token of ${msgId} was revoked`);
+    if (stored.until && !(Date.parse(stored.until) > Date.now()))
+        throw refused("RECEIPT_TOKEN_EXPIRED", `RECEIPT_TOKEN_EXPIRED: the receipt token of ${msgId} expired at ${stored.until}`);
+    return true;
 }
 const refused = (code, message) => Object.assign(new Error(message), { code });
-/** Receipts for one message this host sent, for its sender (by lease) or the holder of its receipt token. Unknown or foreign: NOT_FOUND. */
-export function messageReceipts(node, id, access) {
+/** The one message this host sent that `id` names, for its sender (by lease) or the holder of its receipt token. Unknown or foreign: NOT_FOUND. */
+function ownMessage(node, id, access) {
     const exact = node.store.db.prepare("SELECT * FROM messages WHERE origin='local' AND id = ?").get(id);
     // escape LIKE wildcards so '%' or '_' in the id cannot match other messages
     const pattern = id.replace(/[%_!]/g, (c) => "!" + c) + "%";
     const rows = exact ? [exact] : node.store.db.prepare("SELECT * FROM messages WHERE origin='local' AND id LIKE ? ESCAPE '!' LIMIT 2").all(pattern);
     const m = rows.length === 1 ? rows[0] : undefined;
-    const allowed = !!m && ("sender" in access ? m.from_addr === `${access.sender}@${node.host}` : tokenMatches(node, m.id, access.token));
+    const allowed = !!m && ("owner" in access || ("sender" in access ? m.from_addr === `${access.sender}@${node.host}` : tokenMatches(node, m.id, access.token)));
     if (!m || !allowed)
-        throw refused("NOT_FOUND", `no message ${id} that ${"sender" in access ? `${access.sender} sent from ${node.host}` : "this receipt token covers"}`);
+        throw refused("NOT_FOUND", `no message ${id} that ${"owner" in access ? `was sent from ${node.host}` : "sender" in access ? `${access.sender} sent from ${node.host}` : "this receipt token covers"}`);
+    return m;
+}
+/** Ends a message's receipt token for its sender, its holder, or the owner at a terminal. False: there was none to end. */
+export function revokeReceiptToken(node, id, access, by) {
+    const m = ownMessage(node, id, access), stored = storedToken(node, m.id);
+    if (!stored || stored.revoked)
+        return false;
+    node.store.set(tokenKey(m.id), `revoked ${stored.hash}`);
+    node.store.audit("receipt.token-revoked", { id: m.id, by });
+    return true;
+}
+/** Receipts for one message this host sent, and the replies its sender got. */
+export function messageReceipts(node, id, access) {
+    const m = ownMessage(node, id, access);
     const e = JSON.parse(m.envelope);
     const issued = new Date().toISOString(), hostFp = fingerprint(node.key.publicKey);
     const remote = new Map(node.store.db.prepare("SELECT recipient,record,sig FROM remote_receipts WHERE msg_id=?").all(m.id)
@@ -65,14 +94,19 @@ export function messageReceipts(node, id, access) {
         }
         return { ...r, truth, attestation };
     });
+    // Not tied to the sender's own mailbox: its mail moves when it is renamed or its session has ended.
+    const replies = node.store.db.prepare(`SELECT id, from_addr "from", ts FROM messages WHERE thread=? AND reply_to=? AND from_addr NOT IN (?,?)
+    AND from_addr NOT LIKE 'mbx@%' ORDER BY ts, id`)
+        .all(m.thread, m.id, m.from_addr, `${node.resolveAlias(m.from_addr.split("@")[0])}@${node.host}`);
     const atLeast = (s) => recipients.filter((r) => rank(r.truth) >= rank(s)).length;
     return { id: m.id, from: m.from_addr, ts: m.ts, kind: m.kind, thread: m.thread, to: e.to, recipients,
-        summary: { total: recipients.length, delivered: atLeast("delivered"), read: atLeast("read"), acked: atLeast("acked") } };
+        summary: { total: recipients.length, delivered: atLeast("delivered"), read: atLeast("read"), acked: atLeast("acked") },
+        replies: replies.map((r) => ({ id: r.id, from: r.from, ts: r.ts })) };
 }
-/** True once every recipient row reached `state` (read also counts acked). */
-export const reached = (x, state) => x.summary.total > 0 && x.summary[state] === x.summary.total;
+/** True once every recipient row reached `state` (read also counts acked); "replied": once one reply came. */
+export const reached = (x, state) => state === "replied" ? x.replies.length > 0 : x.summary.total > 0 && x.summary[state] === x.summary.total;
 /**
- * Poll `look` until every recipient reaches `state` or `waitMs` passes. T782: a store that is locked for a moment
+ * Poll `look` until `state` is reached (see reached) or `waitMs` passes. T782: a store that is locked for a moment
  * mid-wait is not the answer, so a busy poll keeps the last receipts and polls again; any other error still throws.
  */
 export async function waitForReceipts(look, state, waitMs, busy, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms))) {
@@ -93,5 +127,6 @@ export async function waitForReceipts(look, state, waitMs, busy, sleep = (ms) =>
 export function receiptsText(x) {
     return [`${x.id} from ${x.from} (${x.kind}) → ${x.to.join(", ")}: ${x.summary.delivered}/${x.summary.total} delivered, ${x.summary.read} read, ${x.summary.acked} acked`,
         ...x.recipients.map((r) => `  ${r.address}: ${r.truth}${r.updated_at ? ` at ${r.updated_at.slice(0, 19)}Z` : ""}${r.did ? ` did: ${r.did}` : ""}${r.note ? ` note: ${r.note}` : ""}${r.waiting ? `; ${answerWaitText(r.waiting)}` : ""}`
-            + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`)].join("\n");
+            + `${r.attestation ? ` [signed by ${r.attestation.signer}${r.attestation.verified ? "" : ", NOT VERIFIED"}${r.attestation.scope === "self" ? ", self-attested by this host" : ""}]` : ""} (${r.liveness})`),
+        ...x.replies.map((r) => `  reply ${r.id} from ${r.from} at ${r.ts.slice(0, 19)}Z`)].join("\n");
 }

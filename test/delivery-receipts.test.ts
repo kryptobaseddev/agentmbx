@@ -2,7 +2,7 @@
 // by the recipient's host; a lease-free sender gets a per-message receipt token instead of a lease.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -13,7 +13,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { MbxNode } from "../src/node.ts";
 import { canonical, verifyData } from "../src/crypto.ts";
 import { flushOutbox, flushReceipts, startServer } from "../src/http.ts";
-import { issueReceiptToken, messageReceipts, type MessageReceipts } from "../src/receipt-query.ts";
+import { issueReceiptToken, messageReceipts, revokeReceiptToken, waitForReceipts, type MessageReceipts } from "../src/receipt-query.ts";
 import { returnNeverClaimed } from "../src/stranded.ts";
 
 process.env.MBX_NO_DESKTOP = "1";
@@ -170,6 +170,12 @@ test("TBD-RCPT AC4 a paired host's signed receipt is shown with its own signatur
   A.n.store.db.prepare("UPDATE remote_receipts SET record=replace(record,'pushed 9f9f','pushed nothing') WHERE msg_id=?").run(id);
   x = messageReceipts(A.n, id, { sender: "boss" });
   assert.equal(x.recipients.find((r) => r.address === "worker@beta")!.attestation!.verified, false);
+  // T1198: a reply from the paired host is listed once it arrived here.
+  assert.deepEqual(x.replies, []);
+  const reply = B.n.send({ from: "worker", to: ["boss@alpha"], kind: "reply", subject: "Re: fix it", body: "secret words", reply_to: id, thread: id }).envelope;
+  assert.deepEqual(messageReceipts(A.n, id, { sender: "boss" }).replies, []);
+  assert.deepEqual(await flushOutbox(B.n), { sent: 1, failed: 0 });
+  assert.deepEqual(messageReceipts(A.n, id, { sender: "boss" }).replies, [{ id: reply.id, from: "worker@beta", ts: reply.ts }]);
   assert.throws(() => messageReceipts(A.n, id, { sender: "someone-else" }), /NOT_FOUND|no message/);
 });
 
@@ -224,4 +230,94 @@ test("review nit 1 a duplicate idempotency send re-issues the receipt token; nit
   assert.equal(cli("receipts", one.id, "--token", dup.receipt_token!, "--json").status, 0, "the re-issued token works");
   assert.equal(cli("receipts", one.id, "--token", one.receipt_token!, "--json").status, 3, "the earlier token was rotated away");
   for (const wild of ["%", "_", one.id.slice(0, 4) + "%"]) assert.equal(cli("receipts", wild, "--token", dup.receipt_token!, "--json").status, 3, wild);
+});
+
+test("T1198 receipts --wait replied ends at the first direct reply, without a lease and without its text", (t) => {
+  const { home, cli } = fixture(t);
+  const sent = sendFree(cli, "drum,bass"), other = sendFree(cli);
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  const file = join(home, "token");
+  writeFileSync(file, sent.receipt_token! + "\n", { mode: 0o600 });
+  const look = () => cli("receipts", sent.id, "--token-file", file, "--wait", "replied", "--wait-ms", "0", "--json");
+  const post = (from: string, to: string, reply_to: string) => n.send({ from, to: [to], kind: "reply", subject: "Re: hidden subject", body: "hidden body", reply_to, thread: reply_to }).envelope;
+  // no answer: its own follow-up, a notice of AgentMBX itself, a reply to another message
+  post("orca-worker", "drum", sent.id);
+  post("mbx", "orca-worker", sent.id);
+  post("drum", "orca-worker", other.id);
+  const none = look();
+  assert.equal(none.status, 7, none.stderr);
+  assert.match(none.stderr, /no reply within 0 ms/);
+  assert.deepEqual(JSON.parse(none.stdout).replies, []);
+  const reply = post("drum", "orca-worker", sent.id);
+  const got = look();
+  assert.equal(got.status, 0, got.stderr);
+  const view = JSON.parse(got.stdout);
+  assert.deepEqual(view.replies, [{ id: reply.id, from: "drum@alpha", ts: reply.ts }]);
+  assert.deepEqual(view.wait, { state: "replied", reached: true });
+  assert.doesNotMatch(got.stdout, /hidden/);
+  assert.match(cli("receipts", sent.id, "--token-file", file).stdout, new RegExp("reply " + reply.id + " from drum@alpha"));
+  assert.equal(cli("receipts", sent.id, "--token-file", file, "--token", sent.receipt_token!).status, 2);
+  // the sender was renamed, or has ended and its mail goes to another mailbox: answers still count, its own follow-up does not
+  n.addAlias("orca-worker", "late-worker", process.pid);
+  const renamed = post("bass", "orca-worker", sent.id), moved = post("drum", "bass", sent.id);
+  assert.deepEqual(renamed.to, ["late-worker@alpha"]);
+  post("late-worker", "drum", sent.id);
+  assert.deepEqual(messageReceipts(n, sent.id, { token: sent.receipt_token! }).replies.map((r) => r.id).sort(), [reply.id, renamed.id, moved.id].sort());
+  // another message's token opens nothing
+  assert.equal(cli("receipts", sent.id, "--token", other.receipt_token!, "--wait", "replied", "--wait-ms", "0").status, 3);
+});
+
+test("T1198 the token is read from stdin with --token-file -", (t) => {
+  const { home, cli } = fixture(t);
+  const sent = sendFree(cli);
+  const r = spawnSync(process.execPath, [CLI, "receipts", sent.id, "--token-file", "-", "--json"],
+    { encoding: "utf8", env: { ...process.env, AGENTMBX_DEV: "1", MBX_HOME: home, MBX_NO_DESKTOP: "1" }, input: sent.receipt_token! + "\n" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).id, sent.id);
+});
+
+test("T1198 a receipt token ends at its time or when revoked, with exit 8, also in the middle of a wait", async (t) => {
+  const { home, cli } = fixture(t);
+  const send = (...more: string[]) => cli("send", "--as", "orca-worker", "--to", "drum", "--subject", "s", "-m", "b", "--json", ...more);
+  for (const bad of ["soon", "0m", "366d"]) assert.equal(send("--receipt-token-ttl", bad).status, 2, bad);
+  const keyed = ["--receipt-token-ttl", "1h", "--idempotency-key", "k1"];
+  const first = JSON.parse(send(...keyed).stdout) as { id: string; receipt_token: string };
+  const n = new MbxNode(home);
+  t.after(() => n.close());
+  const key = "receipt-token:" + first.id, until = () => Date.parse(/^until=(\S+) /.exec(n.store.get(key)!)![1]!);
+  assert.ok(Math.abs(until() - Date.now() - 3_600_000) < 60_000);
+  assert.equal(cli("receipts", first.id, "--token", first.receipt_token).status, 0);
+  // a repeat without the option keeps the end that was set
+  const before = until();
+  const again = JSON.parse(send("--idempotency-key", "k1").stdout) as { id: string; receipt_token: string };
+  assert.equal(again.id, first.id);
+  assert.equal(until(), before);
+  assert.equal(cli("receipts", first.id, "--token", first.receipt_token).status, 3, "the earlier token stopped working");
+  n.store.set(key, n.store.get(key)!.replace(/^until=\S+/, "until=2020-01-01T00:00:00.000Z"));
+  const expired = cli("receipts", first.id, "--token", again.receipt_token, "--wait", "replied", "--wait-ms", "60000");
+  assert.equal(expired.status, 8, expired.stderr);
+  assert.match(expired.stderr, /RECEIPT_TOKEN_EXPIRED/);
+  assert.equal(cli("receipts", first.id, "--token", "rt_" + "x".repeat(32)).status, 3, "a wrong token does not learn that it expired");
+
+  const sent = sendFree(cli);
+  assert.throws(() => revokeReceiptToken(n, sent.id, { sender: "drum" }, "drum"), { code: "NOT_FOUND" });
+  let polls = 0;
+  await assert.rejects(waitForReceipts(() => messageReceipts(n, sent.id, { token: sent.receipt_token! }), "replied", 60_000, () => false, async () => {
+    polls++;
+    const r = cli("receipts", sent.id, "--token", sent.receipt_token!, "--revoke-token", "--json");
+    assert.deepEqual(JSON.parse(r.stdout), { id: sent.id, revoked: true });
+  }), { code: "RECEIPT_TOKEN_REVOKED" });
+  assert.equal(polls, 1);
+  const revoked = cli("receipts", sent.id, "--token", sent.receipt_token!);
+  assert.equal(revoked.status, 8);
+  assert.match(revoked.stderr, /RECEIPT_TOKEN_REVOKED/);
+  assert.equal(revokeReceiptToken(n, sent.id, { owner: true }, "owner"), false, "already ended");
+  const mine = sendFree(cli);
+  assert.equal(revokeReceiptToken(n, mine.id, { sender: "orca-worker" }, "orca-worker"), true);
+  const owned = sendFree(cli);
+  assert.equal(revokeReceiptToken(n, owned.id, { owner: true }, "owner"), true);
+  assert.equal(cli("receipts", owned.id, "--token", owned.receipt_token!).status, 8);
+  // without a lease, a token or a terminal nobody revokes
+  assert.notEqual(cli("receipts", first.id, "--revoke-token").status, 0);
 });

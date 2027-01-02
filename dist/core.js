@@ -31,7 +31,7 @@ export { RESYNC_HORIZON_DAYS, RESYNC_HORIZON_MS } from "./catchup.js";
 export * from "./task-coord.js";
 export const KINDS = ["message", "request", "reply", "status", "decision", "alert", "task"];
 /** Exit codes the CLI uses for the same failures, so a library caller can map errors exactly like CLI callers do. */
-export const EXIT_CODES = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, REFUSED: 6, WAIT_TIMEOUT: 7 };
+export const EXIT_CODES = { USAGE: 2, NOT_FOUND: 3, AMBIGUOUS: 4, STORE_BUSY: 5, REFUSED: 6, WAIT_TIMEOUT: 7, TOKEN_ENDED: 8 };
 /** One stable error shape thrown by every public core call. code is the original machine-readable reason (USAGE_ERROR,
  *  STORE_BUSY, UNKNOWN_RECIPIENT, IDENTITY_*, IDEMPOTENT_DUPLICATE, ...); exit and exitCode are the CLI's exit code for it;
  *  retryable is true only for STORE_BUSY. The original error is kept as cause, and its extra fields (id, attempts, waitedMs) are copied. */
@@ -52,7 +52,7 @@ export class MbxError extends Error {
 export const isMbxError = (error) => error instanceof MbxError;
 /**
  * The CLI exit code for any error, the same mapping cliError uses: 5 STORE_BUSY (StoreBusyError or a raw SQLITE_BUSY/LOCKED),
- * 2 usage, 3 NOT_FOUND, 4 AMBIGUOUS_RECIPIENT, 6 owner-grant refusals, 7 WAIT_TIMEOUT, and 1 for everything else, which is
+ * 2 usage, 3 NOT_FOUND, 4 AMBIGUOUS_RECIPIENT, 6 owner-grant refusals, 7 WAIT_TIMEOUT, 8 an expired or revoked receipt token, and 1 for everything else, which is
  * what the CLI exits with for UNKNOWN_RECIPIENT, every IDENTITY_* refusal, EMPTY_BODY, URGENT_* and IDEMPOTENT_DUPLICATE.
  */
 export function exitCodeFor(error) {
@@ -74,6 +74,8 @@ export function exitCodeFor(error) {
         return EXIT_CODES.REFUSED;
     if (code === "WAIT_TIMEOUT")
         return EXIT_CODES.WAIT_TIMEOUT;
+    if (code === "RECEIPT_TOKEN_EXPIRED" || code === "RECEIPT_TOKEN_REVOKED")
+        return EXIT_CODES.TOKEN_ENDED;
     return 1;
 }
 /** Turn any thrown value into an MbxError, keeping its code (a raw SQLite busy error becomes STORE_BUSY). An MbxError passes through. */
@@ -142,6 +144,9 @@ function sendMessageImpl(node, input) {
         usage("--mailbox-lifetime, --mailbox-role and --mailbox-task describe one mailbox on this host: give exactly one recipient, by its name");
     if (!input.replyTo && !input.newMailbox)
         assertKnownRecipients(node, toList);
+    const tokenTtl = input.receiptTokenTtlMs;
+    if (tokenTtl !== undefined && !(tokenTtl >= 60_000 && tokenTtl <= 365 * 86_400_000))
+        usage("--receipt-token-ttl must be 1m to 365d");
     const idemKey = input.idempotencyKey;
     if (idemKey !== undefined && (!idemKey || idemKey.length > 100))
         usage("--idempotency-key must be 1-100 characters");
@@ -209,8 +214,8 @@ function sendMessageImpl(node, input) {
                     stage("send: idempotency key");
                     const sent = send(me, false, { cli: descriptor.cli, session_id: descriptor.session_id,
                         context: input.context, payload, sources });
-                    if (input.receiptToken)
-                        receiptToken = issueReceiptToken(node, sent.envelope.id); // TBD-RCPT: same transaction as the send
+                    if (input.receiptToken || tokenTtl !== undefined)
+                        receiptToken = issueReceiptToken(node, sent.envelope.id, tokenTtl); // TBD-RCPT: same transaction as the send
                     return sent;
                 })) };
         }
@@ -236,7 +241,7 @@ function sendMessageImpl(node, input) {
                     duplicateOf(sender);
                     const sent = send(sender, true);
                     // TBD-RCPT: a lease-free sender cannot use its lease to ask for receipts later; give it a per-message token instead.
-                    receiptToken = issueReceiptToken(node, sent.envelope.id);
+                    receiptToken = issueReceiptToken(node, sent.envelope.id, tokenTtl);
                     return sent;
                 }));
                 sent.warnings.push("unverified-sender: no current identity lease; recipients must not treat the claimed name as delegated authority");
@@ -263,7 +268,8 @@ function sendMessageImpl(node, input) {
         // A busy store rolls the rotation back: this call then commits nothing and answers STORE_BUSY.
         const { row, reissued } = busyRetry(() => ({
             row: node.store.db.prepare("SELECT thread FROM messages WHERE id=?").get(id),
-            reissued: hasReceiptToken(node, id) ? node.store.tx(() => issueReceiptToken(node, id)) : undefined
+            // The second look is inside the transaction: a token revoked in between stays revoked.
+            reissued: hasReceiptToken(node, id) ? node.store.tx(() => hasReceiptToken(node, id) ? issueReceiptToken(node, id, tokenTtl) : undefined) : undefined
         }));
         return { duplicate: true, id, thread: row?.thread ?? null, ref: `mbx:${id}@${node.host}`, recipients: [], warnings: ["duplicate: same idempotency key"],
             ...(reissued ? { receipt_token: reissued, receipt_token_reissued: true } : {}) };

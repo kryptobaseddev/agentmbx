@@ -793,7 +793,7 @@
   "cli:receipts": {
    "verdict": "keep",
    "review": "source-reviewed",
-   "reason": "T881. Authenticated receipt lookup by lease or token. Waits use summary counts based on receiptTruth and exit 7 if any recipient has only inspected or returned mail.",
+   "reason": "T881. Authenticated receipt lookup by lease or token. Waits use summary counts based on receiptTruth and exit 7 if any recipient has only inspected or returned mail. T1198 adds direct replies, token expiry and revocation.",
    "tests": [
     "delivery-receipts.test.ts",
     "pair-cli.test.ts",
