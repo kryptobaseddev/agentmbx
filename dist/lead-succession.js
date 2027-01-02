@@ -159,10 +159,9 @@ function actedAsLead(node, o) {
     const work = db.prepare("SELECT id FROM messages WHERE from_addr=? AND kind IN ('request','task') AND ts>? ORDER BY ts DESC LIMIT 100").all(address, o.since);
     if (work.some((m) => inLedger(node, o.project, m.id)))
         return true;
-    // Anyone may prepare a new ephemeral mailbox; every other kind is set by the lead. A lead's mail move names it as `lead`.
+    // A lead's mail move names it as `lead`. Preparing a new ephemeral mailbox counts although anyone may do it: when in doubt the owner decides.
     return !!db.prepare(`SELECT 1 FROM audit WHERE event IN ('message.forwarded','project.cutover','lead.control','mailbox.kind','identity.forward') AND at>?
-    AND (json_extract(detail,'$.by') IN (?,?) OR json_extract(detail,'$.lead') IN (?,?))
-    AND NOT (event='mailbox.kind' AND json_extract(detail,'$.lifetime') IS 'ephemeral') LIMIT 1`).get(o.since, o.agent, address, o.agent, address);
+    AND (json_extract(detail,'$.by') IN (?,?) OR json_extract(detail,'$.lead') IN (?,?)) LIMIT 1`).get(o.since, o.agent, address, o.agent, address);
 }
 /**
  * T1190: a host app may close a quiet lead's chat and open it again hours later. When the same native session is back, holding its

@@ -313,6 +313,7 @@ test("T1190: a head that has acted as lead keeps the seat and the owner is told 
       assert.equal(w.n.store.db.prepare("UPDATE deliveries SET state='read', updated_at=? WHERE msg_id=? AND agent=?").run(new Date(w.later).toISOString(), envelope.id, w.office).changes, 1); }],
     ["forwarded mail", (w) => { audit(w, "message.forwarded", { by: "next@alpha" }); }],
     ["set a mailbox kind", (w) => { audit(w, "mailbox.kind", { name: "x", lifetime: "persistent", by: "next" }); }],
+    ["made a mailbox ephemeral", (w) => { audit(w, "mailbox.kind", { name: "x", lifetime: "ephemeral", by: "next" }); }],
     ["moved a member's mail", (w) => { audit(w, "identity.forward", { from: "a", to: "b", authority: "lead", lead: "next@alpha" }); }],
     ["moved an inbox", (w) => { audit(w, "project.cutover", { op: "transfer", by: "next" }); }],
     ["set a control", (w) => { audit(w, "lead.control", { control: "x", by: "next" }); }],
@@ -330,7 +331,6 @@ test("T1190: a head that has acted as lead keeps the seat and the owner is told 
   // What any member does is not acting as lead.
   const member = replaced(t);
   member.stay(); member.comeBack();
-  audit(member, "mailbox.kind", { name: "x", lifetime: "ephemeral", by: "next" });
   const { envelope } = member.n.send({ from: "next", to: ["old-lead"], subject: "s", body: "b", kind: "status", project: member.project });
   member.n.store.db.prepare("UPDATE messages SET ts=? WHERE id=?").run(new Date(member.later).toISOString(), envelope.id);
   assert.deepEqual([member.pass(member.later)[0]!.agent, member.head()], ["old-lead", "old-lead"]);
