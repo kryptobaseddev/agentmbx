@@ -19,8 +19,6 @@ export interface RelayDue {
     next_at: number;
 }
 export declare function relayDue(node: MbxNode, relay: string, now?: number, env?: NodeJS.ProcessEnv, mail?: NexusSender): RelayDue;
-/** Seconds or an HTTP date; capped at 1 h. */
-export declare function retryAfterMs(v: string | null, now?: number): number | null;
 export type RelayTick = {
     ran: false;
     due: RelayDue;

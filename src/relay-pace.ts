@@ -10,6 +10,7 @@
 import type { NexusSender } from "./nexus-types.ts";
 import type { MbxNode } from "./node.ts";
 import { relayDrainOutbox, relayPull } from "./relay-client.ts";
+import { retryAfterMs } from "./relay-stateless.ts";
 import { RELAY_AFTER_ATTEMPTS, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute } from "./relay-v2.ts";
 
 export const DEFAULT_RELAY_POLL_MS = 2000;
@@ -86,14 +87,6 @@ export function relayDue(node: MbxNode, relay: string, now = Date.now(), env = p
   if (now - p.last >= interval) return { due: true, why: "interval", interval_ms: interval, next_at: now };
   if (relayWorkDue(node, now, relay, mail)) return { due: true, why: "outbound", interval_ms: interval, next_at: now };
   return { due: false, why: "wait", interval_ms: interval, next_at: p.last + interval };
-}
-
-/** Seconds or an HTTP date; capped at 1 h. */
-export function retryAfterMs(v: string | null, now = Date.now()): number | null {
-  if (!v) return null;
-  const s = Number(v);
-  const ms = Number.isFinite(s) ? s * 1000 : Date.parse(v) - now;
-  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_POLL_MS) : null;
 }
 
 export type RelayTick = { ran: false; due: RelayDue } | { ran: true; due: RelayDue; mode: "v2" | "v1" | "skip"; why?: string; moved: number };

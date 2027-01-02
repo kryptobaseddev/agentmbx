@@ -1,4 +1,5 @@
 import { relayDrainOutbox, relayPull } from "./relay-client.js";
+import { retryAfterMs } from "./relay-stateless.js";
 import { RELAY_AFTER_ATTEMPTS, relayPushOutbox, relayPushReceipts, relayReceive, relayRoute } from "./relay-v2.js";
 export const DEFAULT_RELAY_POLL_MS = 2000;
 export const DEFAULT_RELAY_IDLE_FACTOR = 4;
@@ -85,14 +86,6 @@ export function relayDue(node, relay, now = Date.now(), env = process.env, mail)
     if (relayWorkDue(node, now, relay, mail))
         return { due: true, why: "outbound", interval_ms: interval, next_at: now };
     return { due: false, why: "wait", interval_ms: interval, next_at: p.last + interval };
-}
-/** Seconds or an HTTP date; capped at 1 h. */
-export function retryAfterMs(v, now = Date.now()) {
-    if (!v)
-        return null;
-    const s = Number(v);
-    const ms = Number.isFinite(s) ? s * 1000 : Date.parse(v) - now;
-    return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_POLL_MS) : null;
 }
 /**
  * Both protocols try due rows before the LAN pass advances their backoff. Watch every fetch for Retry-After.

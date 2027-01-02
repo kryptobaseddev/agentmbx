@@ -15,7 +15,7 @@ import { noteProject } from "../src/registry.ts";
 import { setSessionPresence } from "../src/presence.ts";
 import {
   createStatelessRelayClient, normalizeOutboundKind, signRelayRequest, relayRequestPayload, ed25519KeyPair, x25519KeyPair,
-  buildStatelessEnvelope, checkRecipient, relayBase, type CostFooterMetadata, type PulledItem,
+  buildStatelessEnvelope, checkRecipient, relayBase, RelayError, type CostFooterMetadata, type PulledItem,
 } from "../src/relay-stateless.ts";
 import { fakeRelay, canonical as cfCanonical, verifyData as cfVerify } from "./helpers/fake-relay-cf.ts";
 
@@ -340,4 +340,23 @@ test("dist/relay-stateless.js imports cleanly without SQLite or the filesystem, 
   const dts = spawnSync(process.execPath, ["-e", "process.stdout.write(require('fs').readFileSync('dist/types/relay-stateless.d.ts','utf8'))"], { encoding: "utf8" }).stdout;
   assert.match(dts, /export declare function createStatelessRelayClient/);
   assert.match(dts, /CostFooterMetadata/);
+});
+
+test("T1197: a refused call carries the relay's Retry-After, and a fetch without headers still works", async () => {
+  const key = generateKeyPair(), target = generateKeyPair();
+  const client = (headers?: { get(name: string): string | null }) => createStatelessRelayClient({ relayUrl: "https://relay.example.dev", project: PROJECT, host: "nexus-acme", hostKey: key, encKey: generateEncKeyPair(),
+    fetch: async () => ({ status: 429, json: async () => ({ error: "rate limited" }), ...(headers ? { headers } : {}) }) });
+  const waits = async (c: ReturnType<typeof client>) => {
+    const out: (number | null)[] = [];
+    for (const run of [
+      () => c.relayInfo(),
+      () => c.sendEnvelope({ from: "kimi-dev@nexus-acme", to: ["worker@beta"], subject: "s", body: "b" }, [{ host_pubkey: target.publicKey }]), // asks for the enc key first
+      () => c.repush([{ kind: "envelope", item_id: "01J0000000000000000000ITEM", targets: [{ host_pubkey: target.publicKey, wire_b64: "e30=" }] }]),
+    ]) await assert.rejects(run(), (e: unknown) => { assert.ok(e instanceof RelayError); assert.equal(e.status, 429); out.push(e.retryAfterMs); return true; });
+    return out;
+  };
+  assert.deepEqual(await waits(client(new Headers({ "Retry-After": "7" }))), [7_000, 7_000, 7_000]);
+  assert.deepEqual(await waits(client(new Headers({ "Retry-After": "99999" }))), [3_600_000, 3_600_000, 3_600_000], "at most 1 h");
+  assert.deepEqual(await waits(client(new Headers())), [null, null, null]);
+  assert.deepEqual(await waits(client()), [null, null, null]);
 });

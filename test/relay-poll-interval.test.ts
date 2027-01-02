@@ -8,7 +8,8 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { MbxNode } from "../src/node.ts";
 import { RelayCore, startRelayServer } from "../src/relay.ts";
-import { _resetRelayPaceForTests, advertisedMinPoll, relayDue, relayPollMs, relayTick, retryAfterMs } from "../src/relay-pace.ts";
+import { _resetRelayPaceForTests, advertisedMinPoll, relayDue, relayPollMs, relayTick } from "../src/relay-pace.ts";
+import { retryAfterMs } from "../src/relay-stateless.ts";
 
 const pair = (a: MbxNode, b: MbxNode) => {
   a.addApprovedPeer({ host: b.host, pubkey: b.key.publicKey, owner_pubkey: null, addr: "127.0.0.1:1" }, "fixture");

@@ -116,19 +116,31 @@ export async function signRelayRequest(i) {
     return { "content-type": "application/json", "x-mbx-host": i.host, "x-mbx-key": signer.publicKey, "x-mbx-ts": ts, "x-mbx-sig": sig,
         ...(i.grant !== undefined ? { "x-mbx-grant": i.grant } : {}) };
 }
-/** A relay answer other than 200. code/epoch/head_seq are copied from the relay's JSON when present (409 EPOCH: pull again from 0). */
+const MAX_RETRY_AFTER_MS = 3_600_000;
+/** A Retry-After header in ms: seconds or an HTTP date, capped at 1 h. Null when it is absent, unreadable or already over. */
+export function retryAfterMs(v, now = Date.now()) {
+    if (!v)
+        return null;
+    const s = Number(v);
+    const ms = Number.isFinite(s) ? s * 1000 : Date.parse(v) - now;
+    return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : null;
+}
+/** A relay answer other than 200. code/epoch/head_seq are copied from the relay's JSON when present (409 EPOCH: pull again from 0).
+ *  retryAfterMs is the relay's Retry-After (429): call again no sooner than that. Null when the relay named no wait. */
 export class RelayError extends Error {
     status;
     code;
     epoch;
     head_seq;
     body;
-    constructor(status, body, what) {
+    retryAfterMs;
+    constructor(status, body, what, retryAfter = null) {
         const j = (body && typeof body === "object" ? body : {});
         super("relay " + what + " answered " + status + (typeof j.error === "string" ? ": " + j.error.slice(0, 300) : ""));
         this.name = "RelayError";
         this.status = status;
         this.body = body;
+        this.retryAfterMs = retryAfter;
         this.code = typeof j.code === "string" ? j.code : status === 409 ? "EPOCH" : null;
         this.epoch = typeof j.epoch === "string" ? j.epoch : null;
         this.head_seq = typeof j.head_seq === "number" ? j.head_seq : null;
@@ -153,12 +165,12 @@ async function call(ctx, method, pathAndQuery, obj, what, signed = true) {
     const headers = signed ? await signRelayRequest({ method, pathAndQuery: path, body, host: ctx.host, hostKey: ctx.hostKey, grant: ctx.grant }) : { "content-type": "application/json" };
     const res = await f(relayBase(ctx.relayUrl, ctx.project) + path, { method, headers, ...(body ? { body } : {}), signal: AbortSignal.timeout(ctx.timeoutMs ?? 15_000), redirect: "error" });
     const json = await res.json().catch(() => null);
-    return { status: res.status, json };
+    return { status: res.status, json, retryAfter: retryAfterMs(res.headers?.get("retry-after")) };
 }
 async function ok(ctx, method, path, obj, what, signed = true) {
     const r = await call(ctx, method, path, obj, what, signed);
     if (r.status !== 200)
-        throw new RelayError(r.status, r.json, what);
+        throw new RelayError(r.status, r.json, what, r.retryAfter);
     return r.json;
 }
 /** GET /v2/relay/info. Signed by default, so the answer carries "you" when the relay admits this host (enrolment or grant). */
@@ -202,7 +214,7 @@ export async function getEncKey(ctx, q) {
     if (r.status === 404)
         return null;
     if (r.status !== 200)
-        throw new RelayError(r.status, r.json, "enc-key");
+        throw new RelayError(r.status, r.json, "enc-key", r.retryAfter);
     return r.json;
 }
 /** The recipient's X25519 key only from a signed, current v2 ad by the PINNED host key (agentmbx encFromRelayAnswer); never a v1 ad. */
